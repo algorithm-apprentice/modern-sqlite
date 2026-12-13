@@ -464,7 +464,7 @@ struct AdvancedOrderLayout {
   return {};
 }
 
-[[nodiscard]] std::expected<void, LogicalPlanError> ValidateLogicalPlan(
+[[nodiscard, maybe_unused]] std::expected<void, LogicalPlanError> ValidateLogicalPlan(
     const BoundQueryView& bound_select, std::span<const LogicalNode> nodes, LogicalNodeId root) {
   if (!bound_select.valid()) {
     return std::unexpected{InvariantError("logical plan retained an invalid bound select")};
@@ -950,11 +950,13 @@ class LogicalPlanBuilder final {
     }
     impl->root = LogicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
 
+#ifndef NDEBUG
     if (std::expected<void, LogicalPlanError> validated =
             ValidateLogicalPlan(bound_select, impl->nodes, impl->root);
         !validated.has_value()) {
       return std::unexpected{std::move(validated.error())};
     }
+#endif
     return {};
   }
 
@@ -1132,11 +1134,13 @@ class LogicalPlanBuilder final {
     }
     impl->root = input;
 
+#ifndef NDEBUG
     std::expected<void, LogicalPlanError> validated =
         ValidateLogicalPlan(bound_select, impl->nodes, impl->root);
     if (!validated.has_value()) {
       return std::unexpected{std::move(validated.error())};
     }
+#endif
     return {};
   }
 };

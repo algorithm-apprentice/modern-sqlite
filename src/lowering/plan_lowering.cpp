@@ -474,6 +474,12 @@ LoweringResult<void> PlanLowerer::CreateStatementBuilder(CatalogVersion version)
   if (!registers.has_value()) {
     return std::unexpected(std::move(registers.error()));
   }
+  const std::size_t est_insns = std::clamp<std::size_t>(
+      16U + (expressions_.size() * 5U) + (static_cast<std::size_t>(register_count_) * 3U), 16U,
+      256U);
+  const std::size_t est_labels = std::clamp<std::size_t>(est_insns / 5U, 4U, 48U);
+  created->HintEmissionCapacity(
+      EmissionCapacityHint{.instructions = est_insns, .labels = est_labels});
   builder_.emplace(std::move(*created));
   return {};
 }

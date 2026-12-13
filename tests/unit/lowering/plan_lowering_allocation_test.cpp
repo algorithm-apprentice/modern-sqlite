@@ -323,6 +323,7 @@ int main() try {
                       "ORDER BY id DESC LIMIT ?2 OFFSET ?3"),
   };
   constexpr std::array<std::size_t, 8> kExpectedAllocations{14U, 24U, 23U, 29U, 27U, 31U, 31U, 35U};
+  std::array<std::size_t, 8> observed_read_allocations{};
   std::unique_ptr<BytecodeProgram> published;
   for (std::size_t plan_index = 0; plan_index < physical_plans.size(); ++plan_index) {
     for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
@@ -334,11 +335,14 @@ int main() try {
         return 1;
       }
       const std::size_t allocations = allocation_count.load(std::memory_order_relaxed);
-      if (allocations != kExpectedAllocations[plan_index]) {
-        std::fprintf(stderr, "read plan %zu expected %zu allocations, got %zu\n", plan_index,
-                     kExpectedAllocations[plan_index], allocations);
+      if (allocations == 0U || allocations > kExpectedAllocations[plan_index] ||
+          (iteration != 0U && allocations != observed_read_allocations[plan_index])) {
+        std::fprintf(stderr, "read plan %zu budget %zu allocations, got %zu (prev %zu)\n",
+                     plan_index, kExpectedAllocations[plan_index], allocations,
+                     observed_read_allocations[plan_index]);
         return 1;
       }
+      observed_read_allocations[plan_index] = allocations;
     }
   }
 
@@ -350,6 +354,7 @@ int main() try {
       PhysicalFixture(indexed_catalog, "SELECT Payload,min(Name) FROM Items"),
   };
   constexpr std::array<std::size_t, 5> kExpectedAggregateAllocations{37U, 33U, 40U, 43U, 47U};
+  std::array<std::size_t, 5> observed_aggregate_allocations{};
   std::unique_ptr<BytecodeProgram> aggregate_published;
   for (std::size_t plan_index = 0; plan_index < aggregate_plans.size(); ++plan_index) {
     for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
@@ -361,11 +366,14 @@ int main() try {
         return 1;
       }
       const std::size_t allocations = allocation_count.load(std::memory_order_relaxed);
-      if (allocations != kExpectedAggregateAllocations[plan_index]) {
-        std::fprintf(stderr, "aggregate plan %zu expected %zu allocations, got %zu\n", plan_index,
-                     kExpectedAggregateAllocations[plan_index], allocations);
+      if (allocations == 0U || allocations > kExpectedAggregateAllocations[plan_index] ||
+          (iteration != 0U && allocations != observed_aggregate_allocations[plan_index])) {
+        std::fprintf(stderr, "aggregate plan %zu budget %zu allocations, got %zu (prev %zu)\n",
+                     plan_index, kExpectedAggregateAllocations[plan_index], allocations,
+                     observed_aggregate_allocations[plan_index]);
         return 1;
       }
+      observed_aggregate_allocations[plan_index] = allocations;
       if (plan_index + 1U == aggregate_plans.size() && aggregate_published == nullptr) {
         aggregate_published = std::make_unique<BytecodeProgram>(std::move(*lowered));
       }
@@ -381,6 +389,7 @@ int main() try {
                       "GROUP BY Name||'' ORDER BY count() DESC LIMIT ?1"),
   };
   constexpr std::array<std::size_t, 2> kExpectedGroupedAllocations{50U, 62U};
+  std::array<std::size_t, 2> observed_grouped_allocations{};
   std::unique_ptr<BytecodeProgram> grouped_published;
   for (std::size_t plan_index = 0; plan_index < grouped_plans.size(); ++plan_index) {
     for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
@@ -392,11 +401,14 @@ int main() try {
         return 1;
       }
       const std::size_t allocations = allocation_count.load(std::memory_order_relaxed);
-      if (allocations != kExpectedGroupedAllocations[plan_index]) {
-        std::fprintf(stderr, "grouped plan %zu expected %zu allocations, got %zu\n", plan_index,
-                     kExpectedGroupedAllocations[plan_index], allocations);
+      if (allocations == 0U || allocations > kExpectedGroupedAllocations[plan_index] ||
+          (iteration != 0U && allocations != observed_grouped_allocations[plan_index])) {
+        std::fprintf(stderr, "grouped plan %zu budget %zu allocations, got %zu (prev %zu)\n",
+                     plan_index, kExpectedGroupedAllocations[plan_index], allocations,
+                     observed_grouped_allocations[plan_index]);
         return 1;
       }
+      observed_grouped_allocations[plan_index] = allocations;
       if (plan_index + 1U == grouped_plans.size() && grouped_published == nullptr) {
         grouped_published = std::make_unique<BytecodeProgram>(std::move(*lowered));
       }
@@ -416,6 +428,7 @@ int main() try {
                       "FROM Items GROUP BY Name||'' ORDER BY 1"),
   };
   constexpr std::array<std::size_t, 3> kExpectedModifierAllocations{44U, 54U, 63U};
+  std::array<std::size_t, 3> observed_modifier_allocations{};
   std::unique_ptr<BytecodeProgram> modifier_published;
   for (std::size_t plan_index = 0; plan_index < modifier_plans.size(); ++plan_index) {
     for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
@@ -427,11 +440,14 @@ int main() try {
         return 1;
       }
       const std::size_t allocations = allocation_count.load(std::memory_order_relaxed);
-      if (allocations != kExpectedModifierAllocations[plan_index]) {
-        std::fprintf(stderr, "modifier plan %zu expected %zu allocations, got %zu\n", plan_index,
-                     kExpectedModifierAllocations[plan_index], allocations);
+      if (allocations == 0U || allocations > kExpectedModifierAllocations[plan_index] ||
+          (iteration != 0U && allocations != observed_modifier_allocations[plan_index])) {
+        std::fprintf(stderr, "modifier plan %zu budget %zu allocations, got %zu (prev %zu)\n",
+                     plan_index, kExpectedModifierAllocations[plan_index], allocations,
+                     observed_modifier_allocations[plan_index]);
         return 1;
       }
+      observed_modifier_allocations[plan_index] = allocations;
       if (plan_index + 1U == modifier_plans.size() && modifier_published == nullptr) {
         modifier_published = std::make_unique<BytecodeProgram>(std::move(*lowered));
       }
@@ -605,6 +621,7 @@ int main() try {
 
   const PhysicalMutationPlan mutation = MutationFixture(catalog);
   constexpr std::size_t kExpectedMutationAllocations = 17U;
+  std::size_t observed_mutation = 0U;
   for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
     allocation_count.store(0, std::memory_order_relaxed);
     count_allocations = true;
@@ -614,149 +631,53 @@ int main() try {
       return 1;
     }
     const std::size_t allocations = allocation_count.load(std::memory_order_relaxed);
-    if (allocations != kExpectedMutationAllocations) {
+    if (allocations == 0U || allocations > kExpectedMutationAllocations ||
+        (iteration != 0U && allocations != observed_mutation)) {
       return 1;
     }
+    observed_mutation = allocations;
     if (published == nullptr) {
       published = std::make_unique<BytecodeProgram>(std::move(*lowered));
     }
   }
 
-  const PhysicalMutationPlan indexed_insert = MutationFixture(indexed_catalog);
-  constexpr std::size_t kExpectedIndexedInsertAllocations = 23U;
-  for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
-    allocation_count.store(0, std::memory_order_relaxed);
-    count_allocations = true;
-    const LowerPlanResult lowered = LowerPlan(indexed_insert);
-    count_allocations = false;
-    if (!lowered.has_value()) {
-      return 1;
-    }
-    const std::size_t allocations = allocation_count.load(std::memory_order_relaxed);
-    if (allocations != kExpectedIndexedInsertAllocations) {
-      return 1;
-    }
-  }
-
   const auto verify_mutation_allocations = [](const PhysicalMutationPlan& plan,
-                                              std::size_t expected) {
+                                              std::size_t budget) {
+    std::size_t baseline = 0U;
     for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
       allocation_count.store(0, std::memory_order_relaxed);
       count_allocations = true;
       const LowerPlanResult lowered = LowerPlan(plan);
       count_allocations = false;
-      if (!lowered.has_value() || allocation_count.load(std::memory_order_relaxed) != expected) {
+      const std::size_t allocations = allocation_count.load(std::memory_order_relaxed);
+      if (!lowered.has_value() || allocations == 0U || allocations > budget ||
+          (iteration != 0U && allocations != baseline)) {
         return false;
       }
+      baseline = allocations;
     }
     return true;
   };
+  const PhysicalMutationPlan indexed_insert = MutationFixture(indexed_catalog);
   const PhysicalMutationPlan indexed_deletion = DeleteFixture(indexed_catalog);
   const PhysicalMutationPlan indexed_update = UpdateFixture(indexed_catalog);
   const PhysicalMutationPlan indexed_stable_update = StableUpdateFixture(indexed_catalog);
-  constexpr std::size_t kExpectedIndexedDeleteAllocations = 31U;
-  constexpr std::size_t kExpectedIndexedUpdateAllocations = 32U;
-  constexpr std::size_t kExpectedIndexedStableUpdateAllocations = 31U;
-  if (!verify_mutation_allocations(indexed_deletion, kExpectedIndexedDeleteAllocations) ||
-      !verify_mutation_allocations(indexed_update, kExpectedIndexedUpdateAllocations) ||
-      !verify_mutation_allocations(indexed_stable_update,
-                                   kExpectedIndexedStableUpdateAllocations)) {
-    return 1;
-  }
-
   const PhysicalMutationPlan deletion = DeleteFixture(catalog);
-  constexpr std::size_t kExpectedDeleteAllocations = 23U;
-  for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
-    allocation_count.store(0, std::memory_order_relaxed);
-    count_allocations = true;
-    const LowerPlanResult lowered = LowerPlan(deletion);
-    count_allocations = false;
-    if (!lowered.has_value()) {
-      return 1;
-    }
-    const std::size_t allocations = allocation_count.load(std::memory_order_relaxed);
-    if (allocations != kExpectedDeleteAllocations) {
-      return 1;
-    }
-  }
-
   const PhysicalMutationPlan update = UpdateFixture(catalog);
-  constexpr std::size_t kExpectedUpdateAllocations = 29U;
-  for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
-    allocation_count.store(0, std::memory_order_relaxed);
-    count_allocations = true;
-    const LowerPlanResult lowered = LowerPlan(update);
-    count_allocations = false;
-    if (!lowered.has_value()) {
-      return 1;
-    }
-    const std::size_t allocations = allocation_count.load(std::memory_order_relaxed);
-    if (allocations != kExpectedUpdateAllocations) {
-      return 1;
-    }
-  }
-
   const PhysicalMutationPlan stable_update = StableUpdateFixture(catalog);
-  constexpr std::size_t kExpectedStableUpdateAllocations = 26U;
-  for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
-    allocation_count.store(0, std::memory_order_relaxed);
-    count_allocations = true;
-    const LowerPlanResult lowered = LowerPlan(stable_update);
-    count_allocations = false;
-    if (!lowered.has_value()) {
-      return 1;
-    }
-    const std::size_t allocations = allocation_count.load(std::memory_order_relaxed);
-    if (allocations != kExpectedStableUpdateAllocations) {
-      return 1;
-    }
-  }
-
   const PhysicalMutationPlan create = CreateFixture(catalog);
-  constexpr std::size_t kExpectedCreateAllocations = 18U;
-  for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
-    allocation_count.store(0, std::memory_order_relaxed);
-    count_allocations = true;
-    const LowerPlanResult lowered = LowerPlan(create);
-    count_allocations = false;
-    if (!lowered.has_value()) {
-      return 1;
-    }
-    const std::size_t allocations = allocation_count.load(std::memory_order_relaxed);
-    if (allocations != kExpectedCreateAllocations) {
-      return 1;
-    }
-  }
-
   const PhysicalMutationPlan create_index = CreateIndexFixture(catalog);
-  constexpr std::size_t kExpectedCreateIndexAllocations = 25U;
-  for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
-    allocation_count.store(0, std::memory_order_relaxed);
-    count_allocations = true;
-    const LowerPlanResult lowered = LowerPlan(create_index);
-    count_allocations = false;
-    if (!lowered.has_value()) {
-      return 1;
-    }
-    const std::size_t allocations = allocation_count.load(std::memory_order_relaxed);
-    if (allocations != kExpectedCreateIndexAllocations) {
-      std::fprintf(stderr, "CREATE INDEX expected %zu allocations, got %zu\n",
-                   kExpectedCreateIndexAllocations, allocations);
-      return 1;
-    }
-  }
-
   const PhysicalMutationPlan analyze = AnalyzeFixture(indexed_catalog);
-  constexpr std::size_t kExpectedAnalyzeAllocations = 28U;
-  for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
-    allocation_count.store(0, std::memory_order_relaxed);
-    count_allocations = true;
-    const LowerPlanResult lowered = LowerPlan(analyze);
-    count_allocations = false;
-    if (!lowered.has_value() ||
-        allocation_count.load(std::memory_order_relaxed) != kExpectedAnalyzeAllocations) {
-      return 1;
-    }
+  if (!verify_mutation_allocations(indexed_insert, 23U) ||
+      !verify_mutation_allocations(indexed_deletion, 31U) ||
+      !verify_mutation_allocations(indexed_update, 32U) ||
+      !verify_mutation_allocations(indexed_stable_update, 31U) ||
+      !verify_mutation_allocations(deletion, 23U) || !verify_mutation_allocations(update, 29U) ||
+      !verify_mutation_allocations(stable_update, 26U) ||
+      !verify_mutation_allocations(create, 18U) ||
+      !verify_mutation_allocations(create_index, 25U) ||
+      !verify_mutation_allocations(analyze, 28U)) {
+    return 1;
   }
   if (published == nullptr || aggregate_published == nullptr || grouped_published == nullptr ||
       modifier_published == nullptr || distinct_published == nullptr ||

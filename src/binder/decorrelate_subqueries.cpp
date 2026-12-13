@@ -1283,6 +1283,14 @@ struct SubqueryDecorrelator final {
     if (select.impl_ == nullptr || select.impl_->nested_queries.empty()) {
       return {};
     }
+    const bool any_candidate =
+        std::ranges::any_of(select.impl_->nested_queries, [](const BoundQuery& q) noexcept {
+          return !q.elided && !q.decorrelation_helper && !q.decorrelated.has_value() &&
+                 !q.captures.empty();
+        });
+    if (!any_candidate) {
+      return {};
+    }
     SubqueryDecorrelator decorrelator{.impl = select.impl_.get()};
     return decorrelator.Run();
   }

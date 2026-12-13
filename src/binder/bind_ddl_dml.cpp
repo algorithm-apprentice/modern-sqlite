@@ -9,10 +9,12 @@ BindSelectResult StatementBinder::RunSelect() {
         BinderError(BindErrorCode::InvalidInput, {}, "syntax tree is not a SELECT statement"));
   }
   const auto& select = std::get<SelectStatement>(tree_.statement());
+#ifndef NDEBUG
   if (!ValidateTree(select)) {
     return std::unexpected(BinderError(BindErrorCode::InvalidInput, select.span,
                                        "syntax tree contains an invalid reference"));
   }
+#endif
   BindExpected<void> initialized = InitializeCommon();
   if (!initialized.has_value()) {
     return std::unexpected(std::move(initialized.error()));

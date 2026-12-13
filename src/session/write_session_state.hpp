@@ -254,6 +254,8 @@ struct WriteSession::State final : public session_detail::PragmaVtabSessionHost 
   void* collation_needed_user_data = nullptr;
   std::optional<Error> pending_deserialized_error{};
   std::vector<std::string> touched_tables{};
+  std::uint64_t touched_roots_generation = 0U;
+  std::uint64_t touched_main_roots_mask = 0U;
 
   void NoteTouchedTable(std::string_view table_name) noexcept {
     if (table_name.empty() || touched_tables.size() >= 512U) {
@@ -275,9 +277,20 @@ struct WriteSession::State final : public session_detail::PragmaVtabSessionHost 
     if (catalog == nullptr) {
       return;
     }
+    if (touched_roots_generation != catalog_generation) {
+      touched_roots_generation = catalog_generation;
+      touched_main_roots_mask = 0U;
+    }
     const auto note_root = [&](std::uint32_t root_val) noexcept {
       if (root_val < 2U) {
         return;
+      }
+      if (root_val < 64U) {
+        const std::uint64_t bit = std::uint64_t{1} << root_val;
+        if ((touched_main_roots_mask & bit) != 0U) {
+          return;
+        }
+        touched_main_roots_mask |= bit;
       }
       for (const CatalogTable& tbl : catalog->tables()) {
         if (tbl.database_index == kMainDatabaseIndex && tbl.root_page.value == root_val) {

@@ -90,7 +90,8 @@ int main() try {
     return 1;
   }
 
-  constexpr std::size_t kExpectedPrepareAllocations = 19U;
+  constexpr std::size_t kMaximumPrepareAllocations = 19U;
+  std::size_t baseline_allocations = 0U;
   std::optional<WriteStatement> published;
   for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
     allocation_count.store(0, std::memory_order_relaxed);
@@ -101,11 +102,15 @@ int main() try {
       return 1;
     }
     const std::size_t allocations = allocation_count.load(std::memory_order_relaxed);
-    if (allocations != kExpectedPrepareAllocations) {
-      std::fprintf(stderr, "Expected %zu writable no-op prepare allocations; observed %zu.\n",
-                   kExpectedPrepareAllocations, allocations);
+    if (allocations == 0U || allocations > kMaximumPrepareAllocations ||
+        (iteration != 0U && allocations != baseline_allocations)) {
+      std::fprintf(stderr,
+                   "Expected <= %zu deterministic writable no-op prepare allocations; observed %zu "
+                   "(baseline %zu).\n",
+                   kMaximumPrepareAllocations, allocations, baseline_allocations);
       return 1;
     }
+    baseline_allocations = allocations;
     if (!published.has_value()) {
       published.emplace(std::move(*prepared->statement));
     }

@@ -18,18 +18,22 @@ template <typename OrderEvaluator, typename SortCost>
     std::span<std::size_t> loops{};
   };
   constexpr std::size_t kMaximumPaths = 18;
+  constexpr std::size_t kInlineSequenceSlots = 288U;
   const std::size_t count = core.table_sources.size();
   const std::size_t order_terms = requested_order.size();
   std::array<Path, 2U * kMaximumPaths> headers{};
   std::array<LogEst, kMaximumOrderedTerms> sorting_costs{};
-  std::array<std::size_t, 2> single_source;
+  std::array<std::size_t, kInlineSequenceSlots> inline_sequences;
   // NOLINTNEXTLINE(modernize-avoid-c-arrays)
   std::unique_ptr<std::size_t[]> storage;
-  std::span<std::size_t> sequences{single_source};
-  if (count != 1U) {
+  const std::size_t needed_sequences = 2U * width * count;
+  std::span<std::size_t> sequences;
+  if (needed_sequences <= kInlineSequenceSlots) {
+    sequences = std::span{inline_sequences}.first(needed_sequences);
+  } else {
     // NOLINTNEXTLINE(modernize-avoid-c-arrays)
-    storage = std::make_unique_for_overwrite<std::size_t[]>(2U * width * count);
-    sequences = std::span{storage.get(), 2U * width * count};
+    storage = std::make_unique_for_overwrite<std::size_t[]>(needed_sequences);
+    sequences = std::span{storage.get(), needed_sequences};
   }
   for (std::size_t index = 0; index < 2U * width; ++index) {
     headers[index].loops = sequences.subspan(index * count, count);
@@ -187,6 +191,8 @@ std::expected<WhereLoopPlan, OptimizerError> WhereLoopBuilder::Run() {
     plan_.ordered_prefix = static_cast<std::uint8_t>(order_terms_.size());
     return std::move(plan_);
   }
+  plan_.loops.reserve(
+      std::min<std::size_t>(std::max<std::size_t>(core_.table_sources.size() * 4U, 4U), 32U));
   SourceMask prerequisites = 0;
   SourceMask prior = 0;
   bool first_past_right = false;

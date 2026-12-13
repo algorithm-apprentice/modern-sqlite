@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -7,8 +8,6 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -36,9 +35,117 @@ struct FlattenTarget {
   std::size_t source_pos = 0U;
 };
 
+// Stack-backed flat dense maps/sets for expression & CTE IDs (zero heap allocs for normal queries).
+class SmallCountTable final {
+ public:
+  void Increment(std::uint32_t key) {
+    if (key < kInline) {
+      ++inline_[key];
+      return;
+    }
+    if (overflow_.size() <= key) {
+      overflow_.resize(static_cast<std::size_t>(key) + 1U, 0U);
+    }
+    ++overflow_[key];
+  }
+
+  [[nodiscard]] std::size_t Get(std::uint32_t key) const noexcept {
+    if (key < kInline) {
+      return inline_[key];
+    }
+    return key < overflow_.size() ? overflow_[key] : 0U;
+  }
+
+ private:
+  static constexpr std::size_t kInline = 16U;
+  std::array<std::size_t, kInline> inline_{};
+  std::vector<std::size_t> overflow_;
+};
+
+class SmallExprMap final {
+ public:
+  explicit SmallExprMap(std::size_t initial_size) {
+    if (initial_size <= kInline) {
+      inline_limit_ = initial_size;
+      std::fill_n(inline_.data(), inline_limit_, kEmpty);
+    } else {
+      overflow_.assign(initial_size, kEmpty);
+    }
+  }
+
+  [[nodiscard]] std::optional<BoundExpressionId> Find(std::uint32_t key) const noexcept {
+    if (overflow_.empty()) {
+      if (key < inline_limit_ && inline_[key] != kEmpty) {
+        return BoundExpressionId{inline_[key]};
+      }
+      return std::nullopt;
+    }
+    if (key < overflow_.size() && overflow_[key] != kEmpty) {
+      return BoundExpressionId{overflow_[key]};
+    }
+    return std::nullopt;
+  }
+
+  void Insert(std::uint32_t key, BoundExpressionId value) {
+    if (overflow_.empty()) {
+      if (key < kInline) {
+        if (key >= inline_limit_) {
+          std::fill(inline_.data() + inline_limit_, inline_.data() + key + 1U, kEmpty);
+          inline_limit_ = static_cast<std::size_t>(key) + 1U;
+        }
+        inline_[key] = value.value();
+        return;
+      }
+      overflow_.assign(std::max<std::size_t>(static_cast<std::size_t>(key) + 1U, kInline * 2U),
+                       kEmpty);
+      std::copy_n(inline_.data(), inline_limit_, overflow_.data());
+    }
+    if (key >= overflow_.size()) {
+      overflow_.resize(static_cast<std::size_t>(key) + 1U, kEmpty);
+    }
+    overflow_[key] = value.value();
+  }
+
+ private:
+  static constexpr std::size_t kInline = 128U;
+  static constexpr std::uint32_t kEmpty = std::numeric_limits<std::uint32_t>::max();
+  std::array<std::uint32_t, kInline> inline_;
+  std::size_t inline_limit_ = 0U;
+  std::vector<std::uint32_t> overflow_;
+};
+
+class SmallExprSet final {
+ public:
+  [[nodiscard]] bool Insert(std::uint32_t key) {
+    const std::size_t word = key / 64U;
+    const std::uint64_t mask = std::uint64_t{1} << (key % 64U);
+    if (word < kInlineWords) {
+      if ((inline_[word] & mask) != 0U) {
+        return false;
+      }
+      inline_[word] |= mask;
+      return true;
+    }
+    const std::size_t ext_word = word - kInlineWords;
+    if (ext_word >= overflow_.size()) {
+      overflow_.resize(ext_word + 1U, 0U);
+    }
+    if ((overflow_[ext_word] & mask) != 0U) {
+      return false;
+    }
+    overflow_[ext_word] |= mask;
+    return true;
+  }
+
+ private:
+  static constexpr std::size_t kInlineWords = 4U;  // 256 expressions inline.
+  std::array<std::uint64_t, kInlineWords> inline_{};
+  std::vector<std::uint64_t> overflow_;
+};
+
 struct SubqueryRewriter final {
   BoundSelect::Impl* impl = nullptr;
-  std::unordered_map<std::uint32_t, std::size_t> cte_ref_counts{};
+  SmallCountTable cte_ref_counts{};
 
   [[nodiscard]] BoundQuery& Query(BoundQueryId id) noexcept {
     return id.value() == 0U ? impl->root_query : impl->nested_queries[id.value() - 1U];
@@ -59,8 +166,8 @@ struct SubqueryRewriter final {
     }
     if (source.subquery_rewrite_policy == BoundSubqueryRewritePolicy::Default &&
         source.cte_group_id != 0U) {
-      const auto it = cte_ref_counts.find(source.cte_group_id);
-      if (it == cte_ref_counts.end() || it->second > 1U) {
+      const std::size_t refs = cte_ref_counts.Get(source.cte_group_id);
+      if (refs == 0U || refs > 1U) {
         return false;
       }
     }
@@ -365,13 +472,13 @@ struct SubqueryRewriter final {
   [[nodiscard]] BindExpected<BoundExpressionId> SubstituteColumns(
       BoundExpressionId id, const BoundTableSource& target,
       std::span<const BoundExpressionId> replacements, const CloneOptions& opts,
-      std::unordered_map<std::uint32_t, BoundExpressionId>& cache, std::size_t depth = 0U) {
+      SmallExprMap& cache, std::size_t depth = 0U) {
     if (depth > kMaxRewriteDepth) {
       return std::unexpected(BinderError(BindErrorCode::ExpressionDepthExceeded, {},
                                          "subquery rewrite expression depth exceeded"));
     }
-    if (const auto it = cache.find(id.value()); it != cache.end()) {
-      return it->second;
+    if (const auto cached = cache.Find(id.value()); cached.has_value()) {
+      return *cached;
     }
     if (id.value() >= impl->expressions.size()) {
       return std::unexpected(
@@ -401,7 +508,7 @@ struct SubqueryRewriter final {
         }
         rep = *restamped;
       }
-      cache.emplace(id.value(), rep);
+      cache.Insert(id.value(), rep);
       return rep;
     }
 
@@ -435,14 +542,14 @@ struct SubqueryRewriter final {
           (opts.on_origin_mode == OnOriginMode::Clear && !orig_props.on_origin.has_value()) ||
           (opts.on_origin_mode == OnOriginMode::Stamp &&
            orig_props.on_origin == opts.stamp_on_origin)) {
-        cache.emplace(id.value(), id);
+        cache.Insert(id.value(), id);
         return id;
       }
       auto restamped = RestampOnOrigin(id, opts, depth + 1U);
       if (!restamped.has_value()) {
         return std::unexpected(std::move(restamped.error()));
       }
-      cache.emplace(id.value(), *restamped);
+      cache.Insert(id.value(), *restamped);
       return *restamped;
     }
 
@@ -555,7 +662,7 @@ struct SubqueryRewriter final {
         (opts.on_origin_mode == OnOriginMode::Stamp &&
          orig_props.on_origin != opts.stamp_on_origin);
     if (!changed && !on_origin_changed) {
-      cache.emplace(id.value(), id);
+      cache.Insert(id.value(), id);
       return id;
     }
 
@@ -580,7 +687,7 @@ struct SubqueryRewriter final {
     if (!created.has_value()) {
       return std::unexpected(std::move(created.error()));
     }
-    cache.emplace(id.value(), *created);
+    cache.Insert(id.value(), *created);
     return *created;
   }
 
@@ -721,8 +828,7 @@ struct SubqueryRewriter final {
     return AppendExpression(expr_span, std::move(*cloned_payload), new_props, orig_origin);
   }
 
-  void ShiftOnOriginInSubtree(BoundExpressionId root, OnOriginShift shift,
-                              std::unordered_set<std::uint32_t>& visited) {
+  void ShiftOnOriginInSubtree(BoundExpressionId root, OnOriginShift shift, SmallExprSet& visited) {
     if (shift.delta == 0U) {
       return;
     }
@@ -737,7 +843,7 @@ struct SubqueryRewriter final {
         return;
       }
       if (current.next_child == 0U) {
-        if (!visited.insert(current.id.value()).second) {
+        if (!visited.Insert(current.id.value())) {
           if (pending.empty()) {
             return;
           }
@@ -1037,7 +1143,7 @@ struct SubqueryRewriter final {
     }
 
     // Substitute S's columns across all expressions in outer_core & single-core outer_q.order_by.
-    std::unordered_map<std::uint32_t, BoundExpressionId> subst_cache;
+    SmallExprMap subst_cache{impl->expressions.size()};
     const CloneOptions keep_opts{.on_origin_mode = OnOriginMode::Keep};
     const auto rewrite_id = [&](BoundExpressionId& id) -> BindExpected<void> {
       auto next = SubstituteColumns(id, S, replacements, keep_opts, subst_cache);
@@ -1165,7 +1271,7 @@ struct SubqueryRewriter final {
     // Shift on_origin ordinals AFTER all cloning succeeded.
     const std::size_t added_sources = sub_core->table_sources.size() - 1U;
     if (added_sources > 0U) {
-      std::unordered_set<std::uint32_t> shifted_outer;
+      SmallExprSet shifted_outer;
       for (std::size_t j = pos + 1U; j < outer_core->table_sources.size(); ++j) {
         if (outer_core->table_sources[j].on.has_value()) {
           ShiftOnOriginInSubtree(*outer_core->table_sources[j].on,
@@ -1177,7 +1283,7 @@ struct SubqueryRewriter final {
         }
       }
       if (pos > 0U) {
-        std::unordered_set<std::uint32_t> shifted_sub;
+        SmallExprSet shifted_sub;
         for (const BoundTableSource& sub_src : sub_core->table_sources) {
           if (sub_src.on.has_value()) {
             ShiftOnOriginInSubtree(*sub_src.on,
@@ -1611,7 +1717,7 @@ struct SubqueryRewriter final {
         for (const BoundResultColumn& rc : arm.result_columns) {
           reps.push_back(rc.expression);
         }
-        std::unordered_map<std::uint32_t, BoundExpressionId> cache;
+        SmallExprMap cache{impl->expressions.size()};
         auto pushed = SubstituteColumns(conjunct, S, reps, clear_opts, cache);
         if (!pushed.has_value()) {
           return std::unexpected(std::move(pushed.error()));
@@ -1720,7 +1826,7 @@ struct SubqueryRewriter final {
       if (const auto* sel = std::get_if<BoundSelectCore>(&core); sel != nullptr) {
         for (const BoundTableSource& src : sel->table_sources) {
           if (src.kind == BoundSourceKind::Subquery && src.cte_group_id != 0U) {
-            ++cte_ref_counts[src.cte_group_id];
+            cte_ref_counts.Increment(src.cte_group_id);
           }
         }
       }

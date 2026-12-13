@@ -5600,6 +5600,48 @@ TEST(BytecodeProgramTest, ReservesEmissionStorageWithoutPublishingResources) {
   EXPECT_EQ(sizeof(Instruction), program->verification_metrics().owned_bytes);
 }
 
+TEST(BytecodeProgramTest, HintEmissionCapacityRespectsTightLimitsAndMovedBuilders) {
+  ProgramLimits limits;
+  limits.maximum_instructions = 4;
+  limits.maximum_labels = 4;
+  limits.maximum_owned_bytes = sizeof(Instruction) * 2U;
+  auto created = ProgramBuilder::Create({}, Resources(0), limits);
+  ASSERT_TRUE(created.has_value());
+  ProgramBuilder builder = std::move(*created);
+  builder.HintEmissionCapacity(EmissionCapacityHint{.instructions = 1024U, .labels = 1024U});
+  auto target = builder.CreateLabel();
+  ASSERT_TRUE(target.has_value());
+  ASSERT_TRUE(builder.EmitJump(*target).has_value());
+  ASSERT_TRUE(builder.BindLabel(*target).has_value());
+  ASSERT_TRUE(builder.Append(HaltInstruction{}).has_value());
+  const auto program = std::move(builder).Build({});
+  ASSERT_TRUE(program.has_value());
+  EXPECT_EQ(2U, program->instructions().size());
+  EXPECT_LE(program->verification_metrics().owned_bytes, limits.maximum_owned_bytes);
+
+  // Calling HintEmissionCapacity on a moved-from builder is a harmless no-op.
+  builder.HintEmissionCapacity(EmissionCapacityHint{.instructions = 16U, .labels = 8U});
+}
+
+TEST(BytecodeProgramTest, CreateMoveEnforcesLogicalBytesForInlineAndBorrowedConstants) {
+  const SqlValue inline_text = SqlValue::Text("short_text");
+  ASSERT_EQ(0U, inline_text.owned_capacity_bytes());  // Inline 10-byte text has 0 heap capacity.
+
+  ProgramInput input;
+  input.instructions.push_back(HaltInstruction{});
+  input.constants.push_back(inline_text.Clone());
+  input.constants.shrink_to_fit();
+  input.instructions.shrink_to_fit();
+
+  // Limit allows RetainedCapacity (sizeof(SqlValue) + sizeof(Instruction)) but rejects
+  // LogicalSize (which adds the 10-byte inline text length).
+  ProgramLimits limits;
+  limits.maximum_owned_bytes = sizeof(SqlValue) + sizeof(Instruction);
+  const auto created = BytecodeProgram::Create(std::move(input), limits);
+  ASSERT_FALSE(created.has_value());
+  EXPECT_EQ(ProgramErrorCode::OwnedBytesLimitExceeded, created.error().code);
+}
+
 TEST(BytecodeProgramTest, RejectsInvalidEmissionCapacityAndMovedBuilders) {
   ProgramLimits limits;
   limits.maximum_instructions = 2;

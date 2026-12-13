@@ -44,11 +44,11 @@ namespace modern_sqlite::vm_detail {
                                                bool allow_close_write = false) noexcept {
   std::size_t pos = start;
   while (pos < insns.size() &&
-         (std::holds_alternative<CloseCursorInstruction>(insns[pos]) ||
-          (allow_close_write && std::holds_alternative<CloseWriteCursorInstruction>(insns[pos])))) {
+         (IsInstruction<CloseCursorInstruction>(insns[pos]) ||
+          (allow_close_write && IsInstruction<CloseWriteCursorInstruction>(insns[pos])))) {
     ++pos;
   }
-  return pos < insns.size() && std::holds_alternative<HaltInstruction>(insns[pos]);
+  return pos < insns.size() && IsInstruction<HaltInstruction>(insns[pos]);
 }
 
 [[nodiscard]] inline bool IsSupportedIntBinaryOp(BinaryOperation op) noexcept {
@@ -126,7 +126,7 @@ namespace modern_sqlite::vm_detail {
 [[nodiscard]] inline std::optional<FastReadColumn> TryDecodeReadSource(
     const BytecodeProgram& program, CursorId cursor, const Instruction& ins, RegisterId& out_reg,
     std::uint32_t max_inline_field_index) noexcept {
-  if (const auto* rf = std::get_if<ReadFieldInstruction>(&ins); rf != nullptr) {
+  if (const auto* rf = InstructionAs<ReadFieldInstruction>(&ins); rf != nullptr) {
     if (rf->cursor != cursor || rf->missing_value_affinity.has_value()) {
       return std::nullopt;
     }
@@ -150,7 +150,7 @@ namespace modern_sqlite::vm_detail {
     }
     return std::nullopt;
   }
-  if (const auto* rr = std::get_if<ReadRowIdInstruction>(&ins); rr != nullptr) {
+  if (const auto* rr = InstructionAs<ReadRowIdInstruction>(&ins); rr != nullptr) {
     if (rr->cursor != cursor || program.cursor(cursor).storage != CursorStorageKind::RowIdTable) {
       return std::nullopt;
     }

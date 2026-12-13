@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -46,7 +48,68 @@ struct FieldKey {
   std::uint16_t reg = 0;
 };
 
-[[nodiscard]] std::optional<std::uint16_t> LookupFieldCache(const std::vector<FieldKey>& cache,
+template <typename T, std::size_t InlineN>
+class SmallBuffer final {
+ public:
+  SmallBuffer(std::size_t count, const T& init) {
+    if (count <= InlineN) {
+      std::fill_n(inline_.data(), count, init);
+      view_ = std::span<T>{inline_.data(), count};
+    } else {
+      heap_.assign(count, init);
+      view_ = std::span<T>{heap_};
+    }
+  }
+  SmallBuffer(const SmallBuffer&) = delete;
+  SmallBuffer& operator=(const SmallBuffer&) = delete;
+  SmallBuffer(SmallBuffer&&) = delete;
+  SmallBuffer& operator=(SmallBuffer&&) = delete;
+  ~SmallBuffer() = default;
+
+  [[nodiscard]] std::span<T> span() noexcept { return view_; }
+  [[nodiscard]] std::size_t size() const noexcept { return view_.size(); }
+  [[nodiscard]] T& operator[](std::size_t idx) noexcept { return view_[idx]; }
+  [[nodiscard]] const T& operator[](std::size_t idx) const noexcept { return view_[idx]; }
+
+ private:
+  std::array<T, InlineN> inline_;
+  std::vector<T> heap_;
+  std::span<T> view_;
+};
+
+template <typename T, std::size_t InlineN>
+class SmallList final {
+ public:
+  void clear() noexcept {
+    count_ = 0U;
+    heap_.clear();
+  }
+
+  void push_back(const T& item) {
+    if (!heap_.empty()) {
+      heap_.push_back(item);
+      return;
+    }
+    if (count_ < InlineN) {
+      inline_[count_++] = item;
+      return;
+    }
+    heap_.reserve(InlineN * 2U);
+    heap_.assign(inline_.begin(), inline_.begin() + static_cast<std::ptrdiff_t>(count_));
+    heap_.push_back(item);
+  }
+
+  [[nodiscard]] std::span<const T> span() const noexcept {
+    return heap_.empty() ? std::span<const T>{inline_.data(), count_} : std::span<const T>{heap_};
+  }
+
+ private:
+  std::array<T, InlineN> inline_;
+  std::size_t count_ = 0U;
+  std::vector<T> heap_;
+};
+
+[[nodiscard]] std::optional<std::uint16_t> LookupFieldCache(std::span<const FieldKey> cache,
                                                             std::uint16_t cursor,
                                                             std::uint32_t field) noexcept {
   for (const FieldKey& entry : cache) {
@@ -62,121 +125,141 @@ struct InstructionLocation {
   std::uint32_t bb = 0;
 };
 
+struct InsnPass1 {
+  std::uint32_t bb = 0U;
+  std::uint8_t is_leader = 0U;
+  std::uint8_t elided_const = 0U;
+};
+
+struct RegPass1 {
+  std::uint32_t write_count = 0U;
+  std::uint32_t read_count = 0U;
+  std::uint32_t sole_const_pc = kNoPc;
+  std::uint32_t def_bb = 0U;
+  std::uint32_t min_read_bb = std::numeric_limits<std::uint32_t>::max();
+  std::uint32_t max_read_bb = 0U;
+  std::uint16_t alias = 0U;
+  std::uint8_t disqualified_cse = 0U;
+  std::uint8_t disqualified_borrow = 0U;
+};
+
+struct FastInsnPass2 {
+  std::uint32_t epoch = 0U;
+  std::uint8_t is_leader = 0U;
+};
+
+struct FastRegPass2 {
+  std::uint32_t write_count = 0U;
+  std::uint32_t def_pc = kNoPc;
+  std::uint32_t def_epoch = 0U;
+  std::uint32_t read_count = 0U;
+  std::uint32_t min_read_pc = std::numeric_limits<std::uint32_t>::max();
+  std::uint32_t min_read_epoch = std::numeric_limits<std::uint32_t>::max();
+  std::uint32_t max_read_epoch = 0U;
+  std::uint8_t is_ephemeral = 0U;
+};
+
 // Exhaustive jump-target / basic-block-boundary collector.
 void MarkBasicBlockLeaders(const Instruction& ins, std::uint32_t pc, std::size_t insn_count,
-                           std::vector<std::uint8_t>& leaders) {
+                           std::span<InsnPass1> insn_info) noexcept {
   const auto mark = [&](InstructionAddress target) noexcept {
     if (target.value() < insn_count) {
-      leaders[target.value()] = 1U;
+      insn_info[target.value()].is_leader = 1U;
     }
   };
   const auto mark_next = [&]() noexcept {
     if (static_cast<std::size_t>(pc) + 1U < insn_count) {
-      leaders[pc + 1U] = 1U;
+      insn_info[pc + 1U].is_leader = 1U;
     }
   };
 
-  std::visit(
-      [&]<typename Op>(const Op& op) noexcept {
-        if constexpr (std::is_same_v<Op, JumpInstruction> ||
-                      std::is_same_v<Op, JumpIfInstruction>) {
-          mark(op.target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, OnceInstruction>) {
-          mark(op.already_seen_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, RewindInstruction> ||
-                             std::is_same_v<Op, LastInstruction> ||
-                             std::is_same_v<Op, RewindRowIdListInstruction> ||
-                             std::is_same_v<Op, RewindSorterInstruction> ||
-                             std::is_same_v<Op, RewindTopNInstruction> ||
-                             std::is_same_v<Op, RewindHashGroupInstruction> ||
-                             std::is_same_v<Op, RewindRelationInstruction> ||
-                             std::is_same_v<Op, PopRelationInstruction> ||
-                             std::is_same_v<Op, FilterVirtualCursorInstruction>) {
-          mark(op.empty_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, NextInstruction> ||
-                             std::is_same_v<Op, NextRowIdListInstruction> ||
-                             std::is_same_v<Op, NextSorterInstruction> ||
-                             std::is_same_v<Op, NextTopNInstruction> ||
-                             std::is_same_v<Op, NextHashGroupInstruction> ||
-                             std::is_same_v<Op, NextHashJoinInstruction> ||
-                             std::is_same_v<Op, NextRelationInstruction> ||
-                             std::is_same_v<Op, NextRelationPrefixInstruction>) {
-          mark(op.next_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, PreviousInstruction>) {
-          mark(op.previous_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, SeekRowIdInstruction> ||
-                             std::is_same_v<Op, SeekIndexInstruction> ||
-                             std::is_same_v<Op, ProbeHashJoinInstruction> ||
-                             std::is_same_v<Op, SeekRelationPrefixInstruction>) {
-          mark(op.missing_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, CheckIndexRangeInstruction>) {
-          mark(op.end_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, CheckTopNInstruction>) {
-          mark(op.rejected_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, InsertRelationInstruction>) {
-          mark(op.duplicate_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, ContainsRelationInstruction>) {
-          mark(op.found_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, CheckRelationLookupInstruction> ||
-                             std::is_same_v<Op, CheckHashJoinInstruction>) {
-          mark(op.ready_target);
-          mark(op.empty_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, CheckRelationMembershipInstruction>) {
-          mark(op.ready_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, ProbeRelationMembershipInstruction>) {
-          mark(op.found_target);
-          mark(op.missing_target);
-          mark(op.null_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, DeleteCurrentTableInstruction> ||
-                             std::is_same_v<Op, ResumeCoroutineInstruction>) {
-          mark(op.exhausted_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, CheckRowIdExistsInstruction>) {
-          mark(op.not_found_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, FindUniqueIndexConflictInstruction>) {
-          mark(op.no_conflict_target);
-          mark_next();
-        } else if constexpr (std::is_same_v<Op, ResultRowInstruction> ||
-                             std::is_same_v<Op, HaltInstruction> ||
-                             std::is_same_v<Op, HaltConstraintInstruction> ||
-                             std::is_same_v<Op, RaiseInstruction> ||
-                             std::is_same_v<Op, CallSubroutineInstruction> ||
-                             std::is_same_v<Op, ReturnSubroutineInstruction> ||
-                             std::is_same_v<Op, YieldCoroutineInstruction> ||
-                             std::is_same_v<Op, EndCoroutineInstruction>) {
-          mark_next();
-        } else {
-          // Non-branching instruction: no jump target.
-          (void)op;
-        }
-      },
-      ins);
+  DispatchInstruction(ins, [&]<typename Op>(const Op& op) noexcept {
+    if constexpr (std::is_same_v<Op, JumpInstruction> || std::is_same_v<Op, JumpIfInstruction>) {
+      mark(op.target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, OnceInstruction>) {
+      mark(op.already_seen_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, RewindInstruction> ||
+                         std::is_same_v<Op, LastInstruction> ||
+                         std::is_same_v<Op, RewindRowIdListInstruction> ||
+                         std::is_same_v<Op, RewindSorterInstruction> ||
+                         std::is_same_v<Op, RewindTopNInstruction> ||
+                         std::is_same_v<Op, RewindHashGroupInstruction> ||
+                         std::is_same_v<Op, RewindRelationInstruction> ||
+                         std::is_same_v<Op, PopRelationInstruction> ||
+                         std::is_same_v<Op, FilterVirtualCursorInstruction>) {
+      mark(op.empty_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, NextInstruction> ||
+                         std::is_same_v<Op, NextRowIdListInstruction> ||
+                         std::is_same_v<Op, NextSorterInstruction> ||
+                         std::is_same_v<Op, NextTopNInstruction> ||
+                         std::is_same_v<Op, NextHashGroupInstruction> ||
+                         std::is_same_v<Op, NextHashJoinInstruction> ||
+                         std::is_same_v<Op, NextRelationInstruction> ||
+                         std::is_same_v<Op, NextRelationPrefixInstruction>) {
+      mark(op.next_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, PreviousInstruction>) {
+      mark(op.previous_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, SeekRowIdInstruction> ||
+                         std::is_same_v<Op, SeekIndexInstruction> ||
+                         std::is_same_v<Op, ProbeHashJoinInstruction> ||
+                         std::is_same_v<Op, SeekRelationPrefixInstruction>) {
+      mark(op.missing_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, CheckIndexRangeInstruction>) {
+      mark(op.end_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, CheckTopNInstruction>) {
+      mark(op.rejected_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, InsertRelationInstruction>) {
+      mark(op.duplicate_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, ContainsRelationInstruction>) {
+      mark(op.found_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, CheckRelationLookupInstruction> ||
+                         std::is_same_v<Op, CheckHashJoinInstruction>) {
+      mark(op.ready_target);
+      mark(op.empty_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, CheckRelationMembershipInstruction>) {
+      mark(op.ready_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, ProbeRelationMembershipInstruction>) {
+      mark(op.found_target);
+      mark(op.missing_target);
+      mark(op.null_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, DeleteCurrentTableInstruction> ||
+                         std::is_same_v<Op, ResumeCoroutineInstruction>) {
+      mark(op.exhausted_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, CheckRowIdExistsInstruction>) {
+      mark(op.not_found_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, FindUniqueIndexConflictInstruction>) {
+      mark(op.no_conflict_target);
+      mark_next();
+    } else if constexpr (std::is_same_v<Op, ResultRowInstruction> ||
+                         std::is_same_v<Op, HaltInstruction> ||
+                         std::is_same_v<Op, HaltConstraintInstruction> ||
+                         std::is_same_v<Op, RaiseInstruction> ||
+                         std::is_same_v<Op, CallSubroutineInstruction> ||
+                         std::is_same_v<Op, ReturnSubroutineInstruction> ||
+                         std::is_same_v<Op, YieldCoroutineInstruction> ||
+                         std::is_same_v<Op, EndCoroutineInstruction>) {
+      mark_next();
+    } else {
+      // Non-branching instruction: no jump target.
+      (void)op;
+    }
+  });
 }
-
-struct RegisterAnalysis {
-  std::vector<std::uint32_t> write_count;
-  std::vector<std::uint32_t> read_count;
-  std::vector<std::uint32_t> sole_const_pc;
-  std::vector<std::uint32_t> def_bb;
-  std::vector<std::uint32_t> min_read_bb;
-  std::vector<std::uint32_t> max_read_bb;
-  std::vector<std::uint8_t> disqualified_cse;
-  std::vector<std::uint8_t> disqualified_borrow;
-};
 
 // Exhaustively record every register write and read across all Instruction variants so that
 // constant hoisting (write_count == 1), basic-block ReadField CSE, and ephemeral cursor-row
@@ -188,14 +271,14 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
                                  std::span<const Collation* const> resolved_collations,
                                  std::span<const vm_detail::ResolvedHashGroupConfig> hash_groups,
                                  std::span<const vm_detail::ResolvedHashJoinConfig> hash_joins,
-                                 RegisterAnalysis& out) {
+                                 std::span<RegPass1> out) noexcept {
   const std::uint32_t pc = loc.pc;
   const std::uint32_t bb = loc.bb;
   const auto note_write = [&](RegisterId reg) noexcept {
     const std::uint32_t r = reg.value();
-    if (r < out.write_count.size()) {
-      ++out.write_count[r];
-      out.def_bb[r] = bb;
+    if (r < out.size()) {
+      ++out[r].write_count;
+      out[r].def_bb = bb;
     }
   };
   const auto note_write_range = [&](RegisterId first, std::uint32_t count) noexcept {
@@ -205,20 +288,21 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
   };
   const auto note_native_read = [&](RegisterId reg) noexcept {
     const std::uint32_t r = reg.value();
-    if (r < out.min_read_bb.size()) {
-      ++out.read_count[r];
-      if (bb < out.min_read_bb[r]) {
-        out.min_read_bb[r] = bb;
+    if (r < out.size()) {
+      RegPass1& entry = out[r];
+      ++entry.read_count;
+      if (bb < entry.min_read_bb) {
+        entry.min_read_bb = bb;
       }
-      if (bb > out.max_read_bb[r]) {
-        out.max_read_bb[r] = bb;
+      if (bb > entry.max_read_bb) {
+        entry.max_read_bb = bb;
       }
     }
   };
   const auto disqualify_cse_only = [&](RegisterId reg) noexcept {
     const std::uint32_t r = reg.value();
-    if (r < out.disqualified_cse.size()) {
-      out.disqualified_cse[r] = 1U;
+    if (r < out.size()) {
+      out[r].disqualified_cse = 1U;
     }
   };
   const auto disqualify_cse_only_range = [&](RegisterId first, std::uint32_t count) noexcept {
@@ -228,8 +312,8 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
   };
   const auto disqualify_borrow = [&](RegisterId reg) noexcept {
     const std::uint32_t r = reg.value();
-    if (r < out.disqualified_borrow.size()) {
-      out.disqualified_borrow[r] = 1U;
+    if (r < out.size()) {
+      out[r].disqualified_borrow = 1U;
     }
   };
   const auto disqualify = [&](RegisterId reg) noexcept {
@@ -242,301 +326,299 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
     }
   };
 
-  std::visit(
-      [&]<typename Op>(const Op& op) noexcept {
-        if constexpr (std::is_same_v<Op, LoadConstantInstruction>) {
-          const std::uint32_t r = op.output.value();
-          if (r < out.write_count.size()) {
-            ++out.write_count[r];
-            out.def_bb[r] = bb;
-            out.sole_const_pc[r] = pc;
+  DispatchInstruction(ins, [&]<typename Op>(const Op& op) noexcept {
+    if constexpr (std::is_same_v<Op, LoadConstantInstruction>) {
+      const std::uint32_t r = op.output.value();
+      if (r < out.size()) {
+        RegPass1& entry = out[r];
+        ++entry.write_count;
+        entry.def_bb = bb;
+        entry.sole_const_pc = pc;
+      }
+    } else if constexpr (std::is_same_v<Op, LoadParameterInstruction> ||
+                         std::is_same_v<Op, ReadFieldInstruction> ||
+                         std::is_same_v<Op, ReadRowIdInstruction> ||
+                         std::is_same_v<Op, CurrentTimeInstruction> ||
+                         std::is_same_v<Op, RewindRowIdListInstruction> ||
+                         std::is_same_v<Op, NextRowIdListInstruction> ||
+                         std::is_same_v<Op, ReadSorterFieldInstruction> ||
+                         std::is_same_v<Op, ReadTopNFieldInstruction> ||
+                         std::is_same_v<Op, ReadHashGroupFieldInstruction> ||
+                         std::is_same_v<Op, ReadHashJoinFieldInstruction> ||
+                         std::is_same_v<Op, ReadRelationFieldInstruction> ||
+                         std::is_same_v<Op, FinalizeAggregateInstruction> ||
+                         std::is_same_v<Op, CreateTableRootInstruction> ||
+                         std::is_same_v<Op, CreateIndexRootInstruction> ||
+                         std::is_same_v<Op, ComputeIndexStat1Instruction> ||
+                         std::is_same_v<Op, ComputeTableStat1Instruction> ||
+                         std::is_same_v<Op, IncrementSchemaCookieInstruction>) {
+      note_write(op.output);
+    } else if constexpr (std::is_same_v<Op, CopyInstruction> ||
+                         std::is_same_v<Op, UnaryInstruction> ||
+                         std::is_same_v<Op, RealAffinityInstruction>) {
+      note_native_read(op.input);
+      note_write(op.output);
+    } else if constexpr (std::is_same_v<Op, BinaryInstruction>) {
+      if (op.operation == BinaryOperation::Concatenate) {
+        disqualify(op.left);
+        disqualify(op.right);
+      } else {
+        note_native_read(op.left);
+        note_native_read(op.right);
+      }
+      note_write(op.output);
+    } else if constexpr (std::is_same_v<Op, CompareInstruction>) {
+      note_native_read(op.left);
+      note_native_read(op.right);
+      const std::uint32_t coll_idx = op.collation.value();
+      if (coll_idx >= resolved_collations.size() ||
+          !IsBuiltinCollationPtr(resolved_collations[coll_idx])) {
+        disqualify_borrow(op.left);
+        disqualify_borrow(op.right);
+      }
+      note_write(op.output);
+    } else if constexpr (std::is_same_v<Op, JumpIfInstruction>) {
+      note_native_read(op.input);
+    } else if constexpr (std::is_same_v<Op, ApplyAffinityInstruction> ||
+                         std::is_same_v<Op, MustBeIntegerInstruction> ||
+                         std::is_same_v<Op, RealStorageAffinityInstruction> ||
+                         std::is_same_v<Op, CastInstruction>) {
+      disqualify(op.input);
+      note_write(op.output);
+    } else if constexpr (std::is_same_v<Op, MoveInstruction>) {
+      // MoveInstruction mutates BOTH source (clears to NULL) and destination!
+      note_write_range(op.first_input, op.count);
+      note_write_range(op.first_output, op.count);
+      disqualify_range(op.first_input, op.count);
+    } else if constexpr (std::is_same_v<Op, EncodeRecordInstruction> ||
+                         std::is_same_v<Op, BuildTableRecordInstruction>) {
+      disqualify_range(op.first_value, op.value_count);
+      note_write(op.output);
+    } else if constexpr (std::is_same_v<Op, CallScalarInstruction>) {
+      const bool pure_fast_call = pc < resolved_call_slots.size() &&
+                                  op.argument_count <= kMaxFastId &&
+                                  resolved_call_slots[pc] != kNoResolvedCallSlot &&
+                                  resolved_calls[resolved_call_slots[pc]].is_pure_builtin;
+      if (pure_fast_call) {
+        disqualify_cse_only_range(op.first_argument, op.argument_count);
+      } else {
+        disqualify_range(op.first_argument, op.argument_count);
+      }
+      note_write(op.output);
+    } else if constexpr (std::is_same_v<Op, CallColumnScalarInstruction>) {
+      note_write(op.argument);
+      note_write(op.output);
+    } else if constexpr (std::is_same_v<Op, ResultRowInstruction>) {
+      disqualify_range(op.first, op.count);
+    } else if constexpr (std::is_same_v<Op, StepAggregateInstruction>) {
+      const AggregateDescriptor& desc = program.aggregate(op.aggregate);
+      disqualify_range(op.first_argument, desc.argument_count);
+      if (op.effect_output.has_value()) {
+        note_write(*op.effect_output);
+      }
+    } else if constexpr (std::is_same_v<Op, StepHashGroupInstruction>) {
+      const std::uint32_t hg_id = op.hash_group.value();
+      bool pure_hg = hg_id < hash_groups.size() && op.first_value.value() <= kMaxFastId &&
+                     op.value_count <= kMaxFastId && hg_id <= kMaxFastId &&
+                     hash_groups[hg_id].all_aggregates_pure_builtin;
+      if (pure_hg) {
+        for (const auto& kc : hash_groups[hg_id].key_columns) {
+          if (kc.kind == vm_detail::HashGroupCollationKind::Custom) {
+            pure_hg = false;
+            break;
           }
-        } else if constexpr (std::is_same_v<Op, LoadParameterInstruction> ||
-                             std::is_same_v<Op, ReadFieldInstruction> ||
-                             std::is_same_v<Op, ReadRowIdInstruction> ||
-                             std::is_same_v<Op, CurrentTimeInstruction> ||
-                             std::is_same_v<Op, RewindRowIdListInstruction> ||
-                             std::is_same_v<Op, NextRowIdListInstruction> ||
-                             std::is_same_v<Op, ReadSorterFieldInstruction> ||
-                             std::is_same_v<Op, ReadTopNFieldInstruction> ||
-                             std::is_same_v<Op, ReadHashGroupFieldInstruction> ||
-                             std::is_same_v<Op, ReadHashJoinFieldInstruction> ||
-                             std::is_same_v<Op, ReadRelationFieldInstruction> ||
-                             std::is_same_v<Op, FinalizeAggregateInstruction> ||
-                             std::is_same_v<Op, CreateTableRootInstruction> ||
-                             std::is_same_v<Op, CreateIndexRootInstruction> ||
-                             std::is_same_v<Op, ComputeIndexStat1Instruction> ||
-                             std::is_same_v<Op, ComputeTableStat1Instruction> ||
-                             std::is_same_v<Op, IncrementSchemaCookieInstruction>) {
-          note_write(op.output);
-        } else if constexpr (std::is_same_v<Op, CopyInstruction> ||
-                             std::is_same_v<Op, UnaryInstruction> ||
-                             std::is_same_v<Op, RealAffinityInstruction>) {
-          note_native_read(op.input);
-          note_write(op.output);
-        } else if constexpr (std::is_same_v<Op, BinaryInstruction>) {
-          if (op.operation == BinaryOperation::Concatenate) {
-            disqualify(op.left);
-            disqualify(op.right);
-          } else {
-            note_native_read(op.left);
-            note_native_read(op.right);
-          }
-          note_write(op.output);
-        } else if constexpr (std::is_same_v<Op, CompareInstruction>) {
-          note_native_read(op.left);
-          note_native_read(op.right);
-          const std::uint32_t coll_idx = op.collation.value();
-          if (coll_idx >= resolved_collations.size() ||
-              !IsBuiltinCollationPtr(resolved_collations[coll_idx])) {
-            disqualify_borrow(op.left);
-            disqualify_borrow(op.right);
-          }
-          note_write(op.output);
-        } else if constexpr (std::is_same_v<Op, JumpIfInstruction>) {
-          note_native_read(op.input);
-        } else if constexpr (std::is_same_v<Op, ApplyAffinityInstruction> ||
-                             std::is_same_v<Op, MustBeIntegerInstruction> ||
-                             std::is_same_v<Op, RealStorageAffinityInstruction> ||
-                             std::is_same_v<Op, CastInstruction>) {
-          disqualify(op.input);
-          note_write(op.output);
-        } else if constexpr (std::is_same_v<Op, MoveInstruction>) {
-          // MoveInstruction mutates BOTH source (clears to NULL) and destination!
-          note_write_range(op.first_input, op.count);
-          note_write_range(op.first_output, op.count);
-          disqualify_range(op.first_input, op.count);
-        } else if constexpr (std::is_same_v<Op, EncodeRecordInstruction> ||
-                             std::is_same_v<Op, BuildTableRecordInstruction>) {
-          disqualify_range(op.first_value, op.value_count);
-          note_write(op.output);
-        } else if constexpr (std::is_same_v<Op, CallScalarInstruction>) {
-          const bool pure_fast_call = pc < resolved_call_slots.size() &&
-                                      op.argument_count <= kMaxFastId &&
-                                      resolved_call_slots[pc] != kNoResolvedCallSlot &&
-                                      resolved_calls[resolved_call_slots[pc]].is_pure_builtin;
-          if (pure_fast_call) {
-            disqualify_cse_only_range(op.first_argument, op.argument_count);
-          } else {
-            disqualify_range(op.first_argument, op.argument_count);
-          }
-          note_write(op.output);
-        } else if constexpr (std::is_same_v<Op, CallColumnScalarInstruction>) {
-          note_write(op.argument);
-          note_write(op.output);
-        } else if constexpr (std::is_same_v<Op, ResultRowInstruction>) {
-          disqualify_range(op.first, op.count);
-        } else if constexpr (std::is_same_v<Op, StepAggregateInstruction>) {
-          const AggregateDescriptor& desc = program.aggregate(op.aggregate);
-          disqualify_range(op.first_argument, desc.argument_count);
-          if (op.effect_output.has_value()) {
-            note_write(*op.effect_output);
-          }
-        } else if constexpr (std::is_same_v<Op, StepHashGroupInstruction>) {
-          const std::uint32_t hg_id = op.hash_group.value();
-          bool pure_hg = hg_id < hash_groups.size() && op.first_value.value() <= kMaxFastId &&
-                         op.value_count <= kMaxFastId && hg_id <= kMaxFastId &&
-                         hash_groups[hg_id].all_aggregates_pure_builtin;
-          if (pure_hg) {
-            for (const auto& kc : hash_groups[hg_id].key_columns) {
-              if (kc.kind == vm_detail::HashGroupCollationKind::Custom) {
-                pure_hg = false;
-                break;
-              }
-            }
-          }
-          if (pure_hg) {
-            disqualify_cse_only_range(op.first_value, op.value_count);
-          } else {
-            disqualify_range(op.first_value, op.value_count);
-          }
-        } else if constexpr (std::is_same_v<Op, BuildHashJoinInstruction>) {
-          const std::uint32_t hj_id = op.hash_join.value();
-          const bool pure_hj = hj_id < hash_joins.size() && op.first_value.value() <= kMaxFastId &&
-                               op.value_count <= kMaxFastId && hj_id <= kMaxFastId &&
-                               hash_joins[hj_id].all_keys_builtin_collation;
-          if (pure_hj) {
-            disqualify_cse_only_range(op.first_value, op.value_count);
-          } else {
-            disqualify_range(op.first_value, op.value_count);
-          }
-        } else if constexpr (std::is_same_v<Op, ProbeHashJoinInstruction>) {
-          const std::uint32_t hj_id = op.hash_join.value();
-          const bool pure_hj = hj_id < hash_joins.size() && op.first_key.value() <= kMaxFastId &&
-                               op.key_count <= kMaxFastId && hj_id <= kMaxFastId &&
-                               hash_joins[hj_id].all_keys_builtin_collation;
-          if (pure_hj) {
-            disqualify_cse_only_range(op.first_key, op.key_count);
-          } else {
-            disqualify_range(op.first_key, op.key_count);
-          }
-        } else if constexpr (std::is_same_v<Op, InsertSorterInstruction> ||
-                             std::is_same_v<Op, InsertTopNInstruction> ||
-                             std::is_same_v<Op, InsertRelationInstruction> ||
-                             std::is_same_v<Op, InsertIndexInstruction> ||
-                             std::is_same_v<Op, DeleteIndexInstruction>) {
-          disqualify_range(op.first_value, op.value_count);
-        } else if constexpr (std::is_same_v<Op, InsertEncodedSorterInstruction> ||
-                             std::is_same_v<Op, InsertEncodedTopNInstruction> ||
-                             std::is_same_v<Op, UpdateCurrentTableInstruction>) {
-          disqualify(op.record);
-        } else if constexpr (std::is_same_v<Op, OpenTopNInstruction>) {
-          disqualify(op.bound);
-        } else if constexpr (std::is_same_v<Op, ResetTopNInstruction>) {
-          if (op.residual_bound.has_value()) {
-            disqualify(*op.residual_bound);
-          }
-        } else if constexpr (std::is_same_v<Op, CheckTopNInstruction> ||
-                             std::is_same_v<Op, SeekIndexInstruction> ||
-                             std::is_same_v<Op, CheckIndexRangeInstruction> ||
-                             std::is_same_v<Op, ContainsRelationInstruction> ||
-                             std::is_same_v<Op, DeleteRelationInstruction> ||
-                             std::is_same_v<Op, SeekRelationPrefixInstruction> ||
-                             std::is_same_v<Op, NextRelationPrefixInstruction>) {
-          disqualify_range(op.first_key, op.key_count);
-        } else if constexpr (std::is_same_v<Op, SeekRowIdInstruction> ||
-                             std::is_same_v<Op, ProbeRelationMembershipInstruction>) {
-          disqualify(op.key);
-        } else if constexpr (std::is_same_v<Op, SeekTableRowIdInstruction>) {
-          const std::uint32_t count =
-              op.without_rowid_pk_count == 0U ? 1U : op.without_rowid_pk_count;
-          disqualify_range(op.key, count);
-        } else if constexpr (std::is_same_v<Op, PopRelationInstruction>) {
-          note_write_range(op.first_output, op.output_count);
-        } else if constexpr (std::is_same_v<Op, CompareRecordsInstruction>) {
-          const RecordComparisonDescriptor& desc = program.record_comparison(op.comparison);
-          disqualify_range(op.left_first, desc.field_count);
-          disqualify_range(op.right_first, desc.field_count);
-          note_write(op.output);
-        } else if constexpr (std::is_same_v<Op, EvaluateWindowInstruction>) {
-          disqualify_range(op.first_bound, op.bound_count);
-        } else if constexpr (std::is_same_v<Op, FilterVirtualCursorInstruction>) {
-          disqualify_range(op.first_argument, op.argument_count);
-        } else if constexpr (std::is_same_v<Op, AppendRowIdListInstruction>) {
-          disqualify(op.input);
-        } else if constexpr (std::is_same_v<Op, StrictTypeCheckInstruction>) {
-          disqualify(op.value);
-          note_write(op.value);
-        } else if constexpr (std::is_same_v<Op, RaiseInstruction>) {
-          if (op.message.has_value()) {
-            disqualify(*op.message);
-          }
-          note_write(op.output);
-        } else if constexpr (std::is_same_v<Op, ResolveInsertRowIdInstruction>) {
-          disqualify(op.input);
-          note_write(op.output);
-          if (op.autoinc_max.has_value()) {
-            disqualify(*op.autoinc_max);
-            note_write(*op.autoinc_max);
-          }
-        } else if constexpr (std::is_same_v<Op, CheckInsertRowIdInstruction> ||
-                             std::is_same_v<Op, DeleteTableInstruction> ||
-                             std::is_same_v<Op, DeleteConflictingRowInstruction>) {
-          disqualify(op.rowid);
-        } else if constexpr (std::is_same_v<Op, CheckUpdateRowIdInstruction>) {
-          disqualify(op.old_rowid);
-          disqualify(op.new_rowid);
-        } else if constexpr (std::is_same_v<Op, CheckRowIdExistsInstruction>) {
-          disqualify(op.rowid);
-          if (op.ignored_rowid.has_value()) {
-            disqualify(*op.ignored_rowid);
-          }
-        } else if constexpr (std::is_same_v<Op, FindUniqueIndexConflictInstruction>) {
-          const WriteCursorDescriptor& wdesc = program.write_cursor(op.cursor);
-          disqualify_range(op.first_key, wdesc.key_term_count);
-          if (op.ignored_rowid.has_value()) {
-            disqualify(*op.ignored_rowid);
-          }
-          note_write(op.conflict_rowid_output);
-        } else if constexpr (std::is_same_v<Op, LoadAutoIncrementInstruction>) {
-          note_write_range(op.first_output, 3U);
-        } else if constexpr (std::is_same_v<Op, UpdateAutoIncrementMaxInstruction>) {
-          disqualify(op.max_register);
-          note_write(op.max_register);
-          disqualify(op.candidate_rowid);
-        } else if constexpr (std::is_same_v<Op, StoreAutoIncrementInstruction>) {
-          disqualify_range(op.first_state, 3U);
-        } else if constexpr (std::is_same_v<Op, CheckUniqueIndexInstruction>) {
-          disqualify_range(op.first_key, op.key_count);
-          if (op.ignored_rowid.has_value()) {
-            disqualify(*op.ignored_rowid);
-          }
-        } else if constexpr (std::is_same_v<Op, InsertTableInstruction>) {
-          disqualify(op.rowid);
-          disqualify(op.record);
-        } else if constexpr (std::is_same_v<Op, UpdateTableInstruction>) {
-          disqualify(op.old_rowid);
-          disqualify(op.new_rowid);
-          disqualify(op.record);
-        } else if constexpr (std::is_same_v<Op, ClearStat1Instruction>) {
-          if (op.name.has_value()) {
-            disqualify(*op.name);
-          }
-        } else if constexpr (std::is_same_v<Op, ResumeCoroutineInstruction>) {
-          if (op.first_destination.has_value()) {
-            const CoroutineDescriptor& coro = program.coroutine(op.coroutine);
-            note_write_range(*op.first_destination, coro.output_count);
-          }
-        } else if constexpr (std::is_same_v<Op, HaltInstruction> ||
-                             std::is_same_v<Op, HaltConstraintInstruction> ||
-                             std::is_same_v<Op, OpenReadCursorInstruction> ||
-                             std::is_same_v<Op, OpenMutationCursorInstruction> ||
-                             std::is_same_v<Op, OpenWriteCursorInstruction> ||
-                             std::is_same_v<Op, CloseCursorInstruction> ||
-                             std::is_same_v<Op, CloseWriteCursorInstruction> ||
-                             std::is_same_v<Op, RewindInstruction> ||
-                             std::is_same_v<Op, NextInstruction> ||
-                             std::is_same_v<Op, LastInstruction> ||
-                             std::is_same_v<Op, PreviousInstruction> ||
-                             std::is_same_v<Op, ClearRowIdListInstruction> ||
-                             std::is_same_v<Op, NullRowInstruction> ||
-                             std::is_same_v<Op, DeleteCurrentTableInstruction> ||
-                             std::is_same_v<Op, EnsureDatabaseInitializedInstruction> ||
-                             std::is_same_v<Op, JumpInstruction> ||
-                             std::is_same_v<Op, OnceInstruction> ||
-                             std::is_same_v<Op, OpenSorterInstruction> ||
-                             std::is_same_v<Op, RewindSorterInstruction> ||
-                             std::is_same_v<Op, NextSorterInstruction> ||
-                             std::is_same_v<Op, ResetSorterInstruction> ||
-                             std::is_same_v<Op, CloseSorterInstruction> ||
-                             std::is_same_v<Op, InsertSorterIndexInstruction> ||
-                             std::is_same_v<Op, RewindTopNInstruction> ||
-                             std::is_same_v<Op, NextTopNInstruction> ||
-                             std::is_same_v<Op, CloseTopNInstruction> ||
-                             std::is_same_v<Op, OpenHashGroupInstruction> ||
-                             std::is_same_v<Op, RewindHashGroupInstruction> ||
-                             std::is_same_v<Op, NextHashGroupInstruction> ||
-                             std::is_same_v<Op, CloseHashGroupInstruction> ||
-                             std::is_same_v<Op, OpenHashJoinInstruction> ||
-                             std::is_same_v<Op, CheckHashJoinInstruction> ||
-                             std::is_same_v<Op, SealHashJoinInstruction> ||
-                             std::is_same_v<Op, NextHashJoinInstruction> ||
-                             std::is_same_v<Op, NullHashJoinInstruction> ||
-                             std::is_same_v<Op, CloseHashJoinInstruction> ||
-                             std::is_same_v<Op, OpenRelationInstruction> ||
-                             std::is_same_v<Op, RewindRelationInstruction> ||
-                             std::is_same_v<Op, NextRelationInstruction> ||
-                             std::is_same_v<Op, ResetRelationInstruction> ||
-                             std::is_same_v<Op, CloseRelationInstruction> ||
-                             std::is_same_v<Op, CheckRelationLookupInstruction> ||
-                             std::is_same_v<Op, SealRelationInstruction> ||
-                             std::is_same_v<Op, CheckRelationMembershipInstruction> ||
-                             std::is_same_v<Op, OpenAggregateInstruction> ||
-                             std::is_same_v<Op, ResetAggregateInstruction> ||
-                             std::is_same_v<Op, CloseAggregateInstruction> ||
-                             std::is_same_v<Op, CallSubroutineInstruction> ||
-                             std::is_same_v<Op, ReturnSubroutineInstruction> ||
-                             std::is_same_v<Op, InitCoroutineInstruction> ||
-                             std::is_same_v<Op, YieldCoroutineInstruction> ||
-                             std::is_same_v<Op, EndCoroutineInstruction> ||
-                             std::is_same_v<Op, CancelCoroutineInstruction>) {
-          // Touches no registers.
-          (void)op;
-        } else {
-          static_assert(sizeof(Op) == 0, "unhandled Instruction variant in FastOp analyzer");
         }
-      },
-      ins);
+      }
+      if (pure_hg) {
+        disqualify_cse_only_range(op.first_value, op.value_count);
+      } else {
+        disqualify_range(op.first_value, op.value_count);
+      }
+    } else if constexpr (std::is_same_v<Op, BuildHashJoinInstruction>) {
+      const std::uint32_t hj_id = op.hash_join.value();
+      const bool pure_hj = hj_id < hash_joins.size() && op.first_value.value() <= kMaxFastId &&
+                           op.value_count <= kMaxFastId && hj_id <= kMaxFastId &&
+                           hash_joins[hj_id].all_keys_builtin_collation;
+      if (pure_hj) {
+        disqualify_cse_only_range(op.first_value, op.value_count);
+      } else {
+        disqualify_range(op.first_value, op.value_count);
+      }
+    } else if constexpr (std::is_same_v<Op, ProbeHashJoinInstruction>) {
+      const std::uint32_t hj_id = op.hash_join.value();
+      const bool pure_hj = hj_id < hash_joins.size() && op.first_key.value() <= kMaxFastId &&
+                           op.key_count <= kMaxFastId && hj_id <= kMaxFastId &&
+                           hash_joins[hj_id].all_keys_builtin_collation;
+      if (pure_hj) {
+        disqualify_cse_only_range(op.first_key, op.key_count);
+      } else {
+        disqualify_range(op.first_key, op.key_count);
+      }
+    } else if constexpr (std::is_same_v<Op, InsertSorterInstruction> ||
+                         std::is_same_v<Op, InsertTopNInstruction> ||
+                         std::is_same_v<Op, InsertRelationInstruction> ||
+                         std::is_same_v<Op, InsertIndexInstruction> ||
+                         std::is_same_v<Op, DeleteIndexInstruction>) {
+      disqualify_range(op.first_value, op.value_count);
+    } else if constexpr (std::is_same_v<Op, InsertEncodedSorterInstruction> ||
+                         std::is_same_v<Op, InsertEncodedTopNInstruction> ||
+                         std::is_same_v<Op, UpdateCurrentTableInstruction>) {
+      disqualify(op.record);
+    } else if constexpr (std::is_same_v<Op, OpenTopNInstruction>) {
+      disqualify(op.bound);
+    } else if constexpr (std::is_same_v<Op, ResetTopNInstruction>) {
+      if (op.residual_bound.has_value()) {
+        disqualify(*op.residual_bound);
+      }
+    } else if constexpr (std::is_same_v<Op, CheckTopNInstruction> ||
+                         std::is_same_v<Op, SeekIndexInstruction> ||
+                         std::is_same_v<Op, CheckIndexRangeInstruction> ||
+                         std::is_same_v<Op, ContainsRelationInstruction> ||
+                         std::is_same_v<Op, DeleteRelationInstruction> ||
+                         std::is_same_v<Op, SeekRelationPrefixInstruction> ||
+                         std::is_same_v<Op, NextRelationPrefixInstruction>) {
+      disqualify_range(op.first_key, op.key_count);
+    } else if constexpr (std::is_same_v<Op, SeekRowIdInstruction> ||
+                         std::is_same_v<Op, ProbeRelationMembershipInstruction>) {
+      disqualify(op.key);
+    } else if constexpr (std::is_same_v<Op, SeekTableRowIdInstruction>) {
+      const std::uint32_t count = op.without_rowid_pk_count == 0U ? 1U : op.without_rowid_pk_count;
+      disqualify_range(op.key, count);
+    } else if constexpr (std::is_same_v<Op, PopRelationInstruction>) {
+      note_write_range(op.first_output, op.output_count);
+    } else if constexpr (std::is_same_v<Op, CompareRecordsInstruction>) {
+      const RecordComparisonDescriptor& desc = program.record_comparison(op.comparison);
+      disqualify_range(op.left_first, desc.field_count);
+      disqualify_range(op.right_first, desc.field_count);
+      note_write(op.output);
+    } else if constexpr (std::is_same_v<Op, EvaluateWindowInstruction>) {
+      disqualify_range(op.first_bound, op.bound_count);
+    } else if constexpr (std::is_same_v<Op, FilterVirtualCursorInstruction>) {
+      disqualify_range(op.first_argument, op.argument_count);
+    } else if constexpr (std::is_same_v<Op, AppendRowIdListInstruction>) {
+      disqualify(op.input);
+    } else if constexpr (std::is_same_v<Op, StrictTypeCheckInstruction>) {
+      disqualify(op.value);
+      note_write(op.value);
+    } else if constexpr (std::is_same_v<Op, RaiseInstruction>) {
+      if (op.message.has_value()) {
+        disqualify(*op.message);
+      }
+      note_write(op.output);
+    } else if constexpr (std::is_same_v<Op, ResolveInsertRowIdInstruction>) {
+      disqualify(op.input);
+      note_write(op.output);
+      if (op.autoinc_max.has_value()) {
+        disqualify(*op.autoinc_max);
+        note_write(*op.autoinc_max);
+      }
+    } else if constexpr (std::is_same_v<Op, CheckInsertRowIdInstruction> ||
+                         std::is_same_v<Op, DeleteTableInstruction> ||
+                         std::is_same_v<Op, DeleteConflictingRowInstruction>) {
+      disqualify(op.rowid);
+    } else if constexpr (std::is_same_v<Op, CheckUpdateRowIdInstruction>) {
+      disqualify(op.old_rowid);
+      disqualify(op.new_rowid);
+    } else if constexpr (std::is_same_v<Op, CheckRowIdExistsInstruction>) {
+      disqualify(op.rowid);
+      if (op.ignored_rowid.has_value()) {
+        disqualify(*op.ignored_rowid);
+      }
+    } else if constexpr (std::is_same_v<Op, FindUniqueIndexConflictInstruction>) {
+      const WriteCursorDescriptor& wdesc = program.write_cursor(op.cursor);
+      disqualify_range(op.first_key, wdesc.key_term_count);
+      if (op.ignored_rowid.has_value()) {
+        disqualify(*op.ignored_rowid);
+      }
+      note_write(op.conflict_rowid_output);
+    } else if constexpr (std::is_same_v<Op, LoadAutoIncrementInstruction>) {
+      note_write_range(op.first_output, 3U);
+    } else if constexpr (std::is_same_v<Op, UpdateAutoIncrementMaxInstruction>) {
+      disqualify(op.max_register);
+      note_write(op.max_register);
+      disqualify(op.candidate_rowid);
+    } else if constexpr (std::is_same_v<Op, StoreAutoIncrementInstruction>) {
+      disqualify_range(op.first_state, 3U);
+    } else if constexpr (std::is_same_v<Op, CheckUniqueIndexInstruction>) {
+      disqualify_range(op.first_key, op.key_count);
+      if (op.ignored_rowid.has_value()) {
+        disqualify(*op.ignored_rowid);
+      }
+    } else if constexpr (std::is_same_v<Op, InsertTableInstruction>) {
+      disqualify(op.rowid);
+      disqualify(op.record);
+    } else if constexpr (std::is_same_v<Op, UpdateTableInstruction>) {
+      disqualify(op.old_rowid);
+      disqualify(op.new_rowid);
+      disqualify(op.record);
+    } else if constexpr (std::is_same_v<Op, ClearStat1Instruction>) {
+      if (op.name.has_value()) {
+        disqualify(*op.name);
+      }
+    } else if constexpr (std::is_same_v<Op, ResumeCoroutineInstruction>) {
+      if (op.first_destination.has_value()) {
+        const CoroutineDescriptor& coro = program.coroutine(op.coroutine);
+        note_write_range(*op.first_destination, coro.output_count);
+      }
+    } else if constexpr (std::is_same_v<Op, HaltInstruction> ||
+                         std::is_same_v<Op, HaltConstraintInstruction> ||
+                         std::is_same_v<Op, OpenReadCursorInstruction> ||
+                         std::is_same_v<Op, OpenMutationCursorInstruction> ||
+                         std::is_same_v<Op, OpenWriteCursorInstruction> ||
+                         std::is_same_v<Op, CloseCursorInstruction> ||
+                         std::is_same_v<Op, CloseWriteCursorInstruction> ||
+                         std::is_same_v<Op, RewindInstruction> ||
+                         std::is_same_v<Op, NextInstruction> ||
+                         std::is_same_v<Op, LastInstruction> ||
+                         std::is_same_v<Op, PreviousInstruction> ||
+                         std::is_same_v<Op, ClearRowIdListInstruction> ||
+                         std::is_same_v<Op, NullRowInstruction> ||
+                         std::is_same_v<Op, DeleteCurrentTableInstruction> ||
+                         std::is_same_v<Op, EnsureDatabaseInitializedInstruction> ||
+                         std::is_same_v<Op, JumpInstruction> ||
+                         std::is_same_v<Op, OnceInstruction> ||
+                         std::is_same_v<Op, OpenSorterInstruction> ||
+                         std::is_same_v<Op, RewindSorterInstruction> ||
+                         std::is_same_v<Op, NextSorterInstruction> ||
+                         std::is_same_v<Op, ResetSorterInstruction> ||
+                         std::is_same_v<Op, CloseSorterInstruction> ||
+                         std::is_same_v<Op, InsertSorterIndexInstruction> ||
+                         std::is_same_v<Op, RewindTopNInstruction> ||
+                         std::is_same_v<Op, NextTopNInstruction> ||
+                         std::is_same_v<Op, CloseTopNInstruction> ||
+                         std::is_same_v<Op, OpenHashGroupInstruction> ||
+                         std::is_same_v<Op, RewindHashGroupInstruction> ||
+                         std::is_same_v<Op, NextHashGroupInstruction> ||
+                         std::is_same_v<Op, CloseHashGroupInstruction> ||
+                         std::is_same_v<Op, OpenHashJoinInstruction> ||
+                         std::is_same_v<Op, CheckHashJoinInstruction> ||
+                         std::is_same_v<Op, SealHashJoinInstruction> ||
+                         std::is_same_v<Op, NextHashJoinInstruction> ||
+                         std::is_same_v<Op, NullHashJoinInstruction> ||
+                         std::is_same_v<Op, CloseHashJoinInstruction> ||
+                         std::is_same_v<Op, OpenRelationInstruction> ||
+                         std::is_same_v<Op, RewindRelationInstruction> ||
+                         std::is_same_v<Op, NextRelationInstruction> ||
+                         std::is_same_v<Op, ResetRelationInstruction> ||
+                         std::is_same_v<Op, CloseRelationInstruction> ||
+                         std::is_same_v<Op, CheckRelationLookupInstruction> ||
+                         std::is_same_v<Op, SealRelationInstruction> ||
+                         std::is_same_v<Op, CheckRelationMembershipInstruction> ||
+                         std::is_same_v<Op, OpenAggregateInstruction> ||
+                         std::is_same_v<Op, ResetAggregateInstruction> ||
+                         std::is_same_v<Op, CloseAggregateInstruction> ||
+                         std::is_same_v<Op, CallSubroutineInstruction> ||
+                         std::is_same_v<Op, ReturnSubroutineInstruction> ||
+                         std::is_same_v<Op, InitCoroutineInstruction> ||
+                         std::is_same_v<Op, YieldCoroutineInstruction> ||
+                         std::is_same_v<Op, EndCoroutineInstruction> ||
+                         std::is_same_v<Op, CancelCoroutineInstruction>) {
+      // Touches no registers.
+      (void)op;
+    } else {
+      static_assert(sizeof(Op) == 0, "unhandled Instruction variant in FastOp analyzer");
+    }
+  });
 }
 
 [[nodiscard]] FastOpCode MapBinaryOp(BinaryOperation op) noexcept {
@@ -655,8 +737,7 @@ void Vm::Impl::BuildFastOps() {
   // Only build FastOp stream when the program contains an actual scan loop.
   bool has_scan_loop = false;
   for (const Instruction& ins : insns) {
-    if (std::holds_alternative<NextInstruction>(ins) ||
-        std::holds_alternative<PreviousInstruction>(ins)) {
+    if (IsInstruction<NextInstruction>(ins) || IsInstruction<PreviousInstruction>(ins)) {
       has_scan_loop = true;
       break;
     }
@@ -668,51 +749,45 @@ void Vm::Impl::BuildFastOps() {
   const std::size_t n = insns.size();
   const std::size_t nregs = program_->register_count();
 
-  std::vector<std::uint8_t> is_leader(n, 0U);
-  is_leader[0] = 1U;
+  SmallBuffer<InsnPass1, 256U> insn_info(n, InsnPass1{});
+  insn_info[0].is_leader = 1U;
   for (std::uint32_t pc = 0U; pc < n; ++pc) {
-    MarkBasicBlockLeaders(insns[pc], pc, n, is_leader);
+    MarkBasicBlockLeaders(insns[pc], pc, n, insn_info.span());
   }
 
-  std::vector<std::uint32_t> bb_of(n, 0U);
   std::uint32_t current_bb = 0U;
   for (std::size_t pc = 0U; pc < n; ++pc) {
-    if (pc > 0U && is_leader[pc] != 0U) {
+    if (pc > 0U && insn_info[pc].is_leader != 0U) {
       ++current_bb;
     }
-    bb_of[pc] = current_bb;
+    insn_info[pc].bb = current_bb;
   }
 
-  RegisterAnalysis reg_info{
-      .write_count = std::vector<std::uint32_t>(nregs, 0U),
-      .read_count = std::vector<std::uint32_t>(nregs, 0U),
-      .sole_const_pc = std::vector<std::uint32_t>(nregs, kNoPc),
-      .def_bb = std::vector<std::uint32_t>(nregs, 0U),
-      .min_read_bb = std::vector<std::uint32_t>(nregs, std::numeric_limits<std::uint32_t>::max()),
-      .max_read_bb = std::vector<std::uint32_t>(nregs, 0U),
-      .disqualified_cse = std::vector<std::uint8_t>(nregs, 0U),
-      .disqualified_borrow = std::vector<std::uint8_t>(nregs, 0U),
-  };
+  SmallBuffer<RegPass1, 64U> reg_info(nregs, RegPass1{});
+  for (std::size_t r = 0U; r < nregs; ++r) {
+    reg_info[r].alias = static_cast<std::uint16_t>(r);
+  }
   for (const CoroutineDescriptor& coro : program_->coroutines()) {
     for (std::uint32_t i = 0U; i < coro.output_count; ++i) {
       const std::uint32_t r = coro.first_output.value() + i;
       if (r < nregs) {
-        reg_info.disqualified_cse[r] = 1U;
-        reg_info.disqualified_borrow[r] = 1U;
+        reg_info[r].disqualified_cse = 1U;
+        reg_info[r].disqualified_borrow = 1U;
       }
     }
   }
-  std::vector<std::uint32_t> cursor_record_reads(program_->cursors().size(), 0U);
+  SmallBuffer<std::uint32_t, 16U> cursor_record_reads(program_->cursors().size(), 0U);
   for (std::uint32_t pc = 0U; pc < n; ++pc) {
-    AnalyzeInstructionRegisters(
-        *program_, insns[pc], InstructionLocation{.pc = pc, .bb = bb_of[pc]}, resolved_call_slots_,
-        resolved_calls_, resolved_collations_, hash_group_configs_, hash_join_configs_, reg_info);
-    if (const auto* rf = std::get_if<ReadFieldInstruction>(&insns[pc]); rf != nullptr) {
+    AnalyzeInstructionRegisters(*program_, insns[pc],
+                                InstructionLocation{.pc = pc, .bb = insn_info[pc].bb},
+                                resolved_call_slots_, resolved_calls_, resolved_collations_,
+                                hash_group_configs_, hash_join_configs_, reg_info.span());
+    if (const auto* rf = InstructionAs<ReadFieldInstruction>(&insns[pc]); rf != nullptr) {
       const ReadCursorDescriptor& desc = program_->cursor(rf->cursor);
       if (desc.fields[rf->field.value()].kind == CursorFieldSourceKind::RecordField) {
         ++cursor_record_reads[rf->cursor.value()];
       }
-    } else if (const auto* ccs = std::get_if<CallColumnScalarInstruction>(&insns[pc]);
+    } else if (const auto* ccs = InstructionAs<CallColumnScalarInstruction>(&insns[pc]);
                ccs != nullptr) {
       const ReadCursorDescriptor& desc = program_->cursor(ccs->cursor);
       if (desc.fields[ccs->field.value()].kind == CursorFieldSourceKind::RecordField) {
@@ -722,40 +797,40 @@ void Vm::Impl::BuildFastOps() {
   }
 
   // Identify loop-invariant constants: single-write registers written solely by LoadConstant.
-  std::vector<std::uint8_t> elided_const_pc(n, 0U);
   for (std::size_t r = 0U; r < nregs; ++r) {
-    if (reg_info.write_count[r] == 1U && reg_info.sole_const_pc[r] != kNoPc) {
-      const std::uint32_t cpc = reg_info.sole_const_pc[r];
-      const auto& lc = std::get<LoadConstantInstruction>(insns[cpc]);
+    if (reg_info[r].write_count == 1U && reg_info[r].sole_const_pc != kNoPc) {
+      const std::uint32_t cpc = reg_info[r].sole_const_pc;
+      const auto& lc = InstructionGet<LoadConstantInstruction>(insns[cpc]);
       fast_ops_.hoisted_constants.push_back(HoistedConstant{
           .reg = static_cast<std::uint16_t>(r),
           .constant = static_cast<std::uint16_t>(lc.constant.value()),
       });
-      elided_const_pc[cpc] = 1U;
+      insn_info[cpc].elided_const = 1U;
     }
   }
 
-  std::vector<std::uint16_t> reg_alias(nregs);
-  for (std::size_t r = 0U; r < nregs; ++r) {
-    reg_alias[r] = static_cast<std::uint16_t>(r);
-  }
   const auto resolve_reg = [&](RegisterId reg) noexcept -> std::uint16_t {
-    return reg_alias[reg.value()];
+    return reg_info[reg.value()].alias;
   };
 
-  const auto can_cse_dup = [&](std::uint32_t reg, std::uint32_t expected_writes,
-                               std::uint32_t bb) noexcept -> bool {
-    return reg_info.write_count[reg] == expected_writes && reg_info.disqualified_cse[reg] == 0U &&
-           reg_info.def_bb[reg] == bb &&
-           (reg_info.min_read_bb[reg] > reg_info.max_read_bb[reg] ||
-            (reg_info.min_read_bb[reg] == bb && reg_info.max_read_bb[reg] == bb));
+  struct CseDupQuery {
+    std::uint32_t reg;
+    std::uint32_t expected_writes;
+    std::uint32_t bb;
+  };
+  const auto can_cse_dup = [&](CseDupQuery q) noexcept -> bool {
+    const RegPass1& info = reg_info[q.reg];
+    return info.write_count == q.expected_writes && info.disqualified_cse == 0U &&
+           info.def_bb == q.bb &&
+           (info.min_read_bb > info.max_read_bb ||
+            (info.min_read_bb == q.bb && info.max_read_bb == q.bb));
   };
 
   fast_ops_.orig_to_fast_pc.assign(n + 1U, 0U);
   fast_ops_.ops.reserve(n);
 
-  std::vector<FieldKey> raw_field_cache;
-  std::vector<FieldKey> real_field_cache;
+  SmallList<FieldKey, 16U> raw_field_cache;
+  SmallList<FieldKey, 16U> real_field_cache;
   std::uint16_t pending_steps = 0U;
 
   const auto flush_pending_steps = [&](std::uint32_t orig_pc_anchor) {
@@ -774,14 +849,14 @@ void Vm::Impl::BuildFastOps() {
   };
 
   for (std::uint32_t pc = 0U; pc < n; ++pc) {
-    if (pc > 0U && is_leader[pc] != 0U) {
+    if (pc > 0U && insn_info[pc].is_leader != 0U) {
       flush_pending_steps(pc);
       raw_field_cache.clear();
       real_field_cache.clear();
     }
     fast_ops_.orig_to_fast_pc[pc] = static_cast<std::uint32_t>(fast_ops_.ops.size());
 
-    if (elided_const_pc[pc] != 0U) {
+    if (insn_info[pc].elided_const != 0U) {
       ++pending_steps;
       if (pending_steps >= kStepFlushThreshold) {
         flush_pending_steps(pc);
@@ -793,7 +868,7 @@ void Vm::Impl::BuildFastOps() {
     const auto kind = static_cast<InstructionKind>(ins.index());
 
     // ReadField (+ optional in-place RealAffinity fusion & intra-BB local CSE).
-    if (const auto* rf = std::get_if<ReadFieldInstruction>(&ins); rf != nullptr) {
+    if (const auto* rf = InstructionAs<ReadFieldInstruction>(&ins); rf != nullptr) {
       const ReadCursorDescriptor& desc = program_->cursor(rf->cursor);
       const CursorFieldSource& src = desc.fields[rf->field.value()];
       const bool non_vtab =
@@ -812,17 +887,19 @@ void Vm::Impl::BuildFastOps() {
         const auto fld_id = static_cast<std::uint16_t>(src.record_field);
         const std::uint32_t out_r = rf->output.value();
         const bool fused_real =
-            (static_cast<std::size_t>(pc) + 1U < n) && is_leader[pc + 1U] == 0U &&
-            std::holds_alternative<RealAffinityInstruction>(insns[pc + 1U]) &&
-            std::get<RealAffinityInstruction>(insns[pc + 1U]).input == rf->output &&
-            std::get<RealAffinityInstruction>(insns[pc + 1U]).output == rf->output;
+            (static_cast<std::size_t>(pc) + 1U < n) && insn_info[pc + 1U].is_leader == 0U &&
+            IsInstruction<RealAffinityInstruction>(insns[pc + 1U]) &&
+            InstructionGet<RealAffinityInstruction>(insns[pc + 1U]).input == rf->output &&
+            InstructionGet<RealAffinityInstruction>(insns[pc + 1U]).output == rf->output;
 
         if (fused_real) {
-          if (const auto prev = LookupFieldCache(real_field_cache, cur_id, field_desc_id);
-              prev.has_value() && can_cse_dup(out_r, 2U, bb_of[pc])) {
-            reg_alias[out_r] = *prev;
-            if (reg_info.disqualified_borrow[out_r] != 0U) {
-              reg_info.disqualified_borrow[*prev] = 1U;
+          if (const auto prev = LookupFieldCache(real_field_cache.span(), cur_id, field_desc_id);
+              prev.has_value() &&
+              can_cse_dup(
+                  CseDupQuery{.reg = out_r, .expected_writes = 2U, .bb = insn_info[pc].bb})) {
+            reg_info[out_r].alias = *prev;
+            if (reg_info[out_r].disqualified_borrow != 0U) {
+              reg_info[*prev].disqualified_borrow = 1U;
             }
             pending_steps += 2U;
             fast_ops_.orig_to_fast_pc[pc + 1U] = static_cast<std::uint32_t>(fast_ops_.ops.size());
@@ -844,7 +921,7 @@ void Vm::Impl::BuildFastOps() {
               .d = 0U,
               .orig_pc = pc,
           });
-          if (reg_info.write_count[out_r] == 2U) {
+          if (reg_info[out_r].write_count == 2U) {
             real_field_cache.push_back(FieldKey{.cursor = cur_id,
                                                 .field = field_desc_id,
                                                 .reg = static_cast<std::uint16_t>(out_r)});
@@ -858,11 +935,12 @@ void Vm::Impl::BuildFastOps() {
           continue;
         }
 
-        if (const auto prev = LookupFieldCache(raw_field_cache, cur_id, field_desc_id);
-            prev.has_value() && can_cse_dup(out_r, 1U, bb_of[pc])) {
-          reg_alias[out_r] = *prev;
-          if (reg_info.disqualified_borrow[out_r] != 0U) {
-            reg_info.disqualified_borrow[*prev] = 1U;
+        if (const auto prev = LookupFieldCache(raw_field_cache.span(), cur_id, field_desc_id);
+            prev.has_value() &&
+            can_cse_dup(CseDupQuery{.reg = out_r, .expected_writes = 1U, .bb = insn_info[pc].bb})) {
+          reg_info[out_r].alias = *prev;
+          if (reg_info[out_r].disqualified_borrow != 0U) {
+            reg_info[*prev].disqualified_borrow = 1U;
           }
           ++pending_steps;
           if (pending_steps >= kStepFlushThreshold) {
@@ -881,7 +959,7 @@ void Vm::Impl::BuildFastOps() {
             .d = 0U,
             .orig_pc = pc,
         });
-        if (reg_info.write_count[out_r] == 1U) {
+        if (reg_info[out_r].write_count == 1U) {
           raw_field_cache.push_back(FieldKey{
               .cursor = cur_id, .field = field_desc_id, .reg = static_cast<std::uint16_t>(out_r)});
         }
@@ -926,7 +1004,7 @@ void Vm::Impl::BuildFastOps() {
       continue;
     }
 
-    if (const auto* rr = std::get_if<ReadRowIdInstruction>(&ins); rr != nullptr) {
+    if (const auto* rr = InstructionAs<ReadRowIdInstruction>(&ins); rr != nullptr) {
       const ReadCursorDescriptor& desc = program_->cursor(rr->cursor);
       if (desc.storage == CursorStorageKind::RowIdTable) {
         fast_ops_.ops.push_back(FastOp{
@@ -944,7 +1022,7 @@ void Vm::Impl::BuildFastOps() {
         }
         continue;
       }
-    } else if (const auto* bin = std::get_if<BinaryInstruction>(&ins); bin != nullptr) {
+    } else if (const auto* bin = InstructionAs<BinaryInstruction>(&ins); bin != nullptr) {
       const FastOpCode fop = MapBinaryOp(bin->operation);
       if (fop != FastOpCode::FallbackOrig) {
         fast_ops_.ops.push_back(FastOp{
@@ -962,7 +1040,7 @@ void Vm::Impl::BuildFastOps() {
         }
         continue;
       }
-    } else if (const auto* un = std::get_if<UnaryInstruction>(&ins); un != nullptr) {
+    } else if (const auto* un = InstructionAs<UnaryInstruction>(&ins); un != nullptr) {
       FastOpCode fop = FastOpCode::Negate;
       switch (un->operation) {
         case UnaryOperation::Negate:
@@ -989,19 +1067,19 @@ void Vm::Impl::BuildFastOps() {
         flush_pending_steps(pc);
       }
       continue;
-    } else if (const auto* cmp = std::get_if<CompareInstruction>(&ins); cmp != nullptr) {
+    } else if (const auto* cmp = InstructionAs<CompareInstruction>(&ins); cmp != nullptr) {
       const bool binary_non_numeric =
           (cmp->affinity == TypeAffinity::None || cmp->affinity == TypeAffinity::Blob ||
            cmp->affinity == TypeAffinity::Text) &&
           resolved_collations_[cmp->collation.value()] == &BinaryCollation();
       // Fuse Compare + adjacent non-leader JumpIf when the boolean temp register has no other use.
-      if (static_cast<std::size_t>(pc) + 1U < n && is_leader[pc + 1U] == 0U) {
-        if (const auto* jif = std::get_if<JumpIfInstruction>(&insns[pc + 1U]);
+      if (static_cast<std::size_t>(pc) + 1U < n && insn_info[pc + 1U].is_leader == 0U) {
+        if (const auto* jif = InstructionAs<JumpIfInstruction>(&insns[pc + 1U]);
             jif != nullptr && jif->input == cmp->output &&
             jif->condition != JumpCondition::IfNull && jif->condition != JumpCondition::IfNotNull) {
           const std::uint32_t tmp_r = cmp->output.value();
-          if (reg_info.write_count[tmp_r] == 1U && reg_info.read_count[tmp_r] == 1U &&
-              reg_info.disqualified_cse[tmp_r] == 0U) {
+          if (reg_info[tmp_r].write_count == 1U && reg_info[tmp_r].read_count == 1U &&
+              reg_info[tmp_r].disqualified_cse == 0U) {
             std::uint8_t flags =
                 binary_non_numeric ? kFastOpFlagCmpJumpBinaryNonNumeric : std::uint8_t{0U};
             if (jif->condition == JumpCondition::IfTrue ||
@@ -1047,7 +1125,7 @@ void Vm::Impl::BuildFastOps() {
         flush_pending_steps(pc);
       }
       continue;
-    } else if (const auto* jmp = std::get_if<JumpInstruction>(&ins); jmp != nullptr) {
+    } else if (const auto* jmp = InstructionAs<JumpInstruction>(&ins); jmp != nullptr) {
       ++pending_steps;
       fast_ops_.ops.push_back(FastOp{
           .op = FastOpCode::Jump,
@@ -1060,7 +1138,7 @@ void Vm::Impl::BuildFastOps() {
       });
       pending_steps = 0U;
       continue;
-    } else if (const auto* jif = std::get_if<JumpIfInstruction>(&ins); jif != nullptr) {
+    } else if (const auto* jif = InstructionAs<JumpIfInstruction>(&ins); jif != nullptr) {
       ++pending_steps;
       fast_ops_.ops.push_back(FastOp{
           .op = MapJumpIfOp(jif->condition),
@@ -1073,7 +1151,7 @@ void Vm::Impl::BuildFastOps() {
       });
       pending_steps = 0U;
       continue;
-    } else if (const auto* lc = std::get_if<LoadConstantInstruction>(&ins); lc != nullptr) {
+    } else if (const auto* lc = InstructionAs<LoadConstantInstruction>(&ins); lc != nullptr) {
       fast_ops_.ops.push_back(FastOp{
           .op = FastOpCode::LoadConstant,
           .flags = 0U,
@@ -1088,7 +1166,7 @@ void Vm::Impl::BuildFastOps() {
         flush_pending_steps(pc);
       }
       continue;
-    } else if (const auto* lp = std::get_if<LoadParameterInstruction>(&ins); lp != nullptr) {
+    } else if (const auto* lp = InstructionAs<LoadParameterInstruction>(&ins); lp != nullptr) {
       fast_ops_.ops.push_back(FastOp{
           .op = FastOpCode::LoadParameter,
           .flags = 0U,
@@ -1103,7 +1181,7 @@ void Vm::Impl::BuildFastOps() {
         flush_pending_steps(pc);
       }
       continue;
-    } else if (const auto* cp = std::get_if<CopyInstruction>(&ins); cp != nullptr) {
+    } else if (const auto* cp = InstructionAs<CopyInstruction>(&ins); cp != nullptr) {
       fast_ops_.ops.push_back(FastOp{
           .op = FastOpCode::Copy,
           .flags = 0U,
@@ -1118,7 +1196,7 @@ void Vm::Impl::BuildFastOps() {
         flush_pending_steps(pc);
       }
       continue;
-    } else if (const auto* ra = std::get_if<RealAffinityInstruction>(&ins); ra != nullptr) {
+    } else if (const auto* ra = InstructionAs<RealAffinityInstruction>(&ins); ra != nullptr) {
       fast_ops_.ops.push_back(FastOp{
           .op = FastOpCode::RealAffinity,
           .flags = 0U,
@@ -1133,7 +1211,7 @@ void Vm::Impl::BuildFastOps() {
         flush_pending_steps(pc);
       }
       continue;
-    } else if (const auto* nxt = std::get_if<NextInstruction>(&ins); nxt != nullptr) {
+    } else if (const auto* nxt = InstructionAs<NextInstruction>(&ins); nxt != nullptr) {
       const ReadCursorDescriptor& desc = program_->cursor(nxt->cursor);
       if (desc.storage == CursorStorageKind::RowIdTable ||
           desc.storage == CursorStorageKind::Index) {
@@ -1152,7 +1230,7 @@ void Vm::Impl::BuildFastOps() {
         real_field_cache.clear();
         continue;
       }
-    } else if (const auto* cs = std::get_if<CallScalarInstruction>(&ins); cs != nullptr) {
+    } else if (const auto* cs = InstructionAs<CallScalarInstruction>(&ins); cs != nullptr) {
       if (pc < resolved_call_slots_.size() && cs->argument_count <= kMaxFastId) {
         const std::uint32_t slot = resolved_call_slots_[pc];
         if (slot != kNoResolvedCallSlot && resolved_calls_[slot].is_pure_builtin) {
@@ -1172,7 +1250,7 @@ void Vm::Impl::BuildFastOps() {
           continue;
         }
       }
-    } else if (const auto* ccs = std::get_if<CallColumnScalarInstruction>(&ins); ccs != nullptr) {
+    } else if (const auto* ccs = InstructionAs<CallColumnScalarInstruction>(&ins); ccs != nullptr) {
       if (pc < resolved_call_slots_.size()) {
         const std::uint32_t slot = resolved_call_slots_[pc];
         if (slot != kNoResolvedCallSlot && resolved_calls_[slot].is_pure_builtin) {
@@ -1206,7 +1284,7 @@ void Vm::Impl::BuildFastOps() {
           }
         }
       }
-    } else if (const auto* sa = std::get_if<StepAggregateInstruction>(&ins); sa != nullptr) {
+    } else if (const auto* sa = InstructionAs<StepAggregateInstruction>(&ins); sa != nullptr) {
       const AggregateDescriptor& desc = program_->aggregate(sa->aggregate);
       if (!sa->effect_output.has_value() && desc.argument_count <= kMaxFastId) {
         fast_ops_.ops.push_back(FastOp{
@@ -1227,7 +1305,7 @@ void Vm::Impl::BuildFastOps() {
         }
         continue;
       }
-    } else if (const auto* shg = std::get_if<StepHashGroupInstruction>(&ins); shg != nullptr) {
+    } else if (const auto* shg = InstructionAs<StepHashGroupInstruction>(&ins); shg != nullptr) {
       if (shg->hash_group.value() <= kMaxFastId && shg->first_value.value() <= kMaxFastId &&
           shg->value_count <= kMaxFastId) {
         const auto& cfg = hash_group_configs_[shg->hash_group.value()];
@@ -1259,7 +1337,7 @@ void Vm::Impl::BuildFastOps() {
         }
         continue;
       }
-    } else if (const auto* aff = std::get_if<ApplyAffinityInstruction>(&ins); aff != nullptr) {
+    } else if (const auto* aff = InstructionAs<ApplyAffinityInstruction>(&ins); aff != nullptr) {
       if (aff->input.value() <= kMaxFastId && aff->output.value() <= kMaxFastId) {
         fast_ops_.ops.push_back(FastOp{
             .op = FastOpCode::ApplyAffinity,
@@ -1276,7 +1354,7 @@ void Vm::Impl::BuildFastOps() {
         }
         continue;
       }
-    } else if (const auto* chj = std::get_if<CheckHashJoinInstruction>(&ins); chj != nullptr) {
+    } else if (const auto* chj = InstructionAs<CheckHashJoinInstruction>(&ins); chj != nullptr) {
       if (chj->hash_join.value() <= kMaxFastId && chj->ready_target.value() <= kMaxFastId) {
         ++pending_steps;
         fast_ops_.ops.push_back(FastOp{
@@ -1293,7 +1371,7 @@ void Vm::Impl::BuildFastOps() {
         real_field_cache.clear();
         continue;
       }
-    } else if (const auto* bhj = std::get_if<BuildHashJoinInstruction>(&ins); bhj != nullptr) {
+    } else if (const auto* bhj = InstructionAs<BuildHashJoinInstruction>(&ins); bhj != nullptr) {
       if (bhj->hash_join.value() <= kMaxFastId && bhj->first_value.value() <= kMaxFastId &&
           bhj->value_count <= kMaxFastId) {
         const bool pure_hj = hash_join_configs_[bhj->hash_join.value()].all_keys_builtin_collation;
@@ -1316,7 +1394,7 @@ void Vm::Impl::BuildFastOps() {
         }
         continue;
       }
-    } else if (const auto* phj = std::get_if<ProbeHashJoinInstruction>(&ins); phj != nullptr) {
+    } else if (const auto* phj = InstructionAs<ProbeHashJoinInstruction>(&ins); phj != nullptr) {
       if (phj->hash_join.value() <= kMaxFastId && phj->first_key.value() <= kMaxFastId &&
           phj->key_count <= kMaxFastId) {
         const bool pure_hj = hash_join_configs_[phj->hash_join.value()].all_keys_builtin_collation;
@@ -1337,7 +1415,7 @@ void Vm::Impl::BuildFastOps() {
         real_field_cache.clear();
         continue;
       }
-    } else if (const auto* nhj = std::get_if<NextHashJoinInstruction>(&ins); nhj != nullptr) {
+    } else if (const auto* nhj = InstructionAs<NextHashJoinInstruction>(&ins); nhj != nullptr) {
       if (nhj->hash_join.value() <= kMaxFastId) {
         const bool pure_hj = hash_join_configs_[nhj->hash_join.value()].all_keys_builtin_collation;
         ++pending_steps;
@@ -1355,13 +1433,14 @@ void Vm::Impl::BuildFastOps() {
         real_field_cache.clear();
         continue;
       }
-    } else if (const auto* rhj = std::get_if<ReadHashJoinFieldInstruction>(&ins); rhj != nullptr) {
+    } else if (const auto* rhj = InstructionAs<ReadHashJoinFieldInstruction>(&ins);
+               rhj != nullptr) {
       if (rhj->hash_join.value() <= kMaxFastId && rhj->field <= kMaxFastId &&
           rhj->output.value() <= kMaxFastId) {
         std::uint8_t flags = 0U;
         bool fused_real = false;
-        if (pc + 1U < n && is_leader[pc + 1U] == 0U) {
-          if (const auto* real_aff_ins = std::get_if<RealAffinityInstruction>(&insns[pc + 1U]);
+        if (pc + 1U < n && insn_info[pc + 1U].is_leader == 0U) {
+          if (const auto* real_aff_ins = InstructionAs<RealAffinityInstruction>(&insns[pc + 1U]);
               real_aff_ins != nullptr && real_aff_ins->input == rhj->output &&
               real_aff_ins->output == rhj->output) {
             flags |= kFastOpFlagReadFieldRealAffinity;
@@ -1388,7 +1467,7 @@ void Vm::Impl::BuildFastOps() {
         }
         continue;
       }
-    } else if (const auto* nl = std::get_if<NullHashJoinInstruction>(&ins); nl != nullptr) {
+    } else if (const auto* nl = InstructionAs<NullHashJoinInstruction>(&ins); nl != nullptr) {
       if (nl->hash_join.value() <= kMaxFastId) {
         fast_ops_.ops.push_back(FastOp{
             .op = FastOpCode::NullHashJoin,
@@ -1405,7 +1484,7 @@ void Vm::Impl::BuildFastOps() {
         }
         continue;
       }
-    } else if (const auto* row = std::get_if<ResultRowInstruction>(&ins); row != nullptr) {
+    } else if (const auto* row = InstructionAs<ResultRowInstruction>(&ins); row != nullptr) {
       if (row->count <= kMaxFastId) {
         ++pending_steps;
         fast_ops_.ops.push_back(FastOp{
@@ -1422,7 +1501,7 @@ void Vm::Impl::BuildFastOps() {
         real_field_cache.clear();
         continue;
       }
-    } else if (std::holds_alternative<HaltInstruction>(ins)) {
+    } else if (IsInstruction<HaltInstruction>(ins)) {
       ++pending_steps;
       fast_ops_.ops.push_back(FastOp{
           .op = FastOpCode::Halt,
@@ -1519,15 +1598,15 @@ void Vm::Impl::BuildFastOps() {
   // ephemeral borrowing (kFlagEphemeralBorrow) directly into the pinned cursor leaf page.
   const std::size_t nf = fast_ops_.ops.size();
   if (nf > 0U && nregs > 0U) {
-    std::vector<std::uint8_t> fast_leaders(nf, 0U);
-    fast_leaders[0] = 1U;
+    SmallBuffer<FastInsnPass2, 256U> fast_insn(nf, FastInsnPass2{});
+    fast_insn[0].is_leader = 1U;
     // Propagate all original basic-block leaders (including jump targets of FallbackOrig
     // instructions such as SeekRowId, SeekIndex, Once, Previous, Rewind, CheckIndexRange, etc.).
     for (std::size_t orig_pc = 0U; orig_pc < n; ++orig_pc) {
-      if (is_leader[orig_pc] != 0U) {
+      if (insn_info[orig_pc].is_leader != 0U) {
         const std::uint32_t target_fpc = fast_ops_.orig_to_fast_pc[orig_pc];
         if (target_fpc < nf) {
-          fast_leaders[target_fpc] = 1U;
+          fast_insn[target_fpc].is_leader = 1U;
         }
       }
     }
@@ -1553,28 +1632,28 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::ProbeHashJoin:
         case FastOpCode::NextHashJoin:
           if (fop.d < nf) {
-            fast_leaders[fop.d] = 1U;
+            fast_insn[fop.d].is_leader = 1U;
           }
           if (static_cast<std::size_t>(fpc) + 1U < nf) {
-            fast_leaders[fpc + 1U] = 1U;
+            fast_insn[fpc + 1U].is_leader = 1U;
           }
           break;
         case FastOpCode::CheckHashJoin:
           if (fop.b < nf) {
-            fast_leaders[fop.b] = 1U;
+            fast_insn[fop.b].is_leader = 1U;
           }
           if (fop.d < nf) {
-            fast_leaders[fop.d] = 1U;
+            fast_insn[fop.d].is_leader = 1U;
           }
           if (static_cast<std::size_t>(fpc) + 1U < nf) {
-            fast_leaders[fpc + 1U] = 1U;
+            fast_insn[fpc + 1U].is_leader = 1U;
           }
           break;
         case FastOpCode::ResultRow:
         case FastOpCode::Halt:
         case FastOpCode::FallbackOrig:
           if (static_cast<std::size_t>(fpc) + 1U < nf) {
-            fast_leaders[fpc + 1U] = 1U;
+            fast_insn[fpc + 1U].is_leader = 1U;
           }
           break;
         default:
@@ -1582,11 +1661,10 @@ void Vm::Impl::BuildFastOps() {
       }
     }
 
-    std::vector<std::uint32_t> fast_epoch(nf, 0U);
     std::uint32_t cur_epoch = 0U;
     for (std::uint32_t fpc = 0U; fpc < nf; ++fpc) {
       const FastOp& fop = fast_ops_.ops[fpc];
-      if (fast_leaders[fpc] != 0U) {
+      if (fast_insn[fpc].is_leader != 0U) {
         ++cur_epoch;
       }
       bool barrier = false;
@@ -1623,7 +1701,7 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::JumpIfCmpGe:
         case FastOpCode::JumpIfCmpIs:
         case FastOpCode::JumpIfCmpIsNot: {
-          const auto& orig_cmp = std::get<CompareInstruction>(insns[fop.orig_pc]);
+          const auto& orig_cmp = InstructionGet<CompareInstruction>(insns[fop.orig_pc]);
           const std::uint32_t coll_idx = orig_cmp.collation.value();
           barrier = coll_idx >= resolved_collations_.size() ||
                     !IsBuiltinCollationPtr(resolved_collations_[coll_idx]);
@@ -1634,41 +1712,36 @@ void Vm::Impl::BuildFastOps() {
       }
       if (barrier) {
         ++cur_epoch;
-        fast_epoch[fpc] = cur_epoch;
+        fast_insn[fpc].epoch = cur_epoch;
         ++cur_epoch;
       } else {
-        fast_epoch[fpc] = cur_epoch;
+        fast_insn[fpc].epoch = cur_epoch;
       }
     }
 
-    constexpr std::uint32_t kMaxU32 = std::numeric_limits<std::uint32_t>::max();
-    std::vector<std::uint32_t> fast_write_count(nregs, 0U);
-    std::vector<std::uint32_t> fast_def_pc(nregs, kNoPc);
-    std::vector<std::uint32_t> fast_def_epoch(nregs, 0U);
-    std::vector<std::uint32_t> fast_read_count(nregs, 0U);
-    std::vector<std::uint32_t> fast_min_read_pc(nregs, kMaxU32);
-    std::vector<std::uint32_t> fast_min_read_epoch(nregs, kMaxU32);
-    std::vector<std::uint32_t> fast_max_read_epoch(nregs, 0U);
+    SmallBuffer<FastRegPass2, 64U> fast_reg(nregs, FastRegPass2{});
 
     const auto note_fast_write = [&](std::uint32_t r, std::uint32_t fpc) noexcept {
       if (r < nregs) {
-        ++fast_write_count[r];
-        fast_def_pc[r] = fpc;
-        fast_def_epoch[r] = fast_epoch[fpc];
+        FastRegPass2& entry = fast_reg[r];
+        ++entry.write_count;
+        entry.def_pc = fpc;
+        entry.def_epoch = fast_insn[fpc].epoch;
       }
     };
     const auto note_fast_read = [&](std::uint32_t r, std::uint32_t fpc) noexcept {
       if (r < nregs) {
-        ++fast_read_count[r];
-        if (fpc < fast_min_read_pc[r]) {
-          fast_min_read_pc[r] = fpc;
+        FastRegPass2& entry = fast_reg[r];
+        ++entry.read_count;
+        if (fpc < entry.min_read_pc) {
+          entry.min_read_pc = fpc;
         }
-        const std::uint32_t ep = fast_epoch[fpc];
-        if (ep < fast_min_read_epoch[r]) {
-          fast_min_read_epoch[r] = ep;
+        const std::uint32_t ep = fast_insn[fpc].epoch;
+        if (ep < entry.min_read_epoch) {
+          entry.min_read_epoch = ep;
         }
-        if (ep > fast_max_read_epoch[r]) {
-          fast_max_read_epoch[r] = ep;
+        if (ep > entry.max_read_epoch) {
+          entry.max_read_epoch = ep;
         }
       }
     };
@@ -1710,7 +1783,7 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::ApplyAffinity:
           note_fast_read(fop.a, fpc);
           if (fop.a < nregs) {
-            reg_info.disqualified_borrow[fop.a] = 1U;
+            reg_info[fop.a].disqualified_borrow = 1U;
           }
           note_fast_write(fop.c, fpc);
           break;
@@ -1755,7 +1828,7 @@ void Vm::Impl::BuildFastOps() {
             const std::uint32_t r = static_cast<std::uint32_t>(fop.b) + i;
             note_fast_read(r, fpc);
             if (r < nregs) {
-              reg_info.disqualified_borrow[r] = 1U;
+              reg_info[r].disqualified_borrow = 1U;
             }
           }
           break;
@@ -1764,7 +1837,7 @@ void Vm::Impl::BuildFastOps() {
             const std::uint32_t r = static_cast<std::uint32_t>(fop.b) + i;
             note_fast_read(r, fpc);
             if (fop.flags == 0U && r < nregs) {
-              reg_info.disqualified_borrow[r] = 1U;
+              reg_info[r].disqualified_borrow = 1U;
             }
           }
           break;
@@ -1774,7 +1847,7 @@ void Vm::Impl::BuildFastOps() {
             const std::uint32_t r = static_cast<std::uint32_t>(fop.b) + i;
             note_fast_read(r, fpc);
             if ((fop.flags & kFastOpFlagHashJoinPure) == 0U && r < nregs) {
-              reg_info.disqualified_borrow[r] = 1U;
+              reg_info[r].disqualified_borrow = 1U;
             }
           }
           break;
@@ -1787,7 +1860,7 @@ void Vm::Impl::BuildFastOps() {
             const std::uint32_t r = static_cast<std::uint32_t>(fop.a) + i;
             note_fast_read(r, fpc);
             if (r < nregs) {
-              reg_info.disqualified_borrow[r] = 1U;
+              reg_info[r].disqualified_borrow = 1U;
             }
           }
           break;
@@ -1801,24 +1874,28 @@ void Vm::Impl::BuildFastOps() {
     }
 
     const auto can_borrow_reg = [&](std::uint32_t r, std::uint32_t fpc) noexcept -> bool {
-      return r < nregs && reg_info.disqualified_borrow[r] == 0U && reg_info.write_count[r] == 1U &&
-             fast_write_count[r] == 1U && fast_def_pc[r] == fpc && fast_read_count[r] > 0U &&
-             fast_min_read_pc[r] > fpc && fast_min_read_epoch[r] == fast_epoch[fpc] &&
-             fast_max_read_epoch[r] == fast_epoch[fpc];
+      if (r >= nregs) {
+        return false;
+      }
+      const RegPass1& p1 = reg_info[r];
+      const FastRegPass2& p2 = fast_reg[r];
+      const std::uint32_t ep = fast_insn[fpc].epoch;
+      return p1.disqualified_borrow == 0U && p1.write_count == 1U && p2.write_count == 1U &&
+             p2.def_pc == fpc && p2.read_count > 0U && p2.min_read_pc > fpc &&
+             p2.min_read_epoch == ep && p2.max_read_epoch == ep;
     };
 
-    std::vector<std::uint8_t> is_ephemeral_reg(nregs, 0U);
     for (std::uint32_t fpc = 0U; fpc < nf; ++fpc) {
       FastOp& fop = fast_ops_.ops[fpc];
       if (fop.op == FastOpCode::ReadField) {
         if ((fop.flags & kFastOpFlagReadFieldRecord) != 0U && can_borrow_reg(fop.c, fpc)) {
           fop.flags |= kFastOpFlagReadFieldBorrow;
-          is_ephemeral_reg[fop.c] = 1U;
+          fast_reg[fop.c].is_ephemeral = 1U;
         }
       } else if (fop.op == FastOpCode::ReadHashJoinField) {
         if (can_borrow_reg(fop.c, fpc)) {
           fop.flags |= kFastOpFlagReadFieldBorrow;
-          is_ephemeral_reg[fop.c] = 1U;
+          fast_reg[fop.c].is_ephemeral = 1U;
         }
       } else if (fop.op == FastOpCode::CallScalar) {
         const auto bkind = static_cast<BuiltinScalarKind>(fop.flags & 0x7FU);
@@ -1826,14 +1903,15 @@ void Vm::Impl::BuildFastOps() {
             (fop.c < fop.a || fop.c >= static_cast<std::uint32_t>(fop.a) + fop.b) &&
             can_borrow_reg(fop.c, fpc)) {
           const std::uint32_t src = fop.a;
-          const bool src_immutable_after = src < nregs && reg_info.write_count[src] <= 1U &&
-                                           fast_write_count[src] <= 1U &&
-                                           (fast_write_count[src] == 0U || fast_def_pc[src] < fpc);
-          const bool src_alive_in_epoch = src < nregs && (is_ephemeral_reg[src] == 0U ||
-                                                          fast_def_epoch[src] == fast_epoch[fpc]);
+          const bool src_immutable_after =
+              src < nregs && reg_info[src].write_count <= 1U && fast_reg[src].write_count <= 1U &&
+              (fast_reg[src].write_count == 0U || fast_reg[src].def_pc < fpc);
+          const bool src_alive_in_epoch =
+              src < nregs &&
+              (fast_reg[src].is_ephemeral == 0U || fast_reg[src].def_epoch == fast_insn[fpc].epoch);
           if (src_immutable_after && src_alive_in_epoch) {
             fop.flags |= kFastOpFlagCallScalarBorrow;
-            is_ephemeral_reg[fop.c] = 1U;
+            fast_reg[fop.c].is_ephemeral = 1U;
           }
         }
       }

@@ -2,11 +2,14 @@
 #define MODERN_SQLITE_SRC_BYTECODE_PROGRAM_INTERNAL_HPP_
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <exception>
 #include <limits>
 #include <ranges>
 #include <span>
@@ -712,11 +715,33 @@ class ProgramAnalyzer final {
   [[nodiscard]] ProgramResult<void> StepInstruction();
   [[nodiscard]] ProgramResult<void> VerifyCoroutineRegisterOwnership();
 
-  [[nodiscard]] bool ChargeAnalysisWork() noexcept;
-  [[nodiscard]] bool InvocationCandidate(std::size_t scope) const noexcept;
-  [[nodiscard]] bool IsEntryConstant(std::size_t instruction) const noexcept;
-  [[nodiscard]] std::span<std::uint64_t> StateAt(std::size_t instruction) noexcept;
-  [[nodiscard]] std::span<const std::uint64_t> ConstStateAt(std::size_t instruction) const noexcept;
+  [[nodiscard]] bool ChargeAnalysisWork() noexcept {
+    if (processed_edge_words >= limits.maximum_analysis_edge_words) {
+      return false;
+    }
+    ++processed_edge_words;
+    return true;
+  }
+  [[nodiscard]] bool InvocationCandidate(std::size_t scope) const noexcept {
+    return scope < input.subroutines.size() && !invocation_candidates.empty() &&
+           BitIsSet(invocation_candidates, scope);
+  }
+  [[nodiscard]] bool IsEntryConstant(std::size_t instruction) const noexcept {
+    return instruction >= entry_constants_begin && instruction < entry_constants_end;
+  }
+  [[nodiscard]] std::span<std::uint64_t> StateAt(std::size_t instruction) noexcept {
+    if (state_words == 0) {
+      return {};
+    }
+    return states.subspan(instruction * state_words, state_words);
+  }
+  [[nodiscard]] std::span<const std::uint64_t> ConstStateAt(
+      std::size_t instruction) const noexcept {
+    if (state_words == 0) {
+      return {};
+    }
+    return states.subspan(instruction * state_words, state_words);
+  }
   [[nodiscard]] ProgramResult<void> MergeState(std::size_t target,
                                                std::span<const std::uint64_t> incoming,
                                                bool from_fallthrough = false,
@@ -824,17 +849,26 @@ class ProgramAnalyzer final {
   std::size_t next_scope = 0;
   std::size_t instruction_index = 0;
 
+  static constexpr std::size_t kInlineStorageWords = 1024U;
+  static constexpr std::size_t kInlineWorklistSize = 256U;
+
   std::vector<std::optional<CursorId>> relation_borrowers;
   SubroutineAnalysis subroutines;
   std::vector<std::uint64_t> invocation_candidates;
-  std::vector<std::uint64_t> entry_initializers;
   std::optional<std::size_t> entry_reentry;
-  std::vector<std::uint64_t> states;
-  std::vector<std::uint64_t> reachable;
-  std::vector<std::uint64_t> queued;
-  std::vector<std::uint32_t> worklist;
-  std::vector<std::uint64_t> scratch;
+  // Intentionally uninitialized: DiscoverEntryConstants zero-fills only total_flat_words.
+  std::array<std::uint64_t, kInlineStorageWords> inline_storage_;
+  std::vector<std::uint64_t> heap_storage_;
+  std::array<std::uint32_t, kInlineWorklistSize> inline_worklist_;
+  std::vector<std::uint32_t> heap_worklist_;
+  std::span<std::uint64_t> entry_initializers;
+  std::span<std::uint64_t> states;
+  std::span<std::uint64_t> reachable;
+  std::span<std::uint64_t> queued;
+  std::span<std::uint64_t> scratch;
   std::span<std::uint64_t> state;
+  std::span<std::uint32_t> worklist;
+  std::size_t worklist_size = 0;
 };
 
 }  // namespace modern_sqlite::bytecode_detail

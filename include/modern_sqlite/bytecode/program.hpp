@@ -4,11 +4,13 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <expected>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -1409,7 +1411,143 @@ enum class InstructionKind : std::uint8_t {
   CloseHashJoin,
 };
 
-[[nodiscard]] InstructionKind InstructionKindOf(const Instruction& instruction) noexcept;
+[[nodiscard]] inline constexpr InstructionKind InstructionKindOf(
+    const Instruction& instruction) noexcept {
+  return static_cast<InstructionKind>(instruction.index());
+}
+
+// Compile-time alternative index for Instruction (133 alternatives). Using index-based
+// std::get_if<I> / std::get<I> avoids libstdc++'s runtime linear pack-scan fallback when
+// std::variant has >~64 alternatives under Clang.
+template <typename T>
+inline constexpr std::size_t kInstructionIndex =
+    []<std::size_t... Is>(std::index_sequence<Is...>) constexpr noexcept {
+      std::size_t found = sizeof...(Is);
+      static_cast<void>(
+          ((std::is_same_v<T, std::variant_alternative_t<Is, Instruction>> ? (found = Is, true)
+                                                                           : false) ||
+           ...));
+      return found;
+    }(std::make_index_sequence<std::variant_size_v<Instruction>>{});
+
+template <typename T>
+[[nodiscard]] constexpr bool IsInstruction(const Instruction& instruction) noexcept {
+  static_assert(kInstructionIndex<T> < std::variant_size_v<Instruction>);
+  return instruction.index() == kInstructionIndex<T>;
+}
+
+template <typename T>
+[[nodiscard]] constexpr const T* InstructionAs(const Instruction* instruction) noexcept {
+  static_assert(kInstructionIndex<T> < std::variant_size_v<Instruction>);
+  return std::get_if<kInstructionIndex<T>>(instruction);
+}
+
+template <typename T>
+[[nodiscard]] constexpr T* InstructionAs(Instruction* instruction) noexcept {
+  static_assert(kInstructionIndex<T> < std::variant_size_v<Instruction>);
+  return std::get_if<kInstructionIndex<T>>(instruction);
+}
+
+template <typename T>
+[[nodiscard]] constexpr const T& InstructionGet(const Instruction& instruction) {
+  static_assert(kInstructionIndex<T> < std::variant_size_v<Instruction>);
+  return std::get<kInstructionIndex<T>>(instruction);
+}
+
+template <typename T>
+[[nodiscard]] constexpr T& InstructionGet(Instruction& instruction) {
+  static_assert(kInstructionIndex<T> < std::variant_size_v<Instruction>);
+  return std::get<kInstructionIndex<T>>(instruction);
+}
+
+namespace bytecode_dispatch_detail {
+
+template <std::size_t Base, typename Fn>
+[[nodiscard]] inline decltype(auto) DispatchChunk(const Instruction& ins, std::size_t idx,
+                                                  Fn&& fn) {
+  using R = std::invoke_result_t<Fn&, const std::variant_alternative_t<0, Instruction>&>;
+  constexpr std::size_t kSize = std::variant_size_v<Instruction>;
+  auto call = [&]<std::size_t I>() -> R {
+    if constexpr (I < kSize) {
+      const auto* ptr = std::get_if<I>(&ins);
+      if (ptr == nullptr) {
+        std::terminate();
+      }
+      return fn(*ptr);
+    } else {
+      std::terminate();
+    }
+  };
+  switch (idx - Base) {
+    case 0:
+      return call.template operator()<Base + 0>();
+    case 1:
+      return call.template operator()<Base + 1>();
+    case 2:
+      return call.template operator()<Base + 2>();
+    case 3:
+      return call.template operator()<Base + 3>();
+    case 4:
+      return call.template operator()<Base + 4>();
+    case 5:
+      return call.template operator()<Base + 5>();
+    case 6:
+      return call.template operator()<Base + 6>();
+    case 7:
+      return call.template operator()<Base + 7>();
+    case 8:
+      return call.template operator()<Base + 8>();
+    case 9:
+      return call.template operator()<Base + 9>();
+    case 10:
+      return call.template operator()<Base + 10>();
+    case 11:
+      return call.template operator()<Base + 11>();
+    case 12:
+      return call.template operator()<Base + 12>();
+    case 13:
+      return call.template operator()<Base + 13>();
+    case 14:
+      return call.template operator()<Base + 14>();
+    case 15:
+      return call.template operator()<Base + 15>();
+    default:
+      std::terminate();
+  }
+}
+
+}  // namespace bytecode_dispatch_detail
+
+// Fast index-switched visitor for Instruction that avoids libstdc++'s 133-entry
+// std::visit vtable indirect call table.
+template <typename Fn>
+[[nodiscard]] inline decltype(auto) DispatchInstruction(const Instruction& ins, Fn&& fn) {
+  static_assert(std::variant_size_v<Instruction> <= 144U,
+                "extend DispatchInstruction chunks when adding instructions past 144");
+  const std::size_t idx = ins.index();
+  switch (idx >> 4U) {
+    case 0:
+      return bytecode_dispatch_detail::DispatchChunk<0>(ins, idx, std::forward<Fn>(fn));
+    case 1:
+      return bytecode_dispatch_detail::DispatchChunk<16>(ins, idx, std::forward<Fn>(fn));
+    case 2:
+      return bytecode_dispatch_detail::DispatchChunk<32>(ins, idx, std::forward<Fn>(fn));
+    case 3:
+      return bytecode_dispatch_detail::DispatchChunk<48>(ins, idx, std::forward<Fn>(fn));
+    case 4:
+      return bytecode_dispatch_detail::DispatchChunk<64>(ins, idx, std::forward<Fn>(fn));
+    case 5:
+      return bytecode_dispatch_detail::DispatchChunk<80>(ins, idx, std::forward<Fn>(fn));
+    case 6:
+      return bytecode_dispatch_detail::DispatchChunk<96>(ins, idx, std::forward<Fn>(fn));
+    case 7:
+      return bytecode_dispatch_detail::DispatchChunk<112>(ins, idx, std::forward<Fn>(fn));
+    case 8:
+      return bytecode_dispatch_detail::DispatchChunk<128>(ins, idx, std::forward<Fn>(fn));
+    default:
+      std::terminate();
+  }
+}
 [[nodiscard]] std::string_view InstructionKindName(InstructionKind kind) noexcept;
 
 struct ProgramInput {
@@ -1812,6 +1950,11 @@ class Label final {
   std::uint32_t index_;
 };
 
+struct EmissionCapacityHint {
+  std::size_t instructions = 0;
+  std::size_t labels = 0;
+};
+
 class ProgramBuilder final {
  public:
   ProgramBuilder(const ProgramBuilder&) = delete;
@@ -1858,6 +2001,7 @@ class ProgramBuilder final {
   [[nodiscard]] ProgramResult<void> RequireDatabaseSnapshot();
   [[nodiscard]] ProgramResult<void> ReserveInstructionCapacity(std::size_t count);
   [[nodiscard]] ProgramResult<void> ReserveLabelCapacity(std::size_t count);
+  void HintEmissionCapacity(EmissionCapacityHint hint);
 
   [[nodiscard]] ProgramResult<Label> CreateLabel();
   [[nodiscard]] ProgramResult<void> BindLabel(Label label);
@@ -1958,198 +2102,10 @@ class ProgramBuilder final {
       std::vector<ResultColumnMetadata> result_columns) &&;
 
  private:
-  struct PendingRewind {
-    CursorId cursor;
-    Label target;
-  };
-  struct PendingFilterVirtualCursor {
-    CursorId cursor;
-    std::int32_t idx_num = 0;
-    SymbolId idx_str;
-    bool has_idx_str = false;
-    RegisterId first_argument;
-    std::uint16_t argument_count = 0;
-    Label target;
-  };
-  struct PendingNext {
-    CursorId cursor;
-    Label target;
-  };
-  struct PendingLast {
-    CursorId cursor;
-    Label target;
-  };
-  struct PendingPrevious {
-    CursorId cursor;
-    Label target;
-  };
-  struct PendingRewindRowIdList {
-    RegisterId output;
-    Label target;
-  };
-  struct PendingNextRowIdList {
-    RegisterId output;
-    Label target;
-  };
-  struct PendingRewindSorter {
-    SorterId sorter;
-    Label target;
-  };
-  struct PendingNextSorter {
-    SorterId sorter;
-    Label target;
-  };
-  struct PendingCheckTopN {
-    TopNId top_n;
-    RegisterId first_key;
-    std::uint32_t key_count;
-    Label target;
-  };
-  struct PendingRewindTopN {
-    TopNId top_n;
-    Label target;
-  };
-  struct PendingNextTopN {
-    TopNId top_n;
-    Label target;
-  };
-  struct PendingRewindHashGroup {
-    HashGroupId hash_group;
-    Label target;
-  };
-  struct PendingNextHashGroup {
-    HashGroupId hash_group;
-    Label target;
-  };
-  struct PendingCheckHashJoin {
-    HashJoinId hash_join;
-    Label ready_target;
-    Label empty_target;
-  };
-  struct PendingProbeHashJoin {
-    HashJoinId hash_join;
-    RegisterId first_key;
-    std::uint32_t key_count;
-    Label missing_target;
-  };
-  struct PendingNextHashJoin {
-    HashJoinId hash_join;
-    Label next_target;
-  };
-  struct PendingInsertRelation {
-    RelationId relation;
-    RegisterId first_value;
-    std::uint32_t value_count;
-    RelationInsertMode mode;
-    Label target;
-  };
-  struct PendingContainsRelation {
-    RelationId relation;
-    RegisterId first_key;
-    std::uint32_t key_count;
-    Label target;
-  };
-  struct PendingRewindRelation {
-    RelationId relation;
-    Label target;
-  };
-  struct PendingNextRelation {
-    RelationId relation;
-    Label target;
-  };
-  struct PendingPopRelation {
-    RelationId relation;
-    RegisterId first_output;
-    std::uint32_t output_count;
-    Label target;
-  };
-  struct PendingCheckRelationLookup {
-    RelationId relation;
-    Label ready_target;
-    Label empty_target;
-  };
-  struct PendingCheckRelationMembership {
-    RelationId relation;
-    Label ready_target;
-  };
-  struct PendingProbeRelationMembership {
-    RelationId relation;
-    RegisterId key;
-    Label found_target;
-    Label missing_target;
-    Label null_target;
-  };
-  struct PendingSeekRelationPrefix {
-    CursorId cursor;
-    RegisterId first_key;
-    std::uint32_t key_count;
-    Label target;
-  };
-  struct PendingNextRelationPrefix {
-    CursorId cursor;
-    RegisterId first_key;
-    std::uint32_t key_count;
-    Label target;
-  };
-  struct PendingSeekRowId {
-    CursorId cursor;
-    RegisterId key;
-    Label target;
-    RowIdSeekMode mode;
-  };
-  struct PendingSeekIndex {
-    CursorId cursor;
-    RegisterId first_key;
-    std::uint32_t key_count;
-    Label target;
-    IndexSeekMode mode;
-  };
-  struct PendingCheckIndexRange {
-    CursorId cursor;
-    RegisterId first_key;
-    std::uint32_t key_count;
-    Label target;
-    IndexRangeEndMode mode;
-  };
-  struct PendingDeleteCurrentTable {
-    CursorId cursor;
-    Label target;
-  };
-  struct PendingCheckRowIdExists {
-    WriteCursorId cursor;
-    RegisterId rowid;
-    std::optional<RegisterId> ignored_rowid{};
-    Label target;
-  };
-  struct PendingFindUniqueIndexConflict {
-    WriteCursorId cursor;
-    RegisterId first_key;
-    std::optional<RegisterId> ignored_rowid{};
-    RegisterId conflict_rowid_output;
-    Label target;
-  };
-  struct PendingJump {
-    Label target;
-  };
-  struct PendingJumpIf {
-    RegisterId input;
-    JumpCondition condition;
-    Label target;
-  };
-  struct PendingOnce {
-    OnceId site;
-    Label target;
-  };
   struct PendingSubroutine {
     Label entry;
     Label last;
     SubroutineKind kind;
-  };
-
-  struct PendingResumeCoroutine {
-    CoroutineId coroutine;
-    Label target;
-    std::optional<RegisterId> first_destination{};
   };
 
   struct PendingCoroutine {
@@ -2160,31 +2116,33 @@ class ProgramBuilder final {
     CoroutineKind kind;
   };
 
-  using PendingInstruction = std::variant<
-      Instruction, PendingRewind, PendingFilterVirtualCursor, PendingNext, PendingLast,
-      PendingPrevious, PendingRewindRowIdList, PendingNextRowIdList, PendingRewindSorter,
-      PendingNextSorter, PendingCheckTopN, PendingRewindTopN, PendingNextTopN,
-      PendingRewindHashGroup, PendingNextHashGroup, PendingCheckHashJoin, PendingProbeHashJoin,
-      PendingNextHashJoin, PendingInsertRelation, PendingContainsRelation, PendingRewindRelation,
-      PendingNextRelation, PendingPopRelation, PendingSeekRowId, PendingSeekIndex,
-      PendingCheckIndexRange, PendingDeleteCurrentTable, PendingCheckRowIdExists,
-      PendingFindUniqueIndexConflict, PendingJump, PendingJumpIf, PendingCheckRelationLookup,
-      PendingSeekRelationPrefix, PendingNextRelationPrefix, PendingResumeCoroutine,
-      PendingCheckRelationMembership, PendingProbeRelationMembership, PendingOnce>;
+  struct LabelPatch {
+    std::uint32_t instruction_index = 0;
+    std::uint32_t label_index = 0;
+    std::uint8_t slot = 0;
+  };
 
   ProgramBuilder(std::uint64_t owner, SchemaVersionRequirement schema_version,
                  ProgramResourceCounts resources, ProgramLimits limits) noexcept;
 
   [[nodiscard]] ProgramResult<void> CheckLabel(Label label) const noexcept;
   [[nodiscard]] ProgramResult<void> CheckUsable() const noexcept;
-  [[nodiscard]] ProgramResult<InstructionAddress> AppendPending(PendingInstruction instruction);
+  [[nodiscard]] ProgramResult<InstructionAddress> AppendInstruction(Instruction instruction);
+  [[nodiscard]] ProgramResult<InstructionAddress> AppendPatched(Instruction instruction,
+                                                                Label target);
+  [[nodiscard]] ProgramResult<InstructionAddress> AppendPatched2(Instruction instruction,
+                                                                 Label target0, Label target1);
+  [[nodiscard]] ProgramResult<InstructionAddress> AppendPatched3(Instruction instruction,
+                                                                 Label target0, Label target1,
+                                                                 Label target2);
   [[nodiscard]] ProgramResult<void> ReserveOwnedBytes(std::size_t bytes) noexcept;
 
   std::uint64_t owner_;
   ProgramLimits limits_;
   std::size_t owned_bytes_ = 0;
+  bool reserved_instruction_capacity_ = false;
   ProgramInput input_;
-  std::vector<PendingInstruction> pending_;
+  std::vector<LabelPatch> label_patches_;
   std::vector<std::size_t> label_addresses_;
   std::vector<PendingSubroutine> subroutine_regions_;
   std::vector<PendingCoroutine> coroutine_regions_;

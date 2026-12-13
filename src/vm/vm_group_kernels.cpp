@@ -146,7 +146,7 @@ struct CachedTableLeaf {
   std::uint8_t seen_count = 0U;
 
   while (pos < limit && seen_count < agg_count) {
-    if (const auto* rf = std::get_if<ReadFieldInstruction>(&insns[pos]);
+    if (const auto* rf = InstructionAs<ReadFieldInstruction>(&insns[pos]);
         rf != nullptr && !rf->missing_value_affinity.has_value()) {
       const bool from_index = (rf->cursor == idx_cursor);
       const bool from_table = has_tbl && (rf->cursor == tbl_cursor);
@@ -178,7 +178,7 @@ struct CachedTableLeaf {
       ++pos;
       continue;
     }
-    if (const auto* ra = std::get_if<RealAffinityInstruction>(&insns[pos]);
+    if (const auto* ra = InstructionAs<RealAffinityInstruction>(&insns[pos]);
         ra != nullptr && ra->input == ra->output) {
       bool matched = false;
       for (std::uint8_t i = read_count; i > 0U; --i) {
@@ -194,7 +194,7 @@ struct CachedTableLeaf {
       ++pos;
       continue;
     }
-    if (const auto* sa = std::get_if<StepAggregateInstruction>(&insns[pos]); sa != nullptr) {
+    if (const auto* sa = InstructionAs<StepAggregateInstruction>(&insns[pos]); sa != nullptr) {
       const std::uint32_t aidx = sa->aggregate.value();
       if (aidx >= agg_count || seen[aidx] || sa->effect_output.has_value()) {
         return false;
@@ -243,7 +243,7 @@ struct CachedTableLeaf {
   if (start + 4U >= insns.size()) {
     return false;
   }
-  const auto* jf = std::get_if<JumpIfInstruction>(&insns[start]);
+  const auto* jf = InstructionAs<JumpIfInstruction>(&insns[start]);
   if (jf == nullptr || jf->condition != JumpCondition::IfFalse || jf->input != has_group_reg) {
     return false;
   }
@@ -253,7 +253,7 @@ struct CachedTableLeaf {
   }
   std::array<std::uint32_t, kMaxFastAggregates> fin_outs{};
   for (std::uint8_t i = 0U; i < agg_count; ++i) {
-    const auto* fin = std::get_if<FinalizeAggregateInstruction>(&insns[p + i]);
+    const auto* fin = InstructionAs<FinalizeAggregateInstruction>(&insns[p + i]);
     if (fin == nullptr || fin->aggregate.value() != i) {
       return false;
     }
@@ -261,7 +261,7 @@ struct CachedTableLeaf {
   }
   p += agg_count;
   for (std::uint8_t i = 0U; i < output_count; ++i) {
-    const auto* cp = std::get_if<CopyInstruction>(&insns[p + i]);
+    const auto* cp = InstructionAs<CopyInstruction>(&insns[p + i]);
     if (cp == nullptr || cp->output.value() != result_first.value() + i) {
       return false;
     }
@@ -272,21 +272,21 @@ struct CachedTableLeaf {
     }
   }
   p += output_count;
-  const auto* rr = std::get_if<ResultRowInstruction>(&insns[p]);
+  const auto* rr = InstructionAs<ResultRowInstruction>(&insns[p]);
   if (rr == nullptr || rr->first != result_first || rr->count != output_count) {
     return false;
   }
   ++p;
   for (std::uint8_t i = 0U; i < agg_count; ++i) {
-    const auto* cls = std::get_if<CloseAggregateInstruction>(&insns[p + i]);
+    const auto* cls = InstructionAs<CloseAggregateInstruction>(&insns[p + i]);
     if (cls == nullptr || cls->aggregate.value() != i) {
       return false;
     }
   }
   p += agg_count;
-  const auto* jmp = std::get_if<JumpInstruction>(&insns[p]);
+  const auto* jmp = InstructionAs<JumpInstruction>(&insns[p]);
   if (jmp == nullptr || jmp->target.value() >= insns.size() ||
-      !std::holds_alternative<HaltInstruction>(insns[jmp->target.value()])) {
+      !IsInstruction<HaltInstruction>(insns[jmp->target.value()])) {
     return false;
   }
   std::size_t ep = jf->target.value();
@@ -294,14 +294,14 @@ struct CachedTableLeaf {
     return false;
   }
   for (std::uint8_t i = 0U; i < agg_count; ++i) {
-    const auto* fin = std::get_if<FinalizeAggregateInstruction>(&insns[ep + i]);
+    const auto* fin = InstructionAs<FinalizeAggregateInstruction>(&insns[ep + i]);
     if (fin == nullptr || fin->aggregate.value() != i) {
       return false;
     }
   }
   ep += agg_count;
   for (std::uint8_t i = 0U; i < agg_count; ++i) {
-    const auto* cls = std::get_if<CloseAggregateInstruction>(&insns[ep + i]);
+    const auto* cls = InstructionAs<CloseAggregateInstruction>(&insns[ep + i]);
     if (cls == nullptr || cls->aggregate.value() != i) {
       return false;
     }
@@ -329,23 +329,22 @@ bool Vm::Impl::TryAnalyzePeekOrderedIndexGroupBy() noexcept {
   // Expect 3 initial LoadConstant instructions (has_group, prev_key, saved_key) followed by
   // agg_cnt OpenAggregate instructions.
   std::size_t pos = 0U;
-  while (pos < 4U && pos < insns.size() &&
-         std::holds_alternative<LoadConstantInstruction>(insns[pos])) {
+  while (pos < 4U && pos < insns.size() && IsInstruction<LoadConstantInstruction>(insns[pos])) {
     ++pos;
   }
   if (pos == 0U || pos + agg_cnt + 5U >= insns.size()) {
     return false;
   }
   for (std::size_t i = 0U; i < agg_cnt; ++i) {
-    const auto* oa = std::get_if<OpenAggregateInstruction>(&insns[pos + i]);
+    const auto* oa = InstructionAs<OpenAggregateInstruction>(&insns[pos + i]);
     if (oa == nullptr || oa->aggregate.value() != i) {
       return false;
     }
   }
   pos += agg_cnt;
 
-  const auto* open_idx = std::get_if<OpenReadCursorInstruction>(&insns[pos]);
-  const auto* rew = std::get_if<RewindInstruction>(&insns[pos + 1U]);
+  const auto* open_idx = InstructionAs<OpenReadCursorInstruction>(&insns[pos]);
+  const auto* rew = InstructionAs<RewindInstruction>(&insns[pos + 1U]);
   if (open_idx == nullptr || rew == nullptr || rew->cursor != open_idx->cursor) {
     return false;
   }
@@ -363,12 +362,12 @@ bool Vm::Impl::TryAnalyzePeekOrderedIndexGroupBy() noexcept {
   std::size_t loop_target_pc = pos;
 
   if (pos + 6U < insns.size()) {
-    const auto* rf_rid1 = std::get_if<ReadFieldInstruction>(&insns[pos]);
-    const auto* open_tbl = std::get_if<OpenReadCursorInstruction>(&insns[pos + 1U]);
-    const auto* seek_tbl1 = std::get_if<SeekTableRowIdInstruction>(&insns[pos + 2U]);
-    const auto* jmp_body = std::get_if<JumpInstruction>(&insns[pos + 3U]);
-    const auto* rf_rid2 = std::get_if<ReadFieldInstruction>(&insns[pos + 4U]);
-    const auto* seek_tbl2 = std::get_if<SeekTableRowIdInstruction>(&insns[pos + 5U]);
+    const auto* rf_rid1 = InstructionAs<ReadFieldInstruction>(&insns[pos]);
+    const auto* open_tbl = InstructionAs<OpenReadCursorInstruction>(&insns[pos + 1U]);
+    const auto* seek_tbl1 = InstructionAs<SeekTableRowIdInstruction>(&insns[pos + 2U]);
+    const auto* jmp_body = InstructionAs<JumpInstruction>(&insns[pos + 3U]);
+    const auto* rf_rid2 = InstructionAs<ReadFieldInstruction>(&insns[pos + 4U]);
+    const auto* seek_tbl2 = InstructionAs<SeekTableRowIdInstruction>(&insns[pos + 5U]);
     if (rf_rid1 != nullptr && open_tbl != nullptr && seek_tbl1 != nullptr &&
         seek_tbl1->without_rowid_pk_count == 0U && jmp_body != nullptr && rf_rid2 != nullptr &&
         seek_tbl2 != nullptr && seek_tbl2->without_rowid_pk_count == 0U &&
@@ -396,7 +395,7 @@ bool Vm::Impl::TryAnalyzePeekOrderedIndexGroupBy() noexcept {
   if (pos + 5U >= insns.size()) {
     return false;
   }
-  const auto* rf_key = std::get_if<ReadFieldInstruction>(&insns[pos]);
+  const auto* rf_key = InstructionAs<ReadFieldInstruction>(&insns[pos]);
   if (rf_key == nullptr || rf_key->missing_value_affinity.has_value()) {
     return false;
   }
@@ -422,9 +421,9 @@ bool Vm::Impl::TryAnalyzePeekOrderedIndexGroupBy() noexcept {
     return false;
   }
   const RegisterId cur_key_reg = rf_key->output;
-  const auto* jf_has = std::get_if<JumpIfInstruction>(&insns[pos + 1U]);
-  const auto* cmp_grp = std::get_if<CompareInstruction>(&insns[pos + 2U]);
-  const auto* jf_chg = std::get_if<JumpIfInstruction>(&insns[pos + 3U]);
+  const auto* jf_has = InstructionAs<JumpIfInstruction>(&insns[pos + 1U]);
+  const auto* cmp_grp = InstructionAs<CompareInstruction>(&insns[pos + 2U]);
+  const auto* jf_chg = InstructionAs<JumpIfInstruction>(&insns[pos + 3U]);
   if (jf_has == nullptr || cmp_grp == nullptr || jf_chg == nullptr ||
       jf_has->condition != JumpCondition::IfFalse || cmp_grp->comparison != SqlComparison::Is ||
       cmp_grp->affinity != TypeAffinity::None ||
@@ -451,7 +450,7 @@ bool Vm::Impl::TryAnalyzePeekOrderedIndexGroupBy() noexcept {
   if (sp + 1U != emit_pc) {
     return false;
   }
-  const auto* jmp_same = std::get_if<JumpInstruction>(&insns[sp]);
+  const auto* jmp_same = InstructionAs<JumpInstruction>(&insns[sp]);
   if (jmp_same == nullptr) {
     return false;
   }
@@ -459,7 +458,7 @@ bool Vm::Impl::TryAnalyzePeekOrderedIndexGroupBy() noexcept {
   if (next_pc <= first_pc || next_pc >= insns.size()) {
     return false;
   }
-  const auto* nxt = std::get_if<NextInstruction>(&insns[next_pc]);
+  const auto* nxt = InstructionAs<NextInstruction>(&insns[next_pc]);
   if (nxt == nullptr || nxt->cursor != open_idx->cursor ||
       nxt->next_target.value() != loop_target_pc) {
     return false;
@@ -472,7 +471,7 @@ bool Vm::Impl::TryAnalyzePeekOrderedIndexGroupBy() noexcept {
   }
   std::array<std::uint32_t, kMaxFastAggregates> fin_outs{};
   for (std::uint8_t i = 0U; i < agg_count_u8; ++i) {
-    const auto* fin = std::get_if<FinalizeAggregateInstruction>(&insns[ep + i]);
+    const auto* fin = InstructionAs<FinalizeAggregateInstruction>(&insns[ep + i]);
     if (fin == nullptr || fin->aggregate.value() != i) {
       return false;
     }
@@ -481,20 +480,20 @@ bool Vm::Impl::TryAnalyzePeekOrderedIndexGroupBy() noexcept {
   ep += agg_count_u8;
   const std::size_t copies_start = ep;
   ep += out_count_u8;
-  const auto* rr = std::get_if<ResultRowInstruction>(&insns[ep]);
+  const auto* rr = InstructionAs<ResultRowInstruction>(&insns[ep]);
   if (rr == nullptr || rr->count != out_count_u8) {
     return false;
   }
   const RegisterId result_first = rr->first;
   ++ep;
   for (std::uint8_t i = 0U; i < agg_count_u8; ++i) {
-    const auto* rst = std::get_if<ResetAggregateInstruction>(&insns[ep + i]);
+    const auto* rst = InstructionAs<ResetAggregateInstruction>(&insns[ep + i]);
     if (rst == nullptr || rst->aggregate.value() != i) {
       return false;
     }
   }
   ep += agg_count_u8;
-  const auto* cp_prev = std::get_if<CopyInstruction>(&insns[ep]);
+  const auto* cp_prev = InstructionAs<CopyInstruction>(&insns[ep]);
   if (cp_prev == nullptr || cp_prev->input != cur_key_reg || cp_prev->output != prev_key_reg) {
     return false;
   }
@@ -512,8 +511,8 @@ bool Vm::Impl::TryAnalyzePeekOrderedIndexGroupBy() noexcept {
   if (ep + 2U != first_pc) {
     return false;
   }
-  const auto* rf_save_emit = std::get_if<ReadFieldInstruction>(&insns[ep]);
-  const auto* jmp_emit = std::get_if<JumpInstruction>(&insns[ep + 1U]);
+  const auto* rf_save_emit = InstructionAs<ReadFieldInstruction>(&insns[ep]);
+  const auto* jmp_emit = InstructionAs<JumpInstruction>(&insns[ep + 1U]);
   if (rf_save_emit == nullptr || jmp_emit == nullptr || rf_save_emit->cursor != rf_key->cursor ||
       rf_save_emit->field != rf_key->field || rf_save_emit->missing_value_affinity.has_value() ||
       jmp_emit->target.value() != next_pc) {
@@ -524,7 +523,7 @@ bool Vm::Impl::TryAnalyzePeekOrderedIndexGroupBy() noexcept {
   // Map output copies now that saved_key_reg is known.
   std::array<PeekOrderedGroupOutputTerm, kMaxFastGroupOutputs> outputs{};
   for (std::uint8_t i = 0U; i < out_count_u8; ++i) {
-    const auto* cp = std::get_if<CopyInstruction>(&insns[copies_start + i]);
+    const auto* cp = InstructionAs<CopyInstruction>(&insns[copies_start + i]);
     if (cp == nullptr || cp->output.value() != result_first.value() + i) {
       return false;
     }
@@ -547,7 +546,7 @@ bool Vm::Impl::TryAnalyzePeekOrderedIndexGroupBy() noexcept {
 
   // Parse first-group branch [first_pc .. next_pc - 1].
   std::size_t fp = first_pc;
-  const auto* cp_first = std::get_if<CopyInstruction>(&insns[fp]);
+  const auto* cp_first = InstructionAs<CopyInstruction>(&insns[fp]);
   if (cp_first == nullptr || cp_first->input != cur_key_reg || cp_first->output != prev_key_reg) {
     return false;
   }
@@ -565,8 +564,8 @@ bool Vm::Impl::TryAnalyzePeekOrderedIndexGroupBy() noexcept {
   if (fp + 2U != next_pc) {
     return false;
   }
-  const auto* rf_save_first = std::get_if<ReadFieldInstruction>(&insns[fp]);
-  const auto* lc_one = std::get_if<LoadConstantInstruction>(&insns[fp + 1U]);
+  const auto* rf_save_first = InstructionAs<ReadFieldInstruction>(&insns[fp]);
+  const auto* lc_one = InstructionAs<LoadConstantInstruction>(&insns[fp + 1U]);
   if (rf_save_first == nullptr || lc_one == nullptr || rf_save_first->cursor != rf_key->cursor ||
       rf_save_first->field != rf_key->field || rf_save_first->output != saved_key_reg ||
       lc_one->output != has_group_reg ||
@@ -976,30 +975,29 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   // Prologue: initial LoadConstants, open_sorter 0, open_aggregate 0..A-1, open_read outer,
   // open_read inner_idx, open_read inner_tbl, rewind outer -> close_pc.
   std::size_t pos = 0U;
-  while (pos < 16U && pos < insns.size() &&
-         std::holds_alternative<LoadConstantInstruction>(insns[pos])) {
+  while (pos < 16U && pos < insns.size() && IsInstruction<LoadConstantInstruction>(insns[pos])) {
     ++pos;
   }
   if (pos + agg_cnt + 14U >= insns.size()) {
     return false;
   }
-  const auto* os = std::get_if<OpenSorterInstruction>(&insns[pos]);
+  const auto* os = InstructionAs<OpenSorterInstruction>(&insns[pos]);
   if (os == nullptr || os->sorter.value() != 0U) {
     return false;
   }
   ++pos;
   for (std::size_t i = 0U; i < agg_cnt; ++i) {
-    const auto* oa = std::get_if<OpenAggregateInstruction>(&insns[pos + i]);
+    const auto* oa = InstructionAs<OpenAggregateInstruction>(&insns[pos + i]);
     if (oa == nullptr || oa->aggregate.value() != i) {
       return false;
     }
   }
   pos += agg_cnt;
 
-  const auto* open_outer = std::get_if<OpenReadCursorInstruction>(&insns[pos]);
-  const auto* open_idx = std::get_if<OpenReadCursorInstruction>(&insns[pos + 1U]);
-  const auto* open_tbl = std::get_if<OpenReadCursorInstruction>(&insns[pos + 2U]);
-  const auto* rew_outer = std::get_if<RewindInstruction>(&insns[pos + 3U]);
+  const auto* open_outer = InstructionAs<OpenReadCursorInstruction>(&insns[pos]);
+  const auto* open_idx = InstructionAs<OpenReadCursorInstruction>(&insns[pos + 1U]);
+  const auto* open_tbl = InstructionAs<OpenReadCursorInstruction>(&insns[pos + 2U]);
+  const auto* rew_outer = InstructionAs<RewindInstruction>(&insns[pos + 3U]);
   if (open_outer == nullptr || open_idx == nullptr || open_tbl == nullptr || rew_outer == nullptr ||
       rew_outer->cursor != open_outer->cursor) {
     return false;
@@ -1024,11 +1022,11 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
 
   // Match outer key read (must be outer RowId -> strictly increasing & unique!).
   RegisterId outer_key_reg{0};
-  if (const auto* rr_ok = std::get_if<ReadRowIdInstruction>(&insns[pos]);
+  if (const auto* rr_ok = InstructionAs<ReadRowIdInstruction>(&insns[pos]);
       rr_ok != nullptr && rr_ok->cursor == outer_c) {
     outer_key_reg = rr_ok->output;
     ++pos;
-  } else if (const auto* rf_ok = std::get_if<ReadFieldInstruction>(&insns[pos]);
+  } else if (const auto* rf_ok = InstructionAs<ReadFieldInstruction>(&insns[pos]);
              rf_ok != nullptr && rf_ok->cursor == outer_c &&
              !rf_ok->missing_value_affinity.has_value() &&
              rf_ok->field.value() < outer_desc.fields.size() &&
@@ -1041,7 +1039,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
 
   std::optional<std::size_t> outer_next_pc_opt;
   if (pos < insns.size()) {
-    if (const auto* jn = std::get_if<JumpIfInstruction>(&insns[pos]);
+    if (const auto* jn = InstructionAs<JumpIfInstruction>(&insns[pos]);
         jn != nullptr && jn->condition == JumpCondition::IfNull && jn->input == outer_key_reg) {
       outer_next_pc_opt = jn->target.value();
       ++pos;
@@ -1049,14 +1047,14 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   }
   RegisterId seek_key_reg = outer_key_reg;
   if (pos < insns.size()) {
-    if (const auto* cp = std::get_if<CopyInstruction>(&insns[pos]);
+    if (const auto* cp = InstructionAs<CopyInstruction>(&insns[pos]);
         cp != nullptr && cp->input == seek_key_reg) {
       seek_key_reg = cp->output;
       ++pos;
     }
   }
   if (pos < insns.size()) {
-    if (const auto* aff = std::get_if<ApplyAffinityInstruction>(&insns[pos]);
+    if (const auto* aff = InstructionAs<ApplyAffinityInstruction>(&insns[pos]);
         aff != nullptr && aff->input == seek_key_reg && aff->output == seek_key_reg) {
       if (!IsIntPreservingAffinity(aff->affinity)) {
         return false;
@@ -1067,11 +1065,11 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   if (pos + 6U >= insns.size()) {
     return false;
   }
-  const auto* seek_idx = std::get_if<SeekIndexInstruction>(&insns[pos]);
+  const auto* seek_idx = InstructionAs<SeekIndexInstruction>(&insns[pos]);
   const std::size_t inner_loop_pc = pos + 1U;
-  const auto* chk_idx = std::get_if<CheckIndexRangeInstruction>(&insns[inner_loop_pc]);
-  const auto* rf_rid = std::get_if<ReadFieldInstruction>(&insns[inner_loop_pc + 1U]);
-  const auto* seek_tbl = std::get_if<SeekTableRowIdInstruction>(&insns[inner_loop_pc + 2U]);
+  const auto* chk_idx = InstructionAs<CheckIndexRangeInstruction>(&insns[inner_loop_pc]);
+  const auto* rf_rid = InstructionAs<ReadFieldInstruction>(&insns[inner_loop_pc + 1U]);
+  const auto* seek_tbl = InstructionAs<SeekTableRowIdInstruction>(&insns[inner_loop_pc + 2U]);
   if (seek_idx == nullptr || chk_idx == nullptr || rf_rid == nullptr || seek_tbl == nullptr ||
       seek_idx->cursor != idx_c || seek_idx->mode != IndexSeekMode::GreaterOrEqual ||
       seek_idx->key_count != 1U || seek_idx->first_key != seek_key_reg ||
@@ -1095,7 +1093,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   if (outer_next_pc + 1U != close_pc || outer_next_pc >= insns.size()) {
     return false;
   }
-  const auto* nxt_outer = std::get_if<NextInstruction>(&insns[outer_next_pc]);
+  const auto* nxt_outer = InstructionAs<NextInstruction>(&insns[outer_next_pc]);
   if (nxt_outer == nullptr || nxt_outer->cursor != outer_c ||
       nxt_outer->next_target.value() != outer_loop_pc) {
     return false;
@@ -1117,7 +1115,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   // Track temporary register -> origin in a 64-entry table.
   std::array<SorterFieldOrigin, 64U> tmp_reg_origins{};
   while (bpos < outer_next_pc) {
-    if (const auto* is = std::get_if<InsertSorterInstruction>(&insns[bpos]); is != nullptr) {
+    if (const auto* is = InstructionAs<InsertSorterInstruction>(&insns[bpos]); is != nullptr) {
       if (is->sorter.value() != 0U || is->value_count == 0U ||
           is->value_count > kMaxJoinSorterFields ||
           is->first_value.value() + is->value_count > tmp_reg_origins.size()) {
@@ -1128,7 +1126,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
       ins_sorter_pc = bpos;
       break;
     }
-    if (const auto* rf = std::get_if<ReadFieldInstruction>(&insns[bpos]);
+    if (const auto* rf = InstructionAs<ReadFieldInstruction>(&insns[bpos]);
         rf != nullptr && !rf->missing_value_affinity.has_value() &&
         rf->output.value() < tmp_reg_origins.size()) {
       const bool from_outer = (rf->cursor == outer_c);
@@ -1161,7 +1159,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
       ++bpos;
       continue;
     }
-    if (const auto* rr_in = std::get_if<ReadRowIdInstruction>(&insns[bpos]);
+    if (const auto* rr_in = InstructionAs<ReadRowIdInstruction>(&insns[bpos]);
         rr_in != nullptr && rr_in->output.value() < tmp_reg_origins.size() &&
         (rr_in->cursor == outer_c || rr_in->cursor == tbl_c)) {
       tmp_reg_origins[rr_in->output.value()] = SorterFieldOrigin{
@@ -1173,7 +1171,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
       ++bpos;
       continue;
     }
-    if (const auto* ra = std::get_if<RealAffinityInstruction>(&insns[bpos]);
+    if (const auto* ra = InstructionAs<RealAffinityInstruction>(&insns[bpos]);
         ra != nullptr && ra->input == ra->output && ra->input.value() < tmp_reg_origins.size() &&
         tmp_reg_origins[ra->input.value()].valid) {
       tmp_reg_origins[ra->input.value()].real_affinity = true;
@@ -1199,17 +1197,17 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   // Verify inner loop tail between ins_sorter_pc + 1 and outer_next_pc.
   std::optional<std::size_t> inner_next_pc;
   for (std::size_t k = ins_sorter_pc + 1U; k < outer_next_pc; ++k) {
-    if (const auto* nr = std::get_if<NullRowInstruction>(&insns[k]);
+    if (const auto* nr = InstructionAs<NullRowInstruction>(&insns[k]);
         nr != nullptr && !nr->enabled && (nr->cursor == idx_c || nr->cursor == tbl_c)) {
       continue;
     }
-    if (const auto* inxt = std::get_if<NextInstruction>(&insns[k]);
+    if (const auto* inxt = InstructionAs<NextInstruction>(&insns[k]);
         inxt != nullptr && inxt->cursor == idx_c && inxt->next_target.value() == inner_loop_pc &&
         !inner_next_pc.has_value()) {
       inner_next_pc = k;
       continue;
     }
-    if (const auto* jmp = std::get_if<JumpInstruction>(&insns[k]);
+    if (const auto* jmp = InstructionAs<JumpInstruction>(&insns[k]);
         jmp != nullptr && jmp->target.value() == outer_next_pc) {
       continue;
     }
@@ -1222,13 +1220,13 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
 
   // Skip cursor closes and locate rewind_sorter 0.
   std::size_t dpos = close_pc;
-  while (dpos < insns.size() && std::holds_alternative<CloseCursorInstruction>(insns[dpos])) {
+  while (dpos < insns.size() && IsInstruction<CloseCursorInstruction>(insns[dpos])) {
     ++dpos;
   }
   if (dpos >= insns.size()) {
     return false;
   }
-  const auto* rew_s = std::get_if<RewindSorterInstruction>(&insns[dpos]);
+  const auto* rew_s = InstructionAs<RewindSorterInstruction>(&insns[dpos]);
   if (rew_s == nullptr || rew_s->sorter.value() != 0U) {
     return false;
   }
@@ -1240,7 +1238,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   RegisterId cur_key_reg{0};
   bool saw_key_sf = false;
   while (dpos < insns.size()) {
-    const auto* rsf = std::get_if<ReadSorterFieldInstruction>(&insns[dpos]);
+    const auto* rsf = InstructionAs<ReadSorterFieldInstruction>(&insns[dpos]);
     if (rsf == nullptr) {
       break;
     }
@@ -1258,9 +1256,9 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   if (!saw_key_sf || dpos + 3U >= insns.size()) {
     return false;
   }
-  const auto* jf_has = std::get_if<JumpIfInstruction>(&insns[dpos]);
-  const auto* cmp_grp = std::get_if<CompareInstruction>(&insns[dpos + 1U]);
-  const auto* jf_chg = std::get_if<JumpIfInstruction>(&insns[dpos + 2U]);
+  const auto* jf_has = InstructionAs<JumpIfInstruction>(&insns[dpos]);
+  const auto* cmp_grp = InstructionAs<CompareInstruction>(&insns[dpos + 1U]);
+  const auto* jf_chg = InstructionAs<JumpIfInstruction>(&insns[dpos + 2U]);
   if (jf_has == nullptr || cmp_grp == nullptr || jf_chg == nullptr ||
       jf_has->condition != JumpCondition::IfFalse || cmp_grp->comparison != SqlComparison::Is ||
       cmp_grp->affinity != TypeAffinity::None ||
@@ -1284,14 +1282,14 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
     std::array<bool, kMaxFastAggregates> seen{};
     std::uint8_t seen_cnt = 0U;
     while (cur_p < limit && seen_cnt < agg_count_u8) {
-      if (const auto* cp = std::get_if<CopyInstruction>(&insns[cur_p]);
+      if (const auto* cp = InstructionAs<CopyInstruction>(&insns[cur_p]);
           cp != nullptr && cp->input.value() < local_sf.size() &&
           cp->output.value() < local_sf.size() && local_sf[cp->input.value()] >= 0) {
         local_sf[cp->output.value()] = local_sf[cp->input.value()];
         ++cur_p;
         continue;
       }
-      if (const auto* sa = std::get_if<StepAggregateInstruction>(&insns[cur_p]); sa != nullptr) {
+      if (const auto* sa = InstructionAs<StepAggregateInstruction>(&insns[cur_p]); sa != nullptr) {
         const std::uint32_t aidx = sa->aggregate.value();
         if (aidx >= agg_count_u8 || seen[aidx] || sa->effect_output.has_value()) {
           return false;
@@ -1334,7 +1332,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   if (!parse_sorter_agg_steps(sp, emit_pc, same_terms) || sp + 1U != emit_pc) {
     return false;
   }
-  const auto* jmp_same = std::get_if<JumpInstruction>(&insns[sp]);
+  const auto* jmp_same = InstructionAs<JumpInstruction>(&insns[sp]);
   if (jmp_same == nullptr) {
     return false;
   }
@@ -1342,7 +1340,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   if (next_sorter_pc <= first_pc || next_sorter_pc >= insns.size()) {
     return false;
   }
-  const auto* nxt_s = std::get_if<NextSorterInstruction>(&insns[next_sorter_pc]);
+  const auto* nxt_s = InstructionAs<NextSorterInstruction>(&insns[next_sorter_pc]);
   if (nxt_s == nullptr || nxt_s->sorter.value() != 0U ||
       nxt_s->next_target.value() != drain_loop_pc) {
     return false;
@@ -1355,7 +1353,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   }
   std::array<std::uint32_t, kMaxFastAggregates> fin_outs{};
   for (std::uint8_t i = 0U; i < agg_count_u8; ++i) {
-    const auto* fin = std::get_if<FinalizeAggregateInstruction>(&insns[ep + i]);
+    const auto* fin = InstructionAs<FinalizeAggregateInstruction>(&insns[ep + i]);
     if (fin == nullptr || fin->aggregate.value() != i) {
       return false;
     }
@@ -1364,20 +1362,20 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   ep += agg_count_u8;
   const std::size_t copies_start = ep;
   ep += out_count_u8;
-  const auto* rr = std::get_if<ResultRowInstruction>(&insns[ep]);
+  const auto* rr = InstructionAs<ResultRowInstruction>(&insns[ep]);
   if (rr == nullptr || rr->count != out_count_u8) {
     return false;
   }
   const RegisterId result_first = rr->first;
   ++ep;
   for (std::uint8_t i = 0U; i < agg_count_u8; ++i) {
-    const auto* rst = std::get_if<ResetAggregateInstruction>(&insns[ep + i]);
+    const auto* rst = InstructionAs<ResetAggregateInstruction>(&insns[ep + i]);
     if (rst == nullptr || rst->aggregate.value() != i) {
       return false;
     }
   }
   ep += agg_count_u8;
-  const auto* cp_prev = std::get_if<CopyInstruction>(&insns[ep]);
+  const auto* cp_prev = InstructionAs<CopyInstruction>(&insns[ep]);
   if (cp_prev == nullptr || cp_prev->input != cur_key_reg || cp_prev->output != prev_key_reg) {
     return false;
   }
@@ -1396,7 +1394,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   saved_reg_to_sf.fill(-1);
   std::size_t emit_saved_count = 0U;
   while (ep + 1U < first_pc) {
-    const auto* cp = std::get_if<CopyInstruction>(&insns[ep]);
+    const auto* cp = InstructionAs<CopyInstruction>(&insns[ep]);
     if (cp == nullptr || cp->input.value() >= reg_to_sf.size() ||
         reg_to_sf[cp->input.value()] < 0 || cp->output.value() >= saved_reg_to_sf.size()) {
       return false;
@@ -1408,14 +1406,14 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   if (ep + 1U != first_pc) {
     return false;
   }
-  const auto* jmp_emit = std::get_if<JumpInstruction>(&insns[ep]);
+  const auto* jmp_emit = InstructionAs<JumpInstruction>(&insns[ep]);
   if (jmp_emit == nullptr || jmp_emit->target.value() != next_sorter_pc) {
     return false;
   }
 
   // Verify first-group branch matches the same steps and saved passthrough copies.
   std::size_t fp = first_pc;
-  const auto* cp_first = std::get_if<CopyInstruction>(&insns[fp]);
+  const auto* cp_first = InstructionAs<CopyInstruction>(&insns[fp]);
   if (cp_first == nullptr || cp_first->input != cur_key_reg || cp_first->output != prev_key_reg) {
     return false;
   }
@@ -1431,7 +1429,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   }
   std::size_t first_saved_count = 0U;
   while (fp + 1U < next_sorter_pc) {
-    const auto* cp = std::get_if<CopyInstruction>(&insns[fp]);
+    const auto* cp = InstructionAs<CopyInstruction>(&insns[fp]);
     if (cp == nullptr || cp->input.value() >= reg_to_sf.size() ||
         cp->output.value() >= saved_reg_to_sf.size() ||
         saved_reg_to_sf[cp->output.value()] != reg_to_sf[cp->input.value()]) {
@@ -1443,7 +1441,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   if (fp + 1U != next_sorter_pc || first_saved_count != emit_saved_count) {
     return false;
   }
-  const auto* lc_one = std::get_if<LoadConstantInstruction>(&insns[fp]);
+  const auto* lc_one = InstructionAs<LoadConstantInstruction>(&insns[fp]);
   if (lc_one == nullptr || lc_one->output != has_group_reg ||
       program_->constant(lc_one->constant).integer_value() != 1) {
     return false;
@@ -1452,7 +1450,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
   // Map output columns: each output must come from either a saved outer passthrough reg or an agg.
   std::array<PeekJoinGroupOutputTerm, kMaxFastGroupOutputs> outputs{};
   for (std::uint8_t i = 0U; i < out_count_u8; ++i) {
-    const auto* cp = std::get_if<CopyInstruction>(&insns[copies_start + i]);
+    const auto* cp = InstructionAs<CopyInstruction>(&insns[copies_start + i]);
     if (cp == nullptr || cp->output.value() != result_first.value() + i) {
       return false;
     }
@@ -1488,7 +1486,7 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
     if (start + 4U >= insns.size()) {
       return false;
     }
-    const auto* jf = std::get_if<JumpIfInstruction>(&insns[start]);
+    const auto* jf = InstructionAs<JumpIfInstruction>(&insns[start]);
     if (jf == nullptr || jf->condition != JumpCondition::IfFalse || jf->input != has_group_reg) {
       return false;
     }
@@ -1497,47 +1495,47 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
       return false;
     }
     for (std::uint8_t i = 0U; i < agg_count_u8; ++i) {
-      const auto* fin = std::get_if<FinalizeAggregateInstruction>(&insns[p + i]);
+      const auto* fin = InstructionAs<FinalizeAggregateInstruction>(&insns[p + i]);
       if (fin == nullptr || fin->aggregate.value() != i || fin->output.value() != fin_outs[i]) {
         return false;
       }
     }
     p += agg_count_u8;
     for (std::uint8_t i = 0U; i < out_count_u8; ++i) {
-      const auto* cp = std::get_if<CopyInstruction>(&insns[p + i]);
-      const auto* orig_cp = std::get_if<CopyInstruction>(&insns[copies_start + i]);
+      const auto* cp = InstructionAs<CopyInstruction>(&insns[p + i]);
+      const auto* orig_cp = InstructionAs<CopyInstruction>(&insns[copies_start + i]);
       if (cp == nullptr || orig_cp == nullptr || cp->input != orig_cp->input ||
           cp->output != orig_cp->output) {
         return false;
       }
     }
     p += out_count_u8;
-    const auto* rr_f = std::get_if<ResultRowInstruction>(&insns[p]);
+    const auto* rr_f = InstructionAs<ResultRowInstruction>(&insns[p]);
     if (rr_f == nullptr || rr_f->first != result_first || rr_f->count != out_count_u8) {
       return false;
     }
     ++p;
     for (std::uint8_t i = 0U; i < agg_count_u8; ++i) {
-      const auto* cls = std::get_if<CloseAggregateInstruction>(&insns[p + i]);
+      const auto* cls = InstructionAs<CloseAggregateInstruction>(&insns[p + i]);
       if (cls == nullptr || cls->aggregate.value() != i) {
         return false;
       }
     }
     p += agg_count_u8;
-    const auto* jmp_close_s = std::get_if<JumpInstruction>(&insns[p]);
+    const auto* jmp_close_s = InstructionAs<JumpInstruction>(&insns[p]);
     if (jmp_close_s == nullptr || jmp_close_s->target.value() + 1U >= insns.size()) {
       return false;
     }
     const std::size_t cs_pc = jmp_close_s->target.value();
-    const auto* cs = std::get_if<CloseSorterInstruction>(&insns[cs_pc]);
+    const auto* cs = InstructionAs<CloseSorterInstruction>(&insns[cs_pc]);
     if (cs == nullptr || cs->sorter.value() != 0U) {
       return false;
     }
     std::size_t end_pc = cs_pc + 1U;
-    if (const auto* jmp_h = std::get_if<JumpInstruction>(&insns[end_pc]); jmp_h != nullptr) {
+    if (const auto* jmp_h = InstructionAs<JumpInstruction>(&insns[end_pc]); jmp_h != nullptr) {
       end_pc = jmp_h->target.value();
     }
-    if (end_pc >= insns.size() || !std::holds_alternative<HaltInstruction>(insns[end_pc])) {
+    if (end_pc >= insns.size() || !IsInstruction<HaltInstruction>(insns[end_pc])) {
       return false;
     }
     // Also verify the empty-group branch at jf->target closes aggregates and reaches cs_pc.
@@ -1546,14 +1544,14 @@ bool Vm::Impl::TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept {
       return false;
     }
     for (std::uint8_t i = 0U; i < agg_count_u8; ++i) {
-      const auto* fin = std::get_if<FinalizeAggregateInstruction>(&insns[epos + i]);
+      const auto* fin = InstructionAs<FinalizeAggregateInstruction>(&insns[epos + i]);
       if (fin == nullptr || fin->aggregate.value() != i) {
         return false;
       }
     }
     epos += agg_count_u8;
     for (std::uint8_t i = 0U; i < agg_count_u8; ++i) {
-      const auto* cls = std::get_if<CloseAggregateInstruction>(&insns[epos + i]);
+      const auto* cls = InstructionAs<CloseAggregateInstruction>(&insns[epos + i]);
       if (cls == nullptr || cls->aggregate.value() != i) {
         return false;
       }

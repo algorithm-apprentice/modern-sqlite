@@ -352,7 +352,7 @@ struct CompiledLikePred {
     return false;
   }
   for (std::size_t next_idx = 0U; next_idx < insns.size(); ++next_idx) {
-    const auto* next = std::get_if<NextInstruction>(&insns[next_idx]);
+    const auto* next = InstructionAs<NextInstruction>(&insns[next_idx]);
     if (next == nullptr) {
       continue;
     }
@@ -391,7 +391,7 @@ struct CompiledLikePred {
         ++pos;
         continue;
       }
-      if (const auto* lc = std::get_if<LoadConstantInstruction>(&insns[pos]); lc != nullptr) {
+      if (const auto* lc = InstructionAs<LoadConstantInstruction>(&insns[pos]); lc != nullptr) {
         if (lc->output.value() >= kMaxRegs) {
           valid = false;
           break;
@@ -401,7 +401,7 @@ struct CompiledLikePred {
         ++pos;
         continue;
       }
-      if (const auto* cmp = std::get_if<CompareInstruction>(&insns[pos]); cmp != nullptr) {
+      if (const auto* cmp = InstructionAs<CompareInstruction>(&insns[pos]); cmp != nullptr) {
         if (pos + 1U >= next_idx || plan.pred_count >= kMaxFastFilterPreds ||
             cmp->left.value() >= kMaxRegs || cmp->right.value() >= kMaxRegs ||
             program.symbol(cmp->collation) != BinaryCollation().name() ||
@@ -411,7 +411,7 @@ struct CompiledLikePred {
           valid = false;
           break;
         }
-        const auto* jif = std::get_if<JumpIfInstruction>(&insns[pos + 1U]);
+        const auto* jif = InstructionAs<JumpIfInstruction>(&insns[pos + 1U]);
         if (jif == nullptr || jif->input != cmp->output ||
             jif->condition != JumpCondition::IfFalseOrNull || jif->target.value() != next_idx) {
           valid = false;
@@ -444,14 +444,14 @@ struct CompiledLikePred {
         pos += 2U;
         continue;
       }
-      if (const auto* call = std::get_if<CallScalarInstruction>(&insns[pos]); call != nullptr) {
+      if (const auto* call = InstructionAs<CallScalarInstruction>(&insns[pos]); call != nullptr) {
         if (pos + 1U >= next_idx || plan.pred_count >= kMaxFastFilterPreds ||
             call->argument_count != 2U || call->first_argument.value() + 1U >= kMaxRegs ||
             !EqualAsciiCaseInsensitive(program.symbol(call->function), "like")) {
           valid = false;
           break;
         }
-        const auto* jif = std::get_if<JumpIfInstruction>(&insns[pos + 1U]);
+        const auto* jif = InstructionAs<JumpIfInstruction>(&insns[pos + 1U]);
         if (jif == nullptr || jif->input != call->output ||
             jif->condition != JumpCondition::IfFalseOrNull || jif->target.value() != next_idx) {
           valid = false;
@@ -477,7 +477,8 @@ struct CompiledLikePred {
         pos += 2U;
         continue;
       }
-      if (const auto* step = std::get_if<StepAggregateInstruction>(&insns[pos]); step != nullptr) {
+      if (const auto* step = InstructionAs<StepAggregateInstruction>(&insns[pos]);
+          step != nullptr) {
         if (step->effect_output.has_value() || plan.agg_count >= kMaxFastAggregates) {
           valid = false;
           break;
@@ -586,7 +587,7 @@ struct CompiledLikePred {
   const EvaluateWindowInstruction* ev_ptr = nullptr;
   std::size_t eval_pc = insns.size();
   for (std::size_t i = 0U; i < insns.size(); ++i) {
-    if (const auto* e = std::get_if<EvaluateWindowInstruction>(&insns[i]); e != nullptr) {
+    if (const auto* e = InstructionAs<EvaluateWindowInstruction>(&insns[i]); e != nullptr) {
       ev_ptr = e;
       eval_pc = i;
       break;
@@ -603,23 +604,23 @@ struct CompiledLikePred {
   // Walk backwards over: SealRelation(in) <- [Jump] <- CloseCursor(tbl) <- Next(tbl) <-
   // InsertRelation(in) <- ReadField* <- Rewind(tbl) <- OpenReadCursor(tbl).
   std::size_t p = eval_pc;
-  const auto* seal_in = std::get_if<SealRelationInstruction>(&insns[--p]);
+  const auto* seal_in = InstructionAs<SealRelationInstruction>(&insns[--p]);
   if (seal_in == nullptr || seal_in->relation != ev.input_relation) {
     return false;
   }
   if (p == 0U) {
     return false;
   }
-  if (const auto* jmp = std::get_if<JumpInstruction>(&insns[p - 1U]);
+  if (const auto* jmp = InstructionAs<JumpInstruction>(&insns[p - 1U]);
       jmp != nullptr && jmp->target.value() == p) {
     --p;
   }
   if (p < 5U) {
     return false;
   }
-  const auto* cls_tbl = std::get_if<CloseCursorInstruction>(&insns[--p]);
-  const auto* nxt_tbl = std::get_if<NextInstruction>(&insns[--p]);
-  const auto* ins_in = std::get_if<InsertRelationInstruction>(&insns[--p]);
+  const auto* cls_tbl = InstructionAs<CloseCursorInstruction>(&insns[--p]);
+  const auto* nxt_tbl = InstructionAs<NextInstruction>(&insns[--p]);
+  const auto* ins_in = InstructionAs<InsertRelationInstruction>(&insns[--p]);
   if (cls_tbl == nullptr || nxt_tbl == nullptr || ins_in == nullptr ||
       cls_tbl->cursor != nxt_tbl->cursor || ins_in->relation != ev.input_relation ||
       ins_in->value_count != wdesc.input_field_count ||
@@ -631,8 +632,8 @@ struct CompiledLikePred {
   if (read_start_pc < 2U || read_start_pc + wdesc.input_field_count != p) {
     return false;
   }
-  const auto* open_tbl = std::get_if<OpenReadCursorInstruction>(&insns[read_start_pc - 2U]);
-  const auto* rew_tbl = std::get_if<RewindInstruction>(&insns[read_start_pc - 1U]);
+  const auto* open_tbl = InstructionAs<OpenReadCursorInstruction>(&insns[read_start_pc - 2U]);
+  const auto* rew_tbl = InstructionAs<RewindInstruction>(&insns[read_start_pc - 1U]);
   if (open_tbl == nullptr || rew_tbl == nullptr || open_tbl->cursor != tbl_cursor ||
       rew_tbl->cursor != tbl_cursor) {
     return false;
@@ -654,10 +655,10 @@ struct CompiledLikePred {
   if (f + 6U >= insns.size()) {
     return false;
   }
-  const auto* cls_in = std::get_if<CloseRelationInstruction>(&insns[f]);
-  const auto* seal_out = std::get_if<SealRelationInstruction>(&insns[f + 1U]);
-  const auto* open_out = std::get_if<OpenReadCursorInstruction>(&insns[f + 2U]);
-  const auto* rew_out = std::get_if<RewindInstruction>(&insns[f + 3U]);
+  const auto* cls_in = InstructionAs<CloseRelationInstruction>(&insns[f]);
+  const auto* seal_out = InstructionAs<SealRelationInstruction>(&insns[f + 1U]);
+  const auto* open_out = InstructionAs<OpenReadCursorInstruction>(&insns[f + 2U]);
+  const auto* rew_out = InstructionAs<RewindInstruction>(&insns[f + 3U]);
   if (cls_in == nullptr || seal_out == nullptr || open_out == nullptr || rew_out == nullptr ||
       cls_in->relation != ev.input_relation || seal_out->relation != ev.output_relation ||
       open_out->cursor != rew_out->cursor) {
@@ -675,7 +676,7 @@ struct CompiledLikePred {
   std::uint8_t out_cnt = 0U;
   std::uint32_t res_first = 0U;
   while (f < insns.size()) {
-    const auto* rf = std::get_if<ReadFieldInstruction>(&insns[f]);
+    const auto* rf = InstructionAs<ReadFieldInstruction>(&insns[f]);
     if (rf == nullptr || rf->cursor != out_cursor || rf->missing_value_affinity.has_value()) {
       break;
     }
@@ -699,7 +700,7 @@ struct CompiledLikePred {
   if (out_cnt == 0U || f + 1U >= insns.size()) {
     return false;
   }
-  const auto* rr = std::get_if<ResultRowInstruction>(&insns[f]);
+  const auto* rr = InstructionAs<ResultRowInstruction>(&insns[f]);
   if (rr == nullptr || rr->first.value() != res_first || rr->count != out_cnt) {
     return false;
   }
@@ -710,16 +711,16 @@ struct CompiledLikePred {
   RegisterId limit_one_reg{0};
   RegisterId unlimited_reg{0};
   if (f + 3U < insns.size()) {
-    const auto* j_unlim = std::get_if<JumpIfInstruction>(&insns[f]);
-    const auto* dec = std::get_if<BinaryInstruction>(&insns[f + 1U]);
-    const auto* j_done = std::get_if<JumpIfInstruction>(&insns[f + 2U]);
-    const auto* nxt_out = std::get_if<NextInstruction>(&insns[f + 3U]);
+    const auto* j_unlim = InstructionAs<JumpIfInstruction>(&insns[f]);
+    const auto* dec = InstructionAs<BinaryInstruction>(&insns[f + 1U]);
+    const auto* j_done = InstructionAs<JumpIfInstruction>(&insns[f + 2U]);
+    const auto* nxt_out = InstructionAs<NextInstruction>(&insns[f + 3U]);
     if (j_unlim != nullptr && dec != nullptr && j_done != nullptr && nxt_out != nullptr &&
         j_unlim->condition == JumpCondition::IfTrue && j_unlim->target.value() == f + 3U &&
         dec->operation == BinaryOperation::Subtract && dec->output == dec->left &&
         j_done->condition == JumpCondition::IfFalse && j_done->input == dec->output &&
         j_done->target.value() < insns.size() &&
-        std::holds_alternative<HaltInstruction>(insns[j_done->target.value()]) &&
+        IsInstruction<HaltInstruction>(insns[j_done->target.value()]) &&
         nxt_out->cursor == out_cursor && nxt_out->next_target.value() == out_loop_pc) {
       has_limit = true;
       unlimited_reg = j_unlim->input;
@@ -731,8 +732,8 @@ struct CompiledLikePred {
   if (f + 1U >= insns.size()) {
     return false;
   }
-  const auto* nxt_out = std::get_if<NextInstruction>(&insns[f]);
-  const auto* halt_out = std::get_if<HaltInstruction>(&insns[f + 1U]);
+  const auto* nxt_out = InstructionAs<NextInstruction>(&insns[f]);
+  const auto* halt_out = InstructionAs<HaltInstruction>(&insns[f + 1U]);
   if (nxt_out == nullptr || halt_out == nullptr || nxt_out->cursor != out_cursor ||
       nxt_out->next_target.value() != out_loop_pc || rew_out->empty_target.value() != f + 1U) {
     return false;

@@ -1487,8 +1487,10 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
     }
     source_scope_.table_sources[index].virtual_arguments = std::move(bound_args);
   }
-  if (auto windows = PrepareNamedWindows(core); !windows.has_value()) {
-    return windows;
+  if (!core.windows.empty() || !active_named_windows_.empty()) {
+    if (auto windows = PrepareNamedWindows(core); !windows.has_value()) {
+      return windows;
+    }
   }
   ReserveOutputStorage(core);
   BindExpected<void> results = BindResults(core, prepared);
@@ -2059,8 +2061,12 @@ BindExpected<void> StatementBinder::ValidateLimitValues(const std::optional<Limi
 }
 
 void StatementBinder::ReserveOutputStorage(const SelectCore& select) {
+  const bool has_wildcard =
+      std::ranges::any_of(select.result_columns, [this](const ResultColumn& col) {
+        return std::holds_alternative<WildcardExpression>(tree_.expression(col.expression).payload);
+      });
   const std::size_t syntax_count = tree_.expressions().size();
-  const std::size_t wildcard_slack = source_scope_.column_count;
+  const std::size_t wildcard_slack = has_wildcard ? source_scope_.column_count : 0U;
   const std::size_t expression_capacity =
       syntax_count > std::numeric_limits<std::size_t>::max() - wildcard_slack
           ? syntax_count
@@ -2072,10 +2078,9 @@ void StatementBinder::ReserveOutputStorage(const SelectCore& select) {
   impl_->expressions.reserve(expression_capacity);
   impl_->expression_origins.reserve(expression_capacity);
   impl_->result_columns.reserve(std::min(options_.maximum_result_columns, result_capacity));
-  impl_->collations.reserve(source_scope_.column_count == std::numeric_limits<std::size_t>::max()
-                                ? source_scope_.column_count
-                                : source_scope_.column_count + 1U);
-  impl_->functions.reserve(select.result_columns.size());
+  if (impl_->collations.capacity() == 0U) {
+    impl_->collations.reserve(std::min<std::size_t>(source_scope_.column_count + 1U, 4U));
+  }
 }
 
 template BindExpected<void> StatementBinder::BindQuery<true>(const SelectStatement&,

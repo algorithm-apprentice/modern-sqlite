@@ -244,68 +244,73 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       return std::unexpected(std::move(synced.error()));
     }
     auto reg_snap = registrations.snapshot();
-    auto maybe_vtab_mut =
-        session_detail::MaybePrepareVirtualTableMutation(tree, catalog, reg_snap.get());
-    if (!maybe_vtab_mut.has_value()) {
-      return std::unexpected(std::move(maybe_vtab_mut.error()));
-    }
-    if (*maybe_vtab_mut != nullptr) {
-      if (!compile_allow_virtual_tables) {
-        return std::unexpected(Error::Create(ErrorCode::Generic, "unsafe use of virtual table"));
+    const bool is_dml_statement = std::holds_alternative<InsertStatement>(tree.statement()) ||
+                                  std::holds_alternative<UpdateStatement>(tree.statement()) ||
+                                  std::holds_alternative<DeleteStatement>(tree.statement());
+    if (is_dml_statement) {
+      auto maybe_vtab_mut =
+          session_detail::MaybePrepareVirtualTableMutation(tree, catalog, reg_snap.get());
+      if (!maybe_vtab_mut.has_value()) {
+        return std::unexpected(std::move(maybe_vtab_mut.error()));
       }
-      if (auto lim = session_detail::ValidateParameterCountLimit(
-              limits, (*maybe_vtab_mut)->parameter_names.size());
-          !lim.has_value()) {
-        return std::unexpected(std::move(lim.error()));
+      if (*maybe_vtab_mut != nullptr) {
+        if (!compile_allow_virtual_tables) {
+          return std::unexpected(Error::Create(ErrorCode::Generic, "unsafe use of virtual table"));
+        }
+        if (auto lim = session_detail::ValidateParameterCountLimit(
+                limits, (*maybe_vtab_mut)->parameter_names.size());
+            !lim.has_value()) {
+          return std::unexpected(std::move(lim.error()));
+        }
+        auto auth = session_detail::AuthorizeSyntaxDmlStatement(authorizer, tree, catalog,
+                                                                reg_snap.get(), &limits, true);
+        if (!auth.has_value()) {
+          return std::unexpected(std::move(auth.error()));
+        }
+        if (*auth == session_detail::AuthorizationOutcome::IgnoreStatement) {
+          return CompiledStatement{.authorized_noop = true};
+        }
+        std::vector<std::optional<std::string>> vparams = (*maybe_vtab_mut)->parameter_names;
+        std::vector<SqlValue> vvals(vparams.size());
+        return CompiledStatement{
+            .vtab_mutation = std::move(*maybe_vtab_mut),
+            .vtab_parameters = std::move(vvals),
+            .parameter_names = std::move(vparams),
+        };
       }
-      auto auth = session_detail::AuthorizeSyntaxDmlStatement(authorizer, tree, catalog,
-                                                              reg_snap.get(), &limits, true);
-      if (!auth.has_value()) {
-        return std::unexpected(std::move(auth.error()));
+      auto maybe_triggered = session_detail::MaybePrepareTriggeredMutation(
+          tree, catalog,
+          session_detail::TriggerPrepareOptions{
+              .recursive_triggers = recursive_triggers,
+              .foreign_keys = foreign_keys,
+              .registrations = reg_snap.get(),
+          },
+          schema_check);
+      if (!maybe_triggered.has_value()) {
+        return std::unexpected(std::move(maybe_triggered.error()));
       }
-      if (*auth == session_detail::AuthorizationOutcome::IgnoreStatement) {
-        return CompiledStatement{.authorized_noop = true};
+      if (*maybe_triggered != nullptr) {
+        if (auto lim = session_detail::ValidateParameterCountLimit(
+                limits, (*maybe_triggered)->parameter_names.size());
+            !lim.has_value()) {
+          return std::unexpected(std::move(lim.error()));
+        }
+        auto auth = session_detail::AuthorizeSyntaxDmlStatement(authorizer, tree, catalog,
+                                                                reg_snap.get(), &limits, true);
+        if (!auth.has_value()) {
+          return std::unexpected(std::move(auth.error()));
+        }
+        if (*auth == session_detail::AuthorizationOutcome::IgnoreStatement) {
+          return CompiledStatement{.authorized_noop = true};
+        }
+        std::vector<std::optional<std::string>> trig_params = (*maybe_triggered)->parameter_names;
+        std::vector<SqlValue> trig_values(trig_params.size());
+        return CompiledStatement{
+            .triggered = std::move(*maybe_triggered),
+            .triggered_parameters = std::move(trig_values),
+            .parameter_names = std::move(trig_params),
+        };
       }
-      std::vector<std::optional<std::string>> vparams = (*maybe_vtab_mut)->parameter_names;
-      std::vector<SqlValue> vvals(vparams.size());
-      return CompiledStatement{
-          .vtab_mutation = std::move(*maybe_vtab_mut),
-          .vtab_parameters = std::move(vvals),
-          .parameter_names = std::move(vparams),
-      };
-    }
-    auto maybe_triggered =
-        session_detail::MaybePrepareTriggeredMutation(tree, catalog,
-                                                      session_detail::TriggerPrepareOptions{
-                                                          .recursive_triggers = recursive_triggers,
-                                                          .foreign_keys = foreign_keys,
-                                                          .registrations = reg_snap.get(),
-                                                      },
-                                                      schema_check);
-    if (!maybe_triggered.has_value()) {
-      return std::unexpected(std::move(maybe_triggered.error()));
-    }
-    if (*maybe_triggered != nullptr) {
-      if (auto lim = session_detail::ValidateParameterCountLimit(
-              limits, (*maybe_triggered)->parameter_names.size());
-          !lim.has_value()) {
-        return std::unexpected(std::move(lim.error()));
-      }
-      auto auth = session_detail::AuthorizeSyntaxDmlStatement(authorizer, tree, catalog,
-                                                              reg_snap.get(), &limits, true);
-      if (!auth.has_value()) {
-        return std::unexpected(std::move(auth.error()));
-      }
-      if (*auth == session_detail::AuthorizationOutcome::IgnoreStatement) {
-        return CompiledStatement{.authorized_noop = true};
-      }
-      std::vector<std::optional<std::string>> trig_params = (*maybe_triggered)->parameter_names;
-      std::vector<SqlValue> trig_values(trig_params.size());
-      return CompiledStatement{
-          .triggered = std::move(*maybe_triggered),
-          .triggered_parameters = std::move(trig_values),
-          .parameter_names = std::move(trig_params),
-      };
     }
     auto bound = BindWithCollationNeededRetry(std::move(tree), reg_snap);
     if (!bound.has_value()) {
@@ -850,7 +855,7 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
         !state_->coordinator.pending_completion().has_value() &&
         session_detail::PreparedReadCache::IsCacheableReadProgram(*compiled->execution->program)) {
       compiled->cache_slot = state_->prepared_cache.TryInsert(
-          make_cache_key(), consumed, retained_sql, compiled->execution->registrations,
+          make_cache_key(), consumed, compiled->execution->registrations,
           compiled->execution->program, compiled->parameter_names);
     }
 #endif

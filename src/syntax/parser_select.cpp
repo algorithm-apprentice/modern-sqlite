@@ -525,6 +525,7 @@ QueryCoreResult Parser::ParseSimpleSelectCore() {
   }
 
   std::vector<ResultColumn> columns;
+  columns.reserve(4U);
   if (options_.maximum_columns == 0) {
     return std::unexpected(ResourceLimit(Peek()));
   }

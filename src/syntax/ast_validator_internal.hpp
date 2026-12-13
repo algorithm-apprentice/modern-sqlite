@@ -1,6 +1,8 @@
 #ifndef MODERN_SQLITE_SYNTAX_AST_VALIDATOR_INTERNAL_HPP_
 #define MODERN_SQLITE_SYNTAX_AST_VALIDATOR_INTERNAL_HPP_
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -280,11 +282,24 @@ class AstValidator final {
  public:
   AstValidator(std::size_t source_size, std::span<const Expression> expressions,
                std::span<const SelectStatement> select_queries)
-      : source_size_(source_size),
-        expressions_(expressions),
-        reference_counts_(expressions.size(), 0),
-        select_queries_(select_queries),
-        query_reference_counts_(select_queries.size(), 0) {}
+      : source_size_(source_size), expressions_(expressions), select_queries_(select_queries) {
+    if (expressions.size() <= kInlineExprCounts) {
+      std::fill_n(inline_reference_counts_.data(), expressions.size(), std::uint8_t{0});
+      reference_counts_ =
+          std::span<std::uint8_t>{inline_reference_counts_}.first(expressions.size());
+    } else {
+      heap_reference_counts_.assign(expressions.size(), std::uint8_t{0});
+      reference_counts_ = std::span<std::uint8_t>{heap_reference_counts_};
+    }
+    if (select_queries.size() <= kInlineQueryCounts) {
+      std::fill_n(inline_query_reference_counts_.data(), select_queries.size(), std::uint8_t{0});
+      query_reference_counts_ =
+          std::span<std::uint8_t>{inline_query_reference_counts_}.first(select_queries.size());
+    } else {
+      heap_query_reference_counts_.assign(select_queries.size(), std::uint8_t{0});
+      query_reference_counts_ = std::span<std::uint8_t>{heap_query_reference_counts_};
+    }
+  }
 
   [[nodiscard]] Status Validate(const Statement& statement);
 
@@ -354,11 +369,18 @@ class AstValidator final {
   [[nodiscard]] Status ValidateDetach(const DetachDatabaseStatement& detach) const;
   [[nodiscard]] Status ValidateVacuum(const VacuumStatement& vacuum);
 
+  static constexpr std::size_t kInlineExprCounts = 128U;
+  static constexpr std::size_t kInlineQueryCounts = 16U;
+
   std::size_t source_size_;
   std::span<const Expression> expressions_;
-  std::vector<std::uint8_t> reference_counts_;
+  std::array<std::uint8_t, kInlineExprCounts> inline_reference_counts_{};
+  std::vector<std::uint8_t> heap_reference_counts_;
+  std::span<std::uint8_t> reference_counts_;
   std::span<const SelectStatement> select_queries_;
-  std::vector<std::uint8_t> query_reference_counts_;
+  std::array<std::uint8_t, kInlineQueryCounts> inline_query_reference_counts_{};
+  std::vector<std::uint8_t> heap_query_reference_counts_;
+  std::span<std::uint8_t> query_reference_counts_;
   std::optional<std::size_t> query_parent_{};
   std::size_t nested_query_depth_ = 0;
 };
