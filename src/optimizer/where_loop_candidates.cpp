@@ -505,11 +505,12 @@ IndexCandidatePlan WhereLoopBuilder::IndexTemplate(std::size_t position, IndexId
               .index = id,
               .index_root_page = index.root_page,
           },
-      .selected_terms = std::vector<bool>(terms_.size(), false),
+      .selected_terms = SmallBitset{terms_.size()},
   };
 }
 
-void WhereLoopBuilder::SetCovering(IndexCandidatePlan& candidate, const SourceInfo& source) const {
+void WhereLoopBuilder::SetCovering(IndexCandidatePlan& candidate, const SourceInfo& source,
+                                   const RequiredSourceValues* precomputed_required) const {
   const auto joins = plan_.JoinKinds(core_.table_sources.size());
   const auto pos = SourcePosition(core_.table_sources, source.id);
   const bool allow_expr_sub = !pos.has_value() || !(SourceJoinPreservesLeft(joins[*pos]) ||
@@ -518,7 +519,7 @@ void WhereLoopBuilder::SetCovering(IndexCandidatePlan& candidate, const SourceIn
   candidate.node.covering = IsCoveringIndex(
       bound_, source.id, bound_.catalog()->table(AssumePresent(source.table)),
       bound_.catalog()->index(candidate.node.index), terms_, candidate.selected_terms, &core_,
-      &candidate.node.covering_expressions, allow_expr_sub);
+      &candidate.node.covering_expressions, allow_expr_sub, precomputed_required);
 }
 
 bool WhereLoopBuilder::TryShortcut() {
@@ -578,7 +579,7 @@ bool WhereLoopBuilder::TryShortcut() {
               return true;
             }
             candidate.node.equalities.push_back(Equality(index.terms[column], source, match));
-            candidate.selected_terms[match.term] = true;
+            candidate.selected_terms.Set(match.term);
             transitive = transitive || match.transitive;
             found = true;
             return false;
@@ -787,11 +788,11 @@ bool WhereLoopBuilder::AddIndexTerms(ReadAccessCandidate& loop, const SourceInfo
         }
         const SourceMask previous_prerequisites = loop.prerequisites;
         const bool previous_transitive = loop.transitive;
-        const bool previously_selected = candidate.selected_terms[match.term];
+        const bool previously_selected = candidate.selected_terms.Test(match.term);
         const bool previous_like_blob_fallback = candidate.node.like_blob_fallback;
         loop.prerequisites |= match.prerequisites;
         if (!like_prefix && (!in_list || !match.transitive)) {
-          candidate.selected_terms[match.term] = true;
+          candidate.selected_terms.Set(match.term);
         }
         LogEst output = input;
         if (equality || in_list) {
@@ -877,7 +878,7 @@ bool WhereLoopBuilder::AddIndexTerms(ReadAccessCandidate& loop, const SourceInfo
           candidate.node.range.reset();
         }
         candidate.node.like_blob_fallback = previous_like_blob_fallback;
-        candidate.selected_terms[match.term] = previously_selected;
+        candidate.selected_terms.Set(match.term, previously_selected);
         loop.prerequisites = previous_prerequisites;
         loop.transitive = previous_transitive;
         return proceed;
@@ -978,12 +979,12 @@ bool WhereLoopBuilder::AddRowIdRange(std::size_t position, const SourceInfo& sou
               .table = source.table,
               .root_page = source.root_page,
           },
-      .selected_terms = std::vector<bool>(terms_.size(), false),
+      .selected_terms = SmallBitset{terms_.size()},
   };
   const auto add = [&](const Match& match) {
     (match.constraint.kind == IndexConstraintKind::Lower ? range.node.lower : range.node.upper) =
         RangeBound(match);
-    range.selected_terms[match.term] = true;
+    range.selected_terms.Set(match.term);
   };
   add(first);
   if (second.has_value()) {
@@ -1115,9 +1116,9 @@ bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& sour
                     .subquery = source.subquery,
                     .equalities = {equality},
                 },
-            .selected_terms = std::vector<bool>(terms_.size(), false),
+            .selected_terms = SmallBitset{terms_.size()},
         };
-        automatic.selected_terms[match.term] = true;
+        automatic.selected_terms.Set(match.term);
         const LogEst rows = ToLogEst(source.estimated_rows);
         const LogEst setup_cost =
             eligible_subquery
@@ -1293,6 +1294,14 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
     return true;
   }
   const auto& table = bound_.catalog()->table(AssumePresent(source.table));
+  std::optional<RequiredSourceValues> cached_base_required;
+  const SmallBitset empty_selected{terms_.size()};
+  if (bound_.catalog()->table_indexes(*source.table).size() >= 2U) {
+    cached_base_required =
+        DiscoverRequiredSourceValues(bound_, source.id, table, terms_, empty_selected, &core_);
+  }
+  const RequiredSourceValues* const precomputed_required =
+      cached_base_required.has_value() ? &*cached_base_required : nullptr;
   return VisitIndexes(*source.table, [&](IndexId id) {
     const auto& index = bound_.catalog()->index(id);
     if (!IsSupportedIndexShape(bound_, table, index) ||
@@ -1308,8 +1317,7 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
         .sort_index = order_candidates_ && !index.statistics.unordered ? id.value + 2U : 0U,
     };
     auto& candidate = std::get<IndexCandidatePlan>(loop.payload);
-    candidate.node.equalities.reserve(index.key_term_count);
-    SetCovering(candidate, source);
+    SetCovering(candidate, source, precomputed_required);
     const bool is_wr_pk = table.without_rowid && index.origin == IndexOrigin::PrimaryKey;
     const LogEst index_width = ToLogEst(
         index.statistics.average_row_size.value_or(DerivedIndexRowSize(*bound_.catalog(), index)));
@@ -1597,7 +1605,7 @@ std::expected<VirtualTableCandidatePlan, OptimizerError> WhereLoopBuilder::Probe
   std::vector<BoundExpressionId> filter_args(static_cast<std::size_t>(max_argv),
                                              BoundExpressionId{0});
   std::vector<bool> assigned(static_cast<std::size_t>(max_argv), false);
-  std::vector<bool> selected_terms(terms_.size(), false);
+  SmallBitset selected_terms{terms_.size()};
   for (std::size_t i = 0U; i < info.constraint_usage.size() && i < bindings.size(); ++i) {
     const auto& usage = info.constraint_usage[i];
     if (usage.argv_index > 0) {
@@ -1619,7 +1627,7 @@ std::expected<VirtualTableCandidatePlan, OptimizerError> WhereLoopBuilder::Probe
     if (usage.omit && info.constraints[i].usable) {
       if (const std::optional<std::size_t> term_index = bindings[i].term_index;
           term_index.has_value()) {
-        selected_terms[*term_index] = true;
+        selected_terms.Set(*term_index);
       }
     }
   }
@@ -1669,7 +1677,7 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAcce
       !is_subquery ? &bound_.catalog()->table(AssumePresent(source.table)) : nullptr;
   const SourceInfo information = ResolveTableSource(bound_, source);
   automatic.node.equalities.clear();
-  std::ranges::fill(automatic.selected_terms, false);
+  automatic.selected_terms.ClearAll();
   for (const auto& term : terms_) {
     if (CanFilterAutomaticIndex(bound_, core_, plan_.JoinKinds(core_.table_sources.size()),
                                 loop.source_position, term)) {
@@ -1700,7 +1708,7 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAcce
           equality.probe_affinity = aff->probe;
         }
         automatic.node.equalities.push_back(equality);
-        automatic.selected_terms[match.term] = true;
+        automatic.selected_terms.Set(match.term);
         indexed_columns |= bit;
         return true;
       });
@@ -1712,11 +1720,11 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAcce
     for (const auto& equality : automatic.node.equalities) {
       if (!equality.is_expression && equality.build_key_affinity == TypeAffinity::None &&
           equality.column.value < required.columns.size()) {
-        required.columns[equality.column.value] = false;
+        required.columns.Set(equality.column.value, false);
       }
     }
     for (std::size_t column = 0; column < required.columns.size(); ++column) {
-      if (required.columns[column]) {
+      if (required.columns.Test(column)) {
         automatic.node.covering_columns.push_back(ColumnId{column});
       }
     }
@@ -1729,13 +1737,18 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAcce
     auto required = DiscoverRequiredSourceValues(bound_, source.id, *table, terms_, {}, &core_);
     for (const auto& equality : automatic.node.equalities) {
       if (!equality.is_expression && equality.column.value < kTopColumn) {
-        required.columns[equality.column.value] = false;
+        required.columns.Set(equality.column.value, false);
       }
     }
-    const bool wide_columns = std::ranges::any_of(required.columns | std::views::drop(kTopColumn),
-                                                  [](bool used) { return used; });
+    bool wide_columns = false;
+    for (std::size_t column = kTopColumn; column < required.columns.size(); ++column) {
+      if (required.columns.Test(column)) {
+        wide_columns = true;
+        break;
+      }
+    }
     for (std::size_t column = 0; column < required.columns.size(); ++column) {
-      if ((required.columns[column] || (wide_columns && column >= kTopColumn)) &&
+      if ((required.columns.Test(column) || (wide_columns && column >= kTopColumn)) &&
           table->rowid_alias != ColumnId{column}) {
         automatic.node.covering_columns.push_back(ColumnId{column});
       }

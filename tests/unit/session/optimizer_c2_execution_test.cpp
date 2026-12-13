@@ -2812,5 +2812,63 @@ TEST(OptimizerC2ExecutionTest, UniversalFastOpsLikeTopNMembershipAndReusedOltpTi
   }
 }
 
+TEST(OptimizerC2ExecutionTest, WideTableSmallBitsetAndInlineStringArenaOverflowCorrectness) {
+  auto db_res = WriteSession::Open(":memory:");
+  ASSERT_TRUE(db_res.has_value());
+  WriteSession& db = *db_res;
+
+  // 70 columns (> 64-bit inline SmallBitset capacity) + covering index on col 68,69.
+  std::string create_sql = "CREATE TABLE wide_t(id INTEGER PRIMARY KEY";
+  std::string insert_vals = "1";
+  std::string cte_cols;
+  for (int c = 1; c <= 70; ++c) {
+    create_sql += ", col_long_name_" + std::to_string(c) + " INTEGER";
+    insert_vals += ", " + std::to_string(c * 10);
+    if (c <= 15) {
+      if (!cte_cols.empty()) {
+        cte_cols += ", ";
+      }
+      cte_cols += "col_long_name_" + std::to_string(c) + " AS very_long_cte_alias_column_" +
+                  std::to_string(c);
+    }
+  }
+  create_sql += "); CREATE INDEX idx_wide_tail ON wide_t(col_long_name_68, col_long_name_69);";
+  ExecSql(db, create_sql);
+  ExecSql(db, "INSERT INTO wide_t VALUES (" + insert_vals + ");");
+
+  // 1. Wide table covering index (> 64 columns -> SmallBitset overflow path).
+  EXPECT_EQ(QueryIntCol(db, "SELECT col_long_name_69 FROM wide_t WHERE col_long_name_68 = 680;"),
+            (std::vector<std::int64_t>{690}));
+
+  // 2. Wide WHERE (> 64 conjuncts -> SmallBitset overflow path on selected_terms).
+  std::string wide_where = "SELECT id FROM wide_t WHERE ";
+  for (int c = 1; c <= 68; ++c) {
+    if (c > 1) {
+      wide_where += " AND ";
+    }
+    wide_where += "col_long_name_" + std::to_string(c) + " = " + std::to_string(c * 10);
+  }
+  EXPECT_EQ(QueryIntCol(db, wide_where + ";"), (std::vector<std::int64_t>{1}));
+
+  // 3. CTE with > 256 bytes of column/alias metadata (-> InlineStringArena overflow path).
+  const std::string wide_cte = "WITH wide_sub AS (SELECT " + cte_cols +
+                               " FROM wide_t) SELECT very_long_cte_alias_column_1 + "
+                               "very_long_cte_alias_column_15 FROM wide_sub;";
+  EXPECT_EQ(QueryIntCol(db, wide_cte), (std::vector<std::int64_t>{160}));
+
+  // 4. Custom UDF registration keeps core builtins and custom UDF O(1) and accurate.
+  ASSERT_TRUE(db.RegisterScalarFunction(
+                    "phase9_triple", FunctionArity::Exact(1U), FunctionDeterminism::Deterministic,
+                    [](const ScalarFunctionContext&, std::span<const SqlValue> args,
+                       void*) -> Result<SqlValue> {
+                      return SqlValue::Integer(*args[0].integer_value() * 3);
+                    },
+                    nullptr)
+                  .has_value());
+  EXPECT_EQ(
+      QueryIntCol(db, "SELECT phase9_triple(col_long_name_1) + ABS(-5) FROM wide_t WHERE id = 1;"),
+      (std::vector<std::int64_t>{35}));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

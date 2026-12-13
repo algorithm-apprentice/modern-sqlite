@@ -572,7 +572,9 @@ BindExpected<void> StatementBinder::BindQueryWithWithClause(const SelectStatemen
                                        "expected WITH clause on query"));
   }
   const ScopedCteRestore restore_cte{.active = active_cte_scope_, .previous = active_cte_scope_};
-  if (auto pushed = PushCteScope(*select.with_clause); !pushed.has_value()) {
+  if (prepared.with_cte_scope.has_value() && prepared.with_cte_parent == active_cte_scope_) {
+    active_cte_scope_ = std::exchange(prepared.with_cte_scope, std::nullopt);
+  } else if (auto pushed = PushCteScope(*select.with_clause); !pushed.has_value()) {
     return std::unexpected(std::move(pushed.error()));
   }
   return select.limit.has_value() && !validating_expression_values_
@@ -658,6 +660,11 @@ BindExpected<void> StatementBinder::BindQuery(const SelectStatement& select,
   [[maybe_unused]] std::conditional_t<bind_limit_names, ValuesTypeInfoRange, const std::monostate>
       limit_type_info{};
   if constexpr (bind_limit_names) {
+    if (impl_->expressions.capacity() == 0U && !tree_.expressions().empty()) {
+      const std::size_t cap = tree_.expressions().size() + 2U;
+      impl_->expressions.reserve(cap);
+      impl_->expression_origins.reserve(cap);
+    }
     if (auto limit = BindLimitNames(select.limit); !limit.has_value()) {
       return limit;
     }
@@ -828,6 +835,7 @@ BindingArenaCheckpoint StatementBinder::SaveBindingArena() const noexcept {
       .source_columns = impl_->source_columns.size(),
       .aggregate_invocations = impl_->aggregate_invocations.size(),
       .registered_collations = impl_->registered_collations.size(),
+      .core_registered_collations = impl_->core_registered_collations,
       .next_source = *next_source_id_,
       .captures = ActiveQuery().captures.size(),
       .active_windows = active_windows_.size(),
@@ -849,6 +857,9 @@ void StatementBinder::RestoreBindingArena(const BindingArenaCheckpoint& checkpoi
     deferred_aggregate_replays_.resize(checkpoint.deferred_aggregates);
   }
   impl_->collations.resize(checkpoint.collations);
+  if (binary_collation_id_.has_value() && binary_collation_id_->value() >= checkpoint.collations) {
+    binary_collation_id_.reset();
+  }
   impl_->functions.resize(checkpoint.functions);
   while (impl_->aggregate_functions.size() > checkpoint.aggregate_functions) {
     impl_->aggregate_functions.pop_back();
@@ -863,6 +874,7 @@ void StatementBinder::RestoreBindingArena(const BindingArenaCheckpoint& checkpoi
     impl_->aggregate_invocations.pop_back();
   }
   impl_->registered_collations.resize(checkpoint.registered_collations);
+  impl_->core_registered_collations = checkpoint.core_registered_collations;
   *next_source_id_ = checkpoint.next_source;
   if (!preserve_capture_dependencies) {
     ActiveQuery().captures.resize(checkpoint.captures);
@@ -1307,11 +1319,19 @@ void StatementBinder::BeginQueryCore() {
 }
 
 void StatementBinder::RetainRegisteredCollations() {
-  if (!impl_->registered_collations.empty()) {
+  if (!impl_->core_registered_collations.empty() || !impl_->registered_collations.empty()) {
     return;
   }
-  impl_->registered_collations.reserve(environment_.collations().size());
-  for (const Collation* collation : environment_.collations()) {
+  const auto colls = environment_.collations();
+  if (colls.size() == 3U && colls[0] == &BinaryCollation() && colls[1] == &NoCaseCollation() &&
+      colls[2] == &RTrimCollation()) {
+    static const std::array<std::string, 3> kCoreRegisteredCollations{
+        std::string{"BINARY"}, std::string{"NOCASE"}, std::string{"RTRIM"}};
+    impl_->core_registered_collations = kCoreRegisteredCollations;
+    return;
+  }
+  impl_->registered_collations.reserve(colls.size());
+  for (const Collation* collation : colls) {
     impl_->registered_collations.emplace_back(collation->name());
   }
 }
@@ -2068,16 +2088,24 @@ void StatementBinder::ReserveOutputStorage(const SelectCore& select) {
   const std::size_t syntax_count = tree_.expressions().size();
   const std::size_t wildcard_slack = has_wildcard ? source_scope_.column_count : 0U;
   const std::size_t expression_capacity =
-      syntax_count > std::numeric_limits<std::size_t>::max() - wildcard_slack
+      syntax_count > std::numeric_limits<std::size_t>::max() - wildcard_slack - 2U
           ? syntax_count
-          : syntax_count + wildcard_slack;
+          : syntax_count + wildcard_slack + 2U;
   const std::size_t result_capacity =
       select.result_columns.size() > std::numeric_limits<std::size_t>::max() - wildcard_slack
           ? select.result_columns.size()
           : select.result_columns.size() + wildcard_slack;
-  impl_->expressions.reserve(expression_capacity);
-  impl_->expression_origins.reserve(expression_capacity);
-  impl_->result_columns.reserve(std::min(options_.maximum_result_columns, result_capacity));
+  if (expression_capacity > impl_->expressions.capacity()) {
+    impl_->expressions.reserve(expression_capacity);
+    impl_->expression_origins.reserve(expression_capacity);
+  }
+  const std::size_t clamped_results = std::min(options_.maximum_result_columns, result_capacity);
+  if (clamped_results > impl_->result_columns.capacity()) {
+    impl_->result_columns.reserve(clamped_results);
+  }
+  if (clamped_results > impl_->result_definitions.capacity()) {
+    impl_->result_definitions.reserve(clamped_results);
+  }
   if (impl_->collations.capacity() == 0U) {
     impl_->collations.reserve(std::min<std::size_t>(source_scope_.column_count + 1U, 4U));
   }

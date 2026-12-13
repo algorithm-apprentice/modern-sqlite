@@ -10,8 +10,34 @@ BindExpected<BoundSourceId> StatementBinder::AllocateSourceId(SourceSpan span) {
   return BoundSourceId{(*next_source_id_)++};
 }
 
-std::string_view StatementBinder::InternSourceString(std::string value) {
-  impl_->owned_source_strings.push_front(std::move(value));
+std::string_view StatementBinder::InternSourceString(std::string_view value) {
+  if (value.empty()) {
+    return {};
+  }
+  if (value == "main") {
+    return "main";
+  }
+  if (value == "temp") {
+    return "temp";
+  }
+  if (value == "BINARY") {
+    return "BINARY";
+  }
+  if (value == "NOCASE") {
+    return "NOCASE";
+  }
+  if (value == "RTRIM") {
+    return "RTRIM";
+  }
+  const std::size_t avail =
+      impl_->inline_source_strings_.size() - impl_->inline_source_strings_used_;
+  if (value.size() <= avail) {
+    char* const dst = impl_->inline_source_strings_.data() + impl_->inline_source_strings_used_;
+    std::copy_n(value.data(), value.size(), dst);
+    impl_->inline_source_strings_used_ += value.size();
+    return std::string_view{dst, value.size()};
+  }
+  impl_->owned_source_strings.emplace_front(value);
   return impl_->owned_source_strings.front();
 }
 
@@ -23,7 +49,16 @@ BindExpected<void> StatementBinder::BindSource(const SelectCore& select,
     source_scope_.column_count = 0;
     return {};
   }
-  std::vector<std::optional<BoundQueryId>> bound_subqueries(select.from.size());
+  constexpr std::size_t kInlineFromCap = 64U;
+  std::array<std::optional<BoundQueryId>, kInlineFromCap> inline_bound_subqueries{};
+  std::vector<std::optional<BoundQueryId>> overflow_bound_subqueries;
+  std::span<std::optional<BoundQueryId>> bound_subqueries;
+  if (select.from.size() <= kInlineFromCap) {
+    bound_subqueries = std::span{inline_bound_subqueries}.first(select.from.size());
+  } else {
+    overflow_bound_subqueries.resize(select.from.size());
+    bound_subqueries = overflow_bound_subqueries;
+  }
   for (std::size_t index = 0; index < select.from.size(); ++index) {
     const TableSourceDefinition& definition = prepared.sources[index].definition;
     if (definition.kind == BoundSourceKind::Subquery) {
@@ -37,6 +72,24 @@ BindExpected<void> StatementBinder::BindSource(const SelectCore& select,
   source_scope_.column_begin = impl_->source_columns.size();
   source_scope_.table_sources.reserve(select.from.size());
   source_scope_.states.reserve(select.from.size());
+  std::size_t total_source_columns = 0U;
+  for (const PreparedTableSource& prep : prepared.sources) {
+    const TableSourceDefinition& def = prep.definition;
+    if (def.kind == BoundSourceKind::Subquery ||
+        def.kind == BoundSourceKind::RecursiveWorkingTable) {
+      total_source_columns += def.subquery_columns.size();
+    } else if (def.kind == BoundSourceKind::VirtualTable) {
+      total_source_columns += def.virtual_columns.size();
+    } else if (def.table.has_value()) {
+      total_source_columns += catalog_->table(*def.table).columns.size();
+    } else {
+      total_source_columns += kSchemaColumns.size();
+    }
+  }
+  if (total_source_columns <=
+      std::numeric_limits<std::size_t>::max() - source_scope_.column_begin) {
+    impl_->source_columns.reserve(source_scope_.column_begin + total_source_columns);
+  }
   for (std::size_t index = 0; index < select.from.size(); ++index) {
     auto bound = BindTableSource(select.from[index], prepared.sources[index].definition,
                                  bound_subqueries[index]);
@@ -1447,7 +1500,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
         .virtual_eponymous = eponymous,
         .virtual_without_rowid = vschema.without_rowid,
         .virtual_columns = vschema.columns,
-        .name = InternSourceString(std::string{vname}),
+        .name = InternSourceString(vname),
         .alias = std::move(alias),
     };
   };
@@ -1576,7 +1629,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           .catalog_column = std::nullopt,
           .hidden = col.hidden,
           .origin_database = std::string_view{"main"},
-          .origin_table = InternSourceString(std::string{definition.name}),
+          .origin_table = InternSourceString(definition.name),
           .origin_column = col_name,
       });
     }
@@ -1642,7 +1695,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
         const std::string_view schema_db =
             catalog_->SchemaNameForDatabase(*definition.schema_table_db_index)
                 .value_or(catalog_->schema_name());
-        origin_db = InternSourceString(std::string{schema_db});
+        origin_db = InternSourceString(schema_db);
         origin_tbl = (*definition.schema_table_db_index == kTempDatabaseIndex)
                          ? std::string_view{"sqlite_temp_master"}
                          : std::string_view{"sqlite_master"};
@@ -1682,7 +1735,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
             ? catalog_->SchemaNameForDatabase(*definition.schema_table_db_index)
                   .value_or(catalog_->schema_name())
             : catalog_->schema_name();
-    const std::string_view interned_schema_db = InternSourceString(std::string{schema_db});
+    const std::string_view interned_schema_db = InternSourceString(schema_db);
     for (const SchemaColumnDefinition& column : kSchemaColumns) {
       impl_->source_columns.push_back(BoundSourceColumn{
           .source = *source_id,
@@ -1699,7 +1752,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
   } else {
     const std::string_view table_db =
         catalog_->SchemaNameForDatabase(table->database_index).value_or(table->schema_name);
-    const std::string_view interned_table_db = InternSourceString(std::string{table_db});
+    const std::string_view interned_table_db = InternSourceString(table_db);
     for (std::size_t index = 0; index < table->columns.size(); ++index) {
       const CatalogColumn& column = table->columns[index];
       impl_->source_columns.push_back(BoundSourceColumn{

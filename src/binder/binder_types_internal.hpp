@@ -404,6 +404,7 @@ struct BindingArenaCheckpoint {
   std::size_t source_columns;
   std::size_t aggregate_invocations;
   std::size_t registered_collations;
+  std::span<const std::string> core_registered_collations{};
   std::uint32_t next_source;
   std::size_t captures;
   std::size_t active_windows;
@@ -481,6 +482,8 @@ struct PreparedSelectCore {
 struct PreparedQuerySources {
   PreparedSelectCore first;
   std::vector<PreparedSelectCore> compounds{};
+  std::optional<std::size_t> with_cte_scope{};
+  std::optional<std::size_t> with_cte_parent{};
   bool expanded = false;
 
   [[nodiscard]] PreparedSelectCore& core(std::size_t index) noexcept {
@@ -772,10 +775,17 @@ class NativeExpressionComparison final {
 
 struct BoundSelect::Impl final {
   explicit Impl(SyntaxTree tree) noexcept : syntax(std::move(tree)) {}
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
+  ~Impl() = default;
 
   SyntaxTree syntax;
   CatalogSnapshotPtr catalog;
   std::uint64_t registration_generation = 0;
+  std::array<char, 256> inline_source_strings_{};
+  std::size_t inline_source_strings_used_ = 0U;
   std::forward_list<std::string> owned_source_strings;
   std::vector<BoundSourceColumn> source_columns;
   std::vector<BoundCollation> collations;
@@ -785,6 +795,7 @@ struct BoundSelect::Impl final {
   std::vector<std::optional<ExpressionId>> expression_origins;
   std::vector<BoundValuesGenerationRoot> native_values_generation_roots;
   std::vector<std::string> registered_collations;
+  std::span<const std::string> core_registered_collations{};
   std::vector<BoundAggregateFunction> aggregate_functions;
   std::vector<BoundAggregateInvocation> aggregate_invocations;
   std::vector<BoundQueryCore> query_cores;

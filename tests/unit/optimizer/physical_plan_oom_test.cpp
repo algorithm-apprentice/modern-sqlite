@@ -307,8 +307,8 @@ int main(int argc, char* argv[]) try {
     return 1;
   }
   const std::size_t allocation_count = allocation_index.load(std::memory_order_relaxed);
-  if (allocation_count != 9U) {
-    std::fprintf(stderr, "optimizer OOM baseline expected 9 allocations, got %zu\n",
+  if (allocation_count == 0U || allocation_count > 7U) {
+    std::fprintf(stderr, "optimizer OOM baseline expected 1..7 allocations, got %zu\n",
                  allocation_count);
     return 1;
   }

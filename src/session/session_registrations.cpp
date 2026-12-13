@@ -1073,7 +1073,10 @@ Status SessionRegistrationTable::RebuildSnapshot() try {
       }
     }
 
-    next->registry.emplace(next->scalars, next->aggregate_ptrs);
+    next->scalar_index = FunctionLookupIndex::BuildScalars(next->scalars);
+    next->aggregate_index = FunctionLookupIndex::BuildAggregates(next->aggregate_ptrs);
+    next->registry.emplace(next->scalars, next->aggregate_ptrs, &next->scalar_index,
+                           &next->aggregate_index);
   }
 
   // Built-in collations first unless overridden by a custom collation of the same name.

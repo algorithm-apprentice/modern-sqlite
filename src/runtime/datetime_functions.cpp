@@ -637,6 +637,10 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
   return false;
 }
 
+[[nodiscard]] constexpr char AsciiLowerChar(char ch) noexcept {
+  return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+}
+
 [[nodiscard]] bool ApplyModifier(const SqlValue& mod_val, bool is_first, DateTime& dt) {
   if (mod_val.type() == SqlValueType::Null) {
     return false;
@@ -659,49 +663,60 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
   if (mod.empty()) {
     return false;
   }
+  const char mod_first = AsciiLowerChar(mod[0]);
 
   // First-modifier-only numeric interpretation modifiers.
-  if (AsciiEqualsNoCase(mod, "unixepoch")) {
-    if (!is_first || !dt.raw_s) {
-      return false;
-    }
-    const double ms_d = dt.second * 1000.0;
-    if (std::isnan(ms_d) || std::isinf(ms_d) || ms_d < -2.2e14 || ms_d > 3.0e14) {
-      return false;
-    }
-    dt.jd_ms = kUnixEpochJdMs + static_cast<std::int64_t>(std::llround(ms_d));
-    dt.valid_jd = true;
-    ClearYmdHmsTz(dt);
-    dt.raw_s = false;
-    return IsValidJdMs(dt.jd_ms);
-  }
-  if (AsciiEqualsNoCase(mod, "julianday")) {
-    if (!is_first || !dt.raw_s || !dt.valid_jd) {
-      return false;
-    }
-    dt.raw_s = false;
-    return IsValidJdMs(dt.jd_ms);
-  }
-  if (AsciiEqualsNoCase(mod, "auto")) {
-    if (!is_first || !dt.raw_s) {
-      return false;
-    }
-    dt.raw_s = false;
-    if (dt.second >= 0.0 && dt.second < kMaxValidJdDouble) {
-      dt.jd_ms =
-          static_cast<std::int64_t>(std::llround(dt.second * static_cast<double>(kMsPerDay)));
-      dt.valid_jd = true;
-      ClearYmdHmsTz(dt);
-      return IsValidJdMs(dt.jd_ms);
-    }
-    const double ms_d = dt.second * 1000.0;
-    if (std::isnan(ms_d) || std::isinf(ms_d) || ms_d < -2.2e14 || ms_d > 3.0e14) {
-      return false;
-    }
-    dt.jd_ms = kUnixEpochJdMs + static_cast<std::int64_t>(std::llround(ms_d));
-    dt.valid_jd = true;
-    ClearYmdHmsTz(dt);
-    return IsValidJdMs(dt.jd_ms);
+  switch (mod_first) {
+    case 'u':
+      if (AsciiEqualsNoCase(mod, "unixepoch")) {
+        if (!is_first || !dt.raw_s) {
+          return false;
+        }
+        const double ms_d = dt.second * 1000.0;
+        if (std::isnan(ms_d) || std::isinf(ms_d) || ms_d < -2.2e14 || ms_d > 3.0e14) {
+          return false;
+        }
+        dt.jd_ms = kUnixEpochJdMs + static_cast<std::int64_t>(std::llround(ms_d));
+        dt.valid_jd = true;
+        ClearYmdHmsTz(dt);
+        dt.raw_s = false;
+        return IsValidJdMs(dt.jd_ms);
+      }
+      break;
+    case 'j':
+      if (AsciiEqualsNoCase(mod, "julianday")) {
+        if (!is_first || !dt.raw_s || !dt.valid_jd) {
+          return false;
+        }
+        dt.raw_s = false;
+        return IsValidJdMs(dt.jd_ms);
+      }
+      break;
+    case 'a':
+      if (AsciiEqualsNoCase(mod, "auto")) {
+        if (!is_first || !dt.raw_s) {
+          return false;
+        }
+        dt.raw_s = false;
+        if (dt.second >= 0.0 && dt.second < kMaxValidJdDouble) {
+          dt.jd_ms =
+              static_cast<std::int64_t>(std::llround(dt.second * static_cast<double>(kMsPerDay)));
+          dt.valid_jd = true;
+          ClearYmdHmsTz(dt);
+          return IsValidJdMs(dt.jd_ms);
+        }
+        const double ms_d = dt.second * 1000.0;
+        if (std::isnan(ms_d) || std::isinf(ms_d) || ms_d < -2.2e14 || ms_d > 3.0e14) {
+          return false;
+        }
+        dt.jd_ms = kUnixEpochJdMs + static_cast<std::int64_t>(std::llround(ms_d));
+        dt.valid_jd = true;
+        ClearYmdHmsTz(dt);
+        return IsValidJdMs(dt.jd_ms);
+      }
+      break;
+    default:
+      break;
   }
 
   if (!dt.valid_jd && !dt.valid_ymd) {
@@ -709,107 +724,126 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
   }
   dt.raw_s = false;
 
-  if (AsciiEqualsNoCase(mod, "subsec") || AsciiEqualsNoCase(mod, "subsecond")) {
-    dt.use_subsec = true;
-    return true;
-  }
-  if (AsciiEqualsNoCase(mod, "ceiling")) {
-    dt.month_overflow_days = 0;
-    return true;
-  }
-  if (AsciiEqualsNoCase(mod, "floor")) {
-    if (dt.month_overflow_days > 0) {
-      ComputeJd(dt);
-      dt.jd_ms -= static_cast<std::int64_t>(dt.month_overflow_days) * kMsPerDay;
-      ClearYmdHmsTz(dt);
+  switch (mod_first) {
+    case 's':
+      if (AsciiEqualsNoCase(mod, "subsec") || AsciiEqualsNoCase(mod, "subsecond")) {
+        dt.use_subsec = true;
+        return true;
+      }
       dt.month_overflow_days = 0;
-    }
-    return true;
-  }
-
-  dt.month_overflow_days = 0;
-
-  if (AsciiEqualsNoCase(mod, "start of year")) {
-    ComputeYmd(dt);
-    dt.month = 1;
-    dt.day = 1;
-    dt.hour = 0;
-    dt.minute = 0;
-    dt.second = 0.0;
-    dt.valid_hms = true;
-    dt.valid_jd = false;
-    dt.valid_tz = false;
-    ComputeJd(dt);
-    return IsValidJdMs(dt.jd_ms);
-  }
-  if (AsciiEqualsNoCase(mod, "start of month")) {
-    ComputeYmd(dt);
-    dt.day = 1;
-    dt.hour = 0;
-    dt.minute = 0;
-    dt.second = 0.0;
-    dt.valid_hms = true;
-    dt.valid_jd = false;
-    dt.valid_tz = false;
-    ComputeJd(dt);
-    return IsValidJdMs(dt.jd_ms);
-  }
-  if (AsciiEqualsNoCase(mod, "start of day")) {
-    ComputeYmd(dt);
-    dt.hour = 0;
-    dt.minute = 0;
-    dt.second = 0.0;
-    dt.valid_hms = true;
-    dt.valid_jd = false;
-    dt.valid_tz = false;
-    ComputeJd(dt);
-    return IsValidJdMs(dt.jd_ms);
-  }
-  if (AsciiEqualsNoCase(mod, "localtime")) {
-    ComputeJd(dt);
-    const auto off = LocalOffsetMsAtUtcMs(dt.jd_ms - kUnixEpochJdMs);
-    if (!off.has_value()) {
-      return false;
-    }
-    dt.jd_ms += *off;
-    ClearYmdHmsTz(dt);
-    return IsValidJdMs(dt.jd_ms);
-  }
-  if (AsciiEqualsNoCase(mod, "utc")) {
-    ComputeJd(dt);
-    const std::int64_t local_ms = dt.jd_ms - kUnixEpochJdMs;
-    const auto off1 = LocalOffsetMsAtUtcMs(local_ms);
-    if (!off1.has_value()) {
-      return false;
-    }
-    const auto off2 = LocalOffsetMsAtUtcMs(local_ms - *off1);
-    dt.jd_ms -= off2.has_value() ? *off2 : *off1;
-    ClearYmdHmsTz(dt);
-    return IsValidJdMs(dt.jd_ms);
-  }
-
-  // weekday N (0 = Sunday .. 6 = Saturday)
-  if (mod.size() >= 8U && AsciiEqualsNoCase(mod.substr(0U, 7U), "weekday") &&
-      IsAsciiSpace(mod[7])) {
-    double wd_d = 0.0;
-    if (!ParsePureNumber(mod.substr(8U), wd_d) || wd_d < 0.0 || wd_d >= 7.0 ||
-        std::floor(wd_d) != wd_d) {
-      return false;
-    }
-    const int target_wd = static_cast<int>(wd_d);
-    ComputeJd(dt);
-    const std::int64_t z = FloorDiv(dt.jd_ms + kHalfDayMs, kMsPerDay);
-    int cur_wd = static_cast<int>((z + 1LL) % 7LL);  // JD 0 (-4713-11-24) was Monday (1)
-    if (cur_wd < 0) {
-      cur_wd += 7;
-    }
-    int diff = target_wd - cur_wd;
-    if (diff < 0) {
-      diff += 7;
-    }
-    dt.jd_ms += static_cast<std::int64_t>(diff) * kMsPerDay;
-    ClearYmdHmsTz(dt);
-    return IsValidJdMs(dt.jd_ms);
+      if (AsciiEqualsNoCase(mod, "start of year")) {
+        ComputeYmd(dt);
+        dt.month = 1;
+        dt.day = 1;
+        dt.hour = 0;
+        dt.minute = 0;
+        dt.second = 0.0;
+        dt.valid_hms = true;
+        dt.valid_jd = false;
+        dt.valid_tz = false;
+        ComputeJd(dt);
+        return IsValidJdMs(dt.jd_ms);
+      }
+      if (AsciiEqualsNoCase(mod, "start of month")) {
+        ComputeYmd(dt);
+        dt.day = 1;
+        dt.hour = 0;
+        dt.minute = 0;
+        dt.second = 0.0;
+        dt.valid_hms = true;
+        dt.valid_jd = false;
+        dt.valid_tz = false;
+        ComputeJd(dt);
+        return IsValidJdMs(dt.jd_ms);
+      }
+      if (AsciiEqualsNoCase(mod, "start of day")) {
+        ComputeYmd(dt);
+        dt.hour = 0;
+        dt.minute = 0;
+        dt.second = 0.0;
+        dt.valid_hms = true;
+        dt.valid_jd = false;
+        dt.valid_tz = false;
+        ComputeJd(dt);
+        return IsValidJdMs(dt.jd_ms);
+      }
+      break;
+    case 'c':
+      if (AsciiEqualsNoCase(mod, "ceiling")) {
+        dt.month_overflow_days = 0;
+        return true;
+      }
+      dt.month_overflow_days = 0;
+      break;
+    case 'f':
+      if (AsciiEqualsNoCase(mod, "floor")) {
+        if (dt.month_overflow_days > 0) {
+          ComputeJd(dt);
+          dt.jd_ms -= static_cast<std::int64_t>(dt.month_overflow_days) * kMsPerDay;
+          ClearYmdHmsTz(dt);
+          dt.month_overflow_days = 0;
+        }
+        return true;
+      }
+      dt.month_overflow_days = 0;
+      break;
+    case 'l':
+      dt.month_overflow_days = 0;
+      if (AsciiEqualsNoCase(mod, "localtime")) {
+        ComputeJd(dt);
+        const auto off = LocalOffsetMsAtUtcMs(dt.jd_ms - kUnixEpochJdMs);
+        if (!off.has_value()) {
+          return false;
+        }
+        dt.jd_ms += *off;
+        ClearYmdHmsTz(dt);
+        return IsValidJdMs(dt.jd_ms);
+      }
+      break;
+    case 'u':
+      dt.month_overflow_days = 0;
+      if (AsciiEqualsNoCase(mod, "utc")) {
+        ComputeJd(dt);
+        const std::int64_t local_ms = dt.jd_ms - kUnixEpochJdMs;
+        const auto off1 = LocalOffsetMsAtUtcMs(local_ms);
+        if (!off1.has_value()) {
+          return false;
+        }
+        const auto off2 = LocalOffsetMsAtUtcMs(local_ms - *off1);
+        dt.jd_ms -= off2.has_value() ? *off2 : *off1;
+        ClearYmdHmsTz(dt);
+        return IsValidJdMs(dt.jd_ms);
+      }
+      break;
+    case 'w':
+      dt.month_overflow_days = 0;
+      // weekday N (0 = Sunday .. 6 = Saturday)
+      if (mod.size() >= 8U && AsciiEqualsNoCase(mod.substr(0U, 7U), "weekday") &&
+          IsAsciiSpace(mod[7])) {
+        double wd_d = 0.0;
+        if (!ParsePureNumber(mod.substr(8U), wd_d) || wd_d < 0.0 || wd_d >= 7.0 ||
+            std::floor(wd_d) != wd_d) {
+          return false;
+        }
+        const int target_wd = static_cast<int>(wd_d);
+        ComputeJd(dt);
+        const std::int64_t z = FloorDiv(dt.jd_ms + kHalfDayMs, kMsPerDay);
+        int cur_wd = static_cast<int>((z + 1LL) % 7LL);  // JD 0 (-4713-11-24) was Monday (1)
+        if (cur_wd < 0) {
+          cur_wd += 7;
+        }
+        int diff = target_wd - cur_wd;
+        if (diff < 0) {
+          diff += 7;
+        }
+        dt.jd_ms += static_cast<std::int64_t>(diff) * kMsPerDay;
+        ClearYmdHmsTz(dt);
+        return IsValidJdMs(dt.jd_ms);
+      }
+      break;
+    default:
+      dt.month_overflow_days = 0;
+      break;
   }
 
   // Signed ISO shift modifier (±HH:MM... or ±YYYY-MM-DD...)
@@ -842,72 +876,93 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
     return false;
   }
   const std::string_view unit = TrimAscii(mod.substr(pos));
+  if (unit.empty()) {
+    return false;
+  }
 
-  if (AsciiEqualsNoCase(unit, "second") || AsciiEqualsNoCase(unit, "seconds")) {
-    ComputeJd(dt);
-    dt.jd_ms += static_cast<std::int64_t>(std::llround(amount * static_cast<double>(kMsPerSecond)));
-    ClearYmdHmsTz(dt);
-    return IsValidJdMs(dt.jd_ms);
+  switch (AsciiLowerChar(unit[0])) {
+    case 's':
+      if (AsciiEqualsNoCase(unit, "second") || AsciiEqualsNoCase(unit, "seconds")) {
+        ComputeJd(dt);
+        dt.jd_ms +=
+            static_cast<std::int64_t>(std::llround(amount * static_cast<double>(kMsPerSecond)));
+        ClearYmdHmsTz(dt);
+        return IsValidJdMs(dt.jd_ms);
+      }
+      return false;
+    case 'm':
+      if (AsciiEqualsNoCase(unit, "minute") || AsciiEqualsNoCase(unit, "minutes")) {
+        ComputeJd(dt);
+        dt.jd_ms +=
+            static_cast<std::int64_t>(std::llround(amount * static_cast<double>(kMsPerMinute)));
+        ClearYmdHmsTz(dt);
+        return IsValidJdMs(dt.jd_ms);
+      }
+      if (AsciiEqualsNoCase(unit, "month") || AsciiEqualsNoCase(unit, "months")) {
+        ComputeYmdHms(dt);
+        const auto whole = static_cast<std::int64_t>(amount);
+        const double frac = amount - static_cast<double>(whole);
+        const std::int64_t total_m =
+            static_cast<std::int64_t>(dt.year) * 12LL + (dt.month - 1) + whole;
+        dt.year = static_cast<int>(FloorDiv(total_m, 12LL));
+        dt.month = static_cast<int>(total_m - static_cast<std::int64_t>(dt.year) * 12LL) + 1;
+        const int dim = DaysInMonth(dt.year, dt.month);
+        const int overflow = (dt.day > dim) ? (dt.day - dim) : 0;
+        dt.valid_jd = false;
+        ComputeJd(dt);
+        if (frac != 0.0) {
+          dt.jd_ms +=
+              static_cast<std::int64_t>(std::llround(frac * 30.0 * static_cast<double>(kMsPerDay)));
+          dt.month_overflow_days = 0;
+        } else {
+          dt.month_overflow_days = overflow;
+        }
+        ClearYmdHmsTz(dt);
+        return IsValidJdMs(dt.jd_ms);
+      }
+      return false;
+    case 'h':
+      if (AsciiEqualsNoCase(unit, "hour") || AsciiEqualsNoCase(unit, "hours")) {
+        ComputeJd(dt);
+        dt.jd_ms +=
+            static_cast<std::int64_t>(std::llround(amount * static_cast<double>(kMsPerHour)));
+        ClearYmdHmsTz(dt);
+        return IsValidJdMs(dt.jd_ms);
+      }
+      return false;
+    case 'd':
+      if (AsciiEqualsNoCase(unit, "day") || AsciiEqualsNoCase(unit, "days")) {
+        ComputeJd(dt);
+        dt.jd_ms +=
+            static_cast<std::int64_t>(std::llround(amount * static_cast<double>(kMsPerDay)));
+        ClearYmdHmsTz(dt);
+        return IsValidJdMs(dt.jd_ms);
+      }
+      return false;
+    case 'y':
+      if (AsciiEqualsNoCase(unit, "year") || AsciiEqualsNoCase(unit, "years")) {
+        ComputeYmdHms(dt);
+        const auto whole = static_cast<std::int64_t>(amount);
+        const double frac = amount - static_cast<double>(whole);
+        dt.year += static_cast<int>(whole);
+        const int dim = DaysInMonth(dt.year, dt.month);
+        const int overflow = (dt.day > dim) ? (dt.day - dim) : 0;
+        dt.valid_jd = false;
+        ComputeJd(dt);
+        if (frac != 0.0) {
+          dt.jd_ms += static_cast<std::int64_t>(
+              std::llround(frac * 365.0 * static_cast<double>(kMsPerDay)));
+          dt.month_overflow_days = 0;
+        } else {
+          dt.month_overflow_days = overflow;
+        }
+        ClearYmdHmsTz(dt);
+        return IsValidJdMs(dt.jd_ms);
+      }
+      return false;
+    default:
+      return false;
   }
-  if (AsciiEqualsNoCase(unit, "minute") || AsciiEqualsNoCase(unit, "minutes")) {
-    ComputeJd(dt);
-    dt.jd_ms += static_cast<std::int64_t>(std::llround(amount * static_cast<double>(kMsPerMinute)));
-    ClearYmdHmsTz(dt);
-    return IsValidJdMs(dt.jd_ms);
-  }
-  if (AsciiEqualsNoCase(unit, "hour") || AsciiEqualsNoCase(unit, "hours")) {
-    ComputeJd(dt);
-    dt.jd_ms += static_cast<std::int64_t>(std::llround(amount * static_cast<double>(kMsPerHour)));
-    ClearYmdHmsTz(dt);
-    return IsValidJdMs(dt.jd_ms);
-  }
-  if (AsciiEqualsNoCase(unit, "day") || AsciiEqualsNoCase(unit, "days")) {
-    ComputeJd(dt);
-    dt.jd_ms += static_cast<std::int64_t>(std::llround(amount * static_cast<double>(kMsPerDay)));
-    ClearYmdHmsTz(dt);
-    return IsValidJdMs(dt.jd_ms);
-  }
-  if (AsciiEqualsNoCase(unit, "month") || AsciiEqualsNoCase(unit, "months")) {
-    ComputeYmdHms(dt);
-    const auto whole = static_cast<std::int64_t>(amount);
-    const double frac = amount - static_cast<double>(whole);
-    const std::int64_t total_m = static_cast<std::int64_t>(dt.year) * 12LL + (dt.month - 1) + whole;
-    dt.year = static_cast<int>(FloorDiv(total_m, 12LL));
-    dt.month = static_cast<int>(total_m - static_cast<std::int64_t>(dt.year) * 12LL) + 1;
-    const int dim = DaysInMonth(dt.year, dt.month);
-    const int overflow = (dt.day > dim) ? (dt.day - dim) : 0;
-    dt.valid_jd = false;
-    ComputeJd(dt);
-    if (frac != 0.0) {
-      dt.jd_ms +=
-          static_cast<std::int64_t>(std::llround(frac * 30.0 * static_cast<double>(kMsPerDay)));
-      dt.month_overflow_days = 0;
-    } else {
-      dt.month_overflow_days = overflow;
-    }
-    ClearYmdHmsTz(dt);
-    return IsValidJdMs(dt.jd_ms);
-  }
-  if (AsciiEqualsNoCase(unit, "year") || AsciiEqualsNoCase(unit, "years")) {
-    ComputeYmdHms(dt);
-    const auto whole = static_cast<std::int64_t>(amount);
-    const double frac = amount - static_cast<double>(whole);
-    dt.year += static_cast<int>(whole);
-    const int dim = DaysInMonth(dt.year, dt.month);
-    const int overflow = (dt.day > dim) ? (dt.day - dim) : 0;
-    dt.valid_jd = false;
-    ComputeJd(dt);
-    if (frac != 0.0) {
-      dt.jd_ms +=
-          static_cast<std::int64_t>(std::llround(frac * 365.0 * static_cast<double>(kMsPerDay)));
-      dt.month_overflow_days = 0;
-    } else {
-      dt.month_overflow_days = overflow;
-    }
-    ClearYmdHmsTz(dt);
-    return IsValidJdMs(dt.jd_ms);
-  }
-  return false;
 }
 
 [[nodiscard]] bool ParseAndApplyModifiers(std::span<const SqlValue> args, DateTime& dt) {

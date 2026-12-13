@@ -164,7 +164,7 @@ int main() try {
 
   for (const std::string& token :
        {"'" + std::string(4096, 'a') + "'", "x'" + std::string(8192, 'a') + "'",
-        "1" + std::string(4096, '0')}) {
+        "1_0" + std::string(4095, '0')}) {
     const std::string ignored_sql = "SELECT EXISTS(SELECT " + token + " AS x) AS present";
     const std::string required_sql = "SELECT (SELECT " + token + " AS x) AS present";
     const std::size_t ignored = BindAllocationCount(ignored_sql, catalog);
@@ -177,6 +177,18 @@ int main() try {
           BindAllocationCount(required_sql, catalog) != required) {
         return 1;
       }
+    }
+  }
+  {
+    // Plain decimal numeric literals without underscores parse into inline SqlValue::Real without
+    // allocating a stripped copy buffer.
+    const std::string token = "1" + std::string(4096, '0');
+    const std::string ignored_sql = "SELECT EXISTS(SELECT " + token + " AS x) AS present";
+    const std::string required_sql = "SELECT (SELECT " + token + " AS x) AS present";
+    const std::size_t ignored = BindAllocationCount(ignored_sql, catalog);
+    const std::size_t required = BindAllocationCount(required_sql, catalog);
+    if (ignored == 0U || required > ignored || required > 256U) {
+      return 1;
     }
   }
 

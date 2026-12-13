@@ -714,13 +714,15 @@ bool StatementBinder::QualifiedSourceMatches(
         v.scope == SchemaScope::Temp ? std::string_view{"temp"} : catalog_->schema_name();
     return NamesEqual(*qualification.schema, vschema);
   }
-  const std::string_view schema =
-      source.table.has_value()
-          ? std::string_view{catalog_->table(*source.table).schema_name}
-          : (source.schema_table || source.virtual_table ? catalog_->schema_name()
-                                                         : std::string_view{"*"});
-  if (qualification.schema.has_value() && !NamesEqual(*qualification.schema, schema)) {
-    return false;
+  if (qualification.schema.has_value()) {
+    const std::string_view schema =
+        source.table.has_value()
+            ? std::string_view{catalog_->table(*source.table).schema_name}
+            : (source.schema_table || source.virtual_table ? catalog_->schema_name()
+                                                           : std::string_view{"*"});
+    if (!NamesEqual(*qualification.schema, schema)) {
+      return false;
+    }
   }
   const std::string_view qualifier = qualification.name;
   if (source.alias.has_value()) {

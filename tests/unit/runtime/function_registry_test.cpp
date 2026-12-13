@@ -1428,5 +1428,78 @@ TEST(CoreFunctionTest, CompiledLikePatternMatchesReferenceAcrossKindsUtf8AndEmbe
   EXPECT_EQ(BuiltinScalarKind::Like, (*fn)->builtin_kind());
 }
 
+TEST(FunctionRegistryTest, LookupIndexAndFindScalarAggregatePreservePrecedenceAndBuiltinFlags) {
+  const auto custom_cb = [](const ScalarFunctionContext&,
+                            std::span<const SqlValue>) -> Result<SqlValue> {
+    return SqlValue::Integer(42);
+  };
+  std::vector<ScalarFunction> scalars(CoreFunctionRegistry().functions().begin(),
+                                      CoreFunctionRegistry().functions().end());
+  scalars.emplace_back("my_udf", FunctionArity::AtLeast(1U), FunctionDeterminism::Deterministic,
+                       FunctionCollationUse::None, custom_cb);
+  scalars.emplace_back("my_udf", FunctionArity::Exact(2U), FunctionDeterminism::Deterministic,
+                       FunctionCollationUse::None, custom_cb);
+
+  const FunctionLookupIndex scalar_index = FunctionLookupIndex::BuildScalars(scalars);
+  ASSERT_TRUE(scalar_index.valid());
+
+  std::vector<const AggregateFunction*> agg_ptrs;
+  for (const AggregateFunction& agg : CoreFunctionRegistry().aggregate_functions()) {
+    agg_ptrs.push_back(&agg);
+  }
+  const FunctionLookupIndex agg_index = FunctionLookupIndex::BuildAggregates(agg_ptrs);
+  ASSERT_TRUE(agg_index.valid());
+
+  const FunctionRegistry indexed{scalars, agg_ptrs, &scalar_index, &agg_index};
+
+  // Exact arity beats variadic arity; case-insensitive lookup works.
+  bool found = false;
+  const ScalarFunction* exact = indexed.FindScalar("MY_UDF", 2U, &found);
+  ASSERT_NE(nullptr, exact);
+  EXPECT_TRUE(found);
+  EXPECT_TRUE(exact->arity().is_exact());
+  EXPECT_FALSE(exact->is_library_builtin());
+  EXPECT_EQ(BuiltinScalarKind::Other, exact->builtin_kind());
+
+  const ScalarFunction* variadic = indexed.FindScalar("my_udf", 3U, &found);
+  ASSERT_NE(nullptr, variadic);
+  EXPECT_TRUE(found);
+  EXPECT_FALSE(variadic->arity().is_exact());
+
+  // Wrong arity reports name_found = true with nullptr return (zero error formatting).
+  found = false;
+  EXPECT_EQ(nullptr, indexed.FindScalar("my_udf", 0U, &found));
+  EXPECT_TRUE(found);
+
+  // Missing function reports name_found = false.
+  found = true;
+  EXPECT_EQ(nullptr, indexed.FindScalar("no_such_fn", 1U, &found));
+  EXPECT_FALSE(found);
+
+  // Copied core builtins retain consteval library-builtin and column-argument metadata.
+  const ScalarFunction* len = indexed.FindScalar("LENGTH", 1U, &found);
+  ASSERT_NE(nullptr, len);
+  EXPECT_TRUE(len->is_library_builtin());
+  EXPECT_EQ(BuiltinScalarKind::Length, len->builtin_kind());
+  EXPECT_EQ(ColumnArgumentUse::BlobLength, len->column_argument_use());
+
+  const ScalarFunction* ty = indexed.FindScalar("typeof", 1U, &found);
+  ASSERT_NE(nullptr, ty);
+  EXPECT_TRUE(ty->is_library_builtin());
+  EXPECT_EQ(BuiltinScalarKind::Typeof, ty->builtin_kind());
+  EXPECT_EQ(ColumnArgumentUse::StorageType, ty->column_argument_use());
+
+  // Indexed aggregate lookup works with case folding and miss distinction.
+  found = false;
+  const AggregateFunction* sum_fn = indexed.FindAggregate("SUM", 1U, &found);
+  ASSERT_NE(nullptr, sum_fn);
+  EXPECT_TRUE(found);
+  EXPECT_EQ(BuiltinAggregateKind::Sum, sum_fn->builtin_kind());
+
+  found = false;
+  EXPECT_EQ(nullptr, indexed.FindAggregate("sum", 2U, &found));
+  EXPECT_TRUE(found);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

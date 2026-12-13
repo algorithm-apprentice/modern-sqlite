@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -212,24 +213,157 @@ struct RowIdCandidatePlan {
   std::optional<PhysicalInKeySource> in_source{};
 };
 
+class SmallBitset final {
+ public:
+  SmallBitset() noexcept = default;
+  SmallBitset(const SmallBitset&) = default;
+  SmallBitset& operator=(const SmallBitset&) = default;
+  SmallBitset(SmallBitset&& other) noexcept
+      : size_(std::exchange(other.size_, 0U)),
+        inline_bits_(std::exchange(other.inline_bits_, 0U)),
+        overflow_(std::move(other.overflow_)) {}
+  SmallBitset& operator=(SmallBitset&& other) noexcept {
+    if (this != &other) {
+      size_ = std::exchange(other.size_, 0U);
+      inline_bits_ = std::exchange(other.inline_bits_, 0U);
+      overflow_ = std::move(other.overflow_);
+    }
+    return *this;
+  }
+  ~SmallBitset() = default;
+  explicit SmallBitset(std::size_t bit_count) { AssignFalse(bit_count); }
+
+  void AssignFalse(std::size_t bit_count) {
+    size_ = bit_count;
+    inline_bits_ = 0U;
+    if (bit_count <= 64U) {
+      overflow_.clear();
+    } else {
+      overflow_.assign((bit_count + 63U) / 64U, 0U);
+    }
+  }
+
+  void ClearAll() noexcept {
+    inline_bits_ = 0U;
+    std::ranges::fill(overflow_, std::uint64_t{0U});
+  }
+
+  [[nodiscard]] std::size_t size() const noexcept { return size_; }
+  [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
+
+  [[nodiscard]] bool NoneSet() const noexcept {
+    if (size_ <= 64U) {
+      return inline_bits_ == 0U;
+    }
+    return std::ranges::all_of(overflow_, [](std::uint64_t w) noexcept { return w == 0U; });
+  }
+
+  [[nodiscard]] bool Test(std::size_t index) const noexcept {
+    assert(index < size_);
+    if (size_ <= 64U) {
+      return (inline_bits_ & (std::uint64_t{1} << index)) != 0U;
+    }
+    return (overflow_[index >> 6U] & (std::uint64_t{1} << (index & 63U))) != 0U;
+  }
+
+  void Set(std::size_t index, bool value = true) noexcept {
+    assert(index < size_);
+    if (size_ <= 64U) {
+      const std::uint64_t mask = std::uint64_t{1} << index;
+      if (value) {
+        inline_bits_ |= mask;
+      } else {
+        inline_bits_ &= ~mask;
+      }
+    } else {
+      const std::uint64_t mask = std::uint64_t{1} << (index & 63U);
+      if (value) {
+        overflow_[index >> 6U] |= mask;
+      } else {
+        overflow_[index >> 6U] &= ~mask;
+      }
+    }
+  }
+
+  [[nodiscard]] std::size_t CountFalse() const noexcept {
+    if (size_ == 0U) {
+      return 0U;
+    }
+    if (size_ <= 64U) {
+      return size_ - static_cast<std::size_t>(std::popcount(inline_bits_));
+    }
+    std::size_t ones = 0U;
+    for (const std::uint64_t w : overflow_) {
+      ones += static_cast<std::size_t>(std::popcount(w));
+    }
+    return size_ - ones;
+  }
+
+  [[nodiscard]] bool SubsetOf(const SmallBitset& other) const noexcept {
+    assert(size_ == other.size_);
+    if (size_ <= 64U) {
+      return (inline_bits_ & ~other.inline_bits_) == 0U;
+    }
+    for (std::size_t i = 0U; i < overflow_.size(); ++i) {
+      if ((overflow_[i] & ~other.overflow_[i]) != 0U) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  template <typename Fn>
+  void ForEachSet(Fn&& fn) const {
+    if (size_ <= 64U) {
+      std::uint64_t bits = inline_bits_;
+      while (bits != 0U) {
+        const auto idx = static_cast<std::size_t>(std::countr_zero(bits));
+        fn(idx);
+        bits &= bits - 1U;
+      }
+      return;
+    }
+    for (std::size_t w = 0U; w < overflow_.size(); ++w) {
+      std::uint64_t bits = overflow_[w];
+      while (bits != 0U) {
+        const auto idx = (w << 6U) + static_cast<std::size_t>(std::countr_zero(bits));
+        fn(idx);
+        bits &= bits - 1U;
+      }
+    }
+  }
+
+  [[nodiscard]] bool operator==(const SmallBitset& other) const noexcept {
+    if (size_ != other.size_) {
+      return false;
+    }
+    return size_ <= 64U ? inline_bits_ == other.inline_bits_ : overflow_ == other.overflow_;
+  }
+
+ private:
+  std::size_t size_ = 0U;
+  std::uint64_t inline_bits_ = 0U;
+  std::vector<std::uint64_t> overflow_{};
+};
+
 struct RowIdRangeCandidatePlan {
   PhysicalRowIdRangeNode node{};
-  std::vector<bool> selected_terms{};
+  SmallBitset selected_terms{};
 };
 
 struct IndexCandidatePlan {
   PhysicalIndexScanNode node{};
-  std::vector<bool> selected_terms{};
+  SmallBitset selected_terms{};
 };
 
 struct AutomaticCandidatePlan {
   PhysicalAutomaticIndexNode node{};
-  std::vector<bool> selected_terms{};
+  SmallBitset selected_terms{};
 };
 
 struct VirtualTableCandidatePlan {
   PhysicalVirtualTablePlan plan{};
-  std::vector<bool> selected_terms{};
+  SmallBitset selected_terms{};
 };
 
 using ReadAccessPayload =
@@ -848,26 +982,27 @@ struct IndexConstraintMatch {
 }
 
 struct RequiredSourceValues {
-  std::vector<bool> columns{};
+  SmallBitset columns{};
   bool rowid = false;
 };
 
 [[nodiscard]] RequiredSourceValues DiscoverRequiredSourceValues(
     const BoundQueryView& bound_select, BoundSourceId source_id, const CatalogTable& table,
-    std::span<const ReadPredicateTerm> predicates, const std::vector<bool>& selected_terms,
+    std::span<const ReadPredicateTerm> predicates, const SmallBitset& selected_terms,
     const BoundSelectCore* select_core);
 
 [[nodiscard]] RequiredSourceValues DiscoverRequiredSubqueryValues(
     const BoundQueryView& bound_select, const BoundTableSource& source,
-    std::span<const ReadPredicateTerm> predicates, const std::vector<bool>& selected_terms,
+    std::span<const ReadPredicateTerm> predicates, const SmallBitset& selected_terms,
     const BoundSelectCore* select_core);
 
 [[nodiscard]] bool IsCoveringIndex(
     const BoundQueryView& bound_select, BoundSourceId source_id, const CatalogTable& table,
     const CatalogIndex& index, std::span<const ReadPredicateTerm> predicates,
-    const std::vector<bool>& selected_terms, const BoundSelectCore* select_core = nullptr,
+    const SmallBitset& selected_terms, const BoundSelectCore* select_core = nullptr,
     std::vector<PhysicalCoveringIndexExpression>* covering_expressions = nullptr,
-    bool allow_expr_substitution = true);
+    bool allow_expr_substitution = true,
+    const RequiredSourceValues* precomputed_required = nullptr);
 
 [[nodiscard]] bool BoundExpressionMatchesIndexExpression(const BoundQueryView& bound,
                                                          BoundSourceId source_id, TableId table_id,
@@ -921,11 +1056,7 @@ void VisitLoopTerms(const ReadAccessCandidate& loop, Visitor&& visitor) {
                              std::is_same_v<Payload, IndexCandidatePlan> ||
                              std::is_same_v<Payload, AutomaticCandidatePlan> ||
                              std::is_same_v<Payload, VirtualTableCandidatePlan>) {
-          for (std::size_t term = 0; term < payload.selected_terms.size(); ++term) {
-            if (payload.selected_terms[term]) {
-              visitor(term);
-            }
-          }
+          payload.selected_terms.ForEachSet(visitor);
         }
       },
       loop.payload);
@@ -988,7 +1119,7 @@ struct NonjoinedCoreAccessAnalysis {
   ReadPredicateAnalysis predicates{};
   std::vector<ReadAccessCandidate> access_candidates{};
   std::size_t selected_access = 0;
-  std::vector<bool> selected_terms{};
+  SmallBitset selected_terms{};
   std::vector<BoundExpressionId> residuals{};
   PhysicalScanDirection direction = PhysicalScanDirection::Forward;
   std::uint32_t ordered_prefix = 0;

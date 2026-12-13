@@ -90,6 +90,29 @@ TEST(CompilerContinuation, ReleasesRetainedFramesInExplicitLifoOrder) {
   EXPECT_EQ((std::array<int, 4>{3, 2, 1, 0}), released);
 }
 
+TEST(CompilerContinuation, SupportsLargerInlineCapacityAcrossOverflowAndLifoDestroy) {
+  ContinuationStack<int, 8U> pending;
+  for (int i = 0; i < 20; ++i) {
+    pending.Push(int{i});
+  }
+  EXPECT_EQ(20U, pending.size());
+  for (int i = 19; i >= 0; --i) {
+    EXPECT_EQ(i, pending.Pop());
+  }
+  EXPECT_TRUE(pending.empty());
+
+  std::array<int, 4> released{};
+  std::size_t count = 0U;
+  {
+    ContinuationStack<TrackedContinuation, 4U> inline_only;
+    inline_only.Push(TrackedContinuation{1, released, count});
+    inline_only.Push(TrackedContinuation{2, released, count});
+    inline_only.Push(TrackedContinuation{3, released, count});
+  }
+  EXPECT_EQ(3U, count);
+  EXPECT_EQ((std::array<int, 4>{3, 2, 1, 0}), released);
+}
+
 TEST(CompilerContinuation, ReturnedFramesKeepOwnershipUntilTheirCallerReleasesThem) {
   std::array<int, 4> released{};
   std::size_t count = 0;

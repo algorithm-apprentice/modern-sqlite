@@ -653,17 +653,19 @@ std::expected<NonjoinedCoreAccessAnalysis, OptimizerError> AnalyzeNonjoinedCoreA
   analysis.search_limited = planned->search_limited;
   analysis.access_candidates = std::move(planned->loops);
 
-  analysis.selected_terms.assign(analysis.predicates.terms.size(), false);
+  analysis.selected_terms.AssignFalse(analysis.predicates.terms.size());
   const ReadAccessCandidate& selected = analysis.access_candidates[analysis.selected_access];
   VisitLoopTerms(selected, [&](std::size_t term) {
-    analysis.selected_terms[term] =
-        !selected.transitive || !analysis.predicates.terms[term].equivalence;
+    analysis.selected_terms.Set(
+        term, !selected.transitive || !analysis.predicates.terms[term].equivalence);
   });
-  analysis.residuals.reserve(
-      static_cast<std::size_t>(std::ranges::count(analysis.selected_terms, false)));
-  for (std::size_t term = 0; term < analysis.predicates.terms.size(); ++term) {
-    if (!analysis.selected_terms[term]) {
-      analysis.residuals.push_back(analysis.predicates.terms[term].predicate);
+  const std::size_t residual_count = analysis.selected_terms.CountFalse();
+  if (residual_count > 0U) {
+    analysis.residuals.reserve(residual_count);
+    for (std::size_t term = 0; term < analysis.predicates.terms.size(); ++term) {
+      if (!analysis.selected_terms.Test(term)) {
+        analysis.residuals.push_back(analysis.predicates.terms[term].predicate);
+      }
     }
   }
   return analysis;
@@ -835,7 +837,17 @@ std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
 
 std::vector<PhysicalJoinPredicatePlacement> PublishJoinedPredicates(
     const JoinedCoreAccessAnalysis& analysis, BoundSourceId owner) {
+  std::size_t count = 0U;
+  for (const ReadPredicateTerm& term : analysis.terms) {
+    if (term.on_source == owner) {
+      ++count;
+    }
+  }
   std::vector<PhysicalJoinPredicatePlacement> predicates;
+  if (count == 0U) {
+    return predicates;
+  }
+  predicates.reserve(count);
   for (const ReadPredicateTerm& term : analysis.terms) {
     if (term.on_source == owner) {
       predicates.push_back(PhysicalJoinPredicatePlacement{

@@ -1063,6 +1063,16 @@ BindExpected<void> StatementBinder::ValidateEnvironment() const {
 }
 
 BindExpected<void> StatementBinder::ValidateWithClauseDuplicates(const WithClause& with) const {
+  if (with.expressions.empty()) {
+    return {};
+  }
+  if (with.expressions.size() == 1U) {
+    auto name = Dequote(with.expressions.front().name);
+    if (!name.has_value()) {
+      return std::unexpected(std::move(name.error()));
+    }
+    return {};
+  }
   std::vector<std::string> seen;
   seen.reserve(with.expressions.size());
   for (const CommonTableExpression& cte : with.expressions) {
@@ -1122,7 +1132,20 @@ BindExpected<void> StatementBinder::InitializeCommon() {
   }
   impl_->catalog = catalog_;
   impl_->registration_generation = environment_.registration_generation();
-  parameter_bindings_.resize(tree_.expressions().size());
+  bool has_params = false;
+  bool has_subquery_expr = false;
+  for (const Expression& expression : tree_.expressions()) {
+    if (std::holds_alternative<VariableExpression>(expression.payload)) {
+      has_params = true;
+    } else if (std::holds_alternative<SubqueryExpression>(expression.payload)) {
+      has_subquery_expr = true;
+    }
+  }
+  has_parameters_ = has_params;
+  has_subquery_expressions_ = has_subquery_expr;
+  if (has_params) {
+    parameter_bindings_.resize(tree_.expressions().size());
+  }
   query_source_preparations_.resize(tree_.select_queries().size());
   const bool native_values = HasMultirowValues();
   if (!native_values) {

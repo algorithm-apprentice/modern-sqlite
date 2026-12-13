@@ -56,7 +56,8 @@ class WhereLoopBuilder final {
 
   [[nodiscard]] IndexCandidatePlan IndexTemplate(std::size_t position, IndexId id) const;
 
-  void SetCovering(IndexCandidatePlan& candidate, const SourceInfo& source) const;
+  void SetCovering(IndexCandidatePlan& candidate, const SourceInfo& source,
+                   const RequiredSourceValues* precomputed_required = nullptr) const;
 
   [[nodiscard]] bool TryShortcut();
 

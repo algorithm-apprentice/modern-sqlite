@@ -187,27 +187,9 @@ BindExpected<void> StatementBinder::TransferHavingToWhere() {
   return {};
 }
 
-bool StatementBinder::CollectAggregateLeaves(BoundExpressionId id,
-                                             std::vector<BoundSourceCapture>& leaves) const {
-  auto visitor = [&](const BoundSourceLeafIdentity& identity,
-                     std::optional<BoundExpressionId> value) {
-    if (!OwnsActiveSource(identity.source)) {
-      return true;
-    }
-    const auto existing = std::ranges::find(leaves, identity, &BoundSourceCapture::identity);
-    if (existing == leaves.end()) {
-      leaves.push_back(BoundSourceCapture{.identity = identity, .value = value});
-    } else if (!existing->value.has_value()) {
-      existing->value = value;
-    }
-    return true;
-  };
-  return VisitSourceLeaves(impl_->expressions, impl_->source_columns, id, CaptureLookup(),
-                           BoundSourceDependency::Binding, visitor);
-}
-
 BindExpected<void> StatementBinder::PublishAggregateLeaves(
     std::span<const BoundSourceCapture> leaves, std::vector<BoundExpressionId>& output) {
+  output.reserve(leaves.size());
   for (const BoundSourceCapture& leaf : leaves) {
     if (leaf.value.has_value()) {
       output.push_back(*leaf.value);
@@ -250,11 +232,56 @@ bool StatementBinder::CanOmitCountOrderingRepresentatives(
 
 BindExpected<void> StatementBinder::AnalyzeAggregateLeaves(BoundAggregateProgram& program,
                                                            const AggregateLeafAnalysisView& view) {
-  std::vector<BoundSourceCapture> source_leaves;
-  std::vector<BoundSourceCapture> representative_leaves;
+  constexpr std::size_t kInline = 8U;
+  struct SmallLeafList final {
+    std::array<BoundSourceCapture, kInline> inline_buf{};
+    std::size_t inline_size = 0U;
+    std::vector<BoundSourceCapture> overflow;
+
+    [[nodiscard]] std::span<BoundSourceCapture> Span() noexcept {
+      return overflow.empty() ? std::span<BoundSourceCapture>{inline_buf.data(), inline_size}
+                              : std::span<BoundSourceCapture>{overflow};
+    }
+    [[nodiscard]] std::span<const BoundSourceCapture> ConstSpan() const noexcept {
+      return overflow.empty() ? std::span<const BoundSourceCapture>{inline_buf.data(), inline_size}
+                              : std::span<const BoundSourceCapture>{overflow};
+    }
+    void Clear() noexcept {
+      inline_size = 0U;
+      overflow.clear();
+    }
+    void PushBack(const BoundSourceCapture& item) {
+      if (overflow.empty()) {
+        if (inline_size < kInline) {
+          inline_buf[inline_size++] = item;
+          return;
+        }
+        overflow.reserve(kInline * 2U);
+        overflow.insert(overflow.end(), inline_buf.begin(), inline_buf.end());
+      }
+      overflow.push_back(item);
+    }
+  };
+  SmallLeafList source_leaves;
+  SmallLeafList representative_leaves;
   bool valid = true;
-  const auto collect = [&](BoundExpressionId id, std::vector<BoundSourceCapture>& leaves) {
-    valid = valid && CollectAggregateLeaves(id, leaves);
+  const auto collect = [&](BoundExpressionId id, SmallLeafList& leaves) {
+    auto visitor = [&](const BoundSourceLeafIdentity& identity,
+                       std::optional<BoundExpressionId> value) {
+      if (!OwnsActiveSource(identity.source)) {
+        return true;
+      }
+      const auto span = leaves.Span();
+      const auto existing = std::ranges::find(span, identity, &BoundSourceCapture::identity);
+      if (existing == span.end()) {
+        leaves.PushBack(BoundSourceCapture{.identity = identity, .value = value});
+      } else if (!existing->value.has_value()) {
+        existing->value = value;
+      }
+      return true;
+    };
+    valid = valid && VisitSourceLeaves(impl_->expressions, impl_->source_columns, id,
+                                       CaptureLookup(), BoundSourceDependency::Binding, visitor);
   };
   for (const BoundGroupingTerm& term : program.group_by) {
     collect(term.expression, source_leaves);
@@ -297,17 +324,15 @@ BindExpected<void> StatementBinder::AnalyzeAggregateLeaves(BoundAggregateProgram
     return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "aggregate has invalid retained source dependencies"));
   }
-  std::vector<BoundSourceLeafIdentity> retained;
-  retained.reserve(source_leaves.size());
-  for (const BoundSourceCapture& leaf : source_leaves) {
-    retained.push_back(leaf.identity);
-  }
-  for (const BoundSourceCapture& leaf : representative_leaves) {
-    if (!std::ranges::contains(retained, leaf.identity)) {
-      retained.push_back(leaf.identity);
+  const auto src_span = source_leaves.ConstSpan();
+  const auto rep_span = representative_leaves.ConstSpan();
+  std::size_t retained_count = src_span.size();
+  for (const BoundSourceCapture& leaf : rep_span) {
+    if (!std::ranges::contains(src_span, leaf.identity, &BoundSourceCapture::identity)) {
+      ++retained_count;
     }
   }
-  if (retained.size() > options_.maximum_aggregate_terms) {
+  if (retained_count > options_.maximum_aggregate_terms) {
     const SourceSpan span =
         program.having.has_value() ? impl_->expressions[program.having->value()].span
         : !view.result_columns.empty() &&
@@ -318,16 +343,16 @@ BindExpected<void> StatementBinder::AnalyzeAggregateLeaves(BoundAggregateProgram
         BinderError(BindErrorCode::AggregateTermLimitExceeded, span, "too many aggregate terms"));
   }
   if (CanOmitCountOrderingRepresentatives(program, view)) {
-    representative_leaves.clear();
+    representative_leaves.Clear();
   }
   std::vector<BoundExpressionId> published_source_leaves;
   std::vector<BoundExpressionId> published_representative_leaves;
-  if (auto published = PublishAggregateLeaves(source_leaves, published_source_leaves);
+  if (auto published = PublishAggregateLeaves(source_leaves.ConstSpan(), published_source_leaves);
       !published.has_value()) {
     return published;
   }
-  if (auto published =
-          PublishAggregateLeaves(representative_leaves, published_representative_leaves);
+  if (auto published = PublishAggregateLeaves(representative_leaves.ConstSpan(),
+                                              published_representative_leaves);
       !published.has_value()) {
     return published;
   }
@@ -423,6 +448,7 @@ BindExpected<std::optional<BoundAggregateProgram>> StatementBinder::FinalizeAggr
   }
   BoundAggregateProgram program;
   program.invocations.reserve(pending_count);
+  impl_->aggregate_invocations.reserve(impl_->aggregate_invocations.size() + pending_count);
   if (auto finalized = FinalizeAggregatePhase(program, AggregateOccurrencePhase::Result);
       !finalized.has_value()) {
     return std::unexpected(std::move(finalized.error()));
