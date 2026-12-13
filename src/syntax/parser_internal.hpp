@@ -71,7 +71,6 @@ struct ParsedFunctionOpening {
 
 struct ParsedFunctionPrefix {
   Token token;
-  QualifiedName name;
   ParsedFunctionOpening opening;
 };
 
@@ -261,17 +260,18 @@ class Parser final {
   [[nodiscard]] std::expected<ParsedFunctionArguments, ParseError> ParseFunctionArguments(
       bool quantified, std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult ParseFunctionCallTail(const Token& name_token,
-                                                       const QualifiedName& name,
                                                        std::vector<ExpressionId> arguments,
                                                        bool distinct, bool bare_star,
                                                        std::size_t recursion_depth);
-  [[nodiscard]] ExpressionResult ParseFunctionCallSuffix(
-      const Token& name_token, const QualifiedName& name, std::vector<ExpressionId> arguments,
-      bool distinct, std::vector<OrderingTerm> order_by, std::size_t recursion_depth);
+  [[nodiscard]] ExpressionResult ParseFunctionCallSuffix(const Token& name_token,
+                                                         std::vector<ExpressionId> arguments,
+                                                         bool distinct,
+                                                         std::vector<OrderingTerm> order_by,
+                                                         std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult FinishFunctionCall(
-      const Token& name_token, const QualifiedName& name, std::vector<ExpressionId> arguments,
-      bool distinct, std::vector<OrderingTerm> order_by, std::optional<ExpressionId> filter,
-      std::optional<WindowSpecification> over, ByteOffset end);
+      const Token& name_token, std::vector<ExpressionId> arguments, bool distinct,
+      std::vector<OrderingTerm> order_by, std::optional<ExpressionId> filter,
+      OptionalBox<WindowSpecification> over, ByteOffset end);
   [[nodiscard]] std::expected<WindowFrameBound, ParseError> ParseWindowFrameBound(
       bool is_start, std::size_t recursion_depth);
   [[nodiscard]] std::expected<WindowFrameSpec, ParseError> ParseWindowFrameSpec(

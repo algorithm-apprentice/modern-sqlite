@@ -305,22 +305,17 @@ ExpressionResult Parser::ParseFunctionCall(std::size_t recursion_depth) {
   if (!arguments.has_value()) {
     return std::unexpected(arguments.error());
   }
-  return ParseFunctionCallTail(prefix->token, prefix->name, std::move(arguments->values),
+  return ParseFunctionCallTail(prefix->token, std::move(arguments->values),
                                prefix->opening.distinct, arguments->bare_star, recursion_depth);
 }
 std::expected<ParsedFunctionPrefix, ParseError> Parser::ParseFunctionPrefix() {
   const Token name_token = Consume();
-  QualifiedName name{
-      .span = name_token.span,
-      .parts = {name_token.span},
-  };
   auto opening = ParseFunctionOpening();
   if (!opening.has_value()) {
     return std::unexpected(opening.error());
   }
   return ParsedFunctionPrefix{
       .token = name_token,
-      .name = std::move(name),
       .opening = *opening,
   };
 }
@@ -367,7 +362,7 @@ std::expected<ParsedFunctionArguments, ParseError> Parser::ParseFunctionArgument
   }
   return parsed;
 }
-ExpressionResult Parser::ParseFunctionCallTail(const Token& name_token, const QualifiedName& name,
+ExpressionResult Parser::ParseFunctionCallTail(const Token& name_token,
                                                std::vector<ExpressionId> arguments, bool distinct,
                                                bool bare_star, std::size_t recursion_depth) {
   std::vector<OrderingTerm> order_by;
@@ -378,10 +373,10 @@ ExpressionResult Parser::ParseFunctionCallTail(const Token& name_token, const Qu
     }
     order_by = std::move(*parsed_order_by);
   }
-  return ParseFunctionCallSuffix(name_token, name, std::move(arguments), distinct,
-                                 std::move(order_by), recursion_depth);
+  return ParseFunctionCallSuffix(name_token, std::move(arguments), distinct, std::move(order_by),
+                                 recursion_depth);
 }
-ExpressionResult Parser::ParseFunctionCallSuffix(const Token& name_token, const QualifiedName& name,
+ExpressionResult Parser::ParseFunctionCallSuffix(const Token& name_token,
                                                  std::vector<ExpressionId> arguments, bool distinct,
                                                  std::vector<OrderingTerm> order_by,
                                                  std::size_t recursion_depth) {
@@ -414,7 +409,7 @@ ExpressionResult Parser::ParseFunctionCallSuffix(const Token& name_token, const 
     filter = *predicate;
     end = filter_right->span.end();
   }
-  std::optional<WindowSpecification> over;
+  OptionalBox<WindowSpecification> over;
   if (ConsumeIf(TokenKind::Over)) {
     if (Peek().kind == TokenKind::LeftParenthesis) {
       if (recursion_depth >= RemainingParserDepth()) {
@@ -439,8 +434,8 @@ ExpressionResult Parser::ParseFunctionCallSuffix(const Token& name_token, const 
       };
     }
   }
-  return FinishFunctionCall(name_token, name, std::move(arguments), distinct, std::move(order_by),
-                            filter, std::move(over), end);
+  return FinishFunctionCall(name_token, std::move(arguments), distinct, std::move(order_by), filter,
+                            std::move(over), end);
 }
 std::expected<WindowFrameBound, ParseError> Parser::ParseWindowFrameBound(
     bool is_start, std::size_t recursion_depth) {
@@ -645,12 +640,11 @@ std::expected<WindowSpecification, ParseError> Parser::ParseWindowSpecification(
       .frame = frame,
   };
 }
-ExpressionResult Parser::FinishFunctionCall(const Token& name_token, const QualifiedName& name,
+ExpressionResult Parser::FinishFunctionCall(const Token& name_token,
                                             std::vector<ExpressionId> arguments, bool distinct,
                                             std::vector<OrderingTerm> order_by,
                                             std::optional<ExpressionId> filter,
-                                            std::optional<WindowSpecification> over,
-                                            ByteOffset end) {
+                                            OptionalBox<WindowSpecification> over, ByteOffset end) {
   std::size_t depth = 1U;
   for (const ExpressionId argument : arguments) {
     depth = std::max(depth, Depth(argument) + 1U);
@@ -662,24 +656,30 @@ ExpressionResult Parser::FinishFunctionCall(const Token& name_token, const Quali
     depth = std::max(depth, Depth(*filter) + 1U);
   }
   if (over.has_value()) {
-    for (const ExpressionId partition : over->partition_by) {
+    const WindowSpecification& spec = *over;
+    for (const ExpressionId partition : spec.partition_by) {
       depth = std::max(depth, Depth(partition) + 1U);
     }
-    for (const OrderingTerm& term : over->order_by) {
+    for (const OrderingTerm& term : spec.order_by) {
       depth = std::max(depth, Depth(term.expression) + 1U);
     }
-    if (over->frame.has_value()) {
-      if (over->frame->start.offset.has_value()) {
-        depth = std::max(depth, Depth(*over->frame->start.offset) + 1U);
+    if (spec.frame.has_value()) {
+      const WindowFrameSpec& frame = *spec.frame;
+      if (frame.start.offset.has_value()) {
+        depth = std::max(depth, Depth(*frame.start.offset) + 1U);
       }
-      if (over->frame->end.offset.has_value()) {
-        depth = std::max(depth, Depth(*over->frame->end.offset) + 1U);
+      if (frame.end.offset.has_value()) {
+        depth = std::max(depth, Depth(*frame.end.offset) + 1U);
       }
     }
   }
   return AppendExpression(MakeSpan(name_token.span.begin(), end),
                           FunctionCallExpression{
-                              .name = name,
+                              .name =
+                                  QualifiedName{
+                                      .span = name_token.span,
+                                      .parts = {name_token.span},
+                                  },
                               .arguments = std::move(arguments),
                               .distinct = distinct,
                               .order_by = std::move(order_by),
