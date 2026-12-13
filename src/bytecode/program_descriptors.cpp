@@ -314,6 +314,7 @@ ProgramInput CloneProgramInput(const ProgramInput& input) {
         .key_reject_null =
             std::vector<std::uint8_t>(hj.key_reject_null.begin(), hj.key_reject_null.end()),
         .payload_field_count = hj.payload_field_count,
+        .check_deferred_overflow = hj.check_deferred_overflow,
     });
   }
 

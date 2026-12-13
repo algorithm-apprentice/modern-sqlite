@@ -556,6 +556,7 @@ Result<bool> RuntimeHashGroup::AdvanceOutput() {
   const std::size_t agg_count = config_->aggregates.size();
   const std::size_t rep_base = config_->key_count;
   const std::size_t agg_base = rep_base + config_->rep_count;
+  current_group_overflowed_ = false;
 
   if (take_mem) {
     const std::uint32_t g = sorted_order_[sorted_pos_++];
@@ -570,7 +571,8 @@ Result<bool> RuntimeHashGroup::AdvanceOutput() {
     for (std::size_t i = 0U; i < agg_count; ++i) {
       const ResolvedHashGroupAggregate& agg = config_->aggregates[i];
       auto finalized =
-          agg.function->Finalize(agg_states_[static_cast<std::size_t>(g) * agg_count + i]);
+          agg.function->Finalize(agg_states_[static_cast<std::size_t>(g) * agg_count + i],
+                                 agg.defer_integer_overflow ? &current_group_overflowed_ : nullptr);
       if (!finalized.has_value()) {
         return std::unexpected(std::move(finalized.error()));
       }
@@ -625,7 +627,8 @@ Result<bool> RuntimeHashGroup::AdvanceOutput() {
   }
   for (std::size_t i = 0U; i < agg_count; ++i) {
     const ResolvedHashGroupAggregate& agg = config_->aggregates[i];
-    auto finalized = agg.function->Finalize(spill_states[i]);
+    auto finalized = agg.function->Finalize(
+        spill_states[i], agg.defer_integer_overflow ? &current_group_overflowed_ : nullptr);
     if (!finalized.has_value()) {
       return std::unexpected(std::move(finalized.error()));
     }
@@ -651,6 +654,7 @@ void RuntimeHashGroup::Close() noexcept {
   estimated_bytes_ = 0U;
   sorted_pos_ = 0U;
   spill_has_row_ = false;
+  current_group_overflowed_ = false;
 }
 
 }  // namespace modern_sqlite::vm_detail

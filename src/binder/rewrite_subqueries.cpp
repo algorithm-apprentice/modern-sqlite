@@ -1792,12 +1792,19 @@ struct SubqueryRewriter final {
 
 }  // namespace binder_detail
 
+namespace binder_detail {
+[[nodiscard]] BindExpected<void> RunSubqueryDecorrelation(BoundSelect& select);
+}  // namespace binder_detail
+
 std::expected<void, BindError> BoundSelect::RewriteSubqueries() {
   if (impl_ == nullptr || impl_->nested_queries.empty()) {
     return {};
   }
   binder_detail::SubqueryRewriter rewriter{.impl = impl_.get()};
-  return rewriter.Run();
+  if (auto rewritten = rewriter.Run(); !rewritten.has_value()) {
+    return rewritten;
+  }
+  return binder_detail::RunSubqueryDecorrelation(*this);
 }
 
 }  // namespace modern_sqlite

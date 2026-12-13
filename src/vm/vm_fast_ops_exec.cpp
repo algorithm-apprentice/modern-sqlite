@@ -1669,7 +1669,12 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         if (!pure_hj) {
           flush_active_batch();
         }
-        auto built = rt.Build(vals, [this]() { return EnsureStatementTemporaryStorage(); });
+        const bool check_ov = hash_join_configs_[op.a].check_deferred_overflow;
+        const bool row_ov = check_ov && deferred_sum_overflow_;
+        if (check_ov) {
+          deferred_sum_overflow_ = false;
+        }
+        auto built = rt.Build(vals, [this]() { return EnsureStatementTemporaryStorage(); }, row_ov);
         if (!built.has_value()) {
           return fail_step(op.orig_pc, std::move(built.error()));
         }
@@ -1692,6 +1697,8 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
               return false;
             }
             pc = ops + op.d;
+          } else if (rt.current_row_overflowed()) [[unlikely]] {
+            return fail_step(op.orig_pc, Error::Create(ErrorCode::Generic, "integer overflow"));
           }
           continue;
         }
@@ -1711,6 +1718,8 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             return false;
           }
           pc = ops + op.d;
+        } else if (rt.current_row_overflowed()) [[unlikely]] {
+          return fail_step(op.orig_pc, Error::Create(ErrorCode::Generic, "integer overflow"));
         }
         continue;
       }

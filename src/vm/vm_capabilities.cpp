@@ -304,6 +304,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindHashGroupInstruction
   if (!rewound.has_value()) {
     return std::unexpected(std::move(rewound.error()));
   }
+  if (hash_group_configs_[operation.hash_group.value()].any_defer_integer_overflow) {
+    deferred_sum_overflow_ = *rewound && runtime.current_group_overflowed();
+  }
   if (!*rewound) {
     program_counter_ = operation.empty_target.value();
   }
@@ -329,6 +332,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const NextHashGroupInstruction& 
   if (!advanced.has_value()) {
     return std::unexpected(std::move(advanced.error()));
   }
+  if (hash_group_configs_[operation.hash_group.value()].any_defer_integer_overflow) {
+    deferred_sum_overflow_ = *advanced && runtime.current_group_overflowed();
+  }
   if (*advanced) {
     program_counter_ = operation.next_target.value();
   }
@@ -348,6 +354,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenHashJoinInstruction& o
   if (temporary_storage_ != nullptr) {
     budget_bytes = temporary_storage_->sorter_memory_threshold().value();
     file_spill = temporary_storage_->file_spill_enabled();
+  }
+  if (hash_join_configs_[operation.hash_join.value()].check_deferred_overflow) {
+    deferred_sum_overflow_ = false;
   }
   slot.emplace(hash_join_configs_[operation.hash_join.value()], record_options_,
                vm_detail::RuntimeHashJoinOptions{
@@ -370,7 +379,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildHashJoinInstruction& 
   vm_detail::RuntimeHashJoin& runtime = VerifiedOpen(hash_joins_[operation.hash_join.value()]);
   const auto values = std::span<const SqlValue>{registers_}.subspan(operation.first_value.value(),
                                                                     operation.value_count);
-  auto built = runtime.Build(values, [this]() { return EnsureStatementTemporaryStorage(); });
+  const bool check_ov = hash_join_configs_[operation.hash_join.value()].check_deferred_overflow;
+  const bool row_ov = check_ov && deferred_sum_overflow_;
+  if (check_ov) {
+    deferred_sum_overflow_ = false;
+  }
+  auto built =
+      runtime.Build(values, [this]() { return EnsureStatementTemporaryStorage(); }, row_ov);
   if (!built.has_value()) {
     return std::unexpected(std::move(built.error()));
   }
@@ -392,6 +407,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ProbeHashJoinInstruction& 
   if (operation.key_count == 1U && runtime.TryProbeFastInt(keys[0], found)) {
     if (!found) {
       program_counter_ = operation.missing_target.value();
+    } else if (runtime.current_row_overflowed()) [[unlikely]] {
+      return std::unexpected(Error::Create(ErrorCode::Generic, "integer overflow"));
     }
     return std::nullopt;
   }
@@ -401,6 +418,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ProbeHashJoinInstruction& 
   }
   if (!*probed) {
     program_counter_ = operation.missing_target.value();
+  } else if (runtime.current_row_overflowed()) [[unlikely]] {
+    return std::unexpected(Error::Create(ErrorCode::Generic, "integer overflow"));
   }
   return std::nullopt;
 }
@@ -1216,6 +1235,7 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
 }
 void Vm::Impl::ClearExecution() noexcept {
   fast_ops_constants_loaded_ = false;
+  deferred_sum_overflow_ = false;
   if (!execution_dirty_) {
     if (fast_stream_.kind == vm_detail::FastStreamKind::SingleRowDone) {
       const std::uint32_t first = fast_stream_.single_row_first;
@@ -1581,9 +1601,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const FinalizeAggregateInstructi
   assert(runtime.function != nullptr);
   AggregateState& state = VerifiedOpen(runtime.state);
   assert(!state.finalized());
-  auto result = runtime.function->Finalize(state);
+  bool overflowed = false;
+  auto result =
+      runtime.function->Finalize(state, runtime.defer_integer_overflow ? &overflowed : nullptr);
   if (!result.has_value()) {
     return std::unexpected(std::move(result.error()));
+  }
+  if (overflowed) {
+    deferred_sum_overflow_ = true;
   }
   MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Finalize);
   return SetRegister(operation.output, std::move(*result));
@@ -1746,6 +1771,7 @@ Status Vm::Impl::Initialize() {
     }
     aggregates_[index].function = *function;
     aggregates_[index].collation = *collation;
+    aggregates_[index].defer_integer_overflow = descriptor.defer_integer_overflow;
   }
   for (std::size_t index = 0; index < program_->hash_groups().size(); ++index) {
     const HashGroupDescriptor& desc = program_->hash_groups()[index];
@@ -1779,6 +1805,7 @@ Status Vm::Impl::Initialize() {
     cfg.single_binary_key =
         cfg.key_count == 1U && cfg.key_columns[0].kind == vm_detail::HashGroupCollationKind::Binary;
     cfg.all_aggregates_pure_builtin = true;
+    cfg.any_defer_integer_overflow = false;
     cfg.aggregates.clear();
     cfg.aggregates.reserve(desc.aggregates.size());
     std::uint32_t offset = cfg.key_count + cfg.rep_count;
@@ -1805,6 +1832,9 @@ Status Vm::Impl::Initialize() {
            *collation != &RTrimCollation())) {
         cfg.all_aggregates_pure_builtin = false;
       }
+      if (adesc.defer_integer_overflow) {
+        cfg.any_defer_integer_overflow = true;
+      }
       cfg.aggregates.push_back(vm_detail::ResolvedHashGroupAggregate{
           .function = *function,
           .collation = *collation,
@@ -1812,6 +1842,7 @@ Status Vm::Impl::Initialize() {
           .arg_offset = arg_off,
           .filter_offset = filter_off,
           .has_filter = has_filter,
+          .defer_integer_overflow = adesc.defer_integer_overflow,
       });
     }
   }
@@ -1854,6 +1885,7 @@ Status Vm::Impl::Initialize() {
     cfg.total_field_count = static_cast<std::uint32_t>(desc.total_field_count());
     cfg.single_binary_key =
         cfg.key_count == 1U && cfg.key_columns[0].kind == vm_detail::HashJoinCollationKind::Binary;
+    cfg.check_deferred_overflow = desc.check_deferred_overflow;
   }
   for (std::size_t index = 0; index < program_->windows().size(); ++index) {
     const WindowDescriptor& win_desc = program_->windows()[index];

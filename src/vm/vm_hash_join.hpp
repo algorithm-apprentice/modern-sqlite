@@ -41,6 +41,7 @@ struct ResolvedHashJoinConfig {
   bool single_binary_key = false;
   bool all_keys_builtin_collation = false;
   bool any_reject_null = false;
+  bool check_deferred_overflow = false;
 };
 
 struct RuntimeHashJoinOptions {
@@ -87,7 +88,19 @@ class RuntimeHashJoin final {
       current_row_ = kEmptyNode;
       next_row_ = kEmptyNode;
       active_probe_fast_int_ = false;
+      spill_cur_overflow_ = false;
     }
+  }
+
+  [[nodiscard]] bool current_row_overflowed() const noexcept {
+    if (null_row_) {
+      return false;
+    }
+    if (spill_relation_.has_value()) {
+      return spill_cur_overflow_;
+    }
+    return !overflow_rows_.empty() && current_row_ < overflow_rows_.size() &&
+           overflow_rows_[current_row_] != 0U;
   }
 
   // Ultra-fast single-hop open-addressed inline probe for single-column BINARY integer equi-joins
@@ -179,7 +192,8 @@ class RuntimeHashJoin final {
   }
 
   [[nodiscard]] Status Build(std::span<const SqlValue> values,
-                             const SpillStorageProvider& spill_provider);
+                             const SpillStorageProvider& spill_provider,
+                             bool row_overflowed = false);
   [[nodiscard]] Status Seal(const SpillStorageProvider& spill_provider);
   [[nodiscard]] Result<bool> Probe(std::span<const SqlValue> keys);
   [[nodiscard]] Result<bool> Next();
@@ -198,7 +212,7 @@ class RuntimeHashJoin final {
   [[nodiscard]] bool KeysEqual(std::span<const SqlValue> left,
                                std::span<const SqlValue> right) const noexcept;
   [[nodiscard]] Status EnsureSpillRelation(const SpillStorageProvider& spill_provider);
-  [[nodiscard]] Status InsertSpillRow(std::span<const SqlValue> values);
+  [[nodiscard]] Status InsertSpillRow(std::span<const SqlValue> values, bool row_overflowed);
   [[nodiscard]] Status DecodeCurrentSpillRow(EphemeralRelation& relation);
 
   const ResolvedHashJoinConfig* config_ = nullptr;
@@ -231,6 +245,8 @@ class RuntimeHashJoin final {
   std::optional<EphemeralRelation> spill_relation_{};
   std::vector<SqlValue> spill_insert_buf_{};
   std::vector<SqlValue> spill_cur_row_{};
+  std::vector<std::uint8_t> overflow_rows_{};
+  bool spill_cur_overflow_ = false;
 };
 
 }  // namespace modern_sqlite::vm_detail

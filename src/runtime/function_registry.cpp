@@ -1615,7 +1615,8 @@ Result<AggregateStepEffect> AggregateFunction::Step(AggregateState& state,
   return std::unexpected(Error::Create(ErrorCode::Internal, "aggregate function kind is invalid"));
 }
 
-Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
+Result<SqlValue> AggregateFunction::Finalize(AggregateState& state,
+                                             bool* deferred_integer_overflow) const {
   try {
     if (!state.valid()) {
       return std::unexpected(Error::Create(ErrorCode::Misuse, "aggregate state is invalid"));
@@ -1722,7 +1723,12 @@ Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
           if (payload->count == 0 && (kind_ == Kind::Sum || kind_ == Kind::Average)) {
             result = SqlValue{};
           } else if (kind_ == Kind::Sum && payload->approximate && payload->overflow) {
-            result = std::unexpected(Error::Create(ErrorCode::Generic, "integer overflow"));
+            if (deferred_integer_overflow != nullptr) {
+              *deferred_integer_overflow = true;
+              result = SqlValue{};
+            } else {
+              result = std::unexpected(Error::Create(ErrorCode::Generic, "integer overflow"));
+            }
           } else if (kind_ == Kind::Sum && !payload->approximate) {
             result = SqlValue::Integer(payload->integer_sum);
           } else {

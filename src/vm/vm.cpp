@@ -220,6 +220,7 @@ Status Vm::Impl::Reset() {
     return std::unexpected(VmError(ErrorCode::Misuse, "cannot reset a running VM"));
   }
   pending_fast_error_.reset();
+  deferred_sum_overflow_ = false;
   if (state_ == VmState::Done && pager_ == nullptr && !execution_dirty_ && rowid_list_.empty()) {
     fast_ops_constants_loaded_ = false;
     program_counter_ = 0;

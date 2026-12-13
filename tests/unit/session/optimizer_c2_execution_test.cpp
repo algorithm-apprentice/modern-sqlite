@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <string_view>
@@ -2164,6 +2165,547 @@ TEST(OptimizerC2ExecutionTest, SubqueryFlatteningAndPredicatePushdownParity) {
                       ") u WHERE " +
                       d64_outer + " = 10;"),
       (std::vector<std::int64_t>{10}));
+}
+
+TEST(OptimizerC2ExecutionTest, CorrelatedSubqueryDecorrelationParity) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  auto query_text_col = [&](std::string_view sql, std::size_t col = 0) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    auto prep = db.Prepare(Utf8View{sql});
+    EXPECT_TRUE(prep.has_value() && prep->statement.has_value()) << sql;
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      return out;
+    }
+    WriteStatement& st = *prep->statement;
+    while (true) {
+      auto step = st.Step();
+      EXPECT_TRUE(step.has_value()) << sql << " -> " << step.error().message();
+      if (!step.has_value() || *step == WriteStep::Done) {
+        break;
+      }
+      const SqlValue& v = st.row()[col];
+      if (v.type() == SqlValueType::Null) {
+        out.emplace_back("<NULL>");
+      } else if (v.type() == SqlValueType::Integer) {
+        out.push_back(std::to_string(*v.integer_value()));
+      } else if (v.type() == SqlValueType::Real) {
+        out.push_back(std::to_string(*v.real_value()));
+      } else if (v.type() == SqlValueType::Text) {
+        out.emplace_back(v.text_value()->bytes());
+      } else {
+        out.emplace_back("<BLOB>");
+      }
+    }
+    EXPECT_TRUE(st.Finalize().has_value());
+    return out;
+  };
+  auto plan_contains = [&](std::string_view sql, std::string_view needle) -> bool {
+    for (const std::string& d : query_text_col("EXPLAIN QUERY PLAN " + std::string{sql}, 3)) {
+      if (d.find(needle) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  ExecSql(db,
+          "CREATE TABLE cust(id INTEGER, region TEXT, tier INT, code TEXT);"
+          "CREATE TABLE ord(id INTEGER PRIMARY KEY, cust_id INT, region TEXT, amt INT, status TEXT,"
+          "                 code TEXT);"
+          "CREATE TABLE ord_idx(id INTEGER PRIMARY KEY, cust_id INT, amt INT);"
+          "CREATE INDEX idx_oi_cust ON ord_idx(cust_id);"
+          "CREATE TABLE empty_t(id INTEGER PRIMARY KEY, cust_id INT, amt INT);"
+          "INSERT INTO cust VALUES "
+          "  (1, 'NA', 1, 'Alice'), (2, 'EU', 2, 'Bob'), (3, 'NA', 2, 'Carol'), "
+          "  (4, 'AP', 1, 'Dave'), (NULL, 'NA', 2, 'NullCust');"
+          "INSERT INTO ord VALUES "
+          "  (10, 1, 'NA', 100, 'paid', 'alice'), (11, 1, 'NA', 50, 'open', 'ALICE'), "
+          "  (12, 1, 'EU', 25, 'paid', 'alice'), (13, 2, 'EU', 300, 'paid', 'bob'), "
+          "  (14, NULL, 'NA', 77, 'paid', 'nullord');"
+          "INSERT INTO ord_idx VALUES (1, 1, 100), (2, 1, 50), (3, 2, 300);"
+          "CREATE VIEW v_ord AS SELECT id, cust_id, amt, status FROM ord WHERE status = 'paid';");
+
+  // 1. EXISTS / NOT EXISTS / OR EXISTS / SELECT EXISTS with NULLs (no NOT IN NULL trap!).
+  constexpr std::string_view kExistsSql =
+      "SELECT c.id FROM cust c "
+      "WHERE EXISTS (SELECT 1 FROM ord o WHERE o.cust_id = c.id AND o.status = 'paid') "
+      "ORDER BY c.id;";
+  EXPECT_TRUE(plan_contains(kExistsSql, "DECORRELATED EXISTS SUBQUERY"));
+  EXPECT_EQ(QueryIntCol(db, kExistsSql), (std::vector<std::int64_t>{1, 2}));
+
+  constexpr std::string_view kNotExistsSql =
+      "SELECT COALESCE(c.id, -1) FROM cust c "
+      "WHERE NOT EXISTS (SELECT 1 FROM ord o WHERE o.cust_id = c.id) ORDER BY 1;";
+  EXPECT_TRUE(plan_contains(kNotExistsSql, "DECORRELATED EXISTS SUBQUERY"));
+  EXPECT_EQ(QueryIntCol(db, kNotExistsSql), (std::vector<std::int64_t>{-1, 3, 4}));
+
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT COALESCE(c.id, -1) FROM cust c "
+                        "WHERE c.tier = 1 OR EXISTS (SELECT 1 FROM ord o WHERE o.cust_id = c.id) "
+                        "ORDER BY 1;"),
+            (std::vector<std::int64_t>{1, 2, 4}));
+
+  EXPECT_EQ(query_text_col("SELECT COALESCE(c.id, -1) || ':' || "
+                           "  EXISTS(SELECT 1 FROM ord o WHERE o.cust_id = c.id) "
+                           "FROM cust c ORDER BY COALESCE(c.id, 99);"),
+            (std::vector<std::string>{"1:1", "2:1", "3:0", "4:0", "-1:0"}));
+
+  // 2. IS NULL-safe correlation (NULL IS NULL must match!).
+  constexpr std::string_view kIsSumSql =
+      "SELECT COALESCE(c.id, -1) || ':' || "
+      "  (SELECT COALESCE(SUM(o.amt), -1) FROM ord o WHERE o.cust_id IS c.id) "
+      "FROM cust c ORDER BY COALESCE(c.id, 99);";
+  EXPECT_TRUE(plan_contains(kIsSumSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kIsSumSql),
+            (std::vector<std::string>{"1:175", "2:300", "3:-1", "4:-1", "-1:77"}));
+  constexpr std::string_view kIsExistsSql =
+      "SELECT COALESCE(c.id, -1) FROM cust c "
+      "WHERE EXISTS (SELECT 1 FROM ord o WHERE o.cust_id IS c.id) ORDER BY 1;";
+  EXPECT_TRUE(plan_contains(kIsExistsSql, "DECORRELATED EXISTS SUBQUERY"));
+  EXPECT_EQ(QueryIntCol(db, kIsExistsSql), (std::vector<std::int64_t>{-1, 1, 2}));
+
+  // 3. Correlated scalar aggregates + exact empty-group defaults (COUNT=0, TOTAL=0.0, SUM=NULL).
+  constexpr std::string_view kScalarAggSql =
+      "SELECT COALESCE(c.id, -1) || ':' || "
+      "  COALESCE((SELECT SUM(o.amt) FROM ord o WHERE o.cust_id = c.id), -1) || ':' || "
+      "  (SELECT COUNT(*) FROM ord o WHERE o.cust_id = c.id) || ':' || "
+      "  CAST((SELECT TOTAL(o.amt) FROM ord o WHERE o.cust_id = c.id) AS INT) || ':' || "
+      "  (SELECT COUNT(*) + 10 FROM ord o WHERE o.cust_id = c.id) "
+      "FROM cust c ORDER BY COALESCE(c.id, 99);";
+  EXPECT_TRUE(plan_contains(kScalarAggSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kScalarAggSql),
+            (std::vector<std::string>{"1:175:3:175:13", "2:300:1:300:11", "3:-1:0:0:10",
+                                      "4:-1:0:0:10", "-1:-1:0:0:10"}));
+
+  // Empty inner table & empty outer table.
+  EXPECT_EQ(query_text_col("SELECT COALESCE(c.id, -1) || ':' || "
+                           "  (SELECT COUNT(*) FROM empty_t e WHERE e.cust_id = c.id) || ':' || "
+                           "  COALESCE((SELECT SUM(e.amt) FROM empty_t e WHERE e.cust_id = c.id), "
+                           "           -1) "
+                           "FROM cust c WHERE c.id IN (1, 3) ORDER BY c.id;"),
+            (std::vector<std::string>{"1:0:-1", "3:0:-1"}));
+  EXPECT_TRUE(query_text_col("SELECT e.id, (SELECT COUNT(*) FROM ord o WHERE o.cust_id = e.id) "
+                             "FROM empty_t e;")
+                  .empty());
+
+  // 4. Correlated scalar aggregate with HAVING (both filtering out & keeping empty group!).
+  constexpr std::string_view kHavingGt0Sql =
+      "SELECT c.id || ':' || "
+      "  COALESCE((SELECT COUNT(*) FROM ord o WHERE o.cust_id = c.id HAVING COUNT(*) > 0), -1) "
+      "FROM cust c WHERE c.id IS NOT NULL ORDER BY c.id;";
+  EXPECT_TRUE(plan_contains(kHavingGt0Sql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kHavingGt0Sql),
+            (std::vector<std::string>{"1:3", "2:1", "3:-1", "4:-1"}));
+  constexpr std::string_view kHavingEq0Sql =
+      "SELECT c.id || ':' || "
+      "  COALESCE((SELECT COUNT(*) FROM ord o WHERE o.cust_id = c.id HAVING COUNT(*) = 0), -1) "
+      "FROM cust c WHERE c.id IS NOT NULL ORDER BY c.id;";
+  EXPECT_TRUE(plan_contains(kHavingEq0Sql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kHavingEq0Sql),
+            (std::vector<std::string>{"1:-1", "2:-1", "3:0", "4:0"}));
+  EXPECT_EQ(query_text_col("SELECT c.id || ':' || "
+                           "  COALESCE((SELECT SUM(o.amt) FROM ord o WHERE o.cust_id = c.id "
+                           "            HAVING SUM(o.amt) >= 200), -1) "
+                           "FROM cust c WHERE c.id IS NOT NULL ORDER BY c.id;"),
+            (std::vector<std::string>{"1:-1", "2:300", "3:-1", "4:-1"}));
+  // Constant expression with aggregate + HAVING COUNT(*) = 0 (empty group passes HAVING!).
+  constexpr std::string_view kHavingConstSql =
+      "SELECT c.id || ':' || "
+      "  COALESCE((SELECT 42 + 0 * COUNT(*) FROM ord o WHERE o.cust_id = c.id "
+      "            HAVING COUNT(*) = 0), -1) "
+      "FROM cust c WHERE c.id IS NOT NULL ORDER BY c.id;";
+  EXPECT_TRUE(plan_contains(kHavingConstSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kHavingConstSql),
+            (std::vector<std::string>{"1:-1", "2:-1", "3:42", "4:42"}));
+
+  // 5. Multi-column correlation + COUNT(DISTINCT) + FILTER + AVG/MIN/MAX + grouped outer query.
+  EXPECT_EQ(query_text_col("SELECT c.id || ':' || "
+                           "  COALESCE((SELECT SUM(o.amt) FROM ord o "
+                           "            WHERE o.cust_id = c.id AND o.region = c.region), 0) || "
+                           "  ':' || "
+                           "  (SELECT COUNT(DISTINCT o.region) FROM ord o WHERE o.cust_id = c.id) "
+                           "  || ':' || "
+                           "  (SELECT COUNT(*) FILTER (WHERE o.status = 'paid') "
+                           "   FROM ord o WHERE o.cust_id = c.id) "
+                           "FROM cust c WHERE c.id IS NOT NULL ORDER BY c.id;"),
+            (std::vector<std::string>{"1:150:2:2", "2:300:1:1", "3:0:0:0", "4:0:0:0"}));
+  constexpr std::string_view kAvgMinMaxSql =
+      "SELECT c.id || ':' || "
+      "  COALESCE(CAST((SELECT AVG(o.amt) FROM ord o WHERE o.cust_id = c.id) AS INT), -1) || ':' "
+      "  || COALESCE((SELECT MIN(o.amt) FROM ord o WHERE o.cust_id = c.id), -1) || ':' || "
+      "  COALESCE((SELECT MAX(o.amt) FROM ord o WHERE o.cust_id = c.id), -1) "
+      "FROM cust c WHERE c.id IS NOT NULL ORDER BY c.id;";
+  EXPECT_TRUE(plan_contains(kAvgMinMaxSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kAvgMinMaxSql),
+            (std::vector<std::string>{"1:58:25:100", "2:300:300:300", "3:-1:-1:-1", "4:-1:-1:-1"}));
+  constexpr std::string_view kGroupedOuterSql =
+      "SELECT c.region || ':' || "
+      "  (SELECT COUNT(*) FROM ord o WHERE o.region = c.region) "
+      "FROM cust c GROUP BY c.region ORDER BY c.region;";
+  EXPECT_TRUE(plan_contains(kGroupedOuterSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kGroupedOuterSql), (std::vector<std::string>{"AP:0", "EU:2", "NA:3"}));
+
+  // 6. Correlated ScalarFirstRow: ORDER BY col, ORDER BY 1 (ordinal shift!), LIMIT 0 / OFFSET 1.
+  constexpr std::string_view kFirstRowSql =
+      "SELECT c.id || ':' || "
+      "  COALESCE((SELECT o.status FROM ord o WHERE o.cust_id = c.id ORDER BY o.amt ASC), '-') "
+      "FROM cust c WHERE c.id IS NOT NULL ORDER BY c.id;";
+  EXPECT_TRUE(plan_contains(kFirstRowSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kFirstRowSql),
+            (std::vector<std::string>{"1:paid", "2:paid", "3:-", "4:-"}));
+  EXPECT_EQ(query_text_col("SELECT c.id || ':' || "
+                           "  COALESCE((SELECT o.amt FROM ord o WHERE o.cust_id = c.id "
+                           "            ORDER BY 1 DESC), -1) "
+                           "FROM cust c WHERE c.id IS NOT NULL ORDER BY c.id;"),
+            (std::vector<std::string>{"1:100", "2:300", "3:-1", "4:-1"}));
+  // LIMIT 0 and LIMIT 1 OFFSET 1 MUST NOT decorrelate and must preserve exact SQLite semantics!
+  EXPECT_EQ(
+      query_text_col("SELECT c.id || ':' || "
+                     "  COALESCE((SELECT o.amt FROM ord o WHERE o.cust_id = c.id LIMIT 0), -1) || "
+                     "  ':' || "
+                     "  COALESCE((SELECT o.amt FROM ord o WHERE o.cust_id = c.id "
+                     "            ORDER BY o.amt DESC LIMIT 1 OFFSET 1), -1) "
+                     "FROM cust c WHERE c.id IN (1, 2) ORDER BY c.id;"),
+      (std::vector<std::string>{"1:-1:50", "2:-1:-1"}));
+
+  // 7. Mixed affinity (TEXT '01' + '1' merged into same GROUP BY bucket when compared to INT 1!)
+  //    + REAL/INT numeric equivalence + NOCASE & RTRIM collations.
+  ExecSql(db,
+          "CREATE TABLE txt_ord(k TEXT, v INT);"
+          "INSERT INTO txt_ord VALUES ('01', 10), ('1', 20), ('1.0', 5), ('2', 30), ('abc', 40);"
+          "CREATE TABLE real_ord(k REAL, v INT);"
+          "INSERT INTO real_ord VALUES (1.0, 11), (2.0, 22);"
+          "CREATE TABLE rtrim_ord(k TEXT, v INT);"
+          "INSERT INTO rtrim_ord VALUES ('Alice   ', 7), ('Alice', 8), ('Bob ', 9);");
+  EXPECT_EQ(query_text_col("SELECT c.id || ':' || "
+                           "  COALESCE((SELECT SUM(t.v) FROM txt_ord t WHERE t.k = c.id), 0) "
+                           "FROM cust c WHERE c.id IN (1, 2, 3) ORDER BY c.id;"),
+            (std::vector<std::string>{"1:35", "2:30", "3:0"}));
+  EXPECT_EQ(query_text_col("SELECT c.id || ':' || "
+                           "  COALESCE((SELECT SUM(r.v) FROM real_ord r WHERE r.k = c.id), 0) "
+                           "FROM cust c WHERE c.id IN (1, 2, 3) ORDER BY c.id;"),
+            (std::vector<std::string>{"1:11", "2:22", "3:0"}));
+  EXPECT_EQ(query_text_col("SELECT c.id || ':' || "
+                           "  (SELECT COUNT(*) FROM ord o WHERE o.code = c.code COLLATE NOCASE) "
+                           "FROM cust c WHERE c.id IN (1, 2, 3) ORDER BY c.id;"),
+            (std::vector<std::string>{"1:3", "2:1", "3:0"}));
+  EXPECT_EQ(query_text_col("SELECT c.id || ':' || "
+                           "  COALESCE((SELECT SUM(r.v) FROM rtrim_ord r "
+                           "            WHERE r.k COLLATE RTRIM = c.code), 0) "
+                           "FROM cust c WHERE c.id IN (1, 2, 3) ORDER BY c.id;"),
+            (std::vector<std::string>{"1:15", "2:9", "3:0"}));
+
+  // 8. Safety barriers: ungrouped aggregate EXISTS (ALWAYS TRUE!), grouped scalar, OR correlation,
+  //    outer col in inner SELECT, nested view + CTE + alias multi-ref, nested 2-level correlated
+  //    subquery, and 1-row point-lookup cost gate!
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT COUNT(*) FROM cust c "
+                        "WHERE EXISTS (SELECT SUM(o.amt) FROM ord o WHERE o.cust_id = c.id);"),
+            (std::vector<std::int64_t>{5}));
+  EXPECT_EQ(query_text_col("SELECT c.id || ':' || "
+                           "  COALESCE((SELECT SUM(o.amt) FROM ord o WHERE o.cust_id = c.id "
+                           "            GROUP BY o.region ORDER BY o.region), -1) "
+                           "FROM cust c WHERE c.id IN (1, 2, 3) ORDER BY c.id;"),
+            (std::vector<std::string>{"1:25", "2:300", "3:-1"}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT COUNT(*) FROM cust c "
+                        "WHERE EXISTS (SELECT 1 FROM ord o "
+                        "              WHERE o.cust_id = c.id OR o.amt = 300);"),
+            (std::vector<std::int64_t>{5}));
+  EXPECT_EQ(query_text_col("SELECT c.id || ':' || "
+                           "  COALESCE((SELECT SUM(o.amt) + c.tier FROM ord o "
+                           "            WHERE o.cust_id = c.id), -1) "
+                           "FROM cust c WHERE c.id IN (1, 2, 3) ORDER BY c.id;"),
+            (std::vector<std::string>{"1:176", "2:302", "3:-1"}));
+
+  // Nested view inside correlated EXISTS gets BOTH flattened (4B) and decorrelated (4C)!
+  constexpr std::string_view kViewExistsSql =
+      "SELECT c.id FROM cust c WHERE EXISTS (SELECT 1 FROM v_ord v WHERE v.cust_id = c.id) "
+      "ORDER BY c.id;";
+  EXPECT_TRUE(plan_contains(kViewExistsSql, "DECORRELATED EXISTS SUBQUERY"));
+  EXPECT_FALSE(plan_contains(kViewExistsSql, "MATERIALIZE"));
+  EXPECT_EQ(QueryIntCol(db, kViewExistsSql), (std::vector<std::int64_t>{1, 2}));
+
+  // Materialized CTE referenced inside correlated subquery AND correlated subquery inside CTE!
+  EXPECT_EQ(query_text_col("WITH paid AS MATERIALIZED (SELECT * FROM ord WHERE status = 'paid') "
+                           "SELECT c.id || ':' || "
+                           "  COALESCE((SELECT SUM(p.amt) FROM paid p WHERE p.cust_id = c.id), 0) "
+                           "FROM cust c WHERE c.id IN (1, 2, 3) ORDER BY c.id;"),
+            (std::vector<std::string>{"1:125", "2:300", "3:0"}));
+  EXPECT_EQ(query_text_col("WITH summary AS MATERIALIZED ("
+                           "  SELECT c.id, (SELECT COUNT(*) FROM ord o WHERE o.cust_id = c.id) "
+                           "  AS n FROM cust c WHERE c.id IS NOT NULL"
+                           ") SELECT id || ':' || n FROM summary WHERE n > 0 ORDER BY id;"),
+            (std::vector<std::string>{"1:3", "2:1"}));
+  EXPECT_EQ(query_text_col("SELECT c.id || ':' || "
+                           "  (SELECT SUM(o.amt) FROM ord o WHERE o.cust_id = c.id) AS s "
+                           "FROM cust c WHERE s >= 100 ORDER BY s DESC;"),
+            (std::vector<std::string>{"2:300", "1:175"}));
+
+  // Nested 2-level correlated subquery must still produce exact results.
+  EXPECT_EQ(
+      QueryIntCol(db,
+                  "SELECT c.id FROM cust c WHERE c.id IS NOT NULL AND EXISTS ("
+                  "  SELECT 1 FROM ord o WHERE o.cust_id = c.id AND EXISTS ("
+                  "    SELECT 1 FROM ord_idx oi WHERE oi.cust_id = o.cust_id AND oi.amt >= 100"
+                  "  )"
+                  ") ORDER BY c.id;"),
+      (std::vector<std::int64_t>{1, 2}));
+
+  // Cost-gate regression guard: 1-row PK lookup on outer + indexed inner MUST stay correlated!
+  constexpr std::string_view kPointGuardSql =
+      "SELECT c.id, (SELECT SUM(o.amt) FROM ord_idx o WHERE o.cust_id = c.id) "
+      "FROM ord_idx c WHERE c.id = 1;";
+  EXPECT_FALSE(plan_contains(kPointGuardSql, "DECORRELATED"));
+  EXPECT_EQ(query_text_col(kPointGuardSql, 1), (std::vector<std::string>{"150"}));
+
+  // 9. P0 Error-parity guards:
+  //    (a) Deferred SUM overflow: unmatched overflowing inner group MUST NOT fail!
+  //    (b) Matched overflowing inner group (raw SUM, COALESCE, HAVING) MUST fail with overflow!
+  //    (c) Fallible scalar functions (json, abs, group_concat) & grouped EXISTS stay exact!
+  auto query_expect_error = [&](std::string_view sql, std::string_view expected_substr) {
+    auto prep = db.Prepare(Utf8View{sql});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value()) << sql;
+    WriteStatement& st = *prep->statement;
+    bool saw_error = false;
+    while (true) {
+      auto step = st.Step();
+      if (!step.has_value()) {
+        EXPECT_NE(step.error().message().find(expected_substr), std::string::npos)
+            << sql << " -> " << step.error().message();
+        saw_error = true;
+        break;
+      }
+      if (*step == WriteStep::Done) {
+        break;
+      }
+    }
+    EXPECT_TRUE(saw_error) << "Expected error containing '" << expected_substr << "' for: " << sql;
+    (void)st.Finalize();
+  };
+
+  ExecSql(db,
+          "CREATE TABLE ov_cust_ok(id INT);"
+          "INSERT INTO ov_cust_ok VALUES (1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1);"
+          "CREATE TABLE ov_cust_hit(id INT);"
+          "INSERT INTO ov_cust_hit VALUES (1),(2);"
+          "CREATE TABLE ov_ord(cust_id INT, amt INT, seq INT, payload TEXT);"
+          "INSERT INTO ov_ord VALUES "
+          "  (1, 10, 1, '{\"ok\":1}'), (1, 0, 2, 'NOT_JSON'), "
+          "  (2, 9223372036854775807, 1, 'NOT_JSON'), (2, 1, 2, 'NOT_JSON');");
+  // Unmatched group 2 overflows SUM, but outer only has id = 1 -> decorrelates AND succeeds!
+  constexpr std::string_view kUnmatchedSumOvSql =
+      "SELECT DISTINCT c.id || ':' || "
+      "  (SELECT SUM(o.amt) FROM ov_ord o WHERE o.cust_id = c.id) FROM ov_cust_ok c;";
+  EXPECT_TRUE(plan_contains(kUnmatchedSumOvSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kUnmatchedSumOvSql), (std::vector<std::string>{"1:10"}));
+  // Matched group 2 overflows SUM -> MUST fail with "integer overflow" (raw, COALESCE, HAVING)!
+  constexpr std::string_view kMatchedSumOvSql =
+      "SELECT c.id, (SELECT SUM(o.amt) FROM ov_ord o WHERE o.cust_id = c.id) "
+      "FROM ov_cust_hit c ORDER BY c.id;";
+  EXPECT_TRUE(plan_contains(kMatchedSumOvSql, "DECORRELATED SCALAR SUBQUERY"));
+  query_expect_error(kMatchedSumOvSql, "integer overflow");
+  query_expect_error(
+      "SELECT c.id, COALESCE((SELECT SUM(o.amt) FROM ov_ord o WHERE o.cust_id = c.id), 0) "
+      "FROM ov_cust_hit c ORDER BY c.id;",
+      "integer overflow");
+  query_expect_error(
+      "SELECT c.id, (SELECT SUM(o.amt) FROM ov_ord o WHERE o.cust_id = c.id "
+      "              HAVING COUNT(*) > 100) FROM ov_cust_hit c ORDER BY c.id;",
+      "integer overflow");
+
+  // Fallible json() on losing/unmatched rows MUST NOT decorrelate and MUST succeed on winning row!
+  constexpr std::string_view kJsonFirstRowSql =
+      "SELECT DISTINCT (SELECT json(o.payload) FROM ov_ord o "
+      "                 WHERE o.cust_id = c.id ORDER BY o.seq ASC) FROM ov_cust_ok c;";
+  EXPECT_FALSE(plan_contains(kJsonFirstRowSql, "DECORRELATED"));
+  EXPECT_EQ(query_text_col(kJsonFirstRowSql), (std::vector<std::string>{"{\"ok\":1}"}));
+
+  // Fallible GROUP BY json(bad) inside EXISTS on matched row MUST still fail!
+  query_expect_error(
+      "SELECT c.id FROM ov_cust_hit c "
+      "WHERE EXISTS (SELECT 1 FROM ov_ord o WHERE o.cust_id = c.id GROUP BY json(o.payload));",
+      "malformed JSON");
+
+  // Fallible abs(INT64_MIN) on unmatched inner row MUST NOT decorrelate and MUST succeed!
+  ExecSql(db,
+          "CREATE TABLE abs_ord(cust_id INT, v INT);"
+          "INSERT INTO abs_ord VALUES (1, -5), (2, -9223372036854775808);");
+  constexpr std::string_view kAbsUnmatchedSql =
+      "SELECT DISTINCT (SELECT SUM(abs(a.v)) FROM abs_ord a WHERE a.cust_id = c.id) "
+      "FROM ov_cust_ok c;";
+  EXPECT_FALSE(plan_contains(kAbsUnmatchedSql, "DECORRELATED"));
+  EXPECT_EQ(query_text_col(kAbsUnmatchedSql), (std::vector<std::string>{"5"}));
+
+  // Eager-build (GROUP BY outer) + empty inner table + fallible outer_expression MUST skip
+  // evaluating json(bad) via CheckHashJoin and succeed!
+  ExecSql(db,
+          "CREATE TABLE bad_outer(id INT, bad TEXT);"
+          "INSERT INTO bad_outer VALUES (1, 'NOT_JSON'), (2, 'NOT_JSON');"
+          "CREATE TABLE empty_txt_ord(cust_id TEXT, amt INT);");
+  constexpr std::string_view kEagerEmptyInnerSql =
+      "SELECT b.id || ':' || "
+      "  (SELECT COUNT(*) FROM empty_txt_ord o WHERE o.cust_id = json(b.bad)) "
+      "FROM bad_outer b GROUP BY b.id ORDER BY b.id;";
+  EXPECT_TRUE(plan_contains(kEagerEmptyInnerSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kEagerEmptyInnerSql), (std::vector<std::string>{"1:0", "2:0"}));
+
+  // STRICT table VIRTUAL generated column (BoundAffinityExpression::check_strict) MUST NOT
+  // decorrelate and MUST preserve exact results!
+  ExecSql(db,
+          "CREATE TABLE strict_ord(cust_id INT, raw_txt TEXT,"
+          "  v INT GENERATED ALWAYS AS (raw_txt) VIRTUAL) STRICT;"
+          "INSERT INTO strict_ord(cust_id, raw_txt) VALUES (1, '10'), (2, '20');");
+  constexpr std::string_view kStrictVirtualSql =
+      "SELECT DISTINCT c.id || ':' || "
+      "  (SELECT SUM(s.v) FROM strict_ord s WHERE s.cust_id = c.id) FROM ov_cust_ok c;";
+  EXPECT_FALSE(plan_contains(kStrictVirtualSql, "DECORRELATED"));
+  EXPECT_EQ(query_text_col(kStrictVirtualSql), (std::vector<std::string>{"1:10"}));
+
+  // 10. Multi-ref alias + ORDER BY + LIMIT (eager build once!), LEFT JOIN inside inner query,
+  //     TEXT vs untyped NONE affinity, recursive CTE step_query, and subroutine parent!
+  constexpr std::string_view kMultiRefLimitSql =
+      "SELECT c.id || ':' || (s + s + s + s + s + s) FROM ("
+      "  SELECT c.id, COALESCE((SELECT SUM(o.amt) FROM ord o WHERE o.cust_id = c.id), 0) AS s "
+      "  FROM cust c WHERE c.id IS NOT NULL ORDER BY c.id DESC LIMIT 2"
+      ") c ORDER BY c.id;";
+  EXPECT_TRUE(plan_contains(kMultiRefLimitSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kMultiRefLimitSql), (std::vector<std::string>{"3:0", "4:0"}));
+  constexpr std::string_view kAliasOrderLimitSql =
+      "SELECT c.id || ':' || (s + s + s) FROM ("
+      "  SELECT c.id, COALESCE((SELECT SUM(o.amt) FROM ord o WHERE o.cust_id = c.id), 0) AS s "
+      "  FROM cust c WHERE c.id IS NOT NULL"
+      ") c WHERE s > 0 ORDER BY s DESC LIMIT 1;";
+  EXPECT_TRUE(plan_contains(kAliasOrderLimitSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kAliasOrderLimitSql), (std::vector<std::string>{"2:900"}));
+
+  // LEFT JOIN inside correlated subquery (both = and IS NULL-safe).
+  ExecSql(db,
+          "CREATE TABLE pay(ord_id INT, paid INT); INSERT INTO pay VALUES (10, 100), (13, 300);");
+  constexpr std::string_view kInnerLeftJoinSql =
+      "SELECT c.id || ':' || COALESCE(("
+      "  SELECT SUM(p.paid) FROM ord o LEFT JOIN pay p ON p.ord_id = o.id "
+      "  WHERE o.cust_id = c.id), -1) "
+      "FROM cust c WHERE c.id IN (1, 2, 3) ORDER BY c.id;";
+  EXPECT_TRUE(plan_contains(kInnerLeftJoinSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kInnerLeftJoinSql),
+            (std::vector<std::string>{"1:100", "2:300", "3:-1"}));
+
+  // TEXT vs untyped BLOB column (no coercion -> '1' matches only '1') AND TEXT vs NONE-affinity
+  // expression COALESCE(a.k, a.k) (TEXT affinity applied -> 1 and '1' both match '1'!).
+  ExecSql(db,
+          "CREATE TABLE txt_outer(k TEXT); INSERT INTO txt_outer VALUES ('1'), ('2'), ('x');"
+          "CREATE TABLE any_inner(k, v INT); INSERT INTO any_inner VALUES (1, 10), ('1', 20), (2, "
+          "30);");
+  constexpr std::string_view kBlobVsTextSql =
+      "SELECT t.k || ':' || COALESCE((SELECT SUM(a.v) FROM any_inner a WHERE a.k = t.k), 0) "
+      "FROM txt_outer t ORDER BY t.k;";
+  EXPECT_TRUE(plan_contains(kBlobVsTextSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kBlobVsTextSql), (std::vector<std::string>{"1:20", "2:0", "x:0"}));
+  constexpr std::string_view kTextAffSql =
+      "SELECT t.k || ':' || "
+      "  COALESCE((SELECT SUM(a.v) FROM any_inner a WHERE COALESCE(a.k, a.k) = t.k), 0) "
+      "FROM txt_outer t ORDER BY t.k;";
+  EXPECT_TRUE(plan_contains(kTextAffSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(query_text_col(kTextAffSql), (std::vector<std::string>{"1:30", "2:30", "x:0"}));
+
+  // Correlated subquery inside recursive CTE step_query MUST NOT decorrelate & must be exact.
+  constexpr std::string_view kRecStepSql =
+      "WITH RECURSIVE r(n) AS ("
+      "  SELECT 1 UNION ALL "
+      "  SELECT r.n + 1 FROM r WHERE r.n < 3 AND EXISTS (SELECT 1 FROM ord o WHERE o.cust_id = r.n)"
+      ") SELECT n FROM r ORDER BY n;";
+  EXPECT_FALSE(plan_contains(kRecStepSql, "DECORRELATED"));
+  EXPECT_EQ(QueryIntCol(db, kRecStepSql), (std::vector<std::int64_t>{1, 2, 3}));
+
+  // Correlated subquery inside an uncorrelated scalar subquery (EmitReadSubroutine).
+  constexpr std::string_view kSubroutineParentSql =
+      "SELECT (SELECT SUM((SELECT COUNT(*) FROM ord o WHERE o.cust_id = c.id)) FROM cust c);";
+  EXPECT_TRUE(plan_contains(kSubroutineParentSql, "DECORRELATED SCALAR SUBQUERY"));
+  EXPECT_EQ(QueryIntCol(db, kSubroutineParentSql), (std::vector<std::int64_t>{4}));
+
+  // 11. Forced disk-spill HashGroup + HashJoin parity: ScalarFirstRow order & deferred SUM
+  // overflow!
+  const std::filesystem::path spill_db_path =
+      std::filesystem::temp_directory_path() / "modern_sqlite_phase4c_spill_test.db";
+  struct SpillDbCleanup {
+    std::filesystem::path path;
+    ~SpillDbCleanup() {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+      std::filesystem::remove(path.string() + "-journal", ec);
+      std::filesystem::remove(path.string() + "-wal", ec);
+    }
+  };
+  {
+    std::error_code ec;
+    std::filesystem::remove(spill_db_path, ec);
+  }
+  const SpillDbCleanup cleanup{.path = spill_db_path};
+  auto spill_opened = WriteSession::Open(spill_db_path.string(),
+                                         WriteSessionOptions{
+                                             .temporary_storage =
+                                                 TemporaryStorageOptions{
+                                                     .mode = TemporaryStoreMode::File,
+                                                     .sorter_memory_threshold = ByteCount{64},
+                                                 },
+                                         });
+  ASSERT_TRUE(spill_opened.has_value());
+  WriteSession& sdb = *spill_opened;
+  ExecSql(sdb,
+          "CREATE TABLE sc_ok(id INT); INSERT INTO sc_ok VALUES (1),(1),(3);"
+          "CREATE TABLE sc_hit(id INT); INSERT INTO sc_hit VALUES (1),(2);"
+          "CREATE TABLE so(cust_id INT, seq INT, amt INT, tag TEXT);"
+          "INSERT INTO so VALUES "
+          "  (1, 2, 10, 'second'), (1, 1, 20, 'first'), "
+          "  (2, 1, 9223372036854775807, 'big1'), (2, 2, 1, 'big2'), "
+          "  (4, 1, 5, 'four');");
+  auto spill_query = [&](std::string_view sql) -> Result<std::vector<std::string>> {
+    std::vector<std::string> out;
+    auto prep = sdb.Prepare(Utf8View{sql});
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      return std::unexpected(Error::Internal("prepare failed"));
+    }
+    WriteStatement& st = *prep->statement;
+    while (true) {
+      auto step = st.Step();
+      if (!step.has_value()) {
+        (void)st.Finalize();
+        return std::unexpected(std::move(step.error()));
+      }
+      if (*step == WriteStep::Done) {
+        break;
+      }
+      const SqlValue& v = st.row()[0];
+      if (v.type() == SqlValueType::Text) {
+        out.emplace_back(v.text_value()->bytes());
+      }
+    }
+    (void)st.Finalize();
+    return out;
+  };
+  auto spill_first_row = spill_query(
+      "SELECT DISTINCT c.id || ':' || "
+      "  COALESCE((SELECT o.tag FROM so o WHERE o.cust_id = c.id ORDER BY o.seq ASC), '-') "
+      "FROM sc_ok c ORDER BY 1;");
+  ASSERT_TRUE(spill_first_row.has_value()) << spill_first_row.error().message();
+  EXPECT_EQ(*spill_first_row, (std::vector<std::string>{"1:first", "3:-"}));
+
+  auto spill_sum_ok = spill_query(
+      "SELECT DISTINCT c.id || ':' || "
+      "  COALESCE((SELECT SUM(o.amt) FROM so o WHERE o.cust_id = c.id), -1) "
+      "FROM sc_ok c ORDER BY 1;");
+  ASSERT_TRUE(spill_sum_ok.has_value()) << spill_sum_ok.error().message();
+  EXPECT_EQ(*spill_sum_ok, (std::vector<std::string>{"1:30", "3:-1"}));
+
+  auto spill_sum_hit = spill_query(
+      "SELECT c.id || ':' || COALESCE((SELECT SUM(o.amt) FROM so o WHERE o.cust_id = c.id), -1) "
+      "FROM sc_hit c ORDER BY c.id;");
+  ASSERT_FALSE(spill_sum_hit.has_value());
+  EXPECT_NE(spill_sum_hit.error().message().find("integer overflow"), std::string::npos);
 }
 
 }  // namespace

@@ -376,6 +376,7 @@ struct RuntimeAggregate {
   const AggregateFunction* function = nullptr;
   const Collation* collation = nullptr;
   std::optional<AggregateState> state{};
+  bool defer_integer_overflow = false;
 };
 
 struct RuntimeWindowInvocation {
@@ -1295,6 +1296,7 @@ struct Vm::Impl {
   std::vector<std::optional<vm_detail::RuntimeHashGroup>> hash_groups_;
   std::vector<vm_detail::ResolvedHashJoinConfig> hash_join_configs_;
   std::vector<std::optional<vm_detail::RuntimeHashJoin>> hash_joins_;
+  bool deferred_sum_overflow_ = false;
   struct WindowRelationSubtypeState {
     bool track = false;
     std::uint32_t field_count = 0U;
