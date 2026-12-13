@@ -79,6 +79,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
   };
   ActiveLeafBatch active_batch{};
   std::uint32_t last_next_cursor = kNoActiveCursor;
+  bool any_peek_used = false;
 
   const auto flush_active_batch = [&]() noexcept {
     if (active_batch.cursor_id != kNoActiveCursor) {
@@ -129,6 +130,20 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
       return FailFast(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
     }
     return true;
+  };
+  const auto materialize_deferred_peek = [&](RuntimeCursor& crt) -> Status {
+    if (!crt.has_deferred_peek_rowid) {
+      return {};
+    }
+    crt.has_deferred_peek_rowid = false;
+    if (auto* tbl = std::get_if<TableBtreeCursor>(&crt.storage); tbl != nullptr) {
+      auto found = tbl->Seek(crt.fast_rowid, BtreeSeekMode::Equal);
+      if (!found.has_value()) {
+        return std::unexpected(std::move(found.error()));
+      }
+      fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    }
+    return {};
   };
   const auto fallback_binary = [&](const FastOp& op) -> bool {
     flush_active_batch();
@@ -956,6 +971,12 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           if ((op.flags & kFastOpFlagReadFieldRecord) != 0U) {
             bool ready = rt.has_fast_local_row && rt.fast_row_counter == fast_row_epoch_;
             if (!ready) {
+              if (rt.has_deferred_peek_rowid) {
+                auto mat = materialize_deferred_peek(rt);
+                if (!mat.has_value()) {
+                  return fail_step(op.orig_pc, std::move(mat.error()));
+                }
+              }
               if (active_batch.cursor_id == op.a) {
                 flush_active_batch();
               }
@@ -1065,6 +1086,12 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
               SqlValueAccess::SetInteger(regs[op.c], rt.fast_rowid);
               continue;
             }
+            if (rt.has_deferred_peek_rowid) {
+              auto mat = materialize_deferred_peek(rt);
+              if (!mat.has_value()) {
+                return fail_step(op.orig_pc, std::move(mat.error()));
+              }
+            }
             if (active_batch.cursor_id == op.a) {
               flush_active_batch();
             }
@@ -1086,11 +1113,20 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             }
           }
         }
+        if (rt.has_deferred_peek_rowid) {
+          auto mat = materialize_deferred_peek(rt);
+          if (!mat.has_value()) {
+            return fail_step(op.orig_pc, std::move(mat.error()));
+          }
+        }
         flush_active_batch();
         DispatchResult res =
             Execute(op.orig_pc, InstructionGet<ReadFieldInstruction>(orig_insns[op.orig_pc]));
         if (!res.has_value()) {
           return fail_step(op.orig_pc, std::move(res.error()));
+        }
+        if (any_peek_used) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
         }
         SyncExternalCursorInvalidation();
         if (real_aff) {
@@ -1109,6 +1145,12 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           if (rt.has_fast_rowid && rt.fast_row_counter == fast_row_epoch_) {
             SqlValueAccess::SetInteger(regs[op.c], rt.fast_rowid);
             continue;
+          }
+          if (rt.has_deferred_peek_rowid) {
+            auto mat = materialize_deferred_peek(rt);
+            if (!mat.has_value()) {
+              return fail_step(op.orig_pc, std::move(mat.error()));
+            }
           }
           if (active_batch.cursor_id == op.a) {
             flush_active_batch();
@@ -1130,11 +1172,20 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             }
           }
         }
+        if (rt.has_deferred_peek_rowid) {
+          auto mat = materialize_deferred_peek(rt);
+          if (!mat.has_value()) {
+            return fail_step(op.orig_pc, std::move(mat.error()));
+          }
+        }
         flush_active_batch();
         DispatchResult res =
             Execute(op.orig_pc, InstructionGet<ReadRowIdInstruction>(orig_insns[op.orig_pc]));
         if (!res.has_value()) {
           return fail_step(op.orig_pc, std::move(res.error()));
+        }
+        if (any_peek_used) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
         }
         SyncExternalCursorInvalidation();
         continue;
@@ -1293,6 +1344,136 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         pc = ops + orig_to_fast[program_counter_];
         continue;
       }
+      case FastOpCode::Previous: {
+        step_instruction_count += op.b;
+        RuntimeCursor& rt = cursors_[op.a];
+        if (active_batch.cursor_id == op.a) {
+          if (active_batch.batch.current_index > 0U) {
+            const std::size_t prev_idx = active_batch.batch.current_index - 1U;
+            if (active_batch.is_table) {
+              ByteView local{};
+              std::int64_t rid = 0;
+              if (active_batch.batch.page->TryDecodeLeafLocalCell(prev_idx, local, &rid)) {
+                active_batch.batch.current_index = prev_idx;
+                active_batch.dirty = true;
+                if (rt.column_cache_status != 0U) {
+                  rt.columns.Invalidate();
+                  rt.column_cache_status = 0U;
+                }
+                rt.row_bytes = local;
+                rt.fast_row_counter = fast_row_epoch_;
+                rt.fast_rowid = rid;
+                rt.has_fast_local_row = true;
+                rt.has_fast_rowid = true;
+                rt.fast_columns_ready = false;
+                if (!check_backward_interrupt(op)) {
+                  return false;
+                }
+                pc = ops + op.d;
+                continue;
+              }
+            } else {
+              ByteView local{};
+              if (active_batch.batch.page->TryDecodeLeafLocalCell(prev_idx, local, nullptr)) {
+                active_batch.batch.current_index = prev_idx;
+                active_batch.dirty = true;
+                if (rt.column_cache_status != 0U) {
+                  rt.columns.Invalidate();
+                  rt.column_cache_status = 0U;
+                }
+                rt.row_bytes = local;
+                rt.fast_row_counter = fast_row_epoch_;
+                rt.has_fast_local_row = true;
+                rt.has_fast_rowid = false;
+                rt.fast_columns_ready = false;
+                if (!check_backward_interrupt(op)) {
+                  return false;
+                }
+                pc = ops + op.d;
+                continue;
+              }
+            }
+          }
+          flush_active_batch();
+        } else if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
+          if (active_batch.cursor_id != kNoActiveCursor) {
+            flush_active_batch();
+          }
+          if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+            BtreeLeafBatch batch{};
+            ByteView local{};
+            std::int64_t rid = 0;
+            if (tbl->TryBorrowLeafBatch(batch) && batch.current_index > 0U &&
+                batch.page->TryDecodeLeafLocalCell(batch.current_index - 1U, local, &rid)) {
+              active_batch.cursor_id = op.a;
+              active_batch.batch = BtreeLeafBatch{
+                  .page = batch.page,
+                  .current_index = batch.current_index - 1U,
+                  .cell_count = batch.cell_count,
+              };
+              active_batch.is_table = true;
+              active_batch.dirty = true;
+              if (rt.column_cache_status != 0U) {
+                rt.columns.Invalidate();
+                rt.column_cache_status = 0U;
+              }
+              rt.row_bytes = local;
+              rt.fast_row_counter = fast_row_epoch_;
+              rt.fast_rowid = rid;
+              rt.has_fast_local_row = true;
+              rt.has_fast_rowid = true;
+              rt.fast_columns_ready = false;
+              if (!check_backward_interrupt(op)) {
+                return false;
+              }
+              pc = ops + op.d;
+              continue;
+            }
+          } else if (const auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+            BtreeLeafBatch batch{};
+            ByteView local{};
+            if (idx->TryBorrowLeafBatch(batch) && batch.current_index > 0U &&
+                batch.page->TryDecodeLeafLocalCell(batch.current_index - 1U, local, nullptr)) {
+              active_batch.cursor_id = op.a;
+              active_batch.batch = BtreeLeafBatch{
+                  .page = batch.page,
+                  .current_index = batch.current_index - 1U,
+                  .cell_count = batch.cell_count,
+              };
+              active_batch.is_table = false;
+              active_batch.dirty = true;
+              if (rt.column_cache_status != 0U) {
+                rt.columns.Invalidate();
+                rt.column_cache_status = 0U;
+              }
+              rt.row_bytes = local;
+              rt.fast_row_counter = fast_row_epoch_;
+              rt.has_fast_local_row = true;
+              rt.has_fast_rowid = false;
+              rt.fast_columns_ready = false;
+              if (!check_backward_interrupt(op)) {
+                return false;
+              }
+              pc = ops + op.d;
+              continue;
+            }
+          }
+        }
+        flush_active_batch();
+        program_counter_ = op.orig_pc + 1U;
+        DispatchResult res =
+            Execute(op.orig_pc, InstructionGet<PreviousInstruction>(orig_insns[op.orig_pc]));
+        if (!res.has_value()) {
+          return fail_step(op.orig_pc, std::move(res.error()));
+        }
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        SyncExternalCursorInvalidation();
+        if (program_counter_ <= op.orig_pc && !check_backward_interrupt(op)) {
+          return false;
+        }
+        pc = ops + orig_to_fast[program_counter_];
+        continue;
+      }
       case FastOpCode::CallColumnScalar: {
         const auto bkind = static_cast<BuiltinScalarKind>((op.flags & 0x7EU) >> 1U);
         const bool real_aff = (op.flags & 1U) != 0U;
@@ -1427,6 +1608,9 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             op.orig_pc, InstructionGet<CallColumnScalarInstruction>(orig_insns[op.orig_pc]));
         if (!res.has_value()) {
           return fail_step(op.orig_pc, std::move(res.error()));
+        }
+        if (any_peek_used) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
         }
         SyncExternalCursorInvalidation();
         continue;
@@ -1810,6 +1994,412 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         rt.SetNullRow(op.flags != 0U);
         continue;
       }
+      case FastOpCode::SeekRowIdEqual: {
+        step_instruction_count += op.c;
+        if (active_batch.cursor_id == op.a) {
+          flush_active_batch();
+        }
+        const SqlValue& key = regs[op.b];
+        RuntimeCursor& rt = cursors_[op.a];
+        if (key.type() == SqlValueType::Integer) [[likely]] {
+          if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+            rt.ClearRecordCache();
+            if (rt.column_cache.bytes) {
+              rt.column_cache.bytes.reset();
+            }
+            BtreeSeekLocalResult seek_res{};
+            const bool peek_only = (op.flags & vm_detail::kFastOpFlagSeekPeekOnly) != 0U;
+            const bool seek_ok =
+                peek_only ? tbl->TryPeekEqualLocalFast(SqlValueAccess::Integer(key), seek_res)
+                          : tbl->TrySeekEqualLocalFast(SqlValueAccess::Integer(key), seek_res);
+            if (seek_ok) [[likely]] {
+              if (!peek_only && any_peek_used) {
+                fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+              }
+              if (!seek_res.found) {
+                if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+                  return false;
+                }
+                pc = ops + op.d;
+                continue;
+              }
+              if (peek_only) {
+                any_peek_used = true;
+              }
+              if (!seek_res.local_payload.empty()) {
+                rt.row_bytes = seek_res.local_payload;
+                rt.fast_rowid = seek_res.rowid;
+                rt.fast_row_counter = fast_row_epoch_;
+                rt.has_fast_local_row = true;
+                rt.has_fast_rowid = true;
+                rt.has_deferred_peek_rowid = peek_only;
+                if (!peek_only && !write_cursors_.empty() && seek_res.leaf_page.value() != 0U &&
+                    pager_ != nullptr && program_->cursor(CursorId{op.a}).database_index == 0U) {
+                  last_table_root_ = PageNumber(program_->cursor(CursorId{op.a}).root_page.value());
+                  last_table_leaf_ = seek_res.leaf_page;
+                  last_table_cell_index_ = seek_res.cell_index;
+                  last_table_rowid_ = seek_res.rowid;
+                  last_table_write_counter_ = column_write_counter_;
+                  last_table_data_version_ = pager_->data_version();
+                  has_last_table_leaf_hint_ = true;
+                }
+              }
+              continue;
+            }
+          }
+        }
+        flush_active_batch();
+        program_counter_ = op.orig_pc + 1U;
+        DispatchResult res =
+            Execute(op.orig_pc, InstructionGet<SeekRowIdInstruction>(orig_insns[op.orig_pc]));
+        if (!res.has_value()) {
+          return fail_step(op.orig_pc, std::move(res.error()));
+        }
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        SyncExternalCursorInvalidation();
+        if (program_counter_ != op.orig_pc + 1U) {
+          if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+            return false;
+          }
+          pc = ops + op.d;
+        }
+        continue;
+      }
+      case FastOpCode::SeekTableRowId: {
+        step_instruction_count += op.c;
+        if (active_batch.cursor_id == op.a) {
+          flush_active_batch();
+        }
+        const SqlValue& key = regs[op.b];
+        RuntimeCursor& rt = cursors_[op.a];
+        if (key.type() == SqlValueType::Integer) [[likely]] {
+          if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+            rt.ClearRecordCache();
+            if (rt.column_cache.bytes) {
+              rt.column_cache.bytes.reset();
+            }
+            BtreeSeekLocalResult seek_res{};
+            const bool peek_only = (op.flags & vm_detail::kFastOpFlagSeekPeekOnly) != 0U;
+            const bool seek_ok =
+                peek_only ? tbl->TryPeekEqualLocalFast(SqlValueAccess::Integer(key), seek_res)
+                          : tbl->TrySeekEqualLocalFast(SqlValueAccess::Integer(key), seek_res);
+            if (seek_ok) [[likely]] {
+              if (!peek_only && any_peek_used) {
+                fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+              }
+              if (!seek_res.found) {
+                return fail_step(op.orig_pc,
+                                 VmError(ErrorCode::Corruption,
+                                         "index rowid does not resolve to a table record"));
+              }
+              if (peek_only) {
+                any_peek_used = true;
+              }
+              if (!seek_res.local_payload.empty()) {
+                rt.row_bytes = seek_res.local_payload;
+                rt.fast_rowid = seek_res.rowid;
+                rt.fast_row_counter = fast_row_epoch_;
+                rt.has_fast_local_row = true;
+                rt.has_fast_rowid = true;
+                rt.has_deferred_peek_rowid = peek_only;
+              }
+              continue;
+            }
+          }
+        }
+        flush_active_batch();
+        program_counter_ = op.orig_pc + 1U;
+        DispatchResult res =
+            Execute(op.orig_pc, InstructionGet<SeekTableRowIdInstruction>(orig_insns[op.orig_pc]));
+        if (!res.has_value()) {
+          return fail_step(op.orig_pc, std::move(res.error()));
+        }
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        SyncExternalCursorInvalidation();
+        continue;
+      }
+      case FastOpCode::InsertRelation: {
+        ++step_instruction_count;
+        const bool pure_rel = (op.flags & vm_detail::kFastOpFlagRelPure) != 0U;
+        if (!pure_rel) {
+          flush_active_batch();
+        }
+        EphemeralRelation& runtime = Relation(RelationId{op.a});
+        const std::span<const SqlValue> values{regs + op.b, op.c};
+        InvalidateRelationBorrower(RelationId{op.a});
+        const EphemeralInsertMode mode = (op.flags & vm_detail::kFastOpFlagRelReplace) != 0U
+                                             ? EphemeralInsertMode::ReplaceExisting
+                                             : EphemeralInsertMode::KeepExisting;
+        auto inserted = runtime.InsertValues(values, mode);
+        if (!inserted.has_value()) {
+          return fail_step(op.orig_pc, std::move(inserted.error()));
+        }
+        if (!pure_rel) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          SyncExternalCursorInvalidation();
+        }
+        if (*inserted != EphemeralInsertResult::Inserted) {
+          if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+            return false;
+          }
+          pc = ops + op.d;
+        }
+        continue;
+      }
+      case FastOpCode::ContainsRelation: {
+        ++step_instruction_count;
+        const bool pure_rel = (op.flags & vm_detail::kFastOpFlagRelPure) != 0U;
+        if (!pure_rel) {
+          flush_active_batch();
+        }
+        EphemeralRelation& runtime = Relation(RelationId{op.a});
+        const std::span<const SqlValue> key{regs + op.b, op.c};
+        auto contained = runtime.ContainsValues(key);
+        if (!contained.has_value()) {
+          return fail_step(op.orig_pc, std::move(contained.error()));
+        }
+        if (!pure_rel) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          SyncExternalCursorInvalidation();
+        }
+        if (*contained) {
+          if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+            return false;
+          }
+          pc = ops + op.d;
+        }
+        continue;
+      }
+      case FastOpCode::SeekIndex1: {
+        step_instruction_count += op.c;
+        if (active_batch.cursor_id == op.a) {
+          flush_active_batch();
+        }
+        const SqlValue& key = regs[op.b];
+        RuntimeCursor& rt = cursors_[op.a];
+        if (key.type() == SqlValueType::Integer) [[likely]] {
+          if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+            rt.ClearRecordCache();
+            if (rt.column_cache.bytes) {
+              rt.column_cache.bytes.reset();
+            }
+            BtreeSeekLocalResult seek_res{};
+            const bool is_le = (op.flags & vm_detail::kFastOpFlagSeekIndexLe) != 0U;
+            const bool seek_ok =
+                is_le ? idx->TrySeekInt64LeLocalFast(SqlValueAccess::Integer(key), seek_res)
+                      : idx->TrySeekInt64GeLocalFast(SqlValueAccess::Integer(key), seek_res);
+            if (seek_ok) [[likely]] {
+              if (any_peek_used) {
+                fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+              }
+              if (!seek_res.found) {
+                if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+                  return false;
+                }
+                pc = ops + op.d;
+                continue;
+              }
+              if (seek_res.has_local) {
+                rt.row_bytes = seek_res.local_payload;
+                rt.fast_row_counter = fast_row_epoch_;
+                rt.has_fast_local_row = true;
+              }
+              continue;
+            }
+          }
+        }
+        flush_active_batch();
+        program_counter_ = op.orig_pc + 1U;
+        DispatchResult res =
+            Execute(op.orig_pc, InstructionGet<SeekIndexInstruction>(orig_insns[op.orig_pc]));
+        if (!res.has_value()) {
+          return fail_step(op.orig_pc, std::move(res.error()));
+        }
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        SyncExternalCursorInvalidation();
+        if (program_counter_ != op.orig_pc + 1U) {
+          if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+            return false;
+          }
+          pc = ops + op.d;
+        }
+        continue;
+      }
+      case FastOpCode::CheckIndexRange1: {
+        step_instruction_count += op.c;
+        RuntimeCursor& rt = cursors_[op.a];
+        if (rt.row_state == RuntimeCursor::RowState::Ordinary && rt.has_fast_local_row &&
+            rt.fast_row_counter == fast_row_epoch_) [[likely]] {
+          const SqlValue& kv = regs[op.b];
+          const SqlValueType kt = kv.type();
+          if (kt == SqlValueType::Integer || kt == SqlValueType::Real ||
+              (kt == SqlValueType::Text && (op.flags & vm_detail::kFastOpFlagIndexBin) != 0U))
+              [[likely]] {
+            const FastRecordScalar col =
+                TryReadInlineRecordField(rt.row_bytes, 0U, allow_format4_ints);
+            bool compared = false;
+            int cmp = 0;
+            if (col.kind == FastRecordScalarKind::Integer && kt == SqlValueType::Integer) {
+              const std::int64_t lv = col.integer_value;
+              const std::int64_t rv = SqlValueAccess::Integer(kv);
+              cmp = lv < rv ? -1 : (lv > rv ? 1 : 0);
+              compared = true;
+            } else if (col.kind == FastRecordScalarKind::Real && kt == SqlValueType::Real) {
+              const double lv = col.real_value;
+              const double rv = SqlValueAccess::Real(kv);
+              cmp = lv < rv ? -1 : (lv > rv ? 1 : 0);
+              compared = true;
+            } else if (col.kind == FastRecordScalarKind::Text && kt == SqlValueType::Text) {
+              const std::string_view lv = AsStringView(col.bytes_value);
+              const std::string_view rv = SqlValueAccess::Text(kv).bytes();
+              const int sc = lv.compare(rv);
+              cmp = sc < 0 ? -1 : (sc > 0 ? 1 : 0);
+              compared = true;
+            }
+            if (compared) [[likely]] {
+              if ((op.flags & vm_detail::kFastOpFlagIndexDesc) != 0U) {
+                cmp = -cmp;
+              }
+              MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, 1);
+              const auto mode = static_cast<IndexRangeEndMode>(
+                  (static_cast<std::uint32_t>(op.flags) >> 1U) & 0x03U);
+              bool ended = false;
+              switch (mode) {
+                case IndexRangeEndMode::Inclusive:
+                  ended = cmp > 0;
+                  break;
+                case IndexRangeEndMode::Exclusive:
+                  ended = cmp >= 0;
+                  break;
+                case IndexRangeEndMode::ReverseInclusive:
+                  ended = cmp < 0;
+                  break;
+                case IndexRangeEndMode::ReverseExclusive:
+                  ended = cmp <= 0;
+                  break;
+              }
+              if (ended) {
+                if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+                  return false;
+                }
+                pc = ops + op.d;
+              }
+              continue;
+            }
+          }
+        }
+        flush_active_batch();
+        program_counter_ = op.orig_pc + 1U;
+        DispatchResult res =
+            Execute(op.orig_pc, InstructionGet<CheckIndexRangeInstruction>(orig_insns[op.orig_pc]));
+        if (!res.has_value()) {
+          return fail_step(op.orig_pc, std::move(res.error()));
+        }
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        SyncExternalCursorInvalidation();
+        if (program_counter_ != op.orig_pc + 1U) {
+          if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+            return false;
+          }
+          pc = ops + op.d;
+        }
+        continue;
+      }
+      case FastOpCode::InsertSorter: {
+        ++step_instruction_count;
+        const bool pure_srt = (op.flags & vm_detail::kFastOpFlagSorterPure) != 0U;
+        if (!pure_srt) {
+          flush_active_batch();
+        }
+        RecordSorter& runtime = vm_detail::VerifiedOpen(sorters_[op.a]);
+        const std::span<const SqlValue> values{regs + op.b, op.c};
+        auto inserted = runtime.Insert(values);
+        if (!inserted.has_value()) {
+          return fail_step(op.orig_pc, std::move(inserted.error()));
+        }
+        if (!pure_srt) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          SyncExternalCursorInvalidation();
+        }
+        continue;
+      }
+      case FastOpCode::ReadSorterField: {
+        const RecordSorter& runtime = vm_detail::VerifiedOpen(sorters_[op.a]);
+        ByteView raw_bytes{};
+        if (runtime.TryBorrowCurrentBytes(raw_bytes)) [[likely]] {
+          const FastRecordScalar col =
+              TryReadInlineRecordField(raw_bytes, op.b, allow_format4_ints);
+          if (col.kind == FastRecordScalarKind::Integer) {
+            SqlValueAccess::SetInteger(regs[op.c], col.integer_value);
+            continue;
+          }
+          if (col.kind == FastRecordScalarKind::Null) {
+            SqlValueAccess::SetNull(regs[op.c]);
+            continue;
+          }
+          if (col.kind == FastRecordScalarKind::Real) {
+            SqlValueAccess::SetReal(regs[op.c], col.real_value);
+            continue;
+          }
+          if (col.kind == FastRecordScalarKind::Text &&
+              col.bytes_value.size() <= limits_.maximum_value_bytes) {
+            auto copied =
+                SqlValueAccess::CopyText(regs[op.c], Utf8View{AsStringView(col.bytes_value)});
+            if (!copied.has_value()) {
+              return fail_step(op.orig_pc, std::move(copied.error()));
+            }
+            continue;
+          }
+          if (col.kind == FastRecordScalarKind::Blob &&
+              col.bytes_value.size() <= limits_.maximum_value_bytes) {
+            auto copied = SqlValueAccess::CopyBlob(regs[op.c], col.bytes_value);
+            if (!copied.has_value()) {
+              return fail_step(op.orig_pc, std::move(copied.error()));
+            }
+            continue;
+          }
+        }
+        flush_active_batch();
+        DispatchResult res =
+            Execute(op.orig_pc, InstructionGet<ReadSorterFieldInstruction>(orig_insns[op.orig_pc]));
+        if (!res.has_value()) {
+          return fail_step(op.orig_pc, std::move(res.error()));
+        }
+        continue;
+      }
+      case FastOpCode::NextSorter: {
+        step_instruction_count += op.c;
+        RecordSorter& runtime = vm_detail::VerifiedOpen(sorters_[op.a]);
+        bool advanced_fast = false;
+        if (runtime.TryNextInMemory(advanced_fast)) {
+          if (advanced_fast) {
+            if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+              return false;
+            }
+            pc = ops + op.d;
+          }
+          continue;
+        }
+        const bool pure_srt = (op.flags & vm_detail::kFastOpFlagSorterPure) != 0U;
+        if (!pure_srt) {
+          flush_active_batch();
+        }
+        auto advanced = runtime.Next();
+        if (!advanced.has_value()) {
+          return fail_step(op.orig_pc, std::move(advanced.error()));
+        }
+        if (!pure_srt) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          SyncExternalCursorInvalidation();
+        }
+        if (*advanced) {
+          if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+            return false;
+          }
+          pc = ops + op.d;
+        }
+        continue;
+      }
       case FastOpCode::AddSteps:
         step_instruction_count += op.a;
         continue;
@@ -1843,7 +2433,8 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         }
         const auto orig_kind = static_cast<InstructionKind>(orig_insns[op.orig_pc].index());
         if (!IsPureValueInstruction(orig_kind)) {
-          if (orig_kind != InstructionKind::ReadField && orig_kind != InstructionKind::ReadRowId) {
+          if (any_peek_used || (orig_kind != InstructionKind::ReadField &&
+                                orig_kind != InstructionKind::ReadRowId)) {
             fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
           }
           SyncExternalCursorInvalidation();

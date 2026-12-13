@@ -86,6 +86,44 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindSorterInstruction& o
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadSorterFieldInstruction& operation) {
   const RecordSorter& runtime = VerifiedOpen(sorters_[operation.sorter.value()]);
+  ByteView raw_bytes{};
+  if (runtime.TryBorrowCurrentBytes(raw_bytes)) {
+    const bool allow_const = record_options_.schema_format >= DatabaseSchemaFormat::Four;
+    const FastRecordScalar col = TryReadInlineRecordField(raw_bytes, operation.field, allow_const);
+    SqlValue& dst = registers_[operation.output.value()];
+    switch (col.kind) {
+      case FastRecordScalarKind::Integer:
+        SqlValueAccess::SetInteger(dst, col.integer_value);
+        return std::nullopt;
+      case FastRecordScalarKind::Null:
+        SqlValueAccess::SetNull(dst);
+        return std::nullopt;
+      case FastRecordScalarKind::Real:
+        SqlValueAccess::SetReal(dst, col.real_value);
+        return std::nullopt;
+      case FastRecordScalarKind::Text:
+        if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
+          auto copied = SqlValueAccess::CopyText(dst, Utf8View{AsStringView(col.bytes_value)});
+          if (!copied.has_value()) {
+            return std::unexpected(std::move(copied.error()));
+          }
+          return std::nullopt;
+        }
+        break;
+      case FastRecordScalarKind::Blob:
+        if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
+          auto copied = SqlValueAccess::CopyBlob(dst, col.bytes_value);
+          if (!copied.has_value()) {
+            return std::unexpected(std::move(copied.error()));
+          }
+          return std::nullopt;
+        }
+        break;
+      case FastRecordScalarKind::Missing:
+      case FastRecordScalarKind::Fallback:
+        break;
+    }
+  }
   auto record = runtime.current_record();
   if (!record.has_value()) {
     return std::unexpected(std::move(record.error()));
@@ -525,26 +563,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ContainsRelationInstructio
   EphemeralRelation& runtime = Relation(operation.relation);
   const auto key = std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(),
                                                                  operation.key_count);
-  std::array<std::byte, 256> stack_buffer{};
-  auto encoded_size = EncodedRecordSize(key, record_options_);
-  if (!encoded_size.has_value()) {
-    return std::unexpected(std::move(encoded_size.error()));
-  }
-  auto contained = [&]() -> Result<bool> {
-    if (encoded_size->value() <= stack_buffer.size()) {
-      auto written = EncodeRecordInto(
-          key, MutableByteView{stack_buffer}.first(encoded_size->value()), record_options_);
-      if (!written.has_value()) {
-        return std::unexpected(std::move(written.error()));
-      }
-      return runtime.Contains(ByteView{stack_buffer}.first(written->value()));
-    }
-    auto encoded = EncodeRecord(key, record_options_);
-    if (!encoded.has_value()) {
-      return std::unexpected(std::move(encoded.error()));
-    }
-    return runtime.Contains(encoded->view());
-  }();
+  auto contained = runtime.ContainsValues(key);
   if (!contained.has_value()) {
     return std::unexpected(std::move(contained.error()));
   }

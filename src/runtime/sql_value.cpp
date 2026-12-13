@@ -47,14 +47,6 @@ void SqlValueAccess::Subtract(SqlValue& output, const SqlValue& left, const SqlV
   SetReal(output, difference);
 }
 
-Status SqlValueAccess::CopyText(SqlValue& value, Utf8View source) noexcept {
-  return CopyByteValue(value, AsBytes(source.bytes()), SqlValueType::Text);
-}
-
-Status SqlValueAccess::CopyBlob(SqlValue& value, ByteView source) noexcept {
-  return CopyByteValue(value, source, SqlValueType::Blob);
-}
-
 Result<MutableByteView> SqlValueAccess::PrepareBytes(SqlValue& value, ByteCount size) noexcept try {
   SetNull(value);
   if (size.value() > std::numeric_limits<std::uint32_t>::max() - kTerminatorBytes.value()) {

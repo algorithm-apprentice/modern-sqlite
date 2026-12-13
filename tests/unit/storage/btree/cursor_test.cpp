@@ -2390,5 +2390,202 @@ TEST(BtreeCursor, RequiresAnActiveTransactionAtOpen) {
   EXPECT_EQ(ErrorCode::Misuse, index.error().code());
 }
 
+TEST(BtreeCursor, PeekEqualLocalFastMatchesTableSeekAndFallsBackOnOverflow) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<BtreeDatabase> database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 256U);
+  Pager& pager = database->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+  PageNumber table_root{};
+  {
+    auto session = TakeValue(BtreeWriteSession::Open(*database));
+    RequireStatus(session.InitializeDatabase());
+    auto table = TakeValue(session.CreateTableBtree());
+    table_root = table.root_page();
+    for (std::int64_t id = 1; id <= 500; ++id) {
+      if (id == 250) {
+        ByteBuffer big{ByteCount{kPageSize * 2U}};
+        std::ranges::fill(big.mutable_view(), std::byte{0x42});
+        RequireStatus(table.Insert(id, big.view()));
+      } else {
+        const std::array<SqlValue, 2> row{SqlValue::Integer(id),
+                                          SqlValue::Text("row_" + std::to_string(id))};
+        const ByteBuffer encoded = TakeValue(EncodeRecord(row));
+        RequireStatus(table.Insert(id, encoded.view()));
+      }
+    }
+  }
+  RequireStatus(pager.Commit());
+  RequireStatus(pager.EndRead());
+
+  RequireStatus(pager.BeginRead());
+  {
+    TableBtreeCursor cursor = TakeValue(TableBtreeCursor::Open(*database, table_root));
+    // Warm all pages into the pager cache via full scan.
+    ASSERT_TRUE(TakeValue(cursor.First()));
+    while (TakeValue(cursor.Next())) {
+    }
+    ASSERT_TRUE(TakeValue(cursor.Seek(1, BtreeSeekMode::Equal)));
+    const ByteBuffer expected_1 = TakeValue(cursor.CopyPayload());
+    ASSERT_TRUE(TakeValue(cursor.Seek(400, BtreeSeekMode::Equal)));
+    const ByteBuffer expected_400 = TakeValue(cursor.CopyPayload());
+    RequireStatus(cursor.ClearPosition());
+
+    BtreeSeekLocalResult peek{};
+    ASSERT_TRUE(cursor.TryPeekEqualLocalFast(1, peek));
+    EXPECT_TRUE(peek.found);
+    EXPECT_TRUE(peek.has_local);
+    EXPECT_EQ(1, peek.rowid);
+    EXPECT_TRUE(std::ranges::equal(expected_1.view(), peek.local_payload));
+    EXPECT_FALSE(cursor.valid());  // Zero-pin peek must not mutate cursor state.
+
+    ASSERT_TRUE(cursor.TryPeekEqualLocalFast(400, peek));
+    EXPECT_TRUE(peek.found);
+    EXPECT_TRUE(peek.has_local);
+    EXPECT_EQ(400, peek.rowid);
+    EXPECT_TRUE(std::ranges::equal(expected_400.view(), peek.local_payload));
+
+    ASSERT_TRUE(cursor.TryPeekEqualLocalFast(999999, peek));
+    EXPECT_FALSE(peek.found);
+
+    // Overflow row (rowid 250) must return false so caller falls back to full pinning seek.
+    EXPECT_FALSE(cursor.TryPeekEqualLocalFast(250, peek));
+  }
+  RequireStatus(pager.EndRead());
+
+  // Verify TryReopenFast refuses to reuse metadata across a different Pager instance even when
+  // page_size and data_version match.
+  test::WritePagerFixedVfs vfs2{false};
+  std::unique_ptr<BtreeDatabase> database2 = test::OpenWriteDatabase<BtreeDatabase>(vfs2, 256U);
+  Pager& pager2 = database2->pager();
+  RequireStatus(pager2.BeginRead());
+  RequireStatus(pager2.BeginWrite());
+  PageNumber table_root2{};
+  {
+    auto session2 = TakeValue(BtreeWriteSession::Open(*database2));
+    RequireStatus(session2.InitializeDatabase());
+    auto table2 = TakeValue(session2.CreateTableBtree());
+    table_root2 = table2.root_page();
+    const std::array<SqlValue, 1> row{SqlValue::Integer(42)};
+    RequireStatus(table2.Insert(1, TakeValue(EncodeRecord(row)).view()));
+  }
+  RequireStatus(pager2.Commit());
+  RequireStatus(pager2.EndRead());
+
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager2.BeginRead());
+  {
+    TableBtreeCursor cursor = TakeValue(TableBtreeCursor::Open(*database, table_root));
+    ASSERT_TRUE(TakeValue(cursor.Seek(1, BtreeSeekMode::Equal)));
+    cursor.Close();
+    EXPECT_FALSE(cursor.TryReopenFast(*database2, table_root2));
+    RequireStatus(cursor.Reopen(*database2, table_root2));
+    ASSERT_TRUE(TakeValue(cursor.Seek(1, BtreeSeekMode::Equal)));
+    EXPECT_EQ(1, TakeValue(cursor.rowid()));
+  }
+  RequireStatus(pager2.EndRead());
+  RequireStatus(pager.EndRead());
+
+  // Verify fallback to Seek() after a cache-miss TrySeekEqualLocalFast clears resume_* flags so
+  // subsequent SeekWithLocal() calls do not inherit stale partial-descent state.
+  {
+    test::WritePagerFixedVfs small_vfs{false};
+    small_vfs.LoadDatabase(vfs.database_bytes());
+    std::unique_ptr<BtreeDatabase> small_db = test::OpenWriteDatabase<BtreeDatabase>(small_vfs, 4U);
+    Pager& small_pager = small_db->pager();
+    RequireStatus(small_pager.BeginRead());
+    {
+      TableBtreeCursor cursor = TakeValue(TableBtreeCursor::Open(*small_db, table_root));
+      BtreeSeekLocalResult fast{};
+      // Cold cache: child leaf is not cached yet, so TrySeekEqualLocalFast fails mid-descent.
+      EXPECT_FALSE(cursor.TrySeekEqualLocalFast(400, fast));
+      // Standard Seek() must clear resume_* flags cleanly.
+      ASSERT_TRUE(TakeValue(cursor.Seek(1, BtreeSeekMode::Equal)));
+      EXPECT_EQ(1, TakeValue(cursor.rowid()));
+      // A subsequent SeekWithLocal() must seek rowid 300 accurately (not reuse stale state).
+      const auto res = TakeValue(cursor.SeekWithLocal(300, BtreeSeekMode::Equal));
+      EXPECT_TRUE(res.found);
+      EXPECT_EQ(300, res.rowid);
+    }
+    RequireStatus(small_pager.EndRead());
+  }
+}
+
+TEST(BtreeCursor, IndexInt64LeLocalFastMatchesStandardSeekOnThreeColumnIndexes) {
+  for (const bool desc : {false, true}) {
+    SCOPED_TRACE(desc ? "DESC" : "ASC");
+    test::WritePagerFixedVfs vfs{false};
+    std::unique_ptr<BtreeDatabase> database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 256U);
+    Pager& pager = database->pager();
+    RequireStatus(pager.BeginRead());
+    RequireStatus(pager.BeginWrite());
+    PageNumber idx_root{};
+    const std::array<IndexColumnOrder, 3> columns{
+        IndexColumnOrder{BinaryCollation(),
+                         desc ? IndexSortDirection::Descending : IndexSortDirection::Ascending},
+        IndexColumnOrder{BinaryCollation()},
+        IndexColumnOrder{BinaryCollation()},
+    };
+    {
+      auto session = TakeValue(BtreeWriteSession::Open(*database));
+      RequireStatus(session.InitializeDatabase());
+      const auto info = TakeValue(IndexComparisonInfo::CopyOf(columns));
+      auto index = TakeValue(session.CreateIndexBtree(info));
+      idx_root = index.root_page();
+      // Insert enough 3-column integer keys (hdr_size == 4) to create a multi-level index tree.
+      for (std::int64_t k = 10; k <= 1000; k += 5) {
+        for (std::int64_t sub = 1; sub <= 3; ++sub) {
+          const std::array<SqlValue, 3> row{SqlValue::Integer(k), SqlValue::Integer(sub * 10),
+                                            SqlValue::Integer(k * 10 + sub)};
+          const ByteBuffer encoded = TakeValue(EncodeRecord(row));
+          ASSERT_TRUE(TakeValue(index.InsertIfAbsentEncoded(encoded.view())));
+        }
+      }
+    }
+    RequireStatus(pager.Commit());
+    RequireStatus(pager.EndRead());
+
+    RequireStatus(pager.BeginRead());
+    {
+      IndexBtreeCursor fast_cur = TakeValue(modern_sqlite::test::OpenIndexCursor(
+          *database, idx_root, columns,
+          modern_sqlite::IndexKeyShape{.key_field_count = 3U, .all_field_count = 3U}));
+      IndexBtreeCursor ref_cur = TakeValue(modern_sqlite::test::OpenIndexCursor(
+          *database, idx_root, columns,
+          modern_sqlite::IndexKeyShape{.key_field_count = 3U, .all_field_count = 3U}));
+
+      // Warm all index pages in pager cache.
+      ASSERT_TRUE(TakeValue(ref_cur.First()));
+      while (TakeValue(ref_cur.Next())) {
+      }
+
+      for (const std::int64_t probe : {5, 10, 12, 250, 253, 500, 998, 1000, 1500}) {
+        SCOPED_TRACE(probe);
+        const std::array<SqlValue, 1> key{SqlValue::Integer(probe)};
+        const bool ref_found = TakeValue(ref_cur.Seek(key, BtreeSeekMode::LessOrEqual));
+        BtreeSeekLocalResult fast_res{};
+        const bool fast_ok = fast_cur.TrySeekInt64LeLocalFast(probe, fast_res);
+        if (fast_ok) {
+          ASSERT_EQ(ref_found, fast_res.found);
+          if (ref_found) {
+            ASSERT_TRUE(fast_res.has_local);
+            const ByteBuffer ref_payload = TakeValue(ref_cur.CopyPayload());
+            EXPECT_TRUE(std::ranges::equal(ref_payload.view(), fast_res.local_payload));
+          }
+        } else {
+          // Fallback must leave cursor reusable for standard Seek.
+          const bool fb_found = TakeValue(fast_cur.Seek(key, BtreeSeekMode::LessOrEqual));
+          EXPECT_EQ(ref_found, fb_found);
+          if (ref_found) {
+            EXPECT_TRUE(std::ranges::equal(TakeValue(ref_cur.CopyPayload()).view(),
+                                           TakeValue(fast_cur.CopyPayload()).view()));
+          }
+        }
+      }
+    }
+    RequireStatus(pager.EndRead());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

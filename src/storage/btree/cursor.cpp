@@ -204,7 +204,7 @@ bool CursorCore::TryReopenFastCommon(BtreeDatabase& database, PageNumber root_pa
     return false;
   }
   Pager& pager = database.pager();
-  if (!pager.in_read_transaction() || pager.page_count() == 0U ||
+  if (pager_ != &pager || !pager.in_read_transaction() || pager.page_count() == 0U ||
       pager.page_size() != geometry_->page_size()) {
     return false;
   }

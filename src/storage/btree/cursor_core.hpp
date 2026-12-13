@@ -252,7 +252,11 @@ class CursorCore final : public CursorState {
                                                   bool expect_table) noexcept;
   [[nodiscard]] bool TrySeekTableEqualLocalFast(std::int64_t target,
                                                 BtreeSeekLocalResult& out) noexcept;
+  [[nodiscard]] bool TryPeekTableEqualLocalFast(std::int64_t target,
+                                                BtreeSeekLocalResult& out) const noexcept;
   [[nodiscard]] bool TrySeekIndexInt64GeLocalFast(std::int64_t target,
+                                                  BtreeSeekLocalResult& out) noexcept;
+  [[nodiscard]] bool TrySeekIndexInt64LeLocalFast(std::int64_t target,
                                                   BtreeSeekLocalResult& out) noexcept;
   [[nodiscard]] Result<BtreeSeekLocalResult> FinishTableSeekFromCurrentDepth(std::int64_t target,
                                                                              BtreeSeekMode mode);

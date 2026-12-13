@@ -308,6 +308,7 @@ struct EphemeralMemoryBackend {
   std::uint32_t lookup_cursor = std::numeric_limits<std::uint32_t>::max();
   std::size_t occupied_slots = 0;
   std::size_t scan_pos = 0;
+  std::size_t queue_head = 0;
   std::size_t accounted_bytes = 0;
 };
 
@@ -566,6 +567,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
   temporary_storage_detail::StatementState* statement_state;
   bool physical_file_mode;
   bool memory_eligible = false;
+  bool all_binary_key_collations = false;
   std::vector<ephemeral_detail::BuiltinHashCollation> hash_collations;
   std::optional<MemoryBackend> memory;
   std::optional<BtreeBackend> btree;

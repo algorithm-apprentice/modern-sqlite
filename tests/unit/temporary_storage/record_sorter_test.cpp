@@ -1222,5 +1222,62 @@ TEST(RecordSorter, PoisonsStatementOnLateSharedPmaReadFailure) {
   EXPECT_EQ(ByteCount{0}, environment.storage().retained_bytes());
 }
 
+TEST(RecordSorter, PmaMergeBorrowsCurrentBytesAndPreservesPrefixOrderingAcrossBoundaries) {
+  const RecordSorterDescriptor desc{
+      .field_count = 3,
+      .key_field_count = 2,
+      .key_columns =
+          {
+              IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                               IndexNullPlacement::Last},
+              IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                               IndexNullPlacement::First},
+          },
+  };
+  SorterEnvironment environment{ByteCount{2048}, TemporaryStoreMode::File};
+  RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(desc));
+
+  struct RowSpec {
+    std::int64_t k0;
+    std::int64_t k1;
+    std::size_t payload_len;
+  };
+  std::vector<RowSpec> input;
+  for (std::int64_t i = 0; i < 90; ++i) {
+    // Mix 1-byte varint (<128B), 2-byte varint (~200B), and page-boundary crossing (~1500B).
+    const std::size_t len = (i % 15 == 0) ? 1500U : ((i % 3 == 0) ? 200U : 20U);
+    input.push_back(RowSpec{.k0 = (i * 17) % 25, .k1 = (i * 31) % 7, .payload_len = len});
+  }
+  for (const RowSpec& r : input) {
+    const std::array<SqlValue, 3> fields{
+        SqlValue::Integer(r.k0),
+        SqlValue::Integer(r.k1),
+        SqlValue::Text(std::string(r.payload_len, static_cast<char>('a' + (r.k0 % 26)))),
+    };
+    ASSERT_TRUE(sorter.Insert(fields).has_value());
+  }
+  ASSERT_GT(sorter.spilled_run_count(), 1U);
+  ASSERT_TRUE(sorter.Rewind().has_value());
+
+  std::ranges::stable_sort(input, [](const RowSpec& lhs, const RowSpec& rhs) {
+    if (lhs.k0 != rhs.k0) {
+      return lhs.k0 > rhs.k0;  // DESC
+    }
+    return lhs.k1 < rhs.k1;  // ASC
+  });
+
+  for (std::size_t idx = 0; idx < input.size(); ++idx) {
+    ByteView borrowed{};
+    ASSERT_TRUE(sorter.TryBorrowCurrentBytes(borrowed));
+    const RecordView parsed = TakeValue(RecordView::Parse(borrowed));
+    EXPECT_EQ(input[idx].k0, TakeValue(parsed.field(0)).integer_value());
+    EXPECT_EQ(input[idx].k1, TakeValue(parsed.field(1)).integer_value());
+    EXPECT_EQ(input[idx].payload_len, TakeValue(parsed.field(2)).text_value()->bytes().size());
+    EXPECT_EQ(idx + 1U < input.size(), TakeValue(sorter.Next()));
+  }
+  EXPECT_EQ(ByteCount{0}, sorter.memory_usage());
+  EXPECT_EQ(ByteCount{0}, environment.storage().retained_bytes());
+}
+
 }  // namespace
 }  // namespace modern_sqlite
