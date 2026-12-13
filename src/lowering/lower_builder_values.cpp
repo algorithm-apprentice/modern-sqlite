@@ -395,6 +395,58 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
           }
           return {};
         }
+        if (decorrelated_build_target_.has_value()) {
+          const DecorrelatedBuildTarget target = *decorrelated_build_target_;
+          if (target.plan == nullptr) {
+            return std::unexpected(
+                InternalFailure("decorrelated hash-join build target is incomplete"));
+          }
+          const std::size_t key_count = target.plan->keys.size();
+          const std::size_t expected_width =
+              key_count + (target.plan->kind == BoundDecorrelationKind::Exists ? 0U : 1U);
+          if (row->count != expected_width) {
+            return std::unexpected(
+                InternalFailure("decorrelated hash-join build width does not match plan"));
+          }
+          for (std::size_t i = 0; i < expected_width; ++i) {
+            const RegisterId src{row->first.value() + static_cast<std::uint32_t>(i)};
+            const RegisterId dst{target.record_first.value() + static_cast<std::uint32_t>(i)};
+            if (auto copied = ConvertProgramResult(
+                    AssumeValue(builder_).Append(CopyInstruction{.input = src, .output = dst}),
+                    "unable to copy decorrelated hash-join build field");
+                !copied.has_value()) {
+              return std::unexpected(std::move(copied.error()));
+            }
+            if (i < key_count) {
+              const TypeAffinity aff = target.plan->keys[i].build_affinity;
+              if (aff != TypeAffinity::None && aff != TypeAffinity::Blob) {
+                const TypeAffinity key_aff =
+                    aff == TypeAffinity::Real ? TypeAffinity::Numeric : aff;
+                if (auto applied = ConvertProgramResult(
+                        AssumeValue(builder_).Append(ApplyAffinityInstruction{
+                            .input = dst,
+                            .affinity = key_aff,
+                            .output = dst,
+                        }),
+                        "unable to apply build affinity to decorrelated hash-join key");
+                    !applied.has_value()) {
+                  return std::unexpected(std::move(applied.error()));
+                }
+              }
+            }
+          }
+          if (auto built = ConvertProgramResult(
+                  AssumeValue(builder_).Append(BuildHashJoinInstruction{
+                      .hash_join = target.hash_join,
+                      .first_value = target.record_first,
+                      .value_count = static_cast<std::uint32_t>(expected_width),
+                  }),
+                  "unable to emit decorrelated hash-join build row");
+              !built.has_value()) {
+            return std::unexpected(std::move(built.error()));
+          }
+          return {};
+        }
         if (!materialized_target_.has_value()) {
           return std::unexpected(
               InternalFailure("materialized result destination has no target relation"));
@@ -424,6 +476,14 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
         return std::unexpected(InternalFailure("subquery has no private completion target"));
       }
       return EmitJump(*subquery_completion_);
+    }
+  }
+  if (bound_select_ != nullptr && bound_select_->query().id.value() == 0U &&
+      !read_registers_->row_destination.has_value() &&
+      std::holds_alternative<HaltInstruction>(instruction) &&
+      !owned_decorrelated_queries_.empty()) {
+    if (auto closed = EmitCloseDecorrelatedHashJoins(); !closed.has_value()) {
+      return closed;
     }
   }
   auto appended = ConvertProgramResult(AssumeValue(builder_).Append(instruction),
@@ -594,6 +654,9 @@ LoweringResult<void> PlanLowerer::EmitSubqueryValue(BoundQueryId query, Register
                                               " columns - expected 1"));
   }
   SubqueryCallBinding& call = statement_.subqueries[query.value() - 1U];
+  if (call.decorrelated.has_value()) {
+    return EmitDecorrelatedSubqueryLookup(query, *call.decorrelated, destination);
+  }
   if (!target.captures.empty()) {
     if (bound_select_ == nullptr) {
       return std::unexpected(InternalFailure("mutation query retains unsupported captures"));
@@ -634,6 +697,196 @@ LoweringResult<void> PlanLowerer::EmitSubqueryValue(BoundQueryId query, Register
     call.factoring = statement_.constant_factoring;
   }
   return EmitSubroutineValue(*call.subroutine, call.result, destination);
+}
+
+LoweringResult<void> PlanLowerer::EmitDecorrelatedSubqueryLookup(
+    BoundQueryId query, const DecorrelatedSubqueryBinding& binding, RegisterId destination) {
+  const BoundSelect* owner = QueryOwner();
+  if (owner == nullptr || query.value() == 0U || query.value() >= owner->query_count() ||
+      !binding.hash_join_added || binding.build_query.value() == 0U ||
+      binding.build_query.value() > statement_.query_frames.size() ||
+      statement_.query_frames[binding.build_query.value() - 1U] == nullptr) {
+    return std::unexpected(InternalFailure("decorrelated subquery lookup resources are invalid"));
+  }
+  const BoundQuery& target_q = owner->query(query);
+  if (!target_q.decorrelated.has_value()) {
+    return std::unexpected(InternalFailure("decorrelated subquery is missing plan metadata"));
+  }
+  const BoundDecorrelatedSubquery& plan = *target_q.decorrelated;
+  const auto key_count = static_cast<std::uint32_t>(plan.keys.size());
+
+  auto ready = CreateLabel();
+  auto miss = CreateLabel();
+  auto done = CreateLabel();
+  if (!ready.has_value() || !miss.has_value() || !done.has_value()) {
+    return std::unexpected(InternalFailure("unable to allocate decorrelated lookup labels"));
+  }
+
+  if (!binding.eager_build) {
+    auto check = CreateLabel();
+    if (!check.has_value()) {
+      return std::unexpected(InternalFailure("unable to allocate decorrelated lookup labels"));
+    }
+    // Lazy build-once gate via CheckHashJoin.
+    if (auto bound = BindLabel(*check); !bound.has_value()) {
+      return bound;
+    }
+    if (auto checked = ConvertProgramResult(
+            AssumeValue(builder_).EmitCheckHashJoin(binding.hash_join, *ready, *miss),
+            "unable to check decorrelated hash-join readiness");
+        !checked.has_value()) {
+      return std::unexpected(std::move(checked.error()));
+    }
+    const DecorrelatedBuildTarget build_target{
+        .hash_join = binding.hash_join,
+        .record_first = binding.build_record_first,
+        .plan = &plan,
+    };
+    if (auto built = statement_.query_frames[binding.build_query.value() - 1U]
+                         ->EmitDecorrelatedHashJoinBuild(build_target);
+        !built.has_value()) {
+      return built;
+    }
+    if (auto sealed = Append(SealHashJoinInstruction{.hash_join = binding.hash_join});
+        !sealed.has_value()) {
+      return sealed;
+    }
+    if (auto repeated = EmitJump(*check); !repeated.has_value()) {
+      return repeated;
+    }
+  } else {
+    // Already sealed in EmitOpenDecorrelatedHashJoins: fast-path empty inner tables before
+    // evaluating potentially fallible outer correlation expressions (matching SQLite 3.54.0).
+    if (auto checked = ConvertProgramResult(
+            AssumeValue(builder_).EmitCheckHashJoin(binding.hash_join, *ready, *miss),
+            "unable to check eager decorrelated hash-join emptiness");
+        !checked.has_value()) {
+      return std::unexpected(std::move(checked.error()));
+    }
+  }
+  if (auto bound = BindLabel(*ready); !bound.has_value()) {
+    return bound;
+  }
+
+  // Ready: evaluate outer correlation keys and probe HashJoin in O(1).
+  for (std::uint32_t k = 0U; k < key_count; ++k) {
+    const RegisterId key_reg{binding.probe_key_first.value() + k};
+    if (auto emitted = EmitExpression(plan.keys[k].outer_expression, key_reg);
+        !emitted.has_value()) {
+      return emitted;
+    }
+    const TypeAffinity aff = plan.keys[k].probe_affinity;
+    if (aff != TypeAffinity::None && aff != TypeAffinity::Blob) {
+      const TypeAffinity key_aff = aff == TypeAffinity::Real ? TypeAffinity::Numeric : aff;
+      if (auto applied = Append(ApplyAffinityInstruction{
+              .input = key_reg,
+              .affinity = key_aff,
+              .output = key_reg,
+          });
+          !applied.has_value()) {
+        return applied;
+      }
+    }
+  }
+  if (auto probed =
+          ConvertProgramResult(AssumeValue(builder_).EmitProbeHashJoin(
+                                   binding.hash_join, binding.probe_key_first, key_count, *miss),
+                               "unable to probe decorrelated hash-join");
+      !probed.has_value()) {
+    return std::unexpected(std::move(probed.error()));
+  }
+  if (plan.kind == BoundDecorrelationKind::Exists) {
+    auto one = EnsureOneConstant();
+    if (!one.has_value()) {
+      return std::unexpected(std::move(one.error()));
+    }
+    if (auto loaded = Append(LoadConstantInstruction{.constant = *one, .output = destination});
+        !loaded.has_value()) {
+      return loaded;
+    }
+  } else {
+    if (auto read = Append(ReadHashJoinFieldInstruction{
+            .hash_join = binding.hash_join,
+            .field = key_count,
+            .output = destination,
+        });
+        !read.has_value()) {
+      return read;
+    }
+  }
+  if (auto unpos = Append(NullHashJoinInstruction{
+          .hash_join = binding.hash_join,
+          .enabled = false,
+      });
+      !unpos.has_value()) {
+    return unpos;
+  }
+  if (auto jumped = EmitJump(*done); !jumped.has_value()) {
+    return jumped;
+  }
+
+  // Miss path: empty-group / no-match value.
+  if (auto bound = BindLabel(*miss); !bound.has_value()) {
+    return bound;
+  }
+  if (plan.kind == BoundDecorrelationKind::Exists) {
+    auto zero = EnsureZeroConstant();
+    if (!zero.has_value()) {
+      return std::unexpected(std::move(zero.error()));
+    }
+    if (auto loaded = Append(LoadConstantInstruction{.constant = *zero, .output = destination});
+        !loaded.has_value()) {
+      return loaded;
+    }
+  } else if (plan.kind == BoundDecorrelationKind::ScalarFirstRow) {
+    auto null = EnsureNullConstant();
+    if (!null.has_value()) {
+      return std::unexpected(std::move(null.error()));
+    }
+    if (auto loaded = Append(LoadConstantInstruction{.constant = *null, .output = destination});
+        !loaded.has_value()) {
+      return loaded;
+    }
+  } else {
+    if (!plan.empty_group_expression.has_value()) {
+      return std::unexpected(
+          InternalFailure("decorrelated aggregate lacks empty-group expression"));
+    }
+    if (plan.empty_group_having.has_value()) {
+      auto miss_null = CreateLabel();
+      if (!miss_null.has_value()) {
+        return std::unexpected(std::move(miss_null.error()));
+      }
+      if (auto filtered = EmitPredicate(*plan.empty_group_having, *miss_null);
+          !filtered.has_value()) {
+        return filtered;
+      }
+      if (auto emitted = EmitExpression(*plan.empty_group_expression, destination);
+          !emitted.has_value()) {
+        return emitted;
+      }
+      if (auto jumped = EmitJump(*done); !jumped.has_value()) {
+        return jumped;
+      }
+      if (auto bound_null = BindLabel(*miss_null); !bound_null.has_value()) {
+        return bound_null;
+      }
+      auto null = EnsureNullConstant();
+      if (!null.has_value()) {
+        return std::unexpected(std::move(null.error()));
+      }
+      if (auto loaded = Append(LoadConstantInstruction{.constant = *null, .output = destination});
+          !loaded.has_value()) {
+        return loaded;
+      }
+    } else {
+      if (auto emitted = EmitExpression(*plan.empty_group_expression, destination);
+          !emitted.has_value()) {
+        return emitted;
+      }
+    }
+  }
+  return BindLabel(*done);
 }
 
 LoweringResult<void> PlanLowerer::EmitSubroutineValue(SubroutineId subroutine, RegisterId result,

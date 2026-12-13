@@ -457,7 +457,8 @@ class AggregateFunction final {
   [[nodiscard]] Status Inverse(AggregateState& state, const AggregateFunctionContext& context,
                                std::span<const SqlValue> arguments) const;
   [[nodiscard]] Result<SqlValue> CurrentValue(AggregateState& state) const;
-  [[nodiscard]] Result<SqlValue> Finalize(AggregateState& state) const;
+  [[nodiscard]] Result<SqlValue> Finalize(AggregateState& state,
+                                          bool* deferred_integer_overflow = nullptr) const;
 
  private:
   friend const FunctionRegistry& CoreFunctionRegistry() noexcept;

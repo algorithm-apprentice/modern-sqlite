@@ -32,6 +32,7 @@ enum class ColumnArgumentUse : std::uint8_t;
 namespace binder_detail {
 class StatementBinder;
 struct SubqueryRewriter;
+struct SubqueryDecorrelator;
 }  // namespace binder_detail
 
 template <typename Tag>
@@ -782,6 +783,7 @@ struct BoundAggregateInvocation {
   std::optional<BoundExpressionId> filter{};
   bool argument_reuses_single_order_key = false;
   bool source_anchored = false;
+  bool defer_integer_overflow = false;
 };
 
 struct BoundGroupingTerm {
@@ -901,6 +903,29 @@ struct BoundWindowQuery {
   std::vector<BoundWindowInvocation> invocations{};
 };
 
+enum class BoundDecorrelationKind : std::uint8_t {
+  Exists,
+  ScalarFirstRow,
+  ScalarAggregate,
+};
+
+struct BoundDecorrelatedKey {
+  BoundExpressionId outer_expression{0};
+  BoundCollationId collation{0};
+  TypeAffinity build_affinity = TypeAffinity::None;
+  TypeAffinity probe_affinity = TypeAffinity::None;
+  bool reject_null = true;
+};
+
+struct BoundDecorrelatedSubquery {
+  BoundQueryId build_query{0};
+  BoundDecorrelationKind kind = BoundDecorrelationKind::Exists;
+  std::vector<BoundDecorrelatedKey> keys{};
+  std::optional<BoundExpressionId> empty_group_expression{};
+  std::optional<BoundExpressionId> empty_group_having{};
+  bool check_deferred_overflow = false;
+};
+
 struct BoundQuery {
   BoundQueryId id{0};
   std::optional<BoundQueryId> parent{};
@@ -917,6 +942,8 @@ struct BoundQuery {
   std::unique_ptr<BoundWindowQuery> window{};
   bool references_outer_trigger_row = false;
   bool elided = false;
+  bool decorrelation_helper = false;
+  std::optional<BoundDecorrelatedSubquery> decorrelated{};
 };
 
 [[nodiscard]] bool BoundExpressionContainsQuery(
@@ -1091,6 +1118,7 @@ class BoundSelect final {
  private:
   friend class binder_detail::StatementBinder;
   friend struct binder_detail::SubqueryRewriter;
+  friend struct binder_detail::SubqueryDecorrelator;
   friend std::expected<bool, BindError> NativeBoundExpressionsEquivalent(
       const BoundSelect& owner, BoundExpressionId left_id, BoundExpressionId right_id);
   friend std::expected<bool, BindError> NativeBoundExpressionMatchesInteger(

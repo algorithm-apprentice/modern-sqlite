@@ -264,6 +264,7 @@ struct AggregateDescriptor {
   SymbolId function;
   SymbolId collation;
   std::uint32_t argument_count = 0;
+  bool defer_integer_overflow = false;
 
   constexpr auto operator<=>(const AggregateDescriptor&) const noexcept = default;
 };
@@ -284,6 +285,7 @@ struct HashJoinDescriptor {
   std::vector<OrderingColumnMetadata> key_columns{};
   std::vector<std::uint8_t> key_reject_null{};
   std::uint32_t payload_field_count = 0;
+  bool check_deferred_overflow = false;
 
   [[nodiscard]] std::size_t total_field_count() const noexcept {
     return key_columns.size() + static_cast<std::size_t>(payload_field_count);

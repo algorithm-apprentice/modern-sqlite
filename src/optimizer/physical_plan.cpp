@@ -134,6 +134,70 @@ class PhysicalPlanBuilder final {
         }
       }
     }
+    // Cost-based gate for correlated subquery decorrelation.
+    const BoundSelect& bound = impl->logical_plan.bound_select();
+    for (std::size_t idx = 1U; idx < count; ++idx) {
+      const BoundQueryId id{static_cast<std::uint32_t>(idx)};
+      const BoundQuery& q = bound.query(id);
+      if (q.elided || !q.decorrelated.has_value() || !q.parent.has_value()) {
+        continue;
+      }
+      const BoundQueryId bq_id = q.decorrelated->build_query;
+      if (bq_id.value() == 0U || bq_id.value() >= count) {
+        continue;
+      }
+      LogEst effective_loops =
+          idx < invocation_estimates.size() ? invocation_estimates[idx].value_or(0) : 0;
+      const BoundQuery& parent_q = bound.query(*q.parent);
+      const auto* parent_core =
+          parent_q.core_begin < bound.query_cores().size()
+              ? std::get_if<BoundSelectCore>(&bound.query_cores()[parent_q.core_begin])
+              : nullptr;
+      if (parent_q.order_by.empty() && parent_q.limit.has_value() &&
+          !parent_q.limit->offset.has_value() &&
+          (parent_core == nullptr ||
+           (!parent_core->where.has_value() && !parent_core->aggregate.has_value()))) {
+        if (const auto lim =
+                BoundExpressionIntegerLiteralValue(bound.expressions(), parent_q.limit->limit);
+            lim.has_value() && *lim >= 0) {
+          effective_loops = std::min(effective_loops, ToLogEst(static_cast<std::uint64_t>(*lim)));
+        }
+      }
+      if (effective_loops <= 10) {
+        continue;
+      }
+      const PhysicalQueryPlan& corr_plan = impl->nested_queries[idx - 1U];
+      const bool corr_has_table_scan =
+          std::ranges::any_of(corr_plan.nodes, [](const PhysicalNode& node) noexcept {
+            return std::holds_alternative<PhysicalTableScanNode>(node.payload);
+          });
+      const bool corr_has_selective_seek =
+          !corr_has_table_scan &&
+          std::ranges::any_of(corr_plan.nodes, [](const PhysicalNode& node) noexcept {
+            if (std::holds_alternative<PhysicalRowIdLookupNode>(node.payload) ||
+                std::holds_alternative<PhysicalAutomaticIndexNode>(node.payload)) {
+              return true;
+            }
+            if (const auto* iscan = std::get_if<PhysicalIndexScanNode>(&node.payload);
+                iscan != nullptr) {
+              return !iscan->equalities.empty();
+            }
+            return false;
+          });
+      if (!corr_has_selective_seek) {
+        impl->nested_queries[idx - 1U].use_decorrelated = true;
+      } else {
+        const LogEst build_rows =
+            ToLogEst(EstimateSubqueryRows(BoundQueryView{bound, bq_id}, bq_id));
+        const LogEst build_bias =
+            q.decorrelated->kind == BoundDecorrelationKind::ScalarAggregate ? 15 : 10;
+        const LogEst decorrelated_cost = AddLogEst(build_rows + build_bias, effective_loops + 5);
+        const LogEst correlated_cost = effective_loops + 40;
+        if (decorrelated_cost < correlated_cost) {
+          impl->nested_queries[idx - 1U].use_decorrelated = true;
+        }
+      }
+    }
     return PhysicalPlan{std::move(impl)};
   }
 
@@ -189,6 +253,10 @@ class PhysicalPlanBuilder final {
           valid &= record(*on_expr, active);
         }
       }
+      const LogEst group_output_loops =
+          (core->aggregate.has_value() && !core->aggregate->group_by.empty())
+              ? std::max<LogEst>(outer_loops, active > 20 ? active - 20 : active)
+              : outer_loops;
       if (core->aggregate.has_value()) {
         const auto& aggregate = *core->aggregate;
         for (const auto& term : aggregate.group_by) {
@@ -209,12 +277,12 @@ class PhysicalPlanBuilder final {
           }
         }
         if (aggregate.having.has_value()) {
-          valid &= record(*aggregate.having, outer_loops);
+          valid &= record(*aggregate.having, group_output_loops);
         }
       }
       const LogEst result = !BoundQueryRequiresResultValues(bound.query(), bound.expressions())
                                 ? 0
-                                : (core->aggregate.has_value() ? outer_loops : active);
+                                : (core->aggregate.has_value() ? group_output_loops : active);
       for (const auto& column : core->result_columns) {
         valid &= record(column.expression, result);
       }
@@ -1878,16 +1946,22 @@ std::string ExplainPhysicalPlan(const PhysicalPlan& plan) {
   const BoundSelect& bound = plan.logical_plan().bound_select();
   for (std::size_t index = 1; index < bound.query_count(); ++index) {
     const BoundQueryId id{static_cast<std::uint32_t>(index)};
-    if (bound.query(id).elided) {
+    const BoundQuery& q = bound.query(id);
+    if (q.elided || q.decorrelation_helper) {
       continue;
     }
-    const BoundQueryDestination dest = bound.query(id).destination;
-    explain.append(dest == BoundQueryDestination::Exists         ? "\nEXISTS SUBQUERY "
-                   : dest == BoundQueryDestination::Membership   ? "\nIN SUBQUERY "
-                   : dest == BoundQueryDestination::Materialized ? "\nMATERIALIZE "
-                                                                 : "\nSCALAR SUBQUERY ");
+    const bool decorr = q.decorrelated.has_value() && plan.query_plan(id).use_decorrelated;
+    const BoundQueryDestination dest = q.destination;
+    explain.append(decorr
+                       ? (dest == BoundQueryDestination::Exists ? "\nDECORRELATED EXISTS SUBQUERY "
+                                                                : "\nDECORRELATED SCALAR SUBQUERY ")
+                       : (dest == BoundQueryDestination::Exists         ? "\nEXISTS SUBQUERY "
+                          : dest == BoundQueryDestination::Membership   ? "\nIN SUBQUERY "
+                          : dest == BoundQueryDestination::Materialized ? "\nMATERIALIZE "
+                                                                        : "\nSCALAR SUBQUERY "));
     explain.append(std::to_string(index)).push_back('\n');
-    explain.append(ExplainPhysicalQuery(PhysicalQueryView{plan, id}));
+    const BoundQueryId shown_id = decorr ? q.decorrelated->build_query : id;
+    explain.append(ExplainPhysicalQuery(PhysicalQueryView{plan, shown_id}));
   }
   return explain;
 }
@@ -1959,14 +2033,19 @@ std::vector<ExplainQueryPlanRow> ExplainQueryPlanRows(const PhysicalPlan& plan) 
   const BoundSelect& bound = plan.logical_plan().bound_select();
   for (std::size_t index = 1U; index < bound.query_count(); ++index) {
     const BoundQueryId qid{static_cast<std::uint32_t>(index)};
-    if (bound.query(qid).elided) {
+    const BoundQuery& q = bound.query(qid);
+    if (q.elided || q.decorrelation_helper) {
       continue;
     }
-    const BoundQueryDestination dest = bound.query(qid).destination;
-    std::string header = dest == BoundQueryDestination::Exists         ? "EXISTS SUBQUERY "
-                         : dest == BoundQueryDestination::Membership   ? "IN SUBQUERY "
-                         : dest == BoundQueryDestination::Materialized ? "MATERIALIZE "
-                                                                       : "SCALAR SUBQUERY ";
+    const bool decorr = q.decorrelated.has_value() && plan.query_plan(qid).use_decorrelated;
+    const BoundQueryDestination dest = q.destination;
+    std::string header =
+        decorr ? (dest == BoundQueryDestination::Exists ? "DECORRELATED EXISTS SUBQUERY "
+                                                        : "DECORRELATED SCALAR SUBQUERY ")
+               : (dest == BoundQueryDestination::Exists         ? "EXISTS SUBQUERY "
+                  : dest == BoundQueryDestination::Membership   ? "IN SUBQUERY "
+                  : dest == BoundQueryDestination::Materialized ? "MATERIALIZE "
+                                                                : "SCALAR SUBQUERY ");
     header.append(std::to_string(index));
     const std::int64_t sub_parent = next_id++;
     rows.push_back(ExplainQueryPlanRow{
@@ -1975,7 +2054,8 @@ std::vector<ExplainQueryPlanRow> ExplainQueryPlanRows(const PhysicalPlan& plan) 
         .notused = 0,
         .detail = std::move(header),
     });
-    emit_lines(ExplainPhysicalQueryNodes(PhysicalQueryView{plan, qid}), sub_parent);
+    const BoundQueryId shown_id = decorr ? q.decorrelated->build_query : qid;
+    emit_lines(ExplainPhysicalQueryNodes(PhysicalQueryView{plan, shown_id}), sub_parent);
   }
   return rows;
 }

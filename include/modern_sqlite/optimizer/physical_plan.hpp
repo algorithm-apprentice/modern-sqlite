@@ -502,6 +502,7 @@ struct PhysicalQueryPlan {
   std::vector<PhysicalCoreAccessPlan> core_accesses;
   std::vector<PhysicalCoreOrderPlan> core_orders;
   PhysicalNodeId root{0};
+  bool use_decorrelated = false;
 };
 
 class PhysicalPlan final {
@@ -574,6 +575,10 @@ class PhysicalQueryView final {
   [[nodiscard]] PhysicalNodeId root() const noexcept {
     RequireValid();
     return query_->root;
+  }
+  [[nodiscard]] bool use_decorrelated() const noexcept {
+    RequireValid();
+    return query_->use_decorrelated;
   }
   [[nodiscard]] std::span<const PhysicalCoreOrderPlan> core_order_plans() const noexcept {
     RequireValid();

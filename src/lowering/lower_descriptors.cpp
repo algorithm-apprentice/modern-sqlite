@@ -87,6 +87,7 @@ LoweringResult<void> PlanLowerer::AddGlobalAggregateDescriptors() {
             .function = aggregate_function_symbols_[invocation.function.value()],
             .collation = collation_symbols_[invocation.collation.value()],
             .argument_count = static_cast<std::uint32_t>(invocation.arguments.size()),
+            .defer_integer_overflow = invocation.defer_integer_overflow,
         }),
         "unable to add aggregate descriptor");
     if (!descriptor.has_value()) {
@@ -300,6 +301,7 @@ LoweringResult<void> PlanLowerer::AddGroupedAggregateDescriptors() {
             .function = aggregate_function_symbols_[invocation.function.value()],
             .collation = collation_symbols_[invocation.collation.value()],
             .argument_count = static_cast<std::uint32_t>(invocation.arguments.size()),
+            .defer_integer_overflow = invocation.defer_integer_overflow,
         });
         descriptor.aggregate_has_filter.push_back(invocation.filter.has_value() ? std::uint8_t{1U}
                                                                                 : std::uint8_t{0U});

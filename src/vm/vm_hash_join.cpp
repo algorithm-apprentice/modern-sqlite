@@ -206,13 +206,13 @@ bool RuntimeHashJoin::KeysEqual(std::span<const SqlValue> left,
   return true;
 }
 
-Status RuntimeHashJoin::InsertSpillRow(std::span<const SqlValue> values) {
+Status RuntimeHashJoin::InsertSpillRow(std::span<const SqlValue> values, bool row_overflowed) {
   if (!spill_relation_.has_value()) {
     return std::unexpected(Error::Internal("hash-join spill relation is unavailable"));
   }
   const std::size_t kc = config_->key_count;
   const std::size_t fc = config_->total_field_count;
-  // Layout: [keys 0..kc-1, seq, payload kc..fc-1, subtype_blob_or_null]
+  // Layout: [keys 0..kc-1, seq, payload kc..fc-1, subtype_blob_or_overflow_marker]
   spill_insert_buf_.resize(fc + 2U);
   bool any_subtype = false;
   for (std::size_t i = 0U; i < kc; ++i) {
@@ -234,12 +234,17 @@ Status RuntimeHashJoin::InsertSpillRow(std::span<const SqlValue> values) {
     }
   }
   if (any_subtype) {
-    ByteBuffer subtypes(ByteCount{fc});
+    ByteBuffer subtypes(ByteCount{fc + (row_overflowed ? 1U : 0U)});
     const MutableByteView dst = subtypes.mutable_view();
     for (std::size_t i = 0U; i < fc; ++i) {
       dst[i] = std::byte{values[i].subtype()};
     }
+    if (row_overflowed) {
+      dst[fc] = std::byte{1U};
+    }
     spill_insert_buf_[fc + 1U] = SqlValue::Blob(std::move(subtypes));
+  } else if (row_overflowed) {
+    SqlValueAccess::SetInteger(spill_insert_buf_[fc + 1U], 1);
   } else {
     SqlValueAccess::SetNull(spill_insert_buf_[fc + 1U]);
   }
@@ -283,7 +288,9 @@ Status RuntimeHashJoin::EnsureSpillRelation(const SpillStorageProvider& spill_pr
   for (std::size_t r = 0U; r < row_count_; ++r) {
     const std::span<const SqlValue> row =
         std::span<const SqlValue>{row_values_}.subspan(r * fc, fc);
-    if (auto flushed = InsertSpillRow(row); !flushed.has_value()) {
+    const bool row_ov =
+        !overflow_rows_.empty() && r < overflow_rows_.size() && overflow_rows_[r] != 0U;
+    if (auto flushed = InsertSpillRow(row, row_ov); !flushed.has_value()) {
       return flushed;
     }
   }
@@ -297,6 +304,8 @@ Status RuntimeHashJoin::EnsureSpillRelation(const SpillStorageProvider& spill_pr
   heads_.shrink_to_fit();
   nodes_.clear();
   nodes_.shrink_to_fit();
+  overflow_rows_.clear();
+  overflow_rows_.shrink_to_fit();
   estimated_bytes_ = 0U;
   return {};
 }
@@ -333,20 +342,26 @@ Status RuntimeHashJoin::DecodeCurrentSpillRow(EphemeralRelation& relation) {
   if (!subtype_field.has_value()) {
     return std::unexpected(std::move(subtype_field.error()));
   }
-  if (subtype_field->type() == SqlValueType::Blob) {
+  spill_cur_overflow_ = false;
+  if (subtype_field->type() == SqlValueType::Integer) {
+    spill_cur_overflow_ = true;
+  } else if (subtype_field->type() == SqlValueType::Blob) {
     const auto subtypes = subtype_field->blob_value();
-    if (!subtypes.has_value() || subtypes->size() != fc) {
+    if (!subtypes.has_value() || (subtypes->size() != fc && subtypes->size() != fc + 1U)) {
       return std::unexpected(Error::Corruption("spilled hash-join subtype vector is invalid"));
     }
     for (std::size_t i = 0U; i < fc; ++i) {
       spill_cur_row_[i].set_subtype(std::to_integer<std::uint8_t>((*subtypes)[i]));
+    }
+    if (subtypes->size() == fc + 1U && (*subtypes)[fc] != std::byte{0U}) {
+      spill_cur_overflow_ = true;
     }
   }
   return {};
 }
 
 Status RuntimeHashJoin::Build(std::span<const SqlValue> values,
-                              const SpillStorageProvider& spill_provider) {
+                              const SpillStorageProvider& spill_provider, bool row_overflowed) {
   try {
     if (config_->any_reject_null) {
       for (std::size_t i = 0U; i < config_->key_count; ++i) {
@@ -378,7 +393,7 @@ Status RuntimeHashJoin::Build(std::span<const SqlValue> values,
       if (auto ensured = EnsureSpillRelation(spill_provider); !ensured.has_value()) {
         return ensured;
       }
-      if (auto inserted = InsertSpillRow(values); !inserted.has_value()) {
+      if (auto inserted = InsertSpillRow(values, row_overflowed); !inserted.has_value()) {
         return inserted;
       }
       ++row_count_;
@@ -392,6 +407,9 @@ Status RuntimeHashJoin::Build(std::span<const SqlValue> values,
     // Pre-reserve geometrically and clone into reused scratch before committing so OOM cannot
     // leave partial row_values_.
     ReserveGeometric(row_values_, (row_count_ + 1U) * fc);
+    if (row_overflowed) {
+      ReserveGeometric(overflow_rows_, row_count_ + 1U);
+    }
     build_scratch_.clear();
     build_scratch_.reserve(fc);
     for (std::size_t i = 0U; i < fc; ++i) {
@@ -399,6 +417,10 @@ Status RuntimeHashJoin::Build(std::span<const SqlValue> values,
     }
     if (all_keys_integer_ && values[0].type() != SqlValueType::Integer) {
       all_keys_integer_ = false;
+    }
+    if (row_overflowed) {
+      overflow_rows_.resize(row_count_ + 1U, std::uint8_t{0U});
+      overflow_rows_[row_count_] = std::uint8_t{1U};
     }
     for (SqlValue& v : build_scratch_) {
       row_values_.push_back(std::move(v));
@@ -530,6 +552,7 @@ Result<bool> RuntimeHashJoin::Probe(std::span<const SqlValue> keys) {
     null_row_ = false;
     current_row_ = kEmptyNode;
     active_probe_fast_int_ = false;
+    spill_cur_overflow_ = false;
     if (state_ != State::Ready) {
       return false;
     }
@@ -710,6 +733,8 @@ void RuntimeHashJoin::Close() noexcept {
   active_probe_keys_.clear();
   spill_insert_buf_.clear();
   spill_cur_row_.clear();
+  overflow_rows_.clear();
+  spill_cur_overflow_ = false;
   state_ = State::Building;
   all_keys_integer_ = config_ != nullptr && config_->single_binary_key;
   null_row_ = false;

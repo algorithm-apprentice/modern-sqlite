@@ -1,3 +1,5 @@
+#include <ranges>
+
 #include "plan_lowerer_internal.hpp"
 
 namespace modern_sqlite::lowering_detail {
@@ -272,18 +274,77 @@ LoweringResult<bool> PlanLowerer::PrepareSubqueryFrames() {
   auto& children = statement_.query_frames;
   children.reserve(nested_count);
   statement_.subqueries.resize(nested_count);
+
+  // Determine active nested queries: skip elided queries, skip correlated originals when
+  // decorrelation is selected, and skip unused decorrelation helper queries.
+  std::vector<bool> active(nested_count, true);
+  std::vector<bool> active_helper(nested_count, false);
+  std::vector<BoundQueryId> decorrelated_queries;
+  for (std::size_t index = 0; index < nested_count; ++index) {
+    const BoundQueryId id{static_cast<std::uint32_t>(index + 1U)};
+    const BoundQuery& q = owner->query(id);
+    if (q.elided) {
+      active[index] = false;
+      continue;
+    }
+    if (q.decorrelation_helper) {
+      active[index] = false;
+      continue;
+    }
+    if (q.decorrelated.has_value() && read_owner_ != nullptr &&
+        read_owner_->query_plan(id).use_decorrelated) {
+      const BoundQueryId bq_id = q.decorrelated->build_query;
+      if (bq_id.value() == 0U || bq_id.value() > nested_count) {
+        return std::unexpected(InternalFailure("decorrelated build query id is out of range"));
+      }
+      active[index] = false;
+      active_helper[bq_id.value() - 1U] = true;
+      decorrelated_queries.push_back(id);
+    }
+  }
+  for (std::size_t index = 0; index < nested_count; ++index) {
+    if (active_helper[index]) {
+      active[index] = true;
+    }
+  }
+
+  // Allocate probe & build registers for active decorrelated subqueries.
+  for (const BoundQueryId id : decorrelated_queries) {
+    const BoundDecorrelatedSubquery& plan = AssumeValue(owner->query(id).decorrelated);
+    const std::size_t key_count = plan.keys.size();
+    const std::size_t build_width =
+        key_count + (plan.kind == BoundDecorrelationKind::Exists ? 0U : 1U);
+    auto probe_keys = AllocateRegisters(key_count);
+    if (!probe_keys.has_value()) {
+      return std::unexpected(std::move(probe_keys.error()));
+    }
+    auto build_rec = AllocateRegisters(build_width);
+    if (!build_rec.has_value()) {
+      return std::unexpected(std::move(build_rec.error()));
+    }
+    statement_.subqueries[id.value() - 1U].decorrelated = DecorrelatedSubqueryBinding{
+        .build_query = plan.build_query,
+        .hash_join = HashJoinId{0},
+        .probe_key_first = *probe_keys,
+        .build_record_first = *build_rec,
+        .hash_join_added = false,
+    };
+  }
+
   bool snapshot = false;
   for (std::size_t index = 0; index < nested_count; ++index) {
     const BoundQueryId id{static_cast<std::uint32_t>(index + 1U)};
-    if (owner->query(id).elided) {
+    if (!active[index]) {
       children.push_back(nullptr);
       continue;
     }
-    auto registers = AllocateRegisters(1);
-    if (!registers.has_value()) {
-      return std::unexpected(std::move(registers.error()));
+    if (!owner->query(id).decorrelation_helper) {
+      auto registers = AllocateRegisters(1);
+      if (!registers.has_value()) {
+        return std::unexpected(std::move(registers.error()));
+      }
+      statement_.subqueries[index].result = *registers;
     }
-    statement_.subqueries[index].result = *registers;
     const PhysicalQueryView query =
         read_owner_ != nullptr
             ? PhysicalQueryView{*read_owner_, id}
@@ -296,6 +357,91 @@ LoweringResult<bool> PlanLowerer::PrepareSubqueryFrames() {
     }
     snapshot = snapshot || child->RequiresReadSnapshot();
     children.push_back(std::move(child));
+  }
+
+  // Register each active decorrelated subquery on its lexical parent's PlanLowerer frame and
+  // decide eager vs lazy build (eager once at open prevents duplicate build bytecode when a
+  // subquery is referenced multiple times or inside dual-branch output lowering).
+  const auto count_subquery_refs = [&](const BoundQuery& parent_q,
+                                       BoundQueryId target_dq) -> std::size_t {
+    if (parent_q.core_begin >= owner->query_cores().size()) {
+      return 2U;
+    }
+    const auto* core = std::get_if<BoundSelectCore>(&owner->query_cores()[parent_q.core_begin]);
+    if (core == nullptr) {
+      return 2U;
+    }
+    if (core->aggregate.has_value() || (!parent_q.order_by.empty() && parent_q.limit.has_value())) {
+      return 2U;
+    }
+    std::size_t refs = 0U;
+    const auto scan_expr = [&](BoundExpressionId root) {
+      struct Frame {
+        BoundExpressionId id;
+        std::size_t next_child = 0U;
+      };
+      compiler_detail::ContinuationStack<Frame> pending;
+      Frame current{.id = root};
+      while (refs < 2U) {
+        if (current.id.value() >= owner->expressions().size()) {
+          return;
+        }
+        const BoundExpression& expr = owner->expressions()[current.id.value()];
+        if (current.next_child == 0U) {
+          if (const auto* sub = std::get_if<BoundSubqueryExpression>(&expr.payload);
+              sub != nullptr && sub->query == target_dq) {
+            ++refs;
+            if (refs >= 2U) {
+              return;
+            }
+          }
+        }
+        const auto child = binder_detail::OrdinaryExpressionChild(expr, current.next_child);
+        if (child.has_value()) {
+          ++current.next_child;
+          if (binder_detail::OrdinaryExpressionChild(expr, current.next_child).has_value()) {
+            pending.Push(Frame{current});
+          }
+          current = Frame{.id = *child};
+        } else if (pending.empty()) {
+          return;
+        } else {
+          current = pending.Pop();
+        }
+      }
+    };
+    if (core->where.has_value()) {
+      scan_expr(*core->where);
+    }
+    for (const BoundTableSource& ts : core->table_sources) {
+      if (ts.on.has_value()) {
+        scan_expr(*ts.on);
+      }
+    }
+    for (const BoundResultColumn& col : core->result_columns) {
+      scan_expr(col.expression);
+    }
+    for (const BoundOrderingTerm& ot : parent_q.order_by) {
+      scan_expr(ot.expression);
+    }
+    return refs;
+  };
+  for (const BoundQueryId id : decorrelated_queries) {
+    const std::optional<BoundQueryId> parent = owner->query(id).parent;
+    if (!parent.has_value()) {
+      return std::unexpected(InternalFailure("decorrelated subquery has no parent"));
+    }
+    const BoundQuery& parent_q = owner->query(*parent);
+    if (count_subquery_refs(parent_q, id) > 1U) {
+      if (auto& dec = statement_.subqueries[id.value() - 1U].decorrelated; dec.has_value()) {
+        dec->eager_build = true;
+      }
+    }
+    if (parent->value() == 0U) {
+      owned_decorrelated_queries_.push_back(id);
+    } else if (parent->value() <= children.size() && children[parent->value() - 1U] != nullptr) {
+      children[parent->value() - 1U]->owned_decorrelated_queries_.push_back(id);
+    }
   }
   return snapshot;
 }
@@ -370,6 +516,9 @@ LowerPlanResult PlanLowerer::RunRead() {
   if (!initialization.has_value()) {
     return std::unexpected(std::move(initialization.error()));
   }
+  if (auto opened = EmitOpenDecorrelatedHashJoins(); !opened.has_value()) {
+    return std::unexpected(std::move(opened.error()));
+  }
   if (auto emitted = EmitReadPlan(); !emitted.has_value()) {
     return std::unexpected(std::move(emitted.error()));
   }
@@ -411,9 +560,127 @@ LoweringResult<void> PlanLowerer::AddReadDescriptors() {
   }
   auto added = BuildReadDescriptors();
   if (added.has_value()) {
+    added = AddDecorrelatedHashJoinDescriptors();
+  }
+  if (added.has_value()) {
     read_descriptors_added_ = true;
   }
   return added;
+}
+
+LoweringResult<void> PlanLowerer::AddDecorrelatedHashJoinDescriptors() {
+  if (owned_decorrelated_queries_.empty()) {
+    return {};
+  }
+  const BoundSelect* owner = QueryOwner();
+  if (owner == nullptr) {
+    return std::unexpected(InternalFailure("decorrelated hash-join has no query owner"));
+  }
+  for (const BoundQueryId dq : owned_decorrelated_queries_) {
+    const BoundQuery& q = owner->query(dq);
+    if (!q.decorrelated.has_value()) {
+      return std::unexpected(InternalFailure("owned decorrelated query lacks descriptor"));
+    }
+    const BoundDecorrelatedSubquery& plan = *q.decorrelated;
+    auto& binding = statement_.subqueries[dq.value() - 1U].decorrelated;
+    if (!binding.has_value()) {
+      return std::unexpected(InternalFailure("owned decorrelated query lacks binding"));
+    }
+    if (binding->hash_join_added) {
+      continue;
+    }
+    HashJoinDescriptor hj{
+        .key_columns = {},
+        .key_reject_null = {},
+        .payload_field_count = plan.kind == BoundDecorrelationKind::Exists ? 0U : 1U,
+        .check_deferred_overflow = plan.check_deferred_overflow,
+    };
+    hj.key_columns.reserve(plan.keys.size());
+    hj.key_reject_null.reserve(plan.keys.size());
+    for (const BoundDecorrelatedKey& key : plan.keys) {
+      auto collation = CollationSymbol(key.collation);
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+      hj.key_columns.push_back(OrderingColumnMetadata{
+          .collation = *collation,
+          .order = BytecodeSortOrder::Ascending,
+          .null_placement = BytecodeNullPlacement::First,
+      });
+      hj.key_reject_null.push_back(key.reject_null ? std::uint8_t{1U} : std::uint8_t{0U});
+    }
+    auto added_hj = ConvertProgramResult(AssumeValue(builder_).AddHashJoin(std::move(hj)),
+                                         "unable to add decorrelated subquery hash-join");
+    if (!added_hj.has_value()) {
+      return std::unexpected(std::move(added_hj.error()));
+    }
+    binding->hash_join = *added_hj;
+    binding->hash_join_added = true;
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitOpenDecorrelatedHashJoins() {
+  const BoundSelect* owner = QueryOwner();
+  for (const BoundQueryId dq : owned_decorrelated_queries_) {
+    const auto& binding = statement_.subqueries[dq.value() - 1U].decorrelated;
+    if (!binding.has_value() || !binding->hash_join_added) {
+      return std::unexpected(InternalFailure("decorrelated hash-join was not registered"));
+    }
+    auto opened = ConvertProgramResult(
+        AssumeValue(builder_).Append(OpenHashJoinInstruction{.hash_join = binding->hash_join}),
+        "unable to open decorrelated subquery hash-join");
+    if (!opened.has_value()) {
+      return std::unexpected(std::move(opened.error()));
+    }
+    if (binding->eager_build) {
+      if (owner == nullptr || dq.value() >= owner->query_count() ||
+          binding->build_query.value() == 0U ||
+          binding->build_query.value() > statement_.query_frames.size() ||
+          statement_.query_frames[binding->build_query.value() - 1U] == nullptr) {
+        return std::unexpected(InternalFailure("eager decorrelated hash-join resources invalid"));
+      }
+      const std::optional<BoundDecorrelatedSubquery>& dec_plan = owner->query(dq).decorrelated;
+      if (!dec_plan.has_value()) {
+        return std::unexpected(InternalFailure("eager decorrelated hash-join lacks plan"));
+      }
+      const BoundDecorrelatedSubquery& plan = *dec_plan;
+      const DecorrelatedBuildTarget build_target{
+          .hash_join = binding->hash_join,
+          .record_first = binding->build_record_first,
+          .plan = &plan,
+      };
+      if (auto built = statement_.query_frames[binding->build_query.value() - 1U]
+                           ->EmitDecorrelatedHashJoinBuild(build_target);
+          !built.has_value()) {
+        return built;
+      }
+      if (auto sealed =
+              ConvertProgramResult(AssumeValue(builder_).Append(
+                                       SealHashJoinInstruction{.hash_join = binding->hash_join}),
+                                   "unable to seal eager decorrelated subquery hash-join");
+          !sealed.has_value()) {
+        return std::unexpected(std::move(sealed.error()));
+      }
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitCloseDecorrelatedHashJoins() {
+  for (const BoundQueryId dq : std::views::reverse(owned_decorrelated_queries_)) {
+    const auto& binding = statement_.subqueries[dq.value() - 1U].decorrelated;
+    if (!binding.has_value() || !binding->hash_join_added) {
+      return std::unexpected(InternalFailure("decorrelated hash-join was not registered"));
+    }
+    auto closed = ConvertProgramResult(
+        AssumeValue(builder_).Append(CloseHashJoinInstruction{.hash_join = binding->hash_join}),
+        "unable to close decorrelated subquery hash-join");
+    if (!closed.has_value()) {
+      return std::unexpected(std::move(closed.error()));
+    }
+  }
+  return {};
 }
 
 LoweringResult<void> PlanLowerer::BuildReadDescriptors() {
@@ -488,8 +755,19 @@ LoweringResult<std::optional<PlanLowerer::EntryConstantLabels>>
 PlanLowerer::BeginInvocationValueInitialization() {
   statement_.has_function_once_candidates =
       std::ranges::any_of(expressions_, IsReachedFunctionRoot);
-  const bool has_active_subqueries = std::ranges::any_of(
-      statement_.query_frames, [](const auto& frame) noexcept { return frame != nullptr; });
+  const BoundSelect* owner = QueryOwner();
+  bool has_active_subqueries = false;
+  for (std::size_t idx = 0U; idx < statement_.query_frames.size(); ++idx) {
+    if (statement_.query_frames[idx] == nullptr) {
+      continue;
+    }
+    if (owner != nullptr &&
+        owner->query(BoundQueryId{static_cast<std::uint32_t>(idx + 1U)}).decorrelation_helper) {
+      continue;
+    }
+    has_active_subqueries = true;
+    break;
+  }
   if (!has_active_subqueries && !statement_.has_function_once_candidates) {
     return std::optional<EntryConstantLabels>{};
   }
@@ -526,8 +804,13 @@ LoweringResult<void> PlanLowerer::EmitInvocationValueInitialization(
   if (!null.has_value()) {
     return std::unexpected(std::move(null.error()));
   }
+  const BoundSelect* owner = QueryOwner();
   for (std::size_t idx = 0U; idx < statement_.subqueries.size(); ++idx) {
     if (idx < statement_.query_frames.size() && statement_.query_frames[idx] == nullptr) {
+      continue;
+    }
+    if (owner != nullptr &&
+        owner->query(BoundQueryId{static_cast<std::uint32_t>(idx + 1U)}).decorrelation_helper) {
       continue;
     }
     const SubqueryCallBinding& call = statement_.subqueries[idx];
@@ -690,10 +973,16 @@ LoweringResult<void> PlanLowerer::EmitNestedQueryBody() {
       return initialized;
     }
   }
+  if (auto opened = EmitOpenDecorrelatedHashJoins(); !opened.has_value()) {
+    return opened;
+  }
   if (auto emitted = EmitReadPlan(); !emitted.has_value()) {
     return emitted;
   }
-  return BindLabel(*completed);
+  if (auto bound = BindLabel(*completed); !bound.has_value()) {
+    return bound;
+  }
+  return EmitCloseDecorrelatedHashJoins();
 }
 
 LoweringResult<void> PlanLowerer::EmitQueueQuery(PlanLowerer& parent,
@@ -1217,6 +1506,32 @@ LoweringResult<void> PlanLowerer::EmitHashJoinBuildQuery(PlanLowerer& parent,
   const RestoreHashJoinBuildTarget restore{
       .slot = hash_join_build_target_,
       .previous = std::exchange(hash_join_build_target_, target),
+  };
+  return EmitNestedQueryBody();
+}
+
+LoweringResult<void> PlanLowerer::EmitDecorrelatedHashJoinBuild(DecorrelatedBuildTarget target) {
+  if (bound_select_ == nullptr ||
+      bound_select_->query().destination != BoundQueryDestination::Materialized) {
+    return std::unexpected(
+        InternalFailure("decorrelated hash-join build query has an invalid destination"));
+  }
+  if (bound_select_->query().recursive != nullptr || bound_select_->query().window != nullptr ||
+      !bound_select_->query().captures.empty()) {
+    return std::unexpected(
+        InternalFailure("decorrelated hash-join build query has unsupported structure"));
+  }
+  if (auto descriptors = AddReadDescriptors(); !descriptors.has_value()) {
+    return descriptors;
+  }
+  struct RestoreDecorrelatedBuildTarget {
+    std::optional<DecorrelatedBuildTarget>& slot;
+    std::optional<DecorrelatedBuildTarget> previous;
+    ~RestoreDecorrelatedBuildTarget() { slot = previous; }
+  };
+  const RestoreDecorrelatedBuildTarget restore{
+      .slot = decorrelated_build_target_,
+      .previous = std::exchange(decorrelated_build_target_, target),
   };
   return EmitNestedQueryBody();
 }

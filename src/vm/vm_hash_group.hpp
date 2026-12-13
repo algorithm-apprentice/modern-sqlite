@@ -42,6 +42,7 @@ struct ResolvedHashGroupAggregate {
   std::uint32_t arg_offset = 0;
   std::uint32_t filter_offset = 0;
   bool has_filter = false;
+  bool defer_integer_overflow = false;
 };
 
 struct ResolvedHashGroupConfig {
@@ -53,6 +54,7 @@ struct ResolvedHashGroupConfig {
   std::uint32_t output_field_count = 0;
   bool single_binary_key = false;
   bool all_aggregates_pure_builtin = false;
+  bool any_defer_integer_overflow = false;
 };
 
 struct RuntimeHashGroupOptions {
@@ -132,6 +134,7 @@ class RuntimeHashGroup final {
   [[nodiscard]] const SqlValue& field(std::uint32_t index) const noexcept {
     return current_outputs_[index];
   }
+  [[nodiscard]] bool current_group_overflowed() const noexcept { return current_group_overflowed_; }
   void Close() noexcept;
 
   [[nodiscard]] static constexpr std::uint64_t MixInt64(std::int64_t value) noexcept {
@@ -180,6 +183,7 @@ class RuntimeHashGroup final {
   std::vector<std::uint32_t> sorted_order_{};
   std::size_t sorted_pos_ = 0;
   std::vector<SqlValue> current_outputs_{};
+  bool current_group_overflowed_ = false;
 };
 
 }  // namespace modern_sqlite::vm_detail

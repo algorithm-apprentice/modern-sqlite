@@ -68,6 +68,15 @@ struct RestoreConstantFactoring {
   ~RestoreConstantFactoring() { mode = previous; }
 };
 
+struct DecorrelatedSubqueryBinding {
+  BoundQueryId build_query{0};
+  HashJoinId hash_join{0};
+  RegisterId probe_key_first{0};
+  RegisterId build_record_first{0};
+  bool hash_join_added = false;
+  bool eager_build = false;
+};
+
 struct SubqueryCallBinding {
   RegisterId result{0};
   std::optional<OnceId> once_site;
@@ -75,6 +84,7 @@ struct SubqueryCallBinding {
   std::optional<Label> last;
   std::optional<SubroutineId> subroutine;
   ConstantFactoring factoring = ConstantFactoring::Enabled;
+  std::optional<DecorrelatedSubqueryBinding> decorrelated{};
 };
 
 class PlanLowerer;
@@ -328,11 +338,19 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::size_t source_column_count = 0;
   };
 
+  struct DecorrelatedBuildTarget {
+    HashJoinId hash_join{0};
+    RegisterId record_first{0};
+    const BoundDecorrelatedSubquery* plan = nullptr;
+  };
+
   [[nodiscard]] LoweringResult<void> EmitMaterializedQuery(PlanLowerer& parent,
                                                            RelationId relation);
 
   [[nodiscard]] LoweringResult<void> EmitHashJoinBuildQuery(PlanLowerer& parent,
                                                             HashJoinBuildTarget target);
+
+  [[nodiscard]] LoweringResult<void> EmitDecorrelatedHashJoinBuild(DecorrelatedBuildTarget target);
 
   [[nodiscard]] LoweringResult<void> EmitMembershipQuery(PlanLowerer& parent, RelationId relation,
                                                          TypeAffinity affinity);
@@ -968,6 +986,15 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<RegisterId> ArgumentBlock(BoundExpressionId id);
 
   [[nodiscard]] LoweringResult<void> EmitSubqueryValue(BoundQueryId query, RegisterId destination);
+
+  [[nodiscard]] LoweringResult<void> EmitDecorrelatedSubqueryLookup(
+      BoundQueryId query, const DecorrelatedSubqueryBinding& binding, RegisterId destination);
+
+  [[nodiscard]] LoweringResult<void> AddDecorrelatedHashJoinDescriptors();
+
+  [[nodiscard]] LoweringResult<void> EmitOpenDecorrelatedHashJoins();
+
+  [[nodiscard]] LoweringResult<void> EmitCloseDecorrelatedHashJoins();
 
   [[nodiscard]] LoweringResult<void> EmitSubroutineValue(SubroutineId subroutine, RegisterId result,
                                                          RegisterId destination);
@@ -1903,6 +1930,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::optional<MembershipTarget> membership_target_;
   std::optional<RelationId> materialized_target_;
   std::optional<HashJoinBuildTarget> hash_join_build_target_;
+  std::optional<DecorrelatedBuildTarget> decorrelated_build_target_;
+  std::vector<BoundQueryId> owned_decorrelated_queries_;
   std::optional<RecursiveQueueTarget> queue_target_;
   std::optional<RelationId> recursive_working_relation_;
   std::optional<RecursiveRegisters> recursive_registers_;

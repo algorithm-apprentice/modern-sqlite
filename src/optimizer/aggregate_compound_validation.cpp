@@ -1226,8 +1226,15 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
   } else {
     std::optional<AggregateGroupingChoice> grouping;
     for (std::size_t candidate = first_candidate; candidate < candidate_end; ++candidate) {
-      std::optional<AggregateGroupingChoice> choice = AnalyzeGroupingCandidate(
-          bound_select, plan.source, aggregate, plan.access_candidates[candidate]);
+      const ReadAccessCandidate& cand = plan.access_candidates[candidate];
+      if (bound_select.query().decorrelation_helper) {
+        if (const auto* idx_plan = std::get_if<IndexCandidatePlan>(&cand.payload);
+            idx_plan != nullptr && !idx_plan->node.covering && idx_plan->node.equalities.empty()) {
+          continue;
+        }
+      }
+      std::optional<AggregateGroupingChoice> choice =
+          AnalyzeGroupingCandidate(bound_select, plan.source, aggregate, cand);
       if (!choice.has_value()) {
         continue;
       }
