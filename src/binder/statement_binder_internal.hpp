@@ -486,9 +486,6 @@ class StatementBinder final {
 
   [[nodiscard]] BindExpected<void> TransferHavingToWhere();
 
-  [[nodiscard]] bool CollectAggregateLeaves(BoundExpressionId id,
-                                            std::vector<BoundSourceCapture>& leaves) const;
-
   [[nodiscard]] BindExpected<void> PublishAggregateLeaves(
       std::span<const BoundSourceCapture> leaves, std::vector<BoundExpressionId>& output);
 
@@ -691,7 +688,7 @@ class StatementBinder final {
 
   [[nodiscard]] BindExpected<BoundSourceId> AllocateSourceId(SourceSpan span);
 
-  [[nodiscard]] std::string_view InternSourceString(std::string value);
+  [[nodiscard]] std::string_view InternSourceString(std::string_view value);
 
   [[nodiscard]] BindExpected<void> PropagateChildCaptures(BoundQueryId child_id, SourceSpan span);
 
@@ -1703,6 +1700,9 @@ class StatementBinder final {
   ValuesTypeInfoScope values_type_info_scope_;
   bool record_values_type_info_ = true;
   bool validating_expression_values_ = false;
+  bool has_parameters_ = true;
+  bool has_subquery_expressions_ = true;
+  std::optional<BoundCollationId> binary_collation_id_{};
   std::vector<std::pair<TableId, ColumnId>> active_virtual_columns_;
   std::size_t virtual_expansion_steps_ = 0U;
 };

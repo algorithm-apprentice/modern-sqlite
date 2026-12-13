@@ -310,10 +310,13 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
         state.recursive_arms_remaining = recursive_arm_count;
       }
       if (frame.syntax->with_clause.has_value()) {
+        const std::optional<std::size_t> prev_parent = active_cte_scope_;
         auto pushed = PushCteScope(*frame.syntax->with_clause);
         if (!pushed.has_value()) {
           return std::unexpected(std::move(pushed.error()));
         }
+        frame.prepared->with_cte_parent = prev_parent;
+        frame.prepared->with_cte_scope = *pushed;
       }
       prep_cte_stack_.push_back(state);
       frame.has_cte_state = true;
@@ -489,6 +492,9 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
       }
       frame.entered = true;
     }
+    if (!has_subquery_expressions_) {
+      return std::nullopt;
+    }
     if (const auto child = SourceCoreChild(*select, frame.omit_group, frame.tail, frame.next_child);
         child.has_value()) {
       ++frame.next_child;
@@ -609,7 +615,7 @@ BindExpected<void> StatementBinder::PrepareSources(SourcePreparationFrame curren
       .saved_prep_stack = prep_cte_stack_.size(),
       .saved_recursive = active_recursive_table_,
   };
-  compiler_detail::ContinuationStack<SourcePreparationFrame> pending;
+  compiler_detail::ContinuationStack<SourcePreparationFrame, 8U> pending;
   std::optional<BindError> pending_error;
   while (true) {
     auto next = std::visit(

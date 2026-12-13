@@ -28,11 +28,20 @@ namespace modern_sqlite::session_detail {
 // Retained via shared_ptr by compiled statements so re-registering or deleting a
 // function/collation never dangles pointers held by an existing VM.
 struct SessionRegistrationSnapshot final {
+  SessionRegistrationSnapshot() = default;
+  SessionRegistrationSnapshot(const SessionRegistrationSnapshot&) = delete;
+  SessionRegistrationSnapshot& operator=(const SessionRegistrationSnapshot&) = delete;
+  SessionRegistrationSnapshot(SessionRegistrationSnapshot&&) = delete;
+  SessionRegistrationSnapshot& operator=(SessionRegistrationSnapshot&&) = delete;
+  ~SessionRegistrationSnapshot() = default;
+
   std::uint64_t generation = 0U;
   std::vector<std::string> owned_names;
   std::vector<ScalarFunction> scalars;
   std::vector<std::unique_ptr<AggregateFunction>> owned_aggregates;
   std::vector<const AggregateFunction*> aggregate_ptrs;
+  FunctionLookupIndex scalar_index;
+  FunctionLookupIndex aggregate_index;
   std::optional<FunctionRegistry> registry;
   std::vector<std::shared_ptr<Collation>> owned_collations;
   std::vector<const Collation*> collations;

@@ -282,63 +282,91 @@ class NativeNonNullRowProof final {
 }
 
 [[nodiscard]] bool IsSubtypeProducingBuiltin(std::string_view name) noexcept {
-  return CatalogNamesEqual(name, "->") || CatalogNamesEqual(name, "json") ||
-         CatalogNamesEqual(name, "json_array") || CatalogNamesEqual(name, "json_object") ||
-         CatalogNamesEqual(name, "json_quote") || CatalogNamesEqual(name, "json_extract") ||
-         CatalogNamesEqual(name, "json_insert") || CatalogNamesEqual(name, "json_replace") ||
-         CatalogNamesEqual(name, "json_set") || CatalogNamesEqual(name, "json_array_insert") ||
-         CatalogNamesEqual(name, "json_remove") || CatalogNamesEqual(name, "json_patch");
+  if (name.empty()) {
+    return false;
+  }
+  const char c0 = name.front();
+  if (c0 == '-') {
+    return name == "->";
+  }
+  if (c0 != 'j' && c0 != 'J') {
+    return false;
+  }
+  return CatalogNamesEqual(name, "json") || CatalogNamesEqual(name, "json_array") ||
+         CatalogNamesEqual(name, "json_object") || CatalogNamesEqual(name, "json_quote") ||
+         CatalogNamesEqual(name, "json_extract") || CatalogNamesEqual(name, "json_insert") ||
+         CatalogNamesEqual(name, "json_replace") || CatalogNamesEqual(name, "json_set") ||
+         CatalogNamesEqual(name, "json_array_insert") || CatalogNamesEqual(name, "json_remove") ||
+         CatalogNamesEqual(name, "json_patch");
 }
 
 [[nodiscard]] bool ExpressionMightProduceSubtype(const BoundQueryView& bound_select,
                                                  BoundExpressionId root) {
-  std::vector<BoundExpressionId> stack{root};
+  std::array<std::uint32_t, 32> inline_stack{};
+  std::vector<BoundExpressionId> overflow_stack;
+  std::size_t inline_size = 0U;
+  const auto push = [&](BoundExpressionId id) {
+    if (overflow_stack.empty() && inline_size < inline_stack.size()) {
+      inline_stack[inline_size++] = id.value();
+    } else {
+      overflow_stack.push_back(id);
+    }
+  };
+  const auto empty = [&]() noexcept { return overflow_stack.empty() && inline_size == 0U; };
+  const auto pop = [&]() noexcept {
+    if (!overflow_stack.empty()) {
+      const BoundExpressionId id = overflow_stack.back();
+      overflow_stack.pop_back();
+      return id;
+    }
+    return BoundExpressionId{inline_stack[--inline_size]};
+  };
+  push(root);
   std::size_t visited = 0U;
   constexpr std::size_t kMaxSubtypeWalk = 128U;
-  while (!stack.empty()) {
+  while (!empty()) {
     if (++visited > kMaxSubtypeWalk) {
       return true;
     }
-    const BoundExpressionId id = stack.back();
-    stack.pop_back();
+    const BoundExpressionId id = pop();
     if (!IsValidExpressionId(bound_select, id)) {
       continue;
     }
     const auto& payload = bound_select.expression(id).payload;
     if (const auto* alias = std::get_if<BoundAliasReferenceExpression>(&payload);
         alias != nullptr) {
-      stack.push_back(alias->target);
+      push(alias->target);
     } else if (const auto* collate = std::get_if<BoundCollateExpression>(&payload);
                collate != nullptr) {
-      stack.push_back(collate->operand);
+      push(collate->operand);
     } else if (const auto* like = std::get_if<BoundLikelihoodExpression>(&payload);
                like != nullptr) {
-      stack.push_back(like->operand);
+      push(like->operand);
     } else if (const auto* unary = std::get_if<BoundUnaryExpression>(&payload);
                unary != nullptr && unary->operation == BoundUnaryOperation::Positive) {
-      stack.push_back(unary->operand);
+      push(unary->operand);
     } else if (const auto* cast = std::get_if<BoundCastExpression>(&payload); cast != nullptr) {
-      stack.push_back(cast->operand);
+      push(cast->operand);
     } else if (const auto* aff = std::get_if<BoundAffinityExpression>(&payload); aff != nullptr) {
-      stack.push_back(aff->operand);
+      push(aff->operand);
     } else if (const auto* coal = std::get_if<BoundCoalesceExpression>(&payload); coal != nullptr) {
       for (const BoundExpressionId arg : coal->arguments) {
-        stack.push_back(arg);
+        push(arg);
       }
     } else if (const auto* cond = std::get_if<BoundConditionalExpression>(&payload);
                cond != nullptr) {
       for (std::size_t i = 1U; i < cond->arguments.size(); i += 2U) {
-        stack.push_back(cond->arguments[i]);
+        push(cond->arguments[i]);
       }
       if (cond->arguments.size() % 2U == 1U) {
-        stack.push_back(cond->arguments.back());
+        push(cond->arguments.back());
       }
     } else if (const auto* cs = std::get_if<BoundCaseExpression>(&payload); cs != nullptr) {
       for (const BoundCaseBranch& branch : cs->branches) {
-        stack.push_back(branch.then);
+        push(branch.then);
       }
       if (cs->else_expression.has_value()) {
-        stack.push_back(*cs->else_expression);
+        push(*cs->else_expression);
       }
     } else if (const auto* call = std::get_if<BoundScalarCallExpression>(&payload);
                call != nullptr && call->function.value() < bound_select.functions().size()) {
@@ -348,11 +376,11 @@ class NativeNonNullRowProof final {
       }
       if (CatalogNamesEqual(fn.name, "nullif")) {
         if (!call->arguments.empty()) {
-          stack.push_back(call->arguments.front());
+          push(call->arguments.front());
         }
       } else if (CatalogNamesEqual(fn.name, "min") || CatalogNamesEqual(fn.name, "max")) {
         for (const BoundExpressionId arg : call->arguments) {
-          stack.push_back(arg);
+          push(arg);
         }
       }
     }
@@ -377,7 +405,7 @@ class NativeNonNullRowProof final {
 
 void MarkRequiredSourceValues(
     const BoundQueryView& bound_select, BoundSourceId source_id, BoundExpressionId id,
-    std::vector<bool>* columns, bool* rowid,
+    SmallBitset* columns, bool* rowid,
     std::optional<std::size_t> source_column_begin = std::nullopt,
     const CatalogIndex* covering_index = nullptr,
     std::vector<PhysicalCoveringIndexExpression>* covering_expressions = nullptr) {
@@ -391,13 +419,13 @@ void MarkRequiredSourceValues(
       if (identity.column->value() >= *source_column_begin) {
         const std::size_t local_col = identity.column->value() - *source_column_begin;
         if (local_col < columns->size()) {
-          (*columns)[local_col] = true;
+          columns->Set(local_col);
         }
       }
     } else {
       const auto column = bound_select.source_columns()[identity.column->value()].catalog_column;
       if (column.has_value() && column->value < columns->size()) {
-        (*columns)[column->value] = true;
+        columns->Set(column->value);
       }
     }
     return true;
@@ -1242,7 +1270,14 @@ std::expected<void, OptimizerError> PrepareLoopTerms(const BoundQueryView& bound
 
 std::vector<ReadPredicateTerm> CollectLoopTerms(const BoundQueryView& bound,
                                                 const BoundSelectCore& core) {
+  std::size_t total_terms = core.where.has_value() ? CountConjuncts(bound, *core.where) : 0U;
+  for (const BoundTableSource& source : core.table_sources) {
+    if (source.on.has_value()) {
+      total_terms += CountConjuncts(bound, *source.on);
+    }
+  }
   std::vector<ReadPredicateTerm> terms;
+  terms.reserve(total_terms);
   const auto append = [&](BoundExpressionId expression, std::optional<BoundSourceId> owner) {
     std::size_t position = 0;
     auto visitor = [&](BoundExpressionId predicate) {
@@ -1450,13 +1485,31 @@ ReadPredicateAnalysis AnalyzeReadPredicate(const BoundQueryView& bound_select,
     return analysis;
   }
 
-  std::vector<BoundExpressionId> terms;
-  terms.reserve(CountConjuncts(bound_select, *where));
-  CollectConjuncts(bound_select, *where, &terms);
+  constexpr std::size_t kInlineConjuncts = 16U;
+  std::array<std::uint32_t, kInlineConjuncts> inline_terms{};
+  std::size_t inline_count = 0U;
+  std::vector<BoundExpressionId> overflow_terms;
+  const std::size_t total = CountConjuncts(bound_select, *where);
+  const bool use_inline = total <= kInlineConjuncts;
+  if (use_inline) {
+    auto collector = [&](BoundExpressionId term) noexcept {
+      inline_terms[inline_count++] = term.value();
+      return true;
+    };
+    static_cast<void>(VisitConjuncts(bound_select, *where, &collector));
+  } else {
+    overflow_terms.reserve(total);
+    CollectConjuncts(bound_select, *where, &overflow_terms);
+  }
+  const std::size_t term_count = use_inline ? inline_count : overflow_terms.size();
+  const auto term_at = [&](std::size_t idx) noexcept -> BoundExpressionId {
+    return use_inline ? BoundExpressionId{inline_terms[idx]} : overflow_terms[idx];
+  };
 
   if (source.single_row) {
-    analysis.guards.reserve(terms.size());
-    for (const BoundExpressionId term : terms) {
+    analysis.guards.reserve(term_count);
+    for (std::size_t index = 0U; index < term_count; ++index) {
+      const BoundExpressionId term = term_at(index);
       const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, term);
       if (truth.has_value() && *truth == SqlTruthValue::True) {
         continue;
@@ -1466,10 +1519,9 @@ ReadPredicateAnalysis AnalyzeReadPredicate(const BoundQueryView& bound_select,
     return analysis;
   }
 
-  analysis.guards.reserve(terms.size());
-  analysis.terms.reserve(terms.size());
-  for (std::size_t index = 0; index < terms.size(); ++index) {
-    const BoundExpressionId term = terms[index];
+  analysis.terms.reserve(term_count);
+  for (std::size_t index = 0U; index < term_count; ++index) {
+    const BoundExpressionId term = term_at(index);
     const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, term);
     if (truth.has_value() && *truth == SqlTruthValue::True) {
       continue;
@@ -1580,11 +1632,11 @@ namespace {
 [[nodiscard]] RequiredSourceValues DiscoverRequiredSourceValuesImpl(
     const BoundQueryView& bound_select, BoundSourceId source_id, std::size_t column_count,
     std::optional<std::size_t> source_column_begin, std::span<const ReadPredicateTerm> predicates,
-    const std::vector<bool>& selected_terms, const BoundSelectCore* select_core,
+    const SmallBitset& selected_terms, const BoundSelectCore* select_core,
     const CatalogIndex* covering_index,
     std::vector<PhysicalCoveringIndexExpression>* covering_expressions) {
-  RequiredSourceValues required{.columns = std::vector<bool>(column_count, false)};
-  std::vector<bool>& required_columns = required.columns;
+  RequiredSourceValues required{.columns = SmallBitset{column_count}};
+  SmallBitset& required_columns = required.columns;
   bool& required_rowid = required.rowid;
   const auto mark = [&](BoundExpressionId expr) {
     MarkRequiredSourceValues(bound_select, source_id, expr, &required_columns, &required_rowid,
@@ -1592,7 +1644,7 @@ namespace {
   };
   const bool joined = select_core != nullptr && select_core->table_sources.size() > 1U;
   for (std::size_t index_value = 0; index_value < predicates.size(); ++index_value) {
-    if (index_value >= selected_terms.size() || !selected_terms[index_value]) {
+    if (index_value >= selected_terms.size() || !selected_terms.Test(index_value)) {
       mark(predicates[index_value].predicate);
     }
   }
@@ -1658,7 +1710,7 @@ RequiredSourceValues DiscoverRequiredSourceValues(const BoundQueryView& bound_se
                                                   BoundSourceId source_id,
                                                   const CatalogTable& table,
                                                   std::span<const ReadPredicateTerm> predicates,
-                                                  const std::vector<bool>& selected_terms,
+                                                  const SmallBitset& selected_terms,
                                                   const BoundSelectCore* select_core) {
   return DiscoverRequiredSourceValuesImpl(bound_select, source_id, table.columns.size(),
                                           std::nullopt, predicates, selected_terms, select_core,
@@ -1668,7 +1720,7 @@ RequiredSourceValues DiscoverRequiredSourceValues(const BoundQueryView& bound_se
 RequiredSourceValues DiscoverRequiredSubqueryValues(const BoundQueryView& bound_select,
                                                     const BoundTableSource& source,
                                                     std::span<const ReadPredicateTerm> predicates,
-                                                    const std::vector<bool>& selected_terms,
+                                                    const SmallBitset& selected_terms,
                                                     const BoundSelectCore* select_core) {
   return DiscoverRequiredSourceValuesImpl(bound_select, source.id, source.source_column_count,
                                           source.source_column_begin, predicates, selected_terms,
@@ -1678,9 +1730,10 @@ RequiredSourceValues DiscoverRequiredSubqueryValues(const BoundQueryView& bound_
 bool IsCoveringIndex(const BoundQueryView& bound_select, BoundSourceId source_id,
                      const CatalogTable& table, const CatalogIndex& index,
                      std::span<const ReadPredicateTerm> predicates,
-                     const std::vector<bool>& selected_terms, const BoundSelectCore* select_core,
+                     const SmallBitset& selected_terms, const BoundSelectCore* select_core,
                      std::vector<PhysicalCoveringIndexExpression>* covering_expressions,
-                     bool allow_expr_substitution) {
+                     bool allow_expr_substitution,
+                     const RequiredSourceValues* precomputed_required) {
   if (covering_expressions != nullptr) {
     covering_expressions->clear();
   }
@@ -1689,26 +1742,33 @@ bool IsCoveringIndex(const BoundQueryView& bound_select, BoundSourceId source_id
         return std::holds_alternative<SchemaExpression>(term.target);
       });
   std::vector<PhysicalCoveringIndexExpression> matched_exprs;
-  const RequiredSourceValues required = DiscoverRequiredSourceValuesImpl(
-      bound_select, source_id, table.columns.size(), std::nullopt, predicates, selected_terms,
-      select_core, has_expr_term ? &index : nullptr, has_expr_term ? &matched_exprs : nullptr);
-  std::vector<bool> covered_columns(table.columns.size(), false);
+  std::optional<RequiredSourceValues> computed_required;
+  const RequiredSourceValues* required_ptr =
+      (!has_expr_term && precomputed_required != nullptr && selected_terms.NoneSet())
+          ? precomputed_required
+          : nullptr;
+  if (required_ptr == nullptr) {
+    computed_required = DiscoverRequiredSourceValuesImpl(
+        bound_select, source_id, table.columns.size(), std::nullopt, predicates, selected_terms,
+        select_core, has_expr_term ? &index : nullptr, has_expr_term ? &matched_exprs : nullptr);
+    required_ptr = &*computed_required;
+  }
+  const RequiredSourceValues& required = *required_ptr;
+  SmallBitset covered_columns{table.columns.size()};
   bool covered_rowid = false;
   for (const CatalogIndexTerm& term : index.terms) {
     if (const auto* column = std::get_if<ColumnId>(&term.target);
         column != nullptr && column->value < covered_columns.size()) {
-      covered_columns[column->value] = true;
+      covered_columns.Set(column->value);
     } else if (std::holds_alternative<RowIdIndexTerm>(term.target)) {
       covered_rowid = true;
     }
   }
   if (table.rowid_alias.has_value() && covered_rowid) {
-    covered_columns[table.rowid_alias->value] = true;
+    covered_columns.Set(table.rowid_alias->value);
   }
-  for (std::size_t column = 0; column < required.columns.size(); ++column) {
-    if (required.columns[column] && !covered_columns[column]) {
-      return false;
-    }
+  if (!required.columns.SubsetOf(covered_columns)) {
+    return false;
   }
   if (required.rowid && !covered_rowid) {
     return false;

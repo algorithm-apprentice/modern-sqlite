@@ -49,12 +49,25 @@ bool LiteralTokenMatchesKind(LiteralKind kind, std::string_view token) noexcept 
   switch (kind) {
     case LiteralKind::Null:
       return NamesEqual(token, "null");
-    case LiteralKind::Integer:
+    case LiteralKind::Integer: {
+      if (!token.empty() && token.front() >= '0' && token.front() <= '9') {
+        bool all_digits = true;
+        for (const char ch : token) {
+          if (ch < '0' || ch > '9') {
+            all_digits = false;
+            break;
+          }
+        }
+        if (all_digits) {
+          return true;
+        }
+      }
       return IsExactlyTokenKind(token, TokenKind::Integer) ||
              (IsExactlyTokenKind(token, TokenKind::QuotedNumber) &&
               NumericUnderscoresAreValid(token) &&
               (IsHexadecimalLiteral(token) ||
                token.find_first_of(".eE") == std::string_view::npos));
+    }
     case LiteralKind::Real:
       return IsExactlyTokenKind(token, TokenKind::Float) ||
              (IsExactlyTokenKind(token, TokenKind::QuotedNumber) && !IsHexadecimalLiteral(token) &&
@@ -81,17 +94,37 @@ bool LiteralTokenMatchesKind(LiteralKind kind, std::string_view token) noexcept 
 }
 
 SpecialScalarKind SelectSpecialScalar(std::string_view name) noexcept {
-  if (NamesEqual(name, "coalesce") || NamesEqual(name, "ifnull")) {
-    return SpecialScalarKind::Coalesce;
+  if (name.empty()) {
+    return SpecialScalarKind::None;
   }
-  if (NamesEqual(name, "iif") || NamesEqual(name, "if")) {
-    return SpecialScalarKind::Conditional;
+  const char c0 = static_cast<char>(static_cast<unsigned char>(name.front()) | 0x20U);
+  switch (c0) {
+    case 'c':
+      if (NamesEqual(name, "coalesce")) {
+        return SpecialScalarKind::Coalesce;
+      }
+      return SpecialScalarKind::None;
+    case 'i':
+      if (NamesEqual(name, "ifnull")) {
+        return SpecialScalarKind::Coalesce;
+      }
+      if (NamesEqual(name, "iif") || NamesEqual(name, "if")) {
+        return SpecialScalarKind::Conditional;
+      }
+      return SpecialScalarKind::None;
+    case 'l':
+      if (NamesEqual(name, "likely") || NamesEqual(name, "likelihood")) {
+        return SpecialScalarKind::Likelihood;
+      }
+      return SpecialScalarKind::None;
+    case 'u':
+      if (NamesEqual(name, "unlikely")) {
+        return SpecialScalarKind::Likelihood;
+      }
+      return SpecialScalarKind::None;
+    default:
+      return SpecialScalarKind::None;
   }
-  if (NamesEqual(name, "likely") || NamesEqual(name, "unlikely") ||
-      NamesEqual(name, "likelihood")) {
-    return SpecialScalarKind::Likelihood;
-  }
-  return SpecialScalarKind::None;
 }
 
 bool SpecialScalarAcceptsArgumentCount(SpecialScalarKind kind, std::string_view name,
@@ -204,7 +237,12 @@ BindExpected<SqlValue> ParseIntegerLiteral(std::string_view token, SourceSpan sp
   if (negative && IsSignedMinimumMagnitude(token)) {
     return SqlValue::Integer(std::numeric_limits<std::int64_t>::min());
   }
-  const std::string stripped = StripNumericUnderscores(token);
+  std::string stripped_storage;
+  std::string_view stripped = token;
+  if (token.find('_') != std::string_view::npos) {
+    stripped_storage = StripNumericUnderscores(token);
+    stripped = stripped_storage;
+  }
   if (IsHexadecimalLiteral(stripped)) {
     const auto invalid_hexadecimal = [&] {
       std::string detail{"hex literal too big: "};

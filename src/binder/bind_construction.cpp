@@ -82,6 +82,9 @@ BindExpected<void> StatementBinder::AssignParameters() {
   if (NeedsConstructionNormalization()) {
     return NormalizeConstruction();
   }
+  if (!has_parameters_) {
+    return {};
+  }
   std::vector<ParameterOccurrence> occurrences;
   for (std::size_t index = 0; index < tree_.expressions().size(); ++index) {
     const Expression& expression = tree_.expressions()[index];
@@ -610,53 +613,91 @@ BindExpected<void> StatementBinder::ConstructValuesRow(NativeValuesConstruction&
 
 BindExpected<void> StatementBinder::NormalizeConstruction() {
   syntax_normalization_.resize(tree_.expressions().size());
+  const bool has_multirow = HasMultirowValues();
+  if (!has_multirow) {
+    bool monotonic = true;
+    std::size_t prev_end = 0U;
+    for (const Expression& expr : tree_.expressions()) {
+      const std::size_t end = expr.span.end().value();
+      if (end < prev_end) {
+        monotonic = false;
+        break;
+      }
+      prev_end = end;
+    }
+    if (monotonic) {
+      ParameterAssignmentState parameters;
+      for (std::size_t index = 0; index < tree_.expressions().size(); ++index) {
+        const ExpressionId expression{index};
+        if (has_parameters_) {
+          if (const auto* variable =
+                  std::get_if<VariableExpression>(&tree_.expression(expression).payload);
+              variable != nullptr) {
+            if (auto assigned = AssignParameter(
+                    ParameterOccurrence{.expression = expression, .span = variable->token},
+                    parameters);
+                !assigned.has_value()) {
+              return assigned;
+            }
+          }
+        }
+        if (auto normalized = NormalizeExpressionConstruction(expression);
+            !normalized.has_value()) {
+          return normalized;
+        }
+      }
+      return {};
+    }
+  }
   std::vector<NativeConstructionEvent> events;
   std::size_t event_count = tree_.expressions().size();
   bool overflow = event_count > events.max_size();
   std::vector<SourceSpan> cte_query_spans;
-  const auto collect_with = [&](const std::optional<WithClause>& with) {
-    if (!with.has_value()) {
-      return;
+  if (has_multirow) {
+    const auto collect_with = [&](const std::optional<WithClause>& with) {
+      if (!with.has_value()) {
+        return;
+      }
+      for (const CommonTableExpression& cte : with->expressions) {
+        cte_query_spans.push_back(cte.query_span);
+      }
+    };
+    if (const auto* select = std::get_if<SelectStatement>(&tree_.statement()); select != nullptr) {
+      collect_with(select->with_clause);
+    } else if (const auto* insert = std::get_if<InsertStatement>(&tree_.statement());
+               insert != nullptr) {
+      collect_with(insert->with_clause);
+    } else if (const auto* update = std::get_if<UpdateStatement>(&tree_.statement());
+               update != nullptr) {
+      collect_with(update->with_clause);
+    } else if (const auto* del = std::get_if<DeleteStatement>(&tree_.statement()); del != nullptr) {
+      collect_with(del->with_clause);
     }
-    for (const CommonTableExpression& cte : with->expressions) {
-      cte_query_spans.push_back(cte.query_span);
+    for (const SelectStatement& query : tree_.select_queries()) {
+      collect_with(query.with_clause);
     }
-  };
-  if (const auto* select = std::get_if<SelectStatement>(&tree_.statement()); select != nullptr) {
-    collect_with(select->with_clause);
-  } else if (const auto* insert = std::get_if<InsertStatement>(&tree_.statement());
-             insert != nullptr) {
-    collect_with(insert->with_clause);
-  } else if (const auto* update = std::get_if<UpdateStatement>(&tree_.statement());
-             update != nullptr) {
-    collect_with(update->with_clause);
-  } else if (const auto* del = std::get_if<DeleteStatement>(&tree_.statement()); del != nullptr) {
-    collect_with(del->with_clause);
-  }
-  for (const SelectStatement& query : tree_.select_queries()) {
-    collect_with(query.with_clause);
-  }
-  const auto span_in_cte = [&](SourceSpan span) {
-    return std::ranges::any_of(cte_query_spans, [&](SourceSpan outer) {
-      return span.begin() >= outer.begin() && span.end() <= outer.end();
+    const auto span_in_cte = [&](SourceSpan span) {
+      return std::ranges::any_of(cte_query_spans, [&](SourceSpan outer) {
+        return span.begin() >= outer.begin() && span.end() <= outer.end();
+      });
+    };
+    VisitSyntaxQueryCores([&](const QueryCore& core) {
+      const auto* values = std::get_if<ValuesCore>(&core);
+      if (overflow || values == nullptr || values->rows.size() < 2U) {
+        return;
+      }
+      if (values->rows.size() > events.max_size() - event_count ||
+          values_constructions_.size() == values_constructions_.max_size()) {
+        overflow = true;
+        return;
+      }
+      event_count += values->rows.size();
+      values_constructions_.push_back(NativeValuesConstruction{
+          .syntax = values,
+          .in_cte_body = span_in_cte(values->span),
+      });
     });
-  };
-  VisitSyntaxQueryCores([&](const QueryCore& core) {
-    const auto* values = std::get_if<ValuesCore>(&core);
-    if (overflow || values == nullptr || values->rows.size() < 2U) {
-      return;
-    }
-    if (values->rows.size() > events.max_size() - event_count ||
-        values_constructions_.size() == values_constructions_.max_size()) {
-      overflow = true;
-      return;
-    }
-    event_count += values->rows.size();
-    values_constructions_.push_back(NativeValuesConstruction{
-        .syntax = values,
-        .in_cte_body = span_in_cte(values->span),
-    });
-  });
+  }
   if (overflow) {
     return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "native construction event count overflow"));

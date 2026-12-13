@@ -105,7 +105,16 @@ class PhysicalPlanBuilder final {
       return std::unexpected(std::move(plan_order.error()));
     }
     std::vector<std::optional<LogEst>> invocation_estimates;
-    if (count > 1U) {
+    bool has_live_nested = false;
+    for (std::size_t idx = 1U; idx < count; ++idx) {
+      if (!impl->logical_plan.bound_select()
+               .query(BoundQueryId{static_cast<std::uint32_t>(idx)})
+               .elided) {
+        has_live_nested = true;
+        break;
+      }
+    }
+    if (has_live_nested) {
       invocation_estimates.resize(count);
     }
     const auto build_one = [&](std::size_t index) -> std::expected<void, OptimizerError> {
@@ -529,18 +538,56 @@ class PhysicalPlanBuilder final {
       return std::unexpected(std::move(native.error()));
     }
     impl->nodes.reserve(logical_plan.nodes().size());
-    std::vector<PhysicalNodeId> mapped;
-    mapped.reserve(logical_plan.nodes().size());
-    std::vector<std::optional<AggregateCorePlan>> aggregate_plans(
-        logical_plan.bound_select().query_cores().size());
-    std::vector<std::optional<NonjoinedCoreAccessAnalysis>> nonjoined_plans(
-        logical_plan.bound_select().query_cores().size());
-    std::vector<std::optional<JoinedCoreAccessAnalysis>> joined_plans;
-    if (std::ranges::any_of(logical_plan.bound_select().query_cores(), [](const auto& core) {
+    constexpr std::size_t kInlineMapped = 32U;
+    std::array<std::uint32_t, kInlineMapped> inline_mapped{};
+    std::vector<std::uint32_t> overflow_mapped;
+    const std::size_t logical_node_count = logical_plan.nodes().size();
+    std::span<std::uint32_t> mapped_raw;
+    if (logical_node_count <= kInlineMapped) {
+      mapped_raw = std::span{inline_mapped}.first(logical_node_count);
+    } else {
+      overflow_mapped.resize(logical_node_count, 0U);
+      mapped_raw = overflow_mapped;
+    }
+    struct MappedNodes {
+      std::span<std::uint32_t> raw;
+      [[nodiscard]] PhysicalNodeId operator[](std::size_t idx) const noexcept {
+        return PhysicalNodeId{raw[idx]};
+      }
+    };
+    const MappedNodes mapped{mapped_raw};
+    const std::size_t core_count = cores.size();
+    std::optional<AggregateCorePlan> inline_agg;
+    std::vector<std::optional<AggregateCorePlan>> multi_agg;
+    std::span<std::optional<AggregateCorePlan>> aggregate_plans;
+    if (core_count == 1U) {
+      aggregate_plans = std::span{&inline_agg, 1U};
+    } else {
+      multi_agg.resize(core_count);
+      aggregate_plans = multi_agg;
+    }
+    std::optional<NonjoinedCoreAccessAnalysis> inline_nonjoined;
+    std::vector<std::optional<NonjoinedCoreAccessAnalysis>> multi_nonjoined;
+    std::span<std::optional<NonjoinedCoreAccessAnalysis>> nonjoined_plans;
+    if (core_count == 1U) {
+      nonjoined_plans = std::span{&inline_nonjoined, 1U};
+    } else {
+      multi_nonjoined.resize(core_count);
+      nonjoined_plans = multi_nonjoined;
+    }
+    std::optional<JoinedCoreAccessAnalysis> inline_joined;
+    std::vector<std::optional<JoinedCoreAccessAnalysis>> multi_joined;
+    std::span<std::optional<JoinedCoreAccessAnalysis>> joined_plans;
+    if (std::ranges::any_of(cores, [](const auto& core) {
           const auto* select = std::get_if<BoundSelectCore>(&core);
           return select != nullptr && select->table_sources.size() > 1U;
         })) {
-      joined_plans.resize(aggregate_plans.size());
+      if (core_count == 1U) {
+        joined_plans = std::span{&inline_joined, 1U};
+      } else {
+        multi_joined.resize(core_count);
+        joined_plans = multi_joined;
+      }
     }
     for (std::size_t core = 0; core < aggregate_plans.size(); ++core) {
       const auto* select =
@@ -721,10 +768,9 @@ class PhysicalPlanBuilder final {
             } else if constexpr (std::is_same_v<Node, LogicalScanNode>) {
               if (aggregate_plans[node.core_index].has_value() &&
                   !aggregate_plans[node.core_index]->joined) {
-                const AggregateCorePlan& aggregate =
-                    AssumePresent(aggregate_plans[node.core_index]);
+                AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[node.core_index]);
                 if (aggregate.selected_access.has_value()) {
-                  const ReadAccessCandidate& selected =
+                  ReadAccessCandidate& selected =
                       aggregate.access_candidates[*aggregate.selected_access];
                   if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&selected.payload);
                       rowid != nullptr) {
@@ -745,16 +791,24 @@ class PhysicalPlanBuilder final {
                         .direction = aggregate.direction,
                     };
                   }
-                  if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload);
+                  if (auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload);
                       range != nullptr) {
+#ifdef NDEBUG
+                    PhysicalRowIdRangeNode scan = std::move(range->node);
+#else
                     PhysicalRowIdRangeNode scan = range->node;
+#endif
                     scan.core_index = node.core_index;
                     scan.direction = aggregate.direction;
                     return scan;
                   }
-                  if (const auto* index = std::get_if<IndexCandidatePlan>(&selected.payload);
+                  if (auto* index = std::get_if<IndexCandidatePlan>(&selected.payload);
                       index != nullptr) {
+#ifdef NDEBUG
+                    PhysicalIndexScanNode scan = std::move(index->node);
+#else
                     PhysicalIndexScanNode scan = index->node;
+#endif
                     scan.core_index = node.core_index;
                     scan.direction = aggregate.direction;
                     return scan;
@@ -903,7 +957,7 @@ class PhysicalPlanBuilder final {
           },
           logical.payload);
       impl->nodes.push_back(PhysicalNode{.payload = std::move(payload)});
-      mapped.emplace_back(static_cast<std::uint32_t>(impl->nodes.size() - 1U));
+      mapped_raw[logical_index] = static_cast<std::uint32_t>(impl->nodes.size() - 1U);
     }
 
     impl->root = mapped[logical_plan.root().value()];

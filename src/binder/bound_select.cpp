@@ -543,8 +543,15 @@ std::span<const BoundSourceColumn> BoundSelect::source_columns() const noexcept 
 }
 
 std::span<const std::string> BoundSelect::registered_collations() const noexcept {
-  return impl_ != nullptr ? std::span<const std::string>{impl_->registered_collations}
-                          : std::span<const std::string>{};
+  if (impl_ == nullptr) {
+    return {};
+  }
+  if (impl_->uses_core_registered_collations) {
+    static const std::array<std::string, 3> kCoreRegisteredCollations{
+        std::string{"BINARY"}, std::string{"NOCASE"}, std::string{"RTRIM"}};
+    return kCoreRegisteredCollations;
+  }
+  return std::span<const std::string>{impl_->registered_collations};
 }
 
 std::span<const BoundCollation> BoundSelect::collations() const noexcept {

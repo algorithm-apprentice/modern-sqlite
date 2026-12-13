@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/result.hpp"
@@ -103,6 +104,8 @@ using CustomScalarFunctionCallback = Result<SqlValue> (*)(const ScalarFunctionCo
                                                           std::span<const SqlValue>,
                                                           void* user_data);
 
+class FunctionRegistry;
+
 class ScalarFunction final {
  public:
   constexpr ScalarFunction(std::string_view name, FunctionArity arity,
@@ -134,9 +137,11 @@ class ScalarFunction final {
     return collation_use_ == FunctionCollationUse::Required;
   }
   [[nodiscard]] constexpr bool is_builtin() const noexcept { return is_builtin_; }
-  [[nodiscard]] bool is_library_builtin() const noexcept;
-  [[nodiscard]] ColumnArgumentUse column_argument_use() const noexcept;
-  [[nodiscard]] BuiltinScalarKind builtin_kind() const noexcept;
+  [[nodiscard]] constexpr bool is_library_builtin() const noexcept { return is_library_builtin_; }
+  [[nodiscard]] constexpr ColumnArgumentUse column_argument_use() const noexcept {
+    return column_argument_use_;
+  }
+  [[nodiscard]] constexpr BuiltinScalarKind builtin_kind() const noexcept { return builtin_kind_; }
 
   [[nodiscard]] Result<SqlValue> Invoke(const ScalarFunctionContext& context,
                                         std::span<const SqlValue> arguments) const;
@@ -144,6 +149,8 @@ class ScalarFunction final {
                                                                      ByteCount size) const;
 
  private:
+  friend const FunctionRegistry& CoreFunctionRegistry() noexcept;
+
   std::string_view name_;
   FunctionArity arity_;
   FunctionDeterminism determinism_;
@@ -152,6 +159,9 @@ class ScalarFunction final {
   CustomScalarFunctionCallback custom_callback_ = nullptr;
   void* user_data_ = nullptr;
   bool is_builtin_ = true;
+  bool is_library_builtin_ = false;
+  BuiltinScalarKind builtin_kind_ = BuiltinScalarKind::Other;
+  ColumnArgumentUse column_argument_use_ = ColumnArgumentUse::FullValue;
 };
 
 enum class AggregateStepEffect : std::uint8_t {
@@ -508,17 +518,48 @@ class AggregateFunction final {
   CustomAggregateHooks custom_hooks_{};
 };
 
+class FunctionLookupIndex final {
+ public:
+  static constexpr std::uint16_t kEmpty = 0xFFFFU;
+
+  FunctionLookupIndex() = default;
+
+  [[nodiscard]] static FunctionLookupIndex BuildScalars(std::span<const ScalarFunction> functions);
+  [[nodiscard]] static FunctionLookupIndex BuildAggregates(
+      std::span<const AggregateFunction* const> aggregates);
+
+  [[nodiscard]] bool valid() const noexcept { return !heads_.empty(); }
+  [[nodiscard]] std::span<const std::uint16_t> heads() const noexcept { return heads_; }
+  [[nodiscard]] std::span<const std::uint16_t> next() const noexcept { return next_; }
+
+ private:
+  std::vector<std::uint16_t> heads_;
+  std::vector<std::uint16_t> next_;
+};
+
 class FunctionRegistry final {
  public:
-  constexpr explicit FunctionRegistry(
-      std::span<const ScalarFunction> functions,
-      std::span<const AggregateFunction> aggregate_functions = {}) noexcept
-      : functions_(functions), aggregate_functions_(aggregate_functions) {}
+  constexpr explicit FunctionRegistry(std::span<const ScalarFunction> functions,
+                                      std::span<const AggregateFunction> aggregate_functions = {},
+                                      const FunctionLookupIndex* scalar_index = nullptr) noexcept
+      : functions_(functions),
+        aggregate_functions_(aggregate_functions),
+        scalar_index_(scalar_index) {}
 
   constexpr FunctionRegistry(std::span<const ScalarFunction> functions,
-                             std::span<const AggregateFunction* const> aggregate_pointers) noexcept
-      : functions_(functions), aggregate_pointers_(aggregate_pointers) {}
+                             std::span<const AggregateFunction* const> aggregate_pointers,
+                             const FunctionLookupIndex* scalar_index = nullptr,
+                             const FunctionLookupIndex* aggregate_index = nullptr) noexcept
+      : functions_(functions),
+        aggregate_pointers_(aggregate_pointers),
+        scalar_index_(scalar_index),
+        aggregate_index_(aggregate_index) {}
 
+  [[nodiscard]] const ScalarFunction* FindScalar(std::string_view name, std::size_t argument_count,
+                                                 bool* name_found_out = nullptr) const noexcept;
+  [[nodiscard]] const AggregateFunction* FindAggregate(
+      std::string_view name, std::size_t argument_count,
+      bool* name_found_out = nullptr) const noexcept;
   [[nodiscard]] Result<const ScalarFunction*> Resolve(std::string_view name,
                                                       std::size_t argument_count) const;
   [[nodiscard]] Result<const AggregateFunction*> ResolveAggregate(std::string_view name,
@@ -538,6 +579,8 @@ class FunctionRegistry final {
   std::span<const ScalarFunction> functions_;
   std::span<const AggregateFunction> aggregate_functions_;
   std::span<const AggregateFunction* const> aggregate_pointers_;
+  const FunctionLookupIndex* scalar_index_ = nullptr;
+  const FunctionLookupIndex* aggregate_index_ = nullptr;
 };
 
 [[nodiscard]] const FunctionRegistry& CoreFunctionRegistry() noexcept;

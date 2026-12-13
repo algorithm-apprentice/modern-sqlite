@@ -502,12 +502,13 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
 [[nodiscard]] std::optional<AggregateGroupingChoice> AnalyzeGroupingCandidate(
     const BoundQueryView& bound_select, const SourceInfo& source,
     const BoundAggregateProgram& aggregate, const ReadAccessCandidate& candidate) {
-  std::vector<bool> fixed(aggregate.group_by.size(), false);
+  SmallBitset fixed{aggregate.group_by.size()};
   bool all_fixed = true;
   for (std::size_t term = 0; term < aggregate.group_by.size(); ++term) {
-    fixed[term] =
+    const bool is_fixed =
         GroupTermFixedByCandidate(bound_select, source, aggregate.group_by[term], candidate);
-    all_fixed = all_fixed && fixed[term];
+    fixed.Set(term, is_fixed);
+    all_fixed = all_fixed && is_fixed;
   }
   if (all_fixed || CandidateHasExactOneRow(bound_select, candidate)) {
     return AggregateGroupingChoice{
@@ -517,12 +518,26 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     };
   }
 
-  std::vector<std::size_t> remaining;
-  remaining.reserve(aggregate.group_by.size());
-  for (std::size_t term = 0; term < fixed.size(); ++term) {
-    if (!fixed[term]) {
-      remaining.push_back(term);
+  constexpr std::size_t kInlineGroupTerms = 16U;
+  std::array<std::size_t, kInlineGroupTerms> inline_remaining{};
+  std::size_t inline_remaining_count = 0U;
+  std::vector<std::size_t> overflow_remaining;
+  std::span<const std::size_t> remaining;
+  if (aggregate.group_by.size() <= kInlineGroupTerms) {
+    for (std::size_t term = 0; term < fixed.size(); ++term) {
+      if (!fixed.Test(term)) {
+        inline_remaining[inline_remaining_count++] = term;
+      }
     }
+    remaining = std::span<const std::size_t>{inline_remaining.data(), inline_remaining_count};
+  } else {
+    overflow_remaining.reserve(fixed.CountFalse());
+    for (std::size_t term = 0; term < fixed.size(); ++term) {
+      if (!fixed.Test(term)) {
+        overflow_remaining.push_back(term);
+      }
+    }
+    remaining = overflow_remaining;
   }
 
   if (candidate.published.kind == PhysicalAccessKind::TableScan ||
@@ -563,9 +578,13 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     return std::nullopt;
   }
 
-  std::vector<bool> matched(aggregate.group_by.size(), false);
-  std::vector<PhysicalGroupingOrderTerm> order;
-  order.reserve(remaining.size());
+  SmallBitset matched{aggregate.group_by.size()};
+  std::array<PhysicalGroupingOrderTerm, kInlineGroupTerms> inline_order{};
+  std::vector<PhysicalGroupingOrderTerm> overflow_order;
+  const bool use_inline_order = remaining.size() <= kInlineGroupTerms;
+  if (!use_inline_order) {
+    overflow_order.reserve(remaining.size());
+  }
   for (std::size_t offset = 0; offset < remaining.size(); ++offset) {
     const std::size_t index_term = prefix + offset;
     if (index_term >= index.key_term_count) {
@@ -579,7 +598,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     }
     std::optional<std::size_t> selected_group;
     for (const std::size_t group_term : remaining) {
-      if (matched[group_term]) {
+      if (matched.Test(group_term)) {
         continue;
       }
       const BoundGroupingTerm& grouping = aggregate.group_by[group_term];
@@ -604,13 +623,25 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     if (!selected_group.has_value()) {
       return std::nullopt;
     }
-    matched[*selected_group] = true;
+    matched.Set(*selected_group);
     const bool descending = catalog_term.order == SortOrder::Descending;
-    order.push_back(PhysicalGroupingOrderTerm{
+    const PhysicalGroupingOrderTerm term_desc{
         .group_term_index = static_cast<std::uint32_t>(*selected_group),
         .order = descending ? SortOrder::Descending : SortOrder::Ascending,
         .null_placement = descending ? BoundNullPlacement::Last : BoundNullPlacement::First,
-    });
+    };
+    if (use_inline_order) {
+      inline_order[offset] = term_desc;
+    } else {
+      overflow_order.push_back(term_desc);
+    }
+  }
+  std::vector<PhysicalGroupingOrderTerm> order;
+  if (use_inline_order) {
+    order.assign(inline_order.begin(),
+                 inline_order.begin() + static_cast<std::ptrdiff_t>(remaining.size()));
+  } else {
+    order = std::move(overflow_order);
   }
   return AggregateGroupingChoice{
       .order = std::move(order),
@@ -1260,10 +1291,10 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
   }
 
   plan.selected_access = selected_ordered.value_or(normal_access);
-  std::vector<bool> selected_terms(plan.predicates.terms.size(), false);
+  SmallBitset selected_terms{plan.predicates.terms.size()};
   const ReadAccessCandidate& selected = plan.access_candidates[*plan.selected_access];
   VisitLoopTerms(selected, [&](std::size_t term) {
-    selected_terms[term] = !selected.transitive || !plan.predicates.terms[term].equivalence;
+    selected_terms.Set(term, !selected.transitive || !plan.predicates.terms[term].equivalence);
   });
   plan.output_log_est = selected.single_row_shortcut
                             ? kShortcutOutput
@@ -1275,10 +1306,13 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
           order.has_value() ? order->terms.size() : bound_select.order_by().size())) {
     plan.output_log_est -= kDistinctOutputReduction;
   }
-  plan.residuals.reserve(plan.predicates.terms.size());
-  for (std::size_t term = 0; term < plan.predicates.terms.size(); ++term) {
-    if (!selected_terms[term]) {
-      plan.residuals.push_back(plan.predicates.terms[term].predicate);
+  const std::size_t residual_count = selected_terms.CountFalse();
+  if (residual_count > 0U) {
+    plan.residuals.reserve(residual_count);
+    for (std::size_t term = 0; term < plan.predicates.terms.size(); ++term) {
+      if (!selected_terms.Test(term)) {
+        plan.residuals.push_back(plan.predicates.terms[term].predicate);
+      }
     }
   }
   ConfigureAggregateOrder(bound_select, aggregate, core_index, order, &plan);

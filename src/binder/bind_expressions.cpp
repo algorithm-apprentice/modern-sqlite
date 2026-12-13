@@ -642,7 +642,10 @@ StatementBinder::BindingStepResult StatementBinder::BeginFunctionBinding(
     return std::unexpected(std::move(admitted.error()));
   }
   frame.scalar = FindRegisteredScalar(name, argument_count);
-  const AggregateFunction* const resolved_agg = FindRegisteredAggregate(name, argument_count);
+  const AggregateFunction* const resolved_agg =
+      (frame.scalar == nullptr || !frame.scalar->arity().is_exact())
+          ? FindRegisteredAggregate(name, argument_count)
+          : nullptr;
   if (resolved_agg != nullptr && (frame.scalar == nullptr || (!frame.scalar->arity().is_exact() &&
                                                               resolved_agg->arity().is_exact()))) {
     frame.scalar = nullptr;
@@ -688,10 +691,6 @@ StatementBinder::BindingStepResult StatementBinder::BeginFunctionBinding(
         return DescendBinding(call.arguments.front(), frame.scope);
       }
     }
-  } else if (const AggregateFunction* aggregate = FindRegisteredAggregate(name, argument_count);
-             aggregate != nullptr) {
-    frame.aggregate = aggregate;
-    return BeginAggregateBinding(frame, call, span, has_wildcard);
   } else if (const auto builtin_window = LookupBuiltinWindowFunction(name);
              builtin_window.has_value()) {
     if (has_wildcard || !BuiltinWindowFunctionAcceptsArity(*builtin_window, argument_count)) {
@@ -1079,7 +1078,7 @@ BindExpected<void> StatementBinder::ValidateLiteralToken(const SyntaxTree& tree,
 BindExpected<BoundExpressionId> StatementBinder::BindVariable(ExpressionId id,
                                                               const VariableExpression&,
                                                               const SourceSpan& span) {
-  if (!parameter_bindings_[id.value].has_value()) {
+  if (id.value >= parameter_bindings_.size() || !parameter_bindings_[id.value].has_value()) {
     return std::unexpected(
         BinderError(BindErrorCode::InternalInvariant, span, "parameter was not assigned"));
   }
@@ -1504,14 +1503,12 @@ BindExpected<DecodedNamePart> StatementBinder::FunctionNamePart(const QualifiedN
 
 const ScalarFunction* StatementBinder::FindRegisteredScalar(const std::string_view& name,
                                                             std::size_t argument_count) const {
-  const auto resolved = environment_.functions().Resolve(name, argument_count);
-  return resolved.has_value() ? *resolved : nullptr;
+  return environment_.functions().FindScalar(name, argument_count);
 }
 
 const AggregateFunction* StatementBinder::FindRegisteredAggregate(
     const std::string_view& name, std::size_t argument_count) const {
-  const auto resolved = environment_.functions().ResolveAggregate(name, argument_count);
-  return resolved.has_value() ? *resolved : nullptr;
+  return environment_.functions().FindAggregate(name, argument_count);
 }
 
 BindExpected<BoundExpressionId> StatementBinder::FinishScalarCallBinding(
@@ -1640,20 +1637,15 @@ BindError StatementBinder::NoSuchFunctionError(SourceSpan span,
 }
 
 bool StatementBinder::FunctionNameExists(const std::string_view& name) const noexcept {
-  return std::ranges::any_of(
-      environment_.functions().functions(),
-      [name](const ScalarFunction& function) { return NamesEqual(function.name(), name); });
+  bool found = false;
+  (void)environment_.functions().FindScalar(name, 0U, &found);
+  return found;
 }
 
 bool StatementBinder::AggregateFunctionNameExists(const std::string_view& name) const noexcept {
-  return std::ranges::any_of(environment_.functions().aggregate_functions(),
-                             [name](const AggregateFunction& function) {
-                               return NamesEqual(function.name(), name);
-                             }) ||
-         std::ranges::any_of(environment_.functions().aggregate_pointers(),
-                             [name](const AggregateFunction* function) {
-                               return function != nullptr && NamesEqual(function->name(), name);
-                             });
+  bool found = false;
+  (void)environment_.functions().FindAggregate(name, 0U, &found);
+  return found;
 }
 
 const Expression& StatementBinder::ParenthesesTransparentExpression(
@@ -1909,10 +1901,18 @@ BindExpected<std::optional<BoundCollationId>> StatementBinder::InternOptionalCol
 
 BindExpected<BoundCollationId> StatementBinder::InternCollation(std::string_view name,
                                                                 SourceSpan span) {
+  const bool is_binary = (name == "BINARY") || NamesEqual(name, "BINARY");
+  if (is_binary && binary_collation_id_.has_value()) {
+    return *binary_collation_id_;
+  }
   RetainRegisteredCollations();
   for (std::size_t index = 0; index < impl_->collations.size(); ++index) {
     if (NamesEqual(impl_->collations[index].name, name)) {
-      return BoundCollationId{static_cast<std::uint32_t>(index)};
+      const BoundCollationId found{static_cast<std::uint32_t>(index)};
+      if (is_binary) {
+        binary_collation_id_ = found;
+      }
+      return found;
     }
   }
   if (impl_->collations.size() >= std::numeric_limits<std::uint32_t>::max()) {
@@ -1921,6 +1921,9 @@ BindExpected<BoundCollationId> StatementBinder::InternCollation(std::string_view
   }
   const BoundCollationId id{static_cast<std::uint32_t>(impl_->collations.size())};
   impl_->collations.push_back(BoundCollation{.name = std::string{name}});
+  if (is_binary) {
+    binary_collation_id_ = id;
+  }
   return id;
 }
 
@@ -1993,6 +1996,9 @@ BindExpected<void> StatementBinder::RequireRegisteredCollation(BoundCollationId 
   if (id.value() >= impl_->collations.size()) {
     return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "required collation identity is invalid"));
+  }
+  if (binary_collation_id_.has_value() && id == *binary_collation_id_) {
+    return {};
   }
   const std::string& name = impl_->collations[id.value()].name;
   if (FindRegisteredCollation(name) == nullptr) {

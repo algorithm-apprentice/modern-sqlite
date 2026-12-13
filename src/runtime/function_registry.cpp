@@ -2024,56 +2024,6 @@ Result<SqlValue> AggregateFunction::CurrentValue(AggregateState& state) const {
   }
 }
 
-ColumnArgumentUse ScalarFunction::column_argument_use() const noexcept {
-  if (callback_ == TypeofFunction) {
-    return ColumnArgumentUse::StorageType;
-  }
-  if (callback_ == LengthFunction) {
-    return ColumnArgumentUse::BlobLength;
-  }
-  return ColumnArgumentUse::FullValue;
-}
-
-bool ScalarFunction::is_library_builtin() const noexcept {
-  if (!is_builtin_ || callback_ == nullptr || custom_callback_ != nullptr) {
-    return false;
-  }
-  return std::ranges::any_of(kCoreFunctions, [this](const ScalarFunction& core) noexcept {
-    return core.callback_ == callback_;
-  });
-}
-
-BuiltinScalarKind ScalarFunction::builtin_kind() const noexcept {
-  if (!is_builtin_ || callback_ == nullptr || custom_callback_ != nullptr) {
-    return BuiltinScalarKind::Other;
-  }
-  if (callback_ == LengthFunction) {
-    return BuiltinScalarKind::Length;
-  }
-  if (callback_ == OctetLengthFunction) {
-    return BuiltinScalarKind::OctetLength;
-  }
-  if (callback_ == TypeofFunction) {
-    return BuiltinScalarKind::Typeof;
-  }
-  if (callback_ == SubstrFunction) {
-    return BuiltinScalarKind::Substr;
-  }
-  if (callback_ == InstrFunction) {
-    return BuiltinScalarKind::Instr;
-  }
-  if (callback_ == AbsFunction) {
-    return BuiltinScalarKind::Abs;
-  }
-  if (callback_ == math_string::SqrtFunction) {
-    return BuiltinScalarKind::Sqrt;
-  }
-  if (callback_ == LikeFunction) {
-    return BuiltinScalarKind::Like;
-  }
-  return BuiltinScalarKind::Other;
-}
-
 Result<std::optional<SqlValue>> ScalarFunction::InvokeColumnMetadata(SqlValueType type,
                                                                      ByteCount size) const {
   switch (type) {
@@ -2184,60 +2134,58 @@ struct CoreAggIndex {
 
 }  // namespace
 
-Result<const ScalarFunction*> FunctionRegistry::Resolve(std::string_view name,
-                                                        std::size_t argument_count) const {
-  const ScalarFunction* best = nullptr;
-  bool name_found = false;
-  const FunctionRegistry& core = CoreFunctionRegistry();
-  static const CoreScalarIndex kIndex{core.functions()};
-  if (kIndex.valid && functions_.data() == core.functions().data() &&
-      functions_.size() == core.functions().size()) {
-    const std::size_t bucket = HashFunctionName(name) & (kCoreScalarBuckets - 1U);
-    for (std::uint16_t idx = kIndex.heads[bucket]; idx != kNoFuncEntry; idx = kIndex.next[idx]) {
-      const ScalarFunction& function = functions_[idx];
-      if (!FunctionNamesEqual(function.name(), name)) {
-        continue;
-      }
-      name_found = true;
-      if (!function.arity().Accepts(argument_count)) {
-        continue;
-      }
-      if (best == nullptr || (!best->arity().is_exact() && function.arity().is_exact())) {
-        best = &function;
-      }
-    }
-  } else {
-    for (const ScalarFunction& function : functions_) {
-      if (!FunctionNamesEqual(function.name(), name)) {
-        continue;
-      }
-      name_found = true;
-      if (!function.arity().Accepts(argument_count)) {
-        continue;
-      }
-      if (best == nullptr || (!best->arity().is_exact() && function.arity().is_exact())) {
-        best = &function;
-      }
-    }
+FunctionLookupIndex FunctionLookupIndex::BuildScalars(std::span<const ScalarFunction> functions) {
+  FunctionLookupIndex out;
+  if (functions.empty() || functions.size() >= kEmpty) {
+    return out;
   }
-
-  if (best != nullptr) {
-    return best;
+  std::size_t buckets = 256U;
+  while (buckets < functions.size() * 2U && buckets < 32768U) {
+    buckets <<= 1U;
   }
-  if (name_found) {
-    return std::unexpected(
-        Error::Create(ErrorCode::Generic,
-                      FunctionErrorMessage("wrong number of arguments to function ", name, "()")));
+  out.heads_.assign(buckets, kEmpty);
+  out.next_.assign(functions.size(), kEmpty);
+  const std::size_t mask = buckets - 1U;
+  for (std::size_t i = functions.size(); i > 0U; --i) {
+    const std::size_t idx = i - 1U;
+    const std::size_t bucket = HashFunctionName(functions[idx].name()) & mask;
+    out.next_[idx] = out.heads_[bucket];
+    out.heads_[bucket] = static_cast<std::uint16_t>(idx);
   }
-  return std::unexpected(
-      Error::Create(ErrorCode::Generic, FunctionErrorMessage("no such function: ", name)));
+  return out;
 }
 
-Result<const AggregateFunction*> FunctionRegistry::ResolveAggregate(
-    std::string_view name, std::size_t argument_count) const {
-  const AggregateFunction* best = nullptr;
+FunctionLookupIndex FunctionLookupIndex::BuildAggregates(
+    std::span<const AggregateFunction* const> aggregates) {
+  FunctionLookupIndex out;
+  if (aggregates.empty() || aggregates.size() >= kEmpty) {
+    return out;
+  }
+  std::size_t buckets = 64U;
+  while (buckets < aggregates.size() * 2U && buckets < 8192U) {
+    buckets <<= 1U;
+  }
+  out.heads_.assign(buckets, kEmpty);
+  out.next_.assign(aggregates.size(), kEmpty);
+  const std::size_t mask = buckets - 1U;
+  for (std::size_t i = aggregates.size(); i > 0U; --i) {
+    const std::size_t idx = i - 1U;
+    if (aggregates[idx] == nullptr) {
+      continue;
+    }
+    const std::size_t bucket = HashFunctionName(aggregates[idx]->name()) & mask;
+    out.next_[idx] = out.heads_[bucket];
+    out.heads_[bucket] = static_cast<std::uint16_t>(idx);
+  }
+  return out;
+}
+
+const ScalarFunction* FunctionRegistry::FindScalar(std::string_view name,
+                                                   std::size_t argument_count,
+                                                   bool* name_found_out) const noexcept {
+  const ScalarFunction* best = nullptr;
   bool name_found = false;
-  const auto consider = [&](const AggregateFunction& function) {
+  const auto consider = [&](const ScalarFunction& function) noexcept {
     if (!FunctionNamesEqual(function.name(), name)) {
       return;
     }
@@ -2249,28 +2197,110 @@ Result<const AggregateFunction*> FunctionRegistry::ResolveAggregate(
       best = &function;
     }
   };
-  const FunctionRegistry& core = CoreFunctionRegistry();
-  static const CoreAggIndex kAggIndex{core.aggregate_functions()};
-  if (kAggIndex.valid && aggregate_pointers_.empty() &&
-      aggregate_functions_.data() == core.aggregate_functions().data() &&
-      aggregate_functions_.size() == core.aggregate_functions().size()) {
-    const std::size_t bucket = HashFunctionName(name) & (kCoreAggBuckets - 1U);
-    for (std::uint16_t idx = kAggIndex.heads[bucket]; idx != kNoFuncEntry;
-         idx = kAggIndex.next[idx]) {
-      consider(aggregate_functions_[idx]);
+  if (scalar_index_ != nullptr && scalar_index_->valid() &&
+      scalar_index_->next().size() == functions_.size()) {
+    const auto heads = scalar_index_->heads();
+    const auto next = scalar_index_->next();
+    const std::size_t bucket = HashFunctionName(name) & (heads.size() - 1U);
+    for (std::uint16_t idx = heads[bucket]; idx != FunctionLookupIndex::kEmpty; idx = next[idx]) {
+      consider(functions_[idx]);
     }
   } else {
-    for (const AggregateFunction& function : aggregate_functions_) {
-      consider(function);
-    }
-    for (const AggregateFunction* function : aggregate_pointers_) {
-      if (function != nullptr) {
-        consider(*function);
+    const FunctionRegistry& core = CoreFunctionRegistry();
+    static const CoreScalarIndex kIndex{core.functions()};
+    if (kIndex.valid && functions_.data() == core.functions().data() &&
+        functions_.size() == core.functions().size()) {
+      const std::size_t bucket = HashFunctionName(name) & (kCoreScalarBuckets - 1U);
+      for (std::uint16_t idx = kIndex.heads[bucket]; idx != kNoFuncEntry; idx = kIndex.next[idx]) {
+        consider(functions_[idx]);
+      }
+    } else {
+      for (const ScalarFunction& function : functions_) {
+        consider(function);
       }
     }
   }
+  if (name_found_out != nullptr) {
+    *name_found_out = name_found;
+  }
+  return best;
+}
 
-  if (best != nullptr) {
+Result<const ScalarFunction*> FunctionRegistry::Resolve(std::string_view name,
+                                                        std::size_t argument_count) const {
+  bool name_found = false;
+  if (const ScalarFunction* best = FindScalar(name, argument_count, &name_found); best != nullptr) {
+    return best;
+  }
+  if (name_found) {
+    return std::unexpected(
+        Error::Create(ErrorCode::Generic,
+                      FunctionErrorMessage("wrong number of arguments to function ", name, "()")));
+  }
+  return std::unexpected(
+      Error::Create(ErrorCode::Generic, FunctionErrorMessage("no such function: ", name)));
+}
+
+const AggregateFunction* FunctionRegistry::FindAggregate(std::string_view name,
+                                                         std::size_t argument_count,
+                                                         bool* name_found_out) const noexcept {
+  const AggregateFunction* best = nullptr;
+  bool name_found = false;
+  const auto consider = [&](const AggregateFunction& function) noexcept {
+    if (!FunctionNamesEqual(function.name(), name)) {
+      return;
+    }
+    name_found = true;
+    if (!function.arity().Accepts(argument_count)) {
+      return;
+    }
+    if (best == nullptr || (!best->arity().is_exact() && function.arity().is_exact())) {
+      best = &function;
+    }
+  };
+  if (aggregate_index_ != nullptr && aggregate_index_->valid() && aggregate_functions_.empty() &&
+      aggregate_index_->next().size() == aggregate_pointers_.size()) {
+    const auto heads = aggregate_index_->heads();
+    const auto next = aggregate_index_->next();
+    const std::size_t bucket = HashFunctionName(name) & (heads.size() - 1U);
+    for (std::uint16_t idx = heads[bucket]; idx != FunctionLookupIndex::kEmpty; idx = next[idx]) {
+      if (const AggregateFunction* fn = aggregate_pointers_[idx]; fn != nullptr) {
+        consider(*fn);
+      }
+    }
+  } else {
+    const FunctionRegistry& core = CoreFunctionRegistry();
+    static const CoreAggIndex kAggIndex{core.aggregate_functions()};
+    if (kAggIndex.valid && aggregate_pointers_.empty() &&
+        aggregate_functions_.data() == core.aggregate_functions().data() &&
+        aggregate_functions_.size() == core.aggregate_functions().size()) {
+      const std::size_t bucket = HashFunctionName(name) & (kCoreAggBuckets - 1U);
+      for (std::uint16_t idx = kAggIndex.heads[bucket]; idx != kNoFuncEntry;
+           idx = kAggIndex.next[idx]) {
+        consider(aggregate_functions_[idx]);
+      }
+    } else {
+      for (const AggregateFunction& function : aggregate_functions_) {
+        consider(function);
+      }
+      for (const AggregateFunction* function : aggregate_pointers_) {
+        if (function != nullptr) {
+          consider(*function);
+        }
+      }
+    }
+  }
+  if (name_found_out != nullptr) {
+    *name_found_out = name_found;
+  }
+  return best;
+}
+
+Result<const AggregateFunction*> FunctionRegistry::ResolveAggregate(
+    std::string_view name, std::size_t argument_count) const {
+  bool name_found = false;
+  if (const AggregateFunction* best = FindAggregate(name, argument_count, &name_found);
+      best != nullptr) {
     return best;
   }
   if (name_found) {
@@ -2327,8 +2357,35 @@ const FunctionRegistry& CoreFunctionRegistry() noexcept {
                         FunctionDeterminism::Deterministic, FunctionCollationUse::None,
                         AggregateExtremumKind::None, AggregateFunction::Kind::JsonbGroupObject},
   };
+  static constexpr auto kAnnotatedCoreFunctions = []() consteval {
+    auto arr = kCoreFunctions;
+    for (ScalarFunction& fn : arr) {
+      fn.is_library_builtin_ = true;
+      const std::string_view n = fn.name_;
+      if (n == "typeof") {
+        fn.builtin_kind_ = BuiltinScalarKind::Typeof;
+        fn.column_argument_use_ = ColumnArgumentUse::StorageType;
+      } else if (n == "length") {
+        fn.builtin_kind_ = BuiltinScalarKind::Length;
+        fn.column_argument_use_ = ColumnArgumentUse::BlobLength;
+      } else if (n == "octet_length") {
+        fn.builtin_kind_ = BuiltinScalarKind::OctetLength;
+      } else if (n == "substr" || n == "substring") {
+        fn.builtin_kind_ = BuiltinScalarKind::Substr;
+      } else if (n == "instr") {
+        fn.builtin_kind_ = BuiltinScalarKind::Instr;
+      } else if (n == "abs") {
+        fn.builtin_kind_ = BuiltinScalarKind::Abs;
+      } else if (n == "sqrt") {
+        fn.builtin_kind_ = BuiltinScalarKind::Sqrt;
+      } else if (n == "like") {
+        fn.builtin_kind_ = BuiltinScalarKind::Like;
+      }
+    }
+    return arr;
+  }();
   static constexpr FunctionRegistry kCoreRegistry{
-      std::span<const ScalarFunction>{kCoreFunctions},
+      std::span<const ScalarFunction>{kAnnotatedCoreFunctions},
       std::span<const AggregateFunction>{kCoreAggregateFunctions},
   };
   return kCoreRegistry;

@@ -1656,7 +1656,10 @@ struct SubqueryRewriter final {
 
   [[nodiscard]] BindExpected<void> PushPredicatesFromCore(std::size_t outer_core_idx) {
     auto* outer_core = std::get_if<BoundSelectCore>(&impl->query_cores[outer_core_idx]);
-    if (outer_core == nullptr || outer_core->table_sources.empty()) {
+    if (outer_core == nullptr || outer_core->table_sources.empty() ||
+        !std::ranges::any_of(outer_core->table_sources, [this](const BoundTableSource& s) {
+          return SourceAllowsRewrite(s);
+        })) {
       return {};
     }
     const bool single_source_outer = outer_core->table_sources.size() == 1U;
