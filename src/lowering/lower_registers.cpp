@@ -1998,13 +1998,35 @@ LoweringResult<void> PlanLowerer::BuildInsertRegisterLayout() {
   if (auto index_key = AllocateMutationIndexKeyRegisters(target); !index_key.has_value()) {
     return index_key;
   }
-  if (std::ranges::any_of(target.indexes,
-                          [](const BoundIndexMaintenance& index) { return index.unique; })) {
+  const auto upserts = bound_insert_->upserts();
+  const bool has_upserts = !upserts.empty();
+  const bool has_do_update = std::ranges::any_of(
+      upserts, [](const BoundUpsertClause& clause) noexcept { return clause.is_do_update; });
+  if (has_upserts || std::ranges::any_of(target.indexes, [](const BoundIndexMaintenance& index) {
+        return index.unique;
+      })) {
     auto conflict_reg = AllocateRegisters(1);
     if (!conflict_reg.has_value()) {
       return std::unexpected(std::move(conflict_reg.error()));
     }
     mutation_conflict_rowid_register_ = *conflict_reg;
+  }
+  if (has_do_update) {
+    auto target_row = AllocateRegisters(target.columns.size());
+    if (!target_row.has_value()) {
+      return std::unexpected(std::move(target_row.error()));
+    }
+    upsert_target_row_first_ = *target_row;
+    auto new_values = AllocateRegisters(target.columns.size());
+    if (!new_values.has_value()) {
+      return std::unexpected(std::move(new_values.error()));
+    }
+    upsert_new_values_first_ = *new_values;
+    auto new_rowid = AllocateRegisters(1);
+    if (!new_rowid.has_value()) {
+      return std::unexpected(std::move(new_rowid.error()));
+    }
+    upsert_new_rowid_register_ = *new_rowid;
   }
   if (HasAnyReplaceConflict(target, bound_insert_->conflict_action(), true) &&
       TargetNeedsDynamicConflictDelete(target)) {

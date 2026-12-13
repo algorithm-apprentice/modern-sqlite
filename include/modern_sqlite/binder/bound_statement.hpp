@@ -121,6 +121,27 @@ struct BoundUpdateAssignment {
   bool effective = true;
 };
 
+enum class BoundUpsertTargetKind : std::uint8_t {
+  CatchAll,
+  RowId,
+  Index,
+};
+
+struct BoundUpsertClause {
+  BoundUpsertTargetKind target_kind = BoundUpsertTargetKind::CatchAll;
+  std::optional<std::size_t> target_index{};
+  bool is_do_update = false;
+  bool changes_rowid = false;
+  std::vector<BoundMutationField> conflict_target_fields{};
+  std::vector<BoundUpdateAssignment> assignments{};
+  std::optional<BoundExpressionId> where{};
+};
+
+struct BoundUpsertAssignmentRef {
+  std::size_t clause_index = 0;
+  std::size_t assignment_index = 0;
+};
+
 class BoundInsert final {
  public:
   BoundInsert(const BoundInsert&) = delete;
@@ -135,6 +156,7 @@ class BoundInsert final {
   [[nodiscard]] CatalogVersion required_catalog_version() const noexcept;
   [[nodiscard]] std::uint64_t registration_generation() const noexcept;
   [[nodiscard]] const BoundMutationTarget& target() const noexcept;
+  [[nodiscard]] std::span<const BoundSourceColumn> source_columns() const noexcept;
   [[nodiscard]] std::span<const BoundParameter> parameters() const noexcept;
   [[nodiscard]] std::span<const BoundCollation> collations() const noexcept;
   [[nodiscard]] std::span<const BoundScalarFunction> functions() const noexcept;
@@ -147,6 +169,12 @@ class BoundInsert final {
   [[nodiscard]] std::span<const BoundInsertTargetField> target_fields() const noexcept;
   [[nodiscard]] bool default_values() const noexcept;
   [[nodiscard]] bool explicit_columns() const noexcept;
+  [[nodiscard]] std::span<const BoundUpsertClause> upserts() const noexcept;
+  [[nodiscard]] std::optional<BoundSourceId> target_source_id() const noexcept;
+  [[nodiscard]] std::size_t target_source_column_begin() const noexcept;
+  [[nodiscard]] std::optional<BoundSourceId> excluded_source_id() const noexcept;
+  [[nodiscard]] std::size_t excluded_source_column_begin() const noexcept;
+  void IgnoreUpsertAssignment(BoundUpsertAssignmentRef ref) noexcept;
 
  private:
   friend class binder_detail::StatementBinder;

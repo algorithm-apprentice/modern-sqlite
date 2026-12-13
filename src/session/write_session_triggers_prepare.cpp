@@ -150,7 +150,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       const CatalogTable& table = ctx_.catalog->table(*table_id);
       const bool has_upsert_or_ret =
           !ins->upserts.empty() || !ins->returning.empty() || ins->alias.has_value();
-      if (table.without_rowid || has_upsert_or_ret || table.database_index == kMainDatabaseIndex) {
+      if (table.without_rowid || has_upsert_or_ret || table.database_index == kMainDatabaseIndex ||
+          table.database_index == kTempDatabaseIndex || ctx_.foreign_keys) {
         const std::optional<SchemaScope> scope = TableTriggerScope(table);
         const bool has_fk =
             ctx_.foreign_keys && TableHasForeignKeyInvolvement(*ctx_.catalog, table);
@@ -243,7 +244,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       const bool has_complex_upd = !upd->from.empty() || UpdateHasMultiColumnSubquery(tree, *upd);
       const bool has_ret = !upd->returning.empty();
       if (table.without_rowid || has_complex_upd || has_ret ||
-          table.database_index == kMainDatabaseIndex) {
+          table.database_index == kMainDatabaseIndex ||
+          table.database_index == kTempDatabaseIndex || ctx_.foreign_keys) {
         const std::optional<SchemaScope> scope = TableTriggerScope(table);
         if (table.rowid_alias.has_value()) {
           const std::size_t orig_n = updated_cols.size();
@@ -329,7 +331,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     if (table_id.has_value()) {
       const CatalogTable& table = ctx_.catalog->table(*table_id);
       const bool has_ret = !del->returning.empty();
-      if (table.without_rowid || has_ret || table.database_index == kMainDatabaseIndex) {
+      if (table.without_rowid || has_ret || table.database_index == kMainDatabaseIndex ||
+          table.database_index == kTempDatabaseIndex || ctx_.foreign_keys) {
         const std::optional<SchemaScope> scope = TableTriggerScope(table);
         const bool has_fk =
             ctx_.foreign_keys && TableHasForeignKeyInvolvement(*ctx_.catalog, table);

@@ -240,6 +240,7 @@ struct SourceState {
   bool subquery = false;
   bool virtual_table = false;
   bool virtual_without_rowid = false;
+  bool upsert_excluded = false;
   std::size_t source_column_begin = 0;
   std::size_t source_column_count = 0;
   std::vector<std::string> column_qualifiers{};
@@ -829,6 +830,11 @@ struct BoundInsert::Impl final {
   std::vector<BoundInsertTargetField> target_fields;
   bool default_values = false;
   bool explicit_columns = false;
+  std::vector<BoundUpsertClause> upserts;
+  std::optional<BoundSourceId> target_source_id;
+  std::size_t target_source_column_begin = 0;
+  std::optional<BoundSourceId> excluded_source_id;
+  std::size_t excluded_source_column_begin = 0;
 };
 
 struct BoundUpdate::Impl final {

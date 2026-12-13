@@ -1330,6 +1330,43 @@ LoweringResult<void> PlanLowerer::EmitColumnValue(const BoundColumnExpression& c
       });
     }
   }
+  if (bound_insert_ != nullptr && !bound_insert_->upserts().empty()) {
+    const BoundMutationTarget& target = bound_insert_->target();
+    const std::size_t col_count = target.columns.size();
+    const std::size_t target_begin = bound_insert_->target_source_column_begin();
+    if (bound_insert_->target_source_id().has_value() && column.column.value() >= target_begin &&
+        column.column.value() < target_begin + col_count) {
+      if (!upsert_target_row_first_.has_value() || !mutation_conflict_rowid_register_.has_value()) {
+        return std::unexpected(InternalFailure("UPSERT target row registers are unavailable"));
+      }
+      const std::size_t col_index = column.column.value() - target_begin;
+      if (target.rowid_alias.has_value() && target.rowid_alias->value == col_index) {
+        return Append(
+            CopyInstruction{.input = *mutation_conflict_rowid_register_, .output = destination});
+      }
+      return Append(CopyInstruction{
+          .input =
+              RegisterId{upsert_target_row_first_->value() + static_cast<std::uint32_t>(col_index)},
+          .output = destination,
+      });
+    }
+    const std::size_t excl_begin = bound_insert_->excluded_source_column_begin();
+    if (bound_insert_->excluded_source_id().has_value() && column.column.value() >= excl_begin &&
+        column.column.value() < excl_begin + col_count) {
+      if (!insert_values_first_.has_value() || !insert_rowid_register_.has_value()) {
+        return std::unexpected(InternalFailure("UPSERT excluded row registers are unavailable"));
+      }
+      const std::size_t col_index = column.column.value() - excl_begin;
+      if (target.rowid_alias.has_value() && target.rowid_alias->value == col_index) {
+        return Append(CopyInstruction{.input = *insert_rowid_register_, .output = destination});
+      }
+      return Append(CopyInstruction{
+          .input =
+              RegisterId{insert_values_first_->value() + static_cast<std::uint32_t>(col_index)},
+          .output = destination,
+      });
+    }
+  }
   if (bound_select_ != nullptr) {
     const BoundExpression expression{.payload = column};
     const auto identity = BoundSourceLeafIdentityOf(expression, bound_select_->source_columns());
@@ -1430,6 +1467,23 @@ LoweringResult<void> PlanLowerer::EmitRowIdValue(const BoundRowIdExpression& row
         .input = check_register_binding_->rowid_register,
         .output = destination,
     });
+  }
+  if (bound_insert_ != nullptr && !bound_insert_->upserts().empty()) {
+    if (bound_insert_->excluded_source_id().has_value() &&
+        rowid.source == *bound_insert_->excluded_source_id()) {
+      if (!insert_rowid_register_.has_value()) {
+        return std::unexpected(InternalFailure("UPSERT excluded rowid register is unavailable"));
+      }
+      return Append(CopyInstruction{.input = *insert_rowid_register_, .output = destination});
+    }
+    if (bound_insert_->target_source_id().has_value() &&
+        rowid.source == *bound_insert_->target_source_id()) {
+      if (!mutation_conflict_rowid_register_.has_value()) {
+        return std::unexpected(InternalFailure("UPSERT target rowid register is unavailable"));
+      }
+      return Append(
+          CopyInstruction{.input = *mutation_conflict_rowid_register_, .output = destination});
+    }
   }
   auto owner = SourceFrame(BoundSourceLeafIdentity{.source = rowid.source});
   if (!owner.has_value()) {

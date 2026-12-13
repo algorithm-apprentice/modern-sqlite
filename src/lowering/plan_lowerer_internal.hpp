@@ -905,6 +905,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> AddMutationReadCursorDescriptor(
       const BoundMutationTarget& target, const CatalogSnapshot& catalog);
 
+  [[nodiscard]] LoweringResult<void> AddUpsertReadCursorDescriptor(
+      const BoundMutationTarget& target, const CatalogSnapshot& catalog);
+
   [[nodiscard]] LoweringResult<void> AddMutationWriteCursorDescriptor(
       const BoundMutationTarget& target, std::vector<std::optional<ConstantId>>* default_constants);
 
@@ -929,6 +932,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] static std::optional<std::uint32_t> TargetColumnIndex(
       const BoundMutationTarget& target, ColumnId column) noexcept;
+
+  [[nodiscard]] static LoweringResult<bool> UpdateAssignmentsAffectIndex(
+      const BoundMutationTarget& target, std::span<const BoundUpdateAssignment> assignments,
+      const BoundIndexMaintenance& index);
 
   [[nodiscard]] static LoweringResult<bool> UpdateAffectsIndex(const BoundUpdate& update,
                                                                const BoundIndexMaintenance& index);
@@ -1571,6 +1578,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
                                                 ConflictAction statement_conflict,
                                                 bool is_update) const noexcept;
 
+  [[nodiscard]] std::span<const BoundUpdateAssignment> ActiveUpdateAssignments() const noexcept;
+
+  [[nodiscard]] bool ActiveUpdateChangesRowId() const noexcept;
+
   [[nodiscard]] bool IsUpdateColumnEffective(ColumnId column) const noexcept;
 
   [[nodiscard]] static bool TargetNeedsDynamicConflictDelete(
@@ -1624,6 +1635,16 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       const BoundMutationTarget& target, ConflictAction statement_conflict, RegisterId values_first,
       RegisterId new_rowid_register, std::optional<RegisterId> ignored_rowid_register,
       bool is_update, std::optional<Label>& skip_row);
+
+  struct UpsertHandlerLabels {
+    Label entry;
+    Label skip_row;
+    bool insert_preapply_affinity = false;
+  };
+
+  [[nodiscard]] LoweringResult<void> EmitUpsertDoUpdateHandler(const BoundMutationTarget& target,
+                                                               const BoundUpsertClause& clause,
+                                                               UpsertHandlerLabels labels);
 
   [[nodiscard]] LoweringResult<void> EmitLoadInsertDefaults(const BoundMutationTarget& target);
 
@@ -2036,6 +2057,11 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::optional<ConflictDeleteId> conflict_delete_id_;
   std::optional<CursorId> conflict_read_cursor_;
   std::optional<RegisterId> conflict_row_first_;
+  const BoundUpsertClause* active_upsert_clause_ = nullptr;
+  std::optional<CursorId> upsert_read_cursor_;
+  std::optional<RegisterId> upsert_target_row_first_;
+  std::optional<RegisterId> upsert_new_values_first_;
+  std::optional<RegisterId> upsert_new_rowid_register_;
   std::optional<WriteCursorId> sequence_write_cursor_;
   std::optional<ConstantId> autoinc_table_name_constant_;
   std::optional<RegisterId> autoinc_state_first_;

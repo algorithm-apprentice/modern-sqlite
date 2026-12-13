@@ -95,13 +95,16 @@ bool PlanLowerer::NeedsExplicitNotNullChecks(const BoundMutationTarget& target,
   if (!has_active_not_null) {
     return false;
   }
+  if (!is_update && bound_insert_ != nullptr && !bound_insert_->upserts().empty()) {
+    return true;
+  }
   if (target.has_virtual_columns || !target.generated_columns.empty() ||
       !target.check_constraints.empty()) {
     return true;
   }
   // If any uniqueness check has a non-ABORT conflict action (e.g. IGNORE/ROLLBACK/FAIL/REPLACE),
   // NOT NULL must run explicitly before uniqueness checks so NOT NULL precedence matches SQLite.
-  const bool check_rowid = !is_update || bound_update_->changes_rowid();
+  const bool check_rowid = !is_update || ActiveUpdateChangesRowId();
   if (check_rowid &&
       EffectiveConflictAction(statement_conflict, target.rowid_primary_key_conflict) !=
           ConflictAction::Abort) {
@@ -120,11 +123,23 @@ bool PlanLowerer::NeedsExplicitNotNullChecks(const BoundMutationTarget& target,
   return false;
 }
 
-bool PlanLowerer::IsUpdateColumnEffective(ColumnId column) const noexcept {
-  if (bound_update_ == nullptr) {
-    return false;
+std::span<const BoundUpdateAssignment> PlanLowerer::ActiveUpdateAssignments() const noexcept {
+  if (active_upsert_clause_ != nullptr) {
+    return active_upsert_clause_->assignments;
   }
-  return std::ranges::any_of(bound_update_->assignments(),
+  return bound_update_ != nullptr ? bound_update_->assignments()
+                                  : std::span<const BoundUpdateAssignment>{};
+}
+
+bool PlanLowerer::ActiveUpdateChangesRowId() const noexcept {
+  if (active_upsert_clause_ != nullptr) {
+    return active_upsert_clause_->changes_rowid;
+  }
+  return bound_update_ != nullptr && bound_update_->changes_rowid();
+}
+
+bool PlanLowerer::IsUpdateColumnEffective(ColumnId column) const noexcept {
+  return std::ranges::any_of(ActiveUpdateAssignments(),
                              [column](const BoundUpdateAssignment& assignment) {
                                return assignment.effective && assignment.target.column == column;
                              });
@@ -621,7 +636,7 @@ LoweringResult<void> PlanLowerer::EmitCheckConstraints(const BoundMutationTarget
   };
   for (const BoundCheckConstraint& check : target.check_constraints) {
     if (is_update) {
-      bool references_updated = check.references_rowid && bound_update_->changes_rowid();
+      bool references_updated = check.references_rowid && ActiveUpdateChangesRowId();
       if (!references_updated) {
         for (std::size_t col_idx = 0; col_idx < check.references_column.size(); ++col_idx) {
           if (check.references_column[col_idx] &&
@@ -832,7 +847,7 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
     std::optional<Label>& skip_row) {
   const ConflictAction rowid_action =
       EffectiveConflictAction(statement_conflict, target.rowid_primary_key_conflict);
-  const bool check_rowid = !is_update || bound_update_->changes_rowid();
+  const bool check_rowid = !is_update || ActiveUpdateChangesRowId();
 
   const auto emit_rowid = [&](bool replace_phase) -> LoweringResult<void> {
     if (!check_rowid || (rowid_action == ConflictAction::Replace) != replace_phase) {
@@ -1075,9 +1090,283 @@ LoweringResult<void> PlanLowerer::EmitInsertValuesInputs(const BoundMutationTarg
   });
 }
 
+LoweringResult<void> PlanLowerer::EmitUpsertDoUpdateHandler(const BoundMutationTarget& target,
+                                                            const BoundUpsertClause& clause,
+                                                            UpsertHandlerLabels labels) {
+  const Label entry_label = labels.entry;
+  const Label skip_row = labels.skip_row;
+  if (!upsert_read_cursor_.has_value() || !upsert_target_row_first_.has_value() ||
+      !upsert_new_values_first_.has_value() || !upsert_new_rowid_register_.has_value() ||
+      !mutation_conflict_rowid_register_.has_value() || !insert_record_register_.has_value() ||
+      !write_cursor_.has_value()) {
+    return std::unexpected(InternalFailure("UPSERT DO UPDATE lowering resources are incomplete"));
+  }
+  const ScopedRestore restore_clause{
+      .slot = active_upsert_clause_,
+      .previous = std::exchange(active_upsert_clause_, &clause),
+  };
+
+  if (auto bound = BindLabel(entry_label); !bound.has_value()) {
+    return bound;
+  }
+  const CursorId read_cursor = *upsert_read_cursor_;
+  const RegisterId target_row_first = *upsert_target_row_first_;
+  const RegisterId conflict_rowid = *mutation_conflict_rowid_register_;
+  const RegisterId new_values_first = *upsert_new_values_first_;
+  const RegisterId new_rowid = *upsert_new_rowid_register_;
+
+  auto missing_label = CreateLabel();
+  if (!missing_label.has_value()) {
+    return std::unexpected(std::move(missing_label.error()));
+  }
+  if (auto opened = Append(OpenReadCursorInstruction{.cursor = read_cursor}); !opened.has_value()) {
+    return opened;
+  }
+  auto sought =
+      ConvertProgramResult(AssumeValue(builder_).EmitSeekRowId(
+                               read_cursor, conflict_rowid, *missing_label, RowIdSeekMode::Equal),
+                           "unable to emit UPSERT conflict row seek");
+  if (!sought.has_value()) {
+    return std::unexpected(std::move(sought.error()));
+  }
+  for (std::size_t col_idx = 0U; col_idx < target.columns.size(); ++col_idx) {
+    const RegisterId col_reg{target_row_first.value() + static_cast<std::uint32_t>(col_idx)};
+    if (auto read = Append(ReadFieldInstruction{
+            .cursor = read_cursor,
+            .field = CursorFieldId{static_cast<std::uint32_t>(col_idx)},
+            .output = col_reg,
+            .missing_value_affinity = target.columns[col_idx].affinity,
+        });
+        !read.has_value()) {
+      return read;
+    }
+    if (target.columns[col_idx].generated_kind != GeneratedColumnKind::Virtual &&
+        target.columns[col_idx].affinity == TypeAffinity::Real) {
+      if (auto real = Append(RealAffinityInstruction{.input = col_reg, .output = col_reg});
+          !real.has_value()) {
+        return real;
+      }
+    }
+  }
+  if (target.has_virtual_columns && !target.generated_columns.empty()) {
+    if (auto gen = EmitGeneratedColumns(target, target_row_first, conflict_rowid, true);
+        !gen.has_value()) {
+      return gen;
+    }
+  }
+  if (auto closed = Append(CloseCursorInstruction{.cursor = read_cursor}); !closed.has_value()) {
+    return closed;
+  }
+  if (!labels.insert_preapply_affinity && insert_values_first_.has_value()) {
+    for (std::size_t col_idx = 0U; col_idx < target.columns.size(); ++col_idx) {
+      const BoundMutationColumn& col = target.columns[col_idx];
+      if (col.rowid_alias || col.generated_kind == GeneratedColumnKind::Virtual ||
+          col.affinity != TypeAffinity::Real) {
+        continue;
+      }
+      const RegisterId excl_reg{insert_values_first_->value() +
+                                static_cast<std::uint32_t>(col_idx)};
+      if (auto real = Append(RealAffinityInstruction{.input = excl_reg, .output = excl_reg});
+          !real.has_value()) {
+        return real;
+      }
+    }
+  }
+  if (clause.where.has_value()) {
+    if (auto pred = EmitPredicate(*clause.where, skip_row); !pred.has_value()) {
+      return pred;
+    }
+  }
+
+  const std::span<const BoundUpdateAssignment> assignments = clause.assignments;
+  const auto rowid_expr = EffectiveMutationExpression(
+      assignments, BoundMutationField{.column = target.rowid_alias, .rowid = true});
+  if (rowid_expr.has_value()) {
+    if (auto emitted = EmitExpression(*rowid_expr, new_rowid); !emitted.has_value()) {
+      return emitted;
+    }
+    if (auto integer = Append(MustBeIntegerInstruction{.input = new_rowid, .output = new_rowid});
+        !integer.has_value()) {
+      return integer;
+    }
+  } else {
+    if (auto copied = Append(CopyInstruction{.input = conflict_rowid, .output = new_rowid});
+        !copied.has_value()) {
+      return copied;
+    }
+  }
+  for (std::size_t col_idx = 0U; col_idx < target.columns.size(); ++col_idx) {
+    const BoundMutationColumn& column = target.columns[col_idx];
+    const RegisterId dest{new_values_first.value() + static_cast<std::uint32_t>(col_idx)};
+    if (column.generated_kind != GeneratedColumnKind::None) {
+      auto null_const = EnsureNullConstant();
+      if (!null_const.has_value()) {
+        return std::unexpected(std::move(null_const.error()));
+      }
+      if (auto loaded = Append(LoadConstantInstruction{.constant = *null_const, .output = dest});
+          !loaded.has_value()) {
+        return loaded;
+      }
+      continue;
+    }
+    const auto assignment =
+        column.rowid_alias
+            ? std::nullopt
+            : EffectiveMutationExpression(assignments, BoundMutationField{.column = column.column});
+    if (assignment.has_value()) {
+      if (auto emitted = EmitExpression(*assignment, dest); !emitted.has_value()) {
+        return emitted;
+      }
+    } else {
+      const RegisterId src{target_row_first.value() + static_cast<std::uint32_t>(col_idx)};
+      if (auto copied = Append(CopyInstruction{.input = src, .output = dest});
+          !copied.has_value()) {
+        return copied;
+      }
+    }
+  }
+
+  // Compute which indexes are affected by this DO UPDATE clause and scope updated_by_statement.
+  std::vector<bool> saved_updated;
+  saved_updated.reserve(index_write_cursors_.size());
+  bool any_affected_index = false;
+  for (MutationIndexCursor& index_cursor : index_write_cursors_) {
+    saved_updated.push_back(index_cursor.updated_by_statement);
+    auto affected = UpdateAssignmentsAffectIndex(target, assignments,
+                                                 target.indexes[index_cursor.target_index]);
+    if (!affected.has_value()) {
+      for (std::size_t k = 0U; k < saved_updated.size(); ++k) {
+        index_write_cursors_[k].updated_by_statement = saved_updated[k];
+      }
+      return std::unexpected(std::move(affected.error()));
+    }
+    index_cursor.updated_by_statement = *affected;
+    any_affected_index = any_affected_index || *affected;
+  }
+  struct RestoreIndexUpdatedFlags {
+    std::vector<MutationIndexCursor>& cursors;
+    std::vector<bool> saved;
+    ~RestoreIndexUpdatedFlags() {
+      for (std::size_t i = 0U; i < saved.size() && i < cursors.size(); ++i) {
+        cursors[i].updated_by_statement = saved[i];
+      }
+    }
+  };
+  const RestoreIndexUpdatedFlags restore_indexes{
+      .cursors = index_write_cursors_,
+      .saved = std::move(saved_updated),
+  };
+
+  // SQLite enforces ABORT for all constraints inside UPSERT DO UPDATE.
+  std::optional<Label> skip_slot = skip_row;
+  if (auto nn = EmitNotNullChecks(target, ConflictAction::Abort, new_values_first, true, skip_slot,
+                                  false);
+      !nn.has_value()) {
+    return nn;
+  }
+  const bool has_generated = !target.generated_columns.empty();
+  const bool preapply_affinity =
+      target.strict || has_generated || any_affected_index || !target.check_constraints.empty();
+  const TableRecordAffinityMode affinity_mode = preapply_affinity
+                                                    ? TableRecordAffinityMode::AffinityPreapplied
+                                                    : TableRecordAffinityMode::ApplyColumnAffinity;
+  if (preapply_affinity) {
+    if (auto applied = EmitMutationValueAffinity(target, new_values_first, has_generated);
+        !applied.has_value()) {
+      return applied;
+    }
+  }
+  if (auto strict = EmitStrictTypeChecks(target, new_values_first, has_generated);
+      !strict.has_value()) {
+    return strict;
+  }
+  if (has_generated) {
+    if (auto gen = EmitGeneratedColumns(target, new_values_first, new_rowid, false);
+        !gen.has_value()) {
+      return gen;
+    }
+    if (auto gen_nn = EmitNotNullChecks(target, ConflictAction::Abort, new_values_first, true,
+                                        skip_slot, true);
+        !gen_nn.has_value()) {
+      return gen_nn;
+    }
+  }
+  if (auto checks = EmitCheckConstraints(target, ConflictAction::Abort, new_values_first, new_rowid,
+                                         true, skip_slot);
+      !checks.has_value()) {
+    return checks;
+  }
+  if (auto unique = EmitUniquenessChecks(target, ConflictAction::Abort, new_values_first, new_rowid,
+                                         conflict_rowid, true, skip_slot);
+      !unique.has_value()) {
+    return unique;
+  }
+  if (auto built = Append(BuildTableRecordInstruction{
+          .cursor = *write_cursor_,
+          .first_value = new_values_first,
+          .value_count = static_cast<std::uint32_t>(target.columns.size()),
+          .output = *insert_record_register_,
+          .affinity_mode = affinity_mode,
+      });
+      !built.has_value()) {
+    return built;
+  }
+  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+    if (!index_cursor.updated_by_statement) {
+      continue;
+    }
+    const BoundIndexMaintenance& maintenance = target.indexes[index_cursor.target_index];
+    if (auto mutated = EmitGuardedIndexMutation(target, maintenance, index_cursor.cursor,
+                                                MutationIndexValueRegisters{
+                                                    .first_values = target_row_first,
+                                                    .rowid = conflict_rowid,
+                                                },
+                                                false);
+        !mutated.has_value()) {
+      return mutated;
+    }
+  }
+  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+    if (!index_cursor.updated_by_statement) {
+      continue;
+    }
+    const BoundIndexMaintenance& maintenance = target.indexes[index_cursor.target_index];
+    if (auto mutated = EmitGuardedIndexMutation(target, maintenance, index_cursor.cursor,
+                                                MutationIndexValueRegisters{
+                                                    .first_values = new_values_first,
+                                                    .rowid = new_rowid,
+                                                },
+                                                true);
+        !mutated.has_value()) {
+      return mutated;
+    }
+  }
+  if (auto updated = Append(UpdateTableInstruction{
+          .cursor = *write_cursor_,
+          .old_rowid = conflict_rowid,
+          .new_rowid = new_rowid,
+          .record = *insert_record_register_,
+      });
+      !updated.has_value()) {
+    return updated;
+  }
+  if (auto jumped = EmitJump(skip_row); !jumped.has_value()) {
+    return jumped;
+  }
+  if (auto bound = BindLabel(*missing_label); !bound.has_value()) {
+    return bound;
+  }
+  if (auto closed = Append(CloseCursorInstruction{.cursor = read_cursor}); !closed.has_value()) {
+    return closed;
+  }
+  return EmitJump(skip_row);
+}
+
 LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) {
   const BoundMutationTarget& target = bound_insert_->target();
   const ConflictAction conflict = bound_insert_->conflict_action();
+  const auto upserts = bound_insert_->upserts();
+  const bool has_upserts = !upserts.empty();
   if (auto resolved = Append(ResolveInsertRowIdInstruction{
           .cursor = AssumeValue(write_cursor_),
           .input = AssumeValue(insert_rowid_register_),
@@ -1143,12 +1432,349 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
       !checks.has_value()) {
     return checks;
   }
-  if (auto unique =
-          EmitUniquenessChecks(target, conflict, AssumeValue(insert_values_first_),
-                               AssumeValue(insert_rowid_register_), std::nullopt, false, skip_row);
-      !unique.has_value()) {
-    return unique;
+
+  std::vector<std::optional<Label>> upsert_clause_labels;
+  bool any_do_update_emitted = false;
+  if (!has_upserts) {
+    if (auto unique = EmitUniquenessChecks(target, conflict, AssumeValue(insert_values_first_),
+                                           AssumeValue(insert_rowid_register_), std::nullopt, false,
+                                           skip_row);
+        !unique.has_value()) {
+      return unique;
+    }
+  } else {
+    auto ensured_skip = EnsureSkipRowLabel(skip_row);
+    if (!ensured_skip.has_value()) {
+      return std::unexpected(std::move(ensured_skip.error()));
+    }
+    const Label skip_label = *ensured_skip;
+    if (!mutation_conflict_rowid_register_.has_value()) {
+      return std::unexpected(InternalFailure("UPSERT conflict rowid register is missing"));
+    }
+    const RegisterId conflict_rowid_reg = *mutation_conflict_rowid_register_;
+    upsert_clause_labels.resize(upserts.size());
+    std::optional<std::size_t> catch_all_clause;
+    for (std::size_t ci = 0U; ci < upserts.size(); ++ci) {
+      if (upserts[ci].target_kind == BoundUpsertTargetKind::CatchAll) {
+        catch_all_clause = ci;
+        break;
+      }
+    }
+    const auto ensure_clause_label = [&](std::size_t ci) -> LoweringResult<Label> {
+      if (!upsert_clause_labels[ci].has_value()) {
+        auto lbl = CreateLabel();
+        if (!lbl.has_value()) {
+          return std::unexpected(std::move(lbl.error()));
+        }
+        upsert_clause_labels[ci] = *lbl;
+        any_do_update_emitted = true;
+      }
+      return *upsert_clause_labels[ci];
+    };
+    const auto emit_upsert_hit = [&](std::size_t ci, bool is_rowid) -> LoweringResult<void> {
+      if (!upserts[ci].is_do_update) {
+        return EmitJump(skip_label);
+      }
+      if (is_rowid) {
+        if (auto copied = Append(CopyInstruction{
+                .input = AssumeValue(insert_rowid_register_),
+                .output = conflict_rowid_reg,
+            });
+            !copied.has_value()) {
+          return copied;
+        }
+      }
+      auto handler = ensure_clause_label(ci);
+      if (!handler.has_value()) {
+        return std::unexpected(std::move(handler.error()));
+      }
+      return EmitJump(*handler);
+    };
+
+    const bool rowid_supplied =
+        std::ranges::any_of(
+            bound_insert_->values(),
+            [](const BoundInsertValue& v) noexcept { return v.effective && v.target.rowid; }) ||
+        std::ranges::any_of(
+            bound_insert_->target_fields(),
+            [](const BoundInsertTargetField& f) noexcept { return f.effective && f.target.rowid; });
+    bool rowid_checked = !rowid_supplied;
+    std::vector<bool> index_checked(target.indexes.size(), false);
+
+    const auto find_index_cursor = [&](std::size_t target_idx) -> const MutationIndexCursor* {
+      for (const MutationIndexCursor& ic : index_write_cursors_) {
+        if (ic.target_index == target_idx) {
+          return &ic;
+        }
+      }
+      return nullptr;
+    };
+
+    const auto emit_probe_rowid_for_clause = [&](std::size_t ci) -> LoweringResult<void> {
+      auto ok = CreateLabel();
+      if (!ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+      auto checked = ConvertProgramResult(
+          AssumeValue(builder_).EmitCheckRowIdExists(
+              AssumeValue(write_cursor_), AssumeValue(insert_rowid_register_), std::nullopt, *ok),
+          "unable to emit UPSERT rowid conflict probe");
+      if (!checked.has_value()) {
+        return std::unexpected(std::move(checked.error()));
+      }
+      if (auto hit = emit_upsert_hit(ci, true); !hit.has_value()) {
+        return hit;
+      }
+      return BindLabel(*ok);
+    };
+
+    const auto emit_probe_index_for_clause = [&](std::size_t idx_pos,
+                                                 std::size_t ci) -> LoweringResult<void> {
+      const MutationIndexCursor* ic = find_index_cursor(idx_pos);
+      if (ic == nullptr || idx_pos >= target.indexes.size()) {
+        return std::unexpected(InternalFailure("UPSERT index cursor metadata is incomplete"));
+      }
+      const BoundIndexMaintenance& maintenance = target.indexes[idx_pos];
+      std::optional<Label> skip_index;
+      if (maintenance.partial_predicate.has_value()) {
+        auto lbl = CreateLabel();
+        if (!lbl.has_value()) {
+          return std::unexpected(std::move(lbl.error()));
+        }
+        skip_index = *lbl;
+        if (auto guard = EmitPartialIndexGuard(target, *maintenance.partial_predicate,
+                                               AssumeValue(insert_values_first_),
+                                               AssumeValue(insert_rowid_register_), *skip_index);
+            !guard.has_value()) {
+          return guard;
+        }
+      }
+      auto key = EmitMutationIndexKey(target, maintenance,
+                                      MutationIndexValueRegisters{
+                                          .first_values = AssumeValue(insert_values_first_),
+                                          .rowid = AssumeValue(insert_rowid_register_),
+                                      });
+      if (!key.has_value()) {
+        return std::unexpected(std::move(key.error()));
+      }
+      auto ok = CreateLabel();
+      if (!ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+      auto found = ConvertProgramResult(AssumeValue(builder_).EmitFindUniqueIndexConflict(
+                                            ic->cursor, AssumeValue(mutation_index_key_first_),
+                                            std::nullopt, conflict_rowid_reg, *ok),
+                                        "unable to emit UPSERT unique index conflict probe");
+      if (!found.has_value()) {
+        return std::unexpected(std::move(found.error()));
+      }
+      if (auto hit = emit_upsert_hit(ci, false); !hit.has_value()) {
+        return hit;
+      }
+      if (auto bound = BindLabel(*ok); !bound.has_value()) {
+        return bound;
+      }
+      if (skip_index.has_value()) {
+        if (auto bound = BindLabel(*skip_index); !bound.has_value()) {
+          return bound;
+        }
+      }
+      return {};
+    };
+
+    // Phase 1: Probe explicitly targeted ON CONFLICT clauses in statement order.
+    for (std::size_t ci = 0U; ci < upserts.size(); ++ci) {
+      const BoundUpsertClause& clause = upserts[ci];
+      if (clause.target_kind == BoundUpsertTargetKind::CatchAll) {
+        break;
+      }
+      if (clause.target_kind == BoundUpsertTargetKind::RowId) {
+        if (rowid_checked) {
+          continue;
+        }
+        rowid_checked = true;
+        if (auto probed = emit_probe_rowid_for_clause(ci); !probed.has_value()) {
+          return probed;
+        }
+      } else if (clause.target_kind == BoundUpsertTargetKind::Index &&
+                 clause.target_index.has_value()) {
+        const std::size_t idx_pos = *clause.target_index;
+        if (idx_pos >= target.indexes.size() || index_checked[idx_pos]) {
+          continue;
+        }
+        index_checked[idx_pos] = true;
+        if (auto probed = emit_probe_index_for_clause(idx_pos, ci); !probed.has_value()) {
+          return probed;
+        }
+      }
+    }
+
+    // Phase 2: Probe any remaining untargeted constraints.
+    if (catch_all_clause.has_value()) {
+      if (!rowid_checked) {
+        rowid_checked = true;
+        if (auto probed = emit_probe_rowid_for_clause(*catch_all_clause); !probed.has_value()) {
+          return probed;
+        }
+      }
+      for (const MutationIndexCursor& ic : index_write_cursors_) {
+        const std::size_t idx_pos = ic.target_index;
+        if (idx_pos >= target.indexes.size() || !target.indexes[idx_pos].unique ||
+            index_checked[idx_pos]) {
+          continue;
+        }
+        index_checked[idx_pos] = true;
+        if (auto probed = emit_probe_index_for_clause(idx_pos, *catch_all_clause);
+            !probed.has_value()) {
+          return probed;
+        }
+      }
+    } else {
+      const ConflictAction rowid_action =
+          EffectiveConflictAction(conflict, target.rowid_primary_key_conflict);
+      const auto emit_untargeted_rowid = [&](bool replace_phase) -> LoweringResult<void> {
+        if (rowid_checked || (rowid_action == ConflictAction::Replace) != replace_phase) {
+          return {};
+        }
+        if (!replace_phase && rowid_action == ConflictAction::Abort) {
+          auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
+                                             "unable to mark untargeted rowid abort");
+          if (!marked.has_value()) {
+            return marked;
+          }
+          if (target.indexes.empty() && !target.autoincrement) {
+            return {};
+          }
+          return Append(CheckInsertRowIdInstruction{
+              .cursor = AssumeValue(write_cursor_),
+              .rowid = AssumeValue(insert_rowid_register_),
+          });
+        }
+        auto ok = CreateLabel();
+        if (!ok.has_value()) {
+          return std::unexpected(std::move(ok.error()));
+        }
+        auto checked = ConvertProgramResult(
+            AssumeValue(builder_).EmitCheckRowIdExists(
+                AssumeValue(write_cursor_), AssumeValue(insert_rowid_register_), std::nullopt, *ok),
+            "unable to emit untargeted rowid conflict check");
+        if (!checked.has_value()) {
+          return std::unexpected(std::move(checked.error()));
+        }
+        if (replace_phase) {
+          if (auto del = EmitConflictRowDelete(target, AssumeValue(insert_rowid_register_));
+              !del.has_value()) {
+            return del;
+          }
+        } else {
+          if (auto fail = EmitConstraintFailure(rowid_action, "UNIQUE constraint failed", skip_row);
+              !fail.has_value()) {
+            return fail;
+          }
+        }
+        return BindLabel(*ok);
+      };
+      const auto emit_untargeted_indexes = [&](bool replace_phase) -> LoweringResult<void> {
+        for (const MutationIndexCursor& ic : index_write_cursors_) {
+          const std::size_t idx_pos = ic.target_index;
+          if (idx_pos >= target.indexes.size() || !target.indexes[idx_pos].unique ||
+              index_checked[idx_pos]) {
+            continue;
+          }
+          const BoundIndexMaintenance& maintenance = target.indexes[idx_pos];
+          const ConflictAction idx_action =
+              EffectiveConflictAction(conflict, maintenance.conflict_action);
+          if ((idx_action == ConflictAction::Replace) != replace_phase) {
+            continue;
+          }
+          std::optional<Label> skip_index;
+          if (maintenance.partial_predicate.has_value()) {
+            auto lbl = CreateLabel();
+            if (!lbl.has_value()) {
+              return std::unexpected(std::move(lbl.error()));
+            }
+            skip_index = *lbl;
+            if (auto guard = EmitPartialIndexGuard(
+                    target, *maintenance.partial_predicate, AssumeValue(insert_values_first_),
+                    AssumeValue(insert_rowid_register_), *skip_index);
+                !guard.has_value()) {
+              return guard;
+            }
+          }
+          auto key = EmitMutationIndexKey(target, maintenance,
+                                          MutationIndexValueRegisters{
+                                              .first_values = AssumeValue(insert_values_first_),
+                                              .rowid = AssumeValue(insert_rowid_register_),
+                                          });
+          if (!key.has_value()) {
+            return std::unexpected(std::move(key.error()));
+          }
+          if (!replace_phase && idx_action == ConflictAction::Abort) {
+            auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
+                                               "unable to mark untargeted unique index abort");
+            if (!marked.has_value()) {
+              return marked;
+            }
+            if (auto checked = Append(CheckUniqueIndexInstruction{
+                    .cursor = ic.cursor,
+                    .first_key = AssumeValue(mutation_index_key_first_),
+                    .key_count = maintenance.key_term_count,
+                    .ignored_rowid = std::nullopt,
+                });
+                !checked.has_value()) {
+              return checked;
+            }
+          } else {
+            auto ok = CreateLabel();
+            if (!ok.has_value()) {
+              return std::unexpected(std::move(ok.error()));
+            }
+            auto found =
+                ConvertProgramResult(AssumeValue(builder_).EmitFindUniqueIndexConflict(
+                                         ic.cursor, AssumeValue(mutation_index_key_first_),
+                                         std::nullopt, conflict_rowid_reg, *ok),
+                                     "unable to emit untargeted unique index conflict check");
+            if (!found.has_value()) {
+              return std::unexpected(std::move(found.error()));
+            }
+            if (replace_phase) {
+              if (auto del = EmitConflictRowDelete(target, conflict_rowid_reg); !del.has_value()) {
+                return del;
+              }
+            } else {
+              if (auto fail =
+                      EmitConstraintFailure(idx_action, "UNIQUE constraint failed", skip_row);
+                  !fail.has_value()) {
+                return fail;
+              }
+            }
+            if (auto bound = BindLabel(*ok); !bound.has_value()) {
+              return bound;
+            }
+          }
+          if (skip_index.has_value()) {
+            if (auto bound = BindLabel(*skip_index); !bound.has_value()) {
+              return bound;
+            }
+          }
+        }
+        return {};
+      };
+      if (auto r = emit_untargeted_rowid(false); !r.has_value()) {
+        return r;
+      }
+      if (auto r = emit_untargeted_indexes(false); !r.has_value()) {
+        return r;
+      }
+      if (auto r = emit_untargeted_indexes(true); !r.has_value()) {
+        return r;
+      }
+      if (auto r = emit_untargeted_rowid(true); !r.has_value()) {
+        return r;
+      }
+    }
   }
+
   if (auto built = Append(BuildTableRecordInstruction{
           .cursor = AssumeValue(write_cursor_),
           .first_value = AssumeValue(insert_values_first_),
@@ -1181,11 +1807,36 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
       return mutated;
     }
   }
-  return Append(InsertTableInstruction{
-      .cursor = AssumeValue(write_cursor_),
-      .rowid = AssumeValue(insert_rowid_register_),
-      .record = AssumeValue(insert_record_register_),
-  });
+  if (auto inserted = Append(InsertTableInstruction{
+          .cursor = AssumeValue(write_cursor_),
+          .rowid = AssumeValue(insert_rowid_register_),
+          .record = AssumeValue(insert_record_register_),
+      });
+      !inserted.has_value()) {
+    return inserted;
+  }
+  if (any_do_update_emitted) {
+    const Label skip_label = AssumeValue(skip_row);
+    if (auto jumped = EmitJump(skip_label); !jumped.has_value()) {
+      return jumped;
+    }
+    for (std::size_t ci = 0U; ci < upsert_clause_labels.size(); ++ci) {
+      if (!upsert_clause_labels[ci].has_value()) {
+        continue;
+      }
+      if (auto emitted =
+              EmitUpsertDoUpdateHandler(target, upserts[ci],
+                                        UpsertHandlerLabels{
+                                            .entry = *upsert_clause_labels[ci],
+                                            .skip_row = skip_label,
+                                            .insert_preapply_affinity = preapply_affinity,
+                                        });
+          !emitted.has_value()) {
+        return emitted;
+      }
+    }
+  }
+  return {};
 }
 
 }  // namespace modern_sqlite::lowering_detail

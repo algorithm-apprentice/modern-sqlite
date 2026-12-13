@@ -78,6 +78,7 @@ PlanLowerer::PlanLowerer(const PhysicalMutationPlan& plan, ProgramLimits limits,
     parameters_ = bound_insert_->parameters();
     collations_ = bound_insert_->collations();
     functions_ = bound_insert_->functions();
+    source_columns_ = bound_insert_->source_columns();
     return;
   }
   bound_delete_ = std::get_if<BoundDelete>(&plan.logical_plan().bound_statement());

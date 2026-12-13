@@ -691,6 +691,9 @@ BindExpected<void> StatementBinder::ValidateRequiredResultDefinitions() {
 
 bool StatementBinder::QualifiedSourceMatches(
     const SourceState& source, const SourceQualification& qualification) const noexcept {
+  if (source.upsert_excluded) {
+    return !qualification.schema.has_value() && NamesEqual(qualification.name, "excluded");
+  }
   if (qualification.subquery_only && !source.subquery) {
     return false;
   }
@@ -924,7 +927,10 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceNam
   std::optional<BoundSourceColumnId> matched_column;
   std::optional<BoundExpressionId> matched_value;
   const auto matches = [&](const SourceState& source) {
-    return !qualification.has_value() || QualifiedSourceMatches(source, *qualification);
+    if (!qualification.has_value()) {
+      return !source.upsert_excluded;
+    }
+    return QualifiedSourceMatches(source, *qualification);
   };
   const auto ambiguous = [&]() {
     std::string resolved_name;
@@ -1004,7 +1010,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindColumn(BoundSourceColumnId 
       const ColumnId cid = *column.catalog_column;
       const BoundSourceId sid = column.source;
       const std::size_t col_begin = column.source_column_begin;
-      return BindVirtualColumn(id, tid, cid, sid, col_begin, true, span, flag_source);
+      const bool is_top_level_dml = active_query_ == BoundQueryId{0} &&
+                                    (std::holds_alternative<InsertStatement>(tree_.statement()) ||
+                                     std::holds_alternative<UpdateStatement>(tree_.statement()) ||
+                                     std::holds_alternative<DeleteStatement>(tree_.statement()));
+      return BindVirtualColumn(id, tid, cid, sid, col_begin, !is_top_level_dml, span, flag_source);
     }
   }
   const std::string_view collation_name =

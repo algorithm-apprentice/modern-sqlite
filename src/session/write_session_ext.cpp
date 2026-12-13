@@ -205,6 +205,10 @@ constexpr int kAuthSavepoint = 32;
     if (idx < source_by_id.size() && source_by_id[idx] != nullptr) {
       return resolve_table_source(*source_by_id[idx]);
     }
+    if (opts.extra_rowid_source.has_value() && sid == *opts.extra_rowid_source &&
+        !opts.extra_rowid_table.empty()) {
+      return std::make_pair(std::string{opts.extra_rowid_table}, std::string{opts.extra_rowid_db});
+    }
     return std::nullopt;
   };
 
@@ -372,12 +376,62 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
   if (auto* sel = std::get_if<BoundSelect>(&statement); sel != nullptr) {
     return AuthorizeSelect(authorizer, *sel, catalog, select_opts);
   }
-  if (const auto* ins = std::get_if<BoundInsert>(&statement); ins != nullptr) {
+  if (auto* ins = std::get_if<BoundInsert>(&statement); ins != nullptr) {
     const std::string tbl{ins->target().table_name};
     const std::string db = SchemaNameForDatabaseIndex(catalog, ins->target().database_index);
     auto top = check_action(kAuthInsert, tbl.c_str(), nullptr, db.c_str());
     if (!top.has_value() || *top == AuthorizationOutcome::IgnoreStatement) {
       return top;
+    }
+    const auto upserts = ins->upserts();
+    for (std::size_t ci = 0U; ci < upserts.size(); ++ci) {
+      const BoundUpsertClause& clause = upserts[ci];
+      for (const BoundMutationField& target_field : clause.conflict_target_fields) {
+        std::string col_name = "rowid";
+        if (const std::optional<ColumnId> target_col = target_field.column;
+            target_col.has_value()) {
+          for (const BoundMutationColumn& mc : ins->target().columns) {
+            if (mc.column == *target_col) {
+              col_name = std::string{mc.name};
+              break;
+            }
+          }
+        }
+        const int rc = CallAuthorizer(authorizer, kAuthRead, tbl.c_str(), col_name.c_str(),
+                                      db.c_str(), select_opts.trigger_or_view);
+        if (rc != kAuthOk && rc != kAuthIgnore) {
+          std::string msg = "access to ";
+          msg.append(tbl).push_back('.');
+          msg.append(col_name).append(" is prohibited");
+          return std::unexpected(ExtError(ErrorCode::Authorization, std::move(msg)));
+        }
+      }
+      if (!clause.is_do_update) {
+        continue;
+      }
+      for (std::size_t ai = 0U; ai < clause.assignments.size(); ++ai) {
+        const BoundUpdateAssignment& assign = clause.assignments[ai];
+        std::string col_name = "rowid";
+        if (const std::optional<ColumnId> target_col = assign.target.column;
+            target_col.has_value()) {
+          for (const BoundMutationColumn& mc : ins->target().columns) {
+            if (mc.column == *target_col) {
+              col_name = std::string{mc.name};
+              break;
+            }
+          }
+        }
+        auto rc = check_action(kAuthUpdate, tbl.c_str(), col_name.c_str(), db.c_str());
+        if (!rc.has_value()) {
+          return rc;
+        }
+        if (*rc == AuthorizationOutcome::IgnoreStatement) {
+          ins->IgnoreUpsertAssignment(BoundUpsertAssignmentRef{
+              .clause_index = ci,
+              .assignment_index = ai,
+          });
+        }
+      }
     }
     if (auto fn_ok =
             AuthorizeFunctions(authorizer, ins->functions(), {}, select_opts.trigger_or_view);
@@ -391,6 +445,9 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
           .skip_leading_projection_exprs = 0U,
           .skip_table_only_read_check = false,
           .trigger_or_view = select_opts.trigger_or_view,
+          .extra_rowid_source = ins->target_source_id(),
+          .extra_rowid_table = tbl,
+          .extra_rowid_db = db,
       };
       auto sub = AuthorizeSelect(authorizer, *mut_sel, catalog, sub_opts);
       if (!sub.has_value() || *sub == AuthorizationOutcome::IgnoreStatement) {
