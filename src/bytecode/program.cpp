@@ -107,10 +107,6 @@ using bytecode_detail::ReserveBuilderAppend;
 
 }  // namespace
 
-InstructionKind InstructionKindOf(const Instruction& instruction) noexcept {
-  return static_cast<InstructionKind>(instruction.index());
-}
-
 std::string_view InstructionKindName(InstructionKind kind) noexcept {
   switch (kind) {
     case InstructionKind::Halt:
@@ -531,7 +527,11 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(const ProgramInput& input
   }
 
   ProgramInput canonical = CloneProgramInput(input);
-  auto verified = VerifyProgramAnalysis(canonical, limits);
+  auto owned_bytes = ComputeOwnedBytes(canonical, limits, OwnedByteMeasure::RetainedCapacity);
+  if (!owned_bytes) {
+    return std::unexpected(owned_bytes.error());
+  }
+  auto verified = AnalyzeProgram(canonical, limits, *owned_bytes);
   if (!verified) {
     return std::unexpected(verified.error());
   }
@@ -547,9 +547,18 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   if (auto checked = CheckExecutionMetadata(input); !checked) {
     return std::unexpected(checked.error());
   }
-  if (auto owned_bytes = ComputeOwnedBytes(input, limits, OwnedByteMeasure::LogicalSize);
-      !owned_bytes) {
-    return std::unexpected(owned_bytes.error());
+  // RetainedCapacity >= LogicalSize for all vectors and strings; only Text/Blob constants can have
+  // LogicalSize > RetainedCapacity (inline 1-15B storage or borrowed views report 0 owned
+  // capacity).
+  auto owned_bytes = ComputeOwnedBytes(input, limits, OwnedByteMeasure::RetainedCapacity);
+  const bool check_logical =
+      !owned_bytes || std::ranges::any_of(input.constants, [](const SqlValue& value) noexcept {
+        return value.type() == SqlValueType::Text || value.type() == SqlValueType::Blob;
+      });
+  if (check_logical) {
+    if (auto logical = ComputeOwnedBytes(input, limits, OwnedByteMeasure::LogicalSize); !logical) {
+      return std::unexpected(logical.error());
+    }
   }
   if (auto checked = CheckTextAndMetadata(input); !checked) {
     return std::unexpected(checked.error());
@@ -560,14 +569,16 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   if (auto checked = CheckInstructions(input); !checked) {
     return std::unexpected(checked.error());
   }
+  if (!owned_bytes) {
+    return std::unexpected(owned_bytes.error());
+  }
 
-  ProgramInput canonical = std::move(input);
-  NormalizeRequiresDatabaseSnapshot(canonical);
-  auto verified = VerifyProgramAnalysis(canonical, limits);
+  NormalizeRequiresDatabaseSnapshot(input);
+  auto verified = AnalyzeProgram(input, limits, *owned_bytes);
   if (!verified) {
     return std::unexpected(verified.error());
   }
-  return BytecodeProgram(std::move(canonical), verified->metrics,
+  return BytecodeProgram(std::move(input), verified->metrics,
                          std::move(verified->relation_borrowers),
                          std::move(verified->coroutine_ownership));
 }
@@ -709,8 +720,9 @@ ProgramBuilder::ProgramBuilder(ProgramBuilder&& other) noexcept
     : owner_(std::exchange(other.owner_, 0)),
       limits_(other.limits_),
       owned_bytes_(std::exchange(other.owned_bytes_, 0)),
+      reserved_instruction_capacity_(std::exchange(other.reserved_instruction_capacity_, false)),
       input_(std::move(other.input_)),
-      pending_(std::move(other.pending_)),
+      label_patches_(std::move(other.label_patches_)),
       label_addresses_(std::move(other.label_addresses_)),
       subroutine_regions_(std::move(other.subroutine_regions_)),
       coroutine_regions_(std::move(other.coroutine_regions_)) {}
@@ -720,8 +732,9 @@ ProgramBuilder& ProgramBuilder::operator=(ProgramBuilder&& other) noexcept {
     owner_ = std::exchange(other.owner_, 0);
     limits_ = other.limits_;
     owned_bytes_ = std::exchange(other.owned_bytes_, 0);
+    reserved_instruction_capacity_ = std::exchange(other.reserved_instruction_capacity_, false);
     input_ = std::move(other.input_);
-    pending_ = std::move(other.pending_);
+    label_patches_ = std::move(other.label_patches_);
     label_addresses_ = std::move(other.label_addresses_);
     subroutine_regions_ = std::move(other.subroutine_regions_);
     coroutine_regions_ = std::move(other.coroutine_regions_);
@@ -1196,11 +1209,13 @@ ProgramResult<CoroutineId> ProgramBuilder::AddCoroutine(Label entry, Label last,
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitResumeCoroutine(
     CoroutineId coroutine, Label exhausted_target, std::optional<RegisterId> first_destination) {
-  if (auto checked = CheckLabel(exhausted_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingResumeCoroutine{
-      .coroutine = coroutine, .target = exhausted_target, .first_destination = first_destination});
+  return AppendPatched(
+      ResumeCoroutineInstruction{
+          .coroutine = coroutine,
+          .exhausted_target = InstructionAddress{0},
+          .first_destination = first_destination,
+      },
+      exhausted_target);
 }
 
 ProgramResult<void> ProgramBuilder::SetExecutionMetadata(
@@ -1242,10 +1257,11 @@ ProgramResult<void> ProgramBuilder::ReserveInstructionCapacity(std::size_t count
     return usable;
   }
   if (count > limits_.maximum_instructions || count > std::numeric_limits<std::uint32_t>::max() ||
-      count > pending_.max_size()) {
+      count > input_.instructions.max_size()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
-  pending_.reserve(count);
+  input_.instructions.reserve(count);
+  reserved_instruction_capacity_ = true;
   return {};
 }
 
@@ -1259,6 +1275,27 @@ ProgramResult<void> ProgramBuilder::ReserveLabelCapacity(std::size_t count) {
   }
   label_addresses_.reserve(count);
   return {};
+}
+
+void ProgramBuilder::HintEmissionCapacity(EmissionCapacityHint hint) {
+  if (!CheckUsable()) {
+    return;
+  }
+  const std::size_t max_by_bytes = limits_.maximum_owned_bytes / sizeof(Instruction);
+  const std::size_t insn_cap =
+      std::min({hint.instructions, limits_.maximum_instructions, max_by_bytes,
+                std::size_t{std::numeric_limits<std::uint32_t>::max()}});
+  if (insn_cap > input_.instructions.capacity()) {
+    input_.instructions.reserve(insn_cap);
+  }
+  const std::size_t label_cap = std::min({hint.labels, limits_.maximum_labels,
+                                          std::size_t{std::numeric_limits<std::uint32_t>::max()}});
+  if (label_cap > label_addresses_.capacity()) {
+    label_addresses_.reserve(label_cap);
+  }
+  if (label_cap > label_patches_.capacity()) {
+    label_patches_.reserve(label_cap);
+  }
 }
 
 ProgramResult<Label> ProgramBuilder::CreateLabel() {
@@ -1301,30 +1338,96 @@ ProgramResult<void> ProgramBuilder::BindLabel(Label label) {
   if (label_addresses_[label.index_] != kUnboundLabel) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::LabelAlreadyBound));
   }
-  label_addresses_[label.index_] = pending_.size();
+  label_addresses_[label.index_] = input_.instructions.size();
   return {};
 }
 
-ProgramResult<InstructionAddress> ProgramBuilder::AppendPending(PendingInstruction instruction) {
+ProgramResult<InstructionAddress> ProgramBuilder::AppendInstruction(Instruction instruction) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (pending_.size() >= limits_.maximum_instructions ||
-      pending_.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_.instructions.size() >= limits_.maximum_instructions ||
+      input_.instructions.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(sizeof(Instruction)); !reserved) {
     return std::unexpected(reserved.error());
   }
-  const auto address = InstructionAddress(static_cast<std::uint32_t>(pending_.size()));
+  const auto address = InstructionAddress(static_cast<std::uint32_t>(input_.instructions.size()));
   try {
-    ReserveBuilderAppend(pending_);
-    pending_.push_back(instruction);
+    ReserveBuilderAppend(input_.instructions);
+    input_.instructions.push_back(instruction);
   } catch (...) {
     owned_bytes_ -= sizeof(Instruction);
     throw;
   }
   return address;
+}
+
+ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched(Instruction instruction,
+                                                                Label target) {
+  if (auto checked = CheckLabel(target); !checked) {
+    return std::unexpected(checked.error());
+  }
+  ReserveBuilderAppend(label_patches_);
+  auto addr = AppendInstruction(instruction);
+  if (!addr) {
+    return addr;
+  }
+  label_patches_.push_back(LabelPatch{
+      .instruction_index = addr->value(),
+      .label_index = target.index_,
+      .slot = 0U,
+  });
+  return addr;
+}
+
+ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched2(Instruction instruction,
+                                                                 Label target0, Label target1) {
+  if (auto checked = CheckLabel(target0); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (auto checked = CheckLabel(target1); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (label_patches_.capacity() < label_patches_.size() + 2U) {
+    label_patches_.reserve(
+        std::max<std::size_t>(label_patches_.size() + 2U, label_patches_.capacity() * 2U));
+  }
+  auto addr = AppendInstruction(instruction);
+  if (!addr) {
+    return addr;
+  }
+  label_patches_.push_back(
+      LabelPatch{.instruction_index = addr->value(), .label_index = target0.index_, .slot = 0U});
+  label_patches_.push_back(
+      LabelPatch{.instruction_index = addr->value(), .label_index = target1.index_, .slot = 1U});
+  return addr;
+}
+
+ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched3(Instruction instruction,
+                                                                 Label target0, Label target1,
+                                                                 Label target2) {
+  for (const Label target : {target0, target1, target2}) {
+    if (auto checked = CheckLabel(target); !checked) {
+      return std::unexpected(checked.error());
+    }
+  }
+  if (label_patches_.capacity() < label_patches_.size() + 3U) {
+    label_patches_.reserve(
+        std::max<std::size_t>(label_patches_.size() + 3U, label_patches_.capacity() * 2U));
+  }
+  auto addr = AppendInstruction(instruction);
+  if (!addr) {
+    return addr;
+  }
+  label_patches_.push_back(
+      LabelPatch{.instruction_index = addr->value(), .label_index = target0.index_, .slot = 0U});
+  label_patches_.push_back(
+      LabelPatch{.instruction_index = addr->value(), .label_index = target1.index_, .slot = 1U});
+  label_patches_.push_back(
+      LabelPatch{.instruction_index = addr->value(), .label_index = target2.index_, .slot = 2U});
+  return addr;
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::Append(Instruction instruction) {
@@ -1373,168 +1476,142 @@ ProgramResult<InstructionAddress> ProgramBuilder::Append(Instruction instruction
     default:
       break;
   }
-  return AppendPending(PendingInstruction{instruction});
+  return AppendInstruction(instruction);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitRewind(CursorId cursor, Label empty_target) {
-  if (auto checked = CheckLabel(empty_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingRewind{.cursor = cursor, .target = empty_target});
+  return AppendPatched(RewindInstruction{.cursor = cursor, .empty_target = InstructionAddress{0}},
+                       empty_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitFilterVirtualCursor(
     CursorId cursor, std::int32_t idx_num, std::optional<SymbolId> idx_str,
     RegisterId first_argument, std::uint16_t argument_count, Label empty_target) {
-  if (auto checked = CheckLabel(empty_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingFilterVirtualCursor{
-      .cursor = cursor,
-      .idx_num = idx_num,
-      .idx_str = idx_str.value_or(SymbolId{0}),
-      .has_idx_str = idx_str.has_value(),
-      .first_argument = first_argument,
-      .argument_count = argument_count,
-      .target = empty_target,
-  });
+  return AppendPatched(
+      FilterVirtualCursorInstruction{
+          .cursor = cursor,
+          .idx_num = idx_num,
+          .idx_str = idx_str.value_or(SymbolId{0}),
+          .first_argument = first_argument,
+          .empty_target = InstructionAddress{0},
+          .argument_count = argument_count,
+          .has_idx_str = idx_str.has_value(),
+      },
+      empty_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitNext(CursorId cursor, Label next_target) {
-  if (auto checked = CheckLabel(next_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingNext{.cursor = cursor, .target = next_target});
+  return AppendPatched(NextInstruction{.cursor = cursor, .next_target = InstructionAddress{0}},
+                       next_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitLast(CursorId cursor, Label empty_target) {
-  if (auto checked = CheckLabel(empty_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingLast{.cursor = cursor, .target = empty_target});
+  return AppendPatched(LastInstruction{.cursor = cursor, .empty_target = InstructionAddress{0}},
+                       empty_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitPrevious(CursorId cursor,
                                                                Label previous_target) {
-  if (auto checked = CheckLabel(previous_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingPrevious{.cursor = cursor, .target = previous_target});
+  return AppendPatched(
+      PreviousInstruction{.cursor = cursor, .previous_target = InstructionAddress{0}},
+      previous_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitRewindRowIdList(RegisterId output,
                                                                       Label empty_target) {
-  if (auto checked = CheckLabel(empty_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingRewindRowIdList{.output = output, .target = empty_target});
+  return AppendPatched(
+      RewindRowIdListInstruction{.output = output, .empty_target = InstructionAddress{0}},
+      empty_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitNextRowIdList(RegisterId output,
                                                                     Label next_target) {
-  if (auto checked = CheckLabel(next_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingNextRowIdList{.output = output, .target = next_target});
+  return AppendPatched(
+      NextRowIdListInstruction{.output = output, .next_target = InstructionAddress{0}},
+      next_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitRewindSorter(SorterId sorter,
                                                                    Label empty_target) {
-  if (auto checked = CheckLabel(empty_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingRewindSorter{.sorter = sorter, .target = empty_target});
+  return AppendPatched(
+      RewindSorterInstruction{.sorter = sorter, .empty_target = InstructionAddress{0}},
+      empty_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitNextSorter(SorterId sorter,
                                                                  Label next_target) {
-  if (auto checked = CheckLabel(next_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingNextSorter{.sorter = sorter, .target = next_target});
+  return AppendPatched(
+      NextSorterInstruction{.sorter = sorter, .next_target = InstructionAddress{0}}, next_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckTopN(TopNId top_n, RegisterId first_key,
                                                                 std::uint32_t key_count,
                                                                 Label rejected_target) {
-  if (auto checked = CheckLabel(rejected_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingCheckTopN{
-      .top_n = top_n,
-      .first_key = first_key,
-      .key_count = key_count,
-      .target = rejected_target,
-  });
+  return AppendPatched(
+      CheckTopNInstruction{
+          .top_n = top_n,
+          .first_key = first_key,
+          .key_count = key_count,
+          .rejected_target = InstructionAddress{0},
+      },
+      rejected_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitRewindTopN(TopNId top_n, Label empty_target) {
-  if (auto checked = CheckLabel(empty_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingRewindTopN{.top_n = top_n, .target = empty_target});
+  return AppendPatched(RewindTopNInstruction{.top_n = top_n, .empty_target = InstructionAddress{0}},
+                       empty_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitNextTopN(TopNId top_n, Label next_target) {
-  if (auto checked = CheckLabel(next_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingNextTopN{.top_n = top_n, .target = next_target});
+  return AppendPatched(NextTopNInstruction{.top_n = top_n, .next_target = InstructionAddress{0}},
+                       next_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitRewindHashGroup(HashGroupId hash_group,
                                                                       Label empty_target) {
-  if (auto checked = CheckLabel(empty_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingRewindHashGroup{.hash_group = hash_group, .target = empty_target});
+  return AppendPatched(
+      RewindHashGroupInstruction{.hash_group = hash_group, .empty_target = InstructionAddress{0}},
+      empty_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitNextHashGroup(HashGroupId hash_group,
                                                                     Label next_target) {
-  if (auto checked = CheckLabel(next_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingNextHashGroup{.hash_group = hash_group, .target = next_target});
+  return AppendPatched(
+      NextHashGroupInstruction{.hash_group = hash_group, .next_target = InstructionAddress{0}},
+      next_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckHashJoin(HashJoinId hash_join,
                                                                     Label ready_target,
                                                                     Label empty_target) {
-  if (auto checked = CheckLabel(ready_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  if (auto checked = CheckLabel(empty_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingCheckHashJoin{
-      .hash_join = hash_join,
-      .ready_target = ready_target,
-      .empty_target = empty_target,
-  });
+  return AppendPatched2(
+      CheckHashJoinInstruction{
+          .hash_join = hash_join,
+          .ready_target = InstructionAddress{0},
+          .empty_target = InstructionAddress{0},
+      },
+      ready_target, empty_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitProbeHashJoin(HashJoinId hash_join,
                                                                     RegisterId first_key,
                                                                     std::uint32_t key_count,
                                                                     Label missing_target) {
-  if (auto checked = CheckLabel(missing_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingProbeHashJoin{
-      .hash_join = hash_join,
-      .first_key = first_key,
-      .key_count = key_count,
-      .missing_target = missing_target,
-  });
+  return AppendPatched(
+      ProbeHashJoinInstruction{
+          .hash_join = hash_join,
+          .first_key = first_key,
+          .key_count = key_count,
+          .missing_target = InstructionAddress{0},
+      },
+      missing_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitNextHashJoin(HashJoinId hash_join,
                                                                    Label next_target) {
-  if (auto checked = CheckLabel(next_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingNextHashJoin{.hash_join = hash_join, .next_target = next_target});
+  return AppendPatched(
+      NextHashJoinInstruction{.hash_join = hash_join, .next_target = InstructionAddress{0}},
+      next_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitInsertRelation(RelationId relation,
@@ -1542,87 +1619,79 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitInsertRelation(RelationId 
                                                                      std::uint32_t value_count,
                                                                      RelationInsertMode mode,
                                                                      Label duplicate_target) {
-  if (auto checked = CheckLabel(duplicate_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingInsertRelation{
-      .relation = relation,
-      .first_value = first_value,
-      .value_count = value_count,
-      .mode = mode,
-      .target = duplicate_target,
-  });
+  return AppendPatched(
+      InsertRelationInstruction{
+          .relation = relation,
+          .first_value = first_value,
+          .value_count = value_count,
+          .mode = mode,
+          .duplicate_target = InstructionAddress{0},
+      },
+      duplicate_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitContainsRelation(RelationId relation,
                                                                        RegisterId first_key,
                                                                        std::uint32_t key_count,
                                                                        Label found_target) {
-  if (auto checked = CheckLabel(found_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingContainsRelation{
-      .relation = relation,
-      .first_key = first_key,
-      .key_count = key_count,
-      .target = found_target,
-  });
+  return AppendPatched(
+      ContainsRelationInstruction{
+          .relation = relation,
+          .first_key = first_key,
+          .key_count = key_count,
+          .found_target = InstructionAddress{0},
+      },
+      found_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitRewindRelation(RelationId relation,
                                                                      Label empty_target) {
-  if (auto checked = CheckLabel(empty_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingRewindRelation{.relation = relation, .target = empty_target});
+  return AppendPatched(
+      RewindRelationInstruction{.relation = relation, .empty_target = InstructionAddress{0}},
+      empty_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitNextRelation(RelationId relation,
                                                                    Label next_target) {
-  if (auto checked = CheckLabel(next_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingNextRelation{.relation = relation, .target = next_target});
+  return AppendPatched(
+      NextRelationInstruction{.relation = relation, .next_target = InstructionAddress{0}},
+      next_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitPopRelation(RelationId relation,
                                                                   RegisterId first_output,
                                                                   std::uint32_t output_count,
                                                                   Label empty_target) {
-  if (auto checked = CheckLabel(empty_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingPopRelation{
-      .relation = relation,
-      .first_output = first_output,
-      .output_count = output_count,
-      .target = empty_target,
-  });
+  return AppendPatched(
+      PopRelationInstruction{
+          .relation = relation,
+          .first_output = first_output,
+          .output_count = output_count,
+          .empty_target = InstructionAddress{0},
+      },
+      empty_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckRelationLookup(RelationId relation,
                                                                           Label ready_target,
                                                                           Label empty_target) {
-  if (auto checked = CheckLabel(ready_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  if (auto checked = CheckLabel(empty_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingCheckRelationLookup{
-      .relation = relation,
-      .ready_target = ready_target,
-      .empty_target = empty_target,
-  });
+  return AppendPatched2(
+      CheckRelationLookupInstruction{
+          .relation = relation,
+          .ready_target = InstructionAddress{0},
+          .empty_target = InstructionAddress{0},
+      },
+      ready_target, empty_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckRelationMembership(RelationId relation,
                                                                               Label ready_target) {
-  if (auto checked = CheckLabel(ready_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(
-      PendingCheckRelationMembership{.relation = relation, .ready_target = ready_target});
+  return AppendPatched(
+      CheckRelationMembershipInstruction{
+          .relation = relation,
+          .ready_target = InstructionAddress{0},
+      },
+      ready_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitProbeRelationMembership(RelationId relation,
@@ -1630,58 +1699,56 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitProbeRelationMembership(Re
                                                                               Label found_target,
                                                                               Label missing_target,
                                                                               Label null_target) {
-  for (const Label target : {found_target, missing_target, null_target}) {
-    if (auto checked = CheckLabel(target); !checked) {
-      return std::unexpected(checked.error());
-    }
-  }
-  return AppendPending(PendingProbeRelationMembership{
-      .relation = relation,
-      .key = key,
-      .found_target = found_target,
-      .missing_target = missing_target,
-      .null_target = null_target,
-  });
+  return AppendPatched3(
+      ProbeRelationMembershipInstruction{
+          .relation = relation,
+          .key = key,
+          .found_target = InstructionAddress{0},
+          .missing_target = InstructionAddress{0},
+          .null_target = InstructionAddress{0},
+      },
+      found_target, missing_target, null_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitSeekRelationPrefix(CursorId cursor,
                                                                          RegisterId first_key,
                                                                          std::uint32_t key_count,
                                                                          Label missing_target) {
-  if (auto checked = CheckLabel(missing_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingSeekRelationPrefix{
-      .cursor = cursor,
-      .first_key = first_key,
-      .key_count = key_count,
-      .target = missing_target,
-  });
+  return AppendPatched(
+      SeekRelationPrefixInstruction{
+          .cursor = cursor,
+          .first_key = first_key,
+          .key_count = key_count,
+          .missing_target = InstructionAddress{0},
+      },
+      missing_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitNextRelationPrefix(CursorId cursor,
                                                                          RegisterId first_key,
                                                                          std::uint32_t key_count,
                                                                          Label next_target) {
-  if (auto checked = CheckLabel(next_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingNextRelationPrefix{
-      .cursor = cursor,
-      .first_key = first_key,
-      .key_count = key_count,
-      .target = next_target,
-  });
+  return AppendPatched(
+      NextRelationPrefixInstruction{
+          .cursor = cursor,
+          .first_key = first_key,
+          .key_count = key_count,
+          .next_target = InstructionAddress{0},
+      },
+      next_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitSeekRowId(CursorId cursor, RegisterId key,
                                                                 Label missing_target,
                                                                 RowIdSeekMode mode) {
-  if (auto checked = CheckLabel(missing_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(
-      PendingSeekRowId{.cursor = cursor, .key = key, .target = missing_target, .mode = mode});
+  return AppendPatched(
+      SeekRowIdInstruction{
+          .cursor = cursor,
+          .key = key,
+          .missing_target = InstructionAddress{0},
+          .mode = mode,
+      },
+      missing_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitSeekIndex(CursorId cursor,
@@ -1689,16 +1756,15 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitSeekIndex(CursorId cursor,
                                                                 std::uint32_t key_count,
                                                                 Label missing_target,
                                                                 IndexSeekMode mode) {
-  if (auto checked = CheckLabel(missing_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingSeekIndex{
-      .cursor = cursor,
-      .first_key = first_key,
-      .key_count = key_count,
-      .target = missing_target,
-      .mode = mode,
-  });
+  return AppendPatched(
+      SeekIndexInstruction{
+          .cursor = cursor,
+          .first_key = first_key,
+          .key_count = key_count,
+          .missing_target = InstructionAddress{0},
+          .mode = mode,
+      },
+      missing_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckIndexRange(CursorId cursor,
@@ -1706,76 +1772,66 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckIndexRange(CursorId c
                                                                       std::uint32_t key_count,
                                                                       Label end_target,
                                                                       IndexRangeEndMode mode) {
-  if (auto checked = CheckLabel(end_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingCheckIndexRange{
-      .cursor = cursor,
-      .first_key = first_key,
-      .key_count = key_count,
-      .target = end_target,
-      .mode = mode,
-  });
+  return AppendPatched(
+      CheckIndexRangeInstruction{
+          .cursor = cursor,
+          .first_key = first_key,
+          .key_count = key_count,
+          .end_target = InstructionAddress{0},
+          .mode = mode,
+      },
+      end_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitDeleteCurrentTable(CursorId cursor,
                                                                          Label exhausted_target) {
-  if (auto checked = CheckLabel(exhausted_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingDeleteCurrentTable{.cursor = cursor, .target = exhausted_target});
+  return AppendPatched(
+      DeleteCurrentTableInstruction{.cursor = cursor, .exhausted_target = InstructionAddress{0}},
+      exhausted_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckRowIdExists(
     WriteCursorId cursor, RegisterId rowid, std::optional<RegisterId> ignored_rowid,
     Label not_found_target) {
-  if (auto checked = CheckLabel(not_found_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingCheckRowIdExists{
-      .cursor = cursor,
-      .rowid = rowid,
-      .ignored_rowid = ignored_rowid,
-      .target = not_found_target,
-  });
+  return AppendPatched(
+      CheckRowIdExistsInstruction{
+          .cursor = cursor,
+          .rowid = rowid,
+          .ignored_rowid = ignored_rowid,
+          .not_found_target = InstructionAddress{0},
+      },
+      not_found_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitFindUniqueIndexConflict(
     WriteCursorId cursor, RegisterId first_key, std::optional<RegisterId> ignored_rowid,
     RegisterId conflict_rowid_output, Label no_conflict_target) {
-  if (auto checked = CheckLabel(no_conflict_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingFindUniqueIndexConflict{
-      .cursor = cursor,
-      .first_key = first_key,
-      .ignored_rowid = ignored_rowid,
-      .conflict_rowid_output = conflict_rowid_output,
-      .target = no_conflict_target,
-  });
+  return AppendPatched(
+      FindUniqueIndexConflictInstruction{
+          .cursor = cursor,
+          .first_key = first_key,
+          .ignored_rowid = ignored_rowid,
+          .conflict_rowid_output = conflict_rowid_output,
+          .no_conflict_target = InstructionAddress{0},
+      },
+      no_conflict_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitJump(Label target) {
-  if (auto checked = CheckLabel(target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingJump{.target = target});
+  return AppendPatched(JumpInstruction{.target = InstructionAddress{0}}, target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitJumpIf(RegisterId input,
                                                              JumpCondition condition,
                                                              Label target) {
-  if (auto checked = CheckLabel(target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingJumpIf{.input = input, .condition = condition, .target = target});
+  return AppendPatched(
+      JumpIfInstruction{.condition = condition, .input = input, .target = InstructionAddress{0}},
+      target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitOnce(OnceId site, Label already_seen_target) {
-  if (auto checked = CheckLabel(already_seen_target); !checked) {
-    return std::unexpected(checked.error());
-  }
-  return AppendPending(PendingOnce{.site = site, .target = already_seen_target});
+  return AppendPatched(OnceInstruction{.site = site, .already_seen_target = InstructionAddress{0}},
+                       already_seen_target);
 }
 
 ProgramResult<BytecodeProgram> ProgramBuilder::Build(
@@ -1783,12 +1839,13 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
+  const std::size_t instruction_count = input_.instructions.size();
   for (std::size_t index = 0; index < label_addresses_.size(); ++index) {
     if (label_addresses_[index] == kUnboundLabel) {
       return std::unexpected(
           ErrorAt(ProgramErrorCode::UnboundLabel, ProgramError::kNoInstruction, index));
     }
-    if (label_addresses_[index] >= pending_.size()) {
+    if (label_addresses_[index] >= instruction_count) {
       return std::unexpected(
           ErrorAt(ProgramErrorCode::LabelTargetOutOfRange, ProgramError::kNoInstruction, index));
     }
@@ -1808,258 +1865,182 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
     return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
 
-  input_.instructions.reserve(pending_.size());
-  const auto target = [&](Label label) {
-    return InstructionAddress(static_cast<std::uint32_t>(label_addresses_[label.index_]));
+  const auto target_addr = [&](std::uint32_t label_index) noexcept {
+    return InstructionAddress(static_cast<std::uint32_t>(label_addresses_[label_index]));
   };
-  input_.subroutines.reserve(subroutine_regions_.size());
-  for (const PendingSubroutine& region : subroutine_regions_) {
-    input_.subroutines.push_back(SubroutineDescriptor{
-        .entry = target(region.entry),
-        .end = InstructionAddress{target(region.last).value() + 1U},
-        .kind = region.kind,
-    });
+  if (!subroutine_regions_.empty()) {
+    input_.subroutines.reserve(subroutine_regions_.size());
+    for (const PendingSubroutine& region : subroutine_regions_) {
+      input_.subroutines.push_back(SubroutineDescriptor{
+          .entry = target_addr(region.entry.index_),
+          .end = InstructionAddress{target_addr(region.last.index_).value() + 1U},
+          .kind = region.kind,
+      });
+    }
   }
-  input_.coroutines.reserve(coroutine_regions_.size());
-  for (const PendingCoroutine& region : coroutine_regions_) {
-    input_.coroutines.push_back(CoroutineDescriptor{
-        .entry = target(region.entry),
-        .end = InstructionAddress{target(region.last).value() + 1U},
-        .first_output = region.first_output,
-        .output_count = region.output_count,
-        .kind = region.kind,
-    });
+  if (!coroutine_regions_.empty()) {
+    input_.coroutines.reserve(coroutine_regions_.size());
+    for (const PendingCoroutine& region : coroutine_regions_) {
+      input_.coroutines.push_back(CoroutineDescriptor{
+          .entry = target_addr(region.entry.index_),
+          .end = InstructionAddress{target_addr(region.last.index_).value() + 1U},
+          .first_output = region.first_output,
+          .output_count = region.output_count,
+          .kind = region.kind,
+      });
+    }
   }
-  for (const auto& pending : pending_) {
-    input_.instructions.push_back(std::visit(
-        [&](const auto& operation) -> Instruction {
-          using Operation = std::decay_t<decltype(operation)>;
-          if constexpr (std::is_same_v<Operation, Instruction>) {
-            return operation;
-          } else if constexpr (std::is_same_v<Operation, PendingResumeCoroutine>) {
-            return ResumeCoroutineInstruction{.coroutine = operation.coroutine,
-                                              .exhausted_target = target(operation.target),
-                                              .first_destination = operation.first_destination};
-          } else if constexpr (std::is_same_v<Operation, PendingRewind>) {
-            return RewindInstruction{
-                .cursor = operation.cursor,
-                .empty_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingFilterVirtualCursor>) {
-            return FilterVirtualCursorInstruction{
-                .cursor = operation.cursor,
-                .idx_num = operation.idx_num,
-                .idx_str = operation.idx_str,
-                .first_argument = operation.first_argument,
-                .empty_target = target(operation.target),
-                .argument_count = operation.argument_count,
-                .has_idx_str = operation.has_idx_str,
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingNext>) {
-            return NextInstruction{
-                .cursor = operation.cursor,
-                .next_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingLast>) {
-            return LastInstruction{
-                .cursor = operation.cursor,
-                .empty_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingPrevious>) {
-            return PreviousInstruction{
-                .cursor = operation.cursor,
-                .previous_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingRewindRowIdList>) {
-            return RewindRowIdListInstruction{
-                .output = operation.output,
-                .empty_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingNextRowIdList>) {
-            return NextRowIdListInstruction{
-                .output = operation.output,
-                .next_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingRewindSorter>) {
-            return RewindSorterInstruction{
-                .sorter = operation.sorter,
-                .empty_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingNextSorter>) {
-            return NextSorterInstruction{
-                .sorter = operation.sorter,
-                .next_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingCheckTopN>) {
-            return CheckTopNInstruction{
-                .top_n = operation.top_n,
-                .first_key = operation.first_key,
-                .key_count = operation.key_count,
-                .rejected_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingRewindTopN>) {
-            return RewindTopNInstruction{
-                .top_n = operation.top_n,
-                .empty_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingNextTopN>) {
-            return NextTopNInstruction{
-                .top_n = operation.top_n,
-                .next_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingRewindHashGroup>) {
-            return RewindHashGroupInstruction{
-                .hash_group = operation.hash_group,
-                .empty_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingNextHashGroup>) {
-            return NextHashGroupInstruction{
-                .hash_group = operation.hash_group,
-                .next_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingCheckHashJoin>) {
-            return CheckHashJoinInstruction{
-                .hash_join = operation.hash_join,
-                .ready_target = target(operation.ready_target),
-                .empty_target = target(operation.empty_target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingProbeHashJoin>) {
-            return ProbeHashJoinInstruction{
-                .hash_join = operation.hash_join,
-                .first_key = operation.first_key,
-                .key_count = operation.key_count,
-                .missing_target = target(operation.missing_target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingNextHashJoin>) {
-            return NextHashJoinInstruction{
-                .hash_join = operation.hash_join,
-                .next_target = target(operation.next_target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingInsertRelation>) {
-            return InsertRelationInstruction{
-                .relation = operation.relation,
-                .first_value = operation.first_value,
-                .value_count = operation.value_count,
-                .mode = operation.mode,
-                .duplicate_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingContainsRelation>) {
-            return ContainsRelationInstruction{
-                .relation = operation.relation,
-                .first_key = operation.first_key,
-                .key_count = operation.key_count,
-                .found_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingRewindRelation>) {
-            return RewindRelationInstruction{
-                .relation = operation.relation,
-                .empty_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingNextRelation>) {
-            return NextRelationInstruction{
-                .relation = operation.relation,
-                .next_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingPopRelation>) {
-            return PopRelationInstruction{
-                .relation = operation.relation,
-                .first_output = operation.first_output,
-                .output_count = operation.output_count,
-                .empty_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingCheckRelationLookup>) {
-            return CheckRelationLookupInstruction{
-                .relation = operation.relation,
-                .ready_target = target(operation.ready_target),
-                .empty_target = target(operation.empty_target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingCheckRelationMembership>) {
-            return CheckRelationMembershipInstruction{
-                .relation = operation.relation,
-                .ready_target = target(operation.ready_target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingProbeRelationMembership>) {
-            return ProbeRelationMembershipInstruction{
-                .relation = operation.relation,
-                .key = operation.key,
-                .found_target = target(operation.found_target),
-                .missing_target = target(operation.missing_target),
-                .null_target = target(operation.null_target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingSeekRelationPrefix>) {
-            return SeekRelationPrefixInstruction{
-                .cursor = operation.cursor,
-                .first_key = operation.first_key,
-                .key_count = operation.key_count,
-                .missing_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingNextRelationPrefix>) {
-            return NextRelationPrefixInstruction{
-                .cursor = operation.cursor,
-                .first_key = operation.first_key,
-                .key_count = operation.key_count,
-                .next_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingSeekRowId>) {
-            return SeekRowIdInstruction{
-                .cursor = operation.cursor,
-                .key = operation.key,
-                .missing_target = target(operation.target),
-                .mode = operation.mode,
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingSeekIndex>) {
-            return SeekIndexInstruction{
-                .cursor = operation.cursor,
-                .first_key = operation.first_key,
-                .key_count = operation.key_count,
-                .missing_target = target(operation.target),
-                .mode = operation.mode,
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingCheckIndexRange>) {
-            return CheckIndexRangeInstruction{
-                .cursor = operation.cursor,
-                .first_key = operation.first_key,
-                .key_count = operation.key_count,
-                .end_target = target(operation.target),
-                .mode = operation.mode,
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingDeleteCurrentTable>) {
-            return DeleteCurrentTableInstruction{
-                .cursor = operation.cursor,
-                .exhausted_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingCheckRowIdExists>) {
-            return CheckRowIdExistsInstruction{
-                .cursor = operation.cursor,
-                .rowid = operation.rowid,
-                .ignored_rowid = operation.ignored_rowid,
-                .not_found_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingFindUniqueIndexConflict>) {
-            return FindUniqueIndexConflictInstruction{
-                .cursor = operation.cursor,
-                .first_key = operation.first_key,
-                .ignored_rowid = operation.ignored_rowid,
-                .conflict_rowid_output = operation.conflict_rowid_output,
-                .no_conflict_target = target(operation.target),
-            };
-          } else if constexpr (std::is_same_v<Operation, PendingJump>) {
-            return JumpInstruction{.target = target(operation.target)};
-          } else if constexpr (std::is_same_v<Operation, PendingOnce>) {
-            return OnceInstruction{.site = operation.site,
-                                   .already_seen_target = target(operation.target)};
-          } else {
-            static_assert(std::is_same_v<Operation, PendingJumpIf>);
-            return JumpIfInstruction{
-                .condition = operation.condition,
-                .input = operation.input,
-                .target = target(operation.target),
-            };
-          }
-        },
-        pending));
+
+  // Patch only branch instructions in-place (zero instruction copies!).
+  for (const LabelPatch& patch : label_patches_) {
+    Instruction& inst = input_.instructions[patch.instruction_index];
+    const InstructionAddress addr = target_addr(patch.label_index);
+    switch (InstructionKindOf(inst)) {
+      case InstructionKind::Jump:
+        InstructionGet<JumpInstruction>(inst).target = addr;
+        break;
+      case InstructionKind::JumpIf:
+        InstructionGet<JumpIfInstruction>(inst).target = addr;
+        break;
+      case InstructionKind::Once:
+        InstructionGet<OnceInstruction>(inst).already_seen_target = addr;
+        break;
+      case InstructionKind::Rewind:
+        InstructionGet<RewindInstruction>(inst).empty_target = addr;
+        break;
+      case InstructionKind::FilterVirtualCursor:
+        InstructionGet<FilterVirtualCursorInstruction>(inst).empty_target = addr;
+        break;
+      case InstructionKind::Next:
+        InstructionGet<NextInstruction>(inst).next_target = addr;
+        break;
+      case InstructionKind::Last:
+        InstructionGet<LastInstruction>(inst).empty_target = addr;
+        break;
+      case InstructionKind::Previous:
+        InstructionGet<PreviousInstruction>(inst).previous_target = addr;
+        break;
+      case InstructionKind::RewindRowIdList:
+        InstructionGet<RewindRowIdListInstruction>(inst).empty_target = addr;
+        break;
+      case InstructionKind::NextRowIdList:
+        InstructionGet<NextRowIdListInstruction>(inst).next_target = addr;
+        break;
+      case InstructionKind::RewindSorter:
+        InstructionGet<RewindSorterInstruction>(inst).empty_target = addr;
+        break;
+      case InstructionKind::NextSorter:
+        InstructionGet<NextSorterInstruction>(inst).next_target = addr;
+        break;
+      case InstructionKind::CheckTopN:
+        InstructionGet<CheckTopNInstruction>(inst).rejected_target = addr;
+        break;
+      case InstructionKind::RewindTopN:
+        InstructionGet<RewindTopNInstruction>(inst).empty_target = addr;
+        break;
+      case InstructionKind::NextTopN:
+        InstructionGet<NextTopNInstruction>(inst).next_target = addr;
+        break;
+      case InstructionKind::RewindHashGroup:
+        InstructionGet<RewindHashGroupInstruction>(inst).empty_target = addr;
+        break;
+      case InstructionKind::NextHashGroup:
+        InstructionGet<NextHashGroupInstruction>(inst).next_target = addr;
+        break;
+      case InstructionKind::CheckHashJoin: {
+        auto& op = InstructionGet<CheckHashJoinInstruction>(inst);
+        if (patch.slot == 0U) {
+          op.ready_target = addr;
+        } else {
+          op.empty_target = addr;
+        }
+        break;
+      }
+      case InstructionKind::ProbeHashJoin:
+        InstructionGet<ProbeHashJoinInstruction>(inst).missing_target = addr;
+        break;
+      case InstructionKind::NextHashJoin:
+        InstructionGet<NextHashJoinInstruction>(inst).next_target = addr;
+        break;
+      case InstructionKind::InsertRelation:
+        InstructionGet<InsertRelationInstruction>(inst).duplicate_target = addr;
+        break;
+      case InstructionKind::ContainsRelation:
+        InstructionGet<ContainsRelationInstruction>(inst).found_target = addr;
+        break;
+      case InstructionKind::RewindRelation:
+        InstructionGet<RewindRelationInstruction>(inst).empty_target = addr;
+        break;
+      case InstructionKind::NextRelation:
+        InstructionGet<NextRelationInstruction>(inst).next_target = addr;
+        break;
+      case InstructionKind::PopRelation:
+        InstructionGet<PopRelationInstruction>(inst).empty_target = addr;
+        break;
+      case InstructionKind::CheckRelationLookup: {
+        auto& op = InstructionGet<CheckRelationLookupInstruction>(inst);
+        if (patch.slot == 0U) {
+          op.ready_target = addr;
+        } else {
+          op.empty_target = addr;
+        }
+        break;
+      }
+      case InstructionKind::CheckRelationMembership:
+        InstructionGet<CheckRelationMembershipInstruction>(inst).ready_target = addr;
+        break;
+      case InstructionKind::ProbeRelationMembership: {
+        auto& op = InstructionGet<ProbeRelationMembershipInstruction>(inst);
+        if (patch.slot == 0U) {
+          op.found_target = addr;
+        } else if (patch.slot == 1U) {
+          op.missing_target = addr;
+        } else {
+          op.null_target = addr;
+        }
+        break;
+      }
+      case InstructionKind::SeekRelationPrefix:
+        InstructionGet<SeekRelationPrefixInstruction>(inst).missing_target = addr;
+        break;
+      case InstructionKind::NextRelationPrefix:
+        InstructionGet<NextRelationPrefixInstruction>(inst).next_target = addr;
+        break;
+      case InstructionKind::SeekRowId:
+        InstructionGet<SeekRowIdInstruction>(inst).missing_target = addr;
+        break;
+      case InstructionKind::SeekIndex:
+        InstructionGet<SeekIndexInstruction>(inst).missing_target = addr;
+        break;
+      case InstructionKind::CheckIndexRange:
+        InstructionGet<CheckIndexRangeInstruction>(inst).end_target = addr;
+        break;
+      case InstructionKind::DeleteCurrentTable:
+        InstructionGet<DeleteCurrentTableInstruction>(inst).exhausted_target = addr;
+        break;
+      case InstructionKind::CheckRowIdExists:
+        InstructionGet<CheckRowIdExistsInstruction>(inst).not_found_target = addr;
+        break;
+      case InstructionKind::FindUniqueIndexConflict:
+        InstructionGet<FindUniqueIndexConflictInstruction>(inst).no_conflict_target = addr;
+        break;
+      case InstructionKind::ResumeCoroutine:
+        InstructionGet<ResumeCoroutineInstruction>(inst).exhausted_target = addr;
+        break;
+      default:
+        std::terminate();
+    }
   }
+
   input_.result_columns = std::move(result_columns);
+  if (input_.instructions.capacity() > input_.instructions.size() &&
+      (reserved_instruction_capacity_ || !input_.coroutines.empty() ||
+       !ComputeOwnedBytes(input_, limits_, OwnedByteMeasure::RetainedCapacity).has_value())) {
+    std::vector<Instruction> exact;
+    exact.reserve(input_.instructions.size());
+    exact.insert(exact.end(), input_.instructions.begin(), input_.instructions.end());
+    input_.instructions = std::move(exact);
+  }
   return BytecodeProgram::Create(std::move(input_), limits_);
 }
 

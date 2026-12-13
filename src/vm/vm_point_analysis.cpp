@@ -49,9 +49,9 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
   if (insns.data() == nullptr || insns.size() < 6U || !program.write_cursors().empty()) {
     return false;
   }
-  const auto* open = std::get_if<OpenReadCursorInstruction>(&insns[0]);
-  const auto* load_param = std::get_if<LoadParameterInstruction>(&insns[1]);
-  const auto* seek = std::get_if<SeekRowIdInstruction>(&insns[2]);
+  const auto* open = InstructionAs<OpenReadCursorInstruction>(&insns[0]);
+  const auto* load_param = InstructionAs<LoadParameterInstruction>(&insns[1]);
+  const auto* seek = InstructionAs<SeekRowIdInstruction>(&insns[2]);
   if (open == nullptr || load_param == nullptr || seek == nullptr) {
     return false;
   }
@@ -76,7 +76,7 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
   std::array<ReadEntry, kMaxFastReadCols> reads{};
   std::uint8_t read_count = 0U;
   while (pos < insns.size()) {
-    if (const auto* ra = std::get_if<RealAffinityInstruction>(&insns[pos]);
+    if (const auto* ra = InstructionAs<RealAffinityInstruction>(&insns[pos]);
         ra != nullptr && ra->input == ra->output) {
       bool matched = false;
       for (std::uint8_t i = 0U; i < read_count; ++i) {
@@ -106,7 +106,7 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
   if (read_count == 0U || pos >= insns.size()) {
     return false;
   }
-  const auto* rr = std::get_if<ResultRowInstruction>(&insns[pos]);
+  const auto* rr = InstructionAs<ResultRowInstruction>(&insns[pos]);
   if (rr == nullptr || rr->count != read_count || !EndsWithCloseAndHalt(insns, pos + 1U)) {
     return false;
   }
@@ -140,8 +140,8 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
   if (insns.data() == nullptr || insns.size() < 10U || !program.write_cursors().empty()) {
     return false;
   }
-  const auto* load_param = std::get_if<LoadParameterInstruction>(&insns[0]);
-  const auto* jump_null = std::get_if<JumpIfInstruction>(&insns[1]);
+  const auto* load_param = InstructionAs<LoadParameterInstruction>(&insns[0]);
+  const auto* jump_null = InstructionAs<JumpIfInstruction>(&insns[1]);
   if (load_param == nullptr || jump_null == nullptr ||
       jump_null->condition != JumpCondition::IfNull || jump_null->input != load_param->output ||
       !EndsWithCloseAndHalt(insns, jump_null->target.value())) {
@@ -150,13 +150,13 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
   std::size_t pos = 2U;
   RegisterId key_reg = load_param->output;
   TypeAffinity affinity = TypeAffinity::None;
-  if (const auto* cp = std::get_if<CopyInstruction>(&insns[pos]);
+  if (const auto* cp = InstructionAs<CopyInstruction>(&insns[pos]);
       cp != nullptr && cp->input == key_reg) {
     key_reg = cp->output;
     ++pos;
   }
   if (pos < insns.size()) {
-    if (const auto* aff = std::get_if<ApplyAffinityInstruction>(&insns[pos]);
+    if (const auto* aff = InstructionAs<ApplyAffinityInstruction>(&insns[pos]);
         aff != nullptr && aff->input == key_reg && aff->output == key_reg) {
       if (!IsIntPreservingAffinity(aff->affinity) && aff->affinity != TypeAffinity::Text) {
         return false;
@@ -168,7 +168,7 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
   if (pos + 4U >= insns.size()) {
     return false;
   }
-  const auto* open_idx = std::get_if<OpenReadCursorInstruction>(&insns[pos]);
+  const auto* open_idx = InstructionAs<OpenReadCursorInstruction>(&insns[pos]);
   if (open_idx == nullptr) {
     return false;
   }
@@ -177,7 +177,7 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
     return false;
   }
   ++pos;
-  const auto* seek_idx = std::get_if<SeekIndexInstruction>(&insns[pos]);
+  const auto* seek_idx = InstructionAs<SeekIndexInstruction>(&insns[pos]);
   if (seek_idx == nullptr || seek_idx->cursor != open_idx->cursor ||
       seek_idx->mode != IndexSeekMode::GreaterOrEqual || seek_idx->key_count != 1U ||
       seek_idx->first_key != key_reg ||
@@ -186,7 +186,7 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
   }
   ++pos;
   const std::size_t first_check_pc = pos;
-  const auto* check1 = std::get_if<CheckIndexRangeInstruction>(&insns[pos]);
+  const auto* check1 = InstructionAs<CheckIndexRangeInstruction>(&insns[pos]);
   if (check1 == nullptr || check1->cursor != open_idx->cursor ||
       check1->mode != IndexRangeEndMode::Inclusive || check1->key_count != 1U ||
       check1->first_key != key_reg || !EndsWithCloseAndHalt(insns, check1->end_target.value())) {
@@ -216,13 +216,13 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
   //   seek_table_rowid tbl, r_rid
   // body_pc: ...
   if (pos + 7U < insns.size()) {
-    const auto* rf_rid1 = std::get_if<ReadFieldInstruction>(&insns[pos]);
-    const auto* open_tbl = std::get_if<OpenReadCursorInstruction>(&insns[pos + 1U]);
-    const auto* seek_tbl1 = std::get_if<SeekTableRowIdInstruction>(&insns[pos + 2U]);
-    const auto* jmp_body = std::get_if<JumpInstruction>(&insns[pos + 3U]);
-    const auto* check2 = std::get_if<CheckIndexRangeInstruction>(&insns[pos + 4U]);
-    const auto* rf_rid2 = std::get_if<ReadFieldInstruction>(&insns[pos + 5U]);
-    const auto* seek_tbl2 = std::get_if<SeekTableRowIdInstruction>(&insns[pos + 6U]);
+    const auto* rf_rid1 = InstructionAs<ReadFieldInstruction>(&insns[pos]);
+    const auto* open_tbl = InstructionAs<OpenReadCursorInstruction>(&insns[pos + 1U]);
+    const auto* seek_tbl1 = InstructionAs<SeekTableRowIdInstruction>(&insns[pos + 2U]);
+    const auto* jmp_body = InstructionAs<JumpInstruction>(&insns[pos + 3U]);
+    const auto* check2 = InstructionAs<CheckIndexRangeInstruction>(&insns[pos + 4U]);
+    const auto* rf_rid2 = InstructionAs<ReadFieldInstruction>(&insns[pos + 5U]);
+    const auto* seek_tbl2 = InstructionAs<SeekTableRowIdInstruction>(&insns[pos + 6U]);
     if (rf_rid1 != nullptr && open_tbl != nullptr && seek_tbl1 != nullptr && jmp_body != nullptr &&
         check2 != nullptr && rf_rid2 != nullptr && seek_tbl2 != nullptr &&
         rf_rid1->cursor == open_idx->cursor && !rf_rid1->missing_value_affinity.has_value() &&
@@ -258,7 +258,7 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
   std::array<IndexReadEntry, kMaxFastReadCols> reads{};
   std::uint8_t read_count = 0U;
   while (pos < insns.size()) {
-    if (const auto* ra = std::get_if<RealAffinityInstruction>(&insns[pos]);
+    if (const auto* ra = InstructionAs<RealAffinityInstruction>(&insns[pos]);
         ra != nullptr && ra->input == ra->output) {
       bool matched = false;
       for (std::uint8_t i = 0U; i < read_count; ++i) {
@@ -301,8 +301,8 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
   if (read_count == 0U || pos + 2U >= insns.size()) {
     return false;
   }
-  const auto* rr = std::get_if<ResultRowInstruction>(&insns[pos]);
-  const auto* nxt = std::get_if<NextInstruction>(&insns[pos + 1U]);
+  const auto* rr = InstructionAs<ResultRowInstruction>(&insns[pos]);
+  const auto* nxt = InstructionAs<NextInstruction>(&insns[pos + 1U]);
   if (rr == nullptr || nxt == nullptr || rr->count != read_count ||
       nxt->cursor != plan.index_cursor || nxt->next_target.value() != loop_target_pc ||
       !EndsWithCloseAndHalt(insns, pos + 2U)) {
@@ -341,7 +341,7 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
     return false;
   }
   for (std::size_t next_idx = 0U; next_idx < insns.size(); ++next_idx) {
-    const auto* next = std::get_if<NextInstruction>(&insns[next_idx]);
+    const auto* next = InstructionAs<NextInstruction>(&insns[next_idx]);
     if (next == nullptr) {
       continue;
     }
@@ -353,9 +353,9 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
     if (idx_desc.storage != CursorStorageKind::Index || idx_desc.index_columns.empty()) {
       continue;
     }
-    const auto* rng = std::get_if<CheckIndexRangeInstruction>(&insns[loop_pc]);
-    const auto* rf_rid = std::get_if<ReadFieldInstruction>(&insns[loop_pc + 1U]);
-    const auto* seek_tbl = std::get_if<SeekTableRowIdInstruction>(&insns[loop_pc + 2U]);
+    const auto* rng = InstructionAs<CheckIndexRangeInstruction>(&insns[loop_pc]);
+    const auto* rf_rid = InstructionAs<ReadFieldInstruction>(&insns[loop_pc + 1U]);
+    const auto* seek_tbl = InstructionAs<SeekTableRowIdInstruction>(&insns[loop_pc + 2U]);
     if (rng == nullptr || rf_rid == nullptr || seek_tbl == nullptr) {
       continue;
     }
@@ -422,7 +422,7 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
         }
         continue;
       }
-      if (const auto* sa = std::get_if<StepAggregateInstruction>(&insns[pos]); sa != nullptr) {
+      if (const auto* sa = InstructionAs<StepAggregateInstruction>(&insns[pos]); sa != nullptr) {
         if (sa->effect_output.has_value() || plan.agg_count >= kMaxFastAggregates) {
           ok = false;
           break;
@@ -491,7 +491,7 @@ struct JoinRegOrigin {
     return false;
   }
   for (std::size_t outer_next_idx = 0U; outer_next_idx < insns.size(); ++outer_next_idx) {
-    const auto* outer_next = std::get_if<NextInstruction>(&insns[outer_next_idx]);
+    const auto* outer_next = InstructionAs<NextInstruction>(&insns[outer_next_idx]);
     if (outer_next == nullptr) {
       continue;
     }
@@ -513,7 +513,7 @@ struct JoinRegOrigin {
       continue;
     }
     ++pos;
-    const auto* jump_null = std::get_if<JumpIfInstruction>(&insns[pos]);
+    const auto* jump_null = InstructionAs<JumpIfInstruction>(&insns[pos]);
     if (jump_null == nullptr || jump_null->condition != JumpCondition::IfNull ||
         jump_null->input != outer_key_reg || jump_null->target.value() != outer_next_idx) {
       continue;
@@ -522,14 +522,14 @@ struct JoinRegOrigin {
     RegisterId key_reg = outer_key_reg;
     TypeAffinity key_affinity = TypeAffinity::None;
     if (pos < outer_next_idx) {
-      if (const auto* cp = std::get_if<CopyInstruction>(&insns[pos]);
+      if (const auto* cp = InstructionAs<CopyInstruction>(&insns[pos]);
           cp != nullptr && cp->input == key_reg) {
         key_reg = cp->output;
         ++pos;
       }
     }
     if (pos < outer_next_idx) {
-      if (const auto* aff = std::get_if<ApplyAffinityInstruction>(&insns[pos]);
+      if (const auto* aff = InstructionAs<ApplyAffinityInstruction>(&insns[pos]);
           aff != nullptr && aff->input == key_reg && aff->output == key_reg) {
         if (!IsIntPreservingAffinity(aff->affinity)) {
           continue;
@@ -541,7 +541,7 @@ struct JoinRegOrigin {
     if (pos + 4U >= outer_next_idx) {
       continue;
     }
-    const auto* seek_idx = std::get_if<SeekIndexInstruction>(&insns[pos]);
+    const auto* seek_idx = InstructionAs<SeekIndexInstruction>(&insns[pos]);
     if (seek_idx == nullptr || seek_idx->cursor == outer_cursor ||
         seek_idx->mode != IndexSeekMode::GreaterOrEqual || seek_idx->key_count != 1U ||
         seek_idx->first_key != key_reg || seek_idx->missing_target.value() != outer_next_idx) {
@@ -554,7 +554,7 @@ struct JoinRegOrigin {
     }
     ++pos;
     const std::size_t inner_loop_pc = pos;
-    const auto* check_rng = std::get_if<CheckIndexRangeInstruction>(&insns[pos]);
+    const auto* check_rng = InstructionAs<CheckIndexRangeInstruction>(&insns[pos]);
     if (check_rng == nullptr || check_rng->cursor != index_cursor ||
         check_rng->mode != IndexRangeEndMode::Inclusive || check_rng->key_count != 1U ||
         check_rng->first_key != key_reg) {
@@ -565,14 +565,14 @@ struct JoinRegOrigin {
       if (end_target + 1U != outer_next_idx) {
         continue;
       }
-      const auto* nr_end = std::get_if<NullRowInstruction>(&insns[end_target]);
+      const auto* nr_end = InstructionAs<NullRowInstruction>(&insns[end_target]);
       if (nr_end == nullptr || nr_end->cursor != index_cursor || nr_end->enabled) {
         continue;
       }
     }
     ++pos;
-    const auto* rf_rid = std::get_if<ReadFieldInstruction>(&insns[pos]);
-    const auto* seek_tbl = std::get_if<SeekTableRowIdInstruction>(&insns[pos + 1U]);
+    const auto* rf_rid = InstructionAs<ReadFieldInstruction>(&insns[pos]);
+    const auto* seek_tbl = InstructionAs<SeekTableRowIdInstruction>(&insns[pos + 1U]);
     if (rf_rid == nullptr || seek_tbl == nullptr || rf_rid->cursor != index_cursor ||
         rf_rid->missing_value_affinity.has_value() ||
         rf_rid->field.value() >= idx_desc.fields.size() || seek_tbl->cursor == outer_cursor ||
@@ -593,7 +593,7 @@ struct JoinRegOrigin {
     // Locate inner NextInstruction(index_cursor -> inner_loop_pc) before outer_next_idx.
     std::size_t inner_next_idx = outer_next_idx;
     for (std::size_t k = pos; k < outer_next_idx; ++k) {
-      if (const auto* inxt = std::get_if<NextInstruction>(&insns[k]);
+      if (const auto* inxt = InstructionAs<NextInstruction>(&insns[k]);
           inxt != nullptr && inxt->cursor == index_cursor &&
           inxt->next_target.value() == inner_loop_pc) {
         inner_next_idx = k;
@@ -607,11 +607,11 @@ struct JoinRegOrigin {
     // and optional NullRow(index_cursor, false).
     bool tail_ok = true;
     for (std::size_t k = inner_next_idx + 1U; k < outer_next_idx; ++k) {
-      if (const auto* jmp = std::get_if<JumpInstruction>(&insns[k]);
+      if (const auto* jmp = InstructionAs<JumpInstruction>(&insns[k]);
           jmp != nullptr && jmp->target.value() == outer_next_idx) {
         continue;
       }
-      if (const auto* nr = std::get_if<NullRowInstruction>(&insns[k]);
+      if (const auto* nr = InstructionAs<NullRowInstruction>(&insns[k]);
           nr != nullptr && nr->cursor == index_cursor && !nr->enabled) {
         continue;
       }
@@ -663,7 +663,7 @@ struct JoinRegOrigin {
         };
         continue;
       }
-      if (const auto* bin = std::get_if<BinaryInstruction>(&insns[k]); bin != nullptr) {
+      if (const auto* bin = InstructionAs<BinaryInstruction>(&insns[k]); bin != nullptr) {
         if (!IsSupportedIntBinaryOp(bin->operation) || bin->output == key_reg ||
             bin->output.value() >= kMaxTrackedJoinRegs ||
             bin->left.value() >= kMaxTrackedJoinRegs || bin->right.value() >= kMaxTrackedJoinRegs) {
@@ -686,7 +686,7 @@ struct JoinRegOrigin {
         };
         continue;
       }
-      if (const auto* sa = std::get_if<StepAggregateInstruction>(&insns[k]); sa != nullptr) {
+      if (const auto* sa = InstructionAs<StepAggregateInstruction>(&insns[k]); sa != nullptr) {
         if (sa->effect_output.has_value() || plan.agg_count >= kMaxFastAggregates) {
           body_ok = false;
           break;
@@ -727,7 +727,7 @@ struct JoinRegOrigin {
         plan.aggs[plan.agg_count++] = term;
         continue;
       }
-      if (const auto* nr = std::get_if<NullRowInstruction>(&insns[k]);
+      if (const auto* nr = InstructionAs<NullRowInstruction>(&insns[k]);
           nr != nullptr && nr->cursor == table_cursor && !nr->enabled) {
         continue;
       }

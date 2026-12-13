@@ -109,29 +109,6 @@ template <typename Id, typename NameAt>
   return std::nullopt;
 }
 
-[[nodiscard]] int CompareCatalogNames(std::string_view left, std::string_view right) noexcept {
-  const std::size_t shared_size = std::min(left.size(), right.size());
-  for (std::size_t index = 0; index < shared_size; ++index) {
-    const auto left_byte = static_cast<std::uint8_t>(static_cast<unsigned char>(left[index]));
-    const auto right_byte = static_cast<std::uint8_t>(static_cast<unsigned char>(right[index]));
-    const std::uint8_t folded_left = SqliteToLower(left_byte);
-    const std::uint8_t folded_right = SqliteToLower(right_byte);
-    if (folded_left < folded_right) {
-      return -1;
-    }
-    if (folded_left > folded_right) {
-      return 1;
-    }
-  }
-  if (left.size() < right.size()) {
-    return -1;
-  }
-  if (left.size() > right.size()) {
-    return 1;
-  }
-  return 0;
-}
-
 [[nodiscard]] bool ContainsFolded(std::string_view text, std::string_view needle) noexcept {
   if (needle.size() > text.size()) {
     return false;
@@ -1574,10 +1551,6 @@ class CatalogBuilder final {
 }
 
 }  // namespace
-
-bool CatalogNamesEqual(std::string_view left, std::string_view right) noexcept {
-  return CompareCatalogNames(left, right) == 0;
-}
 
 TypeAffinity DetermineTypeAffinity(std::optional<std::string_view> declared_type) noexcept {
   if (!declared_type.has_value()) {

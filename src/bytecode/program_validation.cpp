@@ -1551,23 +1551,22 @@ class InstructionChecker final {
 ProgramResult<void> InstructionChecker::Run() {
   const bool has_null_rows =
       std::ranges::any_of(input.instructions, [](const Instruction& instruction) {
-        return std::holds_alternative<NullRowInstruction>(instruction);
+        return IsInstruction<NullRowInstruction>(instruction);
       });
   mutation_cursor_ids.assign(has_null_rows ? input.cursors.size() : 0U, false);
   if (has_null_rows) {
     for (const Instruction& instruction : input.instructions) {
-      if (const auto* mutation = std::get_if<OpenMutationCursorInstruction>(&instruction);
+      if (const auto* mutation = InstructionAs<OpenMutationCursorInstruction>(&instruction);
           mutation != nullptr && mutation->cursor.value() < mutation_cursor_ids.size()) {
         mutation_cursor_ids[mutation->cursor.value()] = true;
       }
     }
   }
   for (std::size_t index = 0; index < input.instructions.size(); ++index) {
-    const auto checked = std::visit(
-        [&](const auto& operation) -> ProgramResult<void> {
-          return CheckOperation(operation, index);
-        },
-        input.instructions[index]);
+    const auto checked = DispatchInstruction(input.instructions[index],
+                                             [&](const auto& operation) -> ProgramResult<void> {
+                                               return CheckOperation(operation, index);
+                                             });
     if (!checked) {
       return checked;
     }

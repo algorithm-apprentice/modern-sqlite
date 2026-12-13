@@ -67,7 +67,7 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
     VmFastKernelPlan& out) noexcept {
   const std::span<const Instruction> insns = program.instructions();
   for (std::size_t next_idx = 0U; next_idx < insns.size(); ++next_idx) {
-    const auto* next = std::get_if<NextInstruction>(&insns[next_idx]);
+    const auto* next = InstructionAs<NextInstruction>(&insns[next_idx]);
     if (next == nullptr) {
       continue;
     }
@@ -81,7 +81,7 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
     plan.next_pc = static_cast<std::uint32_t>(next_idx);
 
     std::size_t pos = loop_pc;
-    if (const auto* rng = std::get_if<CheckIndexRangeInstruction>(&insns[pos]); rng != nullptr) {
+    if (const auto* rng = InstructionAs<CheckIndexRangeInstruction>(&insns[pos]); rng != nullptr) {
       const ReadCursorDescriptor& cdesc = program.cursor(next->cursor);
       if (rng->cursor != next->cursor || rng->key_count != 1U ||
           cdesc.storage != CursorStorageKind::Index || cdesc.index_columns.empty()) {
@@ -115,7 +115,8 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
         reg_to_slot[read_reg.value()] = slot;
         continue;
       }
-      if (const auto* step = std::get_if<StepAggregateInstruction>(&insns[pos]); step != nullptr) {
+      if (const auto* step = InstructionAs<StepAggregateInstruction>(&insns[pos]);
+          step != nullptr) {
         if (step->effect_output.has_value() || plan.agg_count >= kMaxFastAggregates) {
           valid = false;
           break;
@@ -162,7 +163,7 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
                                                           VmFastKernelPlan& out) noexcept {
   const std::span<const Instruction> insns = program.instructions();
   for (std::size_t next_idx = 0U; next_idx < insns.size(); ++next_idx) {
-    const auto* next = std::get_if<NextInstruction>(&insns[next_idx]);
+    const auto* next = InstructionAs<NextInstruction>(&insns[next_idx]);
     if (next == nullptr) {
       continue;
     }
@@ -180,14 +181,14 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
     bool has_real_affinity = false;
     bool has_copy = false;
     if (chk_pos < next_idx) {
-      if (const auto* ra = std::get_if<RealAffinityInstruction>(&insns[chk_pos]);
+      if (const auto* ra = InstructionAs<RealAffinityInstruction>(&insns[chk_pos]);
           ra != nullptr && ra->input == read_reg && ra->output == read_reg) {
         has_real_affinity = true;
         ++chk_pos;
       }
     }
     if (chk_pos < next_idx) {
-      if (const auto* cp = std::get_if<CopyInstruction>(&insns[chk_pos]);
+      if (const auto* cp = InstructionAs<CopyInstruction>(&insns[chk_pos]);
           cp != nullptr && cp->input == key_reg) {
         key_reg = cp->output;
         has_copy = true;
@@ -197,12 +198,12 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
     // For multi-key top-N (`ORDER BY k0, k1 LIMIT N`), skip pure side-effect-free instructions
     // that populate secondary key registers before `check_top_n`.
     const ReadCursorDescriptor& cdesc = program.cursor(next->cursor);
-    while (chk_pos < next_idx && !std::holds_alternative<CheckTopNInstruction>(insns[chk_pos])) {
-      const auto* rf = std::get_if<ReadFieldInstruction>(&insns[chk_pos]);
-      const auto* rr = std::get_if<ReadRowIdInstruction>(&insns[chk_pos]);
-      const auto* ra = std::get_if<RealAffinityInstruction>(&insns[chk_pos]);
-      const auto* cp = std::get_if<CopyInstruction>(&insns[chk_pos]);
-      const auto* lc = std::get_if<LoadConstantInstruction>(&insns[chk_pos]);
+    while (chk_pos < next_idx && !IsInstruction<CheckTopNInstruction>(insns[chk_pos])) {
+      const auto* rf = InstructionAs<ReadFieldInstruction>(&insns[chk_pos]);
+      const auto* rr = InstructionAs<ReadRowIdInstruction>(&insns[chk_pos]);
+      const auto* ra = InstructionAs<RealAffinityInstruction>(&insns[chk_pos]);
+      const auto* cp = InstructionAs<CopyInstruction>(&insns[chk_pos]);
+      const auto* lc = InstructionAs<LoadConstantInstruction>(&insns[chk_pos]);
       const bool rf_safe =
           rf != nullptr && rf->cursor == next->cursor && rf->output != key_reg &&
           !rf->missing_value_affinity.has_value() && rf->field.value() < cdesc.fields.size() &&
@@ -219,7 +220,7 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
     if (chk_pos >= next_idx) {
       continue;
     }
-    const auto* chk = std::get_if<CheckTopNInstruction>(&insns[chk_pos]);
+    const auto* chk = InstructionAs<CheckTopNInstruction>(&insns[chk_pos]);
     if (chk == nullptr || chk->key_count == 0U || chk->first_key != key_reg ||
         chk->rejected_target.value() != next_idx) {
       continue;
@@ -253,7 +254,7 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
   }
   for (std::size_t i = 0U; i + 10U < insns.size(); ++i) {
     RegisterId val_reg{0};
-    const auto* next = std::get_if<NextInstruction>(&insns[i + 7U]);
+    const auto* next = InstructionAs<NextInstruction>(&insns[i + 7U]);
     if (next == nullptr || next->next_target.value() != i ||
         !IsBtreeReadCursor(program, next->cursor)) {
       continue;
@@ -262,13 +263,13 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
     if (!src.has_value()) {
       continue;
     }
-    const auto* j_first = std::get_if<JumpIfInstruction>(&insns[i + 1U]);
-    const auto* cmp = std::get_if<CompareRecordsInstruction>(&insns[i + 2U]);
-    const auto* j_dup = std::get_if<JumpIfInstruction>(&insns[i + 3U]);
-    const auto* cp = std::get_if<CopyInstruction>(&insns[i + 4U]);
-    const auto* lc = std::get_if<LoadConstantInstruction>(&insns[i + 5U]);
-    const auto* res = std::get_if<ResultRowInstruction>(&insns[i + 6U]);
-    const auto* j_end = std::get_if<JumpInstruction>(&insns[i + 8U]);
+    const auto* j_first = InstructionAs<JumpIfInstruction>(&insns[i + 1U]);
+    const auto* cmp = InstructionAs<CompareRecordsInstruction>(&insns[i + 2U]);
+    const auto* j_dup = InstructionAs<JumpIfInstruction>(&insns[i + 3U]);
+    const auto* cp = InstructionAs<CopyInstruction>(&insns[i + 4U]);
+    const auto* lc = InstructionAs<LoadConstantInstruction>(&insns[i + 5U]);
+    const auto* res = InstructionAs<ResultRowInstruction>(&insns[i + 6U]);
+    const auto* j_end = InstructionAs<JumpInstruction>(&insns[i + 8U]);
     if (j_first == nullptr || cmp == nullptr || j_dup == nullptr || cp == nullptr ||
         lc == nullptr || res == nullptr || j_end == nullptr) {
       continue;
@@ -288,8 +289,8 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
     if (close_pc + 1U >= insns.size()) {
       continue;
     }
-    const auto* cl = std::get_if<CloseCursorInstruction>(&insns[close_pc]);
-    const auto* halt = std::get_if<HaltInstruction>(&insns[close_pc + 1U]);
+    const auto* cl = InstructionAs<CloseCursorInstruction>(&insns[close_pc]);
+    const auto* halt = InstructionAs<HaltInstruction>(&insns[close_pc + 1U]);
     if (cl == nullptr || cl->cursor != next->cursor || halt == nullptr) {
       continue;
     }
@@ -325,7 +326,7 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
   //                         next C; ... rewind_sorter S; read_sorter_field S, 0 -> out; yield; ...
   bool has_sorter = false;
   SorterId sorter_id{0};
-  if (const auto* os = std::get_if<OpenSorterInstruction>(&insns[pos]); os != nullptr) {
+  if (const auto* os = InstructionAs<OpenSorterInstruction>(&insns[pos]); os != nullptr) {
     has_sorter = true;
     sorter_id = os->sorter;
     ++pos;
@@ -333,8 +334,8 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
   if (pos + 3U >= desc.end.value()) {
     return false;
   }
-  const auto* oc = std::get_if<OpenReadCursorInstruction>(&insns[pos]);
-  const auto* rw = std::get_if<RewindInstruction>(&insns[pos + 1U]);
+  const auto* oc = InstructionAs<OpenReadCursorInstruction>(&insns[pos]);
+  const auto* rw = InstructionAs<RewindInstruction>(&insns[pos + 1U]);
   if (oc == nullptr || rw == nullptr || rw->cursor != oc->cursor ||
       !IsBtreeReadCursor(program, oc->cursor)) {
     return false;
@@ -348,8 +349,8 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
   out = UnionBranchScan{.cursor = oc->cursor, .source = *src};
   std::size_t p = loop_pc + 1U;
   if (p + 1U < desc.end.value()) {
-    if (const auto* lc = std::get_if<LoadConstantInstruction>(&insns[p]); lc != nullptr) {
-      const auto* bin = std::get_if<BinaryInstruction>(&insns[p + 1U]);
+    if (const auto* lc = InstructionAs<LoadConstantInstruction>(&insns[p]); lc != nullptr) {
+      const auto* bin = InstructionAs<BinaryInstruction>(&insns[p + 1U]);
       const auto cst = program.constant(lc->constant).integer_value();
       if (bin == nullptr || !cst.has_value() || bin->left != val_reg || bin->right != lc->output ||
           !IsSupportedIntBinaryOp(bin->operation)) {
@@ -363,7 +364,7 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
     }
   }
   if (p < desc.end.value()) {
-    if (const auto* cp = std::get_if<CopyInstruction>(&insns[p]); cp != nullptr) {
+    if (const auto* cp = InstructionAs<CopyInstruction>(&insns[p]); cp != nullptr) {
       if (cp->input != val_reg) {
         return false;
       }
@@ -375,8 +376,8 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
     if (p + 1U >= desc.end.value()) {
       return false;
     }
-    const auto* yld = std::get_if<YieldCoroutineInstruction>(&insns[p]);
-    const auto* nx = std::get_if<NextInstruction>(&insns[p + 1U]);
+    const auto* yld = InstructionAs<YieldCoroutineInstruction>(&insns[p]);
+    const auto* nx = InstructionAs<NextInstruction>(&insns[p + 1U]);
     if (yld == nullptr || nx == nullptr || val_reg != desc.first_output ||
         nx->cursor != oc->cursor || nx->next_target.value() != loop_pc) {
       return false;
@@ -386,8 +387,8 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
   if (p + 1U >= desc.end.value()) {
     return false;
   }
-  const auto* is = std::get_if<InsertSorterInstruction>(&insns[p]);
-  const auto* nx = std::get_if<NextInstruction>(&insns[p + 1U]);
+  const auto* is = InstructionAs<InsertSorterInstruction>(&insns[p]);
+  const auto* nx = InstructionAs<NextInstruction>(&insns[p + 1U]);
   if (is == nullptr || nx == nullptr || is->sorter != sorter_id || is->first_value != val_reg ||
       is->value_count != 1U || nx->cursor != oc->cursor || nx->next_target.value() != loop_pc) {
     return false;
@@ -420,12 +421,12 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
   //   8: compare_records id=0 l=dstA r=dstB
   //   ... no limit/offset: every ResultRowInstruction in [0..54] is 1-col directly followed by
   //       Jump or ResumeCoroutine!
-  const auto* init0 = std::get_if<InitCoroutineInstruction>(&insns[4]);
-  const auto* res0 = std::get_if<ResumeCoroutineInstruction>(&insns[5]);
-  const auto* init1 = std::get_if<InitCoroutineInstruction>(&insns[6]);
-  const auto* res1 = std::get_if<ResumeCoroutineInstruction>(&insns[7]);
-  const auto* merge_cmp = std::get_if<CompareRecordsInstruction>(&insns[8]);
-  const auto* j_eq = std::get_if<JumpIfInstruction>(&insns[9]);
+  const auto* init0 = InstructionAs<InitCoroutineInstruction>(&insns[4]);
+  const auto* res0 = InstructionAs<ResumeCoroutineInstruction>(&insns[5]);
+  const auto* init1 = InstructionAs<InitCoroutineInstruction>(&insns[6]);
+  const auto* res1 = InstructionAs<ResumeCoroutineInstruction>(&insns[7]);
+  const auto* merge_cmp = InstructionAs<CompareRecordsInstruction>(&insns[8]);
+  const auto* j_eq = InstructionAs<JumpIfInstruction>(&insns[9]);
   if (init0 == nullptr || res0 == nullptr || init1 == nullptr || res1 == nullptr ||
       merge_cmp == nullptr || j_eq == nullptr || init0->coroutine.value() != 0U ||
       res0->coroutine.value() != 0U || !res0->first_destination.has_value() ||
@@ -444,13 +445,13 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
   }
   std::uint32_t result_rows = 0U;
   for (std::size_t i = 0U; i < main_end; ++i) {
-    if (std::holds_alternative<BinaryInstruction>(insns[i]) ||
-        std::holds_alternative<MustBeIntegerInstruction>(insns[i]) ||
-        std::holds_alternative<OpenTopNInstruction>(insns[i]) ||
-        std::holds_alternative<OpenSorterInstruction>(insns[i])) {
+    if (IsInstruction<BinaryInstruction>(insns[i]) ||
+        IsInstruction<MustBeIntegerInstruction>(insns[i]) ||
+        IsInstruction<OpenTopNInstruction>(insns[i]) ||
+        IsInstruction<OpenSorterInstruction>(insns[i])) {
       return false;
     }
-    if (const auto* rr = std::get_if<ResultRowInstruction>(&insns[i]); rr != nullptr) {
+    if (const auto* rr = InstructionAs<ResultRowInstruction>(&insns[i]); rr != nullptr) {
       if (rr->count != 1U) {
         return false;
       }
@@ -459,7 +460,7 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
   }
   // Standard UNION emits 4 ResultRow sites (left merge, right merge, drain left, drain right).
   // INTERSECT/EXCEPT have fewer ResultRow sites!
-  if (result_rows != 4U || !std::holds_alternative<HaltInstruction>(insns[main_end - 1U])) {
+  if (result_rows != 4U || !IsInstruction<HaltInstruction>(insns[main_end - 1U])) {
     return false;
   }
 
@@ -638,25 +639,33 @@ void Vm::Impl::AnalyzeFastKernels() noexcept {
     if (program_->uses_extra_databases()) {
       return;
     }
-    if (TryAnalyzeWriteKernels()) {
+    if ((!program_->write_cursors().empty() ||
+         program_->statement_kind() == ProgramStatementKind::Delete) &&
+        TryAnalyzeWriteKernels()) {
       return;
     }
-    if (TryAnalyzePointAndJoinKernels()) {
+    if (!program_->cursors().empty() && TryAnalyzePointAndJoinKernels()) {
       return;
     }
-    if (TryAnalyzeIntUnion(*program_, fast_kernels_)) {
+    if (program_->coroutines().size() == 2U && TryAnalyzeIntUnion(*program_, fast_kernels_)) {
       return;
     }
-    if (TryAnalyzeSortedIntDistinct(*program_, fast_kernels_)) {
+    if (!program_->cursors().empty() && program_->result_columns().size() == 1U &&
+        program_->aggregates().empty() && program_->sorters().empty() &&
+        program_->top_ns().empty() && program_->coroutines().empty() &&
+        TryAnalyzeSortedIntDistinct(*program_, fast_kernels_)) {
       return;
     }
-    if (TryAnalyzeScanTopNReject(*program_, fast_kernels_)) {
+    if (!program_->top_ns().empty() && TryAnalyzeScanTopNReject(*program_, fast_kernels_)) {
       return;
     }
-    if (TryAnalyzeGlobalScanAggregate(*program_, aggregates_, fast_kernels_)) {
+    if (!program_->aggregates().empty() &&
+        TryAnalyzeGlobalScanAggregate(*program_, aggregates_, fast_kernels_)) {
       return;
     }
-    (void)TryAnalyzeJoinFilterWindowKernels();
+    if (!program_->windows().empty() || !program_->aggregates().empty()) {
+      (void)TryAnalyzeJoinFilterWindowKernels();
+    }
   }
 }
 

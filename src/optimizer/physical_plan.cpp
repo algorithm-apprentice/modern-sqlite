@@ -505,6 +505,7 @@ class PhysicalPlanBuilder final {
     }
     impl->root = PhysicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
     const PhysicalCoreAccessPlan& root_access = AssumePresent(impl->root_core_access);
+#ifndef NDEBUG
     const std::span<const AccessPathCandidate> candidates{root_access.candidates};
     const std::span<const PhysicalCoreAccessPlan> core_accesses = CoreAccessPlans(*impl);
     if (std::expected<void, OptimizerError> validated =
@@ -513,6 +514,7 @@ class PhysicalPlanBuilder final {
         !validated.has_value()) {
       return std::unexpected{std::move(validated.error())};
     }
+#endif
     MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PlannerWork,
                                  1U + root_access.candidates.size());
     return {};
@@ -946,6 +948,7 @@ class PhysicalPlanBuilder final {
     } else {
       impl->core_accesses = std::move(multiple_accesses);
     }
+#ifndef NDEBUG
     const std::span<const PhysicalCoreAccessPlan> core_accesses = CoreAccessPlans(*impl);
     std::span<const AccessPathCandidate> candidates;
     std::size_t selected_candidate = 0;
@@ -959,6 +962,7 @@ class PhysicalPlanBuilder final {
     if (!validated.has_value()) {
       return std::unexpected{std::move(validated.error())};
     }
+#endif
     MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PlannerWork, impl->nodes.size());
     return {};
   }

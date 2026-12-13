@@ -1371,6 +1371,8 @@ struct Vm::Impl {
   std::vector<vm_detail::ResolvedCall> resolved_calls_;
   std::vector<std::uint32_t> resolved_call_slots_;
   vm_detail::VmFastOpProgram fast_ops_;
+  std::uint32_t fast_ops_loop_ticks_ = 0U;
+  bool fast_ops_attempted_ = false;
   bool fast_ops_constants_loaded_ = false;
   RecordCodecOptions record_options_;
   VmState state_ = VmState::Ready;

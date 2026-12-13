@@ -28,6 +28,8 @@ LoweringResult<SymbolId> PlanLowerer::AddNamedSymbol(std::string_view name) {
 }
 
 LoweringResult<void> PlanLowerer::AddBoundSymbols() {
+  symbol_names_.reserve(symbol_names_.size() + collations_.size() + functions_.size() +
+                        aggregate_functions_.size() + 1U);
   collation_symbols_.reserve(collations_.size());
   for (const BoundCollation& collation : collations_) {
     auto symbol = AddNamedSymbol(collation.name);

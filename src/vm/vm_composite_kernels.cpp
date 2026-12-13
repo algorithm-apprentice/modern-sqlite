@@ -128,7 +128,7 @@ struct DecodedIndexThreeInts {
                                                          std::uint8_t agg_count,
                                                          bool expect_result_first) noexcept {
   std::size_t p = start;
-  while (p < insns.size() && std::holds_alternative<CloseCursorInstruction>(insns[p])) {
+  while (p < insns.size() && IsInstruction<CloseCursorInstruction>(insns[p])) {
     ++p;
   }
   const std::size_t need = static_cast<std::size_t>(agg_count) * 3U + 2U;
@@ -137,7 +137,7 @@ struct DecodedIndexThreeInts {
   }
   std::array<std::uint32_t, kMaxFastAggregates> fin_outs{};
   for (std::uint8_t i = 0U; i < agg_count; ++i) {
-    const auto* fin = std::get_if<FinalizeAggregateInstruction>(&insns[p + i]);
+    const auto* fin = InstructionAs<FinalizeAggregateInstruction>(&insns[p + i]);
     if (fin == nullptr || fin->aggregate.value() != i) {
       return false;
     }
@@ -145,7 +145,7 @@ struct DecodedIndexThreeInts {
   }
   p += agg_count;
   for (std::uint8_t i = 0U; i < agg_count; ++i) {
-    const auto* cls = std::get_if<CloseAggregateInstruction>(&insns[p + i]);
+    const auto* cls = InstructionAs<CloseAggregateInstruction>(&insns[p + i]);
     if (cls == nullptr || cls->aggregate.value() != i) {
       return false;
     }
@@ -153,15 +153,15 @@ struct DecodedIndexThreeInts {
   p += agg_count;
   std::array<std::uint32_t, kMaxFastAggregates> copy_outs{};
   for (std::uint8_t i = 0U; i < agg_count; ++i) {
-    const auto* cp = std::get_if<CopyInstruction>(&insns[p + i]);
+    const auto* cp = InstructionAs<CopyInstruction>(&insns[p + i]);
     if (cp == nullptr || cp->input.value() != fin_outs[i]) {
       return false;
     }
     copy_outs[i] = cp->output.value();
   }
   p += agg_count;
-  const auto* rr = std::get_if<ResultRowInstruction>(&insns[p]);
-  const auto* hlt = std::get_if<HaltInstruction>(&insns[p + 1U]);
+  const auto* rr = InstructionAs<ResultRowInstruction>(&insns[p]);
+  const auto* hlt = InstructionAs<HaltInstruction>(&insns[p + 1U]);
   if (rr == nullptr || hlt == nullptr || rr->count != agg_count) {
     return false;
   }
@@ -250,7 +250,7 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
     return false;
   }
   for (std::size_t i = 0U; i < agg_cnt; ++i) {
-    const auto* oa = std::get_if<OpenAggregateInstruction>(&insns[i]);
+    const auto* oa = InstructionAs<OpenAggregateInstruction>(&insns[i]);
     if (oa == nullptr || oa->aggregate.value() != i) {
       return false;
     }
@@ -260,11 +260,12 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
   ParameterId k0_param{0};
   std::int64_t k0_const = 0;
   RegisterId k0_reg{0};
-  if (const auto* lp = std::get_if<LoadParameterInstruction>(&insns[base]); lp != nullptr) {
+  if (const auto* lp = InstructionAs<LoadParameterInstruction>(&insns[base]); lp != nullptr) {
     k0_is_param = true;
     k0_param = lp->parameter;
     k0_reg = lp->output;
-  } else if (const auto* lc0 = std::get_if<LoadConstantInstruction>(&insns[base]); lc0 != nullptr) {
+  } else if (const auto* lc0 = InstructionAs<LoadConstantInstruction>(&insns[base]);
+             lc0 != nullptr) {
     const auto iv = program_->constant(lc0->constant).integer_value();
     if (!iv.has_value()) {
       return false;
@@ -276,20 +277,20 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
     return false;
   }
 
-  const auto* jn0 = std::get_if<JumpIfInstruction>(&insns[base + 1U]);
-  const auto* lc_lo = std::get_if<LoadConstantInstruction>(&insns[base + 2U]);
-  const auto* jn1 = std::get_if<JumpIfInstruction>(&insns[base + 3U]);
-  const auto* cp0 = std::get_if<CopyInstruction>(&insns[base + 4U]);
-  const auto* af0 = std::get_if<ApplyAffinityInstruction>(&insns[base + 5U]);
-  const auto* cp1 = std::get_if<CopyInstruction>(&insns[base + 6U]);
-  const auto* af1 = std::get_if<ApplyAffinityInstruction>(&insns[base + 7U]);
-  const auto* open_idx = std::get_if<OpenReadCursorInstruction>(&insns[base + 8U]);
-  const auto* seek_idx = std::get_if<SeekIndexInstruction>(&insns[base + 9U]);
-  const auto* lc_hi = std::get_if<LoadConstantInstruction>(&insns[base + 10U]);
-  const auto* jnn_hi = std::get_if<JumpIfInstruction>(&insns[base + 11U]);
-  const auto* cp_hi = std::get_if<CopyInstruction>(&insns[base + 14U]);
-  const auto* af_hi = std::get_if<ApplyAffinityInstruction>(&insns[base + 15U]);
-  const auto* chk1 = std::get_if<CheckIndexRangeInstruction>(&insns[base + 16U]);
+  const auto* jn0 = InstructionAs<JumpIfInstruction>(&insns[base + 1U]);
+  const auto* lc_lo = InstructionAs<LoadConstantInstruction>(&insns[base + 2U]);
+  const auto* jn1 = InstructionAs<JumpIfInstruction>(&insns[base + 3U]);
+  const auto* cp0 = InstructionAs<CopyInstruction>(&insns[base + 4U]);
+  const auto* af0 = InstructionAs<ApplyAffinityInstruction>(&insns[base + 5U]);
+  const auto* cp1 = InstructionAs<CopyInstruction>(&insns[base + 6U]);
+  const auto* af1 = InstructionAs<ApplyAffinityInstruction>(&insns[base + 7U]);
+  const auto* open_idx = InstructionAs<OpenReadCursorInstruction>(&insns[base + 8U]);
+  const auto* seek_idx = InstructionAs<SeekIndexInstruction>(&insns[base + 9U]);
+  const auto* lc_hi = InstructionAs<LoadConstantInstruction>(&insns[base + 10U]);
+  const auto* jnn_hi = InstructionAs<JumpIfInstruction>(&insns[base + 11U]);
+  const auto* cp_hi = InstructionAs<CopyInstruction>(&insns[base + 14U]);
+  const auto* af_hi = InstructionAs<ApplyAffinityInstruction>(&insns[base + 15U]);
+  const auto* chk1 = InstructionAs<CheckIndexRangeInstruction>(&insns[base + 16U]);
   if (jn0 == nullptr || lc_lo == nullptr || jn1 == nullptr || cp0 == nullptr || af0 == nullptr ||
       cp1 == nullptr || af1 == nullptr || open_idx == nullptr || seek_idx == nullptr ||
       lc_hi == nullptr || jnn_hi == nullptr || cp_hi == nullptr || af_hi == nullptr ||
@@ -335,13 +336,13 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
 
   // Detect optional non-covering index-to-table seek prologue.
   if (pos + 7U < insns.size()) {
-    const auto* rf_rid1 = std::get_if<ReadFieldInstruction>(&insns[pos]);
-    const auto* open_tbl = std::get_if<OpenReadCursorInstruction>(&insns[pos + 1U]);
-    const auto* seek_tbl1 = std::get_if<SeekTableRowIdInstruction>(&insns[pos + 2U]);
-    const auto* jmp_body = std::get_if<JumpInstruction>(&insns[pos + 3U]);
-    const auto* chk2 = std::get_if<CheckIndexRangeInstruction>(&insns[pos + 4U]);
-    const auto* rf_rid2 = std::get_if<ReadFieldInstruction>(&insns[pos + 5U]);
-    const auto* seek_tbl2 = std::get_if<SeekTableRowIdInstruction>(&insns[pos + 6U]);
+    const auto* rf_rid1 = InstructionAs<ReadFieldInstruction>(&insns[pos]);
+    const auto* open_tbl = InstructionAs<OpenReadCursorInstruction>(&insns[pos + 1U]);
+    const auto* seek_tbl1 = InstructionAs<SeekTableRowIdInstruction>(&insns[pos + 2U]);
+    const auto* jmp_body = InstructionAs<JumpInstruction>(&insns[pos + 3U]);
+    const auto* chk2 = InstructionAs<CheckIndexRangeInstruction>(&insns[pos + 4U]);
+    const auto* rf_rid2 = InstructionAs<ReadFieldInstruction>(&insns[pos + 5U]);
+    const auto* seek_tbl2 = InstructionAs<SeekTableRowIdInstruction>(&insns[pos + 6U]);
     if (rf_rid1 != nullptr && open_tbl != nullptr && seek_tbl1 != nullptr &&
         seek_tbl1->without_rowid_pk_count == 0U && jmp_body != nullptr && chk2 != nullptr &&
         rf_rid2 != nullptr && seek_tbl2 != nullptr && seek_tbl2->without_rowid_pk_count == 0U &&
@@ -383,7 +384,7 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
   std::uint8_t seen_count = 0U;
 
   while (pos < insns.size()) {
-    if (const auto* rf = std::get_if<ReadFieldInstruction>(&insns[pos]);
+    if (const auto* rf = InstructionAs<ReadFieldInstruction>(&insns[pos]);
         rf != nullptr && !rf->missing_value_affinity.has_value()) {
       const bool from_index = (rf->cursor == open_idx->cursor);
       const bool from_table = has_table_cursor && (rf->cursor == table_cursor);
@@ -415,7 +416,7 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
       ++pos;
       continue;
     }
-    if (const auto* ra = std::get_if<RealAffinityInstruction>(&insns[pos]);
+    if (const auto* ra = InstructionAs<RealAffinityInstruction>(&insns[pos]);
         ra != nullptr && ra->input == ra->output) {
       bool matched = false;
       for (std::uint8_t i = read_count; i > 0U; --i) {
@@ -431,7 +432,7 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
       ++pos;
       continue;
     }
-    if (const auto* sa = std::get_if<StepAggregateInstruction>(&insns[pos]); sa != nullptr) {
+    if (const auto* sa = InstructionAs<StepAggregateInstruction>(&insns[pos]); sa != nullptr) {
       const std::uint32_t aidx = sa->aggregate.value();
       if (aidx >= agg_cnt || agg_seen[aidx] || sa->effect_output.has_value()) {
         return false;
@@ -474,7 +475,7 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
   if (seen_count != agg_cnt || pos >= insns.size()) {
     return false;
   }
-  const auto* nxt = std::get_if<NextInstruction>(&insns[pos]);
+  const auto* nxt = InstructionAs<NextInstruction>(&insns[pos]);
   if (nxt == nullptr || nxt->cursor != open_idx->cursor ||
       nxt->next_target.value() != loop_target_pc) {
     return false;

@@ -740,7 +740,7 @@ DispatchResult Vm::Impl::CopyRegister(RegisterId destination, const SqlValue& so
 }
 void Vm::Impl::InitWindowSubtypeTracking() noexcept {
   for (const Instruction& insn : program_->instructions()) {
-    if (const auto* ev = std::get_if<EvaluateWindowInstruction>(&insn); ev != nullptr) {
+    if (const auto* ev = InstructionAs<EvaluateWindowInstruction>(&insn); ev != nullptr) {
       if (ev->input_relation.value() < relation_subtypes_.size()) {
         relation_subtypes_[ev->input_relation.value()].track = true;
       }
@@ -1510,7 +1510,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t address,
   const std::uint32_t returned = coroutine.return_address.value();
   assert(returned != 0U && returned <= program_->instructions().size());
   const auto* receiver =
-      std::get_if<ResumeCoroutineInstruction>(&program_->instructions()[returned - 1U]);
+      InstructionAs<ResumeCoroutineInstruction>(&program_->instructions()[returned - 1U]);
   if (receiver == nullptr) {
     assert(false && "BytecodeProgram::Build proves coroutine continuation is a matching resume");
     std::unreachable();
@@ -1930,15 +1930,15 @@ Status Vm::Impl::Initialize() {
   const std::span<const Instruction> instructions = program_->instructions();
   for (std::size_t index = 0; index < instructions.size(); ++index) {
     const Instruction& instruction = instructions[index];
-    if (const auto* compare = std::get_if<CompareInstruction>(&instruction); compare != nullptr) {
+    if (const auto* compare = InstructionAs<CompareInstruction>(&instruction); compare != nullptr) {
       auto collation = ResolveCollation(compare->collation);
       if (!collation.has_value()) {
         return std::unexpected(std::move(collation.error()));
       }
       continue;
     }
-    const auto* call = std::get_if<CallScalarInstruction>(&instruction);
-    const auto* column = std::get_if<CallColumnScalarInstruction>(&instruction);
+    const auto* call = InstructionAs<CallScalarInstruction>(&instruction);
+    const auto* column = InstructionAs<CallColumnScalarInstruction>(&instruction);
     if (call == nullptr && column == nullptr) {
       continue;
     }
@@ -1975,7 +1975,6 @@ Status Vm::Impl::Initialize() {
   functions_ = nullptr;
   available_collations_ = {};
   AnalyzeFastKernels();
-  BuildFastOps();
   return {};
 }
 

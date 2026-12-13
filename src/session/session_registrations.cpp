@@ -1037,40 +1037,44 @@ Status SessionRegistrationTable::RebuildSnapshot() try {
   }
 
   const FunctionRegistry& core = CoreFunctionRegistry();
-  next->scalars.reserve(core.functions().size() + custom_scalars_.size());
-  for (const ScalarFunction& builtin : core.functions()) {
-    if (!is_overridden_or_deleted(builtin.name(), builtin.arity())) {
-      next->scalars.push_back(builtin);
+  if (custom_scalars_.empty() && custom_aggregates_.empty() && deleted_builtins_.empty()) {
+    next->registry.emplace(core.functions(), core.aggregate_functions());
+  } else {
+    next->scalars.reserve(core.functions().size() + custom_scalars_.size());
+    for (const ScalarFunction& builtin : core.functions()) {
+      if (!is_overridden_or_deleted(builtin.name(), builtin.arity())) {
+        next->scalars.push_back(builtin);
+      }
     }
-  }
-  std::size_t name_idx = 0U;
-  for (const CustomScalarEntry& entry : custom_scalars_) {
-    next->scalars.emplace_back(next->owned_names[name_idx++], entry.arity, entry.determinism,
-                               FunctionCollationUse::None, entry.callback, entry.user_data.get());
-    if (entry.user_data != nullptr) {
-      next->user_data_keepers.push_back(entry.user_data);
+    std::size_t name_idx = 0U;
+    for (const CustomScalarEntry& entry : custom_scalars_) {
+      next->scalars.emplace_back(next->owned_names[name_idx++], entry.arity, entry.determinism,
+                                 FunctionCollationUse::None, entry.callback, entry.user_data.get());
+      if (entry.user_data != nullptr) {
+        next->user_data_keepers.push_back(entry.user_data);
+      }
     }
-  }
 
-  next->owned_aggregates.reserve(custom_aggregates_.size());
-  next->aggregate_ptrs.reserve(core.aggregate_functions().size() + custom_aggregates_.size());
-  for (const AggregateFunction& builtin : core.aggregate_functions()) {
-    if (!is_overridden_or_deleted(builtin.name(), builtin.arity())) {
-      next->aggregate_ptrs.push_back(&builtin);
+    next->owned_aggregates.reserve(custom_aggregates_.size());
+    next->aggregate_ptrs.reserve(core.aggregate_functions().size() + custom_aggregates_.size());
+    for (const AggregateFunction& builtin : core.aggregate_functions()) {
+      if (!is_overridden_or_deleted(builtin.name(), builtin.arity())) {
+        next->aggregate_ptrs.push_back(&builtin);
+      }
     }
-  }
-  for (const CustomAggregateEntry& entry : custom_aggregates_) {
-    CustomAggregateHooks hooks = entry.hooks;
-    hooks.user_data = entry.user_data.get();
-    next->owned_aggregates.push_back(AggregateFunction::CreateCustom(
-        next->owned_names[name_idx++], entry.arity, entry.determinism, hooks));
-    next->aggregate_ptrs.push_back(next->owned_aggregates.back().get());
-    if (entry.user_data != nullptr) {
-      next->user_data_keepers.push_back(entry.user_data);
+    for (const CustomAggregateEntry& entry : custom_aggregates_) {
+      CustomAggregateHooks hooks = entry.hooks;
+      hooks.user_data = entry.user_data.get();
+      next->owned_aggregates.push_back(AggregateFunction::CreateCustom(
+          next->owned_names[name_idx++], entry.arity, entry.determinism, hooks));
+      next->aggregate_ptrs.push_back(next->owned_aggregates.back().get());
+      if (entry.user_data != nullptr) {
+        next->user_data_keepers.push_back(entry.user_data);
+      }
     }
-  }
 
-  next->registry.emplace(next->scalars, next->aggregate_ptrs);
+    next->registry.emplace(next->scalars, next->aggregate_ptrs);
+  }
 
   // Built-in collations first unless overridden by a custom collation of the same name.
   next->owned_collations = custom_collations_;

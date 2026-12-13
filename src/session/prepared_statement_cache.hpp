@@ -114,8 +114,7 @@ class PreparedReadCache final {
     for (Entry& entry : entries_) {
       entry.Reset();
     }
-    bucket_heads_.fill(kNoBucket);
-    next_evict_ = 0U;
+    set_next_way_.fill(0U);
     size_ = 0U;
   }
 
@@ -140,18 +139,12 @@ class PreparedReadCache final {
       return false;
     }
     const std::uint64_t hash = HashSql(sql);
-    const std::size_t mask = kBucketCount - 1U;
-    std::size_t bucket = static_cast<std::size_t>(hash) & mask;
-    for (std::size_t probes = 0U; probes < kBucketCount; ++probes) {
-      const std::uint8_t slot = bucket_heads_[bucket];
-      if (slot == kNoBucket) {
-        return false;
-      }
-      const Entry& entry = entries_[slot];
+    const std::size_t base = (static_cast<std::size_t>(hash) & (kSetCount - 1U)) * kWays;
+    for (std::size_t way = 0U; way < kWays; ++way) {
+      const Entry& entry = entries_[base + way];
       if (entry.occupied && entry.hash == hash && entry.source_sql == sql) {
         return true;
       }
-      bucket = (bucket + 1U) & mask;
     }
     return false;
   }
@@ -161,13 +154,10 @@ class PreparedReadCache final {
       return std::optional<Hit>{};
     }
     const std::uint64_t hash = HashSql(key.source_sql);
-    const std::size_t mask = kBucketCount - 1U;
-    std::size_t bucket = static_cast<std::size_t>(hash) & mask;
-    for (std::size_t probes = 0U; probes < kBucketCount; ++probes) {
-      const std::uint8_t slot = bucket_heads_[bucket];
-      if (slot == kNoBucket) {
-        return std::optional<Hit>{};
-      }
+    const std::size_t set_idx = static_cast<std::size_t>(hash) & (kSetCount - 1U);
+    const std::size_t base = set_idx * kWays;
+    for (std::size_t way = 0U; way < kWays; ++way) {
+      const std::size_t slot = base + way;
       Entry& entry = entries_[slot];
       if (entry.occupied && entry.hash == hash &&
           entry.catalog_generation == key.catalog_generation &&
@@ -176,6 +166,7 @@ class PreparedReadCache final {
           entry.allow_auto_index == key.allow_auto_index &&
           entry.reverse_unordered_selects == key.reverse_unordered_selects &&
           entry.source_sql == key.source_sql) {
+        set_next_way_[set_idx] = static_cast<std::uint8_t>(way ^ 1U);
         std::unique_ptr<PreparedStatementExecution> exec;
         if (entry.recycled_execution != nullptr) {
           exec = std::move(entry.recycled_execution);
@@ -190,42 +181,49 @@ class PreparedReadCache final {
         Hit hit{
             .slot = slot,
             .consumed_offset = entry.consumed_offset,
-            .retained_sql = entry.retained_sql,
+            .retained_sql = entry.source_sql.substr(0U, entry.consumed_offset),
             .parameter_names = entry.parameter_names,
             .execution = std::move(exec),
         };
         return std::optional<Hit>{std::move(hit)};
       }
-      bucket = (bucket + 1U) & mask;
     }
     return std::optional<Hit>{};
   }
 
   // Best-effort insert: swallows std::bad_alloc so caching never introduces OOM failures.
   [[nodiscard]] std::size_t TryInsert(
-      const LookupKey& key, std::size_t consumed_offset, std::string_view retained_sql,
+      const LookupKey& key, std::size_t consumed_offset,
       std::shared_ptr<const SessionRegistrationSnapshot> registrations,
       std::shared_ptr<const BytecodeProgram> program,
       const std::vector<std::optional<std::string>>& parameter_names) noexcept {
     if (key.source_sql.empty() || key.source_sql.size() > kMaxCachedSqlBytes ||
-        registrations == nullptr || program == nullptr ||
+        consumed_offset > key.source_sql.size() || registrations == nullptr || program == nullptr ||
         program->register_count() > kMaxCachedRegisters) {
       return kNoSlot;
     }
-    std::size_t slot = next_evict_;
-    bool was_occupied = false;
+    const std::uint64_t hash = HashSql(key.source_sql);
+    const std::size_t set_idx = static_cast<std::size_t>(hash) & (kSetCount - 1U);
+    const std::size_t base = set_idx * kWays;
+    std::size_t chosen_way = set_next_way_[set_idx];
+    for (std::size_t way = 0U; way < kWays; ++way) {
+      const Entry& cand = entries_[base + way];
+      if (!cand.occupied || (cand.hash == hash && cand.source_sql == key.source_sql)) {
+        chosen_way = way;
+        break;
+      }
+    }
+    const std::size_t slot = base + chosen_way;
+    set_next_way_[set_idx] = static_cast<std::uint8_t>(chosen_way ^ 1U);
     try {
-      const std::uint64_t hash = HashSql(key.source_sql);
-      next_evict_ = (next_evict_ + 1U) % kCapacity;
       Entry& entry = entries_[slot];
-      was_occupied = entry.occupied;
+      const bool was_occupied = entry.occupied;
       entry.Reset();
       if (was_occupied) {
         --size_;
       }
       entry.hash = hash;
       entry.source_sql.assign(key.source_sql);
-      entry.retained_sql.assign(retained_sql);
       entry.consumed_offset = consumed_offset;
       entry.catalog_generation = key.catalog_generation;
       entry.registration_generation = key.registration_generation;
@@ -237,15 +235,12 @@ class PreparedReadCache final {
       entry.parameter_names = parameter_names;
       entry.occupied = true;
       ++size_;
-      RebuildBuckets();
       return slot;
     } catch (const std::bad_alloc&) {
       entries_[slot].Reset();
-      RebuildBuckets();
       return kNoSlot;
     } catch (const std::length_error&) {
       entries_[slot].Reset();
-      RebuildBuckets();
       return kNoSlot;
     }
   }
@@ -271,13 +266,12 @@ class PreparedReadCache final {
   }
 
  private:
-  static constexpr std::size_t kBucketCount = 128U;
-  static constexpr std::uint8_t kNoBucket = 0xFFU;
+  static constexpr std::size_t kWays = 2U;
+  static constexpr std::size_t kSetCount = kCapacity / kWays;
 
   struct Entry {
     std::uint64_t hash = 0U;
     std::string source_sql;
-    std::string retained_sql;
     std::size_t consumed_offset = 0U;
     std::uint64_t catalog_generation = 0U;
     std::uint64_t registration_generation = 0U;
@@ -296,7 +290,6 @@ class PreparedReadCache final {
       program.reset();
       registrations.reset();
       source_sql.clear();
-      retained_sql.clear();
       parameter_names.clear();
       occupied = false;
     }
@@ -314,28 +307,8 @@ class PreparedReadCache final {
     return h;
   }
 
-  void RebuildBuckets() noexcept {
-    bucket_heads_.fill(kNoBucket);
-    const std::size_t mask = kBucketCount - 1U;
-    for (std::size_t slot = 0U; slot < kCapacity; ++slot) {
-      if (!entries_[slot].occupied) {
-        continue;
-      }
-      std::size_t bucket = static_cast<std::size_t>(entries_[slot].hash) & mask;
-      while (bucket_heads_[bucket] != kNoBucket) {
-        bucket = (bucket + 1U) & mask;
-      }
-      bucket_heads_[bucket] = static_cast<std::uint8_t>(slot);
-    }
-  }
-
   std::array<Entry, kCapacity> entries_{};
-  std::array<std::uint8_t, kBucketCount> bucket_heads_ = []() {
-    std::array<std::uint8_t, kBucketCount> init{};
-    init.fill(kNoBucket);
-    return init;
-  }();
-  std::size_t next_evict_ = 0U;
+  std::array<std::uint8_t, kSetCount> set_next_way_{};
   std::size_t size_ = 0U;
 };
 

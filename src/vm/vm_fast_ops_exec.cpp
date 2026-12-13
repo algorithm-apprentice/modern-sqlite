@@ -132,7 +132,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
   };
   const auto fallback_binary = [&](const FastOp& op) -> bool {
     flush_active_batch();
-    BinaryInstruction patched = std::get<BinaryInstruction>(orig_insns[op.orig_pc]);
+    BinaryInstruction patched = InstructionGet<BinaryInstruction>(orig_insns[op.orig_pc]);
     patched.left = RegisterId{op.a};
     patched.right = RegisterId{op.b};
     patched.output = RegisterId{op.c};
@@ -144,7 +144,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
   };
   const auto fallback_unary = [&](const FastOp& op) -> bool {
     flush_active_batch();
-    UnaryInstruction patched = std::get<UnaryInstruction>(orig_insns[op.orig_pc]);
+    UnaryInstruction patched = InstructionGet<UnaryInstruction>(orig_insns[op.orig_pc]);
     patched.input = RegisterId{op.a};
     patched.output = RegisterId{op.c};
     DispatchResult res = Execute(op.orig_pc, patched);
@@ -155,7 +155,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
   };
   const auto fallback_compare = [&](const FastOp& op) -> bool {
     flush_active_batch();
-    CompareInstruction patched = std::get<CompareInstruction>(orig_insns[op.orig_pc]);
+    CompareInstruction patched = InstructionGet<CompareInstruction>(orig_insns[op.orig_pc]);
     patched.left = RegisterId{op.a};
     patched.right = RegisterId{op.b};
     patched.output = RegisterId{op.c};
@@ -293,7 +293,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
       taken = (EvaluateOrdering(ord, Cmp) == jump_on_match);
     } else {
       flush_active_batch();
-      CompareInstruction patched = std::get<CompareInstruction>(orig_insns[op.orig_pc]);
+      CompareInstruction patched = InstructionGet<CompareInstruction>(orig_insns[op.orig_pc]);
       patched.left = RegisterId{op.a};
       patched.right = RegisterId{op.b};
       DispatchResult res = Execute(op.orig_pc, patched);
@@ -1088,7 +1088,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         }
         flush_active_batch();
         DispatchResult res =
-            Execute(op.orig_pc, std::get<ReadFieldInstruction>(orig_insns[op.orig_pc]));
+            Execute(op.orig_pc, InstructionGet<ReadFieldInstruction>(orig_insns[op.orig_pc]));
         if (!res.has_value()) {
           return fail_step(op.orig_pc, std::move(res.error()));
         }
@@ -1132,7 +1132,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         }
         flush_active_batch();
         DispatchResult res =
-            Execute(op.orig_pc, std::get<ReadRowIdInstruction>(orig_insns[op.orig_pc]));
+            Execute(op.orig_pc, InstructionGet<ReadRowIdInstruction>(orig_insns[op.orig_pc]));
         if (!res.has_value()) {
           return fail_step(op.orig_pc, std::move(res.error()));
         }
@@ -1280,7 +1280,8 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         }
         flush_active_batch();
         program_counter_ = op.orig_pc + 1U;
-        DispatchResult res = Execute(op.orig_pc, std::get<NextInstruction>(orig_insns[op.orig_pc]));
+        DispatchResult res =
+            Execute(op.orig_pc, InstructionGet<NextInstruction>(orig_insns[op.orig_pc]));
         if (!res.has_value()) {
           return fail_step(op.orig_pc, std::move(res.error()));
         }
@@ -1422,8 +1423,8 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           }
         }
         flush_active_batch();
-        DispatchResult res =
-            Execute(op.orig_pc, std::get<CallColumnScalarInstruction>(orig_insns[op.orig_pc]));
+        DispatchResult res = Execute(
+            op.orig_pc, InstructionGet<CallColumnScalarInstruction>(orig_insns[op.orig_pc]));
         if (!res.has_value()) {
           return fail_step(op.orig_pc, std::move(res.error()));
         }
@@ -1603,7 +1604,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         }
         flush_active_batch();
         DispatchResult res =
-            Execute(op.orig_pc, std::get<StepAggregateInstruction>(orig_insns[op.orig_pc]));
+            Execute(op.orig_pc, InstructionGet<StepAggregateInstruction>(orig_insns[op.orig_pc]));
         if (!res.has_value()) {
           return fail_step(op.orig_pc, std::move(res.error()));
         }

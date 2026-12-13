@@ -1021,6 +1021,8 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
         !upd->from.empty() || trigger_internal::UpdateHasMultiColumnSubquery(tree, *upd);
   } else if (const auto* del = std::get_if<DeleteStatement>(&tree.statement()); del != nullptr) {
     has_upsert_or_returning = !del->returning.empty();
+  } else {
+    return std::unique_ptr<TriggeredMutation>{};
   }
   if (catalog == nullptr) {
     return std::unique_ptr<TriggeredMutation>{};

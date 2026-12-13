@@ -360,10 +360,10 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
     const auto kind = static_cast<InstructionKind>(instruction.index());
     switch (kind) {
       case InstructionKind::Jump:
-        pc = instructions + std::get<JumpInstruction>(instruction).target.value();
+        pc = instructions + InstructionGet<JumpInstruction>(instruction).target.value();
         continue;
       case InstructionKind::JumpIf: {
-        const auto& op = std::get<JumpIfInstruction>(instruction);
+        const auto& op = InstructionGet<JumpIfInstruction>(instruction);
         const SqlValue& input = regs[op.input.value()];
         bool should_jump = false;
         const SqlValueType type = input.type();
@@ -401,17 +401,17 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         continue;
       }
       case InstructionKind::LoadConstant: {
-        const auto& op = std::get<LoadConstantInstruction>(instruction);
+        const auto& op = InstructionGet<LoadConstantInstruction>(instruction);
         SqlValueAccess::BorrowStable(regs[op.output.value()], program_->constant(op.constant));
         continue;
       }
       case InstructionKind::LoadParameter: {
-        const auto& op = std::get<LoadParameterInstruction>(instruction);
+        const auto& op = InstructionGet<LoadParameterInstruction>(instruction);
         SqlValueAccess::BorrowStable(regs[op.output.value()], parameters_[op.parameter.value()]);
         continue;
       }
       case InstructionKind::Copy: {
-        const auto& op = std::get<CopyInstruction>(instruction);
+        const auto& op = InstructionGet<CopyInstruction>(instruction);
         const SqlValue& src = regs[op.input.value()];
         const SqlValueType type = src.type();
         const std::uint8_t st = src.subtype();
@@ -440,12 +440,12 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::Move: {
-        const auto& op = std::get<MoveInstruction>(instruction);
+        const auto& op = InstructionGet<MoveInstruction>(instruction);
         MoveRegisters(op.first_input, op.first_output, op.count);
         continue;
       }
       case InstructionKind::Compare: {
-        const auto& op = std::get<CompareInstruction>(instruction);
+        const auto& op = InstructionGet<CompareInstruction>(instruction);
         const SqlValue& lhs = regs[op.left.value()];
         const SqlValue& rhs = regs[op.right.value()];
         const SqlValueType lt = lhs.type();
@@ -549,7 +549,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::Unary: {
-        const auto& op = std::get<UnaryInstruction>(instruction);
+        const auto& op = InstructionGet<UnaryInstruction>(instruction);
         const SqlValue& src = regs[op.input.value()];
         const SqlValueType st = src.type();
         if (st == SqlValueType::Null) {
@@ -595,7 +595,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::RealAffinity: {
-        const auto& op = std::get<RealAffinityInstruction>(instruction);
+        const auto& op = InstructionGet<RealAffinityInstruction>(instruction);
         const SqlValue& src = regs[op.input.value()];
         const SqlValueType st = src.type();
         if (st == SqlValueType::Integer) {
@@ -626,7 +626,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::Binary: {
-        const auto& op = std::get<BinaryInstruction>(instruction);
+        const auto& op = InstructionGet<BinaryInstruction>(instruction);
         const SqlValue& lhs = regs[op.left.value()];
         const SqlValue& rhs = regs[op.right.value()];
         const SqlValueType lt = lhs.type();
@@ -751,7 +751,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::OpenRead: {
-        const auto& op = std::get<OpenReadCursorInstruction>(instruction);
+        const auto& op = InstructionGet<OpenReadCursorInstruction>(instruction);
         const ReadCursorDescriptor& desc = program_->cursor(op.cursor);
         if (desc.database_index == 0U && desc.storage == CursorStorageKind::RowIdTable) {
           RuntimeCursor& rt = cursors_[op.cursor.value()];
@@ -819,7 +819,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::Close: {
-        const auto& op = std::get<CloseCursorInstruction>(instruction);
+        const auto& op = InstructionGet<CloseCursorInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (std::holds_alternative<TableBtreeCursor>(rt.storage) ||
             std::holds_alternative<IndexBtreeCursor>(rt.storage)) {
@@ -831,7 +831,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::NullRow: {
-        const auto& op = std::get<NullRowInstruction>(instruction);
+        const auto& op = InstructionGet<NullRowInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         const bool can_park = !op.enabled && write_cursors_.empty() && pager_ != nullptr &&
                               pager_->cache_page_count() < pager_->cache_capacity_pages();
@@ -860,7 +860,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::SeekRowId: {
-        const auto& op = std::get<SeekRowIdInstruction>(instruction);
+        const auto& op = InstructionGet<SeekRowIdInstruction>(instruction);
         const SqlValue& key = regs[op.key.value()];
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (key.type() == SqlValueType::Integer) {
@@ -919,7 +919,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::SeekTableRowId: {
-        const auto& op = std::get<SeekTableRowIdInstruction>(instruction);
+        const auto& op = InstructionGet<SeekTableRowIdInstruction>(instruction);
         const SqlValue& key = regs[op.key.value()];
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (op.without_rowid_pk_count == 0U && key.type() == SqlValueType::Integer) {
@@ -952,7 +952,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::SeekIndex: {
-        const auto& op = std::get<SeekIndexInstruction>(instruction);
+        const auto& op = InstructionGet<SeekIndexInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         auto& idx = rt.VerifiedStorage<IndexBtreeCursor>();
         rt.ClearRecordCache();
@@ -1006,7 +1006,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         continue;
       }
       case InstructionKind::CheckIndexRange: {
-        const auto& op = std::get<CheckIndexRangeInstruction>(instruction);
+        const auto& op = InstructionGet<CheckIndexRangeInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
           auto& idx = rt.VerifiedStorage<IndexBtreeCursor>();
@@ -1068,7 +1068,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::Next: {
-        const auto& op = std::get<NextInstruction>(instruction);
+        const auto& op = InstructionGet<NextInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
           if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
@@ -1086,6 +1086,23 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               rt.has_fast_rowid = true;
               rt.fast_columns_ready = false;
               pc = instructions + op.next_target.value();
+              if (!fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U && !has_progress &&
+                  limits_.maximum_instructions_per_step ==
+                      std::numeric_limits<std::uint64_t>::max()) {
+                fast_ops_attempted_ = true;
+                try {
+                  BuildFastOps();
+                } catch (const std::bad_alloc&) {
+                  fast_ops_.ops.clear();
+                  fast_ops_.orig_to_fast_pc.clear();
+                  fast_ops_.hoisted_constants.clear();
+                }
+                if (!fast_ops_.ops.empty()) {
+                  program_counter_ = op.next_target.value();
+                  flush_counters();
+                  return TryRunFastOps(step_out);
+                }
+              }
               continue;
             }
           } else if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
@@ -1101,6 +1118,23 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               rt.has_fast_rowid = false;
               rt.fast_columns_ready = false;
               pc = instructions + op.next_target.value();
+              if (!fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U && !has_progress &&
+                  limits_.maximum_instructions_per_step ==
+                      std::numeric_limits<std::uint64_t>::max()) {
+                fast_ops_attempted_ = true;
+                try {
+                  BuildFastOps();
+                } catch (const std::bad_alloc&) {
+                  fast_ops_.ops.clear();
+                  fast_ops_.orig_to_fast_pc.clear();
+                  fast_ops_.hoisted_constants.clear();
+                }
+                if (!fast_ops_.ops.empty()) {
+                  program_counter_ = op.next_target.value();
+                  flush_counters();
+                  return TryRunFastOps(step_out);
+                }
+              }
               continue;
             }
           }
@@ -1108,7 +1142,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::CallColumnScalar: {
-        const auto& op = std::get<CallColumnScalarInstruction>(instruction);
+        const auto& op = InstructionGet<CallColumnScalarInstruction>(instruction);
         const auto addr = static_cast<std::uint32_t>(pc - instructions) - 1U;
         if (addr < resolved_call_slots_.size()) {
           const std::uint32_t slot = resolved_call_slots_[addr];
@@ -1257,7 +1291,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::CallScalar: {
-        const auto& op = std::get<CallScalarInstruction>(instruction);
+        const auto& op = InstructionGet<CallScalarInstruction>(instruction);
         const auto addr = static_cast<std::uint32_t>(pc - instructions) - 1U;
         if (addr < resolved_call_slots_.size()) {
           const std::uint32_t slot = resolved_call_slots_[addr];
@@ -1430,7 +1464,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::ReadField: {
-        const auto& op = std::get<ReadFieldInstruction>(instruction);
+        const auto& op = InstructionGet<ReadFieldInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
           const ReadCursorDescriptor& desc = program_->cursor(op.cursor);
@@ -1556,7 +1590,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::ReadRowId: {
-        const auto& op = std::get<ReadRowIdInstruction>(instruction);
+        const auto& op = InstructionGet<ReadRowIdInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
           if (rt.has_fast_rowid && rt.fast_row_counter == fast_row_epoch_) {
@@ -1583,7 +1617,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::StepAggregate: {
-        const auto& op = std::get<StepAggregateInstruction>(instruction);
+        const auto& op = InstructionGet<StepAggregateInstruction>(instruction);
         RuntimeAggregate& rt = aggregates_[op.aggregate.value()];
         assert(rt.function != nullptr);
         AggregateState& state = vm_detail::VerifiedOpen(rt.state);
@@ -1611,7 +1645,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::CheckTopN: {
-        const auto& op = std::get<CheckTopNInstruction>(instruction);
+        const auto& op = InstructionGet<CheckTopNInstruction>(instruction);
         BoundedTopN& rt = vm_detail::VerifiedOpen(top_ns_[op.top_n.value()]);
         const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
         auto checked = rt.CheckCandidateValues(key);
@@ -1625,7 +1659,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         continue;
       }
       case InstructionKind::InsertSorter: {
-        const auto& op = std::get<InsertSorterInstruction>(instruction);
+        const auto& op = InstructionGet<InsertSorterInstruction>(instruction);
         RecordSorter& rt = vm_detail::VerifiedOpen(sorters_[op.sorter.value()]);
         const std::span<const SqlValue> vals{regs + op.first_value.value(), op.value_count};
         auto inserted = rt.Insert(vals);
@@ -1636,7 +1670,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         continue;
       }
       case InstructionKind::ReadSorterField: {
-        const auto& op = std::get<ReadSorterFieldInstruction>(instruction);
+        const auto& op = InstructionGet<ReadSorterFieldInstruction>(instruction);
         const RecordSorter& rt = vm_detail::VerifiedOpen(sorters_[op.sorter.value()]);
         ByteView raw_bytes{};
         if (rt.TryBorrowCurrentBytes(raw_bytes)) {
@@ -1720,7 +1754,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::NextSorter: {
-        const auto& op = std::get<NextSorterInstruction>(instruction);
+        const auto& op = InstructionGet<NextSorterInstruction>(instruction);
         RecordSorter& rt = vm_detail::VerifiedOpen(sorters_[op.sorter.value()]);
         bool advanced_fast = false;
         if (rt.TryNextInMemory(advanced_fast)) {
@@ -1739,7 +1773,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         continue;
       }
       case InstructionKind::CompareRecords: {
-        const auto& op = std::get<CompareRecordsInstruction>(instruction);
+        const auto& op = InstructionGet<CompareRecordsInstruction>(instruction);
         const auto& cols = record_comparison_columns_[op.comparison.value()];
         if (cols.size() == 1U) {
           const std::uint32_t fi = cols[0].field_index;
@@ -1759,7 +1793,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::ResumeCoroutine: {
-        const auto& op = std::get<ResumeCoroutineInstruction>(instruction);
+        const auto& op = InstructionGet<ResumeCoroutineInstruction>(instruction);
         auto& coro = coroutines_[op.coroutine.value()];
         if (coro.phase == CoroutinePhase::Ended) {
           pc = instructions + op.exhausted_target.value();
@@ -1775,7 +1809,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::YieldCoroutine: {
-        const auto& op = std::get<YieldCoroutineInstruction>(instruction);
+        const auto& op = InstructionGet<YieldCoroutineInstruction>(instruction);
         auto& coro = coroutines_[op.coroutine.value()];
         const auto& desc = program_->coroutine(op.coroutine);
         const auto next_pc = static_cast<std::uint32_t>(pc - instructions);
@@ -1785,7 +1819,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           const std::uint32_t returned = coro.return_address.value();
           if (returned != 0U && returned <= program_->instructions().size()) {
             if (const auto* receiver =
-                    std::get_if<ResumeCoroutineInstruction>(&instructions[returned - 1U]);
+                    InstructionAs<ResumeCoroutineInstruction>(&instructions[returned - 1U]);
                 receiver != nullptr && receiver->coroutine == op.coroutine) {
               if (receiver->first_destination.has_value()) {
                 if (desc.output_count == 1U) {
@@ -1815,7 +1849,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::ResolveInsertRowId: {
-        const auto& op = std::get<ResolveInsertRowIdInstruction>(instruction);
+        const auto& op = InstructionGet<ResolveInsertRowIdInstruction>(instruction);
         if (!op.autoinc_max.has_value()) {
           const SqlValue& in = regs[op.input.value()];
           if (in.type() == SqlValueType::Integer) {
@@ -1826,7 +1860,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::CheckInsertRowId: {
-        const auto& op = std::get<CheckInsertRowIdInstruction>(instruction);
+        const auto& op = InstructionGet<CheckInsertRowIdInstruction>(instruction);
         const SqlValue& rid = regs[op.rowid.value()];
         if (rid.type() == SqlValueType::Integer) {
           auto& runtime = write_cursors_[op.cursor.value()];
@@ -1844,7 +1878,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::ApplyAffinity: {
-        const auto& op = std::get<ApplyAffinityInstruction>(instruction);
+        const auto& op = InstructionGet<ApplyAffinityInstruction>(instruction);
         const SqlValue& src = regs[op.input.value()];
         const SqlValueType t = src.type();
         const std::uint8_t st = src.subtype();
@@ -1890,7 +1924,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::MustBeInteger: {
-        const auto& op = std::get<MustBeIntegerInstruction>(instruction);
+        const auto& op = InstructionGet<MustBeIntegerInstruction>(instruction);
         const SqlValue& src = regs[op.input.value()];
         if (src.type() == SqlValueType::Integer) {
           SqlValueAccess::SetInteger(regs[op.output.value()], SqlValueAccess::Integer(src));
@@ -1899,7 +1933,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         break;
       }
       case InstructionKind::OpenWrite: {
-        const auto& op = std::get<OpenWriteCursorInstruction>(instruction);
+        const auto& op = InstructionGet<OpenWriteCursorInstruction>(instruction);
         const WriteCursorDescriptor& desc = program_->write_cursor(op.cursor);
         if (desc.database_index == 0U && writer_ != nullptr && !desc.pending_root &&
             desc.storage == WriteCursorStorageKind::RowIdTable &&
@@ -1917,7 +1951,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         continue;
       }
       case InstructionKind::CloseWrite: {
-        const auto& op = std::get<CloseWriteCursorInstruction>(instruction);
+        const auto& op = InstructionGet<CloseWriteCursorInstruction>(instruction);
         auto& rt = write_cursors_[op.cursor.value()];
         if (rt.index_refill.has_value()) {
           rt.index_refill.reset();
@@ -1933,7 +1967,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       case InstructionKind::BuildTableRecord: {
         const auto next_pc = static_cast<std::uint32_t>(pc - instructions);
         program_counter_ = next_pc;
-        auto res = Execute(next_pc - 1U, std::get<BuildTableRecordInstruction>(instruction));
+        auto res = Execute(next_pc - 1U, InstructionGet<BuildTableRecordInstruction>(instruction));
         pc = instructions + program_counter_;
         if (!res.has_value()) {
           return fail_step(std::move(res.error()));
@@ -1941,7 +1975,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         continue;
       }
       case InstructionKind::InsertTable: {
-        const auto& op = std::get<InsertTableInstruction>(instruction);
+        const auto& op = InstructionGet<InsertTableInstruction>(instruction);
         auto& rt = write_cursors_[op.cursor.value()];
         const SqlValue& rid_reg = regs[op.rowid.value()];
         const SqlValue& rec_reg = regs[op.record.value()];
@@ -1978,7 +2012,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         continue;
       }
       case InstructionKind::UpdateTable: {
-        const auto& op = std::get<UpdateTableInstruction>(instruction);
+        const auto& op = InstructionGet<UpdateTableInstruction>(instruction);
         auto& rt = write_cursors_[op.cursor.value()];
         const SqlValue& old_reg = regs[op.old_rowid.value()];
         const SqlValue& new_reg = regs[op.new_rowid.value()];
@@ -2023,7 +2057,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       case InstructionKind::InsertSorterIndex: {
         const auto next_pc = static_cast<std::uint32_t>(pc - instructions);
         program_counter_ = next_pc;
-        auto res = Execute(next_pc - 1U, std::get<InsertSorterIndexInstruction>(instruction));
+        auto res = Execute(next_pc - 1U, InstructionGet<InsertSorterIndexInstruction>(instruction));
         pc = instructions + program_counter_;
         if (!res.has_value()) {
           return fail_step(std::move(res.error()));
@@ -2033,7 +2067,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         continue;
       }
       case InstructionKind::ResultRow: {
-        const auto& op = std::get<ResultRowInstruction>(instruction);
+        const auto& op = InstructionGet<ResultRowInstruction>(instruction);
         program_counter_ = static_cast<std::uint32_t>(pc - instructions);
         flush_counters();
         column_cache_counter_ = (column_cache_counter_ + 2U) | 1U;
@@ -2074,12 +2108,29 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       step_out = **result;
       return true;
     }
+    if ((kind == InstructionKind::Next || kind == InstructionKind::Previous) &&
+        program_counter_ < next_pc && !fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U &&
+        !has_progress &&
+        limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
+      fast_ops_attempted_ = true;
+      try {
+        BuildFastOps();
+      } catch (const std::bad_alloc&) {
+        fast_ops_.ops.clear();
+        fast_ops_.orig_to_fast_pc.clear();
+        fast_ops_.hoisted_constants.clear();
+      }
+      if (!fast_ops_.ops.empty()) {
+        flush_counters();
+        return TryRunFastOps(step_out);
+      }
+    }
   }
 }
 
 DispatchResult Vm::Impl::Dispatch(std::uint32_t address, const Instruction& instruction) {
-  return std::visit([this, address](const auto& operation) { return Execute(address, operation); },
-                    instruction);
+  return DispatchInstruction(
+      instruction, [this, address](const auto& operation) { return Execute(address, operation); });
 }
 
 }  // namespace modern_sqlite

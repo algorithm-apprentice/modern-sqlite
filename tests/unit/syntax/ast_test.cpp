@@ -1603,6 +1603,46 @@ TEST(SyntaxTree, RejectsInvalidSpansAndQualifiedNames) {
   }
 }
 
+TEST(SyntaxTree, SmallSpanVectorAndOptionalBoxHandleInlineOverflowCopyAndMove) {
+  SmallSpanVector empty;
+  EXPECT_TRUE(empty.empty());
+  EXPECT_EQ(0U, empty.size());
+
+  SmallSpanVector inline_two{Span(0, 1), Span(2, 3)};
+  EXPECT_EQ(2U, inline_two.size());
+  EXPECT_EQ(Span(0, 1), inline_two.front());
+  EXPECT_EQ(Span(2, 3), inline_two.back());
+
+  SmallSpanVector overflow = inline_two;
+  overflow.push_back(Span(4, 5));
+  overflow.push_back(Span(6, 7));
+  ASSERT_EQ(4U, overflow.size());
+  EXPECT_EQ(Span(0, 1), overflow[0]);
+  EXPECT_EQ(Span(6, 7), overflow.back());
+
+  SmallSpanVector copied = overflow;
+  EXPECT_EQ(copied, overflow);
+  SmallSpanVector moved = std::move(copied);
+  EXPECT_EQ(moved, overflow);
+  moved.clear();
+  EXPECT_TRUE(moved.empty());
+
+  OptionalBox<WindowSpecification> empty_box;
+  EXPECT_FALSE(empty_box.has_value());
+  WindowSpecification spec{};
+  spec.span = Span(0, 5);
+  spec.bare_name = true;
+  OptionalBox<WindowSpecification> filled_box{spec};
+  ASSERT_TRUE(filled_box.has_value());
+  EXPECT_TRUE(filled_box->bare_name);
+  OptionalBox<WindowSpecification> copied_box = filled_box;
+  ASSERT_TRUE(copied_box.has_value());
+  EXPECT_EQ(Span(0, 5), copied_box->span);
+  copied_box.reset();
+  EXPECT_FALSE(copied_box.has_value());
+  EXPECT_TRUE(filled_box.has_value());
+}
+
 TEST(SyntaxTree, RejectsForwardDuplicateAndUnreferencedExpressionOwnership) {
   {
     std::string source = "SELECT (1)";

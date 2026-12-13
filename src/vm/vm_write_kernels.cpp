@@ -130,7 +130,7 @@ struct LocatedIntField {
   std::array<FastInsertSource, kMaxTrackedRegs> reg_sources{};
   std::size_t pos = 0U;
   while (pos < insns.size()) {
-    if (const auto* lp = std::get_if<LoadParameterInstruction>(&insns[pos]); lp != nullptr) {
+    if (const auto* lp = InstructionAs<LoadParameterInstruction>(&insns[pos]); lp != nullptr) {
       if (lp->output.value() >= kMaxTrackedRegs) {
         return false;
       }
@@ -141,7 +141,7 @@ struct LocatedIntField {
       ++pos;
       continue;
     }
-    if (const auto* lc = std::get_if<LoadConstantInstruction>(&insns[pos]); lc != nullptr) {
+    if (const auto* lc = InstructionAs<LoadConstantInstruction>(&insns[pos]); lc != nullptr) {
       if (lc->output.value() >= kMaxTrackedRegs) {
         return false;
       }
@@ -157,12 +157,12 @@ struct LocatedIntField {
   if (pos + 6U != insns.size()) {
     return false;
   }
-  const auto* open_wc = std::get_if<OpenWriteCursorInstruction>(&insns[pos]);
-  const auto* resolve = std::get_if<ResolveInsertRowIdInstruction>(&insns[pos + 1U]);
-  const auto* build = std::get_if<BuildTableRecordInstruction>(&insns[pos + 2U]);
-  const auto* ins = std::get_if<InsertTableInstruction>(&insns[pos + 3U]);
-  const auto* close_wc = std::get_if<CloseWriteCursorInstruction>(&insns[pos + 4U]);
-  const auto* halt = std::get_if<HaltInstruction>(&insns[pos + 5U]);
+  const auto* open_wc = InstructionAs<OpenWriteCursorInstruction>(&insns[pos]);
+  const auto* resolve = InstructionAs<ResolveInsertRowIdInstruction>(&insns[pos + 1U]);
+  const auto* build = InstructionAs<BuildTableRecordInstruction>(&insns[pos + 2U]);
+  const auto* ins = InstructionAs<InsertTableInstruction>(&insns[pos + 3U]);
+  const auto* close_wc = InstructionAs<CloseWriteCursorInstruction>(&insns[pos + 4U]);
+  const auto* halt = InstructionAs<HaltInstruction>(&insns[pos + 5U]);
   if (open_wc == nullptr || resolve == nullptr || build == nullptr || ins == nullptr ||
       close_wc == nullptr || halt == nullptr) {
     return false;
@@ -219,11 +219,11 @@ struct LocatedIntField {
     }
   }
 
-  const auto* open_wc = std::get_if<OpenWriteCursorInstruction>(&insns[0]);
-  const auto* open_rc = std::get_if<OpenReadCursorInstruction>(&insns[1]);
-  const auto* load_param = std::get_if<LoadParameterInstruction>(&insns[2]);
-  const auto* seek = std::get_if<SeekRowIdInstruction>(&insns[3]);
-  const auto* read_rid = std::get_if<ReadRowIdInstruction>(&insns[4]);
+  const auto* open_wc = InstructionAs<OpenWriteCursorInstruction>(&insns[0]);
+  const auto* open_rc = InstructionAs<OpenReadCursorInstruction>(&insns[1]);
+  const auto* load_param = InstructionAs<LoadParameterInstruction>(&insns[2]);
+  const auto* seek = InstructionAs<SeekRowIdInstruction>(&insns[3]);
+  const auto* read_rid = InstructionAs<ReadRowIdInstruction>(&insns[4]);
   if (open_wc == nullptr || open_rc == nullptr || load_param == nullptr || seek == nullptr ||
       read_rid == nullptr) {
     return false;
@@ -240,7 +240,7 @@ struct LocatedIntField {
   }
   std::uint32_t first_val_reg = 0U;
   for (std::size_t i = 0U; i < col_count; ++i) {
-    const auto* rf = std::get_if<ReadFieldInstruction>(&insns[5U + i]);
+    const auto* rf = InstructionAs<ReadFieldInstruction>(&insns[5U + i]);
     if (rf == nullptr || rf->cursor != rc_id || rf->missing_value_affinity.has_value() ||
         rf->field.value() >= rdesc.fields.size()) {
       return false;
@@ -264,7 +264,7 @@ struct LocatedIntField {
     }
   }
   std::size_t pos = 5U + col_count;
-  const auto* close_rc = std::get_if<CloseCursorInstruction>(&insns[pos]);
+  const auto* close_rc = InstructionAs<CloseCursorInstruction>(&insns[pos]);
   if (close_rc == nullptr || close_rc->cursor != rc_id) {
     return false;
   }
@@ -282,10 +282,10 @@ struct LocatedIntField {
          ucol.affinity != TypeAffinity::Numeric)) {
       return false;
     }
-    const auto* build = std::get_if<BuildTableRecordInstruction>(&insns[tail_pos]);
-    const auto* upd = std::get_if<UpdateTableInstruction>(&insns[tail_pos + 1U]);
-    const auto* close_wc = std::get_if<CloseWriteCursorInstruction>(&insns[tail_pos + 2U]);
-    const auto* halt = std::get_if<HaltInstruction>(&insns[tail_pos + 3U]);
+    const auto* build = InstructionAs<BuildTableRecordInstruction>(&insns[tail_pos]);
+    const auto* upd = InstructionAs<UpdateTableInstruction>(&insns[tail_pos + 1U]);
+    const auto* close_wc = InstructionAs<CloseWriteCursorInstruction>(&insns[tail_pos + 2U]);
+    const auto* halt = InstructionAs<HaltInstruction>(&insns[tail_pos + 3U]);
     if (build == nullptr || upd == nullptr || close_wc == nullptr || halt == nullptr) {
       return false;
     }
@@ -296,7 +296,7 @@ struct LocatedIntField {
   };
 
   if (pos < insns.size()) {
-    if (const auto* lp_val = std::get_if<LoadParameterInstruction>(&insns[pos]);
+    if (const auto* lp_val = InstructionAs<LoadParameterInstruction>(&insns[pos]);
         lp_val != nullptr) {
       const std::uint32_t target_out = lp_val->output.value();
       if (target_out >= first_val_reg && target_out < first_val_reg + col_count &&
@@ -315,7 +315,7 @@ struct LocatedIntField {
       }
       return false;
     }
-    if (const auto* lc_direct = std::get_if<LoadConstantInstruction>(&insns[pos]);
+    if (const auto* lc_direct = InstructionAs<LoadConstantInstruction>(&insns[pos]);
         lc_direct != nullptr) {
       const SqlValue& cv = program.constant(lc_direct->constant);
       const std::uint32_t target_out = lc_direct->output.value();
@@ -342,7 +342,7 @@ struct LocatedIntField {
   std::optional<RegisterId> const_reg;
   std::int64_t const_val = 0;
   for (int step = 0; step < 2 && pos < insns.size(); ++step) {
-    if (const auto* cp = std::get_if<CopyInstruction>(&insns[pos]);
+    if (const auto* cp = InstructionAs<CopyInstruction>(&insns[pos]);
         cp != nullptr && !copied_to_reg.has_value()) {
       const std::uint32_t in_r = cp->input.value();
       if (in_r < first_val_reg || in_r >= first_val_reg + col_count) {
@@ -353,7 +353,7 @@ struct LocatedIntField {
       ++pos;
       continue;
     }
-    if (const auto* lc = std::get_if<LoadConstantInstruction>(&insns[pos]);
+    if (const auto* lc = InstructionAs<LoadConstantInstruction>(&insns[pos]);
         lc != nullptr && !const_reg.has_value()) {
       const SqlValue& cv = program.constant(lc->constant);
       if (cv.type() != SqlValueType::Integer) {
@@ -369,7 +369,7 @@ struct LocatedIntField {
   if (!const_reg.has_value() || pos + 5U > insns.size()) {
     return false;
   }
-  const auto* bin = std::get_if<BinaryInstruction>(&insns[pos]);
+  const auto* bin = InstructionAs<BinaryInstruction>(&insns[pos]);
   if (bin == nullptr || !IsSupportedIntBinaryOp(bin->operation) || bin->right != *const_reg) {
     return false;
   }
@@ -407,7 +407,7 @@ struct LocatedIntField {
     return false;
   }
   for (std::size_t next_idx = 0U; next_idx + 4U < insns.size(); ++next_idx) {
-    const auto* next = std::get_if<NextInstruction>(&insns[next_idx]);
+    const auto* next = InstructionAs<NextInstruction>(&insns[next_idx]);
     if (next == nullptr) {
       continue;
     }
@@ -420,7 +420,7 @@ struct LocatedIntField {
     if (tbl_desc.storage != CursorStorageKind::RowIdTable) {
       continue;
     }
-    const auto* ins_sort = std::get_if<InsertSorterInstruction>(&insns[loop_pc + 2U]);
+    const auto* ins_sort = InstructionAs<InsertSorterInstruction>(&insns[loop_pc + 2U]);
     if (ins_sort == nullptr || ins_sort->value_count != 2U) {
       continue;
     }
@@ -447,10 +447,10 @@ struct LocatedIntField {
     std::optional<FastReadColumn> key_col;
     bool got_rowid = false;
     for (std::size_t k = loop_pc; k < loop_pc + 2U; ++k) {
-      if (const auto* rr = std::get_if<ReadRowIdInstruction>(&insns[k]);
+      if (const auto* rr = InstructionAs<ReadRowIdInstruction>(&insns[k]);
           rr != nullptr && rr->cursor == tbl_c && rr->output == rid_reg) {
         got_rowid = true;
-      } else if (const auto* rf = std::get_if<ReadFieldInstruction>(&insns[k]);
+      } else if (const auto* rf = InstructionAs<ReadFieldInstruction>(&insns[k]);
                  rf != nullptr && rf->cursor == tbl_c &&
                  rf->field.value() < tbl_desc.fields.size()) {
         const CursorFieldSource& src = tbl_desc.fields[rf->field.value()];
@@ -474,9 +474,9 @@ struct LocatedIntField {
     //   next_idx + 1: RewindSorter(sid, empty_target == next_idx + 4)
     //   next_idx + 2: InsertSorterIndex(sid)
     //   next_idx + 3: NextSorter(sid -> next_idx + 2)
-    const auto* rew = std::get_if<RewindSorterInstruction>(&insns[next_idx + 1U]);
-    const auto* isi = std::get_if<InsertSorterIndexInstruction>(&insns[next_idx + 2U]);
-    const auto* nxts = std::get_if<NextSorterInstruction>(&insns[next_idx + 3U]);
+    const auto* rew = InstructionAs<RewindSorterInstruction>(&insns[next_idx + 1U]);
+    const auto* isi = InstructionAs<InsertSorterIndexInstruction>(&insns[next_idx + 2U]);
+    const auto* nxts = InstructionAs<NextSorterInstruction>(&insns[next_idx + 3U]);
     if (rew == nullptr || isi == nullptr || nxts == nullptr || rew->sorter != sid ||
         isi->sorter != sid || nxts->sorter != sid || rew->empty_target.value() != next_idx + 4U ||
         nxts->next_target.value() != next_idx + 2U) {
@@ -676,13 +676,13 @@ enum class UpdatePeekStatus : std::uint8_t {
   if (pc + 6U > n) {
     return false;
   }
-  const auto* open_mut = std::get_if<OpenMutationCursorInstruction>(&instrs[pc]);
+  const auto* open_mut = InstructionAs<OpenMutationCursorInstruction>(&instrs[pc]);
   if (open_mut == nullptr || open_mut->cursor != CursorId{0}) {
     return false;
   }
   const auto entry_pc = static_cast<std::uint32_t>(pc);
   ++pc;
-  const auto* rewind = std::get_if<RewindInstruction>(&instrs[pc]);
+  const auto* rewind = InstructionAs<RewindInstruction>(&instrs[pc]);
   if (rewind == nullptr || rewind->cursor != CursorId{0}) {
     return false;
   }
@@ -693,12 +693,12 @@ enum class UpdatePeekStatus : std::uint8_t {
   ++pc;
   const auto loop_pc = static_cast<std::uint32_t>(pc);
   while (pc < close_pc) {
-    if (const auto* rr = std::get_if<ReadRowIdInstruction>(&instrs[pc]);
+    if (const auto* rr = InstructionAs<ReadRowIdInstruction>(&instrs[pc]);
         rr != nullptr && rr->cursor == CursorId{0}) {
       ++pc;
       continue;
     }
-    if (const auto* rf = std::get_if<ReadFieldInstruction>(&instrs[pc]);
+    if (const auto* rf = InstructionAs<ReadFieldInstruction>(&instrs[pc]);
         rf != nullptr && rf->cursor == CursorId{0}) {
       ++pc;
       continue;
@@ -708,20 +708,20 @@ enum class UpdatePeekStatus : std::uint8_t {
   if (pc + 2U != close_pc) {
     return false;
   }
-  const auto* del_cur = std::get_if<DeleteCurrentTableInstruction>(&instrs[pc]);
+  const auto* del_cur = InstructionAs<DeleteCurrentTableInstruction>(&instrs[pc]);
   if (del_cur == nullptr || del_cur->cursor != CursorId{0} ||
       del_cur->exhausted_target.value() != close_pc) {
     return false;
   }
-  const auto* jmp = std::get_if<JumpInstruction>(&instrs[pc + 1U]);
+  const auto* jmp = InstructionAs<JumpInstruction>(&instrs[pc + 1U]);
   if (jmp == nullptr || jmp->target.value() != loop_pc) {
     return false;
   }
-  const auto* close_cur = std::get_if<CloseCursorInstruction>(&instrs[close_pc]);
+  const auto* close_cur = InstructionAs<CloseCursorInstruction>(&instrs[close_pc]);
   if (close_cur == nullptr || close_cur->cursor != CursorId{0}) {
     return false;
   }
-  if (!std::holds_alternative<HaltInstruction>(instrs[close_pc + 1U])) {
+  if (!IsInstruction<HaltInstruction>(instrs[close_pc + 1U])) {
     return false;
   }
   out.kind = FastKernelKind::FastUnfilteredTableDelete;

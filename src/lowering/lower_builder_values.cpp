@@ -88,7 +88,7 @@ LoweringResult<void> PlanLowerer::EmitCloseReadCursor(CursorId cursor) {
 }
 
 LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
-  if (const auto* open = std::get_if<OpenReadCursorInstruction>(&instruction); open != nullptr) {
+  if (const auto* open = InstructionAs<OpenReadCursorInstruction>(&instruction); open != nullptr) {
     if (const auto* binding = FindMaterializedCursor(open->cursor); binding != nullptr) {
       if (binding->query.value() == 0U || binding->query.value() > statement_.query_frames.size()) {
         return std::unexpected(InternalFailure("materialized source has invalid query frame"));
@@ -113,7 +113,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
       }
     }
   }
-  if (const auto* close = std::get_if<CloseCursorInstruction>(&instruction); close != nullptr) {
+  if (const auto* close = InstructionAs<CloseCursorInstruction>(&instruction); close != nullptr) {
     if (const auto* binding = FindMaterializedCursor(close->cursor); binding != nullptr) {
       if (auto closed = ConvertProgramResult(AssumeValue(builder_).Append(instruction),
                                              "unable to append materialized cursor close");
@@ -129,12 +129,11 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
       return {};
     }
   }
-  if (statement_.write_statement &&
-      (std::holds_alternative<CallScalarInstruction>(instruction) ||
-       std::holds_alternative<CallColumnScalarInstruction>(instruction) ||
-       std::holds_alternative<CheckInsertRowIdInstruction>(instruction) ||
-       std::holds_alternative<CheckUniqueIndexInstruction>(instruction) ||
-       std::holds_alternative<EvaluateWindowInstruction>(instruction))) {
+  if (statement_.write_statement && (IsInstruction<CallScalarInstruction>(instruction) ||
+                                     IsInstruction<CallColumnScalarInstruction>(instruction) ||
+                                     IsInstruction<CheckInsertRowIdInstruction>(instruction) ||
+                                     IsInstruction<CheckUniqueIndexInstruction>(instruction) ||
+                                     IsInstruction<EvaluateWindowInstruction>(instruction))) {
     auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
                                        "unable to mark abortable mutation");
     if (!marked.has_value()) {
@@ -143,7 +142,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
   }
   if (read_registers_->row_destination.has_value()) {
     const SelectOutputContext& destination = *read_registers_->row_destination;
-    if (const auto* row = std::get_if<ResultRowInstruction>(&instruction); row != nullptr) {
+    if (const auto* row = InstructionAs<ResultRowInstruction>(&instruction); row != nullptr) {
       if (row->count != bound_select_->result_columns().size()) {
         return std::unexpected(InternalFailure("coroutine row destination has invalid width"));
       }
@@ -170,7 +169,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
         }
         return BindLabel(*rejected);
       }
-    } else if (std::holds_alternative<HaltInstruction>(instruction)) {
+    } else if (IsInstruction<HaltInstruction>(instruction)) {
       if (!destination.final_completion.has_value()) {
         return std::unexpected(InternalFailure("coroutine row destination has no completion"));
       }
@@ -179,7 +178,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
   }
   if (bound_select_ != nullptr &&
       bound_select_->query().destination != BoundQueryDestination::Client) {
-    if (const auto* row = std::get_if<ResultRowInstruction>(&instruction); row != nullptr) {
+    if (const auto* row = InstructionAs<ResultRowInstruction>(&instruction); row != nullptr) {
       const SubqueryCallBinding& call =
           statement_.subqueries[bound_select_->query().id.value() - 1U];
       if (bound_select_->query().destination == BoundQueryDestination::Scalar) {
@@ -471,7 +470,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
         }
         instruction = LoadConstantInstruction{.constant = *one, .output = call.result};
       }
-    } else if (std::holds_alternative<HaltInstruction>(instruction)) {
+    } else if (IsInstruction<HaltInstruction>(instruction)) {
       if (!subquery_completion_.has_value()) {
         return std::unexpected(InternalFailure("subquery has no private completion target"));
       }
@@ -480,8 +479,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
   }
   if (bound_select_ != nullptr && bound_select_->query().id.value() == 0U &&
       !read_registers_->row_destination.has_value() &&
-      std::holds_alternative<HaltInstruction>(instruction) &&
-      !owned_decorrelated_queries_.empty()) {
+      IsInstruction<HaltInstruction>(instruction) && !owned_decorrelated_queries_.empty()) {
     if (auto closed = EmitCloseDecorrelatedHashJoins(); !closed.has_value()) {
       return closed;
     }

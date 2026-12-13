@@ -368,7 +368,10 @@ class CatalogSnapshot;
 using CatalogSnapshotPtr = std::shared_ptr<const CatalogSnapshot>;
 using CatalogSnapshotResult = std::expected<CatalogSnapshotPtr, CatalogValidationError>;
 
-[[nodiscard]] bool CatalogNamesEqual(std::string_view left, std::string_view right) noexcept;
+[[nodiscard]] inline constexpr bool CatalogNamesEqual(std::string_view left,
+                                                      std::string_view right) noexcept {
+  return EqualAsciiCaseInsensitive(left, right);
+}
 [[nodiscard]] TypeAffinity DetermineTypeAffinity(
     std::optional<std::string_view> declared_type) noexcept;
 

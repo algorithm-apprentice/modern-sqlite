@@ -3226,6 +3226,59 @@ TEST(WriteSession, PreparedReadCacheReusesProgramsRecyclesVmsAndInvalidatesClean
   }
 }
 
+TEST(WriteSession, TieredFastOpsOsrMatchesAcrossRowCountBoundariesAndReset) {
+  auto session = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(session, "CREATE TABLE nums(id INTEGER PRIMARY KEY, g INT, v INT, label TEXT)");
+  ExecuteDone(session, "BEGIN");
+  for (int i = 1; i <= 200; ++i) {
+    ExecuteDone(session, "INSERT INTO nums VALUES(" + std::to_string(i) + ", " +
+                             std::to_string(i % 7) + ", " + std::to_string(i * 3) + ", 'row_" +
+                             std::to_string(i) + "')");
+  }
+  ExecuteDone(session, "COMMIT");
+
+  // Cross the 64-iteration OSR back-edge threshold (5, 63, 64, 65, 200 rows) and reuse via Reset().
+  auto st = PrepareOne(
+      session,
+      "SELECT COUNT(*), SUM(v), SUM(LENGTH(label)) FROM nums WHERE id <= ?1 AND v % 2 = 0");
+  for (const int bound : {5, 63, 64, 65, 200, 12}) {
+    RequireStatus(st.Reset());
+    RequireStatus(st.Bind(1, SqlValue::Integer(bound)));
+    ASSERT_EQ(WriteStep::Row, TakeValue(st.Step()));
+    std::int64_t expected_cnt = 0;
+    std::int64_t expected_sum = 0;
+    std::int64_t expected_len = 0;
+    for (int i = 1; i <= bound; ++i) {
+      if ((i * 3) % 2 == 0) {
+        ++expected_cnt;
+        expected_sum += i * 3;
+        expected_len += static_cast<std::int64_t>(("row_" + std::to_string(i)).size());
+      }
+    }
+    EXPECT_EQ(expected_cnt, st.row()[0].integer_value());
+    if (expected_cnt == 0) {
+      EXPECT_EQ(SqlValueType::Null, st.row()[1].type());
+      EXPECT_EQ(SqlValueType::Null, st.row()[2].type());
+    } else {
+      EXPECT_EQ(expected_sum, st.row()[1].integer_value());
+      EXPECT_EQ(expected_len, st.row()[2].integer_value());
+    }
+    ASSERT_EQ(WriteStep::Done, TakeValue(st.Step()));
+  }
+  RequireStatus(st.Finalize());
+
+  // Also test row-yielding scan crossing the 64-row OSR boundary mid-stream.
+  auto scan = PrepareOne(session, "SELECT id, v FROM nums WHERE id <= 150 ORDER BY id");
+  int seen = 0;
+  while (TakeValue(scan.Step()) == WriteStep::Row) {
+    ++seen;
+    EXPECT_EQ(seen, scan.row()[0].integer_value());
+    EXPECT_EQ(seen * 3, scan.row()[1].integer_value());
+  }
+  EXPECT_EQ(150, seen);
+  RequireStatus(scan.Finalize());
+}
+
 TEST(WriteSession, InterleavedReadWriteTransactionsSavepointsAndSchemaInRollbackAndWal) {
   for (const bool use_wal : {false, true}) {
     SCOPED_TRACE(use_wal ? "wal" : "rollback");

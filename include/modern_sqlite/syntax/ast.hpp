@@ -2,9 +2,12 @@
 #define MODERN_SQLITE_SYNTAX_AST_HPP_
 
 #include <algorithm>
+#include <array>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -51,9 +54,156 @@ struct OrderingTerm {
   NullOrder null_order = NullOrder::Default;
 };
 
+// Inline-2 span vector avoiding per-identifier heap allocations for 1- and 2-part names.
+class SmallSpanVector final {
+ public:
+  static constexpr std::size_t kInlineCapacity = 2U;
+
+  SmallSpanVector() = default;
+
+  SmallSpanVector(std::initializer_list<SourceSpan> init) {
+    for (const SourceSpan span : init) {
+      push_back(span);
+    }
+  }
+
+  SmallSpanVector(std::vector<SourceSpan> values) {
+    if (values.size() <= kInlineCapacity) {
+      for (const SourceSpan span : values) {
+        inline_[inline_size_++] = span;
+      }
+    } else {
+      overflow_ = std::make_unique<std::vector<SourceSpan>>(std::move(values));
+    }
+  }
+
+  SmallSpanVector(const SmallSpanVector& other)
+      : inline_(other.inline_),
+        overflow_(other.overflow_ != nullptr
+                      ? std::make_unique<std::vector<SourceSpan>>(*other.overflow_)
+                      : nullptr),
+        inline_size_(other.inline_size_) {}
+
+  SmallSpanVector& operator=(const SmallSpanVector& other) {
+    if (this != &other) {
+      std::unique_ptr<std::vector<SourceSpan>> next_overflow =
+          other.overflow_ != nullptr ? std::make_unique<std::vector<SourceSpan>>(*other.overflow_)
+                                     : nullptr;
+      inline_ = other.inline_;
+      overflow_ = std::move(next_overflow);
+      inline_size_ = other.inline_size_;
+    }
+    return *this;
+  }
+
+  SmallSpanVector(SmallSpanVector&& other) noexcept
+      : inline_(other.inline_),
+        overflow_(std::move(other.overflow_)),
+        inline_size_(std::exchange(other.inline_size_, std::uint8_t{0})) {}
+
+  SmallSpanVector& operator=(SmallSpanVector&& other) noexcept {
+    if (this != &other) {
+      inline_ = other.inline_;
+      overflow_ = std::move(other.overflow_);
+      inline_size_ = std::exchange(other.inline_size_, std::uint8_t{0});
+    }
+    return *this;
+  }
+
+  ~SmallSpanVector() = default;
+
+  [[nodiscard]] bool empty() const noexcept { return size() == 0U; }
+  [[nodiscard]] std::size_t size() const noexcept {
+    return overflow_ != nullptr ? overflow_->size() : static_cast<std::size_t>(inline_size_);
+  }
+  [[nodiscard]] const SourceSpan* data() const noexcept {
+    return overflow_ != nullptr ? overflow_->data() : inline_.data();
+  }
+  [[nodiscard]] SourceSpan* data() noexcept {
+    return overflow_ != nullptr ? overflow_->data() : inline_.data();
+  }
+  [[nodiscard]] const SourceSpan* begin() const noexcept { return data(); }
+  [[nodiscard]] const SourceSpan* end() const noexcept { return data() + size(); }
+  [[nodiscard]] SourceSpan* begin() noexcept { return data(); }
+  [[nodiscard]] SourceSpan* end() noexcept { return data() + size(); }
+  [[nodiscard]] const SourceSpan& front() const noexcept { return data()[0]; }
+  [[nodiscard]] SourceSpan& front() noexcept { return data()[0]; }
+  [[nodiscard]] const SourceSpan& back() const noexcept { return data()[size() - 1U]; }
+  [[nodiscard]] SourceSpan& back() noexcept { return data()[size() - 1U]; }
+  [[nodiscard]] const SourceSpan& operator[](std::size_t idx) const noexcept { return data()[idx]; }
+  [[nodiscard]] SourceSpan& operator[](std::size_t idx) noexcept { return data()[idx]; }
+
+  void push_back(SourceSpan span) {
+    if (overflow_ != nullptr) {
+      overflow_->push_back(span);
+      return;
+    }
+    if (inline_size_ < kInlineCapacity) {
+      inline_[inline_size_++] = span;
+      return;
+    }
+    auto vec = std::make_unique<std::vector<SourceSpan>>();
+    vec->reserve(kInlineCapacity + 2U);
+    vec->push_back(inline_[0]);
+    vec->push_back(inline_[1]);
+    vec->push_back(span);
+    overflow_ = std::move(vec);
+    inline_size_ = 0U;
+  }
+
+  void clear() noexcept {
+    overflow_.reset();
+    inline_size_ = 0U;
+  }
+
+  [[nodiscard]] bool operator==(const SmallSpanVector& other) const noexcept {
+    return std::ranges::equal(*this, other);
+  }
+
+ private:
+  std::array<SourceSpan, kInlineCapacity> inline_{};
+  std::unique_ptr<std::vector<SourceSpan>> overflow_;
+  std::uint8_t inline_size_ = 0U;
+};
+
+template <typename T>
+class OptionalBox final {
+ public:
+  OptionalBox() noexcept = default;
+  OptionalBox(std::nullopt_t) noexcept {}
+  OptionalBox(const T& value) : ptr_(std::make_unique<T>(value)) {}
+  OptionalBox(T&& value) : ptr_(std::make_unique<T>(std::move(value))) {}
+  OptionalBox(std::optional<T> opt)
+      : ptr_(opt.has_value() ? std::make_unique<T>(std::move(*opt)) : nullptr) {}
+
+  OptionalBox(const OptionalBox& other)
+      : ptr_(other.ptr_ != nullptr ? std::make_unique<T>(*other.ptr_) : nullptr) {}
+  OptionalBox& operator=(const OptionalBox& other) {
+    if (this != &other) {
+      ptr_ = other.ptr_ != nullptr ? std::make_unique<T>(*other.ptr_) : nullptr;
+    }
+    return *this;
+  }
+  OptionalBox(OptionalBox&&) noexcept = default;
+  OptionalBox& operator=(OptionalBox&&) noexcept = default;
+  ~OptionalBox() = default;
+
+  [[nodiscard]] bool has_value() const noexcept { return ptr_ != nullptr; }
+  [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+  [[nodiscard]] const T& operator*() const noexcept { return *ptr_; }
+  [[nodiscard]] T& operator*() noexcept { return *ptr_; }
+  [[nodiscard]] const T* operator->() const noexcept { return ptr_.get(); }
+  [[nodiscard]] T* operator->() noexcept { return ptr_.get(); }
+
+  void reset() noexcept { ptr_.reset(); }
+
+ private:
+  std::unique_ptr<T> ptr_;
+};
+
 struct QualifiedName {
   SourceSpan span;
-  std::vector<SourceSpan> parts;
+  SmallSpanVector parts;
 };
 
 enum class LiteralKind : std::uint8_t {
@@ -197,7 +347,7 @@ struct FunctionCallExpression {
   bool distinct = false;
   std::vector<OrderingTerm> order_by{};
   std::optional<ExpressionId> filter{};
-  std::optional<WindowSpecification> over{};
+  OptionalBox<WindowSpecification> over{};
 };
 
 struct CollateExpression {
@@ -1032,6 +1182,10 @@ enum class ExplainMode : std::uint8_t {
   QueryPlan = 2,
 };
 
+namespace syntax_detail {
+class Parser;
+}
+
 class SyntaxTree final {
  public:
   [[nodiscard]] static Result<SyntaxTree> Create(std::string source,
@@ -1061,6 +1215,13 @@ class SyntaxTree final {
   [[nodiscard]] const SelectStatement& select_query(SelectQueryId id) const noexcept;
 
  private:
+  friend class syntax_detail::Parser;
+
+  [[nodiscard]] static Result<SyntaxTree> CreateFromParser(
+      std::string source, std::vector<Expression> expressions, Statement statement,
+      std::vector<SelectStatement> select_queries, ExplainMode explain_mode,
+      ByteOffset source_offset);
+
   SyntaxTree(std::string source, std::vector<Expression> expressions, Statement statement,
              std::vector<SelectStatement> select_queries, ExplainMode explain_mode,
              ByteOffset source_offset) noexcept

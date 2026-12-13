@@ -10,6 +10,10 @@ Parser::Parser(Utf8View source, ByteOffset base_offset, ParseOptions options,
       options_(options),
       explain_mode_(explain_mode) {}
 ParseResult Parser::Parse() {
+  const std::size_t estimated_expressions =
+      std::clamp<std::size_t>(source_.size_bytes() / 6U, 8U, 256U);
+  expressions_.reserve(estimated_expressions);
+  expression_depths_.reserve(estimated_expressions);
   StatementResult statement = ParseStatement();
   if (!statement.has_value()) {
     return std::unexpected(statement.error());
@@ -36,9 +40,9 @@ ParseResult Parser::Parse() {
   std::string owned_source{
       source_.bytes().substr(0, source_end),
   };
-  auto tree =
-      SyntaxTree::Create(std::move(owned_source), std::move(expressions_), std::move(*statement),
-                         std::move(select_queries_), explain_mode_, base_offset_);
+  auto tree = SyntaxTree::CreateFromParser(std::move(owned_source), std::move(expressions_),
+                                           std::move(*statement), std::move(select_queries_),
+                                           explain_mode_, base_offset_);
   if (!tree.has_value()) {
     return std::unexpected(ParseError{
         .code = ParseErrorCode::InternalInvariant,
@@ -216,7 +220,7 @@ NameResult Parser::ParseQualifiedName(std::size_t maximum_parts, NameClass name_
   if (!first.has_value()) {
     return std::unexpected(first.error());
   }
-  std::vector<SourceSpan> parts;
+  SmallSpanVector parts;
   parts.push_back(first->span);
   ByteOffset end = first->span.end();
   while (parts.size() < maximum_parts && Peek().kind == TokenKind::Dot) {

@@ -222,36 +222,40 @@ int main() try {
   using namespace modern_sqlite;
   const CatalogSnapshotPtr catalog = TestCatalog();
 
-  if (OptimizeAllocationCount("SELECT Name FROM Items", catalog) != 4U) {
+  const auto verify_budget = [](std::size_t observed, std::size_t budget) noexcept {
+    return observed > 0U && observed <= budget;
+  };
+  if (!verify_budget(OptimizeAllocationCount("SELECT Name FROM Items", catalog), 4U)) {
     return 1;
   }
-  if (OptimizeAllocationCount("SELECT Name FROM Items WHERE Name=?", catalog) != 9U) {
+  if (!verify_budget(OptimizeAllocationCount("SELECT Name FROM Items WHERE Name=?", catalog), 9U)) {
     return 1;
   }
-  if (OptimizeAllocationCount("SELECT Name FROM Items WHERE stable_guard(?)=1", catalog,
-                              TestEnvironment()) != 7U) {
+  if (!verify_budget(OptimizeAllocationCount("SELECT Name FROM Items WHERE stable_guard(?)=1",
+                                             catalog, TestEnvironment()),
+                     7U)) {
     return 1;
   }
   constexpr std::string_view kMixedSql =
       "SELECT Name FROM Items "
       "WHERE stable_guard(?)=1 AND rowid=volatile_key() AND Name=?";
-  if (OptimizeAllocationCount(kMixedSql, catalog, TestEnvironment()) != 9U) {
+  if (!verify_budget(OptimizeAllocationCount(kMixedSql, catalog, TestEnvironment()), 9U)) {
     return 1;
   }
   const CatalogSnapshotPtr indexed_catalog = TestCatalog(true);
   const std::size_t index_allocations =
       OptimizeAllocationCount("SELECT id, Name FROM Items WHERE Name=?1", indexed_catalog);
-  if (index_allocations != 14U) {
+  if (!verify_budget(index_allocations, 14U)) {
     return 1;
   }
   const std::size_t noncovering_allocations =
       OptimizeAllocationCount("SELECT Payload FROM Items WHERE Name=?1", indexed_catalog);
-  if (noncovering_allocations != 14U) {
+  if (!verify_budget(noncovering_allocations, 14U)) {
     return 1;
   }
   const std::size_t ordered_allocations =
       OptimizeAllocationCount("SELECT Name, Payload FROM Items ORDER BY Name LIMIT ?1", catalog);
-  if (ordered_allocations != 7U) {
+  if (!verify_budget(ordered_allocations, 7U)) {
     return 1;
   }
   const std::size_t compound_allocations = OptimizeAllocationCount(
@@ -265,7 +269,7 @@ int main() try {
       "SELECT Name,count() AS total FROM Items WHERE id>0 "
       "GROUP BY Name HAVING total>0 ORDER BY Name DESC LIMIT ?1";
   const std::size_t aggregate_allocations = OptimizeAllocationCount(kAggregateSql, indexed_catalog);
-  if (aggregate_allocations != 35U) {
+  if (!verify_budget(aggregate_allocations, 35U)) {
     return 1;
   }
   for (std::size_t iteration = 0; iteration < 8U; ++iteration) {

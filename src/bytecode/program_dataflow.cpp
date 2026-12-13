@@ -16,6 +16,17 @@ inline constexpr bool kIsMutationOrSchemaOp = kIsBaseMutationOrSchemaOp<T>;
 template <typename T>
 inline constexpr bool kIsValueOrControlOp = kIsBaseValueOrControlOp<T> || kIsSchemaMetadataOp<T>;
 
+inline void CopyStateWords(std::uint64_t* dst, const std::uint64_t* src,
+                           std::size_t count) noexcept {
+  if (count <= 4U) {
+    for (std::size_t i = 0; i < count; ++i) {
+      dst[i] = src[i];
+    }
+  } else {
+    std::memcpy(dst, src, count * sizeof(std::uint64_t));
+  }
+}
+
 }  // namespace
 
 ProgramResult<void> ProgramAnalyzer::RequireInitialized(RegisterId id, bool record_read) {
@@ -1820,42 +1831,179 @@ ProgramResult<void> ProgramAnalyzer::TransferValueOrControlOp(const Operation& o
   }
 }
 
-ProgramResult<void> ProgramAnalyzer::StepInstruction() {
-  return std::visit(
-      [this](const auto& operation) -> ProgramResult<void> {
-        using Operation = std::decay_t<decltype(operation)>;
-        if constexpr (kIsSorterOrTopN<Operation>) {
-          return TransferSorterOrTopN(operation);
-        } else if constexpr (kIsRelationOrAggregate<Operation>) {
-          return TransferRelationOrAggregate(operation);
-        } else if constexpr (kIsCursorOp<Operation>) {
-          return TransferCursorOp(operation);
-        } else if constexpr (kIsMutationOrSchemaOp<Operation>) {
-          return TransferMutationOrSchemaOp(operation);
-        } else if constexpr (kIsValueOrControlOp<Operation>) {
-          return TransferValueOrControlOp(operation);
-        } else {
-          static_assert(std::is_same_v<Operation, void>);
+ProgramResult<void> ProgramAnalyzer::MergeState(std::size_t target,
+                                                std::span<const std::uint64_t> incoming,
+                                                bool from_fallthrough, bool from_entry_jump) {
+  if (!subroutines.owners.empty() && subroutines.owners[target] != active_scope) {
+    return std::unexpected(ErrorAt(ProgramErrorCode::InvalidSubroutineControl, target));
+  }
+  const bool out_of_line = entry_constants_begin != 0U;
+  const bool initial_entry = from_entry_jump && out_of_line && target == entry_constants_begin;
+  const bool reenters_constants =
+      IsEntryConstant(target) &&
+      (!from_fallthrough || (out_of_line && target == entry_constants_begin));
+  if (active_scope == main_scope && !initial_entry &&
+      (reenters_constants || (out_of_line && target == 0U))) {
+    entry_reentry = target;
+  }
+  const std::size_t edge_words = std::max<std::size_t>(state_words, 1);
+  if (edge_words > limits.maximum_analysis_edge_words - processed_edge_words) {
+    return std::unexpected(ErrorAt(ProgramErrorCode::AnalysisWorkLimitExceeded, target));
+  }
+  processed_edge_words += edge_words;
+
+  bool changed = false;
+  if (!BitIsSet(reachable, target)) {
+    SetBit(reachable, target, true);
+    ++reachable_count;
+    if (state_words != 0U) {
+      CopyStateWords(StateAt(target).data(), incoming.data(), state_words);
+    }
+    changed = true;
+  } else {
+    const auto current = StateAt(target);
+    for (std::size_t word = 0; word < cursor_words; ++word) {
+      const std::size_t index = register_words + word;
+      if (current[index] != incoming[index]) {
+        std::size_t cursor_index = word * kCursorsPerWord;
+        for (; cursor_index < state_cursor_count; ++cursor_index) {
+          if (GetCursorState(current, register_words, cursor_index) !=
+              GetCursorState(incoming, register_words, cursor_index)) {
+            break;
+          }
         }
-      },
-      input.instructions[instruction_index]);
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::CursorStateConflict, target, cursor_index));
+      }
+    }
+    for (std::size_t capability = 0; capability < capability_count; ++capability) {
+      const std::size_t index = capability_offset + capability;
+      if (current[index] != incoming[index]) {
+        if (index >= hash_join_offset && index < relation_offset &&
+            IsLookupReadinessState(static_cast<CapabilityState>(current[index])) &&
+            IsLookupReadinessState(static_cast<CapabilityState>(incoming[index]))) {
+          if (current[index] != static_cast<std::uint64_t>(CapabilityState::LookupMaybeReady)) {
+            current[index] = static_cast<std::uint64_t>(CapabilityState::LookupMaybeReady);
+            changed = true;
+          }
+          continue;
+        }
+        if (index >= relation_offset && index < aggregate_offset &&
+            input.relations[index - relation_offset].relation_purpose == RelationPurpose::Lookup &&
+            IsLookupReadinessState(static_cast<CapabilityState>(current[index])) &&
+            IsLookupReadinessState(static_cast<CapabilityState>(incoming[index]))) {
+          if (current[index] != static_cast<std::uint64_t>(CapabilityState::LookupMaybeReady)) {
+            current[index] = static_cast<std::uint64_t>(CapabilityState::LookupMaybeReady);
+            changed = true;
+          }
+          continue;
+        }
+        if (index >= relation_offset && index < aggregate_offset &&
+            input.relations[index - relation_offset].relation_purpose ==
+                RelationPurpose::ReusableMembership &&
+            IsMembershipReadinessState(static_cast<CapabilityState>(current[index])) &&
+            IsMembershipReadinessState(static_cast<CapabilityState>(incoming[index]))) {
+          if (current[index] != static_cast<std::uint64_t>(CapabilityState::MembershipMaybeReady)) {
+            current[index] = static_cast<std::uint64_t>(CapabilityState::MembershipMaybeReady);
+            changed = true;
+          }
+          continue;
+        }
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::CapabilityStateConflict, target, capability));
+      }
+    }
+    for (std::size_t coroutine = 0; coroutine < input.coroutines.size(); ++coroutine) {
+      const std::size_t index = coroutine_offset + coroutine;
+      const auto merged = current[index] | incoming[index];
+      if (merged != current[index]) {
+        current[index] = merged;
+        changed = true;
+      }
+    }
+    for (std::size_t word = 0; word < register_words; ++word) {
+      const std::uint64_t merged = current[word] & incoming[word];
+      if (merged != current[word]) {
+        current[word] = merged;
+        changed = true;
+      }
+    }
+    for (std::size_t word = 0; word < invalidation_words; ++word) {
+      const std::size_t index = invalidation_offset + word;
+      const std::uint64_t merged = current[index] | incoming[index];
+      if (merged != current[index]) {
+        current[index] = merged;
+        changed = true;
+      }
+    }
+  }
+
+  if (changed && !BitIsSet(queued, target)) {
+    SetBit(queued, target, true);
+    worklist[worklist_size++] = static_cast<std::uint32_t>(target);
+  }
+  return {};
+}
+
+ProgramResult<void> ProgramAnalyzer::EnterScope() {
+  active_scope = has_private_regions ? subroutines.order[next_scope] : main_scope;
+  ++next_scope;
+  const std::size_t entry =
+      active_scope == main_scope ? 0U : PrivateRegionEntry(input, active_scope).value();
+  if (active_scope != main_scope) {
+    for (std::size_t relation = 0; relation < input.relations.size(); ++relation) {
+      if (input.relations[relation].relation_purpose == RelationPurpose::ReusableMembership) {
+        StateAt(entry)[relation_offset + relation] =
+            static_cast<std::uint64_t>(CapabilityState::MembershipMaybeReady);
+      }
+    }
+  }
+  for (std::size_t coroutine = 0; coroutine < input.coroutines.size(); ++coroutine) {
+    StateAt(entry)[coroutine_offset + coroutine] = kCoroutineNotInitialized;
+  }
+  ++reachable_count;
+  SetBit(reachable, entry, true);
+  SetBit(queued, entry, true);
+  worklist[worklist_size++] = static_cast<std::uint32_t>(entry);
+  return {};
+}
+
+ProgramResult<void> ProgramAnalyzer::StepInstruction() {
+  return DispatchInstruction(input.instructions[instruction_index],
+                             [this](const auto& operation) -> ProgramResult<void> {
+                               using Operation = std::decay_t<decltype(operation)>;
+                               if constexpr (kIsSorterOrTopN<Operation>) {
+                                 return TransferSorterOrTopN(operation);
+                               } else if constexpr (kIsRelationOrAggregate<Operation>) {
+                                 return TransferRelationOrAggregate(operation);
+                               } else if constexpr (kIsCursorOp<Operation>) {
+                                 return TransferCursorOp(operation);
+                               } else if constexpr (kIsMutationOrSchemaOp<Operation>) {
+                                 return TransferMutationOrSchemaOp(operation);
+                               } else if constexpr (kIsValueOrControlOp<Operation>) {
+                                 return TransferValueOrControlOp(operation);
+                               } else {
+                                 static_assert(std::is_same_v<Operation, void>);
+                               }
+                             });
 }
 
 ProgramResult<void> ProgramAnalyzer::RunWorklist() {
   if (auto entered = EnterScope(); !entered) {
     return std::unexpected(entered.error());
   }
-  while (!worklist.empty()) {
-    instruction_index = worklist.back();
-    worklist.pop_back();
+  while (worklist_size > 0U) {
+    instruction_index = worklist[--worklist_size];
     SetBit(queued, instruction_index, false);
-    std::ranges::copy(ConstStateAt(instruction_index), scratch.begin());
-    state = std::span<std::uint64_t>{scratch};
+    if (state_words != 0U) {
+      CopyStateWords(scratch.data(), ConstStateAt(instruction_index).data(), state_words);
+    }
+    state = scratch;
 
     if (auto transferred = StepInstruction(); !transferred) {
       return std::unexpected(transferred.error());
     }
-    if (worklist.empty()) {
+    if (worklist_size == 0U) {
       if (active_scope != main_scope && !BitIsSet(subroutines.returned, active_scope)) {
         return std::unexpected(ErrorAt(ProgramErrorCode::InvalidSubroutineControl,
                                        PrivateRegionEntry(input, active_scope).value()));
