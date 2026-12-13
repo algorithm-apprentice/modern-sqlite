@@ -5420,10 +5420,12 @@ TEST(BtreeBalance, NonrootBalanceShallowsNonEmptyChildWithoutPlantingHintOnFreed
                                                    workspace, true));
 
     // The freed child became a freelist trunk page and must NOT have a stale leaf HeaderHint.
-    const PageFrame& freed_frame = TakeValue(owner.Frame(child_allocation.owner_slot)).get();
+    const auto freed_frame_ref = TakeValue(owner.Frame(child_allocation.owner_slot));
+    const PageFrame& freed_frame = freed_frame_ref.get();
     EXPECT_EQ(0U, freed_frame.header_hint().key);
     // The shallowed root is now a 2-cell LeafTable with a valid HeaderHint.
-    const PageFrame& root_frame = TakeValue(owner.Frame(root_allocation.owner_slot)).get();
+    const auto root_frame_ref = TakeValue(owner.Frame(root_allocation.owner_slot));
+    const PageFrame& root_frame = root_frame_ref.get();
     EXPECT_EQ(BtreePageView::HeaderHintKey(root.page_number(), geometry),
               root_frame.header_hint().key);
     const BtreePageView root_view =
