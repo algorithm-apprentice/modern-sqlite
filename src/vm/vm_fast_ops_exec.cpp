@@ -31,7 +31,6 @@ using vm_detail::IsBuiltinCollationPtr;
 using vm_detail::IsPureValueInstruction;
 using vm_detail::kFastOpFlagBackward;
 using vm_detail::kFastOpFlagBinaryNonNumericCmp;
-using vm_detail::kFastOpFlagCallColUseCache;
 using vm_detail::kFastOpFlagCallScalarBorrow;
 using vm_detail::kFastOpFlagCmpJumpBinaryNonNumeric;
 using vm_detail::kFastOpFlagCmpJumpOnMatch;
@@ -910,57 +909,9 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         continue;
       }
       case FastOpCode::ApplyAffinity: {
-        const auto affinity = static_cast<TypeAffinity>(op.flags);
-        const SqlValue& src = regs[op.a];
-        const SqlValueType t = src.type();
-        const std::uint8_t st = src.subtype();
-        if (t == SqlValueType::Null && !src.has_pointer()) {
-          SqlValueAccess::SetNull(regs[op.c]);
-          regs[op.c].set_subtype(st);
-          continue;
-        }
-        if (t == SqlValueType::Integer) {
-          if (affinity == TypeAffinity::Real) {
-            SqlValueAccess::SetReal(regs[op.c], static_cast<double>(SqlValueAccess::Integer(src)));
-            continue;
-          }
-          if (affinity != TypeAffinity::Text) {
-            SqlValueAccess::SetInteger(regs[op.c], SqlValueAccess::Integer(src));
-            regs[op.c].set_subtype(st);
-            continue;
-          }
-        } else if (t == SqlValueType::Real) {
-          if (affinity == TypeAffinity::None || affinity == TypeAffinity::Blob ||
-              affinity == TypeAffinity::Real) {
-            SqlValueAccess::SetReal(regs[op.c], SqlValueAccess::Real(src));
-            regs[op.c].set_subtype(st);
-            continue;
-          }
-        } else if ((t == SqlValueType::Text &&
-                    (affinity == TypeAffinity::None || affinity == TypeAffinity::Blob ||
-                     affinity == TypeAffinity::Text)) ||
-                   t == SqlValueType::Blob) {
-          if (ValueByteSize(src) <= limits_.maximum_value_bytes) {
-            if (op.a != op.c) {
-              auto copied = SqlValueAccess::Copy(regs[op.c], src);
-              if (!copied.has_value()) {
-                return fail_step(op.orig_pc, std::move(copied.error()));
-              }
-            }
-            continue;
-          }
-        }
-        try {
-          SqlValue converted = modern_sqlite::ApplyAffinity(src.Clone(), affinity);
-          if (ValueByteSize(converted) > limits_.maximum_value_bytes) {
-            return fail_step(op.orig_pc,
-                             VmError(ErrorCode::TooLarge, "value exceeds the configured VM limit"));
-          }
-          regs[op.c] = std::move(converted);
-        } catch (const std::bad_alloc&) {
-          return fail_step(op.orig_pc, Error::OutOfMemory());
-        } catch (const std::length_error&) {
-          return fail_step(op.orig_pc, Error::OutOfMemory());
+        auto st = ExecFastApplyAffinity(op);
+        if (!st.has_value()) {
+          return fail_step(op.orig_pc, std::move(st.error()));
         }
         continue;
       }
@@ -1017,7 +968,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
               const bool already_reset =
                   rt.fast_columns_ready || (rt.column_cache_status == column_cache_counter_);
               const bool use_inline =
-                  !already_reset && (op.flags & kFastOpFlagReadFieldUseCache) == 0U && op.b <= 3U;
+                  !already_reset && (op.flags & kFastOpFlagReadFieldUseCache) == 0U && op.b <= 16U;
               const FastRecordScalar col =
                   use_inline ? TryReadInlineRecordField(rt.row_bytes, op.b, allow_format4_ints)
                              : rt.columns.TryReadLocalScalar(rt.row_bytes, op.b, already_reset,
@@ -1475,133 +1426,17 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         continue;
       }
       case FastOpCode::CallColumnScalar: {
-        const auto bkind = static_cast<BuiltinScalarKind>((op.flags & 0x7EU) >> 1U);
-        const bool real_aff = (op.flags & 1U) != 0U;
-        RuntimeCursor& rt = cursors_[op.a];
-        if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
-          bool ready = rt.has_fast_local_row && rt.fast_row_counter == fast_row_epoch_;
-          if (!ready) {
-            if (active_batch.cursor_id == op.a) {
-              flush_active_batch();
-            }
-            if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
-              ByteView local{};
-              std::int64_t rid = 0;
-              if (tbl->TryBorrowLocalPayload(local, &rid)) {
-                if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
-                  rt.columns.Invalidate();
-                }
-                rt.row_bytes = local;
-                rt.fast_rowid = rid;
-                rt.column_cache_status = 0;
-                rt.fast_row_counter = fast_row_epoch_;
-                rt.has_fast_local_row = true;
-                rt.has_fast_rowid = true;
-                rt.fast_columns_ready = false;
-                ready = true;
-              }
-            } else if (const auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage);
-                       idx != nullptr) {
-              ByteView local{};
-              if (idx->TryBorrowLocalPayload(local)) {
-                if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
-                  rt.columns.Invalidate();
-                }
-                rt.row_bytes = local;
-                rt.column_cache_status = 0;
-                rt.fast_row_counter = fast_row_epoch_;
-                rt.has_fast_local_row = true;
-                rt.has_fast_rowid = false;
-                rt.fast_columns_ready = false;
-                ready = true;
-              }
-            }
-          }
-          if (ready) {
-            const bool already_reset =
-                rt.fast_columns_ready || (rt.column_cache_status == column_cache_counter_);
-            const bool use_inline =
-                !already_reset && (op.flags & kFastOpFlagCallColUseCache) == 0U && op.b <= 3U;
-            const FastRecordScalar col =
-                use_inline ? TryReadInlineRecordField(rt.row_bytes, op.b, allow_format4_ints)
-                           : rt.columns.TryReadLocalScalar(rt.row_bytes, op.b, already_reset,
-                                                           allow_format4_ints);
-            if (col.kind != FastRecordScalarKind::Fallback &&
-                col.kind != FastRecordScalarKind::Missing) {
-              if (!use_inline) {
-                rt.fast_columns_ready = true;
-              }
-              if (bkind == BuiltinScalarKind::Length) {
-                if (col.kind == FastRecordScalarKind::Null) {
-                  SqlValueAccess::SetNull(regs[op.d]);
-                  SqlValueAccess::SetNull(regs[op.c]);
-                  continue;
-                }
-                if (col.kind == FastRecordScalarKind::Text &&
-                    col.bytes_value.size() <= limits_.maximum_value_bytes) {
-                  const std::size_t nchars = CountSqliteUtf8Chars(AsStringView(col.bytes_value));
-                  SqlValueAccess::SetNull(regs[op.d]);
-                  SqlValueAccess::SetInteger(regs[op.c], static_cast<std::int64_t>(nchars));
-                  continue;
-                }
-                if (col.kind == FastRecordScalarKind::Blob &&
-                    col.bytes_value.size() <= limits_.maximum_value_bytes) {
-                  SqlValueAccess::SetNull(regs[op.d]);
-                  SqlValueAccess::SetInteger(regs[op.c],
-                                             static_cast<std::int64_t>(col.bytes_value.size()));
-                  continue;
-                }
-              } else if (bkind == BuiltinScalarKind::OctetLength) {
-                if (col.kind == FastRecordScalarKind::Null) {
-                  SqlValueAccess::SetNull(regs[op.d]);
-                  SqlValueAccess::SetNull(regs[op.c]);
-                  continue;
-                }
-                if ((col.kind == FastRecordScalarKind::Text ||
-                     col.kind == FastRecordScalarKind::Blob) &&
-                    col.bytes_value.size() <= limits_.maximum_value_bytes) {
-                  SqlValueAccess::SetNull(regs[op.d]);
-                  SqlValueAccess::SetInteger(regs[op.c],
-                                             static_cast<std::int64_t>(col.bytes_value.size()));
-                  continue;
-                }
-              } else if (bkind == BuiltinScalarKind::Typeof) {
-                if ((col.kind != FastRecordScalarKind::Text &&
-                     col.kind != FastRecordScalarKind::Blob) ||
-                    col.bytes_value.size() <= limits_.maximum_value_bytes) {
-                  std::string_view type_name;
-                  switch (col.kind) {
-                    case FastRecordScalarKind::Null:
-                      type_name = "null";
-                      break;
-                    case FastRecordScalarKind::Integer:
-                      type_name = real_aff ? "real" : "integer";
-                      break;
-                    case FastRecordScalarKind::Real:
-                      type_name = "real";
-                      break;
-                    case FastRecordScalarKind::Text:
-                      type_name = "text";
-                      break;
-                    case FastRecordScalarKind::Blob:
-                      type_name = "blob";
-                      break;
-                    case FastRecordScalarKind::Missing:
-                    case FastRecordScalarKind::Fallback:
-                      break;
-                  }
-                  if (type_name.size() <= limits_.maximum_value_bytes) {
-                    SqlValueAccess::SetNull(regs[op.d]);
-                    auto copied = SqlValueAccess::CopyText(regs[op.c], Utf8View{type_name});
-                    if (!copied.has_value()) {
-                      return fail_step(op.orig_pc, std::move(copied.error()));
-                    }
-                    continue;
-                  }
-                }
-              }
-            }
-          }
+        const RuntimeCursor& rt = cursors_[op.a];
+        if (active_batch.cursor_id == op.a &&
+            !(rt.has_fast_local_row && rt.fast_row_counter == fast_row_epoch_)) {
+          flush_active_batch();
+        }
+        auto handled = ExecFastCallColumnScalar(op, allow_format4_ints);
+        if (!handled.has_value()) {
+          return fail_step(op.orig_pc, std::move(handled.error()));
+        }
+        if (*handled) {
+          continue;
         }
         flush_active_batch();
         DispatchResult res = Execute(
@@ -1616,7 +1451,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         continue;
       }
       case FastOpCode::CallScalar: {
-        const ResolvedCall& call = resolved_calls_[op.d];
+        ResolvedCall& call = resolved_calls_[op.d];
         const auto bkind = static_cast<BuiltinScalarKind>(op.flags & 0x7FU);
         const std::uint32_t arg_base = op.a;
         const std::uint32_t arg_count = op.b;
@@ -1755,6 +1590,34 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
                                                                SqlValueAccess::Text(a1).bytes());
                 SqlValueAccess::SetInteger(regs[op.c], found);
                 continue;
+              }
+            }
+            break;
+          case BuiltinScalarKind::Like:
+            if (arg_count == 2U) {
+              const SqlValue& a0 = regs[arg_base];
+              const SqlValue& a1 = regs[arg_base + 1U];
+              if (a0.type() == SqlValueType::Null || a1.type() == SqlValueType::Null) {
+                SqlValueAccess::SetNull(regs[op.c]);
+                continue;
+              }
+              if (a0.type() == SqlValueType::Text && a1.type() == SqlValueType::Text) [[likely]] {
+                const std::string_view pat = SqlValueAccess::Text(a0).bytes();
+                const std::string_view tgt = SqlValueAccess::Text(a1).bytes();
+                if (pat.size() <= 50'000U) [[likely]] {
+                  bool matched = false;
+                  if (call.cached_like.MatchesCacheKey(pat)) [[likely]] {
+                    matched = runtime_detail::EvalCompiledLike(call.cached_like, pat, tgt);
+                  } else if (pat.size() <= call.cached_like.raw_pat.size()) {
+                    call.cached_like = runtime_detail::CompileLikePattern(pat);
+                    matched = runtime_detail::EvalCompiledLike(call.cached_like, pat, tgt);
+                  } else {
+                    matched = runtime_detail::MatchLikeUtf8(runtime_detail::TruncateAtNulFast(pat),
+                                                            runtime_detail::TruncateAtNulFast(tgt));
+                  }
+                  SqlValueAccess::SetInteger(regs[op.c], matched ? 1 : 0);
+                  continue;
+                }
               }
             }
             break;
@@ -1943,49 +1806,9 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         continue;
       }
       case FastOpCode::ReadHashJoinField: {
-        const vm_detail::RuntimeHashJoin& rt = vm_detail::VerifiedOpen(hash_joins_[op.a]);
-        const SqlValue* val = rt.TryCurrentFieldFast(op.b);
-        if (val == nullptr) {
-          SqlValueAccess::SetNull(regs[op.c]);
-          continue;
-        }
-        const SqlValueType vt = val->type();
-        if (vt == SqlValueType::Integer) {
-          if ((op.flags & vm_detail::kFastOpFlagReadFieldRealAffinity) != 0U) {
-            SqlValueAccess::SetReal(regs[op.c], static_cast<double>(SqlValueAccess::Integer(*val)));
-          } else {
-            SqlValueAccess::SetInteger(regs[op.c], SqlValueAccess::Integer(*val));
-            regs[op.c].set_subtype(val->subtype());
-          }
-          continue;
-        }
-        if (vt == SqlValueType::Real) {
-          SqlValueAccess::SetReal(regs[op.c], SqlValueAccess::Real(*val));
-          regs[op.c].set_subtype(val->subtype());
-          continue;
-        }
-        if (vt == SqlValueType::Null && !val->has_pointer()) {
-          SqlValueAccess::SetNull(regs[op.c]);
-          regs[op.c].set_subtype(val->subtype());
-          continue;
-        }
-        if (ValueByteSize(*val) > limits_.maximum_value_bytes) {
-          return fail_step(op.orig_pc, VmError(ErrorCode::TooLarge,
-                                               "hash-join field exceeds the VM value limit"));
-        }
-        if ((op.flags & vm_detail::kFastOpFlagReadFieldBorrow) != 0U && val->subtype() == 0U) {
-          if (vt == SqlValueType::Text) {
-            SqlValueAccess::BorrowEphemeralText(regs[op.c], SqlValueAccess::Text(*val).bytes());
-            continue;
-          }
-          if (vt == SqlValueType::Blob) {
-            SqlValueAccess::BorrowEphemeralBlob(regs[op.c], SqlValueAccess::Blob(*val));
-            continue;
-          }
-        }
-        auto copied = SqlValueAccess::Copy(regs[op.c], *val);
-        if (!copied.has_value()) {
-          return fail_step(op.orig_pc, std::move(copied.error()));
+        auto st = ExecFastReadHashJoinField(op);
+        if (!st.has_value()) {
+          return fail_step(op.orig_pc, std::move(st.error()));
         }
         continue;
       }
@@ -2324,40 +2147,12 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         continue;
       }
       case FastOpCode::ReadSorterField: {
-        const RecordSorter& runtime = vm_detail::VerifiedOpen(sorters_[op.a]);
-        ByteView raw_bytes{};
-        if (runtime.TryBorrowCurrentBytes(raw_bytes)) [[likely]] {
-          const FastRecordScalar col =
-              TryReadInlineRecordField(raw_bytes, op.b, allow_format4_ints);
-          if (col.kind == FastRecordScalarKind::Integer) {
-            SqlValueAccess::SetInteger(regs[op.c], col.integer_value);
-            continue;
-          }
-          if (col.kind == FastRecordScalarKind::Null) {
-            SqlValueAccess::SetNull(regs[op.c]);
-            continue;
-          }
-          if (col.kind == FastRecordScalarKind::Real) {
-            SqlValueAccess::SetReal(regs[op.c], col.real_value);
-            continue;
-          }
-          if (col.kind == FastRecordScalarKind::Text &&
-              col.bytes_value.size() <= limits_.maximum_value_bytes) {
-            auto copied =
-                SqlValueAccess::CopyText(regs[op.c], Utf8View{AsStringView(col.bytes_value)});
-            if (!copied.has_value()) {
-              return fail_step(op.orig_pc, std::move(copied.error()));
-            }
-            continue;
-          }
-          if (col.kind == FastRecordScalarKind::Blob &&
-              col.bytes_value.size() <= limits_.maximum_value_bytes) {
-            auto copied = SqlValueAccess::CopyBlob(regs[op.c], col.bytes_value);
-            if (!copied.has_value()) {
-              return fail_step(op.orig_pc, std::move(copied.error()));
-            }
-            continue;
-          }
+        auto handled = ExecFastReadSorterField(op, allow_format4_ints);
+        if (!handled.has_value()) {
+          return fail_step(op.orig_pc, std::move(handled.error()));
+        }
+        if (*handled) {
+          continue;
         }
         flush_active_batch();
         DispatchResult res =
@@ -2397,6 +2192,235 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             return false;
           }
           pc = ops + op.d;
+        }
+        continue;
+      }
+      case FastOpCode::CheckRelationMembership: {
+        step_instruction_count += op.b;
+        if (relations_[op.a].has_value()) [[likely]] {
+          if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+            return false;
+          }
+          pc = ops + op.d;
+          continue;
+        }
+        flush_active_batch();
+        DispatchResult res =
+            Execute(op.orig_pc, OpenRelationInstruction{.relation = RelationId{op.a}});
+        if (!res.has_value()) {
+          return fail_step(op.orig_pc, std::move(res.error()));
+        }
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        SyncExternalCursorInvalidation();
+        continue;
+      }
+      case FastOpCode::ProbeRelationMembership: {
+        ++step_instruction_count;
+        const bool pure_rel = (op.flags & vm_detail::kFastOpFlagRelPure) != 0U;
+        if (!pure_rel) {
+          flush_active_batch();
+        }
+        EphemeralRelation& relation = Relation(RelationId{op.a});
+        const SqlValue& key = regs[op.b];
+        if (key.type() == SqlValueType::Null) {
+          if (relation.record_count() == 0U ||
+              (op.flags & vm_detail::kFastOpFlagProbeRelSameNull) != 0U) {
+            if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+              return false;
+            }
+            pc = ops + op.d;
+          } else {
+            const auto& orig =
+                InstructionGet<ProbeRelationMembershipInstruction>(orig_insns[op.orig_pc]);
+            const std::uint32_t nt = orig_to_fast[orig.null_target.value()];
+            if (std::cmp_less_equal(nt, pc - ops - 1) && interrupt_flag_ != nullptr &&
+                interrupt_flag_->load(std::memory_order_relaxed)) [[unlikely]] {
+              program_counter_ = op.orig_pc;
+              flush_counters();
+              return FailFast(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
+            }
+            pc = ops + nt;
+          }
+          continue;
+        }
+        auto contained = relation.Contains(std::span<const SqlValue>{&key, 1U});
+        if (!contained.has_value()) {
+          return fail_step(op.orig_pc, std::move(contained.error()));
+        }
+        if (!pure_rel) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          SyncExternalCursorInvalidation();
+        }
+        if (*contained) {
+          if ((op.flags & vm_detail::kFastOpFlagProbeRelFoundBack) != 0U &&
+              interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed))
+              [[unlikely]] {
+            program_counter_ = op.orig_pc;
+            flush_counters();
+            return FailFast(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
+          }
+          pc = ops + op.c;
+          continue;
+        }
+        if ((op.flags & vm_detail::kFastOpFlagProbeRelSameNull) != 0U) {
+          if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+            return false;
+          }
+          pc = ops + op.d;
+          continue;
+        }
+        auto has_null = relation.HasNullKey();
+        if (!has_null.has_value()) {
+          return fail_step(op.orig_pc, std::move(has_null.error()));
+        }
+        if (*has_null) {
+          const auto& orig =
+              InstructionGet<ProbeRelationMembershipInstruction>(orig_insns[op.orig_pc]);
+          const std::uint32_t nt = orig_to_fast[orig.null_target.value()];
+          if (std::cmp_less_equal(nt, pc - ops - 1) && interrupt_flag_ != nullptr &&
+              interrupt_flag_->load(std::memory_order_relaxed)) [[unlikely]] {
+            program_counter_ = op.orig_pc;
+            flush_counters();
+            return FailFast(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
+          }
+          pc = ops + nt;
+        } else {
+          if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+            return false;
+          }
+          pc = ops + op.d;
+        }
+        continue;
+      }
+      case FastOpCode::OpenRead: {
+        step_instruction_count += op.b;
+        RuntimeCursor& rt = cursors_[op.a];
+        if (database_ != nullptr && rt.columns.prepared_field_count() == op.c) {
+          if ((op.flags & vm_detail::kFastOpFlagOpenReadTable) != 0U) {
+            if (rt.reusable_table_cursor.has_value()) {
+              rt.ClearRecordCache();
+              if (rt.column_cache.bytes) {
+                rt.column_cache.bytes.reset();
+              }
+              if (rt.reusable_table_cursor->TryReopenFast(*database_, PageNumber(op.d))) {
+                rt.storage = std::move(*rt.reusable_table_cursor);
+                rt.reusable_table_cursor.reset();
+                if (any_peek_used) {
+                  fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+                }
+                continue;
+              }
+            }
+          } else if (rt.reusable_index_cursor.has_value()) {
+            rt.ClearRecordCache();
+            if (rt.column_cache.bytes) {
+              rt.column_cache.bytes.reset();
+            }
+            if (rt.reusable_index_cursor->TryReopenFast(*database_, PageNumber(op.d))) {
+              rt.storage = std::move(*rt.reusable_index_cursor);
+              rt.reusable_index_cursor.reset();
+              if (any_peek_used) {
+                fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+              }
+              continue;
+            }
+          }
+        }
+        flush_active_batch();
+        DispatchResult res =
+            Execute(op.orig_pc, InstructionGet<OpenReadCursorInstruction>(orig_insns[op.orig_pc]));
+        if (!res.has_value()) {
+          return fail_step(op.orig_pc, std::move(res.error()));
+        }
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        SyncExternalCursorInvalidation();
+        continue;
+      }
+      case FastOpCode::Close: {
+        step_instruction_count += op.b;
+        if (active_batch.cursor_id == op.a) {
+          flush_active_batch();
+        }
+        RuntimeCursor& rt = cursors_[op.a];
+        rt.ClearRecordCache();
+        if (rt.column_cache.bytes) {
+          rt.column_cache.bytes.reset();
+        }
+        rt.ReleaseStorageToReusePool();
+        if (any_peek_used) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        }
+        continue;
+      }
+      case FastOpCode::CheckTopN: {
+        ++step_instruction_count;
+        BoundedTopN& runtime = vm_detail::VerifiedOpen(top_ns_[op.a]);
+        const SqlValue& k0 = regs[op.b];
+        if (k0.type() == SqlValueType::Integer) {
+          if (const auto thresh = runtime.TryGetInt64RejectThreshold(); thresh.has_value()) {
+            const std::int64_t v = SqlValueAccess::Integer(k0);
+            const bool rejected =
+                thresh->descending
+                    ? (v < thresh->worst_key || (!thresh->multi_key && v == thresh->worst_key))
+                    : (v > thresh->worst_key || (!thresh->multi_key && v == thresh->worst_key));
+            if (rejected) [[likely]] {
+              if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+                return false;
+              }
+              pc = ops + op.d;
+              continue;
+            }
+          }
+        } else if (k0.type() == SqlValueType::Real) {
+          if (const auto thresh = runtime.TryGetRealRejectThreshold(); thresh.has_value()) {
+            const double v = SqlValueAccess::Real(k0);
+            const bool rejected =
+                thresh->descending
+                    ? (v < thresh->worst_key || (!thresh->multi_key && v == thresh->worst_key))
+                    : (v > thresh->worst_key || (!thresh->multi_key && v == thresh->worst_key));
+            if (rejected) [[likely]] {
+              if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+                return false;
+              }
+              pc = ops + op.d;
+              continue;
+            }
+          }
+        }
+        const bool pure_topn = (op.flags & vm_detail::kFastOpFlagTopNPure) != 0U;
+        if (!pure_topn) {
+          flush_active_batch();
+        }
+        const std::span<const SqlValue> key{regs + op.b, op.c};
+        auto checked = runtime.CheckCandidateValues(key);
+        if (!checked.has_value()) {
+          return fail_step(op.orig_pc, std::move(checked.error()));
+        }
+        if (!pure_topn) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          SyncExternalCursorInvalidation();
+        }
+        if (*checked == TopNCheckResult::Rejected) {
+          if ((op.flags & kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+            return false;
+          }
+          pc = ops + op.d;
+        }
+        continue;
+      }
+      case FastOpCode::InsertTopN: {
+        ++step_instruction_count;
+        const bool pure_topn = (op.flags & vm_detail::kFastOpFlagTopNPure) != 0U;
+        if (!pure_topn) {
+          flush_active_batch();
+        }
+        auto inserted = ExecFastInsertTopN(op);
+        if (!inserted.has_value()) {
+          return fail_step(op.orig_pc, std::move(inserted.error()));
+        }
+        if (!pure_topn) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          SyncExternalCursorInvalidation();
         }
         continue;
       }

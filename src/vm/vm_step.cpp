@@ -88,78 +88,36 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
   if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_acquire)) {
     return FailFast(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
   }
-  if (!first_step && fast_stream_.kind != vm_detail::FastStreamKind::None) {
-    if (fast_stream_.kind == vm_detail::FastStreamKind::SingleRowDone) {
-      const std::uint32_t first = fast_stream_.single_row_first;
-      const std::uint8_t count = fast_stream_.single_row_count;
-      for (std::uint8_t i = 0U; i < count; ++i) {
-        SqlValueAccess::ClearForReuse(registers_[first + i]);
-      }
-      fast_stream_.kind = vm_detail::FastStreamKind::None;
-      fast_stream_.single_row_first = 0U;
-      fast_stream_.single_row_count = 0U;
-      execution_data_version_.reset();
-      execution_dirty_ = false;
-      state_ = VmState::Done;
-      step_out = VmStep::Done;
-      return true;
-    }
-    auto streamed = TryStepFastStream();
-    if (!streamed.has_value()) {
-      return FailFast(std::move(streamed.error()));
-    }
-    if (streamed->has_value()) {
-      step_out = **streamed;
-      return true;
-    }
-  }
   const bool has_progress = progress_handler_ != nullptr &&
                             progress_handler_->callback != nullptr &&
                             progress_handler_->interval > 0U;
-  if (first_step && !has_progress &&
+  if (first_step && !fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 16U && !has_progress &&
       limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
-    if (fast_kernels_.kind == vm_detail::FastKernelKind::PeekTablePointLookup ||
-        fast_kernels_.kind == vm_detail::FastKernelKind::PeekIndexPointLookup) {
-      if (TryRunZeroPinPointLookupFast(step_out)) {
-        return true;
-      }
-      if (pending_fast_error_.has_value()) {
-        return false;
-      }
-    }
-    if (fast_kernels_.kind == vm_detail::FastKernelKind::PeekCompositeIndexRangeAgg) {
-      if (TryRunZeroPinCompositeRangeAggFast(step_out)) {
-        return true;
-      }
-      if (pending_fast_error_.has_value()) {
-        return false;
-      }
-    }
-    if (fast_kernels_.kind == vm_detail::FastKernelKind::PeekOrderedIndexGroupBy) {
-      if (TryRunZeroPinOrderedGroupByFast(step_out)) {
-        return true;
-      }
-      if (pending_fast_error_.has_value()) {
-        return false;
-      }
-    }
-    if (fast_kernels_.kind == vm_detail::FastKernelKind::PeekIndexNestedLoopJoinGroupBy) {
-      if (TryRunZeroPinJoinGroupByFast(step_out)) {
-        return true;
-      }
-      if (pending_fast_error_.has_value()) {
-        return false;
-      }
-    }
-    if ((fast_kernels_.kind == vm_detail::FastKernelKind::FastTablePointInsert ||
-         fast_kernels_.kind == vm_detail::FastKernelKind::FastTablePointUpdate) &&
-        TryRunZeroPinPointMutationFast(step_out)) {
-      return true;
+    fast_ops_attempted_ = true;
+    try {
+      BuildFastOps();
+    } catch (const std::bad_alloc&) {
+      fast_ops_.ops.clear();
+      fast_ops_.orig_to_fast_pc.clear();
+      fast_ops_.hoisted_constants.clear();
     }
   }
   if (!fast_ops_.ops.empty() && !has_progress &&
       limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
     return TryRunFastOps(step_out);
+  }
+  if (!first_step) {
+    for (RuntimeCursor& rt : cursors_) {
+      if (rt.has_deferred_peek_rowid) {
+        rt.has_deferred_peek_rowid = false;
+        if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+          auto found = tbl->Seek(rt.fast_rowid, BtreeSeekMode::Equal);
+          if (!found.has_value()) {
+            return FailFast(std::move(found.error()));
+          }
+        }
+      }
+    }
   }
 
   static_assert(
@@ -276,18 +234,6 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
   SqlValue* const regs = registers_.data();
   const bool allow_format4_ints = record_options_.schema_format >= RecordSchemaFormat::Four;
   const std::uint64_t max_instructions = limits_.maximum_instructions_per_step;
-  const Instruction* fast_entry_ptr =
-      (!has_progress && max_instructions == std::numeric_limits<std::uint64_t>::max() &&
-       fast_kernels_.entry_pc != vm_detail::kNoFastPc &&
-       fast_kernels_.kind != vm_detail::FastKernelKind::PeekTablePointLookup &&
-       fast_kernels_.kind != vm_detail::FastKernelKind::PeekIndexPointLookup &&
-       fast_kernels_.kind != vm_detail::FastKernelKind::PeekCompositeIndexRangeAgg &&
-       fast_kernels_.kind != vm_detail::FastKernelKind::PeekOrderedIndexGroupBy &&
-       fast_kernels_.kind != vm_detail::FastKernelKind::PeekIndexNestedLoopJoinGroupBy &&
-       fast_kernels_.kind != vm_detail::FastKernelKind::FastTablePointInsert &&
-       fast_kernels_.kind != vm_detail::FastKernelKind::FastTablePointUpdate)
-          ? (instructions + fast_kernels_.entry_pc)
-          : nullptr;
   constexpr std::uint64_t kInterruptCheckStride = 256U;
   const std::uint64_t check_stride =
       has_progress ? std::min<std::uint64_t>(kInterruptCheckStride, progress_handler_->interval)
@@ -316,24 +262,6 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
   };
 
   while (true) {
-    if (pc == fast_entry_ptr) [[unlikely]] {
-      auto kernel_res = TryRunFastKernel(step_instruction_count);
-      if (!kernel_res.has_value()) {
-        return fail_step(std::move(kernel_res.error()));
-      }
-      if (kernel_res->kind == FastKernelOutcome::Kind::ReturnStep) {
-        flush_counters();
-        step_out = kernel_res->step;
-        return true;
-      }
-      if (kernel_res->kind == FastKernelOutcome::Kind::JumpToPc) {
-        pc = instructions + kernel_res->next_pc;
-        continue;
-      }
-      if (kernel_res->disable_fast_entry) {
-        fast_entry_ptr = nullptr;
-      }
-    }
     if (step_instruction_count >= check_limit) [[unlikely]] {
       if (step_instruction_count >= max_instructions) {
         return fail_step(VmError(ErrorCode::Interrupted, "VM instruction budget exhausted"));
@@ -1443,6 +1371,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                   }
                   break;
                 case BuiltinScalarKind::Typeof:
+                case BuiltinScalarKind::Like:
                 case BuiltinScalarKind::Other:
                   break;
               }

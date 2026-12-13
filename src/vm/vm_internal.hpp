@@ -22,6 +22,7 @@
 #include <variant>
 #include <vector>
 
+#include "../runtime/like_match.hpp"
 #include "../runtime/sql_value_access.hpp"
 #include "invocation_epoch.hpp"
 #include "modern_sqlite/base/bytes.hpp"
@@ -43,7 +44,6 @@
 #include "vm_fast_ops.hpp"
 #include "vm_hash_group.hpp"
 #include "vm_hash_join.hpp"
-#include "vm_scan_kernels.hpp"
 
 namespace modern_sqlite {
 namespace vm_detail {
@@ -363,7 +363,48 @@ struct ResolvedCall {
   const Collation* collation = nullptr;
   BuiltinScalarKind builtin_kind = BuiltinScalarKind::Other;
   bool is_pure_builtin = false;
+  runtime_detail::CompiledLikePattern cached_like{};
 };
+
+struct InstructionLocation {
+  std::uint32_t pc = 0;
+  std::uint32_t bb = 0;
+};
+
+struct InsnPass1 {
+  std::uint32_t bb = 0U;
+  std::uint8_t is_leader = 0U;
+  std::uint8_t elided_const = 0U;
+};
+
+struct RegPass1 {
+  std::uint32_t write_count = 0U;
+  std::uint32_t read_count = 0U;
+  std::uint32_t sole_const_pc = std::numeric_limits<std::uint32_t>::max();
+  std::uint32_t def_bb = 0U;
+  std::uint32_t min_read_bb = std::numeric_limits<std::uint32_t>::max();
+  std::uint32_t max_read_bb = 0U;
+  std::uint16_t alias = 0U;
+  std::uint8_t disqualified_cse = 0U;
+  std::uint8_t disqualified_borrow = 0U;
+};
+
+void MarkBasicBlockLeaders(const Instruction& ins, std::uint32_t pc, std::size_t insn_count,
+                           std::span<InsnPass1> insn_info) noexcept;
+
+void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instruction& ins,
+                                 InstructionLocation loc,
+                                 std::span<const std::uint32_t> resolved_call_slots,
+                                 std::span<const ResolvedCall> resolved_calls,
+                                 std::span<const Collation* const> resolved_collations,
+                                 std::span<const ResolvedHashGroupConfig> hash_groups,
+                                 std::span<const ResolvedHashJoinConfig> hash_joins,
+                                 std::span<RegPass1> out) noexcept;
+
+[[nodiscard]] FastOpCode MapBinaryOp(BinaryOperation op) noexcept;
+[[nodiscard]] FastOpCode MapCompareOp(SqlComparison cmp) noexcept;
+[[nodiscard]] FastOpCode MapCompareJumpOp(SqlComparison cmp) noexcept;
+[[nodiscard]] FastOpCode MapJumpIfOp(JumpCondition cond) noexcept;
 
 struct ColumnFunctionConsumer {
   const ScalarFunction& function;
@@ -1226,42 +1267,15 @@ struct Vm::Impl {
 
   void ClearExecution() noexcept;
 
-  struct FastKernelOutcome {
-    enum class Kind : std::uint8_t {
-      Fallback = 0,
-      JumpToPc = 1,
-      ReturnStep = 2,
-    };
-    Kind kind = Kind::Fallback;
-    std::uint32_t next_pc = 0;
-    VmStep step = VmStep::Done;
-    bool disable_fast_entry = false;
-  };
-
-  void AnalyzeFastKernels() noexcept;
   void BuildFastOps();
   [[nodiscard]] bool TryRunFastOps(VmStep& step_out);
-  [[nodiscard]] bool TryAnalyzePointAndJoinKernels() noexcept;
-  [[nodiscard]] bool TryAnalyzePeekCompositeIndexRangeAgg() noexcept;
-  [[nodiscard]] bool TryAnalyzePeekOrderedIndexGroupBy() noexcept;
-  [[nodiscard]] bool TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept;
-  [[nodiscard]] bool TryAnalyzeWriteKernels() noexcept;
-  [[nodiscard]] bool TryAnalyzeJoinFilterWindowKernels() noexcept;
-  [[nodiscard]] bool TryRunZeroPinPointLookupFast(VmStep& step_out) noexcept;
-  [[nodiscard]] bool TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept;
-  [[nodiscard]] bool TryRunZeroPinOrderedGroupByFast(VmStep& step_out) noexcept;
-  [[nodiscard]] bool TryRunZeroPinJoinGroupByFast(VmStep& step_out) noexcept;
-  [[nodiscard]] bool TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept;
-  [[nodiscard]] Result<std::optional<VmStep>> TryStepFastStream();
-  [[nodiscard]] Result<FastKernelOutcome> TryRunFastKernel(std::uint64_t& step_instruction_count);
-  [[nodiscard]] Result<FastKernelOutcome> TryRunPointAndJoinKernel(
-      std::uint64_t& step_instruction_count);
-  [[nodiscard]] Result<FastKernelOutcome> TryRunBulkIntIndexBuild(
-      std::uint64_t& step_instruction_count);
-  [[nodiscard]] Result<FastKernelOutcome> TryRunUnfilteredTableDelete(
-      std::uint64_t& step_instruction_count);
-  [[nodiscard]] Result<FastKernelOutcome> TryRunJoinFilterWindowKernel(
-      std::uint64_t& step_instruction_count);
+  [[nodiscard]] Status ExecFastApplyAffinity(const vm_detail::FastOp& op);
+  [[nodiscard]] Status ExecFastInsertTopN(const vm_detail::FastOp& op);
+  [[nodiscard]] Status ExecFastReadHashJoinField(const vm_detail::FastOp& op);
+  [[nodiscard]] Result<bool> ExecFastReadSorterField(const vm_detail::FastOp& op,
+                                                     bool allow_format4_ints);
+  [[nodiscard]] Result<bool> ExecFastCallColumnScalar(const vm_detail::FastOp& op,
+                                                      bool allow_format4_ints);
 
   [[nodiscard]] bool CheckProgressCallback(std::uint64_t delta_ops) noexcept;
 
@@ -1443,8 +1457,6 @@ struct Vm::Impl {
   std::size_t cached_geom_page_size_ = 0;
   std::size_t cached_geom_usable_size_ = 0;
   BtreePageGeometry cached_geom_ = BtreePageGeometry::Default4096();
-  vm_detail::VmFastKernelPlan fast_kernels_{};
-  vm_detail::VmFastStreamState fast_stream_{};
   std::optional<Error> pending_fast_error_{};
   std::vector<VmAttachedDatabase> extra_databases_{};
 };

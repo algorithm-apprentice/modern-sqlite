@@ -301,20 +301,14 @@ set(
   MODERN_SQLITE_VM_SOURCES
     src/vm/vm.cpp
     src/vm/vm_capabilities.cpp
-    src/vm/vm_composite_kernels.cpp
     src/vm/vm_cursor_mutation.cpp
     src/vm/vm_fast_ops_build.cpp
     src/vm/vm_fast_ops_exec.cpp
+    src/vm/vm_fast_ops_helpers.cpp
     src/vm/vm_hash_group.cpp
     src/vm/vm_hash_join.cpp
-    src/vm/vm_group_kernels.cpp
-    src/vm/vm_join_filter_kernels.cpp
-    src/vm/vm_point_analysis.cpp
-    src/vm/vm_point_kernels.cpp
-    src/vm/vm_scan_kernels.cpp
     src/vm/vm_step.cpp
     src/vm/vm_window.cpp
-    src/vm/vm_write_kernels.cpp
 )
 set(
   MODERN_SQLITE_SESSION_SOURCES
@@ -1732,23 +1726,18 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/vm/invocation_epoch.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_capabilities.cpp"
-  "${PROJECT_SOURCE_DIR}/src/vm/vm_composite_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_cursor_mutation.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops_build.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops_exec.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops_helpers.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_group.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_group.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_join.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_join.cpp"
-  "${PROJECT_SOURCE_DIR}/src/vm/vm_group_kernels.cpp"
-  "${PROJECT_SOURCE_DIR}/src/vm/vm_join_filter_kernels.cpp"
-  "${PROJECT_SOURCE_DIR}/src/vm/vm_point_analysis.cpp"
-  "${PROJECT_SOURCE_DIR}/src/vm/vm_point_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_step.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_window.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_internal.hpp"
-  "${PROJECT_SOURCE_DIR}/src/vm/vm_kernel_helpers.hpp"
   "${PROJECT_SOURCE_DIR}/benchmarks/read_performance.cpp"
   "${PROJECT_SOURCE_DIR}/benchmarks/native_parser_adapter.c"
   "${PROJECT_SOURCE_DIR}/benchmarks/native_parser_adapter.h"

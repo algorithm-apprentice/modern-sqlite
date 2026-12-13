@@ -219,6 +219,8 @@ enum class FastOpCode : std::uint8_t {
   Copy,
   RealAffinity,
   ApplyAffinity,
+  OpenRead,
+  Close,
   ReadField,
   ReadRowId,
   SeekRowIdEqual,
@@ -227,9 +229,13 @@ enum class FastOpCode : std::uint8_t {
   CheckIndexRange1,
   InsertRelation,
   ContainsRelation,
+  CheckRelationMembership,
+  ProbeRelationMembership,
   InsertSorter,
   ReadSorterField,
   NextSorter,
+  CheckTopN,
+  InsertTopN,
   Next,
   Previous,
   CallScalar,
@@ -254,8 +260,12 @@ inline constexpr std::uint8_t kFastOpFlagCheckHashJoinEmptyBack = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagSeekPeekOnly = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagSeekIndexLe = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagRelReplace = 0x02U;
+inline constexpr std::uint8_t kFastOpFlagProbeRelFoundBack = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagRelPure = 0x04U;
+inline constexpr std::uint8_t kFastOpFlagProbeRelSameNull = 0x08U;
 inline constexpr std::uint8_t kFastOpFlagSorterPure = 0x04U;
+inline constexpr std::uint8_t kFastOpFlagTopNPure = 0x04U;
+inline constexpr std::uint8_t kFastOpFlagOpenReadTable = 0x01U;
 inline constexpr std::uint8_t kFastOpFlagIndexDesc = 0x08U;
 inline constexpr std::uint8_t kFastOpFlagIndexBin = 0x10U;
 inline constexpr std::uint8_t kFastOpFlagBinaryNonNumericCmp = 0x01U;
@@ -269,8 +279,8 @@ inline constexpr std::uint8_t kFastOpFlagReadFieldUseCache = 0x08U;
 inline constexpr std::uint8_t kFastOpFlagReadFieldBorrow = 0x10U;
 inline constexpr std::uint8_t kFastOpFlagCallScalarBorrow = 0x80U;
 inline constexpr std::uint8_t kFastOpFlagCallColUseCache = 0x80U;
-static_assert(static_cast<std::uint32_t>(BuiltinScalarKind::Sqrt) < kFastOpFlagCallScalarBorrow);
-static_assert((static_cast<std::uint32_t>(BuiltinScalarKind::Sqrt) << 1U) <
+static_assert(static_cast<std::uint32_t>(BuiltinScalarKind::Like) < kFastOpFlagCallScalarBorrow);
+static_assert((static_cast<std::uint32_t>(BuiltinScalarKind::Like) << 1U) <
               kFastOpFlagCallColUseCache);
 
 struct FastOp {

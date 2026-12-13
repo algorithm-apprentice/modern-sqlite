@@ -2068,6 +2068,9 @@ BuiltinScalarKind ScalarFunction::builtin_kind() const noexcept {
   if (callback_ == math_string::SqrtFunction) {
     return BuiltinScalarKind::Sqrt;
   }
+  if (callback_ == LikeFunction) {
+    return BuiltinScalarKind::Like;
+  }
   return BuiltinScalarKind::Other;
 }
 

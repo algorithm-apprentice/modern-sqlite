@@ -1256,20 +1256,9 @@ void Vm::Impl::ClearExecution() noexcept {
   fast_ops_constants_loaded_ = false;
   deferred_sum_overflow_ = false;
   if (!execution_dirty_) {
-    if (fast_stream_.kind == vm_detail::FastStreamKind::SingleRowDone) {
-      const std::uint32_t first = fast_stream_.single_row_first;
-      const std::uint8_t count = fast_stream_.single_row_count;
-      for (std::uint8_t i = 0U; i < count; ++i) {
-        SqlValueAccess::ClearForReuse(registers_[first + i]);
-      }
-      ClearRow();
-      execution_data_version_.reset();
-    }
-    fast_stream_.Reset();
     return;
   }
   execution_dirty_ = false;
-  fast_stream_.Reset();
   if (!subroutine_continuations_.empty()) {
     subroutine_continuations_.clear();
   }
@@ -1993,7 +1982,6 @@ Status Vm::Impl::Initialize() {
   }
   functions_ = nullptr;
   available_collations_ = {};
-  AnalyzeFastKernels();
   return {};
 }
 
