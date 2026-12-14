@@ -98,7 +98,7 @@ struct ColdCommandState {
 };
 
 struct CompiledStatement {
-  std::unique_ptr<PreparedStatementExecution> execution{};
+  PreparedStatementExecutionHandle execution{};
   std::unique_ptr<ColdCommandState> cold{};
   std::vector<std::optional<std::string>> parameter_names{};
   std::size_t cache_slot = PreparedReadCache::kNoSlot;

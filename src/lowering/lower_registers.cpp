@@ -453,7 +453,7 @@ LoweringResult<void> PlanLowerer::BuildGroupedRetainedLeaves() {
 
 LoweringResult<void> PlanLowerer::MapAggregateLeafRegisters(
     std::span<const BoundExpressionId> leaves, std::span<const RegisterId> registers,
-    std::vector<AggregateLeafRegister>& mapping) {
+    AggregateLeafRegisterList& mapping) {
   if (leaves.size() != registers.size()) {
     return std::unexpected(InternalFailure("grouped leaf register map is invalid"));
   }

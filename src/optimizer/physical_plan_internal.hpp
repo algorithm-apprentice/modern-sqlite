@@ -21,6 +21,8 @@
 #include <variant>
 #include <vector>
 
+#include "modern_sqlite/base/compiler_continuation.hpp"
+#include "modern_sqlite/base/small_vector.hpp"
 #include "modern_sqlite/instrumentation/counters.hpp"
 #include "modern_sqlite/optimizer/physical_plan.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
@@ -203,9 +205,11 @@ struct ReadPredicateTerm {
   bool consumed_by_access = false;
 };
 
+using ReadPredicateTermList = compiler_detail::SmallVector<ReadPredicateTerm, 3U>;
+
 struct ReadPredicateAnalysis {
   std::vector<BoundExpressionId> guards{};
-  std::vector<ReadPredicateTerm> terms{};
+  ReadPredicateTermList terms{};
 };
 
 struct RowIdCandidatePlan {
@@ -610,6 +614,27 @@ template <typename Bound, typename Visitor>
 
 template <typename Bound>
 [[nodiscard]] bool ExpressionDependsOnSource(const Bound& bound_select, BoundExpressionId id) {
+  const auto expressions = bound_select.expressions();
+  if (id.value() < expressions.size()) {
+    const auto& payload = expressions[id.value()].payload;
+    if (std::holds_alternative<BoundLiteralExpression>(payload) ||
+        std::holds_alternative<BoundLiteralTokenExpression>(payload) ||
+        std::holds_alternative<BoundParameterExpression>(payload) ||
+        std::holds_alternative<BoundCurrentTimeExpression>(payload) ||
+        std::holds_alternative<BoundWindowCallExpression>(payload)) {
+      return false;
+    }
+    if (const auto* col = std::get_if<BoundColumnExpression>(&payload); col != nullptr) {
+      const auto columns = bound_select.source_columns();
+      if (col->column.value() >= columns.size()) {
+        return true;
+      }
+      return !IsCapturedSource(bound_select, columns[col->column.value()].source);
+    }
+    if (const auto* rowid = std::get_if<BoundRowIdExpression>(&payload); rowid != nullptr) {
+      return !IsCapturedSource(bound_select, rowid->source);
+    }
+  }
   bool depends = false;
   auto visitor = [&](BoundSourceId source) {
     depends = depends || !IsCapturedSource(bound_select, source);
@@ -620,6 +645,40 @@ template <typename Bound>
 template <typename Bound>
 [[nodiscard]] std::expected<SourceMask, OptimizerError> ExpressionSourceMask(
     const Bound& bound_select, std::span<const BoundTableSource> sources, BoundExpressionId id) {
+  const auto expressions = bound_select.expressions();
+  if (id.value() < expressions.size()) {
+    const auto& payload = expressions[id.value()].payload;
+    if (std::holds_alternative<BoundLiteralExpression>(payload) ||
+        std::holds_alternative<BoundLiteralTokenExpression>(payload) ||
+        std::holds_alternative<BoundParameterExpression>(payload) ||
+        std::holds_alternative<BoundCurrentTimeExpression>(payload) ||
+        std::holds_alternative<BoundWindowCallExpression>(payload)) {
+      return SourceMask{0};
+    }
+    if (const auto* col = std::get_if<BoundColumnExpression>(&payload); col != nullptr) {
+      const auto columns = bound_select.source_columns();
+      if (col->column.value() < columns.size()) {
+        const BoundSourceId source = columns[col->column.value()].source;
+        if (IsCapturedSource(bound_select, source)) {
+          return SourceMask{0};
+        }
+        const auto position = SourcePosition(sources, source);
+        if (!position.has_value()) {
+          return std::unexpected(InvariantFailure("expression has invalid source dependencies"));
+        }
+        return SourceBit(*position);
+      }
+    } else if (const auto* rowid = std::get_if<BoundRowIdExpression>(&payload); rowid != nullptr) {
+      if (IsCapturedSource(bound_select, rowid->source)) {
+        return SourceMask{0};
+      }
+      const auto position = SourcePosition(sources, rowid->source);
+      if (!position.has_value()) {
+        return std::unexpected(InvariantFailure("expression has invalid source dependencies"));
+      }
+      return SourceBit(*position);
+    }
+  }
   SourceMask mask = 0;
   bool valid = true;
   auto visitor = [&](BoundSourceId source) {
@@ -660,8 +719,8 @@ template <typename Bound>
     const BoundQueryView& bound, const BoundSelectCore& core, std::span<const SourceJoinKind> joins,
     std::span<ReadPredicateTerm> terms);
 
-[[nodiscard]] std::vector<ReadPredicateTerm> CollectLoopTerms(const BoundQueryView& bound,
-                                                              const BoundSelectCore& core);
+[[nodiscard]] ReadPredicateTermList CollectLoopTerms(const BoundQueryView& bound,
+                                                     const BoundSelectCore& core);
 
 template <typename Bound>
 [[nodiscard]] bool ExpressionIsDeterministic(const Bound& bound_select, BoundExpressionId id) {
@@ -1175,8 +1234,10 @@ void VisitLoopTerms(const ReadAccessCandidate& loop, Visitor&& visitor) {
 
 [[nodiscard]] std::size_t LoopTermCount(const ReadAccessCandidate& loop) noexcept;
 
+using ReadAccessCandidateList = compiler_detail::SmallVector<ReadAccessCandidate, 1U>;
+
 struct WhereLoopPlan {
-  std::vector<ReadAccessCandidate> loops{};
+  ReadAccessCandidateList loops{};
   std::array<std::size_t, kMaximumSelectSources> selected{};
   std::array<SourceJoinKind, kMaximumSelectSources> effective_joins{};
   std::size_t level_count = 0;
@@ -1229,7 +1290,7 @@ struct NonjoinedCoreAccessAnalysis {
   std::size_t core_index = 0;
   SourceInfo source{};
   ReadPredicateAnalysis predicates{};
-  std::vector<ReadAccessCandidate> access_candidates{};
+  ReadAccessCandidateList access_candidates{};
   std::size_t selected_access = 0;
   SmallBitset selected_terms{};
   std::vector<BoundExpressionId> residuals{};
@@ -1256,7 +1317,7 @@ struct NonjoinedCoreAccessAnalysis {
 
 struct JoinedCoreAccessAnalysis {
   std::size_t core_index = 0;
-  std::vector<ReadPredicateTerm> terms{};
+  ReadPredicateTermList terms{};
   WhereLoopPlan plan{};
 };
 

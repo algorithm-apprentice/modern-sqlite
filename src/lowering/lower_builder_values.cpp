@@ -88,45 +88,52 @@ LoweringResult<void> PlanLowerer::EmitCloseReadCursor(CursorId cursor) {
 }
 
 LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
-  if (const auto* open = InstructionAs<OpenReadCursorInstruction>(&instruction); open != nullptr) {
-    if (const auto* binding = FindMaterializedCursor(open->cursor); binding != nullptr) {
-      if (binding->query.value() == 0U || binding->query.value() > statement_.query_frames.size()) {
-        return std::unexpected(InternalFailure("materialized source has invalid query frame"));
+  if (!materialized_cursors_.empty()) {
+    if (const auto* open = InstructionAs<OpenReadCursorInstruction>(&instruction);
+        open != nullptr) {
+      if (const auto* binding = FindMaterializedCursor(open->cursor); binding != nullptr) {
+        if (binding->query.value() == 0U ||
+            binding->query.value() > statement_.query_frames.size()) {
+          return std::unexpected(InternalFailure("materialized source has invalid query frame"));
+        }
+        if (auto opened =
+                ConvertProgramResult(AssumeValue(builder_).Append(
+                                         OpenRelationInstruction{.relation = binding->relation}),
+                                     "unable to open materialized derived-table relation");
+            !opened.has_value()) {
+          return std::unexpected(std::move(opened.error()));
+        }
+        if (auto populated =
+                statement_.query_frames[binding->query.value() - 1U]->EmitMaterializedQuery(
+                    *this, binding->relation);
+            !populated.has_value()) {
+          return populated;
+        }
+        if (auto sealed =
+                ConvertProgramResult(AssumeValue(builder_).Append(
+                                         SealRelationInstruction{.relation = binding->relation}),
+                                     "unable to seal materialized derived-table relation");
+            !sealed.has_value()) {
+          return std::unexpected(std::move(sealed.error()));
+        }
       }
-      if (auto opened = ConvertProgramResult(
-              AssumeValue(builder_).Append(OpenRelationInstruction{.relation = binding->relation}),
-              "unable to open materialized derived-table relation");
-          !opened.has_value()) {
-        return std::unexpected(std::move(opened.error()));
+    } else if (const auto* close = InstructionAs<CloseCursorInstruction>(&instruction);
+               close != nullptr) {
+      if (const auto* binding = FindMaterializedCursor(close->cursor); binding != nullptr) {
+        if (auto closed = ConvertProgramResult(AssumeValue(builder_).Append(instruction),
+                                               "unable to append materialized cursor close");
+            !closed.has_value()) {
+          return std::unexpected(std::move(closed.error()));
+        }
+        if (auto closed_rel =
+                ConvertProgramResult(AssumeValue(builder_).Append(
+                                         CloseRelationInstruction{.relation = binding->relation}),
+                                     "unable to close materialized derived-table relation");
+            !closed_rel.has_value()) {
+          return std::unexpected(std::move(closed_rel.error()));
+        }
+        return {};
       }
-      if (auto populated =
-              statement_.query_frames[binding->query.value() - 1U]->EmitMaterializedQuery(
-                  *this, binding->relation);
-          !populated.has_value()) {
-        return populated;
-      }
-      if (auto sealed = ConvertProgramResult(
-              AssumeValue(builder_).Append(SealRelationInstruction{.relation = binding->relation}),
-              "unable to seal materialized derived-table relation");
-          !sealed.has_value()) {
-        return std::unexpected(std::move(sealed.error()));
-      }
-    }
-  }
-  if (const auto* close = InstructionAs<CloseCursorInstruction>(&instruction); close != nullptr) {
-    if (const auto* binding = FindMaterializedCursor(close->cursor); binding != nullptr) {
-      if (auto closed = ConvertProgramResult(AssumeValue(builder_).Append(instruction),
-                                             "unable to append materialized cursor close");
-          !closed.has_value()) {
-        return std::unexpected(std::move(closed.error()));
-      }
-      if (auto closed_rel = ConvertProgramResult(
-              AssumeValue(builder_).Append(CloseRelationInstruction{.relation = binding->relation}),
-              "unable to close materialized derived-table relation");
-          !closed_rel.has_value()) {
-        return std::unexpected(std::move(closed_rel.error()));
-      }
-      return {};
     }
   }
   if (statement_.write_statement && (IsInstruction<CallScalarInstruction>(instruction) ||
@@ -1304,7 +1311,7 @@ std::optional<RegisterId> PlanLowerer::RetainedAggregateRegister(
                                 lowering_internal::AggregateExpressionSource::SortedRow
                             ? read_registers_->grouped_sorted_register_map
                             : read_registers_->grouped_representative_register_map;
-  const auto found = std::ranges::find(mapping, identity, &AggregateLeafRegister::leaf);
+  const auto* const found = std::ranges::find(mapping, identity, &AggregateLeafRegister::leaf);
   return found != mapping.end() ? std::optional{found->reg} : std::nullopt;
 }
 

@@ -2120,8 +2120,8 @@ class ProgramBuilder final {
   void ReserveLabelPatches(std::size_t count);
   void PushLabelPatch(LabelPatch patch);
 
-  static constexpr std::size_t kInlineLabelPatches = 24U;
-  static constexpr std::size_t kInlineLabelAddresses = 16U;
+  static constexpr std::size_t kInlineLabelPatches = 32U;
+  static constexpr std::size_t kInlineLabelAddresses = 32U;
 
   std::uint64_t owner_;
   ProgramLimits limits_;

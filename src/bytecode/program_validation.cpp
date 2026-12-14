@@ -23,8 +23,13 @@ inline constexpr bool kIsRelationAndAggregateInstructions = kIsRelationOrAggrega
 class InstructionChecker final {
  public:
   InstructionChecker(const ProgramInput& input_program,
-                     std::optional<InstructionOwnership> ownership_state) noexcept
-      : input(input_program), ownership(ownership_state) {}
+                     std::optional<InstructionOwnership> ownership_state,
+                     std::span<std::uint64_t> merge_targets_out = {},
+                     bool* has_rowid_list_out = nullptr) noexcept
+      : input(input_program),
+        ownership(ownership_state),
+        merge_targets(merge_targets_out),
+        has_rowid_list(has_rowid_list_out) {}
 
   [[nodiscard]] ProgramResult<void> Run();
 
@@ -165,6 +170,9 @@ class InstructionChecker final {
   [[nodiscard]] bool CheckTarget(InstructionAddress address, std::size_t instruction) noexcept {
     if (address.value() >= input.instructions.size()) {
       return Fail(ErrorAt(ProgramErrorCode::InvalidBranchTarget, instruction, address.value()));
+    }
+    if (!merge_targets.empty()) {
+      SetBit(merge_targets, address.value(), true);
     }
     return true;
   }
@@ -510,15 +518,27 @@ class InstructionChecker final {
       }
       return CheckTarget(operation.previous_target, index);
     } else if constexpr (std::is_same_v<Operation, ClearRowIdListInstruction>) {
+      if (has_rowid_list != nullptr) {
+        *has_rowid_list = true;
+      }
       return true;
     } else if constexpr (std::is_same_v<Operation, AppendRowIdListInstruction>) {
+      if (has_rowid_list != nullptr) {
+        *has_rowid_list = true;
+      }
       return CheckRegister(operation.input, index);
     } else if constexpr (std::is_same_v<Operation, RewindRowIdListInstruction>) {
+      if (has_rowid_list != nullptr) {
+        *has_rowid_list = true;
+      }
       if (const auto result = CheckRegister(operation.output, index); !result) {
         return result;
       }
       return CheckTarget(operation.empty_target, index);
     } else if constexpr (std::is_same_v<Operation, NextRowIdListInstruction>) {
+      if (has_rowid_list != nullptr) {
+        *has_rowid_list = true;
+      }
       if (const auto result = CheckRegister(operation.output, index); !result) {
         return result;
       }
@@ -1559,6 +1579,8 @@ class InstructionChecker final {
 
   const ProgramInput& input;
   std::optional<InstructionOwnership> ownership;
+  std::span<std::uint64_t> merge_targets;
+  bool* has_rowid_list = nullptr;
   bool mutation_cursors_scanned = false;
   std::uint64_t inline_mutation_cursors = 0;
   std::vector<std::uint8_t> overflow_mutation_cursors;
@@ -1580,8 +1602,10 @@ ProgramResult<void> InstructionChecker::Run() {
 }  // namespace
 
 ProgramResult<void> CheckInstructions(const ProgramInput& input,
-                                      std::optional<InstructionOwnership> ownership) {
-  return InstructionChecker(input, ownership).Run();
+                                      std::optional<InstructionOwnership> ownership,
+                                      std::span<std::uint64_t> merge_targets,
+                                      bool* has_rowid_list) {
+  return InstructionChecker(input, ownership, merge_targets, has_rowid_list).Run();
 }
 
 }  // namespace modern_sqlite::bytecode_detail

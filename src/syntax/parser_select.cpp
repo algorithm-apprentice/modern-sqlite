@@ -209,6 +209,16 @@ std::expected<TableSource, ParseError> Parser::ParseTableSource() {
 
 std::expected<void, ParseError> Parser::ParseFromJoinList(std::vector<TableSource>& out,
                                                           std::size_t depth) {
+  const auto is_join_continuation = [&]() noexcept -> bool {
+    return Peek().kind == TokenKind::Comma || Peek().kind == TokenKind::Join ||
+           (Peek().kind == TokenKind::JoinKeyword &&
+            (EqualsAsciiCaseInsensitive(Text(Peek()), "cross") ||
+             EqualsAsciiCaseInsensitive(Text(Peek()), "inner") ||
+             EqualsAsciiCaseInsensitive(Text(Peek()), "left") ||
+             EqualsAsciiCaseInsensitive(Text(Peek()), "right") ||
+             EqualsAsciiCaseInsensitive(Text(Peek()), "full") ||
+             EqualsAsciiCaseInsensitive(Text(Peek()), "natural")));
+  };
   const auto parse_item = [&](SourceJoinKind join_kind, std::optional<SourceSpan> join_span,
                               bool natural) -> std::expected<void, ParseError> {
     if (Peek().kind == TokenKind::LeftParenthesis && !IsQueryStart(Peek(1).kind)) {
@@ -321,6 +331,9 @@ std::expected<void, ParseError> Parser::ParseFromJoinList(std::vector<TableSourc
     source->join = join_kind;
     source->join_span = join_span;
     source->natural = natural;
+    if (out.empty() && out.capacity() < 4U && is_join_continuation()) {
+      out.reserve(4U);
+    }
     out.push_back(std::move(*source));
     return {};
   };
@@ -328,14 +341,7 @@ std::expected<void, ParseError> Parser::ParseFromJoinList(std::vector<TableSourc
   if (auto first = parse_item(SourceJoinKind::First, std::nullopt, false); !first.has_value()) {
     return first;
   }
-  while (Peek().kind == TokenKind::Comma || Peek().kind == TokenKind::Join ||
-         (Peek().kind == TokenKind::JoinKeyword &&
-          (EqualsAsciiCaseInsensitive(Text(Peek()), "cross") ||
-           EqualsAsciiCaseInsensitive(Text(Peek()), "inner") ||
-           EqualsAsciiCaseInsensitive(Text(Peek()), "left") ||
-           EqualsAsciiCaseInsensitive(Text(Peek()), "right") ||
-           EqualsAsciiCaseInsensitive(Text(Peek()), "full") ||
-           EqualsAsciiCaseInsensitive(Text(Peek()), "natural")))) {
+  while (is_join_continuation()) {
     if (out.size() == 1U && out.capacity() < 4U) {
       out.reserve(4U);
     }

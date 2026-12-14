@@ -5,8 +5,11 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
+
+#include "modern_sqlite/base/small_vector.hpp"
 
 namespace modern_sqlite {
 namespace {
@@ -19,7 +22,7 @@ static_assert(!std::is_move_constructible_v<ContinuationStack<int>>);
 static_assert(!std::is_move_assignable_v<ContinuationStack<int>>);
 
 TEST(CompilerContinuation, StartsEmpty) {
-  ContinuationStack<int> pending;
+  const ContinuationStack<int> pending;
   EXPECT_TRUE(pending.empty());
   EXPECT_EQ(0U, pending.size());
 }
@@ -44,7 +47,7 @@ TEST(CompilerContinuation, TransfersMoveOnlyFramesWithoutCopying) {
     pending.Push(std::make_unique<int>(value));
   }
   for (int value = 999; value >= 0; --value) {
-    std::unique_ptr<int> frame = pending.Pop();
+    const std::unique_ptr<int> frame = pending.Pop();
     ASSERT_NE(nullptr, frame);
     EXPECT_EQ(value, *frame);
   }
@@ -121,7 +124,7 @@ TEST(CompilerContinuation, ReturnedFramesKeepOwnershipUntilTheirCallerReleasesTh
     pending.Push(TrackedContinuation{1, released, count});
     pending.Push(TrackedContinuation{2, released, count});
     {
-      TrackedContinuation frame = pending.Pop();
+      const TrackedContinuation frame = pending.Pop();
       EXPECT_EQ(2, frame.value);
       EXPECT_EQ(0U, count);
     }
@@ -150,7 +153,7 @@ TEST(CompilerContinuation, SmallBufferHandlesInlineOverflowCopyMoveAndNonDefault
   EXPECT_EQ(ExplicitId{13U}, inline_copy[3]);
 
   auto inline_moved = std::move(ids);
-  EXPECT_TRUE(ids.empty());
+  EXPECT_TRUE(ids.empty());  // NOLINT(bugprone-use-after-move)
   EXPECT_EQ(4U, inline_moved.size());
   EXPECT_EQ(ExplicitId{10U}, inline_moved[0]);
 
@@ -169,7 +172,7 @@ TEST(CompilerContinuation, SmallBufferHandlesInlineOverflowCopyMoveAndNonDefault
   EXPECT_EQ(ExplicitId{21U}, heap_copy[11]);
 
   auto heap_moved = std::move(inline_moved);
-  EXPECT_TRUE(inline_moved.empty());
+  EXPECT_TRUE(inline_moved.empty());  // NOLINT(bugprone-use-after-move)
   EXPECT_EQ(12U, heap_moved.size());
   EXPECT_EQ(ExplicitId{21U}, heap_moved[11]);
 
@@ -178,6 +181,309 @@ TEST(CompilerContinuation, SmallBufferHandlesInlineOverflowCopyMoveAndNonDefault
   assigned.assign_range(src);
   EXPECT_EQ(3U, assigned.size());
   EXPECT_EQ(ExplicitId{2U}, assigned[1]);
+}
+
+TEST(CompilerContinuation, SmallVectorAvoidsUnusedConstructionAndSupportsMoveOnlyAndErase) {
+  int live_count = 0;
+  struct TrackedMoveOnly {
+    int* counter;
+    int value;
+    TrackedMoveOnly(int* c, int v) noexcept : counter(c), value(v) { ++(*counter); }
+    TrackedMoveOnly(const TrackedMoveOnly&) = delete;
+    TrackedMoveOnly& operator=(const TrackedMoveOnly&) = delete;
+    TrackedMoveOnly(TrackedMoveOnly&& o) noexcept : counter(o.counter), value(o.value) {
+      o.counter = nullptr;
+    }
+    TrackedMoveOnly& operator=(TrackedMoveOnly&& o) noexcept {
+      if (this != &o) {
+        if (counter != nullptr) {
+          --(*counter);
+        }
+        counter = o.counter;
+        value = o.value;
+        o.counter = nullptr;
+      }
+      return *this;
+    }
+    ~TrackedMoveOnly() {
+      if (counter != nullptr) {
+        --(*counter);
+      }
+    }
+  };
+
+  {
+    compiler_detail::SmallVector<TrackedMoveOnly, 4U> vec;
+    EXPECT_EQ(0, live_count);
+    EXPECT_TRUE(vec.empty());
+    EXPECT_EQ(4U, vec.capacity());
+    vec.emplace_back(&live_count, 10);
+    vec.emplace_back(&live_count, 20);
+    vec.emplace_back(&live_count, 30);
+    EXPECT_EQ(3, live_count);
+    vec.erase(vec.begin() + 1);
+    EXPECT_EQ(2, live_count);
+    EXPECT_EQ(10, vec[0].value);
+    EXPECT_EQ(30, vec[1].value);
+
+    // Move inline vector.
+    auto moved_inline = std::move(vec);
+    EXPECT_TRUE(vec.empty());  // NOLINT(bugprone-use-after-move)
+    EXPECT_EQ(2U, moved_inline.size());
+    EXPECT_EQ(2, live_count);
+
+    // Spill to heap beyond inline capacity.
+    for (int i = 0; i < 6; ++i) {
+      moved_inline.push_back(TrackedMoveOnly(&live_count, 100 + i));
+    }
+    EXPECT_EQ(8U, moved_inline.size());
+    EXPECT_EQ(8, live_count);
+    moved_inline.erase_at(2U);
+    EXPECT_EQ(7U, moved_inline.size());
+    EXPECT_EQ(7, live_count);
+    EXPECT_EQ(101, moved_inline[2].value);
+
+    const auto moved_heap = std::move(moved_inline);
+    EXPECT_TRUE(moved_inline.empty());  // NOLINT(bugprone-use-after-move)
+    EXPECT_EQ(7U, moved_heap.size());
+    EXPECT_EQ(7, live_count);
+  }
+  EXPECT_EQ(0, live_count);
+
+  // Copyable type copy & spill test.
+  compiler_detail::SmallVector<int, 3U> ints;
+  ints.push_back(1);
+  ints.push_back(2);
+  const auto copy_inline = ints;
+  EXPECT_EQ(2U, copy_inline.size());
+  ints.push_back(3);
+  ints.push_back(4);
+  auto copy_heap = ints;
+  EXPECT_EQ(4U, copy_heap.size());
+  EXPECT_EQ(4, copy_heap[3]);
+}
+
+TEST(CompilerContinuation, SmallVectorResizeRangeEraseAssignAndReleaseAsVector) {
+  int live_count = 0;
+  struct Tracked {
+    int* counter = nullptr;
+    int value = 7;
+    Tracked() noexcept = default;
+    Tracked(int* c, int v) noexcept : counter(c), value(v) { ++(*counter); }
+    Tracked(const Tracked& o) noexcept : counter(o.counter), value(o.value) {
+      if (counter != nullptr) {
+        ++(*counter);
+      }
+    }
+    Tracked(Tracked&& o) noexcept : counter(o.counter), value(o.value) { o.counter = nullptr; }
+    Tracked& operator=(const Tracked& o) noexcept {
+      if (this != &o) {
+        if (counter != nullptr) {
+          --(*counter);
+        }
+        counter = o.counter;
+        value = o.value;
+        if (counter != nullptr) {
+          ++(*counter);
+        }
+      }
+      return *this;
+    }
+    Tracked& operator=(Tracked&& o) noexcept {
+      if (this != &o) {
+        if (counter != nullptr) {
+          --(*counter);
+        }
+        counter = o.counter;
+        value = o.value;
+        o.counter = nullptr;
+      }
+      return *this;
+    }
+    ~Tracked() {
+      if (counter != nullptr) {
+        --(*counter);
+      }
+    }
+  };
+
+  {
+    compiler_detail::SmallVector<Tracked, 4U> vec;
+    vec.resize(3U);
+    EXPECT_EQ(3U, vec.size());
+    EXPECT_EQ(7, vec[2].value);
+    vec.resize(1U);
+    EXPECT_EQ(1U, vec.size());
+    vec.resize(6U);
+    EXPECT_EQ(6U, vec.size());
+    vec.resize(2U);
+    EXPECT_EQ(2U, vec.size());
+
+    // Inline range erase and ReleaseAsVector.
+    compiler_detail::SmallVector<Tracked, 4U> inline_vec;
+    for (int i = 0; i < 4; ++i) {
+      inline_vec.emplace_back(&live_count, i * 10);
+    }
+    EXPECT_EQ(4, live_count);
+    const auto* const it = inline_vec.erase(inline_vec.begin() + 1, inline_vec.begin() + 3);
+    EXPECT_EQ(2U, inline_vec.size());
+    EXPECT_EQ(30, it->value);
+    EXPECT_EQ(2, live_count);
+    const std::vector<Tracked> released_inline = inline_vec.ReleaseAsVector();
+    EXPECT_TRUE(inline_vec.empty());
+    ASSERT_EQ(2U, released_inline.size());
+    EXPECT_EQ(0, released_inline[0].value);
+    EXPECT_EQ(30, released_inline[1].value);
+    EXPECT_EQ(2, live_count);
+
+    // Heap assign, range erase, and ReleaseAsVector.
+    compiler_detail::SmallVector<Tracked, 2U> heap_vec;
+    heap_vec.assign(5U, Tracked{&live_count, 99});
+    EXPECT_EQ(5U, heap_vec.size());
+    EXPECT_EQ(7, live_count);
+    const auto* const hit = heap_vec.erase(heap_vec.begin() + 1, heap_vec.begin() + 4);
+    EXPECT_EQ(2U, heap_vec.size());
+    EXPECT_EQ(99, hit->value);
+    EXPECT_EQ(4, live_count);
+    const std::vector<Tracked> released_heap = heap_vec.ReleaseAsVector();
+    EXPECT_TRUE(heap_vec.empty());
+    EXPECT_EQ(2U, released_heap.size());
+    EXPECT_EQ(4, live_count);
+
+    // assign_range inline and overflow.
+    const std::array<int, 5U> src{1, 2, 3, 4, 5};
+    compiler_detail::SmallVector<int, 3U> assigned;
+    assigned.assign(2U, 42);
+    EXPECT_EQ(2U, assigned.size());
+    EXPECT_EQ(42, assigned[1]);
+    assigned.assign_range(src);
+    EXPECT_EQ(5U, assigned.size());
+    EXPECT_EQ(5, assigned[4]);
+  }
+  EXPECT_EQ(0, live_count);
+}
+
+TEST(CompilerContinuation, SmallVectorSelfAliasingAndExceptionSafety) {
+  struct Tracker {
+    int live = 0;
+    int fail_after = -1;
+  };
+  Tracker tracker{};
+  struct ThrowTracked {
+    Tracker* state;
+    int value;
+
+    ThrowTracked(Tracker* t, int v) : state(t), value(v) {
+      if (state->fail_after == 0) {
+        throw std::runtime_error("ctor failure");
+      }
+      if (state->fail_after > 0) {
+        --state->fail_after;
+      }
+      ++state->live;
+    }
+    ThrowTracked(const ThrowTracked& o) : state(o.state), value(o.value) {
+      if (state->fail_after == 0) {
+        throw std::runtime_error("copy failure");
+      }
+      if (state->fail_after > 0) {
+        --state->fail_after;
+      }
+      ++state->live;
+    }
+    ThrowTracked(ThrowTracked&& o) noexcept : state(o.state), value(o.value) { o.state = nullptr; }
+    ThrowTracked& operator=(const ThrowTracked& o) {
+      if (this != &o) {
+        if (o.state->fail_after == 0) {
+          throw std::runtime_error("copy-assign failure");
+        }
+        if (o.state->fail_after > 0) {
+          --o.state->fail_after;
+        }
+        if (state != nullptr) {
+          --state->live;
+        }
+        state = o.state;
+        value = o.value;
+        if (state != nullptr) {
+          ++state->live;
+        }
+      }
+      return *this;
+    }
+    ThrowTracked& operator=(ThrowTracked&& o) noexcept {
+      if (this != &o) {
+        if (state != nullptr) {
+          --state->live;
+        }
+        state = o.state;
+        value = o.value;
+        o.state = nullptr;
+      }
+      return *this;
+    }
+    ~ThrowTracked() {
+      if (state != nullptr) {
+        --state->live;
+      }
+    }
+  };
+
+  {
+    // Self-aliasing push_back / emplace_back across inline->heap spill.
+    compiler_detail::SmallVector<ThrowTracked, 2U> vec;
+    vec.emplace_back(&tracker, 11);
+    vec.emplace_back(&tracker, 22);
+    vec.push_back(vec[0]);  // Triggers spill while aliasing vec[0].
+    ASSERT_EQ(3U, vec.size());
+    EXPECT_EQ(11, vec[0].value);
+    EXPECT_EQ(22, vec[1].value);
+    EXPECT_EQ(11, vec[2].value);
+
+    // Self-aliasing emplace_back across inline->heap spill.
+    compiler_detail::SmallVector<ThrowTracked, 2U> vec2;
+    vec2.emplace_back(&tracker, 33);
+    vec2.emplace_back(&tracker, 44);
+    vec2.emplace_back(vec2.back());
+    ASSERT_EQ(3U, vec2.size());
+    EXPECT_EQ(44, vec2[2].value);
+
+    // Self-aliasing assign(count, vec[0]) both inline and spilling to heap.
+    compiler_detail::SmallVector<ThrowTracked, 3U> vec3;
+    vec3.emplace_back(&tracker, 55);
+    vec3.assign(3U, vec3[0]);
+    ASSERT_EQ(3U, vec3.size());
+    EXPECT_EQ(55, vec3[2].value);
+    vec3.assign(5U, vec3[0]);
+    ASSERT_EQ(5U, vec3.size());
+    EXPECT_EQ(55, vec3[4].value);
+
+    // Self-copy and self-move assignment.
+    auto& alias = vec3;
+    vec3 = alias;
+    EXPECT_EQ(5U, vec3.size());
+    EXPECT_EQ(55, vec3[0].value);
+    vec3 = std::move(alias);
+    EXPECT_EQ(5U, vec3.size());
+
+    // Strong exception safety when SpillAndEmplace or heap assign throws.
+    compiler_detail::SmallVector<ThrowTracked, 2U> vec4;
+    vec4.emplace_back(&tracker, 1);
+    vec4.emplace_back(&tracker, 2);
+    tracker.fail_after = 0;
+    EXPECT_THROW(vec4.push_back(vec4[0]), std::runtime_error);
+    EXPECT_EQ(2U, vec4.size());
+    EXPECT_EQ(1, vec4[0].value);
+    EXPECT_EQ(2, vec4[1].value);
+
+    tracker.fail_after = 2;
+    EXPECT_THROW(vec4.assign(5U, vec4[0]), std::runtime_error);
+    EXPECT_EQ(2U, vec4.size());
+    EXPECT_EQ(1, vec4[0].value);
+    EXPECT_EQ(2, vec4[1].value);
+    tracker.fail_after = -1;
+  }
+  EXPECT_EQ(0, tracker.live);
 }
 
 }  // namespace

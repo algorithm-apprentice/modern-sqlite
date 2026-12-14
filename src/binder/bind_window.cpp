@@ -799,9 +799,8 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
                 }
               }
             }
-          } else {
-            const auto& vals = std::get<BoundValuesCore>(core);
-            for (const auto& row : vals.rows) {
+          } else if (const auto* vals = std::get_if<BoundValuesCore>(&core); vals != nullptr) {
+            for (const auto& row : vals->rows) {
               for (const BoundExpressionId cell : row) {
                 if (auto r = self(self, cell); !r.has_value()) {
                   return r;
@@ -1002,7 +1001,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
   }
 
   // Finalize input_query's BoundSelectCore and reparent subqueries belonging to input_query.
-  std::vector<SourceState> input_source_states = std::move(source_scope_.states);
+  SourceStateList input_source_states = std::move(source_scope_.states);
   const std::size_t input_col_begin = source_scope_.column_begin;
   const std::size_t input_col_count = source_scope_.column_count;
 
@@ -1636,9 +1635,8 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
             leaf = *r;
           }
         }
-      } else {
-        auto& vals = std::get<BoundValuesCore>(core);
-        for (auto& row : vals.rows) {
+      } else if (auto* vals = std::get_if<BoundValuesCore>(&core); vals != nullptr) {
+        for (auto& row : vals->rows) {
           for (BoundExpressionId& cell : row) {
             auto r = rewrite_expr(rewrite_expr, cell);
             if (!r.has_value()) {
@@ -1731,7 +1729,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
   }
 
   // Finalize the outer SelectCore with the single synthetic window_source_id table source.
-  std::vector<SourceState> outer_source_states;
+  SourceStateList outer_source_states;
   outer_source_states.push_back(SourceState{
       .id = window_source_id,
       .name = {},

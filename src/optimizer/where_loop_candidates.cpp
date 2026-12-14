@@ -537,23 +537,21 @@ bool WhereLoopBuilder::TryShortcut() {
               (!match.constraint.reject_null && IsNullLiteral(bound_, match.constraint.key))) {
             return true;
           }
-          plan_.loops.push_back(ReadAccessCandidate{
-              .published = AccessPathCandidate{.kind = PhysicalAccessKind::RowIdLookup,
-                                               .cost = RowIdCost(source.estimated_rows, true)},
-              .payload =
-                  RowIdCandidatePlan{
-                      .key = match.constraint.key,
-                      .selected_term = match.term,
-                      .constraint =
-                          PhysicalAccessPredicate{
-                              .predicate = terms_[match.term].predicate,
-                              .conjunct_position = terms_[match.term].conjunct_position,
-                              .origin = terms_[match.term].origin,
-                          },
+          ReadAccessCandidate& entry = plan_.loops.emplace_back();
+          entry.published = AccessPathCandidate{.kind = PhysicalAccessKind::RowIdLookup,
+                                                .cost = RowIdCost(source.estimated_rows, true)};
+          entry.payload.emplace<RowIdCandidatePlan>(RowIdCandidatePlan{
+              .key = match.constraint.key,
+              .selected_term = match.term,
+              .constraint =
+                  PhysicalAccessPredicate{
+                      .predicate = terms_[match.term].predicate,
+                      .conjunct_position = terms_[match.term].conjunct_position,
+                      .origin = terms_[match.term].origin,
                   },
-              .single_row_shortcut = true,
-              .transitive = match.transitive,
           });
+          entry.single_row_shortcut = true;
+          entry.transitive = match.transitive;
           return false;
         },
         0);
@@ -598,12 +596,11 @@ bool WhereLoopBuilder::TryShortcut() {
       }
     }
     SetCovering(candidate, source);
-    plan_.loops.push_back(ReadAccessCandidate{
-        .published = PublishIndexCandidate(bound_, source, candidate, true),
-        .payload = std::move(candidate),
-        .single_row_shortcut = true,
-        .transitive = transitive,
-    });
+    ReadAccessCandidate& entry = plan_.loops.emplace_back();
+    entry.published = PublishIndexCandidate(bound_, source, candidate, true);
+    entry.payload.emplace<IndexCandidatePlan>(std::move(candidate));
+    entry.single_row_shortcut = true;
+    entry.transitive = transitive;
     return false;
   });
   return !plan_.loops.empty();

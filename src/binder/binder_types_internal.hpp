@@ -30,6 +30,7 @@
 #include "constant_expression.hpp"
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/compiler_continuation.hpp"
+#include "modern_sqlite/base/small_vector.hpp"
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/runtime/collation.hpp"
@@ -189,7 +190,7 @@ struct ActiveCteEntry {
 
 struct ActiveCteScope {
   std::optional<std::size_t> parent{};
-  std::vector<ActiveCteEntry> entries{};
+  compiler_detail::SmallVector<ActiveCteEntry, 2U> entries{};
 };
 
 struct RecursiveWorkingTableState {
@@ -248,8 +249,10 @@ struct SourceState {
   std::vector<ParenthesizedColumnVisibility> column_visibility{};
 };
 
+using SourceStateList = std::vector<SourceState>;
+
 struct SourceBindingScope {
-  std::vector<SourceState> states;
+  SourceStateList states;
   std::vector<BoundTableSource> table_sources;
   std::size_t column_begin = 0;
   std::size_t column_count = 0;
@@ -283,7 +286,7 @@ struct NameScopeView {
 };
 
 struct CoreBindingMetadata {
-  std::vector<SourceState> source_states{};
+  SourceStateList source_states{};
   std::size_t source_column_begin = 0;
   std::size_t source_column_count = 0;
   std::vector<ResultDefinition> result_definitions{};
@@ -471,7 +474,7 @@ struct PreparedParenthesizedColumn {
 };
 
 struct PreparedSelectCore {
-  std::vector<PreparedTableSource> sources{};
+  compiler_detail::SmallVector<PreparedTableSource, 3U> sources{};
   std::vector<PreparedWildcard> wildcards{};
   std::vector<PreparedParenthesizedColumn> parenthesized_columns{};
   bool is_parenthesized_join = false;
@@ -788,20 +791,20 @@ struct BoundSelect::Impl final {
   std::array<char, 256> inline_source_strings_;
   std::size_t inline_source_strings_used_ = 0U;
   std::forward_list<std::string> owned_source_strings;
-  std::vector<BoundSourceColumn> source_columns;
-  std::vector<BoundCollation> collations;
+  compiler_detail::SmallVector<BoundSourceColumn, 8U> source_columns;
+  compiler_detail::SmallVector<BoundCollation, 2U> collations;
   std::vector<BoundScalarFunction> functions;
   std::vector<BoundParameter> parameters;
-  std::vector<BoundExpression> expressions;
-  std::vector<std::optional<ExpressionId>> expression_origins;
+  compiler_detail::SmallVector<BoundExpression, 20U> expressions;
+  compiler_detail::SmallVector<std::optional<ExpressionId>, 24U> expression_origins;
   std::vector<BoundValuesGenerationRoot> native_values_generation_roots;
   std::vector<std::string> registered_collations;
   std::span<const std::string> core_registered_collations{};
-  std::vector<BoundAggregateFunction> aggregate_functions;
-  std::vector<BoundAggregateInvocation> aggregate_invocations;
-  std::vector<BoundQueryCore> query_cores;
+  compiler_detail::SmallVector<BoundAggregateFunction, 2U> aggregate_functions;
+  compiler_detail::SmallVector<BoundAggregateInvocation, 4U> aggregate_invocations;
+  compiler_detail::SmallVector<BoundQueryCore, 2U> query_cores;
   BoundQuery root_query;
-  std::vector<BoundQuery> nested_queries;
+  compiler_detail::SmallVector<BoundQuery, 1U> nested_queries;
   std::vector<BoundResultColumn> result_columns;
   std::vector<binder_detail::ResultDefinition> result_definitions;
   std::optional<BoundExpressionId> where;

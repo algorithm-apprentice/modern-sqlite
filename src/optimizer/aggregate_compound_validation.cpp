@@ -1219,7 +1219,7 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
   const std::size_t normal_access = access.selected_access;
   plan.output_log_est = access.output_log_est;
   plan.search_limited = access.search_limited;
-  plan.access_candidates = std::move(access.access_candidates);
+  plan.access_candidates = access.access_candidates.ReleaseAsVector();
   if (plan.source.single_row) {
     plan.strategy = aggregate.group_by.empty() ? PhysicalAggregateStrategy::Global
                                                : PhysicalAggregateStrategy::OrderedGroup;
