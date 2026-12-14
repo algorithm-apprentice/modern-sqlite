@@ -93,13 +93,8 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                             progress_handler_->interval > 0U;
   if (first_step && !fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 16U && !has_progress &&
       limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
-    fast_ops_attempted_ = true;
-    try {
-      BuildFastOps();
-    } catch (const std::bad_alloc&) {
-      fast_ops_.ops.clear();
-      fast_ops_.orig_to_fast_pc.clear();
-      fast_ops_.hoisted_constants.clear();
+    if (!TryBuildFastOpsSafe()) {
+      return FailFast(Error::OutOfMemory());
     }
   }
   if (!fast_ops_.ops.empty() && !has_progress &&
@@ -287,9 +282,25 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
 
     const auto kind = static_cast<InstructionKind>(instruction.index());
     switch (kind) {
-      case InstructionKind::Jump:
-        pc = instructions + InstructionGet<JumpInstruction>(instruction).target.value();
+      case InstructionKind::Jump: {
+        const std::uint32_t target = InstructionGet<JumpInstruction>(instruction).target.value();
+        const auto cur_next_pc = static_cast<std::uint32_t>(pc - instructions);
+        pc = instructions + target;
+        if (target < cur_next_pc && !fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U &&
+            !has_progress &&
+            limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
+          if (!TryBuildFastOpsSafe()) {
+            flush_counters();
+            return FailFast(Error::OutOfMemory());
+          }
+          if (!fast_ops_.ops.empty()) {
+            program_counter_ = target;
+            flush_counters();
+            return TryRunFastOps(step_out);
+          }
+        }
         continue;
+      }
       case InstructionKind::JumpIf: {
         const auto& op = InstructionGet<JumpIfInstruction>(instruction);
         const SqlValue& input = regs[op.input.value()];
@@ -965,7 +976,11 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       case InstructionKind::SeekIndex: {
         const auto& op = InstructionGet<SeekIndexInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
-        auto& idx = rt.VerifiedStorage<IndexBtreeCursor>();
+        auto* const idx_ptr = std::get_if<IndexBtreeCursor>(&rt.storage);
+        if (idx_ptr == nullptr) {
+          break;
+        }
+        auto& idx = *idx_ptr;
         rt.ClearRecordCache();
         BtreeSeekLocalResult seek_res{};
         bool fast_done = false;
@@ -1020,10 +1035,11 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         const auto& op = InstructionGet<CheckIndexRangeInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
-          auto& idx = rt.VerifiedStorage<IndexBtreeCursor>();
-          if (!idx.valid()) {
+          auto* const idx_ptr = std::get_if<IndexBtreeCursor>(&rt.storage);
+          if (idx_ptr == nullptr || !idx_ptr->valid()) {
             break;
           }
+          auto& idx = *idx_ptr;
           const auto check_end = [mode = op.mode](int cmp) noexcept -> bool {
             switch (mode) {
               case IndexRangeEndMode::Inclusive:
@@ -1100,13 +1116,9 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               if (!fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U && !has_progress &&
                   limits_.maximum_instructions_per_step ==
                       std::numeric_limits<std::uint64_t>::max()) {
-                fast_ops_attempted_ = true;
-                try {
-                  BuildFastOps();
-                } catch (const std::bad_alloc&) {
-                  fast_ops_.ops.clear();
-                  fast_ops_.orig_to_fast_pc.clear();
-                  fast_ops_.hoisted_constants.clear();
+                if (!TryBuildFastOpsSafe()) {
+                  flush_counters();
+                  return FailFast(Error::OutOfMemory());
                 }
                 if (!fast_ops_.ops.empty()) {
                   program_counter_ = op.next_target.value();
@@ -1144,13 +1156,9 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               if (!fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U && !has_progress &&
                   limits_.maximum_instructions_per_step ==
                       std::numeric_limits<std::uint64_t>::max()) {
-                fast_ops_attempted_ = true;
-                try {
-                  BuildFastOps();
-                } catch (const std::bad_alloc&) {
-                  fast_ops_.ops.clear();
-                  fast_ops_.orig_to_fast_pc.clear();
-                  fast_ops_.hoisted_constants.clear();
+                if (!TryBuildFastOpsSafe()) {
+                  flush_counters();
+                  return FailFast(Error::OutOfMemory());
                 }
                 if (!fast_ops_.ops.empty()) {
                   program_counter_ = op.next_target.value();
@@ -2463,13 +2471,9 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         program_counter_ < next_pc && !fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U &&
         !has_progress &&
         limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
-      fast_ops_attempted_ = true;
-      try {
-        BuildFastOps();
-      } catch (const std::bad_alloc&) {
-        fast_ops_.ops.clear();
-        fast_ops_.orig_to_fast_pc.clear();
-        fast_ops_.hoisted_constants.clear();
+      if (!TryBuildFastOpsSafe()) {
+        flush_counters();
+        return FailFast(Error::OutOfMemory());
       }
       if (!fast_ops_.ops.empty()) {
         flush_counters();

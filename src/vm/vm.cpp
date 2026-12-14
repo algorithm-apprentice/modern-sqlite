@@ -349,19 +349,23 @@ EphemeralRelationDescriptor Vm::Impl::RuntimeRelationDescriptor(
   EphemeralRelationDescriptor runtime{
       .field_count = (materialized || queue) ? descriptor.field_count + 1U : descriptor.field_count,
       .key_field_count = descriptor.key_field_count,
-      .purpose = (descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
-                  descriptor.relation_purpose == RelationPurpose::ScopedMembership)
-                     ? EphemeralRelationPurpose::ReusableMembership
-                     : (descriptor.relation_purpose == RelationPurpose::Lookup
-                            ? EphemeralRelationPurpose::Lookup
+      .purpose =
+          (descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
+           descriptor.relation_purpose == RelationPurpose::ScopedMembership)
+              ? EphemeralRelationPurpose::ReusableMembership
+              : (descriptor.relation_purpose == RelationPurpose::Lookup
+                     ? EphemeralRelationPurpose::Lookup
+                     : (descriptor.relation_purpose == RelationPurpose::OrderedLookup
+                            ? EphemeralRelationPurpose::OrderedLookup
                             : (materialized ? EphemeralRelationPurpose::Materialized
                                             : (queue ? EphemeralRelationPurpose::Queue
-                                                     : EphemeralRelationPurpose::Membership))),
+                                                     : EphemeralRelationPurpose::Membership)))),
       .track_nulls = descriptor.track_nulls,
       .prefer_in_memory_hash = descriptor.relation_purpose == RelationPurpose::Membership ||
                                descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
                                descriptor.relation_purpose == RelationPurpose::ScopedMembership ||
                                descriptor.relation_purpose == RelationPurpose::Materialized ||
+                               descriptor.relation_purpose == RelationPurpose::OrderedLookup ||
                                (descriptor.relation_purpose == RelationPurpose::Queue &&
                                 descriptor.key_field_count == 1U) ||
                                (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0 &&

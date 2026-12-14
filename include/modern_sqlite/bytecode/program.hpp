@@ -215,6 +215,7 @@ enum class RelationInsertMode : std::uint8_t {
 enum class RelationPurpose : std::uint8_t {
   Membership,
   Lookup,
+  OrderedLookup,
   ReusableMembership,
   ScopedMembership,
   Materialized,

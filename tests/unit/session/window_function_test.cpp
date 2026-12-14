@@ -763,5 +763,98 @@ TEST(WindowFunctionTest, ReadSessionResetRebindNestedWindowsJoinsAndDmlSubquerie
   EXPECT_EQ((std::vector<std::string>{"I:2|I:30", "I:4|I:70"}), FormatRows(read_rows));
 }
 
+TEST(WindowFunction, SlidingBuiltinAccumulatorsPreservePrecisionOverflowAndFilterParity) {
+  TempDatabase db{"sliding-window-builtin"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+  Exec(session, "CREATE TABLE w(id INTEGER PRIMARY KEY, p INT, v BLOB)");
+  // Partition 1: integers with NULLs + empty leading window + FILTER
+  Exec(session,
+       "INSERT INTO w VALUES "
+       "(1, 1, 10), (2, 1, NULL), (3, 1, 20), (4, 1, -5), (5, 1, 15), (6, 1, 30)");
+  EXPECT_EQ(
+      (std::vector<std::string>{
+          "I:1|NULL|R:0|NULL|I:0|I:0",
+          "I:2|I:10|R:10|R:10|I:1|I:1",
+          "I:3|I:10|R:10|R:10|I:2|I:1",
+          "I:4|I:20|R:20|R:20|I:2|I:1",
+          "I:5|I:15|R:15|R:7.5|I:2|I:2",
+          "I:6|I:10|R:10|R:5|I:2|I:2",
+      }),
+      FormatRows(Query(session,
+                       "SELECT id, "
+                       "  SUM(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), "
+                       "  TOTAL(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), "
+                       "  AVG(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), "
+                       "  COUNT(*) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), "
+                       "  COUNT(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) "
+                       "FROM w WHERE p = 1 ORDER BY id")));
+  EXPECT_EQ((std::vector<std::string>{"I:1|I:10", "I:2|I:10", "I:3|I:30", "I:4|I:20", "I:5|I:35",
+                                      "I:6|I:45"}),
+            FormatRows(Query(session,
+                             "SELECT id, SUM(v) FILTER (WHERE v > 0) OVER "
+                             "(ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) "
+                             "FROM w WHERE p = 1 ORDER BY id")));
+
+  // Partition 2: catastrophic floating-point cancellation must NOT occur when 1e16 leaves window.
+  Exec(session, "INSERT INTO w VALUES (10, 2, 1e16), (11, 2, 1.0), (12, 2, 2.0), (13, 2, 3.0)");
+  EXPECT_EQ((std::vector<std::string>{"I:10|R:1e+16", "I:11|R:1e+16", "I:12|R:3", "I:13|R:5"}),
+            FormatRows(Query(session,
+                             "SELECT id, SUM(v) OVER "
+                             "(ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) "
+                             "FROM w WHERE p = 2 ORDER BY id")));
+
+  // Partition 3: REAL mixes with INTEGER then slides out -> must recover exact INTEGER storage
+  // class; and INT64_MAX + 1 overflows SUM while TOTAL succeeds.
+  Exec(session,
+       "INSERT INTO w VALUES (20, 3, 9223372036854775807), (21, 3, 1.0), (22, 3, 5), (23, 3, 7)");
+  EXPECT_EQ((std::vector<std::string>{"I:20|I:9223372036854775807", "I:21|R:9.22337e+18",
+                                      "I:22|R:6", "I:23|I:12"}),
+            FormatRows(Query(session,
+                             "SELECT id, SUM(v) OVER "
+                             "(ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) "
+                             "FROM w WHERE p = 3 ORDER BY id")));
+
+  Exec(session, "INSERT INTO w VALUES (30, 4, 9223372036854775807), (31, 4, 1), (32, 4, 5)");
+  auto ov_stmt = Must(session.Prepare(
+      Utf8View{"SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) "
+               "FROM w WHERE p = 4 ORDER BY id"}));
+  const auto ov_res = ov_stmt.statement->Step();
+  EXPECT_FALSE(ov_res.has_value());
+  EXPECT_FALSE(ov_stmt.statement->Finalize().has_value());
+  EXPECT_EQ((std::vector<std::string>{"I:30|R:9.22337e+18", "I:31|R:9.22337e+18", "I:32|R:6"}),
+            FormatRows(Query(session,
+                             "SELECT id, TOTAL(v) OVER "
+                             "(ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) "
+                             "FROM w WHERE p = 4 ORDER BY id")));
+
+  // Partition 5: Running AVG must preserve exact int64 cancellation and Kahan-Babuska-Neumaier
+  // float compensation parity with SQLite 3.54.0.
+  Exec(session,
+       "INSERT INTO w VALUES (40, 5, 9223372036854775807), (41, 5, -9223372036854775800), "
+       "(42, 5, 3)");
+  EXPECT_EQ((std::vector<std::string>{"I:40|R:9.22337e+18", "I:41|R:3.5", "I:42|R:3.33333"}),
+            FormatRows(Query(session,
+                             "SELECT id, AVG(v) OVER "
+                             "(ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) "
+                             "FROM w WHERE p = 5 ORDER BY id")));
+
+  Exec(session, "INSERT INTO w VALUES (50, 6, 1e16), (51, 6, 1.0), (52, 6, 1.0), (53, 6, -1e16)");
+  EXPECT_EQ((std::vector<std::string>{"I:50|R:1e+16", "I:51|R:5e+15", "I:52|R:3.33333e+15",
+                                      "I:53|R:0.5"}),
+            FormatRows(Query(session,
+                             "SELECT id, AVG(v) OVER "
+                             "(ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) "
+                             "FROM w WHERE p = 6 ORDER BY id")));
+
+  // Partition 7: Intermediate int64 prefix overflow inside a sliding SUM frame whose net sum fits
+  // in int64 MUST still fail with integer overflow (SQLite 3.54.0 parity).
+  Exec(session, "INSERT INTO w VALUES (60, 7, 9223372036854775807), (61, 7, 1), (62, 7, -5)");
+  auto mid_ov_stmt = Must(session.Prepare(
+      Utf8View{"SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) "
+               "FROM w WHERE p = 7 ORDER BY id"}));
+  EXPECT_FALSE(mid_ov_stmt.statement->Step().has_value());
+  EXPECT_FALSE(mid_ov_stmt.statement->Finalize().has_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

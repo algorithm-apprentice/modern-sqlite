@@ -809,5 +809,127 @@ TEST(ConstraintsAndInsertSelect, MultiCursorCacheEvictionAndRowIdRangeEdgeCases)
   EXPECT_EQ((std::vector<std::string>{"'ok'"}), QueryRows(session, "PRAGMA integrity_check"));
 }
 
+TEST(ConstraintsAndInsertSelect, AutomaticRangeJoinEphemeralSetAndRecursiveFastOpsParity) {
+  TempDatabase db{"phase11-range-setop-recursive"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+
+  // 1. Automatic ordered range join: half-open, closed, open, BETWEEN, LEFT JOIN, NULL bounds,
+  // inverted bounds, mixed REAL/TEXT/NULL values, and NOCASE collation.
+  Exec(session, "CREATE TABLE ev(id INTEGER PRIMARY KEY, ts ANY, val INT)");
+  Exec(session, "CREATE TABLE wr(id INTEGER PRIMARY KEY, s ANY, e ANY)");
+  Exec(session,
+       "INSERT INTO ev VALUES "
+       "(1, 10, 1), (2, 15, 2), (3, 20, 4), (4, 25, 8), (5, 30, 16), "
+       "(6, 15.5, 32), (7, NULL, 64), (8, 'abc', 128)");
+  Exec(session,
+       "INSERT INTO wr VALUES "
+       "(1, 10, 20), (2, 20, 30), (3, 25, 10), (4, NULL, 20), (5, 10, NULL), (6, 100, 200)");
+  // [s, e) half-open: wr 1 matches 10,15,15.5 (1+2+32=35); wr 2 matches 20,25 (4+8=12)
+  EXPECT_EQ((std::vector<std::string>{"1|35", "2|12"}),
+            QueryRows(session,
+                      "SELECT w.id, SUM(e.val) FROM wr w JOIN ev e ON e.ts >= w.s AND e.ts < w.e "
+                      "GROUP BY w.id ORDER BY w.id"));
+  // (s, e] open-closed: wr 1 matches 15,15.5,20 (2+32+4=38); wr 2 matches 25,30 (8+16=24)
+  EXPECT_EQ((std::vector<std::string>{"1|38", "2|24"}),
+            QueryRows(session,
+                      "SELECT w.id, SUM(e.val) FROM wr w JOIN ev e ON w.s < e.ts AND w.e >= e.ts "
+                      "GROUP BY w.id ORDER BY w.id"));
+  // BETWEEN + LEFT JOIN preserves unmatched outer windows (3, 4, 5, 6) as NULL.
+  EXPECT_EQ((std::vector<std::string>{"1|39", "2|28", "3|NULL", "4|NULL", "5|NULL", "6|NULL"}),
+            QueryRows(session,
+                      "SELECT w.id, SUM(e.val) FROM wr w "
+                      "LEFT JOIN ev e ON e.ts BETWEEN w.s AND w.e "
+                      "GROUP BY w.id ORDER BY w.id"));
+  // BETWEEN self-referencing lower bound, 3-table BETWEEN, and constant upper bound must honor
+  // full prerequisites without referencing unopened cursors.
+  EXPECT_EQ((std::vector<std::string>{"1|7", "2|31"}),
+            QueryRows(session,
+                      "SELECT w.id, SUM(e.val) FROM wr w JOIN ev e ON e.ts BETWEEN e.val AND w.e "
+                      "WHERE w.id IN (1, 2) GROUP BY w.id ORDER BY w.id"));
+  EXPECT_EQ((std::vector<std::string>{"1|35"}),
+            QueryRows(session,
+                      "SELECT w1.id, SUM(e.val) FROM wr w1 JOIN wr w2 ON w2.id = w1.id + 1 "
+                      "JOIN ev e ON e.ts BETWEEN w1.s AND w2.s - 1 "
+                      "WHERE w1.id = 1 GROUP BY w1.id"));
+  EXPECT_EQ((std::vector<std::string>{"1|47", "2|12"}),
+            QueryRows(session,
+                      "SELECT w.id, SUM(e.val) FROM wr w JOIN ev e ON e.ts BETWEEN w.s AND 25 "
+                      "WHERE w.id IN (1, 2) GROUP BY w.id ORDER BY w.id"));
+  // TEXT column vs BLOB bounds must NOT coerce integer bounds to TEXT (per-bound probe_affinity).
+  Exec(session, "CREATE TABLE e_txt(id INTEGER PRIMARY KEY, k TEXT, val INT)");
+  Exec(session, "CREATE TABLE w_blob(id INTEGER PRIMARY KEY, s BLOB, e BLOB)");
+  Exec(session, "INSERT INTO e_txt VALUES (1, '10', 1), (2, '2', 2), (3, '5', 4)");
+  Exec(session, "INSERT INTO w_blob VALUES (1, 1, 9)");
+  EXPECT_EQ((std::vector<std::string>{}), QueryRows(session,
+                                                    "SELECT w.id, e.k FROM w_blob w JOIN e_txt e "
+                                                    "ON e.k >= w.s AND e.k < w.e"));
+  // Asymmetric bounds: lower bound `w.s + 0` has None affinity -> TEXT probe affinity ('1'),
+  // while upper bound `w.e` has BLOB affinity -> no coercion (integer 9 < all TEXT), yielding 0.
+  EXPECT_EQ((std::vector<std::string>{}), QueryRows(session,
+                                                    "SELECT w.id, e.k FROM w_blob w JOIN e_txt e "
+                                                    "ON e.k >= w.s + 0 AND e.k < w.e"));
+
+  // 2. Hash-set compound (EphemeralSet): EXCEPT, INTERSECT, UNION with NULLs, NOCASE, LIMIT/OFFSET,
+  // LIMIT 0, empty-left short-circuit, and subquery destinations (EXISTS, Scalar, IN, CTE).
+  Exec(session, "CREATE TABLE a(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE, n INT)");
+  Exec(session, "CREATE TABLE b(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE, n INT)");
+  Exec(session,
+       "INSERT INTO a VALUES (1, 'Alpha', 1), (2, 'alpha', 1), (3, 'Beta', 2), "
+       "(4, 'Gamma', 3), (5, NULL, NULL)");
+  Exec(session, "INSERT INTO b VALUES (1, 'BETA', 2), (2, NULL, NULL), (3, 'Delta', 4)");
+  EXPECT_EQ((std::vector<std::string>{"'Alpha'|1", "'Gamma'|3"}),
+            QueryRows(session, "SELECT k, n FROM a EXCEPT SELECT k, n FROM b"));
+  EXPECT_EQ((std::vector<std::string>{"'Gamma'|3"}),
+            QueryRows(session, "SELECT k, n FROM a EXCEPT SELECT k, n FROM b LIMIT 1 OFFSET 1"));
+  EXPECT_EQ((std::vector<std::string>{}),
+            QueryRows(session, "SELECT k, n FROM a EXCEPT SELECT k, n FROM b LIMIT 0"));
+  EXPECT_EQ((std::vector<std::string>{"NULL|NULL", "'Beta'|2"}),
+            QueryRows(session, "SELECT k, n FROM a INTERSECT SELECT k, n FROM b"));
+  // INTERSECT preserves left-arm representative (INTEGER 1 vs REAL 1.0), while UNION keeps the
+  // right-most representative (SQLite 3.54.0 parity).
+  Exec(session, "CREATE TABLE t_int(v BLOB)");
+  Exec(session, "CREATE TABLE t_real(v BLOB)");
+  Exec(session, "INSERT INTO t_int VALUES (1)");
+  Exec(session, "INSERT INTO t_real VALUES (1.0)");
+  EXPECT_EQ((std::vector<std::string>{"'integer'|1"}),
+            QueryRows(session,
+                      "SELECT typeof(v), v FROM (SELECT v FROM t_int INTERSECT SELECT v FROM "
+                      "t_real)"));
+  EXPECT_EQ((std::vector<std::string>{"'real'|1.000000"}),
+            QueryRows(session,
+                      "SELECT typeof(v), v FROM (SELECT v FROM t_int UNION SELECT v FROM "
+                      "t_real)"));
+  EXPECT_EQ(
+      (std::vector<std::string>{"NULL|NULL", "'Alpha'|1", "'BETA'|2", "'Delta'|4", "'Gamma'|3"}),
+      QueryRows(session, "SELECT k, n FROM a UNION SELECT k, n FROM b"));
+  // Subquery destinations: EXISTS, Scalar, IN, and empty-left short-circuit.
+  EXPECT_EQ(
+      (std::vector<std::string>{"1|2|3"}),
+      QueryRows(session,
+                "SELECT EXISTS(SELECT n FROM a EXCEPT SELECT n FROM b), "
+                "(SELECT n FROM a INTERSECT SELECT n FROM b WHERE n IS NOT NULL), "
+                "(SELECT COUNT(*) FROM a WHERE n IN (SELECT n FROM a EXCEPT SELECT n FROM b))"));
+  EXPECT_EQ((std::vector<std::string>{}),
+            QueryRows(session, "SELECT n FROM a WHERE 0 EXCEPT SELECT 1/0 FROM b"));
+  EXPECT_EQ((std::vector<std::string>{}),
+            QueryRows(session, "SELECT n FROM a WHERE n = 999 INTERSECT SELECT n FROM b"));
+
+  // 3. Recursive CTE > 100 iterations (forcing FastOps backward-Jump trigger) with UNION ALL,
+  // UNION dedup, and materialized CTE JSON subtype stripping parity with SQLite.
+  EXPECT_EQ(
+      (std::vector<std::string>{"200|20100|200"}),
+      QueryRows(session,
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200) "
+                "SELECT COUNT(*), SUM(x), MAX(x) FROM c"));
+  EXPECT_EQ((std::vector<std::string>{"150"}),
+            QueryRows(session,
+                      "WITH RECURSIVE c(x) AS (SELECT 1 UNION SELECT (x % 150) + 1 FROM c) "
+                      "SELECT COUNT(*) FROM c"));
+  EXPECT_EQ((std::vector<std::string>{"'{\"a\":\"[1,2]\"}'"}),
+            QueryRows(session,
+                      "WITH m AS MATERIALIZED (SELECT json('[1,2]') AS j) "
+                      "SELECT json_object('a', j) FROM m"));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

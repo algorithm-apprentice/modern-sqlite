@@ -1750,5 +1750,123 @@ TEST(EphemeralRelation, MultiColumnBinaryInsertAndContainsValuesHandlesNumericEq
             TakeValue(nan_rel.InsertValues(row_null, EphemeralInsertMode::KeepExisting)));
 }
 
+TEST(EphemeralRelation, OrderedLookupEraseValuesAndInMemoryScanPreserveSpillParity) {
+  // 1. EraseValues on in-memory Membership relation (hit, miss, duplicate delete, Rewind order).
+  {
+    RelationEnvironment env{TemporaryStoreMode::Memory};
+    const EphemeralRelationDescriptor desc{
+        .field_count = 1,
+        .key_field_count = 1,
+        .key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending}},
+        .purpose = EphemeralRelationPurpose::Membership,
+        .prefer_in_memory_hash = true,
+    };
+    EphemeralRelation rel = TakeValue(env.storage().CreateEphemeralRelation(desc));
+    for (std::int64_t v : {30, 10, 20, 40}) {
+      const std::array<SqlValue, 1> row{SqlValue::Integer(v)};
+      EXPECT_EQ(EphemeralInsertResult::Inserted,
+                TakeValue(rel.InsertValues(row, EphemeralInsertMode::KeepExisting)));
+    }
+    const std::array<SqlValue, 1> del20{SqlValue::Integer(20)};
+    const std::array<SqlValue, 1> del99{SqlValue::Integer(99)};
+    EXPECT_TRUE(TakeValue(rel.EraseValues(del20)));
+    EXPECT_FALSE(TakeValue(rel.EraseValues(del20)));
+    EXPECT_FALSE(TakeValue(rel.EraseValues(del99)));
+    EXPECT_EQ(3U, rel.record_count());
+    RequireStatus(rel.Rewind());
+    std::vector<std::int64_t> surviving;
+    do {
+      const RecordView rec = TakeValue(rel.current_record());
+      surviving.push_back(TakeValue(rec.field(0U)).integer_value().value());
+    } while (TakeValue(rel.Next()));
+    EXPECT_EQ((std::vector<std::int64_t>{10, 30, 40}), surviving);
+  }
+
+  // 2. OrderedLookup int64 fast binary search + lazy current_record() + TryAdvanceOrderedInMemory
+  //    + contract enforcement (no Contains/Erase/ReplaceExisting/multi-column SeekOrdered).
+  {
+    RelationEnvironment env{TemporaryStoreMode::Memory};
+    const EphemeralRelationDescriptor desc{
+        .field_count = 2,
+        .key_field_count = 2,
+        .key_columns =
+            {
+                IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending},
+                IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending},
+            },
+        .purpose = EphemeralRelationPurpose::OrderedLookup,
+        .prefer_in_memory_hash = true,
+    };
+    EphemeralRelation rel = TakeValue(env.storage().CreateEphemeralRelation(desc));
+    std::int64_t rowid = 1;
+    for (std::int64_t k : {50, 10, 30, 30, 20, 40}) {
+      const std::array<SqlValue, 2> row{SqlValue::Integer(k), SqlValue::Integer(rowid++)};
+      EXPECT_EQ(EphemeralInsertResult::Inserted,
+                TakeValue(rel.InsertValues(row, EphemeralInsertMode::KeepExisting)));
+    }
+    // Exact duplicate full key deduplicates identically to B-tree spill.
+    const std::array<SqlValue, 2> dup_row{SqlValue::Integer(30), SqlValue::Integer(3)};
+    EXPECT_EQ(EphemeralInsertResult::Duplicate,
+              TakeValue(rel.InsertValues(dup_row, EphemeralInsertMode::KeepExisting)));
+    EXPECT_FALSE(rel.InsertValues(dup_row, EphemeralInsertMode::ReplaceExisting).has_value());
+    EXPECT_FALSE(rel.ContainsValues(dup_row).has_value());
+    EXPECT_FALSE(rel.EraseValues(dup_row).has_value());
+    RequireStatus(rel.SealForLookup());
+    bool found = false;
+    ByteView borrowed{};
+    ASSERT_TRUE(rel.TrySeekOrderedInt64InMemory(25, false, found, borrowed));
+    ASSERT_TRUE(found);
+    EXPECT_EQ(30, TakeValue(TakeValue(rel.current_record()).field(0U)).integer_value().value());
+    const std::array<SqlValue, 1> hi{SqlValue::Integer(40)};
+    EXPECT_EQ(std::weak_ordering::less, TakeValue(rel.CompareCurrentOrdered(hi)));
+    // Multi-column SeekOrdered / CompareCurrentOrdered must be rejected.
+    EXPECT_FALSE(rel.SeekOrdered(dup_row, BtreeSeekMode::GreaterOrEqual).has_value());
+    EXPECT_FALSE(rel.CompareCurrentOrdered(dup_row).has_value());
+    ASSERT_TRUE(rel.TryAdvanceOrderedInMemory(found, borrowed));
+    ASSERT_TRUE(found);
+    EXPECT_EQ(30, TakeValue(TakeValue(rel.current_record()).field(0U)).integer_value().value());
+    ASSERT_TRUE(rel.TrySeekOrderedInt64InMemory(30, true, found, borrowed));
+    ASSERT_TRUE(found);
+    EXPECT_EQ(40, TakeValue(TakeValue(rel.current_record()).field(0U)).integer_value().value());
+    // Non-integer probe (REAL 20.5) via SeekOrdered falls back cleanly.
+    const std::array<SqlValue, 1> real_key{SqlValue::Real(20.5)};
+    ASSERT_TRUE(TakeValue(rel.SeekOrdered(real_key, BtreeSeekMode::GreaterOrEqual)));
+    EXPECT_EQ(30, TakeValue(TakeValue(rel.current_record()).field(0U)).integer_value().value());
+  }
+
+  // 3. OrderedLookup mixed-type sorted_order fallback + B-tree spill parity under tight budget.
+  {
+    RelationEnvironment env{TemporaryStoreMode::File, ByteCount{1024}};
+    const EphemeralRelationDescriptor desc{
+        .field_count = 2,
+        .key_field_count = 1,
+        .key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending}},
+        .purpose = EphemeralRelationPurpose::OrderedLookup,
+        .prefer_in_memory_hash = true,
+    };
+    EphemeralRelation rel = TakeValue(env.storage().CreateEphemeralRelation(desc));
+    for (std::int64_t i = 0; i < 80; ++i) {
+      const std::array<SqlValue, 2> row{
+          SqlValue::Text("k_" + std::to_string(100 + (i * 17) % 80)),
+          SqlValue::Integer(i),
+      };
+      EXPECT_EQ(EphemeralInsertResult::Inserted,
+                TakeValue(rel.InsertValues(row, EphemeralInsertMode::KeepExisting)));
+    }
+    RequireStatus(rel.SealForLookup());
+    const std::array<SqlValue, 1> lo{SqlValue::Text("k_120")};
+    const std::array<SqlValue, 1> hi{SqlValue::Text("k_125")};
+    ASSERT_TRUE(TakeValue(rel.SeekOrdered(lo, BtreeSeekMode::GreaterOrEqual)));
+    std::size_t hits = 0U;
+    while (TakeValue(rel.CompareCurrentOrdered(hi)) == std::weak_ordering::less) {
+      ++hits;
+      if (!TakeValue(rel.AdvanceOrdered())) {
+        break;
+      }
+    }
+    EXPECT_EQ(5U, hits);
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

@@ -497,7 +497,15 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   struct StreamingOutputSink {};
 
-  using SelectOutputSink = std::variant<StreamingOutputSink, OrderedOutputSink>;
+  struct SetRelationOutputSink {
+    RelationId target{0};
+    std::optional<RelationId> intersect_probe{};
+    std::optional<RegisterId> mark_nonempty{};
+    bool delete_mode = false;
+  };
+
+  using SelectOutputSink =
+      std::variant<StreamingOutputSink, OrderedOutputSink, SetRelationOutputSink>;
 
   struct SelectOutputContext {
     SelectOutputSink sink = StreamingOutputSink{};
@@ -512,6 +520,11 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
     [[nodiscard]] bool is_ordered() const noexcept {
       return std::holds_alternative<OrderedOutputSink>(sink);
+    }
+
+    [[nodiscard]] bool suppresses_limit() const noexcept {
+      return std::holds_alternative<OrderedOutputSink>(sink) ||
+             std::holds_alternative<SetRelationOutputSink>(sink);
     }
   };
 
@@ -567,6 +580,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<RegisterId> ordered_right_first;
     std::optional<RegisterId> ordered_comparison_register;
     std::optional<RegisterId> ordered_predicate_register;
+    std::optional<RegisterId> ephemeral_set_has_left;
     std::optional<RegisterId> compound_previous_first;
     std::optional<RegisterId> compound_has_previous;
     std::optional<RegisterId> grouped_current_group_first;
@@ -1830,6 +1844,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
                                                        Label completion);
 
   [[nodiscard]] LoweringResult<void> EmitStreamingPlan();
+  [[nodiscard]] LoweringResult<void> EmitEphemeralSetCompound();
 
   [[nodiscard]] LoweringResult<void> EmitNativeOutputRow(RegisterId row, Label skipped,
                                                          Label completion);
@@ -1985,6 +2000,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   const PhysicalGuardNode* guard_ = nullptr;
   const PhysicalFilterNode* filter_ = nullptr;
   const PhysicalLimitNode* limit_ = nullptr;
+  const PhysicalCompoundNode* ephemeral_set_compound_ = nullptr;
   const PhysicalProjectionNode* projection_ = nullptr;
   const PhysicalSortNode* sort_ = nullptr;
   const PhysicalOutputNode* output_ = nullptr;

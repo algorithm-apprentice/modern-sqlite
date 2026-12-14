@@ -1280,11 +1280,20 @@ struct Vm::Impl {
   [[nodiscard]] bool TryRunFastOps(VmStep& step_out);
   [[nodiscard]] Status ExecFastApplyAffinity(const vm_detail::FastOp& op);
   [[nodiscard]] Status ExecFastInsertTopN(const vm_detail::FastOp& op);
+  [[nodiscard]] Result<bool> ExecFastCheckTopN(const vm_detail::FastOp& op);
+  [[nodiscard]] Status ExecFastInsertRelation(const vm_detail::FastOp& op, bool& duplicate_out);
+  [[nodiscard]] Result<std::uint8_t> ExecFastProbeRelationMembership(const vm_detail::FastOp& op);
+  [[nodiscard]] Result<bool> ExecFastOpenRead(const vm_detail::FastOp& op);
+  [[nodiscard]] Result<bool> ExecFastNullRow(const vm_detail::FastOp& op);
+  [[nodiscard]] Result<std::uint8_t> ExecFastCheckIndexRange1(const vm_detail::FastOp& op,
+                                                              bool allow_format4_ints);
+  [[nodiscard]] std::uint8_t ExecFastSeekIndex1(const vm_detail::FastOp& op, bool any_peek_used);
   [[nodiscard]] Status ExecFastReadHashJoinField(const vm_detail::FastOp& op);
   [[nodiscard]] Result<bool> ExecFastReadSorterField(const vm_detail::FastOp& op,
                                                      bool allow_format4_ints);
   [[nodiscard]] Result<bool> ExecFastCallColumnScalar(const vm_detail::FastOp& op,
                                                       bool allow_format4_ints);
+  [[nodiscard]] bool TryBuildFastOpsSafe() noexcept;
 
   [[nodiscard]] bool CheckProgressCallback(std::uint64_t delta_ops) noexcept;
 

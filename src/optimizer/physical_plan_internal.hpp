@@ -805,6 +805,7 @@ template <typename Bound>
 
 [[nodiscard]] bool UsesUnionLimitOne(const BoundQueryView& bound_select,
                                      std::size_t compound_index);
+[[nodiscard]] bool UsesEphemeralSetCompound(const BoundQueryView& bound_select) noexcept;
 
 [[nodiscard]] std::optional<std::size_t> OrderedUnionLimitOneCoreStart(
     const BoundQueryView& bound_select, bool set_then_order);

@@ -1188,7 +1188,8 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     if (auto result = RequirePositioned(operation.cursor); !result) {
       return result;
     }
-    if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralTable) {
+    if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralTable ||
+        input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralIndex) {
       if (const auto relation = input.cursors[operation.cursor.value()].relation;
           relation.has_value()) {
         if (auto result = RequireRelationLookupReady(*relation); !result) {
@@ -1352,6 +1353,14 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     if (auto result = RequireOpen(operation.cursor); !result) {
       return result;
     }
+    if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralIndex) {
+      if (const auto relation = input.cursors[operation.cursor.value()].relation;
+          relation.has_value()) {
+        if (auto result = RequireRelationLookupReady(*relation); !result) {
+          return result;
+        }
+      }
+    }
     if (auto result = RequireRange(operation.first_key, operation.key_count); !result) {
       return result;
     }
@@ -1364,6 +1373,14 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
   } else if constexpr (std::is_same_v<Operation, CheckIndexRangeInstruction>) {
     if (auto result = RequirePositioned(operation.cursor); !result) {
       return result;
+    }
+    if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralIndex) {
+      if (const auto relation = input.cursors[operation.cursor.value()].relation;
+          relation.has_value()) {
+        if (auto result = RequireRelationLookupReady(*relation); !result) {
+          return result;
+        }
+      }
     }
     if (auto result = RequireRange(operation.first_key, operation.key_count); !result) {
       return result;
@@ -1956,8 +1973,10 @@ ProgramResult<void> ProgramAnalyzer::MergeState(std::size_t target,
           continue;
         }
         if (capability >= relation_base && capability < aggregate_base &&
-            input.relations[capability - relation_base].relation_purpose ==
-                RelationPurpose::Lookup &&
+            (input.relations[capability - relation_base].relation_purpose ==
+                 RelationPurpose::Lookup ||
+             input.relations[capability - relation_base].relation_purpose ==
+                 RelationPurpose::OrderedLookup) &&
             IsLookupReadinessState(cur_state) && IsLookupReadinessState(inc_state)) {
           if (cur_state != CapabilityState::LookupMaybeReady) {
             current[index] =

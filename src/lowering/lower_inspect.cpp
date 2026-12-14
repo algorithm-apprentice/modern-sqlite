@@ -285,9 +285,14 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
                                  compound->strategy == PhysicalCompoundStrategy::Concatenate;
         const bool one = compound->operation == CompoundOperator::Union &&
                          compound->strategy == PhysicalCompoundStrategy::UnionLimitOne;
-        if (ordered || (!concatenate && !one)) {
+        const bool ephemeral_set = compound->operation != CompoundOperator::UnionAll &&
+                                   compound->strategy == PhysicalCompoundStrategy::EphemeralSet;
+        if (ordered || (!concatenate && !one && !ephemeral_set)) {
           return std::unexpected(
               UnsupportedFailure("ordered compound SELECT lowering is not supported"));
+        }
+        if (ephemeral_set) {
+          ephemeral_set_compound_ = compound;
         }
       }
       ++compound_count;

@@ -580,26 +580,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteRelationInstruction&
   EphemeralRelation& runtime = Relation(operation.relation);
   const auto key = std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(),
                                                                  operation.key_count);
-  std::array<std::byte, 256> stack_buffer{};
-  auto encoded_size = EncodedRecordSize(key, record_options_);
-  if (!encoded_size.has_value()) {
-    return std::unexpected(std::move(encoded_size.error()));
-  }
-  auto erased = [&]() -> Result<bool> {
-    if (encoded_size->value() <= stack_buffer.size()) {
-      auto written = EncodeRecordInto(
-          key, MutableByteView{stack_buffer}.first(encoded_size->value()), record_options_);
-      if (!written.has_value()) {
-        return std::unexpected(std::move(written.error()));
-      }
-      return runtime.Erase(ByteView{stack_buffer}.first(written->value()));
-    }
-    auto encoded = EncodeRecord(key, record_options_);
-    if (!encoded.has_value()) {
-      return std::unexpected(std::move(encoded.error()));
-    }
-    return runtime.Erase(encoded->view());
-  }();
+  auto erased = runtime.EraseValues(key);
   if (!erased.has_value()) {
     return std::unexpected(std::move(erased.error()));
   }

@@ -174,12 +174,12 @@ void Vm::Impl::BuildFastOps() {
     return;
   }
 
-  // Only build FastOp stream when the program has scan loops or B-tree seeks.
+  // Only build FastOp stream when the program has scan loops, B-tree seeks, or recursive queues.
   bool has_fast_work = false;
   for (const Instruction& ins : insns) {
     if (IsInstruction<NextInstruction>(ins) || IsInstruction<PreviousInstruction>(ins) ||
         IsInstruction<SeekRowIdInstruction>(ins) || IsInstruction<SeekTableRowIdInstruction>(ins) ||
-        IsInstruction<SeekIndexInstruction>(ins)) {
+        IsInstruction<SeekIndexInstruction>(ins) || IsInstruction<PopRelationInstruction>(ins)) {
       has_fast_work = true;
       break;
     }
@@ -376,7 +376,9 @@ void Vm::Impl::BuildFastOps() {
         const ReadCursorDescriptor& desc = program_->cursor(rf->cursor);
         const CursorFieldSource& src = desc.fields[rf->field.value()];
         const bool non_vtab = desc.storage == CursorStorageKind::RowIdTable ||
-                              desc.storage == CursorStorageKind::Index;
+                              desc.storage == CursorStorageKind::Index ||
+                              desc.storage == CursorStorageKind::EphemeralTable ||
+                              desc.storage == CursorStorageKind::EphemeralIndex;
         const bool is_record_field = non_vtab && src.kind == CursorFieldSourceKind::RecordField &&
                                      src.record_field <= kMaxFastId &&
                                      !rf->missing_value_affinity.has_value();
@@ -1129,8 +1131,11 @@ void Vm::Impl::BuildFastOps() {
         const auto& rdesc = program_->relation(irel->relation);
         const bool rel_mem = rdesc.relation_purpose == RelationPurpose::Membership ||
                              rdesc.relation_purpose == RelationPurpose::ReusableMembership ||
-                             rdesc.relation_purpose == RelationPurpose::ScopedMembership;
-        if (rel_mem && irel->relation.value() <= kMaxFastId &&
+                             rdesc.relation_purpose == RelationPurpose::ScopedMembership ||
+                             rdesc.relation_purpose == RelationPurpose::OrderedLookup;
+        const bool rel_mat = rdesc.relation_purpose == RelationPurpose::Materialized;
+        const bool rel_queue = rdesc.relation_purpose == RelationPurpose::Queue;
+        if ((rel_mem || rel_mat || rel_queue) && irel->relation.value() <= kMaxFastId &&
             irel->first_value.value() <= kMaxFastId && irel->value_count <= kMaxFastId) {
           flush_pending_steps(pc);
           bool pure_rel = true;
@@ -1143,7 +1148,11 @@ void Vm::Impl::BuildFastOps() {
             }
           }
           std::uint8_t flags = pure_rel ? kFastOpFlagRelPure : std::uint8_t{0U};
-          if (irel->mode == RelationInsertMode::ReplaceExisting) {
+          if (rel_mat) {
+            flags |= vm_detail::kFastOpFlagRelMaterialized;
+          } else if (rel_queue) {
+            flags |= vm_detail::kFastOpFlagRelQueue;
+          } else if (irel->mode == RelationInsertMode::ReplaceExisting) {
             flags |= kFastOpFlagRelReplace;
           }
           fast_ops_.ops.push_back(FastOp{
@@ -1155,6 +1164,118 @@ void Vm::Impl::BuildFastOps() {
               .d = irel->duplicate_target.value(),
               .orig_pc = pc,
           });
+          raw_field_cache.clear();
+          real_field_cache.clear();
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::DeleteRelation: {
+        const auto* drel = &InstructionGet<DeleteRelationInstruction>(ins);
+        if (drel->relation.value() <= kMaxFastId && drel->first_key.value() <= kMaxFastId &&
+            drel->key_count <= kMaxFastId) {
+          flush_pending_steps(pc);
+          const auto& rdesc = program_->relation(drel->relation);
+          bool pure_rel = true;
+          for (const auto& kc : rdesc.key_columns) {
+            const std::uint32_t cidx = kc.collation.value();
+            if (cidx >= resolved_collations_.size() ||
+                !IsBuiltinCollationPtr(resolved_collations_[cidx])) {
+              pure_rel = false;
+              break;
+            }
+          }
+          fast_ops_.ops.push_back(FastOp{
+              .op = FastOpCode::DeleteRelation,
+              .flags = pure_rel ? kFastOpFlagRelPure : std::uint8_t{0U},
+              .a = static_cast<std::uint16_t>(drel->relation.value()),
+              .b = static_cast<std::uint16_t>(drel->first_key.value()),
+              .c = static_cast<std::uint16_t>(drel->key_count),
+              .d = 0U,
+              .orig_pc = pc,
+          });
+          raw_field_cache.clear();
+          real_field_cache.clear();
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::PopRelation: {
+        const auto* pop = &InstructionGet<PopRelationInstruction>(ins);
+        if (pop->relation.value() <= kMaxFastId && pop->first_output.value() <= kMaxFastId &&
+            pop->output_count <= kMaxFastId) {
+          flush_pending_steps(pc);
+          fast_ops_.ops.push_back(FastOp{
+              .op = FastOpCode::PopRelation,
+              .flags = 0U,
+              .a = static_cast<std::uint16_t>(pop->relation.value()),
+              .b = static_cast<std::uint16_t>(pop->first_output.value()),
+              .c = static_cast<std::uint16_t>(pop->output_count),
+              .d = pop->empty_target.value(),
+              .orig_pc = pc,
+          });
+          raw_field_cache.clear();
+          real_field_cache.clear();
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::SealRelation: {
+        const auto* seal = &InstructionGet<SealRelationInstruction>(ins);
+        if (seal->relation.value() <= kMaxFastId) {
+          ++pending_steps;
+          fast_ops_.ops.push_back(FastOp{
+              .op = FastOpCode::SealRelation,
+              .flags = 0U,
+              .a = static_cast<std::uint16_t>(seal->relation.value()),
+              .b = pending_steps,
+              .c = 0U,
+              .d = 0U,
+              .orig_pc = pc,
+          });
+          pending_steps = 0U;
+          raw_field_cache.clear();
+          real_field_cache.clear();
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::ResetRelation: {
+        const auto* rst = &InstructionGet<ResetRelationInstruction>(ins);
+        if (rst->relation.value() <= kMaxFastId) {
+          ++pending_steps;
+          fast_ops_.ops.push_back(FastOp{
+              .op = FastOpCode::ResetRelation,
+              .flags = 0U,
+              .a = static_cast<std::uint16_t>(rst->relation.value()),
+              .b = pending_steps,
+              .c = 0U,
+              .d = 0U,
+              .orig_pc = pc,
+          });
+          pending_steps = 0U;
+          raw_field_cache.clear();
+          real_field_cache.clear();
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::Rewind: {
+        const auto* rw = &InstructionGet<RewindInstruction>(ins);
+        const ReadCursorDescriptor& cdesc = program_->cursor(rw->cursor);
+        if (cdesc.storage == CursorStorageKind::EphemeralTable && cdesc.relation.has_value() &&
+            rw->cursor.value() <= kMaxFastId && cdesc.relation->value() <= kMaxFastId) {
+          ++pending_steps;
+          fast_ops_.ops.push_back(FastOp{
+              .op = FastOpCode::RewindRelation,
+              .flags = 0U,
+              .a = static_cast<std::uint16_t>(rw->cursor.value()),
+              .b = pending_steps,
+              .c = static_cast<std::uint16_t>(cdesc.relation->value()),
+              .d = rw->empty_target.value(),
+              .orig_pc = pc,
+          });
+          pending_steps = 0U;
           raw_field_cache.clear();
           real_field_cache.clear();
           continue;
@@ -1193,15 +1314,21 @@ void Vm::Impl::BuildFastOps() {
       }
       case InstructionKind::SeekIndex: {
         const auto* sidx = &InstructionGet<SeekIndexInstruction>(ins);
+        const ReadCursorDescriptor& scdesc = program_->cursor(sidx->cursor);
         const bool is_ge = sidx->mode == IndexSeekMode::GreaterOrEqual;
+        const bool is_gt = sidx->mode == IndexSeekMode::Greater &&
+                           scdesc.storage == CursorStorageKind::EphemeralIndex;
         const bool is_le =
             (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) && sidx->mode == IndexSeekMode::LessOrEqual;
-        if ((is_ge || is_le) && sidx->key_count == 1U && sidx->cursor.value() <= kMaxFastId &&
-            sidx->first_key.value() <= kMaxFastId) {
+        if ((is_ge || is_gt || is_le) && sidx->key_count == 1U &&
+            sidx->cursor.value() <= kMaxFastId && sidx->first_key.value() <= kMaxFastId) {
           ++pending_steps;
+          const std::uint8_t sflags =
+              is_le ? kFastOpFlagSeekIndexLe
+                    : (is_gt ? vm_detail::kFastOpFlagSeekIndexGt : std::uint8_t{0U});
           fast_ops_.ops.push_back(FastOp{
               .op = FastOpCode::SeekIndex1,
-              .flags = is_le ? kFastOpFlagSeekIndexLe : std::uint8_t{0U},
+              .flags = sflags,
               .a = static_cast<std::uint16_t>(sidx->cursor.value()),
               .b = static_cast<std::uint16_t>(sidx->first_key.value()),
               .c = pending_steps,
@@ -1218,15 +1345,24 @@ void Vm::Impl::BuildFastOps() {
       case InstructionKind::CheckIndexRange: {
         const auto* chk = &InstructionGet<CheckIndexRangeInstruction>(ins);
         const ReadCursorDescriptor& cdesc = program_->cursor(chk->cursor);
+        const bool has_index_key0 = !cdesc.index_columns.empty();
+        const bool has_rel_key0 = cdesc.storage == CursorStorageKind::EphemeralIndex &&
+                                  cdesc.relation.has_value() &&
+                                  !program_->relation(*cdesc.relation).key_columns.empty();
         if (chk->key_count == 1U && chk->cursor.value() <= kMaxFastId &&
-            chk->first_key.value() <= kMaxFastId && !cdesc.index_columns.empty()) {
+            chk->first_key.value() <= kMaxFastId && (has_index_key0 || has_rel_key0)) {
           ++pending_steps;
           auto flags =
               static_cast<std::uint8_t>((static_cast<std::uint8_t>(chk->mode) & 0x03U) << 1U);
-          if (cdesc.index_columns[0].order == BytecodeSortOrder::Descending) {
+          const BytecodeSortOrder ord =
+              has_index_key0 ? cdesc.index_columns[0].order
+                             : program_->relation(*cdesc.relation).key_columns[0].order;
+          const std::uint32_t cidx =
+              has_index_key0 ? cdesc.index_columns[0].collation.value()
+                             : program_->relation(*cdesc.relation).key_columns[0].collation.value();
+          if (ord == BytecodeSortOrder::Descending) {
             flags |= kFastOpFlagIndexDesc;
           }
-          const std::uint32_t cidx = cdesc.index_columns[0].collation.value();
           if (cidx < resolved_collations_.size() &&
               resolved_collations_[cidx] == &BinaryCollation()) {
             flags |= kFastOpFlagIndexBin;
@@ -1331,19 +1467,62 @@ void Vm::Impl::BuildFastOps() {
       case InstructionKind::OpenRead: {
         const auto* orc = &InstructionGet<OpenReadCursorInstruction>(ins);
         const ReadCursorDescriptor& cdesc = program_->cursor(orc->cursor);
-        if (cdesc.database_index == 0U &&
-            (cdesc.storage == CursorStorageKind::RowIdTable ||
-             cdesc.storage == CursorStorageKind::Index) &&
-            orc->cursor.value() <= kMaxFastId && cdesc.record_field_count <= kMaxFastId) {
+        if (orc->cursor.value() <= kMaxFastId && cdesc.record_field_count <= kMaxFastId) {
+          if (cdesc.database_index == 0U && (cdesc.storage == CursorStorageKind::RowIdTable ||
+                                             cdesc.storage == CursorStorageKind::Index)) {
+            ++pending_steps;
+            fast_ops_.ops.push_back(FastOp{
+                .op = FastOpCode::OpenRead,
+                .flags = cdesc.storage == CursorStorageKind::RowIdTable ? kFastOpFlagOpenReadTable
+                                                                        : std::uint8_t{0U},
+                .a = static_cast<std::uint16_t>(orc->cursor.value()),
+                .b = pending_steps,
+                .c = static_cast<std::uint16_t>(cdesc.record_field_count),
+                .d = cdesc.root_page.value(),
+                .orig_pc = pc,
+            });
+            pending_steps = 0U;
+            raw_field_cache.clear();
+            real_field_cache.clear();
+            continue;
+          }
+          if ((cdesc.storage == CursorStorageKind::EphemeralTable ||
+               cdesc.storage == CursorStorageKind::EphemeralIndex) &&
+              cdesc.relation.has_value() && cdesc.relation->value() <= kMaxFastId) {
+            ++pending_steps;
+            fast_ops_.ops.push_back(FastOp{
+                .op = FastOpCode::OpenRead,
+                .flags = vm_detail::kFastOpFlagOpenReadRelation,
+                .a = static_cast<std::uint16_t>(orc->cursor.value()),
+                .b = pending_steps,
+                .c = static_cast<std::uint16_t>(cdesc.record_field_count),
+                .d = cdesc.relation->value(),
+                .orig_pc = pc,
+            });
+            pending_steps = 0U;
+            raw_field_cache.clear();
+            real_field_cache.clear();
+            continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::Close: {
+        const auto* cc = &InstructionGet<CloseCursorInstruction>(ins);
+        const ReadCursorDescriptor& cdesc = program_->cursor(cc->cursor);
+        const bool is_rel = cdesc.storage == CursorStorageKind::EphemeralTable ||
+                            cdesc.storage == CursorStorageKind::EphemeralIndex;
+        if ((cdesc.storage == CursorStorageKind::RowIdTable ||
+             cdesc.storage == CursorStorageKind::Index || is_rel) &&
+            cc->cursor.value() <= kMaxFastId) {
           ++pending_steps;
           fast_ops_.ops.push_back(FastOp{
-              .op = FastOpCode::OpenRead,
-              .flags = cdesc.storage == CursorStorageKind::RowIdTable ? kFastOpFlagOpenReadTable
-                                                                      : std::uint8_t{0U},
-              .a = static_cast<std::uint16_t>(orc->cursor.value()),
+              .op = FastOpCode::Close,
+              .flags = is_rel ? vm_detail::kFastOpFlagCloseRelation : std::uint8_t{0U},
+              .a = static_cast<std::uint16_t>(cc->cursor.value()),
               .b = pending_steps,
-              .c = static_cast<std::uint16_t>(cdesc.record_field_count),
-              .d = cdesc.root_page.value(),
+              .c = 0U,
+              .d = 0U,
               .orig_pc = pc,
           });
           pending_steps = 0U;
@@ -1353,17 +1532,19 @@ void Vm::Impl::BuildFastOps() {
         }
         break;
       }
-      case InstructionKind::Close: {
-        const auto* cc = &InstructionGet<CloseCursorInstruction>(ins);
-        const ReadCursorDescriptor& cdesc = program_->cursor(cc->cursor);
+      case InstructionKind::NullRow: {
+        const auto* nr = &InstructionGet<NullRowInstruction>(ins);
+        const ReadCursorDescriptor& cdesc = program_->cursor(nr->cursor);
         if ((cdesc.storage == CursorStorageKind::RowIdTable ||
-             cdesc.storage == CursorStorageKind::Index) &&
-            cc->cursor.value() <= kMaxFastId) {
+             cdesc.storage == CursorStorageKind::Index ||
+             cdesc.storage == CursorStorageKind::EphemeralTable ||
+             cdesc.storage == CursorStorageKind::EphemeralIndex) &&
+            nr->cursor.value() <= kMaxFastId) {
           ++pending_steps;
           fast_ops_.ops.push_back(FastOp{
-              .op = FastOpCode::Close,
-              .flags = 0U,
-              .a = static_cast<std::uint16_t>(cc->cursor.value()),
+              .op = FastOpCode::NullRow,
+              .flags = nr->enabled ? std::uint8_t{1U} : std::uint8_t{0U},
+              .a = static_cast<std::uint16_t>(nr->cursor.value()),
               .b = pending_steps,
               .c = 0U,
               .d = 0U,
@@ -1576,6 +1757,8 @@ void Vm::Impl::BuildFastOps() {
       case FastOpCode::SeekIndex1:
       case FastOpCode::CheckIndexRange1:
       case FastOpCode::InsertRelation:
+      case FastOpCode::PopRelation:
+      case FastOpCode::RewindRelation:
       case FastOpCode::ContainsRelation:
       case FastOpCode::CheckRelationMembership:
       case FastOpCode::NextSorter:
@@ -1677,6 +1860,8 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::SeekIndex1:
         case FastOpCode::CheckIndexRange1:
         case FastOpCode::InsertRelation:
+        case FastOpCode::PopRelation:
+        case FastOpCode::RewindRelation:
         case FastOpCode::ContainsRelation:
         case FastOpCode::CheckRelationMembership:
         case FastOpCode::NextSorter:
@@ -1734,6 +1919,11 @@ void Vm::Impl::BuildFastOps() {
       switch (fop.op) {
         case FastOpCode::OpenRead:
         case FastOpCode::Close:
+        case FastOpCode::NullRow:
+        case FastOpCode::PopRelation:
+        case FastOpCode::SealRelation:
+        case FastOpCode::ResetRelation:
+        case FastOpCode::RewindRelation:
         case FastOpCode::CheckRelationMembership:
         case FastOpCode::Next:
         case FastOpCode::Previous:
@@ -1752,6 +1942,7 @@ void Vm::Impl::BuildFastOps() {
           barrier = true;
           break;
         case FastOpCode::InsertRelation:
+        case FastOpCode::DeleteRelation:
         case FastOpCode::ContainsRelation:
         case FastOpCode::ProbeRelationMembership:
           barrier = ((fop.flags & kFastOpFlagRelPure) == 0U);
@@ -1936,6 +2127,7 @@ void Vm::Impl::BuildFastOps() {
           }
           break;
         case FastOpCode::InsertRelation:
+        case FastOpCode::DeleteRelation:
         case FastOpCode::ContainsRelation:
           for (std::uint32_t i = 0U; i < fop.c; ++i) {
             const std::uint32_t r = static_cast<std::uint32_t>(fop.b) + i;
@@ -1977,8 +2169,21 @@ void Vm::Impl::BuildFastOps() {
             reg_info[fop.b].disqualified_borrow = 1U;
           }
           break;
+        case FastOpCode::PopRelation:
+          for (std::uint32_t i = 0U; i < fop.c; ++i) {
+            const std::uint32_t r = static_cast<std::uint32_t>(fop.b) + i;
+            note_fast_write(r, fpc);
+            if (r < nregs) {
+              reg_info[r].disqualified_borrow = 1U;
+            }
+          }
+          break;
         case FastOpCode::OpenRead:
         case FastOpCode::Close:
+        case FastOpCode::NullRow:
+        case FastOpCode::SealRelation:
+        case FastOpCode::ResetRelation:
+        case FastOpCode::RewindRelation:
         case FastOpCode::CheckRelationMembership:
         case FastOpCode::NextSorter:
         case FastOpCode::Previous:

@@ -286,6 +286,7 @@ Status RuntimeHashGroup::GrowTable() {
     next[slot] = b;
   }
   buckets_ = std::move(next);
+  last_text_slot_ = kEmptyBucket;
   return {};
 }
 
@@ -653,6 +654,7 @@ void RuntimeHashGroup::Close() noexcept {
   group_count_ = 0U;
   estimated_bytes_ = 0U;
   sorted_pos_ = 0U;
+  last_text_slot_ = kEmptyBucket;
   spill_has_row_ = false;
   current_group_overflowed_ = false;
 }
