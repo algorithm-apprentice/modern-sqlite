@@ -1271,24 +1271,31 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     };
   }
 
-  BindExpected<DecodedNameParts> parts = NameParts(source.name);
-  if (!parts.has_value()) {
-    return std::unexpected(std::move(parts.error()));
-  }
-  if (parts->empty() || parts->size() > 2U) {
-    return NoSuchTable(source.name.span);
-  }
+  std::optional<DecodedNameParts> decoded_parts;
   std::optional<std::uint16_t> explicit_db;
-  if (parts->size() == 2U) {
-    explicit_db = catalog_->FindSchemaDatabaseIndex((*parts)[0]);
-    if (!explicit_db.has_value()) {
+  std::string_view requested_name;
+  if (source.name.parts.size() == 1U && !IsQuotedToken(SpanText(source.name.parts.front())))
+      [[likely]] {
+    requested_name = SpanText(source.name.parts.front());
+  } else {
+    BindExpected<DecodedNameParts> parts = NameParts(source.name);
+    if (!parts.has_value()) {
+      return std::unexpected(std::move(parts.error()));
+    }
+    if (parts->empty() || parts->size() > 2U) {
       return NoSuchTable(source.name.span);
     }
+    decoded_parts.emplace(std::move(*parts));
+    if (decoded_parts->size() == 2U) {
+      explicit_db = catalog_->FindSchemaDatabaseIndex((*decoded_parts)[0]);
+      if (!explicit_db.has_value()) {
+        return NoSuchTable(source.name.span);
+      }
+    }
+    requested_name = decoded_parts->back();
   }
   const bool explicit_temp = explicit_db == kTempDatabaseIndex;
   const bool explicit_main = explicit_db == kMainDatabaseIndex;
-
-  const std::string_view requested_name = parts->back();
   const auto reject_unexpected_args = [&]() -> BindExpected<void> {
     if (source.is_table_function) {
       return std::unexpected(
@@ -1396,7 +1403,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     return NoSuchTable(source.name.span);
   }
 
-  if (parts->size() == 1U) {
+  if (!explicit_db.has_value()) {
     const RecursiveWorkingTableState* active_rec = ActiveRecursiveTable();
     if (active_rec != nullptr && active_rec->direct_from_allowed &&
         NamesEqual(requested_name, CteEntry(active_rec->cte).name)) {

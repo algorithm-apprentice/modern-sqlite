@@ -4751,5 +4751,32 @@ TEST(PhysicalPlan, SelectsAutomaticRangeIndexAndEphemeralSetCompound) {
             std::get<PhysicalCompoundNode>(ord_node->payload).strategy);
 }
 
+TEST(PhysicalPlan, BatchRequiredDiscoveryAndTermFlagsPreserveCoveringJoinAndViewContracts) {
+  const CatalogSnapshotPtr catalog = IndexedCatalog();
+
+  // Multi-table join with covering secondary index, BETWEEN, LIKE prefix, IN list, and ORDER BY.
+  const PhysicalPlan join_plan = OptimizeOrThrow(
+      "SELECT a.id, b.Category FROM Items a JOIN Items b ON b.Category = a.Category "
+      "WHERE a.Score BETWEEN 1 AND 10 AND b.Category IN ('x', 'y') ORDER BY a.Category DESC",
+      catalog);
+  ASSERT_TRUE(join_plan.valid());
+  const PhysicalQueryView root_view{join_plan};
+  ASSERT_TRUE(root_view.valid());
+  EXPECT_FALSE(root_view.nodes().empty());
+
+  const PhysicalQueryView bad_view{join_plan, BoundQueryId{99U}};
+  EXPECT_FALSE(bad_view.valid());
+
+  const PhysicalPlan like_plan = OptimizeOrThrow(
+      "SELECT Category FROM Items WHERE Category LIKE 'ab%' ORDER BY Category", catalog);
+  ASSERT_TRUE(like_plan.valid());
+  const bool has_covering_index =
+      std::ranges::any_of(like_plan.nodes(), [](const PhysicalNode& node) {
+        const auto* scan = std::get_if<PhysicalIndexScanNode>(&node.payload);
+        return scan != nullptr && scan->covering;
+      });
+  EXPECT_TRUE(has_covering_index);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

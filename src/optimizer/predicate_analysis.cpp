@@ -1187,33 +1187,94 @@ std::expected<void, OptimizerError> PrepareLoopTerms(const BoundQueryView& bound
     if (!IsValidExpressionId(bound, transparent)) {
       return std::unexpected(InvariantFailure("loop term has an invalid expression"));
     }
+    const auto analyze_operand = [&](BoundExpressionId operand, SourceMask& mask_out,
+                                     std::optional<LoopColumnReference>& col_out,
+                                     bool& is_col_out) -> std::expected<void, OptimizerError> {
+      const auto expressions = bound.expressions();
+      if (operand.value() < expressions.size()) {
+        const auto& payload = expressions[operand.value()].payload;
+        if (std::holds_alternative<BoundLiteralExpression>(payload) ||
+            std::holds_alternative<BoundLiteralTokenExpression>(payload) ||
+            std::holds_alternative<BoundParameterExpression>(payload) ||
+            std::holds_alternative<BoundCurrentTimeExpression>(payload)) {
+          mask_out = 0U;
+          col_out = std::nullopt;
+          is_col_out = false;
+          return {};
+        }
+        const auto* col_expr = std::get_if<BoundColumnExpression>(&payload);
+        if (col_expr == nullptr || col_expr->column.value() < bound.source_columns().size()) {
+          if (const auto identity =
+                  BoundSourceLeafIdentityOf(expressions[operand.value()], bound.source_columns());
+              identity.has_value()) {
+            is_col_out = true;
+            if (IsCapturedSource(bound, identity->source)) {
+              mask_out = 0U;
+              col_out = std::nullopt;
+              return {};
+            }
+            const auto source_pos = SourcePosition(core.table_sources, identity->source);
+            if (!source_pos.has_value()) {
+              return std::unexpected(
+                  InvariantFailure("expression has invalid source dependencies"));
+            }
+            mask_out = SourceBit(*source_pos);
+            std::optional<ColumnId> column;
+            if (identity->column.has_value()) {
+              const auto& declaration = core.table_sources[*source_pos];
+              const auto& bound_column = bound.source_columns()[identity->column->value()];
+              column = (declaration.kind == BoundSourceKind::SchemaTable ||
+                        declaration.kind == BoundSourceKind::Subquery ||
+                        declaration.kind == BoundSourceKind::RecursiveWorkingTable ||
+                        declaration.kind == BoundSourceKind::VirtualTable)
+                           ? std::optional{ColumnId{identity->column->value() -
+                                                    declaration.source_column_begin}}
+                           : bound_column.catalog_column;
+              if (!column.has_value()) {
+                col_out = std::nullopt;
+                return {};
+              }
+            }
+            col_out = LoopColumnReference{.source_position = *source_pos, .column = column};
+            return {};
+          }
+        }
+      }
+      auto mask = ExpressionSourceMask(bound, core.table_sources, operand);
+      if (!mask.has_value()) {
+        return std::unexpected(std::move(mask.error()));
+      }
+      mask_out = *mask;
+      const auto identity = LoopOperandIdentity(bound, operand);
+      is_col_out = identity.has_value();
+      col_out = identity.has_value() ? LoopColumnOf(bound, core, operand) : std::nullopt;
+      return {};
+    };
     term.comparison =
         std::get_if<BoundComparisonExpression>(&bound.expression(transparent).payload);
     if (term.comparison != nullptr) {
-      auto left = ExpressionSourceMask(bound, core.table_sources, term.comparison->left);
-      auto right = ExpressionSourceMask(bound, core.table_sources, term.comparison->right);
-      if (!left.has_value()) {
-        return std::unexpected(std::move(left.error()));
+      if (auto ok = analyze_operand(term.comparison->left, term.left_prerequisites,
+                                    term.left_column, term.left_is_column);
+          !ok.has_value()) {
+        return ok;
       }
-      if (!right.has_value()) {
-        return std::unexpected(std::move(right.error()));
+      if (auto ok = analyze_operand(term.comparison->right, term.right_prerequisites,
+                                    term.right_column, term.right_is_column);
+          !ok.has_value()) {
+        return ok;
       }
-      term.left_prerequisites = *left;
-      term.right_prerequisites = *right;
-      term.prerequisites = *left | *right;
-      term.left_column = LoopColumnOf(bound, core, term.comparison->left);
-      term.right_column = LoopColumnOf(bound, core, term.comparison->right);
-      term.left_is_column = LoopOperandIdentity(bound, term.comparison->left).has_value();
-      term.right_is_column = LoopOperandIdentity(bound, term.comparison->right).has_value();
+      term.prerequisites = term.left_prerequisites | term.right_prerequisites;
     } else if (const auto* between =
                    std::get_if<BoundBetweenExpression>(&bound.expression(transparent).payload);
                between != nullptr && !between->negated) {
-      auto operand = ExpressionSourceMask(bound, core.table_sources, between->operand);
+      SourceMask operand_mask = 0U;
+      if (auto ok = analyze_operand(between->operand, operand_mask, term.left_column,
+                                    term.left_is_column);
+          !ok.has_value()) {
+        return ok;
+      }
       auto low = ExpressionSourceMask(bound, core.table_sources, between->low);
       auto high = ExpressionSourceMask(bound, core.table_sources, between->high);
-      if (!operand.has_value()) {
-        return std::unexpected(std::move(operand.error()));
-      }
       if (!low.has_value()) {
         return std::unexpected(std::move(low.error()));
       }
@@ -1223,9 +1284,7 @@ std::expected<void, OptimizerError> PrepareLoopTerms(const BoundQueryView& bound
       term.between = between;
       term.left_prerequisites = *low;
       term.right_prerequisites = *high;
-      term.prerequisites = *operand | *low | *high;
-      term.left_column = LoopColumnOf(bound, core, between->operand);
-      term.left_is_column = LoopOperandIdentity(bound, between->operand).has_value();
+      term.prerequisites = operand_mask | *low | *high;
     } else {
       auto prerequisites = ExpressionSourceMask(bound, core.table_sources, term.predicate);
       if (!prerequisites.has_value()) {

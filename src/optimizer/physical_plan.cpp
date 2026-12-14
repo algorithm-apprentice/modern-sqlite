@@ -673,6 +673,8 @@ class PhysicalPlanBuilder final {
         UsesOrderedUnionAllRuntimeLimit(logical_plan.bound_select(),
                                         advanced_order->set_then_order);
 
+    const std::uint32_t ordered_prefix =
+        InputOrderedPrefix(logical_plan.bound_select(), aggregate_plans, joined_plans);
     std::size_t compound_index = 0;
     for (std::size_t logical_index = 0; logical_index < logical_plan.nodes().size();
          ++logical_index) {
@@ -731,8 +733,6 @@ class PhysicalPlanBuilder final {
         joined_access.emplace(std::move(*selected));
       }
       std::optional<PhysicalSortNode> ordered_node;
-      const auto ordered_prefix =
-          InputOrderedPrefix(logical_plan.bound_select(), aggregate_plans, joined_plans);
       if (const auto* order = std::get_if<LogicalOrderNode>(&logical.payload); order != nullptr) {
         auto selected = BuildPhysicalSortNode(*order, mapped[order->input.value()],
                                               logical_plan.bound_select(), ordered_prefix);

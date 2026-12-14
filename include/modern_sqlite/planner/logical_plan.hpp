@@ -266,18 +266,25 @@ class LogicalQueryView final {
   explicit LogicalQueryView(const LogicalPlan& owner, BoundQueryId query = BoundQueryId{0}) noexcept
       : owner_(owner.valid() ? &owner.bound_select() : nullptr),
         query_(owner_ != nullptr && query.value() < owner_->query_count() ? &owner.query_plan(query)
-                                                                          : nullptr) {}
+                                                                          : nullptr),
+        bound_query_(query_ != nullptr && owner_ != nullptr && owner_->valid() &&
+                             query_->query.value() < owner_->query_count()
+                         ? &owner_->query(query_->query)
+                         : nullptr) {}
 
   LogicalQueryView(const BoundSelect& owner, const LogicalQueryPlan& query) noexcept
-      : owner_(&owner), query_(&query) {}
+      : owner_(&owner),
+        query_(&query),
+        bound_query_(owner.valid() && query.query.value() < owner.query_count()
+                         ? &owner.query(query.query)
+                         : nullptr) {}
 
   [[nodiscard]] bool valid() const noexcept {
-    return owner_ != nullptr && query_ != nullptr && owner_->valid() &&
-           query_->query.value() < owner_->query_count();
+    return bound_query_ != nullptr && owner_ != nullptr && query_ != nullptr && owner_->valid();
   }
   [[nodiscard]] BoundQueryView bound_select() const noexcept {
     RequireValid();
-    return BoundQueryView{*owner_, query_->query};
+    return BoundQueryView{*owner_, bound_query_};
   }
   [[nodiscard]] std::span<const LogicalNode> nodes() const noexcept {
     RequireValid();
@@ -300,6 +307,7 @@ class LogicalQueryView final {
 
   const BoundSelect* owner_ = nullptr;
   const LogicalQueryPlan* query_ = nullptr;
+  const BoundQuery* bound_query_ = nullptr;
 };
 
 using BuildLogicalPlanResult = std::expected<LogicalPlan, LogicalPlanError>;

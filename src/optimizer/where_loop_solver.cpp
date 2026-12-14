@@ -4,6 +4,96 @@ namespace modern_sqlite::optimizer_detail {
 
 namespace {
 
+void DiscoverAllCatalogRequiredSourceValues(const BoundQueryView& bound_select,
+                                            const BoundSelectCore& select_core,
+                                            std::span<const ReadPredicateTerm> predicates,
+                                            std::span<RequiredSourceValues> out) {
+  const std::size_t source_count = select_core.table_sources.size();
+  const auto exprs = bound_select.expressions();
+  const auto src_cols = bound_select.source_columns();
+  const auto captures = CaptureLookup(bound_select);
+  auto visitor = [&](const BoundSourceLeafIdentity& identity, std::optional<BoundExpressionId>) {
+    for (std::size_t pos = 0U; pos < source_count; ++pos) {
+      if (select_core.table_sources[pos].id != identity.source) {
+        continue;
+      }
+      if (!select_core.table_sources[pos].table.has_value()) {
+        return true;
+      }
+      if (!identity.column.has_value()) {
+        out[pos].rowid = true;
+      } else {
+        const auto column = src_cols[identity.column->value()].catalog_column;
+        if (column.has_value() && column->value < out[pos].columns.size()) {
+          out[pos].columns.Set(column->value);
+        }
+      }
+      return true;
+    }
+    return true;
+  };
+  const auto mark = [&](BoundExpressionId expr) {
+    if (!binder_detail::VisitSourceLeaves(exprs, src_cols, expr, captures,
+                                          BoundSourceDependency::Value, visitor)) {
+      std::terminate();
+    }
+  };
+  for (const ReadPredicateTerm& term : predicates) {
+    mark(term.predicate);
+  }
+  const bool joined = source_count > 1U;
+  if (joined) {
+    for (const BoundTableSource& source : select_core.table_sources) {
+      for (const BoundVirtualArgument& arg : source.virtual_arguments) {
+        mark(arg.expression);
+      }
+      if (const std::optional<BoundExpressionId> on_expr = source.on; on_expr.has_value()) {
+        mark(*on_expr);
+      }
+    }
+    if (select_core.where.has_value()) {
+      mark(*select_core.where);
+    }
+  }
+  if (select_core.aggregate.has_value()) {
+    const BoundAggregateProgram& aggregate = *select_core.aggregate;
+    if (aggregate.group_by.empty()) {
+      for (const BoundAggregateInvocationId id : aggregate.invocations) {
+        const BoundAggregateInvocation& invocation =
+            bound_select.aggregate_invocations()[id.value()];
+        for (const BoundExpressionId argument : invocation.arguments) {
+          mark(argument);
+        }
+        if (invocation.filter.has_value()) {
+          mark(*invocation.filter);
+        }
+        if (bound_select.aggregate_functions()[invocation.function.value()].extremum ==
+            BoundAggregateExtremumKind::None) {
+          for (const BoundOrderingTerm& term : invocation.order_by) {
+            mark(term.expression);
+          }
+        }
+      }
+    } else {
+      for (const BoundExpressionId expression : aggregate.source_leaves) {
+        mark(expression);
+      }
+    }
+    for (const BoundExpressionId expression : aggregate.representative_leaves) {
+      mark(expression);
+    }
+  } else if (BoundQueryRequiresResultValues(bound_select.query(), exprs)) {
+    for (const BoundResultColumn& result : select_core.result_columns) {
+      mark(result.expression);
+    }
+  }
+  if (!select_core.aggregate.has_value() || joined) {
+    for (const BoundOrderingTerm& ordering : bound_select.order_by()) {
+      mark(ordering.expression);
+    }
+  }
+}
+
 template <typename OrderEvaluator, typename SortCost>
 [[nodiscard]] std::expected<void, OptimizerError> SolveWherePath(
     WhereLoopPlan& plan, const BoundQueryView& bound, const BoundSelectCore& core,
@@ -211,6 +301,23 @@ std::expected<WhereLoopPlan, OptimizerError> WhereLoopBuilder::Run() {
   if (auto prepared = PrepareLoopTerms(bound_, core_, joins, terms_); !prepared.has_value()) {
     return std::unexpected(std::move(prepared.error()));
   }
+  for (const ReadPredicateTerm& term : terms_) {
+    if (term.comparison != nullptr && (term.left_is_column || term.right_is_column)) {
+      has_comparison_terms_ = true;
+      if (term.left_is_column && term.right_is_column) {
+        has_both_col_comparisons_ = true;
+      }
+    }
+    if (term.between != nullptr && term.left_is_column) {
+      has_between_terms_ = true;
+    }
+    if (term.like_prefix.has_value()) {
+      has_like_prefix_terms_ = true;
+    }
+    if (term.in_list.has_value()) {
+      has_in_list_terms_ = true;
+    }
+  }
   const bool shortcut = core_.table_sources.size() == 1U && TryShortcut();
   if (error_.has_value()) {
     return std::unexpected(std::move(*error_));
@@ -222,7 +329,47 @@ std::expected<WhereLoopPlan, OptimizerError> WhereLoopBuilder::Run() {
     plan_.ordered_prefix = static_cast<std::uint8_t>(order_terms_.size());
     return std::move(plan_);
   }
-  plan_.loops.reserve(std::min<std::size_t>(core_.table_sources.size() * 3U + 1U, 24U));
+  const std::size_t source_count = core_.table_sources.size();
+  source_infos_.reserve(source_count);
+  std::size_t estimated_loops = 0U;
+  std::size_t indexed_catalog_sources = 0U;
+  for (std::size_t pos = 0U; pos < source_count; ++pos) {
+    source_infos_.push_back(ResolveTableSource(bound_, core_.table_sources[pos]));
+    const SourceInfo& si = source_infos_[pos];
+    estimated_loops += 2U;
+    if (si.table.has_value() && !core_.table_sources[pos].not_indexed) {
+      const std::size_t idx_cnt = bound_.catalog()->table_indexes(*si.table).size();
+      estimated_loops += idx_cnt * 2U;
+      if (idx_cnt != 0U) {
+        ++indexed_catalog_sources;
+      }
+    }
+  }
+  if (indexed_catalog_sources != 0U &&
+      (source_count > 1U ||
+       (source_infos_[0].table.has_value() &&
+        bound_.catalog()->table_indexes(*source_infos_[0].table).size() >= 2U))) {
+    base_required_.reserve(source_count);
+    for (std::size_t pos = 0U; pos < source_count; ++pos) {
+      const std::size_t col_cnt =
+          source_infos_[pos].table.has_value()
+              ? bound_.catalog()->table(*source_infos_[pos].table).columns.size()
+              : 0U;
+      base_required_.push_back(RequiredSourceValues{.columns = SmallBitset{col_cnt}});
+    }
+    DiscoverAllCatalogRequiredSourceValues(bound_, core_, terms_, base_required_);
+    has_base_required_ = true;
+  }
+  if (!order_terms_.empty()) {
+    order_expr_ids_.reserve(order_terms_.size());
+    order_columns_.reserve(order_terms_.size());
+    for (const BoundOrderingTerm& order_term : order_terms_) {
+      const BoundExpressionId expr_id = OrderExpression(order_term);
+      order_expr_ids_.push_back(expr_id.value());
+      order_columns_.push_back(LoopColumnOf(bound_, core_, expr_id));
+    }
+  }
+  plan_.loops.reserve(std::min<std::size_t>(estimated_loops, 32U));
   SourceMask prerequisites = 0;
   SourceMask prior = 0;
   bool first_past_right = false;
@@ -375,8 +522,7 @@ WherePathOrder WhereLoopBuilder::PathSatisfiesOrder(std::span<const std::size_t>
     }
     const auto* index_plan = std::get_if<IndexCandidatePlan>(&loop.payload);
     if (!IsOneRowLoop(loop)) {
-      const SourceInfo source =
-          ResolveTableSource(bound_, core_.table_sources[loop.source_position]);
+      const SourceInfo& source = source_infos_[loop.source_position];
       const CatalogIndex* index =
           index_plan != nullptr ? &bound_.catalog()->index(index_plan->node.index) : nullptr;
       if (loop.published.kind == PhysicalAccessKind::AutomaticIndex ||
@@ -423,12 +569,13 @@ WherePathOrder WhereLoopBuilder::PathSatisfiesOrder(std::span<const std::size_t>
           const auto& order = order_terms_[requested];
           if (is_expr_term) {
             const auto& schema_expr = std::get<SchemaExpression>(index->terms[position].target);
-            match = BoundExpressionMatchesIndexExpression(bound_, source.id, *source.table,
-                                                          schema_expr, OrderExpression(order)) &&
+            match = BoundExpressionMatchesIndexExpression(
+                        bound_, source.id, *source.table, schema_expr,
+                        BoundExpressionId{order_expr_ids_[requested]}) &&
                     CatalogNamesEqual(bound_.collations()[order.collation.value()].name,
                                       index->terms[position].collation_name);
           } else {
-            const auto needed = LoopColumnOf(bound_, core_, OrderExpression(order));
+            const auto& needed = order_columns_[requested];
             match = needed.has_value() && *needed == available;
             if (match && column != nullptr) {
               match = CatalogNamesEqual(bound_.collations()[order.collation.value()].name,

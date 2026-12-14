@@ -55,27 +55,6 @@ template <typename State>
 
 }  // namespace
 
-std::optional<BoundSourceLeafIdentity> BoundSourceLeafIdentityOf(
-    const BoundExpression& expression, std::span<const BoundSourceColumn> source_columns) noexcept {
-  if (const auto* column = std::get_if<BoundColumnExpression>(&expression.payload);
-      column != nullptr) {
-    if (column->column.value() >= source_columns.size()) {
-      std::terminate();
-    }
-    const BoundSourceColumn& source = source_columns[column->column.value()];
-    return BoundSourceLeafIdentity{
-        .source = source.source,
-        .column =
-            source.rowid_alias ? std::nullopt : std::optional<BoundSourceColumnId>{column->column},
-    };
-  }
-  if (const auto* rowid = std::get_if<BoundRowIdExpression>(&expression.payload);
-      rowid != nullptr) {
-    return BoundSourceLeafIdentity{.source = rowid->source};
-  }
-  return std::nullopt;
-}
-
 std::optional<std::int32_t> BoundExpressionIntegerLiteralValue(
     std::span<const BoundExpression> expressions, BoundExpressionId id) noexcept {
   bool negative = false;
@@ -485,8 +464,6 @@ BoundSelect::BoundSelect(BoundSelect&&) noexcept = default;
 BoundSelect& BoundSelect::operator=(BoundSelect&&) noexcept = default;
 
 BoundSelect::~BoundSelect() = default;
-
-bool BoundSelect::valid() const noexcept { return impl_ != nullptr; }
 
 Utf8View BoundSelect::source() const noexcept {
   return impl_ != nullptr ? impl_->syntax.source() : Utf8View{};

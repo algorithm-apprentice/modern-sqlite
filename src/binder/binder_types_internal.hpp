@@ -250,6 +250,7 @@ struct SourceState {
 };
 
 using SourceStateList = std::vector<SourceState>;
+using ResultDefinitionList = std::vector<ResultDefinition>;
 
 struct SourceBindingScope {
   SourceStateList states;
@@ -289,7 +290,7 @@ struct CoreBindingMetadata {
   SourceStateList source_states{};
   std::size_t source_column_begin = 0;
   std::size_t source_column_count = 0;
-  std::vector<ResultDefinition> result_definitions{};
+  ResultDefinitionList result_definitions{};
 };
 
 struct CompoundOrderMatch {
@@ -378,7 +379,7 @@ struct QueryBindingScope {
   NameScopeView names;
   SourceBindingScope source_scope;
   std::vector<BoundResultColumn> result_columns;
-  std::vector<binder_detail::ResultDefinition> result_definitions;
+  ResultDefinitionList result_definitions;
   std::optional<BoundExpressionId> where;
   AggregateOccurrencePhase aggregate_phase = AggregateOccurrencePhase::Result;
   bool is_aggregate = false;
@@ -806,7 +807,7 @@ struct BoundSelect::Impl final {
   BoundQuery root_query;
   compiler_detail::SmallVector<BoundQuery, 1U> nested_queries;
   std::vector<BoundResultColumn> result_columns;
-  std::vector<binder_detail::ResultDefinition> result_definitions;
+  binder_detail::ResultDefinitionList result_definitions;
   std::optional<BoundExpressionId> where;
 
   [[nodiscard]] binder_detail::BindExpected<void> ValidateNativeComparisonOperands(

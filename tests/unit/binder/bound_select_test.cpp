@@ -8665,5 +8665,55 @@ TEST(Binder, RejectsUnsupportedScopesAndConfiguredLimits) {
                   "hex literal too big: -0x10000000000000000");
 }
 
+TEST(Binder, FastPathLeafAndBinaryBindingPreservesCurrentTimePatternAndRewriteSemantics) {
+  const CatalogSnapshotPtr catalog = TestCatalog();
+
+  // Exercises unquoted 1-part/2-part identifier fast paths, boolean keywords,
+  // 2-leaf BinaryExpression fast path (including LIKE pattern function flag and CURRENT_TIMESTAMP),
+  // and CTE flattening non-determinism rejection on CURRENT_TIMESTAMP.
+  const BoundSelect direct = BindOrThrow(
+      "SELECT Items.id, true, false, Name LIKE 'a%', CURRENT_TIMESTAMP = 'x' "
+      "FROM Items WHERE Items.id = 1 AND Score > 0",
+      catalog);
+  ASSERT_TRUE(direct.valid());
+  const BoundQueryView view{direct};
+  ASSERT_TRUE(view.valid());
+  EXPECT_EQ(5U, view.result_columns().size());
+  const BoundExpression& like_expr = view.expression(view.result_columns()[3].expression);
+  EXPECT_TRUE(like_expr.properties.has_function_flag);
+  const auto* like_call = std::get_if<BoundScalarCallExpression>(&like_expr.payload);
+  ASSERT_NE(nullptr, like_call);
+  ASSERT_EQ(2U, like_call->arguments.size());
+  EXPECT_FALSE(view.expression(like_call->arguments[0]).properties.has_function_flag);
+  EXPECT_FALSE(view.expression(like_call->arguments[1]).properties.has_function_flag);
+
+  const BoundExpression& time_cmp = view.expression(view.result_columns()[4].expression);
+  EXPECT_TRUE(time_cmp.properties.has_function_flag);
+  const auto* cmp_payload = std::get_if<BoundComparisonExpression>(&time_cmp.payload);
+  ASSERT_NE(nullptr, cmp_payload);
+  EXPECT_TRUE(view.expression(cmp_payload->left).properties.has_function_flag);
+  EXPECT_FALSE(view.expression(cmp_payload->right).properties.has_function_flag);
+
+  // Out-of-range BoundQueryView is cleanly invalid.
+  const BoundQueryView invalid_view{direct, BoundQueryId{99U}};
+  EXPECT_FALSE(invalid_view.valid());
+
+  // Non-deterministic CURRENT_TIMESTAMP in a CTE projection must NOT be flattened into outer query.
+  BoundSelect nondet = BindOrThrow(
+      "WITH t AS (SELECT id, CURRENT_TIMESTAMP AS ts FROM Items) SELECT id, ts FROM t", catalog);
+  ASSERT_TRUE(nondet.RewriteSubqueries().has_value());
+  ASSERT_GE(nondet.query_count(), 2U);
+  EXPECT_FALSE(nondet.query(BoundQueryId{1U}).elided);
+
+  // Deterministic CTE projection is cleanly flattened and elided.
+  BoundSelect det = BindOrThrow(
+      "WITH t AS (SELECT id, Score FROM Items WHERE id = 1) "
+      "SELECT id, sum(Score), count(*) FROM t GROUP BY id HAVING count(*) > 0",
+      catalog);
+  ASSERT_TRUE(det.RewriteSubqueries().has_value());
+  ASSERT_GE(det.query_count(), 2U);
+  EXPECT_TRUE(det.query(BoundQueryId{1U}).elided);
+}
+
 }  // namespace
 }  // namespace modern_sqlite
