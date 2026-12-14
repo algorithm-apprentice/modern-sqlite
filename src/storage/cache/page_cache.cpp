@@ -451,20 +451,24 @@ void PageCache::SetCapacityPages(std::size_t capacity_pages) noexcept {
   if (desired_direct > direct_pages_.size()) {
     const std::size_t old_size = direct_pages_.size();
     try {
-      direct_pages_.resize(desired_direct, nullptr);
+      std::vector<Entry*> grown(desired_direct, nullptr);
+      std::ranges::copy(direct_pages_, grown.begin());
       for (const std::unique_ptr<Entry>& entry : entries_) {
         if (entry != nullptr && entry->active) {
           const std::uint32_t pg = entry->frame.page_number_.value();
-          if (pg >= old_size && pg < direct_pages_.size()) {
-            direct_pages_[pg] = entry.get();
+          if (pg >= old_size && pg < desired_direct) {
+            grown[pg] = entry.get();
           }
         }
       }
+      direct_pages_.swap(grown);
     } catch (const std::bad_alloc&) {
-      // Best-effort acceleration; shrink back if needed and keep hash lookup active.
-      direct_pages_.resize(old_size);
+      // Best-effort acceleration; keep existing direct_pages_ and hash lookup active.
+      EnforceCapacity();
+      return;
     } catch (const std::length_error&) {
-      direct_pages_.resize(old_size);
+      EnforceCapacity();
+      return;
     }
   }
   EnforceCapacity();
