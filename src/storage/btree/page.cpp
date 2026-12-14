@@ -701,6 +701,240 @@ bool BtreePageView::TrySearchRowid(std::int64_t rowid,
   return TrySearchRowidFast<false>(ctx, rowid, result);
 }
 
+bool BtreePageView::TryBuildTableLeafBounds(TableLeafRowidBounds& bounds_out) const noexcept {
+  if (type_ != BtreePageType::LeafTable || cell_count_ < 4U) {
+    return false;
+  }
+  const std::size_t usable_size = geometry_.usable_size().value();
+  const RowidCellDecodeParams dp{
+      .page_data = page_.data(),
+      .ptr_base = page_.data() + cell_pointer_array_offset_,
+      .cell_content_offset = cell_content_offset_,
+      .usable_size = usable_size,
+      .max_offset = usable_size - 4U,
+      .locking_page = geometry_.locking_page().value(),
+  };
+  std::int64_t k_first = 0;
+  std::int64_t k_last = 0;
+  if (!DecodeRowidCellKey<true>(dp, 0U, k_first) ||
+      !DecodeRowidCellKey<true>(dp, cell_count_ - 1U, k_last) || k_last < k_first) {
+    return false;
+  }
+  const std::uint64_t span =
+      static_cast<std::uint64_t>(k_last) - static_cast<std::uint64_t>(k_first);
+  bounds_out = TableLeafRowidBounds{
+      .k_first = k_first,
+      .k_last = k_last,
+      .dense = (span == static_cast<std::uint64_t>(cell_count_ - 1U)),
+  };
+  return true;
+}
+
+bool BtreePageView::TryPeekLeafRowidWithBounds(std::int64_t rowid, TableLeafRowidBounds bounds,
+                                               bool& found_out,
+                                               ByteView& local_payload_out) const noexcept {
+  if (type_ != BtreePageType::LeafTable || cell_count_ < 4U) {
+    return false;
+  }
+  if (rowid < bounds.k_first || rowid > bounds.k_last) {
+    found_out = false;
+    local_payload_out = {};
+    return true;
+  }
+  if (bounds.dense) [[likely]] {
+    const auto exact = static_cast<std::size_t>(static_cast<std::uint64_t>(rowid) -
+                                                static_cast<std::uint64_t>(bounds.k_first));
+    std::int64_t ekey = 0;
+    if (TryDecodeLeafLocalCell(exact, local_payload_out, &ekey) && ekey == rowid) [[likely]] {
+      found_out = true;
+      return true;
+    }
+    return false;
+  }
+  if (rowid == bounds.k_first) {
+    std::int64_t ekey = 0;
+    if (TryDecodeLeafLocalCell(0U, local_payload_out, &ekey) && ekey == rowid) {
+      found_out = true;
+      return true;
+    }
+    return false;
+  }
+  if (rowid == bounds.k_last) {
+    std::int64_t ekey = 0;
+    if (TryDecodeLeafLocalCell(cell_count_ - 1U, local_payload_out, &ekey) && ekey == rowid) {
+      found_out = true;
+      return true;
+    }
+    return false;
+  }
+  const std::size_t n = cell_count_;
+  const std::size_t usable_size = geometry_.usable_size().value();
+  const RowidCellDecodeParams dp{
+      .page_data = page_.data(),
+      .ptr_base = page_.data() + cell_pointer_array_offset_,
+      .cell_content_offset = cell_content_offset_,
+      .usable_size = usable_size,
+      .max_offset = usable_size - 4U,
+      .locking_page = geometry_.locking_page().value(),
+  };
+  const std::uint64_t span =
+      static_cast<std::uint64_t>(bounds.k_last) - static_cast<std::uint64_t>(bounds.k_first);
+  const std::uint64_t delta =
+      static_cast<std::uint64_t>(rowid) - static_cast<std::uint64_t>(bounds.k_first);
+  std::size_t approx = 1U;
+  if (span <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) [[likely]] {
+    const auto f_delta = static_cast<double>(static_cast<std::int64_t>(delta));
+    const auto f_span = static_cast<double>(static_cast<std::int64_t>(span));
+    const auto f_n = static_cast<double>(static_cast<std::int32_t>(n - 1U));
+    approx = static_cast<std::size_t>(static_cast<std::int32_t>((f_delta * f_n) / f_span));
+  } else {
+    approx = static_cast<std::size_t>((static_cast<double>(delta) * static_cast<double>(n - 1U)) /
+                                      static_cast<double>(span));
+  }
+  std::size_t probe = std::clamp<std::size_t>(approx, 1U, n - 2U);
+  std::int64_t key = 0;
+  if (!DecodeRowidCellKey<true>(dp, probe, key)) {
+    return false;
+  }
+  if (key == rowid) [[likely]] {
+    if (TryDecodeLeafLocalCell(probe, local_payload_out)) {
+      found_out = true;
+      return true;
+    }
+    return false;
+  }
+  std::size_t base = 1U;
+  std::size_t len = 0U;
+  if (key < rowid) {
+    if (probe + 1U >= n - 1U) {
+      found_out = false;
+      local_payload_out = {};
+      return true;
+    }
+    ++probe;
+    if (!DecodeRowidCellKey<true>(dp, probe, key)) {
+      return false;
+    }
+    if (key >= rowid) {
+      if (key == rowid) {
+        if (!TryDecodeLeafLocalCell(probe, local_payload_out)) {
+          return false;
+        }
+        found_out = true;
+        return true;
+      }
+      found_out = false;
+      local_payload_out = {};
+      return true;
+    }
+    base = probe + 1U;
+    len = (n - 1U) - base;
+  } else {
+    if (probe <= 1U) {
+      found_out = false;
+      local_payload_out = {};
+      return true;
+    }
+    --probe;
+    if (!DecodeRowidCellKey<true>(dp, probe, key)) {
+      return false;
+    }
+    if (key <= rowid) {
+      if (key == rowid) {
+        if (!TryDecodeLeafLocalCell(probe, local_payload_out)) {
+          return false;
+        }
+        found_out = true;
+        return true;
+      }
+      found_out = false;
+      local_payload_out = {};
+      return true;
+    }
+    base = 1U;
+    len = probe - 1U;
+  }
+  while (len > 0U) {
+    const std::size_t half = len >> 1U;
+    const std::size_t mid = base + half;
+    if (!DecodeRowidCellKey<true>(dp, mid, key)) {
+      return false;
+    }
+    if (key == rowid) {
+      if (!TryDecodeLeafLocalCell(mid, local_payload_out)) {
+        return false;
+      }
+      found_out = true;
+      return true;
+    }
+    const bool lt = key < rowid;
+    base = lt ? (mid + 1U) : base;
+    len = lt ? (len - half - 1U) : half;
+  }
+  found_out = false;
+  local_payload_out = {};
+  return true;
+}
+
+bool BtreePageView::TryBuildTableInteriorPivots(
+    std::span<std::int64_t, 15> pivots_out) const noexcept {
+  if (type_ != BtreePageType::InteriorTable || cell_count_ < 16U) {
+    return false;
+  }
+  const std::size_t usable_size = geometry_.usable_size().value();
+  const RowidCellDecodeParams dp{
+      .page_data = page_.data(),
+      .ptr_base = page_.data() + cell_pointer_array_offset_,
+      .cell_content_offset = cell_content_offset_,
+      .usable_size = usable_size,
+      .max_offset = usable_size - 5U,
+      .locking_page = geometry_.locking_page().value(),
+  };
+  for (std::size_t j = 0U; j < 15U; ++j) {
+    const std::size_t idx = ((j + 1U) * cell_count_) / 16U;
+    std::int64_t key = 0;
+    if (!DecodeRowidCellKey<false>(dp, idx, key)) {
+      return false;
+    }
+    if (j != 0U && key <= pivots_out[j - 1U]) {
+      return false;
+    }
+    pivots_out[j] = key;
+  }
+  return true;
+}
+
+bool BtreePageView::TrySearchInteriorRowidRange(std::int64_t rowid, InteriorRowidRange range,
+                                                std::size_t& insertion_index_out) const noexcept {
+  if (type_ != BtreePageType::InteriorTable || range.lo > range.hi || range.hi > cell_count_) {
+    return false;
+  }
+  const std::size_t usable_size = geometry_.usable_size().value();
+  const RowidCellDecodeParams dp{
+      .page_data = page_.data(),
+      .ptr_base = page_.data() + cell_pointer_array_offset_,
+      .cell_content_offset = cell_content_offset_,
+      .usable_size = usable_size,
+      .max_offset = usable_size - 5U,
+      .locking_page = geometry_.locking_page().value(),
+  };
+  std::size_t base = range.lo;
+  std::size_t len = range.hi - range.lo;
+  while (len > 0U) {
+    const std::size_t half = len >> 1U;
+    const std::size_t mid = base + half;
+    std::int64_t key = 0;
+    if (!DecodeRowidCellKey<false>(dp, mid, key)) {
+      return false;
+    }
+    const bool lt = key < rowid;
+    base = lt ? (mid + 1U) : base;
+    len = lt ? (len - half - 1U) : half;
+  }
+  insertion_index_out = base;
+  return true;
+}
+
 bool BtreePageView::TryDecodeLeafLocalCellSlow(std::size_t index, ByteView& local_payload_out,
                                                std::int64_t* rowid_out) const noexcept {
   if (!is_leaf() || index >= cell_count_) {

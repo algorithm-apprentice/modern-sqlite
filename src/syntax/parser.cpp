@@ -11,7 +11,7 @@ Parser::Parser(Utf8View source, ByteOffset base_offset, ParseOptions options,
       explain_mode_(explain_mode) {}
 ParseResult Parser::Parse() {
   const std::size_t estimated_expressions =
-      std::clamp<std::size_t>(source_.size_bytes() / 6U, 8U, 256U);
+      std::clamp<std::size_t>(source_.size_bytes() / 7U, 8U, 256U);
   expressions_.reserve(estimated_expressions);
   expression_depths_.reserve(estimated_expressions);
   StatementResult statement = ParseStatement();
@@ -171,35 +171,20 @@ Token Parser::Contextualize(Token token) const noexcept {
 }
 Token Parser::ReadSignificant() noexcept {
   Token token = ReadRawSignificant(lexer_);
-  token = Contextualize(token);
+  if (token.kind == TokenKind::Window || token.kind == TokenKind::Over ||
+      token.kind == TokenKind::Filter) [[unlikely]] {
+    token = Contextualize(token);
+  }
   last_read_kind_ = token.kind;
   return token;
 }
-Token Parser::Peek(std::size_t index) noexcept {
+Token Parser::FillLookahead(std::size_t index) noexcept {
   assert(index < lookahead_.size());
   while (lookahead_count_ <= index) {
     lookahead_[lookahead_count_] = ReadSignificant();
     ++lookahead_count_;
   }
   return lookahead_[index];
-}
-Token Parser::Consume() noexcept {
-  const Token token = Peek();
-  for (std::size_t index = 1; index < lookahead_count_; ++index) {
-    lookahead_[index - 1U] = lookahead_[index];
-  }
-  --lookahead_count_;
-  if (token.kind != TokenKind::EndOfInput) {
-    last_consumed_end_ = ByteOffset{std::max(last_consumed_end_.value(), token.span.end().value())};
-  }
-  return token;
-}
-bool Parser::ConsumeIf(TokenKind kind) noexcept {
-  if (Peek().kind != kind) {
-    return false;
-  }
-  static_cast<void>(Consume());
-  return true;
 }
 TokenResult Parser::Expect(TokenKind kind, ParseExpectation expectation) {
   const Token token = Peek();

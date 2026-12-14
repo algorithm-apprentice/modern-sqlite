@@ -49,7 +49,7 @@ BindExpected<void> StatementBinder::BindSource(const SelectCore& select,
     source_scope_.column_count = 0;
     return {};
   }
-  constexpr std::size_t kInlineFromCap = 64U;
+  constexpr std::size_t kInlineFromCap = 8U;
   std::array<std::optional<BoundQueryId>, kInlineFromCap> inline_bound_subqueries{};
   std::vector<std::optional<BoundQueryId>> overflow_bound_subqueries;
   std::span<std::optional<BoundQueryId>> bound_subqueries;
@@ -179,7 +179,7 @@ bool StatementBinder::JoinedValueMatches(BoundSourceColumnId column,
     BoundExpressionId expression;
     std::size_t next_argument = 0;
   };
-  compiler_detail::ContinuationStack<Frame> pending;
+  compiler_detail::ContinuationStack<Frame, 8U> pending;
   Frame current{.expression = value};
   while (true) {
     const auto& payload = impl_->expressions[current.expression.value()].payload;
@@ -545,12 +545,35 @@ std::size_t StatementBinder::ExpressionSyntaxHeight(ExpressionId id) const {
   if (!syntax_normalization_.empty()) {
     return syntax_normalization_[id.value].construction_height;
   }
+  const auto leaf_height = [this](ExpressionId expr_id) noexcept -> std::size_t {
+    const auto& payload = tree_.expression(expr_id).payload;
+    if (std::holds_alternative<LiteralExpression>(payload) ||
+        std::holds_alternative<VariableExpression>(payload) ||
+        std::holds_alternative<WildcardExpression>(payload)) {
+      return 1U;
+    }
+    if (const auto* ident = std::get_if<IdentifierExpression>(&payload); ident != nullptr) {
+      return ident->name.parts.size();
+    }
+    return 0U;
+  };
+  if (const std::size_t h = leaf_height(id); h != 0U) {
+    return h;
+  }
+  if (const auto* bin = std::get_if<BinaryExpression>(&tree_.expression(id).payload);
+      bin != nullptr && !bin->escape.has_value()) {
+    const std::size_t lh = leaf_height(bin->left);
+    const std::size_t rh = leaf_height(bin->right);
+    if (lh != 0U && rh != 0U) {
+      return std::min(std::max(lh, rh) + 1U, kMaximumExpressionConstructionDepth + 1U);
+    }
+  }
   struct Frame {
     ExpressionId expression;
     std::size_t next_child = 0;
     std::size_t maximum_child = 0;
   };
-  compiler_detail::ContinuationStack<Frame> pending;
+  compiler_detail::ContinuationStack<Frame, 8U> pending;
   Frame current{.expression = id};
   while (true) {
     std::size_t height = 0;
@@ -1824,6 +1847,10 @@ BindExpected<void> StatementBinder::BindResults(const SelectCore& select,
                                                 const PreparedSelectCore& prepared) {
   if (prepared.is_parenthesized_join) {
     return BindParenthesizedJoinResults(select, prepared);
+  }
+  if (prepared.column_count <= impl_->result_columns.max_size() - impl_->result_columns.size()) {
+    impl_->result_columns.reserve(impl_->result_columns.size() + prepared.column_count);
+    impl_->result_definitions.reserve(impl_->result_definitions.size() + prepared.column_count);
   }
   std::size_t wildcard_index = 0;
   for (std::size_t index = 0; index < select.result_columns.size(); ++index) {

@@ -249,7 +249,7 @@ template <BindingPurpose purpose>
 BindExpected<StatementBinder::BindingOutput<purpose>> StatementBinder::BindExpressionLoop(
     ExpressionId id, BindScope scope) {
   assert(scope.purpose == purpose);
-  compiler_detail::ContinuationStack<BindingFrame> pending;
+  compiler_detail::ContinuationStack<BindingFrame, 8U> pending;
   BindingFrame current{.syntax = id, .scope = scope};
   std::optional<BindingCompletion> child_result;
   while (true) {

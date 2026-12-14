@@ -981,33 +981,12 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     bulk_head = new_head;
   }
 
-  void SortBulk() noexcept {
-    const bool radix_eligible = bulk_record_count >= 64U && bulk_all_exact_key0 &&
-                                (descriptor.key_field_count == 1U ||
-                                 (descriptor.key_field_count == 2U && bulk_all_exact_key1));
-    if (radix_eligible) {
-      if (descriptor.key_field_count == 2U && !bulk_key1_nondecreasing) {
-        const std::uint64_t diff1 = bulk_key1_or ^ bulk_key1_and;
-        for (unsigned shift = 0U; shift < 64U; shift += 8U) {
-          if (((diff1 >> shift) & 0xffU) != 0U) {
-            RadixPassBulk(BulkHeaderField::Key1Prefix, shift);
-          }
-        }
-      }
-      const std::uint64_t diff0 = bulk_key0_or ^ bulk_key0_and;
-      for (unsigned shift = 0U; shift < 64U; shift += 8U) {
-        if (((diff0 >> shift) & 0xffU) != 0U) {
-          RadixPassBulk(BulkHeaderField::Key0Prefix, shift);
-        }
-      }
-      bulk_tail = kNoBulkOffset;
-      return;
-    }
+  [[nodiscard]] std::uint64_t MergeSortBulkList(std::uint64_t list_head) noexcept {
     std::array<std::uint64_t, kMergeRunCount> sort_runs{};
     sort_runs.fill(kNoBulkOffset);
-    while (bulk_head != kNoBulkOffset) {
-      std::uint64_t run = bulk_head;
-      bulk_head = BulkNext(run);
+    while (list_head != kNoBulkOffset) {
+      std::uint64_t run = list_head;
+      list_head = BulkNext(run);
       SetBulkNext(run, kNoBulkOffset);
 
       std::size_t level = 0;
@@ -1030,7 +1009,177 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
       sorted = sorted == kNoBulkOffset ? run : MergeBulkRuns(run, sorted);
       run = kNoBulkOffset;
     }
-    bulk_head = sorted;
+    return sorted;
+  }
+
+  [[nodiscard]] bool TryContiguousRadixSortBulk(std::uint64_t diff0) noexcept {
+    const std::size_t n = bulk_record_count;
+    if (n < 256U || diff0 == 0U ||
+        n > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) ||
+        n > std::numeric_limits<std::size_t>::max() / (2U * sizeof(std::uint64_t) * 2U)) {
+      return false;
+    }
+    struct BulkRadixItem {
+      std::uint64_t key;
+      std::uint64_t offset;
+    };
+    const std::size_t alloc_bytes = n * 2U * sizeof(BulkRadixItem);
+    // Only use optional scratch when free headroom exists so sorting never force-spills sibling
+    // temporary structures or poisons statement storage inside noexcept SortBulk().
+    if (statement_state == nullptr ||
+        temporary_storage_detail::StatementStorageAccess::Failed(*statement_state)) {
+      return false;
+    }
+    const std::size_t retained =
+        temporary_storage_detail::SorterStorageAccess::Retained(*statement_state);
+    const std::size_t budget =
+        temporary_storage_detail::SorterStorageAccess::Budget(*statement_state);
+    if (retained > budget || alloc_bytes > budget - retained) {
+      return false;
+    }
+    const auto reserved = Account().ReserveExcludingSelf(ByteCount{alloc_bytes});
+    if (!reserved.has_value()) {
+      return false;
+    }
+    try {
+      // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+      auto raw = std::make_unique_for_overwrite<BulkRadixItem[]>(n * 2U);
+      BulkRadixItem* src = raw.get();
+      BulkRadixItem* dst = raw.get() + n;
+      std::array<std::array<std::uint32_t, 256>, 8> hist{};
+      std::array<unsigned, 8> shifts{};
+      std::size_t pass_count = 0U;
+      for (unsigned shift = 0U; shift < 64U; shift += 8U) {
+        if (((diff0 >> shift) & 0xffU) != 0U) {
+          shifts[pass_count++] = shift;
+        }
+      }
+      std::byte* const base = bulk_memory.mutable_view().data();
+      std::uint64_t cur = bulk_head;
+      std::size_t idx = 0U;
+      while (cur != kNoBulkOffset) {
+        std::uint64_t next = kNoBulkOffset;
+        std::uint64_t key = 0U;
+        std::memcpy(&next, base + static_cast<std::size_t>(cur), sizeof(std::uint64_t));
+        std::memcpy(&key, base + static_cast<std::size_t>(cur) + 24U, sizeof(std::uint64_t));
+        src[idx] = BulkRadixItem{.key = key, .offset = cur};
+        for (std::size_t p = 0U; p < pass_count; ++p) {
+          ++hist[p][static_cast<std::size_t>((key >> shifts[p]) & 0xffU)];
+        }
+        ++idx;
+        cur = next;
+      }
+      for (std::size_t p = 0U; p < pass_count; ++p) {
+        std::uint32_t sum = 0U;
+        auto& h = hist[p];
+        for (std::size_t b = 0U; b < 256U; ++b) {
+          const std::uint32_t c = h[b];
+          h[b] = sum;
+          sum += c;
+        }
+        const unsigned shift = shifts[p];
+        for (std::size_t i = 0U; i < idx; ++i) {
+          const BulkRadixItem item = src[i];
+          const auto bucket = static_cast<std::size_t>((item.key >> shift) & 0xffU);
+          dst[h[bucket]++] = item;
+        }
+        std::swap(src, dst);
+      }
+      if (idx == 0U) {
+        bulk_head = kNoBulkOffset;
+      } else {
+        bulk_head = src[0].offset;
+        for (std::size_t i = 0U; i + 1U < idx; ++i) {
+          std::memcpy(base + static_cast<std::size_t>(src[i].offset), &src[i + 1U].offset,
+                      sizeof(std::uint64_t));
+        }
+        std::memcpy(base + static_cast<std::size_t>(src[idx - 1U].offset), &kNoBulkOffset,
+                    sizeof(std::uint64_t));
+      }
+      bulk_tail = kNoBulkOffset;
+      raw.reset();
+      [[maybe_unused]] const auto rel = Account().Release(ByteCount{alloc_bytes});
+      return true;
+    } catch (...) {
+      [[maybe_unused]] const auto rel = Account().Release(ByteCount{alloc_bytes});
+      return false;
+    }
+  }
+
+  void SortBulk() noexcept {
+    const std::uint64_t diff0 = bulk_key0_or ^ bulk_key0_and;
+    const bool radix_eligible = bulk_record_count >= 64U && bulk_all_exact_key0 &&
+                                (descriptor.key_field_count == 1U ||
+                                 (descriptor.key_field_count == 2U && bulk_all_exact_key1));
+    if (radix_eligible) {
+      if (descriptor.key_field_count == 2U && !bulk_key1_nondecreasing) {
+        const std::uint64_t diff1 = bulk_key1_or ^ bulk_key1_and;
+        for (unsigned shift = 0U; shift < 64U; shift += 8U) {
+          if (((diff1 >> shift) & 0xffU) != 0U) {
+            RadixPassBulk(BulkHeaderField::Key1Prefix, shift);
+          }
+        }
+      }
+      if (TryContiguousRadixSortBulk(diff0)) {
+        return;
+      }
+      for (unsigned shift = 0U; shift < 64U; shift += 8U) {
+        if (((diff0 >> shift) & 0xffU) != 0U) {
+          RadixPassBulk(BulkHeaderField::Key0Prefix, shift);
+        }
+      }
+      bulk_tail = kNoBulkOffset;
+      return;
+    }
+    if (bulk_record_count >= 256U && diff0 != 0U && TryContiguousRadixSortBulk(diff0)) {
+      std::byte* const base = bulk_memory.mutable_view().data();
+      std::uint64_t new_head = kNoBulkOffset;
+      std::uint64_t new_tail = kNoBulkOffset;
+      std::uint64_t cur = bulk_head;
+      while (cur != kNoBulkOffset) {
+        std::uint64_t k0 = 0U;
+        std::memcpy(&k0, base + static_cast<std::size_t>(cur) + 24U, sizeof(std::uint64_t));
+        std::uint64_t group_head = cur;
+        std::uint64_t group_tail = cur;
+        std::size_t group_len = 1U;
+        std::uint64_t next = kNoBulkOffset;
+        std::memcpy(&next, base + static_cast<std::size_t>(cur), sizeof(std::uint64_t));
+        while (next != kNoBulkOffset) {
+          std::uint64_t nk0 = 0U;
+          std::memcpy(&nk0, base + static_cast<std::size_t>(next) + 24U, sizeof(std::uint64_t));
+          if (nk0 != k0) {
+            break;
+          }
+          group_tail = next;
+          ++group_len;
+          std::memcpy(&next, base + static_cast<std::size_t>(next), sizeof(std::uint64_t));
+        }
+        std::memcpy(base + static_cast<std::size_t>(group_tail), &kNoBulkOffset,
+                    sizeof(std::uint64_t));
+        if (group_len >= 2U) {
+          group_head = MergeSortBulkList(group_head);
+          group_tail = group_head;
+          std::uint64_t p = kNoBulkOffset;
+          std::memcpy(&p, base + static_cast<std::size_t>(group_tail), sizeof(std::uint64_t));
+          while (p != kNoBulkOffset) {
+            group_tail = p;
+            std::memcpy(&p, base + static_cast<std::size_t>(group_tail), sizeof(std::uint64_t));
+          }
+        }
+        if (new_head == kNoBulkOffset) {
+          new_head = group_head;
+        } else {
+          std::memcpy(base + static_cast<std::size_t>(new_tail), &group_head,
+                      sizeof(std::uint64_t));
+        }
+        new_tail = group_tail;
+        cur = next;
+      }
+      bulk_head = new_head;
+      bulk_tail = kNoBulkOffset;
+      return;
+    }
+    bulk_head = MergeSortBulkList(bulk_head);
     bulk_tail = kNoBulkOffset;
   }
 

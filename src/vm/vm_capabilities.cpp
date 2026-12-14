@@ -870,15 +870,25 @@ void Vm::Impl::InvalidateRelationBorrower(RelationId id) noexcept {
   }
 }
 void Vm::Impl::InitPeekSingleRowEligibility() {
-  if (program_->transaction_access() != ProgramTransactionAccess::Write || cursors_.size() != 1U ||
-      write_cursors_.empty()) {
+  if (cursors_.empty()) {
     return;
   }
-  const ReadCursorDescriptor& desc = program_->cursor(CursorId{0U});
-  if (desc.database_index != 0U || desc.storage != CursorStorageKind::RowIdTable) {
+  const bool is_write =
+      program_->transaction_access() == ProgramTransactionAccess::Write || !write_cursors_.empty();
+  if (is_write && (cursors_.size() != 1U || write_cursors_.empty())) {
     return;
   }
-  cursors_[0].peek_single_row_eligible = true;
+  bool any_candidate = false;
+  for (std::size_t i = 0U; i < cursors_.size(); ++i) {
+    const ReadCursorDescriptor& desc = program_->cursor(CursorId{static_cast<std::uint32_t>(i)});
+    if (desc.database_index == 0U && desc.storage == CursorStorageKind::RowIdTable) {
+      cursors_[i].peek_single_row_eligible = true;
+      any_candidate = true;
+    }
+  }
+  if (!any_candidate) {
+    return;
+  }
   for (const Instruction& ins : program_->instructions()) {
     std::visit(
         [&](const auto& op) {
@@ -886,10 +896,17 @@ void Vm::Impl::InitPeekSingleRowEligibility() {
           if constexpr (std::is_same_v<Op, OpenReadCursorInstruction> ||
                         std::is_same_v<Op, CloseCursorInstruction> ||
                         std::is_same_v<Op, ReadRowIdInstruction> ||
-                        std::is_same_v<Op, ReadFieldInstruction>) {
+                        std::is_same_v<Op, ReadFieldInstruction> ||
+                        std::is_same_v<Op, CallColumnScalarInstruction> ||
+                        std::is_same_v<Op, NullRowInstruction>) {
             // Eligible for unpinned single-row peek.
           } else if constexpr (std::is_same_v<Op, SeekRowIdInstruction>) {
             if (op.mode != RowIdSeekMode::Equal && op.cursor.value() < cursors_.size()) {
+              cursors_[op.cursor.value()].peek_single_row_eligible = false;
+            }
+          } else if constexpr (std::is_same_v<Op, SeekTableRowIdInstruction>) {
+            if ((is_write || op.without_rowid_pk_count != 0U) &&
+                op.cursor.value() < cursors_.size()) {
               cursors_[op.cursor.value()].peek_single_row_eligible = false;
             }
           } else if constexpr (requires { op.cursor; }) {
@@ -902,6 +919,76 @@ void Vm::Impl::InitPeekSingleRowEligibility() {
         },
         ins);
   }
+}
+
+Result<bool> Vm::Impl::TryOpenPeekSingleRowCursor(CursorId cursor_id) {
+  RuntimeCursor& rt = Cursor(cursor_id);
+  if (!rt.peek_single_row_eligible || (writer_ == nullptr && database_ == nullptr)) {
+    return false;
+  }
+  const ReadCursorDescriptor& desc = program_->cursor(cursor_id);
+  if (writer_ == nullptr && (pager_ == nullptr || pager_->TryPeekCachedFrame(PageNumber(
+                                                      desc.root_page.value())) == nullptr)) {
+    return false;
+  }
+  rt.row_state = RuntimeCursor::RowState::Ordinary;
+  rt.row_bytes = {};
+  rt.column_cache_status = 0;
+  rt.fast_row_counter = 0;
+  rt.has_fast_local_row = false;
+  rt.has_fast_rowid = false;
+  rt.fast_columns_ready = false;
+  rt.has_deferred_peek_rowid = false;
+  if (rt.column_cache.bytes) {
+    rt.column_cache.bytes.reset();
+  }
+  if (rt.columns.prepared_field_count() != desc.record_field_count) {
+    auto prepared = rt.columns.Prepare(desc.record_field_count);
+    if (!prepared.has_value()) {
+      return std::unexpected(std::move(prepared.error()));
+    }
+  }
+  if (!rt.peek_single_row_active) {
+    rt.peek_single_row_active = true;
+    ++peek_single_row_active_count_;
+  }
+  rt.peek_single_row_rowid.reset();
+  return true;
+}
+
+bool Vm::Impl::TryPeekSingleRowLookup(CursorId cursor_id, std::int64_t key_int, bool& found_out) {
+  RuntimeCursor& rt = Cursor(cursor_id);
+  const PageNumber root_page(program_->cursor(cursor_id).root_page.value());
+  ByteView local_payload{};
+  if (writer_ != nullptr) {
+    const std::optional<TableLeafHint> leaf_hint = TryMatchTableLeafHint(root_page, key_int);
+    TableLeafHint new_hint{};
+    if (!writer_->TryPeekTableRowFast(root_page, key_int, leaf_hint, found_out, local_payload,
+                                      &new_hint)) {
+      return false;
+    }
+    rt.ClearRecordCache();
+    if (!found_out) {
+      rt.peek_single_row_rowid.reset();
+    } else {
+      rt.peek_single_row_rowid = key_int;
+      PrimeFastLocalRow(rt, local_payload, key_int);
+      RecordTableLeafHint(root_page, new_hint, key_int);
+    }
+    return true;
+  }
+  if (database_ == nullptr ||
+      !database_->TryPeekTableRowFast(root_page, key_int, found_out, local_payload)) {
+    return false;
+  }
+  rt.ClearRecordCache();
+  if (!found_out) {
+    rt.peek_single_row_rowid.reset();
+  } else {
+    rt.peek_single_row_rowid = key_int;
+    PrimeFastLocalRow(rt, local_payload, key_int);
+  }
+  return true;
 }
 
 Result<TableBtreeWriter*> Vm::Impl::RequireTableWriter(WriteCursorId cursor_id) {
@@ -977,8 +1064,7 @@ Status Vm::Impl::MaterializePeekSingleRowCursor(CursorId cursor_id,
   if (!rt.peek_single_row_active) {
     return {};
   }
-  rt.peek_single_row_active = false;
-  rt.peek_single_row_rowid.reset();
+  DeactivatePeekSingleRowCursor(rt);
   auto opened = Execute(0U, OpenReadCursorInstruction{.cursor = cursor_id});
   if (!opened.has_value()) {
     return std::unexpected(std::move(opened.error()));
@@ -1297,8 +1383,7 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
       continue;
     }
     cursor.ClearRecordCache();
-    cursor.peek_single_row_active = false;
-    cursor.peek_single_row_rowid.reset();
+    DeactivatePeekSingleRowCursor(cursor);
     cursor.column_cache.bytes.reset();
     cursor.ReleaseStorageToReusePool();
   }

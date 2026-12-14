@@ -216,6 +216,17 @@ struct IndexTextPivotBuildResult {
   std::array<std::int64_t, 15> pivots{};
 };
 
+struct TableLeafRowidBounds {
+  std::int64_t k_first = 0;
+  std::int64_t k_last = 0;
+  bool dense = false;
+};
+
+struct InteriorRowidRange {
+  std::size_t lo = 0;
+  std::size_t hi = 0;
+};
+
 struct BtreeCellSpan {
   ByteCount offset;
   ByteCount encoded_size;
@@ -397,6 +408,9 @@ class BtreePageView final {
       std::span<std::int64_t, 15> pivots_out) const noexcept;
   [[nodiscard]] bool TrySearchIndexTwoInt64(IndexTwoInt64ProbeOptions options,
                                             BtreePageSearchResult& result) const noexcept;
+  [[nodiscard]] bool TrySearchIndexTwoInt64Range(IndexTwoInt64ProbeOptions options,
+                                                 std::uint32_t lo, std::uint32_t hi,
+                                                 BtreePageSearchResult& result) const noexcept;
   [[nodiscard]] bool TrySearchIndexTextBinary(IndexTextProbeOptions options,
                                               BtreePageSearchResult& result) const noexcept;
   [[nodiscard]] bool TrySearchIndexTextBinaryRange(IndexTextProbeOptions options, std::uint32_t lo,
@@ -409,6 +423,14 @@ class BtreePageView final {
   [[nodiscard]] Result<BtreePageSearchResult> SearchRowid(std::int64_t rowid) const;
   [[nodiscard]] bool TrySearchRowid(std::int64_t rowid,
                                     BtreePageSearchResult& result) const noexcept;
+  [[nodiscard]] bool TryBuildTableLeafBounds(TableLeafRowidBounds& bounds_out) const noexcept;
+  [[nodiscard]] bool TryPeekLeafRowidWithBounds(std::int64_t rowid, TableLeafRowidBounds bounds,
+                                                bool& found_out,
+                                                ByteView& local_payload_out) const noexcept;
+  [[nodiscard]] bool TryBuildTableInteriorPivots(
+      std::span<std::int64_t, 15> pivots_out) const noexcept;
+  [[nodiscard]] bool TrySearchInteriorRowidRange(std::int64_t rowid, InteriorRowidRange range,
+                                                 std::size_t& insertion_index_out) const noexcept;
   [[nodiscard]] Result<BtreePageFreeSpace> AnalyzeFreeSpace() const;
   [[nodiscard]] constexpr std::uint16_t first_freeblock() const noexcept {
     return first_freeblock_;

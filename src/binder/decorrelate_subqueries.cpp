@@ -200,7 +200,7 @@ struct SubqueryDecorrelator final {
       std::size_t depth = 0U;
       std::size_t next_child = 0U;
     };
-    compiler_detail::ContinuationStack<Frame> pending;
+    compiler_detail::ContinuationStack<Frame, 8U> pending;
     Frame current{.id = root, .depth = 0U};
     while (true) {
       if (current.depth > max_depth || current.id.value() >= impl->expressions.size()) {
@@ -340,7 +340,7 @@ struct SubqueryDecorrelator final {
       BoundExpressionId id;
       std::size_t next_child = 0U;
     };
-    compiler_detail::ContinuationStack<Frame> pending;
+    compiler_detail::ContinuationStack<Frame, 8U> pending;
     Frame current{.id = root};
     while (true) {
       if (current.id.value() >= impl->expressions.size()) {
@@ -465,7 +465,7 @@ struct SubqueryDecorrelator final {
       BoundExpressionId id;
       std::size_t next_child = 0U;
     };
-    compiler_detail::ContinuationStack<Frame> pending;
+    compiler_detail::ContinuationStack<Frame, 8U> pending;
     Frame current{.id = root};
     while (true) {
       if (current.id.value() >= impl->expressions.size()) {

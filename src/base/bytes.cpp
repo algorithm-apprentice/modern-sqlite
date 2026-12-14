@@ -39,33 +39,6 @@ ByteBuffer ByteBuffer::CopyOf(ByteView value) {
 
 ByteBuffer ByteBuffer::Clone() const { return CopyOf(view()); }
 
-std::size_t ByteBuffer::byte_size() const noexcept {
-  if (storage_ == nullptr) {
-    return 0U;
-  }
-  std::size_t count = 0U;
-  std::memcpy(&count, storage_.get(), sizeof(count));
-  return count;
-}
-
-ByteCount ByteBuffer::size() const noexcept { return ByteCount{byte_size()}; }
-
-ByteCount ByteBuffer::capacity() const noexcept { return ByteCount{byte_size()}; }
-
-ByteView ByteBuffer::view() const noexcept {
-  if (storage_ == nullptr) {
-    return {};
-  }
-  return ByteView{storage_.get() + kHeaderBytes, byte_size()};
-}
-
-MutableByteView ByteBuffer::mutable_view() noexcept {
-  if (storage_ == nullptr) {
-    return {};
-  }
-  return MutableByteView{storage_.get() + kHeaderBytes, byte_size()};
-}
-
 SharedByteBuffer SharedByteBuffer::FromBuffer(ByteBuffer buffer) {
   auto block = std::make_unique<ControlBlock>(std::move(buffer));
   return SharedByteBuffer{std::unique_ptr<ControlBlock, Deleter>{block.release()}};

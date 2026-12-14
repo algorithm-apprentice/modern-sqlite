@@ -207,8 +207,26 @@ struct CompiledLikePattern {
   Kind kind = Kind::Uncompiled;
 
   [[nodiscard]] bool MatchesCacheKey(std::string_view raw) const noexcept {
-    return kind != Kind::Uncompiled && raw_len <= raw_pat.size() && raw.size() == raw_len &&
-           (raw_len == 0U || std::memcmp(raw.data(), raw_pat.data(), raw_len) == 0);
+    if (kind == Kind::Uncompiled || raw_len > raw_pat.size() || raw.size() != raw_len) {
+      return false;
+    }
+    if (raw_len == 0U) {
+      return true;
+    }
+    if (raw_len <= 16U) [[likely]] {
+      const char* const p = raw.data();
+      const char* const q = raw_pat.data();
+      if (p[0] != q[0] || p[raw_len - 1U] != q[raw_len - 1U]) {
+        return false;
+      }
+      for (std::size_t i = 1U; i + 1U < raw_len; ++i) {
+        if (p[i] != q[i]) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return std::memcmp(raw.data(), raw_pat.data(), raw_len) == 0;
   }
 };
 

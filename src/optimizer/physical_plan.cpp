@@ -412,8 +412,10 @@ class PhysicalPlanBuilder final {
     }
     ReadPredicateAnalysis& predicates = access.predicates;
     std::vector<BoundExpressionId>& residuals = access.residuals;
+#ifndef NDEBUG
     access.published_guards = predicates.guards;
     access.published_residuals = residuals;
+#endif
 
     const bool ordered = !logical_plan.bound_select().order_by().empty();
     const std::size_t node_count =
@@ -423,7 +425,8 @@ class PhysicalPlanBuilder final {
         static_cast<std::size_t>(ordered);
     impl->nodes.reserve(node_count);
 
-    impl->root_core_access.emplace(PublishCoreAccessPlan(access));
+    impl->root_core_access.emplace(
+        PublishCoreAccessPlan(access, options.publish_access_candidates));
     auto* index =
         std::get_if<IndexCandidatePlan>(&access.access_candidates[access.selected_access].payload);
     if (index != nullptr) {
@@ -513,19 +516,21 @@ class PhysicalPlanBuilder final {
       });
     }
     impl->root = PhysicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
-    const PhysicalCoreAccessPlan& root_access = AssumePresent(impl->root_core_access);
 #ifndef NDEBUG
-    const std::span<const AccessPathCandidate> candidates{root_access.candidates};
-    const std::span<const PhysicalCoreAccessPlan> core_accesses = CoreAccessPlans(*impl);
-    if (std::expected<void, OptimizerError> validated =
-            ValidatePhysicalPlan(logical_plan, impl->nodes, impl->root, candidates,
-                                 root_access.selected_candidate, core_accesses, &access);
-        !validated.has_value()) {
-      return std::unexpected{std::move(validated.error())};
+    if (options.publish_access_candidates) {
+      const PhysicalCoreAccessPlan& root_access = AssumePresent(impl->root_core_access);
+      const std::span<const AccessPathCandidate> candidates{root_access.candidates};
+      const std::span<const PhysicalCoreAccessPlan> core_accesses = CoreAccessPlans(*impl);
+      if (std::expected<void, OptimizerError> validated =
+              ValidatePhysicalPlan(logical_plan, impl->nodes, impl->root, candidates,
+                                   root_access.selected_candidate, core_accesses, &access);
+          !validated.has_value()) {
+        return std::unexpected{std::move(validated.error())};
+      }
     }
 #endif
     MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PlannerWork,
-                                 1U + root_access.candidates.size());
+                                 1U + access.access_candidates.size());
     return {};
   }
 
@@ -833,7 +838,11 @@ class PhysicalPlanBuilder final {
                 }
                 std::optional<PhysicalVirtualTablePlan> vtab_plan;
                 if (aggregate.selected_access.has_value()) {
-                  vtab_plan = aggregate.access_candidates[*aggregate.selected_access].virtual_table;
+                  const auto& vt =
+                      aggregate.access_candidates[*aggregate.selected_access].virtual_table;
+                  if (vt.has_value()) {
+                    vtab_plan = *vt;
+                  }
                 }
                 return PhysicalTableScanNode{
                     .core_index = node.core_index,
@@ -996,7 +1005,8 @@ class PhysicalPlanBuilder final {
     };
     for (std::size_t core = 0; core < nonjoined_plans.size(); ++core) {
       if (nonjoined_plans[core].has_value()) {
-        append_access(PublishCoreAccessPlan(AssumePresent(nonjoined_plans[core])));
+        append_access(PublishCoreAccessPlan(AssumePresent(nonjoined_plans[core]),
+                                            options.publish_access_candidates));
       } else if (aggregate_plans[core].has_value() &&
                  !AssumePresent(aggregate_plans[core]).joined) {
         const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[core]);
@@ -1006,9 +1016,11 @@ class PhysicalPlanBuilder final {
             .selected_candidate = aggregate.selected_access.value_or(0U),
             .search_limited = aggregate.search_limited,
         };
-        published.candidates.reserve(aggregate.access_candidates.size());
-        for (const ReadAccessCandidate& candidate : aggregate.access_candidates) {
-          published.candidates.push_back(candidate.published);
+        if (options.publish_access_candidates) {
+          published.candidates.reserve(aggregate.access_candidates.size());
+          for (const ReadAccessCandidate& candidate : aggregate.access_candidates) {
+            published.candidates.push_back(candidate.published);
+          }
         }
         append_access(std::move(published));
       } else if (!joined_plans.empty() && joined_plans[core].has_value()) {
@@ -1022,18 +1034,20 @@ class PhysicalPlanBuilder final {
       impl->core_accesses = std::move(multiple_accesses);
     }
 #ifndef NDEBUG
-    const std::span<const PhysicalCoreAccessPlan> core_accesses = CoreAccessPlans(*impl);
-    std::span<const AccessPathCandidate> candidates;
-    std::size_t selected_candidate = 0;
-    if (!core_accesses.empty() && core_accesses.front().core_index == 0U) {
-      candidates = core_accesses.front().candidates;
-      selected_candidate = core_accesses.front().selected_candidate;
-    }
-    std::expected<void, OptimizerError> validated = ValidatePhysicalPlan(
-        logical_plan, impl->nodes, impl->root, candidates, selected_candidate, core_accesses,
-        nullptr, aggregate_plans, nonjoined_plans, joined_plans, impl->core_orders);
-    if (!validated.has_value()) {
-      return std::unexpected{std::move(validated.error())};
+    if (options.publish_access_candidates) {
+      const std::span<const PhysicalCoreAccessPlan> core_accesses = CoreAccessPlans(*impl);
+      std::span<const AccessPathCandidate> candidates;
+      std::size_t selected_candidate = 0;
+      if (!core_accesses.empty() && core_accesses.front().core_index == 0U) {
+        candidates = core_accesses.front().candidates;
+        selected_candidate = core_accesses.front().selected_candidate;
+      }
+      std::expected<void, OptimizerError> validated = ValidatePhysicalPlan(
+          logical_plan, impl->nodes, impl->root, candidates, selected_candidate, core_accesses,
+          nullptr, aggregate_plans, nonjoined_plans, joined_plans, impl->core_orders);
+      if (!validated.has_value()) {
+        return std::unexpected{std::move(validated.error())};
+      }
     }
 #endif
     MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PlannerWork, impl->nodes.size());

@@ -317,9 +317,22 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> EmitWindowMaterialization(PlanLowerer& parent,
                                                                RelationId output_relation);
 
-  [[nodiscard]] LoweringResult<void> EmitQueueQuery(PlanLowerer& parent,
-                                                    RecursiveQueueTarget queue_target,
-                                                    std::optional<RelationId> working_relation);
+  [[nodiscard]] LoweringResult<void> EmitQueueQuery(
+      PlanLowerer& parent, RecursiveQueueTarget queue_target,
+      std::optional<RelationId> working_relation,
+      std::optional<RegisterId> direct_working_row_base = std::nullopt,
+      std::span<const CursorId> hoisted_read_cursors = {});
+
+  [[nodiscard]] LoweringResult<void> PrepareRecursiveStepDescriptors(PlanLowerer& parent,
+                                                                     RelationId working_relation);
+
+  [[nodiscard]] bool CanUseDirectRecursiveWorkingRow() const noexcept;
+
+  void CollectHoistableRecursiveReadCursors(std::vector<CursorId>& out) const;
+
+  [[nodiscard]] bool IsHoistedReadCursor(CursorId cursor) const noexcept {
+    return std::ranges::contains(hoisted_read_cursors_, cursor);
+  }
 
   [[nodiscard]] LoweringResult<void> EmitRecursiveMaterialization(PlanLowerer& parent,
                                                                   RelationId output_relation);
@@ -434,6 +447,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     CursorId cursor{0};
     std::optional<CursorFieldId> rowid_field{};
     std::optional<HashJoinId> hash_join{};
+    bool is_recursive_working = false;
   };
 
   struct AggregateLeafRegister {
@@ -900,7 +914,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> AddCursorDescriptor();
 
   [[nodiscard]] LoweringResult<void> PublishSourceCursor(BoundSourceId source, CursorId cursor,
-                                                         std::optional<CursorFieldId> rowid_field);
+                                                         std::optional<CursorFieldId> rowid_field,
+                                                         bool is_recursive_working = false);
   [[nodiscard]] LoweringResult<void> PublishSourceHashJoin(
       BoundSourceId source, HashJoinId hash_join, std::optional<CursorFieldId> rowid_field);
   [[nodiscard]] bool CanUseHashJoinMode(const PhysicalAutomaticIndexNode& automatic) const;
@@ -972,6 +987,24 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> EmitCloseReadCursor(CursorId cursor) override;
 
   [[nodiscard]] LoweringResult<void> Append(Instruction instruction);
+  template <typename Op>
+    requires(!std::is_same_v<std::decay_t<Op>, Instruction> &&
+             !std::is_same_v<std::decay_t<Op>, OpenReadCursorInstruction> &&
+             !std::is_same_v<std::decay_t<Op>, CloseCursorInstruction> &&
+             !std::is_same_v<std::decay_t<Op>, CallScalarInstruction> &&
+             !std::is_same_v<std::decay_t<Op>, CallColumnScalarInstruction> &&
+             !std::is_same_v<std::decay_t<Op>, CheckInsertRowIdInstruction> &&
+             !std::is_same_v<std::decay_t<Op>, CheckUniqueIndexInstruction> &&
+             !std::is_same_v<std::decay_t<Op>, EvaluateWindowInstruction> &&
+             !std::is_same_v<std::decay_t<Op>, ResultRowInstruction> &&
+             !std::is_same_v<std::decay_t<Op>, HaltInstruction> &&
+             requires(ProgramBuilder& b, Op&& o) { b.TryAppendSimpleFast(std::forward<Op>(o)); })
+  [[nodiscard]] LoweringResult<void> Append(Op&& op) {
+    if (builder_.has_value() && builder_->TryAppendSimpleFast(std::forward<Op>(op))) [[likely]] {
+      return {};
+    }
+    return Append(Instruction{std::forward<Op>(op)});
+  }
 
   [[nodiscard]] LoweringResult<Label> CreateLabel();
 
@@ -1981,6 +2014,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::vector<BoundQueryId> owned_decorrelated_queries_;
   std::optional<RecursiveQueueTarget> queue_target_;
   std::optional<RelationId> recursive_working_relation_;
+  std::optional<RegisterId> recursive_working_row_base_;
+  std::span<const CursorId> hoisted_read_cursors_;
   std::optional<RecursiveRegisters> recursive_registers_;
   std::optional<RecursiveRelations> recursive_relations_;
   std::optional<WindowRegisters> window_registers_;

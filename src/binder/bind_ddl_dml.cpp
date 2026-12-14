@@ -1167,6 +1167,9 @@ BindExpected<void> StatementBinder::InitializeCommon() {
   }
   impl_->query_cores.reserve(core_count);
   core_metadata_.reserve(core_count);
+  const std::size_t est_expressions = tree_.expressions().size() + 4U;
+  impl_->expressions.reserve(est_expressions);
+  impl_->expression_origins.reserve(est_expressions);
   if (native_values) {
     return NormalizeConstruction();
   }

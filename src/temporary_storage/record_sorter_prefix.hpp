@@ -124,6 +124,16 @@ enum class SortClass : std::uint8_t {
   return 0U;
 }
 
+[[nodiscard]] inline bool IsExactSortableReal(double d) noexcept {
+  if (std::isnan(d)) {
+    return true;
+  }
+  if (d == 0.0) {
+    d = 0.0;
+  }
+  return (std::bit_cast<std::uint64_t>(d) & 3ULL) == 0ULL;
+}
+
 [[nodiscard]] inline bool IsExactSortableKey(const SqlValue& value) noexcept {
   if (value.type() == SqlValueType::Null) {
     return true;
@@ -131,6 +141,9 @@ enum class SortClass : std::uint8_t {
   if (const auto iv = value.integer_value(); iv.has_value()) {
     constexpr auto kExactLimit = static_cast<std::int64_t>(std::uint64_t{1} << 50U);
     return *iv > -kExactLimit && *iv < kExactLimit;
+  }
+  if (const auto rv = value.real_value(); rv.has_value()) {
+    return IsExactSortableReal(*rv);
   }
   return false;
 }
@@ -142,6 +155,9 @@ enum class SortClass : std::uint8_t {
   if (const auto iv = field.integer_value(); iv.has_value()) {
     constexpr auto kExactLimit = static_cast<std::int64_t>(std::uint64_t{1} << 50U);
     return *iv > -kExactLimit && *iv < kExactLimit;
+  }
+  if (const auto rv = field.real_value(); rv.has_value()) {
+    return IsExactSortableReal(*rv);
   }
   return false;
 }

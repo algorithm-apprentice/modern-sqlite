@@ -297,6 +297,7 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
     }
     const std::size_t bytes = src.retained_bytes;
     heap.reset();
+    fast_threshold.kind = TopNFastThresholdKind::None;
     if (bytes != 0U) {
       const auto released = Account().Release(ByteCount{bytes});
       if (!released.has_value()) {
@@ -522,6 +523,31 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
   std::optional<TemporaryMemoryAccount> memory_account;
   std::optional<ByteBuffer> pending_record;
   std::optional<RecordView> pending_view;
+  void RefreshFastThreshold() noexcept {
+    if (state != BoundedTopNState::Writing || !heap.has_value() || maximum_records == 0U ||
+        heap->entries.size() != maximum_records ||
+        temporary_storage_detail::StatementStorageAccess::Failed(*statement_state)) {
+      fast_threshold.kind = TopNFastThresholdKind::None;
+      return;
+    }
+    const HeapBackend& hb = *heap;
+    const FastPrimaryKey& fk = hb.entries[0].fast_key;
+    fast_threshold.multi_key = !hb.single_key;
+    fast_threshold.statement_failed =
+        temporary_storage_detail::StatementStorageAccess::FailedFlag(*statement_state);
+    if (fk.kind == FastKeyKind::Real && !std::isnan(fk.real_val)) {
+      fast_threshold.kind =
+          hb.single_int_desc ? TopNFastThresholdKind::RealDesc : TopNFastThresholdKind::RealAsc;
+      fast_threshold.real_key = fk.real_val;
+    } else if (fk.kind == FastKeyKind::Integer) {
+      fast_threshold.kind =
+          hb.single_int_desc ? TopNFastThresholdKind::Int64Desc : TopNFastThresholdKind::Int64Asc;
+      fast_threshold.int_key = fk.int_val;
+    } else {
+      fast_threshold.kind = TopNFastThresholdKind::None;
+    }
+  }
+
   std::optional<std::int64_t> pending_sequence;
   std::size_t pending_bytes = 0;
   std::size_t count = 0;
@@ -530,6 +556,7 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
   bool pending_heap_candidate = false;
   std::optional<HeapBackend> heap;
   std::optional<BtreeBackend> btree;
+  TopNFastThreshold fast_threshold{};
 };
 
 std::string_view BoundedTopNStateName(BoundedTopNState state) noexcept {
@@ -548,11 +575,21 @@ std::string_view BoundedTopNStateName(BoundedTopNState state) noexcept {
   return "unknown";
 }
 
-BoundedTopN::BoundedTopN(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+BoundedTopN::BoundedTopN(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)),
+      fast_threshold_(impl_ != nullptr ? &impl_->fast_threshold : nullptr) {}
 
-BoundedTopN::BoundedTopN(BoundedTopN&&) noexcept = default;
+BoundedTopN::BoundedTopN(BoundedTopN&& other) noexcept
+    : impl_(std::move(other.impl_)),
+      fast_threshold_(std::exchange(other.fast_threshold_, nullptr)) {}
 
-BoundedTopN& BoundedTopN::operator=(BoundedTopN&&) noexcept = default;
+BoundedTopN& BoundedTopN::operator=(BoundedTopN&& other) noexcept {
+  if (this != &other) {
+    impl_ = std::move(other.impl_);
+    fast_threshold_ = std::exchange(other.fast_threshold_, nullptr);
+  }
+  return *this;
+}
 
 BoundedTopN::~BoundedTopN() = default;
 
@@ -865,6 +902,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
     impl_->pending_sequence = *seq;
     impl_->pending_heap_candidate = true;
     impl_->state = BoundedTopNState::CandidatePending;
+    impl_->fast_threshold.kind = TopNFastThresholdKind::None;
     return TopNCheckResult::Accepted;
   }
 
@@ -1173,6 +1211,7 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
         impl_->pending_heap_candidate = false;
         impl_->pending_sequence.reset();
         impl_->state = BoundedTopNState::Writing;
+        impl_->RefreshFastThreshold();
         return {};
       } catch (const std::bad_alloc&) {
         if (net_add != 0U) {
@@ -1314,6 +1353,7 @@ Status BoundedTopN::Rewind() {
     return std::unexpected(std::move(error));
   }
   impl_->ClearCurrent();
+  impl_->fast_threshold.kind = TopNFastThresholdKind::None;
   if (impl_->heap.has_value()) {
     Impl::HeapBackend& hb = *impl_->heap;
     if (hb.entries.empty()) {
@@ -1389,6 +1429,7 @@ Result<RecordView> BoundedTopN::current_record() const {
   if (!loaded.has_value()) {
     impl_->MarkBtreeFailure();
     Error error = std::move(loaded.error());
+    fast_threshold_ = nullptr;
     impl_.reset();
     return std::unexpected(std::move(error));
   }
@@ -1520,10 +1561,14 @@ Status BoundedTopN::ResetContents(std::optional<std::size_t> residual_bound) {
     }
   }
   impl_->state = BoundedTopNState::Writing;
+  impl_->fast_threshold.kind = TopNFastThresholdKind::None;
   return {};
 }
 
-void BoundedTopN::Close() noexcept { impl_.reset(); }
+void BoundedTopN::Close() noexcept {
+  fast_threshold_ = nullptr;
+  impl_.reset();
+}
 
 Result<BoundedTopN> StatementTemporaryStorage::CreateTopN(const RecordSorterDescriptor& descriptor,
                                                           std::size_t bound) {

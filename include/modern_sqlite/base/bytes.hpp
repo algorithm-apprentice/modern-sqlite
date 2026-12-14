@@ -102,19 +102,36 @@ class ByteBuffer {
   [[nodiscard]] static ByteBuffer CopyOf(ByteView value);
   [[nodiscard]] ByteBuffer Clone() const;
 
-  [[nodiscard]] ByteCount size() const noexcept;
-  [[nodiscard]] ByteCount capacity() const noexcept;
+  [[nodiscard]] ByteCount size() const noexcept { return ByteCount{byte_size()}; }
+  [[nodiscard]] ByteCount capacity() const noexcept { return ByteCount{byte_size()}; }
   [[nodiscard]] bool empty() const noexcept { return storage_ == nullptr; }
   [[nodiscard]] const std::byte* data() const noexcept {
     return storage_ != nullptr ? (storage_.get() + kHeaderBytes) : nullptr;
   }
-  [[nodiscard]] ByteView view() const noexcept;
-  [[nodiscard]] MutableByteView mutable_view() noexcept;
+  [[nodiscard]] ByteView view() const noexcept {
+    if (storage_ == nullptr) {
+      return {};
+    }
+    return ByteView{storage_.get() + kHeaderBytes, byte_size()};
+  }
+  [[nodiscard]] MutableByteView mutable_view() noexcept {
+    if (storage_ == nullptr) {
+      return {};
+    }
+    return MutableByteView{storage_.get() + kHeaderBytes, byte_size()};
+  }
 
  private:
   static constexpr std::size_t kHeaderBytes = kAllocationHeaderBytes;
 
-  [[nodiscard]] std::size_t byte_size() const noexcept;
+  [[nodiscard]] std::size_t byte_size() const noexcept {
+    if (storage_ == nullptr) {
+      return 0U;
+    }
+    std::size_t count = 0U;
+    std::memcpy(&count, storage_.get(), sizeof(count));
+    return count;
+  }
 
   explicit ByteBuffer(std::unique_ptr<std::byte[]> storage) noexcept
       : storage_(std::move(storage)) {}

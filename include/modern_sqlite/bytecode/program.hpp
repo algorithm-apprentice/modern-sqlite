@@ -1768,73 +1768,8 @@ class BytecodeProgram final {
     }
     return false;
   }
-  [[nodiscard]] bool writes_database(std::uint16_t database_index) const noexcept {
-    if (input_.transaction_access != ProgramTransactionAccess::Write) {
-      return false;
-    }
-    for (const WriteCursorDescriptor& wc : input_.write_cursors) {
-      if (wc.database_index == database_index) {
-        return true;
-      }
-    }
-    for (const Instruction& inst : input_.instructions) {
-      if (const auto* mut = std::get_if<OpenMutationCursorInstruction>(&inst); mut != nullptr) {
-        if (input_.cursors[mut->cursor.value()].database_index == database_index) {
-          return true;
-        }
-      } else if (const auto* init = std::get_if<EnsureDatabaseInitializedInstruction>(&inst);
-                 init != nullptr) {
-        if (init->database_index == database_index) {
-          return true;
-        }
-      } else if (const auto* ct = std::get_if<CreateTableRootInstruction>(&inst); ct != nullptr) {
-        if (ct->database_index == database_index) {
-          return true;
-        }
-      } else if (const auto* ci = std::get_if<CreateIndexRootInstruction>(&inst); ci != nullptr) {
-        if (ci->database_index == database_index) {
-          return true;
-        }
-      } else if (const auto* inc = std::get_if<IncrementSchemaCookieInstruction>(&inst);
-                 inc != nullptr) {
-        if (inc->database_index == database_index) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-  [[nodiscard]] std::optional<std::uint16_t> extra_write_database_index() const noexcept {
-    if (input_.transaction_access != ProgramTransactionAccess::Write) {
-      return std::nullopt;
-    }
-    for (const WriteCursorDescriptor& wc : input_.write_cursors) {
-      if (wc.database_index != 0U) {
-        return wc.database_index;
-      }
-    }
-    for (const Instruction& inst : input_.instructions) {
-      if (const auto* mut = std::get_if<OpenMutationCursorInstruction>(&inst); mut != nullptr) {
-        const std::uint16_t idx = input_.cursors[mut->cursor.value()].database_index;
-        if (idx != 0U) {
-          return idx;
-        }
-      } else if (const auto* init = std::get_if<EnsureDatabaseInitializedInstruction>(&inst);
-                 init != nullptr && init->database_index != 0U) {
-        return init->database_index;
-      } else if (const auto* ct = std::get_if<CreateTableRootInstruction>(&inst);
-                 ct != nullptr && ct->database_index != 0U) {
-        return ct->database_index;
-      } else if (const auto* ci = std::get_if<CreateIndexRootInstruction>(&inst);
-                 ci != nullptr && ci->database_index != 0U) {
-        return ci->database_index;
-      } else if (const auto* inc = std::get_if<IncrementSchemaCookieInstruction>(&inst);
-                 inc != nullptr && inc->database_index != 0U) {
-        return inc->database_index;
-      }
-    }
-    return std::nullopt;
-  }
+  [[nodiscard]] bool writes_database(std::uint16_t database_index) const noexcept;
+  [[nodiscard]] std::optional<std::uint16_t> extra_write_database_index() const noexcept;
   [[nodiscard]] bool writes_main_database() const noexcept {
     if (input_.transaction_access != ProgramTransactionAccess::Write) {
       return false;
@@ -1906,7 +1841,9 @@ class BytecodeProgram final {
   }
   [[nodiscard]] const RecordComparisonDescriptor& record_comparison(
       RecordComparisonId id) const noexcept;
-  [[nodiscard]] const Instruction& instruction(InstructionAddress address) const noexcept;
+  [[nodiscard]] const Instruction& instruction(InstructionAddress address) const noexcept {
+    return input_.instructions[address.value()];
+  }
   [[nodiscard]] const AggregateDescriptor& aggregate(AggregateId id) const noexcept;
   [[nodiscard]] const WindowDescriptor& window(WindowId id) const noexcept;
   [[nodiscard]] const ConflictDeleteDescriptor& conflict_delete(ConflictDeleteId id) const noexcept;
@@ -2020,6 +1957,34 @@ class ProgramBuilder final {
   [[nodiscard]] ProgramResult<void> BindLabel(Label label);
 
   [[nodiscard]] ProgramResult<InstructionAddress> Append(Instruction instruction);
+  template <typename Op>
+    requires(!std::is_same_v<std::decay_t<Op>, Instruction> &&
+             !(
+                 requires(const std::decay_t<Op>& x) { x.target; } ||
+                 requires(const std::decay_t<Op>& x) { x.empty_target; } ||
+                 requires(const std::decay_t<Op>& x) { x.next_target; } ||
+                 requires(const std::decay_t<Op>& x) { x.previous_target; } ||
+                 requires(const std::decay_t<Op>& x) { x.rejected_target; } ||
+                 requires(const std::decay_t<Op>& x) { x.missing_target; } ||
+                 requires(const std::decay_t<Op>& x) { x.duplicate_target; } ||
+                 requires(const std::decay_t<Op>& x) { x.found_target; } ||
+                 requires(const std::decay_t<Op>& x) { x.ready_target; } ||
+                 requires(const std::decay_t<Op>& x) { x.end_target; } ||
+                 requires(const std::decay_t<Op>& x) { x.exhausted_target; } ||
+                 requires(const std::decay_t<Op>& x) { x.not_found_target; } ||
+                 requires(const std::decay_t<Op>& x) { x.no_conflict_target; } ||
+                 requires(const std::decay_t<Op>& x) { x.already_seen_target; }))
+  [[nodiscard]] bool TryAppendSimpleFast(Op&& op) noexcept {
+    if (owner_ == 0U || input_.instructions.size() >= input_.instructions.capacity() ||
+        input_.instructions.size() >= limits_.maximum_instructions ||
+        input_.instructions.size() >= std::numeric_limits<std::uint32_t>::max() ||
+        sizeof(Instruction) > limits_.maximum_owned_bytes - owned_bytes_) [[unlikely]] {
+      return false;
+    }
+    owned_bytes_ += sizeof(Instruction);
+    input_.instructions.emplace_back(std::in_place_type<std::decay_t<Op>>, std::forward<Op>(op));
+    return true;
+  }
   [[nodiscard]] ProgramResult<InstructionAddress> EmitRewind(CursorId cursor, Label empty_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitFilterVirtualCursor(
       CursorId cursor, std::int32_t idx_num, std::optional<SymbolId> idx_str,
@@ -2162,11 +2127,13 @@ class ProgramBuilder final {
   std::size_t owned_bytes_ = 0;
   bool reserved_instruction_capacity_ = false;
   ProgramInput input_;
-  std::array<LabelPatch, kInlineLabelPatches> inline_label_patches_{};
+  std::array<LabelPatch, kInlineLabelPatches>
+      inline_label_patches_;  // NOLINT(cppcoreguidelines-pro-type-member-init)
   std::vector<LabelPatch> label_patches_;
   std::size_t label_patch_count_ = 0U;
   bool label_patches_on_heap_ = false;
-  std::array<std::size_t, kInlineLabelAddresses> inline_label_addresses_{};
+  std::array<std::size_t, kInlineLabelAddresses>
+      inline_label_addresses_;  // NOLINT(cppcoreguidelines-pro-type-member-init)
   std::vector<std::size_t> label_addresses_;
   std::size_t label_address_count_ = 0U;
   bool label_addresses_on_heap_ = false;

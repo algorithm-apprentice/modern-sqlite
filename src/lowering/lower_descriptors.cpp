@@ -501,11 +501,11 @@ LoweringResult<void> PlanLowerer::AddOrderingDescriptors() {
 LoweringResult<void> PlanLowerer::AddNativeReadDescriptors() {
   if (streaming_aggregate_query_) {
     if (auto aggregates = AddStreamingAggregateDescriptors(); !aggregates.has_value()) {
-      return aggregates;
+      return std::unexpected(std::move(aggregates.error()));
     }
   }
   if (auto sources = AddStreamingDescriptors(); !sources.has_value()) {
-    return sources;
+    return std::unexpected(std::move(sources.error()));
   }
   ReadRegisterLayout* previous = read_registers_;
   const PhysicalCoreOrderPlan* previous_order = active_core_order_;
@@ -888,7 +888,7 @@ LoweringResult<void> PlanLowerer::AddStreamingAggregateDescriptors() {
     if (native_compound_root_.has_value() && !core.native_scope.has_value()) {
       continue;
     }
-    const auto described = [&]() -> LoweringResult<void> {
+    auto described = [&]() -> LoweringResult<void> {
       if (native_compound_root_.has_value()) {
         if (!core.native_scope.has_value()) {
           return std::unexpected(InternalFailure("native aggregate has no lexical workspace"));
@@ -896,11 +896,11 @@ LoweringResult<void> PlanLowerer::AddStreamingAggregateDescriptors() {
         read_registers_ = &NativeRegisters(*core.native_scope);
       }
       if (auto context = SetStreamingAggregateCoreContext(core); !context.has_value()) {
-        return context;
+        return std::unexpected(std::move(context.error()));
       }
       if (IsCursorAccess()) {
         if (auto cursor = AddCursorDescriptor(); !cursor.has_value()) {
-          return cursor;
+          return std::unexpected(std::move(cursor.error()));
         }
         core.cursor = read_registers_->cursor;
         core.index_cursor = read_registers_->index_cursor;
@@ -908,14 +908,14 @@ LoweringResult<void> PlanLowerer::AddStreamingAggregateDescriptors() {
         core.in_relation = read_registers_->in_relation;
       }
       if (auto aggregates = AddGlobalAggregateDescriptors(); !aggregates.has_value()) {
-        return aggregates;
+        return std::unexpected(std::move(aggregates.error()));
       }
       if (auto modifiers = AddAggregateModifierDescriptors(); !modifiers.has_value()) {
-        return modifiers;
+        return std::unexpected(std::move(modifiers.error()));
       }
       if (!select->aggregate->group_by.empty()) {
         if (auto grouped = AddGroupedAggregateDescriptors(); !grouped.has_value()) {
-          return grouped;
+          return std::unexpected(std::move(grouped.error()));
         }
         core.group_sorter = read_registers_->grouped_sorter;
         core.group_hash_group = read_registers_->grouped_hash_group;
@@ -924,7 +924,7 @@ LoweringResult<void> PlanLowerer::AddStreamingAggregateDescriptors() {
     }();
     read_registers_ = previous;
     if (!described.has_value()) {
-      return described;
+      return std::unexpected(std::move(described.error()));
     }
   }
   ClearStreamingAggregateContext();
@@ -1511,11 +1511,13 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     });
   }
   read_registers_->cursor = *cursor;
-  return PublishSourceCursor(owner, *cursor, std::nullopt);
+  return PublishSourceCursor(owner, *cursor, std::nullopt,
+                             source_kind == BoundSourceKind::RecursiveWorkingTable);
 }
 
 LoweringResult<void> PlanLowerer::PublishSourceCursor(BoundSourceId source, CursorId cursor,
-                                                      std::optional<CursorFieldId> rowid_field) {
+                                                      std::optional<CursorFieldId> rowid_field,
+                                                      bool is_recursive_working) {
   if (source_cursor_bindings_.empty()) {
     std::size_t source_count = 0;
     for (const BoundQueryCore& core : bound_select_->owner().query_cores()) {
@@ -1532,8 +1534,11 @@ LoweringResult<void> PlanLowerer::PublishSourceCursor(BoundSourceId source, Curs
       source_cursor_bindings_[source.value()].has_value()) {
     return std::unexpected(InternalFailure("source cursor ownership is duplicated or invalid"));
   }
-  source_cursor_bindings_[source.value()] =
-      SourceCursorBinding{.cursor = cursor, .rowid_field = rowid_field};
+  source_cursor_bindings_[source.value()] = SourceCursorBinding{
+      .cursor = cursor,
+      .rowid_field = rowid_field,
+      .is_recursive_working = is_recursive_working,
+  };
   return {};
 }
 

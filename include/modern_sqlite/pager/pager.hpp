@@ -334,6 +334,18 @@ class Pager final {
     }
     return nullptr;
   }
+  // Returns the underlying cache for repeated zero-pin peeks in a single non-concurrent descent.
+  [[nodiscard]] const PageCache* TryFastReadCacheForPeek() const noexcept {
+    if (!concurrent_tracking_ && cached_locking_page_ != 0U && cache_ != nullptr &&
+        (state_ == PagerState::Reader ||
+         ((state_ == PagerState::WriterLocked || state_ == PagerState::WriterCacheModified ||
+           state_ == PagerState::WriterDatabaseModified) &&
+          !write_attempt_sealed_ && !final_image_ && !write_failure_code().has_value() &&
+          (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages())))) {
+      return cache_.get();
+    }
+    return nullptr;
+  }
   [[nodiscard]] Result<bool> ReadOverflowDirect(PageNumber page_number,
                                                 MutableByteView link_and_payload);
   // Mutable views from the consumed write pin must no longer be used.

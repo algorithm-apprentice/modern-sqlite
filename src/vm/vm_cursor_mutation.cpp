@@ -134,8 +134,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenMutationCursorInstruct
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseCursorInstruction& operation) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
-  runtime.peek_single_row_active = false;
-  runtime.peek_single_row_rowid.reset();
+  DeactivatePeekSingleRowCursor(runtime);
   runtime.ClearRecordCache();
   runtime.column_cache.bytes.reset();
   if (const auto* id = std::get_if<RelationId>(&runtime.storage); id != nullptr) {
@@ -150,6 +149,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseCursorInstruction& op
 DispatchResult Vm::Impl::Execute(std::uint32_t, const NullRowInstruction& operation) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
   runtime.ClearRecordCache();
+  if (runtime.peek_single_row_active) {
+    runtime.peek_single_row_rowid.reset();
+    runtime.row_state = operation.enabled ? RuntimeCursor::RowState::VirtualNull
+                                          : RuntimeCursor::RowState::Ordinary;
+    return std::nullopt;
+  }
   auto cleared = std::visit(
       [this](auto& cursor) -> Status {
         using T = std::remove_cvref_t<decltype(cursor)>;
@@ -1979,6 +1984,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekRowIdInstruction& oper
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekTableRowIdInstruction& operation) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
+  if (runtime.peek_single_row_active) {
+    if (auto mat = MaterializePeekSingleRowCursor(operation.cursor, std::nullopt);
+        !mat.has_value()) {
+      return std::unexpected(std::move(mat.error()));
+    }
+  }
   runtime.ClearRecordCache();
   if (operation.without_rowid_pk_count > 0U) {
     auto& cursor = runtime.VerifiedStorage<IndexBtreeCursor>();
@@ -2152,6 +2163,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadFieldInstruction& oper
                                  ColumnFunctionConsumer* consumer) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
   if (runtime.peek_single_row_active) {
+    if (runtime.row_state != RuntimeCursor::RowState::Ordinary) {
+      return SetNullRegister(operation.output);
+    }
     const std::optional<std::int64_t> rid = runtime.peek_single_row_rowid;
     if (auto mat = MaterializePeekSingleRowCursor(operation.cursor, rid); !mat.has_value()) {
       return std::unexpected(std::move(mat.error()));
@@ -2250,6 +2264,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadFieldInstruction& oper
 DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadRowIdInstruction& operation) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
   if (runtime.peek_single_row_active) {
+    if (runtime.row_state != RuntimeCursor::RowState::Ordinary) {
+      return SetNullRegister(operation.output);
+    }
     const std::optional<std::int64_t> rid = runtime.peek_single_row_rowid;
     if (auto mat = MaterializePeekSingleRowCursor(operation.cursor, rid); !mat.has_value()) {
       return std::unexpected(std::move(mat.error()));

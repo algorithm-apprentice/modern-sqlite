@@ -193,7 +193,7 @@ BindExpected<void> StatementBinder::ReparentExpressionQueries(BoundExpressionId 
     BoundExpressionId expression;
     std::size_t next_child = 0;
   };
-  compiler_detail::ContinuationStack<Frame> pending;
+  compiler_detail::ContinuationStack<Frame, 8U> pending;
   Frame current{.expression = id};
   while (true) {
     const BoundExpression& expression = impl_->expressions[current.expression.value()];
@@ -1781,6 +1781,9 @@ void StatementBinder::PublishResultColumns() {
   }
   const std::span<const BoundResultColumn> leftmost = BoundCoreResultColumns(cores.front());
   ActiveQuery().output_columns.assign(leftmost.begin(), leftmost.end());
+  if (cores.size() == 1U) {
+    return;
+  }
   const bool has_set_operator = std::ranges::any_of(
       ActiveQuery().compound_operators,
       [](CompoundOperator operation) { return operation != CompoundOperator::UnionAll; });

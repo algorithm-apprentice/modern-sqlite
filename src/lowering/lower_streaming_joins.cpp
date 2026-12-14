@@ -922,7 +922,12 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
   });
   const bool has_predicate = core.filter != nullptr &&
                              std::ranges::contains(core.filter->predicate_sources, source.source);
-  const bool can_advance = right || has_inner || has_predicate || has_on || !always_stops;
+  const bool direct_working_row =
+      depth == 0U && !left && !right && recursive_working_row_base_.has_value() &&
+      source.declaration != nullptr &&
+      source.declaration->kind == BoundSourceKind::RecursiveWorkingTable && table_scan != nullptr;
+  const bool can_advance =
+      !direct_working_row && (right || has_inner || has_predicate || has_on || !always_stops);
   auto row = CreateLabel();
   auto done = CreateLabel();
   if (!row.has_value()) {
@@ -1325,6 +1330,8 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
         end_key_count = static_cast<std::uint32_t>(index_scan->equalities.size());
       }
     }
+  } else if (direct_working_row) {
+    // Working row is already in registers at *recursive_working_row_base_; no cursor rewind needed.
   } else if (const auto* joined_scan = std::get_if<PhysicalTableScanNode>(&source.access->payload);
              joined_scan != nullptr && joined_scan->source_kind == BoundSourceKind::VirtualTable) {
     if (!joined_scan->virtual_table.has_value()) {
@@ -1784,15 +1791,29 @@ LoweringResult<void> PlanLowerer::EmitJoinedSourceClose(const StreamingCorePlan&
         return closed;
       }
     }
+    const bool skip_direct_working =
+        recursive_working_row_base_.has_value() && source.declaration != nullptr &&
+        source.declaration->kind == BoundSourceKind::RecursiveWorkingTable;
     if (source.table_cursor.has_value()) {
-      if (auto closed = Append(CloseCursorInstruction{.cursor = *source.table_cursor});
-          !closed.has_value()) {
+      if (IsHoistedReadCursor(*source.table_cursor)) {
+        if (auto cleared =
+                Append(NullRowInstruction{.cursor = *source.table_cursor, .enabled = false});
+            !cleared.has_value()) {
+          return cleared;
+        }
+      } else if (auto closed = Append(CloseCursorInstruction{.cursor = *source.table_cursor});
+                 !closed.has_value()) {
         return closed;
       }
     }
-    if (source.cursor.has_value()) {
-      if (auto closed = Append(CloseCursorInstruction{.cursor = *source.cursor});
-          !closed.has_value()) {
+    if (source.cursor.has_value() && !skip_direct_working) {
+      if (IsHoistedReadCursor(*source.cursor)) {
+        if (auto cleared = Append(NullRowInstruction{.cursor = *source.cursor, .enabled = false});
+            !cleared.has_value()) {
+          return cleared;
+        }
+      } else if (auto closed = Append(CloseCursorInstruction{.cursor = *source.cursor});
+                 !closed.has_value()) {
         return closed;
       }
     }

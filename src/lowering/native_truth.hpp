@@ -53,7 +53,7 @@ template <typename TruthObserver>
     BoundExpressionId left{0};
     BoundExpressionId right{0};
   };
-  compiler_detail::ContinuationStack<Frame> pending;
+  compiler_detail::ContinuationStack<Frame, 8U> pending;
   Frame current{.expression = &binary};
   while (true) {
     if (current.phase == Phase::Right) {

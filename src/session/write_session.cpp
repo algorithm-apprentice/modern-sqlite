@@ -431,12 +431,14 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       return std::unexpected(LogicalFailure(logical.error()));
     }
     auto physical = OptimizeLogicalStatementPlan(
-        std::move(*logical), OptimizerOptions{
-                                 .allow_file_backed_automatic_indexes =
-                                     temporary_storage.file_spill_enabled() || in_memory,
-                                 .reverse_unordered_selects = reverse_unordered_selects,
-                                 .virtual_tables = reg_snap->virtual_table_registry(),
-                             });
+        std::move(*logical),
+        OptimizerOptions{
+            .allow_file_backed_automatic_indexes =
+                temporary_storage.file_spill_enabled() || in_memory,
+            .reverse_unordered_selects = reverse_unordered_selects,
+            .virtual_tables = reg_snap->virtual_table_registry(),
+            .publish_access_candidates = explain_mode == ExplainMode::QueryPlan,
+        });
     if (!physical.has_value()) {
       return std::unexpected(OptimizerFailure(physical.error()));
     }

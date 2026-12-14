@@ -343,6 +343,22 @@ std::optional<PageCache::Pin> PageCache::TryLookupFast(PageNumber page_number) n
   return Pin{*this, *entry, entry->frame, false};
 }
 
+const PageFrame* PageCache::TryPeekCachedFrameSlow(PageNumber page_number) const noexcept {
+  const std::uint32_t pg = page_number.value();
+  const std::size_t bucket_count = buckets_.size();
+  if (pg == 0U || bucket_count == 0U) {
+    return nullptr;
+  }
+  const Entry* entry = buckets_[static_cast<std::size_t>(pg) & (bucket_count - 1U)];
+  while (entry != nullptr && entry->frame.page_number_ != page_number) {
+    entry = entry->hash_next;
+  }
+  if (entry == nullptr || entry->exclusively_pinned) {
+    return nullptr;
+  }
+  return &entry->frame;
+}
+
 std::optional<PageCache::Pin> PageCache::TryLookupExclusiveFast(PageNumber page_number) noexcept {
   Entry* const entry = Find(page_number);
   if (entry == nullptr || entry->pin_count != 0U) {

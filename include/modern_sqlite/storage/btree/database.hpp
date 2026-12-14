@@ -59,6 +59,8 @@ class BtreeDatabase final {
   [[nodiscard]] Status RollbackToSavepoint(JournalSavepointId savepoint);
   [[nodiscard]] Status TripCursors(BtreeCursorTripMode mode);
   [[nodiscard]] Status PrepareRollbackCursors(std::optional<BtreeCursorTripMode> trip_mode);
+  [[nodiscard]] bool TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid, bool& found_out,
+                                         ByteView& local_payload_out) const noexcept;
 
  private:
   friend class BtreeDatabaseTestPeer;

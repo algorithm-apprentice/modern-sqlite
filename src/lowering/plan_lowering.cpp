@@ -408,7 +408,7 @@ LoweringResult<bool> PlanLowerer::PrepareSubqueryFrames() {
         BoundExpressionId id;
         std::size_t next_child = 0U;
       };
-      compiler_detail::ContinuationStack<Frame> pending;
+      compiler_detail::ContinuationStack<Frame, 8U> pending;
       Frame current{.id = root};
       while (refs < 2U) {
         if (current.id.value() >= owner->expressions().size()) {
@@ -501,8 +501,7 @@ LoweringResult<void> PlanLowerer::CreateStatementBuilder(CatalogVersion version)
         ProgramFailure(registers.error(), "unable to allocate initial bytecode registers"));
   }
   const std::size_t est_insns = std::clamp<std::size_t>(
-      16U + (expressions_.size() * 5U) + (static_cast<std::size_t>(register_count_) * 3U), 16U,
-      256U);
+      12U + (expressions_.size() * 2U) + static_cast<std::size_t>(register_count_), 12U, 256U);
   const std::size_t est_labels = std::clamp<std::size_t>(est_insns / 5U, 4U, 48U);
   std::size_t est_constants = 0U;
   for (const BoundExpression& expression : expressions_) {
@@ -1058,9 +1057,99 @@ LoweringResult<void> PlanLowerer::EmitNestedQueryBody() {
   return EmitCloseDecorrelatedHashJoins();
 }
 
+LoweringResult<void> PlanLowerer::PrepareRecursiveStepDescriptors(PlanLowerer& parent,
+                                                                  RelationId working_relation) {
+  if (bound_select_ == nullptr ||
+      bound_select_->query().destination != BoundQueryDestination::Materialized) {
+    return std::unexpected(InternalFailure("recursive child query has an invalid destination"));
+  }
+  if (!bound_select_->query().captures.empty()) {
+    if (parent.bound_select_ == nullptr ||
+        bound_select_->query().parent != parent.bound_select_->query().id) {
+      return std::unexpected(
+          InternalFailure("correlated recursive child query has an invalid lexical parent"));
+    }
+    const auto binding = parent.CurrentReadEmissionBinding();
+    if (native_compound_root_.has_value() && lexical_parent_.has_value() &&
+        *lexical_parent_ != binding) {
+      return std::unexpected(
+          InternalFailure("native query is reused across different lexical read bindings"));
+    }
+    lexical_parent_ = binding;
+  }
+  const std::optional<RelationId> prev_working =
+      std::exchange(recursive_working_relation_, working_relation);
+  const auto status = AddReadDescriptors();
+  recursive_working_relation_ = prev_working;
+  return status;
+}
+
+bool PlanLowerer::CanUseDirectRecursiveWorkingRow() const noexcept {
+  if (bound_select_ == nullptr || read_plan_kind_ != ReadPlanKind::Streaming ||
+      streaming_cores_.size() != 1U) {
+    return false;
+  }
+  const StreamingCorePlan& core = streaming_cores_[0];
+  if (core.aggregate != nullptr || core.relation.has_value() || core.joined_sources.size() < 2U) {
+    return false;
+  }
+  // Ensure no nested subquery reads this frame's working table asynchronously via
+  // EmitSubqueryBodies.
+  for (const BoundExpression& expr : bound_select_->expressions()) {
+    if (std::holds_alternative<BoundSubqueryExpression>(expr.payload)) {
+      return false;
+    }
+  }
+  const JoinedSourcePlan& first = core.joined_sources[0];
+  if (first.declaration == nullptr ||
+      first.declaration->kind != BoundSourceKind::RecursiveWorkingTable ||
+      first.access == nullptr ||
+      !std::holds_alternative<PhysicalTableScanNode>(first.access->payload) ||
+      first.right_matches.has_value() || first.automatic_relation.has_value() ||
+      first.hash_join.has_value() || first.in_relation.has_value()) {
+    return false;
+  }
+  for (std::size_t i = 1U; i < core.joined_sources.size(); ++i) {
+    const JoinedSourcePlan& other = core.joined_sources[i];
+    if (other.right_matches.has_value() ||
+        (other.declaration != nullptr &&
+         other.declaration->kind == BoundSourceKind::RecursiveWorkingTable)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void PlanLowerer::CollectHoistableRecursiveReadCursors(std::vector<CursorId>& out) const {
+  if (bound_select_ == nullptr || read_plan_kind_ != ReadPlanKind::Streaming ||
+      streaming_cores_.size() != 1U) {
+    return;
+  }
+  const StreamingCorePlan& core = streaming_cores_[0];
+  if (core.joined_sources.empty()) {
+    return;
+  }
+  for (const JoinedSourcePlan& source : core.joined_sources) {
+    if (source.declaration == nullptr ||
+        source.declaration->kind != BoundSourceKind::CatalogTable ||
+        source.automatic_relation.has_value() || source.hash_join.has_value() ||
+        source.in_relation.has_value() || source.right_matches.has_value()) {
+      continue;
+    }
+    if (source.cursor.has_value()) {
+      out.push_back(*source.cursor);
+    }
+    if (source.table_cursor.has_value()) {
+      out.push_back(*source.table_cursor);
+    }
+  }
+}
+
 LoweringResult<void> PlanLowerer::EmitQueueQuery(PlanLowerer& parent,
                                                  RecursiveQueueTarget queue_target,
-                                                 std::optional<RelationId> working_relation) {
+                                                 std::optional<RelationId> working_relation,
+                                                 std::optional<RegisterId> direct_working_row_base,
+                                                 std::span<const CursorId> hoisted_read_cursors) {
   if (bound_select_ == nullptr ||
       bound_select_->query().destination != BoundQueryDestination::Materialized) {
     return std::unexpected(InternalFailure("recursive child query has an invalid destination"));
@@ -1084,9 +1173,15 @@ LoweringResult<void> PlanLowerer::EmitQueueQuery(PlanLowerer& parent,
     std::optional<RecursiveQueueTarget> previous_queue;
     std::optional<RelationId>& working_slot;
     std::optional<RelationId> previous_working;
+    std::optional<RegisterId>& row_base_slot;
+    std::optional<RegisterId> previous_row_base;
+    std::span<const CursorId>& hoisted_slot;
+    std::span<const CursorId> previous_hoisted;
     ~RestoreQueueState() {
       queue_slot = previous_queue;
       working_slot = previous_working;
+      row_base_slot = previous_row_base;
+      hoisted_slot = previous_hoisted;
     }
   };
   const RestoreQueueState restore{
@@ -1094,6 +1189,10 @@ LoweringResult<void> PlanLowerer::EmitQueueQuery(PlanLowerer& parent,
       .previous_queue = std::exchange(queue_target_, queue_target),
       .working_slot = recursive_working_relation_,
       .previous_working = std::exchange(recursive_working_relation_, working_relation),
+      .row_base_slot = recursive_working_row_base_,
+      .previous_row_base = std::exchange(recursive_working_row_base_, direct_working_row_base),
+      .hoisted_slot = hoisted_read_cursors_,
+      .previous_hoisted = std::exchange(hoisted_read_cursors_, hoisted_read_cursors),
   };
   if (auto descriptors = AddReadDescriptors(); !descriptors.has_value()) {
     return descriptors;
@@ -1347,6 +1446,25 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
     return base_emitted;
   }
 
+  // Prepare recursive step descriptors upfront so invariant schema B-tree read cursors can be
+  // hoisted outside the recursive loop and 1-row working tables can be bound directly to row_base.
+  std::vector<bool> direct_working_arms(rec.step_queries.size(), false);
+  std::vector<std::vector<CursorId>> hoisted_arm_cursors(rec.step_queries.size());
+  for (std::size_t k = 0U; k < rec.step_queries.size(); ++k) {
+    PlanLowerer& step_frame = *statement_.query_frames[rec.step_queries[k].value() - 1U];
+    if (auto prep = step_frame.PrepareRecursiveStepDescriptors(*this, relations.cur_relations[k]);
+        !prep.has_value()) {
+      return prep;
+    }
+    direct_working_arms[k] = step_frame.CanUseDirectRecursiveWorkingRow();
+    step_frame.CollectHoistableRecursiveReadCursors(hoisted_arm_cursors[k]);
+    for (const CursorId c : hoisted_arm_cursors[k]) {
+      if (auto opened = Append(OpenReadCursorInstruction{.cursor = c}); !opened.has_value()) {
+        return opened;
+      }
+    }
+  }
+
   auto loop_top = CreateLabel();
   auto loop_done = CreateLabel();
   if (!loop_top.has_value()) {
@@ -1444,11 +1562,19 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
     return bound;
   }
 
-  // For each recursive step arm, populate its dedicated 1-row R_cur, run the arm sinking rows
-  // into queue_sink, and reset R_cur back to Writing.
+  // For each recursive step arm, either bind regs.row_base directly (zero cur_relation traffic)
+  // or populate its dedicated 1-row R_cur, run the arm sinking rows into queue_sink, and reset.
   for (std::size_t k = 0U; k < rec.step_queries.size(); ++k) {
     const RelationId cur_relation = relations.cur_relations[k];
     const BoundQueryId step_query = rec.step_queries[k];
+    if (direct_working_arms[k]) {
+      if (auto step_emitted = statement_.query_frames[step_query.value() - 1U]->EmitQueueQuery(
+              *this, queue_sink, cur_relation, regs.row_base, hoisted_arm_cursors[k]);
+          !step_emitted.has_value()) {
+        return step_emitted;
+      }
+      continue;
+    }
     auto cur_inserted = CreateLabel();
     if (!cur_inserted.has_value()) {
       return std::unexpected(std::move(cur_inserted.error()));
@@ -1469,7 +1595,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
       return sealed;
     }
     if (auto step_emitted = statement_.query_frames[step_query.value() - 1U]->EmitQueueQuery(
-            *this, queue_sink, cur_relation);
+            *this, queue_sink, cur_relation, std::nullopt, hoisted_arm_cursors[k]);
         !step_emitted.has_value()) {
       return step_emitted;
     }
@@ -1484,6 +1610,13 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
 
   if (auto bound = BindLabel(*loop_done); !bound.has_value()) {
     return bound;
+  }
+  for (const auto& arm_cursors : std::views::reverse(hoisted_arm_cursors)) {
+    for (const CursorId c : std::views::reverse(arm_cursors)) {
+      if (auto closed = Append(CloseCursorInstruction{.cursor = c}); !closed.has_value()) {
+        return closed;
+      }
+    }
   }
   for (const RelationId cur_relation : relations.cur_relations) {
     if (auto closed = Append(CloseRelationInstruction{.relation = cur_relation});

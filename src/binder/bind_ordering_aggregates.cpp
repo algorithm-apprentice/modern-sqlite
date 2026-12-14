@@ -1233,7 +1233,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindOrderByResultReference(
 
 BindExpected<BoundExpressionId> StatementBinder::BindOrderByResultReference(
     ExpressionId id, BoundExpressionId target) {
-  compiler_detail::ContinuationStack<ExpressionId> pending;
+  compiler_detail::ContinuationStack<ExpressionId, 8U> pending;
   while (true) {
     const auto& payload = tree_.expression(id).payload;
     if (const auto* parenthesized = std::get_if<ParenthesizedExpression>(&payload);

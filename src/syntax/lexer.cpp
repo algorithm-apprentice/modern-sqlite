@@ -259,12 +259,14 @@ inline constexpr std::array kKeywords{
     KeywordEntry{.text = "WITHOUT", .kind = TokenKind::Without},
 };
 
-constexpr std::size_t kKeywordHashSize = 127;
+constexpr std::size_t kKeywordHashSize = 256;
 
 [[nodiscard]] constexpr std::size_t KeywordHash(std::string_view text) noexcept {
   const auto first = static_cast<std::uint32_t>(static_cast<unsigned char>(text.front())) | 0x20U;
   const auto last = static_cast<std::uint32_t>(static_cast<unsigned char>(text.back())) | 0x20U;
-  return ((first * 4U) ^ (last * 3U) ^ static_cast<std::uint32_t>(text.size())) % kKeywordHashSize;
+  return (((first * 17U) ^ (last * 5U) ^ (static_cast<std::uint32_t>(text.size()) * 31U)) +
+          (first >> 3U)) &
+         (kKeywordHashSize - 1U);
 }
 
 struct KeywordHashTable {
@@ -497,7 +499,93 @@ static_assert(kKeywords.size() == 147U);
 static_assert(static_cast<std::size_t>(TokenKind::Without) <
               static_cast<std::size_t>(std::numeric_limits<std::uint8_t>::max()));
 
+[[nodiscard]] inline Token ScanOneToken(Utf8View source, ByteOffset& position,
+                                        std::size_t start) noexcept {
+  const char* const data = source.data();
+  const std::size_t size = source.size_bytes();
+  const auto byte_at = [data, size](std::size_t off) noexcept -> std::uint8_t {
+    return off < size ? static_cast<std::uint8_t>(static_cast<unsigned char>(data[off]))
+                      : std::uint8_t{0U};
+  };
+  const std::uint8_t first = byte_at(start);
+  if (first == 0U) {
+    return MakeToken(TokenKind::EndOfInput, start, start);
+  }
+  const auto emit = [&position, start](TokenKind kind, std::size_t end) noexcept {
+    position = ByteOffset{end};
+    return MakeToken(kind, start, end);
+  };
+  const auto scan_identifier = [data, size, start, &emit]() noexcept {
+    std::size_t end = start + 1U;
+    while (end < size && IsSqliteIdentifierByte(
+                             static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
+      ++end;
+    }
+    const std::string_view spelling{data + start, end - start};
+    return emit(LookupKeyword(spelling), end);
+  };
+  const CharacterClass cls = kCharacterClasses[first];
+  if (cls == CharacterClass::Keyword || cls == CharacterClass::Identifier) [[likely]] {
+    return scan_identifier();
+  }
+  if (cls == CharacterClass::Comma) {
+    return emit(TokenKind::Comma, start + 1U);
+  }
+  if (cls == CharacterClass::Dot && !IsSqliteDigit(byte_at(start + 1U))) {
+    return emit(TokenKind::Dot, start + 1U);
+  }
+  if (cls == CharacterClass::Equality) {
+    return emit(TokenKind::Equality,
+                start + (byte_at(start + 1U) == static_cast<std::uint8_t>('=') ? 2U : 1U));
+  }
+  if (cls == CharacterClass::LeftParenthesis) {
+    return emit(TokenKind::LeftParenthesis, start + 1U);
+  }
+  if (cls == CharacterClass::RightParenthesis) {
+    return emit(TokenKind::RightParenthesis, start + 1U);
+  }
+  if (cls == CharacterClass::Digit && first != static_cast<std::uint8_t>('0')) {
+    std::size_t end = start + 1U;
+    while (end < size &&
+           IsSqliteDigit(static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
+      ++end;
+    }
+    const std::uint8_t next_b = byte_at(end);
+    if (next_b != static_cast<std::uint8_t>('.') && next_b != static_cast<std::uint8_t>('e') &&
+        next_b != static_cast<std::uint8_t>('E') && next_b != static_cast<std::uint8_t>('_') &&
+        !IsSqliteIdentifierByte(next_b)) [[likely]] {
+      return emit(TokenKind::Integer, end);
+    }
+  }
+  return Token{.kind = TokenKind::Illegal, .span = SourceSpan{}};
+}
+
 }  // namespace
+
+Token Lexer::NextSignificant() noexcept {
+  const char* const data = source_.data();
+  const std::size_t size = source_.size_bytes();
+  while (true) {
+    std::size_t start = position_.value();
+    while (start < size &&
+           kCharacterClasses[static_cast<std::uint8_t>(static_cast<unsigned char>(data[start]))] ==
+               CharacterClass::Space) {
+      ++start;
+    }
+    position_ = ByteOffset{start};
+    if (start >= size) {
+      return MakeToken(TokenKind::EndOfInput, start, start);
+    }
+    const Token fast = ScanOneToken(source_, position_, start);
+    if (fast.kind != TokenKind::Illegal || fast.span.length().value() != 0U) [[likely]] {
+      return fast;
+    }
+    const Token tok = Next();
+    if (!IsTrivia(tok.kind)) [[likely]] {
+      return tok;
+    }
+  }
+}
 
 Token Lexer::Next() noexcept {
   const std::size_t start = position_.value();

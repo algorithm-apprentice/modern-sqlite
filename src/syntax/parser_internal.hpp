@@ -15,6 +15,7 @@
 #include <variant>
 #include <vector>
 
+#include "modern_sqlite/base/compiler_continuation.hpp"
 #include "modern_sqlite/syntax/parser.hpp"
 
 namespace modern_sqlite::syntax_detail {
@@ -194,11 +195,7 @@ using CompoundOperatorResult = std::expected<ParsedCompoundOperator, ParseError>
 }
 
 [[nodiscard]] inline Token ReadRawSignificant(Lexer& lexer) noexcept {
-  Token token = lexer.Next();
-  while (IsTrivia(token.kind)) {
-    token = lexer.Next();
-  }
-  return token;
+  return lexer.NextSignificant();
 }
 
 class Parser final {
@@ -230,9 +227,39 @@ class Parser final {
   [[nodiscard]] ParseError ParserDepth(Token token) const noexcept;
   [[nodiscard]] Token Contextualize(Token token) const noexcept;
   [[nodiscard]] Token ReadSignificant() noexcept;
-  [[nodiscard]] Token Peek(std::size_t index = 0) noexcept;
-  [[nodiscard]] Token Consume() noexcept;
-  [[nodiscard]] bool ConsumeIf(TokenKind kind) noexcept;
+  [[nodiscard]] Token FillLookahead(std::size_t index) noexcept;
+  [[nodiscard]] Token Peek(std::size_t index = 0) noexcept {
+    assert(index < lookahead_.size());
+    if (lookahead_count_ > index) [[likely]] {
+      return lookahead_[index];
+    }
+    return FillLookahead(index);
+  }
+  [[nodiscard]] Token Consume() noexcept {
+    const Token token = Peek();
+    if (lookahead_count_ == 1U) [[likely]] {
+      lookahead_count_ = 0U;
+    } else {
+      for (std::size_t index = 1U; index < lookahead_count_; ++index) {
+        lookahead_[index - 1U] = lookahead_[index];
+      }
+      --lookahead_count_;
+    }
+    if (token.kind != TokenKind::EndOfInput) [[likely]] {
+      const std::size_t end_val = token.span.end().value();
+      if (end_val > last_consumed_end_.value()) {
+        last_consumed_end_ = ByteOffset{end_val};
+      }
+    }
+    return token;
+  }
+  [[nodiscard]] bool ConsumeIf(TokenKind kind) noexcept {
+    if (Peek().kind != kind) {
+      return false;
+    }
+    static_cast<void>(Consume());
+    return true;
+  }
   [[nodiscard]] TokenResult Expect(TokenKind kind, ParseExpectation expectation);
   [[nodiscard]] TokenResult ParseNameToken(NameClass name_class);
   [[nodiscard]] NameResult ParseQualifiedName(std::size_t maximum_parts, NameClass name_class);
@@ -402,7 +429,7 @@ class Parser final {
   std::optional<TokenKind> last_read_kind_;
   ByteOffset last_consumed_end_;
   std::vector<Expression> expressions_;
-  std::vector<std::size_t> expression_depths_;
+  compiler_detail::SmallBuffer<std::size_t, 64U> expression_depths_;
   std::vector<SelectStatement> select_queries_;
   std::size_t query_recursion_depth_ = 0;
   ParseOptions options_;
