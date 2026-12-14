@@ -54,7 +54,7 @@ class PageFrame final {
   ~PageFrame() = default;
 
   [[nodiscard]] PageNumber page_number() const noexcept { return page_number_; }
-  [[nodiscard]] ByteView bytes() const noexcept { return bytes_.view(); }
+  [[nodiscard]] ByteView bytes() const noexcept { return cached_view_; }
   [[nodiscard]] bool dirty() const noexcept { return dirty_; }
   [[nodiscard]] const HeaderHint& header_hint() const noexcept { return header_hint_; }
   void SetHeaderHint(HeaderHint hint) const noexcept { header_hint_ = hint; }
@@ -70,10 +70,16 @@ class PageFrame final {
   friend class Pager;
 
   PageFrame(PageNumber page_number, ByteBuffer bytes) noexcept
-      : page_number_(page_number), bytes_(std::move(bytes)) {}
+      : page_number_(page_number), bytes_(std::move(bytes)), cached_view_(bytes_.view()) {}
+
+  void SetBytes(ByteBuffer bytes) noexcept {
+    bytes_ = std::move(bytes);
+    cached_view_ = bytes_.view();
+  }
 
   PageNumber page_number_;
   ByteBuffer bytes_;
+  ByteView cached_view_{};
   bool dirty_ = false;
   mutable HeaderHint header_hint_{};
   mutable IndexPivotHint index_pivot_hint_{};

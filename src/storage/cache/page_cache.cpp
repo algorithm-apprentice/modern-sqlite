@@ -204,7 +204,7 @@ Result<PageCache::Pin> PageCache::Insert(PageNumber page_number, ByteBuffer byte
   if (!slot.has_value()) {
     return std::unexpected(std::move(slot.error()));
   }
-  (*slot)->frame.bytes_ = std::move(bytes);
+  (*slot)->frame.SetBytes(std::move(bytes));
   Fill fill{*this, **slot, page_number};
   return PublishFill(fill, false);
 }
@@ -225,7 +225,7 @@ Result<PageCache::Pin> PageCache::InsertExclusive(PageNumber page_number, ByteBu
   if (!slot.has_value()) {
     return std::unexpected(std::move(slot.error()));
   }
-  (*slot)->frame.bytes_ = std::move(bytes);
+  (*slot)->frame.SetBytes(std::move(bytes));
   Fill fill{*this, **slot, page_number};
   return PublishFill(fill, true);
 }

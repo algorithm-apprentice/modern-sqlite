@@ -1345,8 +1345,8 @@ TEST(BtreePage, TableLeafBoundsAndInteriorPivotsMatchFullRowidSearch) {
     EXPECT_EQ(keys.back(), bounds.k_last);
     EXPECT_EQ(dense, bounds.dense);
 
-    for (const std::int64_t target : {0LL, 499LL, 500LL, 501LL, 530LL, 563LL, 564LL, 593LL, 650LL,
-                                      keys.back(), keys.back() + 1}) {
+    for (const std::int64_t target : std::array<std::int64_t, 11>{
+             0, 499, 500, 501, 530, 563, 564, 593, 650, keys.back(), keys.back() + 1}) {
       const auto slow = page->SearchRowid(target);
       ASSERT_TRUE(slow.has_value());
       bool found = false;
@@ -1376,8 +1376,8 @@ TEST(BtreePage, TableLeafBoundsAndInteriorPivotsMatchFullRowidSearch) {
   std::array<std::int64_t, 15> pivots{};
   ASSERT_TRUE(interior->TryBuildTableInteriorPivots(pivots));
   const std::size_t n = interior->cell_count();
-  for (const std::int64_t target :
-       {1LL, 99LL, 100LL, 101LL, 400LL, 1600LL, 3200LL, 3250LL, 6399LL, 6400LL, 6401LL, 99999LL}) {
+  for (const std::int64_t target : std::array<std::int64_t, 12>{1, 99, 100, 101, 400, 1600, 3200,
+                                                                3250, 6399, 6400, 6401, 99999}) {
     const auto slow = interior->SearchRowid(target);
     ASSERT_TRUE(slow.has_value());
     std::size_t j = 0U;

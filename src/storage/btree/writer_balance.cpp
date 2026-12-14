@@ -2141,7 +2141,7 @@ Status CellArray::AppendPage(const MutableBtreePage& page, const BtreePageView& 
     const std::size_t old_size = cells_.size();
     const std::size_t old_copied = copied_size_;
     const std::size_t old_staged_sources = staged_source_count_;
-    const auto rollback_fast_push = [&]() noexcept {
+    const auto rollback_fast_push = [&]() {
       cells_.resize(old_size);
       copied_size_ = old_copied;
       for (std::size_t s = old_staged_sources; s < staged_source_count_; ++s) {
