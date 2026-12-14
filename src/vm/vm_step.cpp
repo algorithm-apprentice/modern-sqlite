@@ -93,7 +93,9 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                             progress_handler_->interval > 0U;
   if (first_step && !fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 16U && !has_progress &&
       limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
-    TryBuildFastOpsSafe();
+    if (!TryBuildFastOpsSafe()) {
+      return FailFast(Error::OutOfMemory());
+    }
   }
   if (!fast_ops_.ops.empty() && !has_progress &&
       limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
@@ -287,7 +289,10 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         if (target < cur_next_pc && !fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U &&
             !has_progress &&
             limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
-          TryBuildFastOpsSafe();
+          if (!TryBuildFastOpsSafe()) {
+            flush_counters();
+            return FailFast(Error::OutOfMemory());
+          }
           if (!fast_ops_.ops.empty()) {
             program_counter_ = target;
             flush_counters();
@@ -1111,7 +1116,10 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               if (!fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U && !has_progress &&
                   limits_.maximum_instructions_per_step ==
                       std::numeric_limits<std::uint64_t>::max()) {
-                TryBuildFastOpsSafe();
+                if (!TryBuildFastOpsSafe()) {
+                  flush_counters();
+                  return FailFast(Error::OutOfMemory());
+                }
                 if (!fast_ops_.ops.empty()) {
                   program_counter_ = op.next_target.value();
                   flush_counters();
@@ -1148,7 +1156,10 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               if (!fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U && !has_progress &&
                   limits_.maximum_instructions_per_step ==
                       std::numeric_limits<std::uint64_t>::max()) {
-                TryBuildFastOpsSafe();
+                if (!TryBuildFastOpsSafe()) {
+                  flush_counters();
+                  return FailFast(Error::OutOfMemory());
+                }
                 if (!fast_ops_.ops.empty()) {
                   program_counter_ = op.next_target.value();
                   flush_counters();
@@ -2460,7 +2471,10 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         program_counter_ < next_pc && !fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U &&
         !has_progress &&
         limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
-      TryBuildFastOpsSafe();
+      if (!TryBuildFastOpsSafe()) {
+        flush_counters();
+        return FailFast(Error::OutOfMemory());
+      }
       if (!fast_ops_.ops.empty()) {
         flush_counters();
         return TryRunFastOps(step_out);

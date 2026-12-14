@@ -163,14 +163,16 @@ Status Vm::Impl::ExecFastInsertRelation(const FastOp& op, bool& duplicate_out) {
   return {};
 }
 
-void Vm::Impl::TryBuildFastOpsSafe() noexcept {
+bool Vm::Impl::TryBuildFastOpsSafe() noexcept {
   fast_ops_attempted_ = true;
   try {
     BuildFastOps();
+    return true;
   } catch (const std::bad_alloc&) {
     fast_ops_.ops.clear();
     fast_ops_.orig_to_fast_pc.clear();
     fast_ops_.hoisted_constants.clear();
+    return false;
   }
 }
 

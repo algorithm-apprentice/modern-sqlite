@@ -1293,7 +1293,7 @@ struct Vm::Impl {
                                                      bool allow_format4_ints);
   [[nodiscard]] Result<bool> ExecFastCallColumnScalar(const vm_detail::FastOp& op,
                                                       bool allow_format4_ints);
-  void TryBuildFastOpsSafe() noexcept;
+  [[nodiscard]] bool TryBuildFastOpsSafe() noexcept;
 
   [[nodiscard]] bool CheckProgressCallback(std::uint64_t delta_ops) noexcept;
 

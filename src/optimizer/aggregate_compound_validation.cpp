@@ -1551,10 +1551,7 @@ bool UsesEphemeralSetCompound(const BoundQueryView& bound) noexcept {
     return false;
   }
   const CompoundOperator op = operations.front();
-  if (op == CompoundOperator::UnionAll) {
-    return false;
-  }
-  if (op == CompoundOperator::Union && bound.limit() != nullptr) {
+  if (op != CompoundOperator::Except && op != CompoundOperator::Intersect) {
     return false;
   }
   const auto has_table = [](const BoundQueryCore& core) noexcept {

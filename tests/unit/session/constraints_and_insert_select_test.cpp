@@ -885,7 +885,8 @@ TEST(ConstraintsAndInsertSelect, AutomaticRangeJoinEphemeralSetAndRecursiveFastO
             QueryRows(session, "SELECT k, n FROM a EXCEPT SELECT k, n FROM b LIMIT 0"));
   EXPECT_EQ((std::vector<std::string>{"NULL|NULL", "'Beta'|2"}),
             QueryRows(session, "SELECT k, n FROM a INTERSECT SELECT k, n FROM b"));
-  // INTERSECT must preserve left-arm representative storage class (INTEGER 1 vs REAL 1.0).
+  // INTERSECT preserves left-arm representative (INTEGER 1 vs REAL 1.0), while UNION keeps the
+  // right-most representative (SQLite 3.54.0 parity).
   Exec(session, "CREATE TABLE t_int(v BLOB)");
   Exec(session, "CREATE TABLE t_real(v BLOB)");
   Exec(session, "INSERT INTO t_int VALUES (1)");
@@ -894,8 +895,12 @@ TEST(ConstraintsAndInsertSelect, AutomaticRangeJoinEphemeralSetAndRecursiveFastO
             QueryRows(session,
                       "SELECT typeof(v), v FROM (SELECT v FROM t_int INTERSECT SELECT v FROM "
                       "t_real)"));
+  EXPECT_EQ((std::vector<std::string>{"'real'|1.000000"}),
+            QueryRows(session,
+                      "SELECT typeof(v), v FROM (SELECT v FROM t_int UNION SELECT v FROM "
+                      "t_real)"));
   EXPECT_EQ(
-      (std::vector<std::string>{"NULL|NULL", "'Alpha'|1", "'Beta'|2", "'Delta'|4", "'Gamma'|3"}),
+      (std::vector<std::string>{"NULL|NULL", "'Alpha'|1", "'BETA'|2", "'Delta'|4", "'Gamma'|3"}),
       QueryRows(session, "SELECT k, n FROM a UNION SELECT k, n FROM b"));
   // Subquery destinations: EXISTS, Scalar, IN, and empty-left short-circuit.
   EXPECT_EQ(
