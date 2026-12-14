@@ -51,10 +51,10 @@ namespace modern_sqlite::session_detail {
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepPragmaAutoVacuumWriteImpl(Statement& stmt) {
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
-    if (!stmt.pragma.has_value()) {
+    if (stmt.cold == nullptr || !stmt.cold->pragma.has_value()) {
       return stmt.Fail(DdlStepInternal("auto_vacuum PRAGMA missing bound command"));
     }
-    const BoundPragma& pragma = *stmt.pragma;
+    const BoundPragma& pragma = *stmt.cold->pragma;
     if (stmt.state->interrupted.load(std::memory_order_acquire)) {
       return stmt.Fail(DdlStepError(ErrorCode::Interrupted, "PRAGMA execution was interrupted"));
     }

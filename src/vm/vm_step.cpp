@@ -1144,6 +1144,19 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               PrimeFastLocalRow(rt, local, rid);
               if (has_next) {
                 pc = instructions + op.next_target.value();
+                if (!fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U && !has_progress &&
+                    limits_.maximum_instructions_per_step ==
+                        std::numeric_limits<std::uint64_t>::max()) {
+                  if (!TryBuildFastOpsSafe()) {
+                    flush_counters();
+                    return FailFast(Error::OutOfMemory());
+                  }
+                  if (!fast_ops_.ops.empty()) {
+                    program_counter_ = op.next_target.value();
+                    flush_counters();
+                    return TryRunFastOps(step_out);
+                  }
+                }
               }
               continue;
             }
@@ -1196,7 +1209,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                 if (src.kind == CursorFieldSourceKind::RecordField) {
                   bool ready = rt.has_fast_local_row && rt.fast_row_counter == fast_row_epoch_;
                   if (!ready) {
-                    ready = TryPopulateFastRowForReadField(rt);
+                    ready = TryPopulateFastRowForReadField(op.cursor, rt);
                   }
                   if (ready) {
                     const bool already_reset =
@@ -1352,6 +1365,39 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                     }
                   }
                   break;
+                case BuiltinScalarKind::Round:
+                  if (arg_count == 1U || arg_count == 2U) {
+                    const SqlValue& a0 = regs[arg_base];
+                    const SqlValueType t0 = a0.type();
+                    if (t0 == SqlValueType::Null) {
+                      SqlValueAccess::SetNull(regs[op.output.value()]);
+                      continue;
+                    }
+                    int digits = 0;
+                    bool arg1_ok = true;
+                    if (arg_count == 2U) {
+                      const SqlValue& a1 = regs[arg_base + 1U];
+                      const SqlValueType t1 = a1.type();
+                      if (t1 == SqlValueType::Null) {
+                        SqlValueAccess::SetNull(regs[op.output.value()]);
+                        continue;
+                      }
+                      if (t1 == SqlValueType::Integer) {
+                        const std::int64_t raw = SqlValueAccess::Integer(a1);
+                        digits = raw > 30 ? 30 : (raw > 0 ? static_cast<int>(raw) : 0);
+                      } else {
+                        arg1_ok = false;
+                      }
+                    }
+                    if (arg1_ok && (t0 == SqlValueType::Real || t0 == SqlValueType::Integer)) {
+                      const double d = t0 == SqlValueType::Real
+                                           ? SqlValueAccess::Real(a0)
+                                           : static_cast<double>(SqlValueAccess::Integer(a0));
+                      SqlValueAccess::SetReal(regs[op.output.value()], RoundSqliteReal(d, digits));
+                      continue;
+                    }
+                  }
+                  break;
                 case BuiltinScalarKind::Length:
                   if (arg_count == 1U) {
                     const SqlValue& a0 = regs[arg_base];
@@ -1479,29 +1525,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           if (src.kind == CursorFieldSourceKind::RecordField) {
             bool ready = rt.has_fast_local_row && rt.fast_row_counter == fast_row_epoch_;
             if (!ready) {
-              if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
-                ByteView local{};
-                std::int64_t rid = 0;
-                if (tbl->TryBorrowLocalPayload(local, &rid)) {
-                  PrimeFastLocalRow(rt, local, rid);
-                  ready = true;
-                }
-              } else if (const auto* mut = std::get_if<TableBtreeMutationCursor>(&rt.storage);
-                         mut != nullptr) {
-                ByteView local{};
-                std::int64_t rid = 0;
-                if (mut->TryBorrowLocalPayload(local, &rid)) {
-                  PrimeFastLocalRow(rt, local, rid);
-                  ready = true;
-                }
-              } else if (const auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage);
-                         idx != nullptr) {
-                ByteView local{};
-                if (idx->TryBorrowLocalPayload(local)) {
-                  PrimeFastLocalRow(rt, local, std::nullopt);
-                  ready = true;
-                }
-              }
+              ready = TryPopulateFastRowForReadField(op.cursor, rt);
             }
             if (ready) {
               const bool already_reset =
@@ -1564,23 +1588,9 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               SqlValueAccess::SetInteger(regs[op.output.value()], rt.fast_rowid);
               continue;
             }
-            if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
-              ByteView local{};
-              std::int64_t rid = 0;
-              if (tbl->TryBorrowLocalPayload(local, &rid)) {
-                PrimeFastLocalRow(rt, local, rid);
-                SqlValueAccess::SetInteger(regs[op.output.value()], rid);
-                continue;
-              }
-            } else if (const auto* mut = std::get_if<TableBtreeMutationCursor>(&rt.storage);
-                       mut != nullptr) {
-              ByteView local{};
-              std::int64_t rid = 0;
-              if (mut->TryBorrowLocalPayload(local, &rid)) {
-                PrimeFastLocalRow(rt, local, rid);
-                SqlValueAccess::SetInteger(regs[op.output.value()], rid);
-                continue;
-              }
+            if (TryPopulateFastRowForReadField(op.cursor, rt) && rt.has_fast_rowid) {
+              SqlValueAccess::SetInteger(regs[op.output.value()], rt.fast_rowid);
+              continue;
             }
           } else if (src.kind == CursorFieldSourceKind::Null) {
             SqlValueAccess::SetNull(regs[op.output.value()]);
@@ -1597,23 +1607,9 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
             SqlValueAccess::SetInteger(regs[op.output.value()], rt.fast_rowid);
             continue;
           }
-          if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
-            ByteView local{};
-            std::int64_t rid = 0;
-            if (tbl->TryBorrowLocalPayload(local, &rid)) {
-              PrimeFastLocalRow(rt, local, rid);
-              SqlValueAccess::SetInteger(regs[op.output.value()], rid);
-              continue;
-            }
-          } else if (const auto* mut = std::get_if<TableBtreeMutationCursor>(&rt.storage);
-                     mut != nullptr) {
-            ByteView local{};
-            std::int64_t rid = 0;
-            if (mut->TryBorrowLocalPayload(local, &rid)) {
-              PrimeFastLocalRow(rt, local, rid);
-              SqlValueAccess::SetInteger(regs[op.output.value()], rid);
-              continue;
-            }
+          if (TryPopulateFastRowForReadField(op.cursor, rt) && rt.has_fast_rowid) {
+            SqlValueAccess::SetInteger(regs[op.output.value()], rt.fast_rowid);
+            continue;
           }
         }
         break;
@@ -1758,6 +1754,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       case InstructionKind::NextSorter: {
         const auto& op = InstructionGet<NextSorterInstruction>(instruction);
         RecordSorter& rt = vm_detail::VerifiedOpen(sorters_[op.sorter.value()]);
+        sorter_caches_[op.sorter.value()].Invalidate();
         bool advanced_fast = false;
         if (rt.TryNextInMemory(advanced_fast)) {
           if (advanced_fast) {

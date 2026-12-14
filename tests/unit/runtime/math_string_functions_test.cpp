@@ -420,5 +420,45 @@ TEST(MathStringFunctionsTest, MetadataCompileOptionsAndRandomFunctions) {
   EXPECT_FALSE(too_big.statement->Step().has_value());
 }
 
+TEST(MathStringFunctionsTest, RoundFastPathAndHalfwayBoundaries) {
+  auto session = Must(WriteSession::Open(":memory:"));
+  ExecAll(session, "CREATE TABLE nums(id INTEGER PRIMARY KEY, x REAL, d INT)");
+  ExecAll(session, "BEGIN");
+  for (int i = 1; i <= 160; ++i) {
+    const double val = (static_cast<double>(i) - 80.5) * 0.125;
+    ExecAll(session, "INSERT INTO nums VALUES(" + std::to_string(i) + ", " + std::to_string(val) +
+                         ", " + std::to_string(i % 4) + ")");
+  }
+  ExecAll(session, "COMMIT");
+
+  // Direct scalar boundary checks (fast path, halfway ties, negative zero, extreme digits/scale).
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(0.5)").real_value().value_or(-99.0), 1.0);
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(-0.5)").real_value().value_or(99.0), -1.0);
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(2.5)").real_value().value_or(-99.0), 3.0);
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(-2.5)").real_value().value_or(99.0), -3.0);
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(1.2345, 2)").real_value().value_or(-99.0), 1.23);
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(-1.2345, 2)").real_value().value_or(99.0), -1.23);
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(1.236, 2)").real_value().value_or(-99.0), 1.24);
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(0.125, 2)").real_value().value_or(-99.0), 0.13);
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(-0.125, 2)").real_value().value_or(99.0), -0.13);
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(1.234567891, 9)").real_value().value_or(-99.0),
+                   1.234567891);
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(1.2345678915, 10)").real_value().value_or(-99.0),
+                   1.2345678915);
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(42, 2)").real_value().value_or(-99.0), 42.0);
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(12.7, -3)").real_value().value_or(-99.0), 13.0);
+  EXPECT_DOUBLE_EQ(QueryScalar(session, "round(1e16, 2)").real_value().value_or(-99.0), 1e16);
+  EXPECT_EQ(QueryScalar(session, "round(NULL, 2)").type(), SqlValueType::Null);
+  EXPECT_EQ(QueryScalar(session, "round(1.5, NULL)").type(), SqlValueType::Null);
+
+  // Trigger FastOps loop (> 64 rows) exercising BuiltinScalarKind::Round both 1-arg and 2-arg.
+  const auto fast_sum = QueryScalar(session, "SUM(round(x, 2) + round(x, d) + round(x)) FROM nums");
+  ASSERT_EQ(fast_sum.type(), SqlValueType::Real);
+  const auto expected_sum = QueryScalar(
+      session, "SUM(round(CAST(x AS TEXT), 2) + round(CAST(x AS TEXT), d) + round(x)) FROM nums");
+  ASSERT_EQ(expected_sum.type(), SqlValueType::Real);
+  EXPECT_NEAR(*fast_sum.real_value(), *expected_sum.real_value(), 1e-9);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

@@ -203,10 +203,9 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
   [[nodiscard]] std::uint64_t LoadBulkField(std::uint64_t offset,
                                             BulkHeaderField field) const noexcept {
     std::uint64_t value = 0U;
-    std::memcpy(
-        &value,
-        bulk_memory.view().data() + static_cast<std::size_t>(offset) + BulkFieldOffset(field),
-        sizeof(std::uint64_t));
+    std::memcpy(&value,
+                bulk_view.data() + static_cast<std::size_t>(offset) + BulkFieldOffset(field),
+                sizeof(std::uint64_t));
     return value;
   }
 
@@ -224,7 +223,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     const std::uint64_t packed = LoadBulkField(offset, BulkHeaderField::SizeAndHeaderOffset);
     const auto record_size = static_cast<std::size_t>(packed >> 8U);
     const std::size_t start = static_cast<std::size_t>(offset) + kBulkHeaderSize;
-    return bulk_memory.view().subspan(start, record_size);
+    return bulk_view.subspan(start, record_size);
   }
 
   [[nodiscard]] RecordView BulkView(std::uint64_t offset) const noexcept {
@@ -235,7 +234,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     const auto header_end = static_cast<std::size_t>(packed1 >> 16U);
     const auto field_count = static_cast<std::size_t>(packed1 & 0xffffU);
     const ByteView encoded =
-        bulk_memory.view().subspan(static_cast<std::size_t>(offset) + kBulkHeaderSize, record_size);
+        bulk_view.subspan(static_cast<std::size_t>(offset) + kBulkHeaderSize, record_size);
     auto rebound = record_codec_detail::ValidatedRecordAccess::Rebind(
         encoded, record_codec_detail::ValidatedRecordLayout{
                      .encoded_size = record_size,
@@ -368,6 +367,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
       std::ranges::copy(bulk_memory.view().first(bulk_used), replacement.mutable_view().begin());
     }
     bulk_memory = std::move(replacement);
+    bulk_view = bulk_memory.view();
     bulk_charged_bytes = actual_charge;
     entry_memory_bytes = actual_charge;
     return {};
@@ -781,6 +781,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
   void DestroyListWithoutAccounting() noexcept {
     if (UsesBulkArena()) {
       bulk_memory = ByteBuffer{};
+      bulk_view = {};
       bulk_used = 0;
       bulk_charged_bytes = 0;
       bulk_head = kNoBulkOffset;
@@ -1532,6 +1533,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
   Entry* tail = nullptr;
   Entry* current = nullptr;
   ByteBuffer bulk_memory;
+  ByteView bulk_view{};
   std::size_t bulk_used = 0;
   std::size_t bulk_charged_bytes = 0;
   std::uint64_t bulk_head = kNoBulkOffset;
@@ -1937,8 +1939,14 @@ bool RecordSorter::TryBorrowCurrentBytes(ByteView& out) const noexcept {
 }
 
 bool RecordSorter::TryNextInMemory(bool& advanced_out) noexcept {
+  ByteView unused{};
+  return TryNextInMemoryBytes(advanced_out, unused);
+}
+
+bool RecordSorter::TryNextInMemoryBytes(bool& advanced_out, ByteView& current_bytes_out) noexcept {
   if (impl_ == nullptr || impl_->state != RecordSorterState::Positioned ||
-      impl_->merge != nullptr) {
+      impl_->merge != nullptr ||
+      temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
     return false;
   }
   if (impl_->current == nullptr) {
@@ -1949,18 +1957,22 @@ bool RecordSorter::TryNextInMemory(bool& advanced_out) noexcept {
     if (impl_->bulk_current == Impl::kNoBulkOffset) {
       impl_->state = RecordSorterState::Exhausted;
       advanced_out = false;
+      current_bytes_out = {};
       return true;
     }
     advanced_out = true;
+    current_bytes_out = impl_->BulkRecord(impl_->bulk_current);
     return true;
   }
   impl_->current = impl_->current->next.get();
   if (impl_->current == nullptr) {
     impl_->state = RecordSorterState::Exhausted;
     advanced_out = false;
+    current_bytes_out = {};
     return true;
   }
   advanced_out = true;
+  current_bytes_out = impl_->current->encoded();
   return true;
 }
 

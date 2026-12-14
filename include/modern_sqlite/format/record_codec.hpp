@@ -300,9 +300,7 @@ struct RecordIntSpec {
     std::memcpy(&raw, avail_bytes.data(), sizeof(raw));
     const std::uint64_t be = std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
     const std::uint8_t shift = kRightShift[serial_type];
-    const std::uint64_t shifted = be >> shift;
-    const std::uint64_t sign_bit = std::uint64_t{1} << (63U - shift);
-    return std::bit_cast<std::int64_t>((shifted ^ sign_bit) - sign_bit);
+    return std::bit_cast<std::int64_t>(be) >> shift;
   }
   return DecodeRecordSignedInt(avail_bytes.data(), serial_type);
 }
@@ -528,7 +526,8 @@ class RecordColumnLayout final {
     if (st == 8U || st == 9U || st <= 6U) {
       return FastRecordScalar{
           .kind = FastRecordScalarKind::Integer,
-          .integer_value = DecodeRecordSignedInt(base + e.offset, static_cast<std::uint8_t>(st)),
+          .integer_value = DecodeRecordSignedIntFast(
+              ByteView{base + e.offset, payload_size_ - e.offset}, static_cast<std::uint8_t>(st)),
       };
     }
     if (st == 7U) {
@@ -629,7 +628,7 @@ class RecordColumnLayout final {
   if (st == 8U || st == 9U || st <= 6U) {
     return FastRecordScalar{
         .kind = FastRecordScalarKind::Integer,
-        .integer_value = DecodeRecordSignedInt(base + offset, st),
+        .integer_value = DecodeRecordSignedIntFast(ByteView{base + offset, len - offset}, st),
     };
   }
   if (st == 7U) {

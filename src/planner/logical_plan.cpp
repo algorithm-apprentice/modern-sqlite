@@ -14,6 +14,8 @@
 #include <variant>
 #include <vector>
 
+#include "modern_sqlite/base/compiler_continuation.hpp"
+
 namespace modern_sqlite {
 namespace {
 
@@ -157,33 +159,37 @@ struct AdvancedOrderLayout {
       .set_then_order = BoundQueryHasCompoundOrderWrapper(bound_select.query()),
   };
 
-  std::vector<bool> complete_rows(cores.size(), false);
+  compiler_detail::SmallBuffer<std::uint8_t, 8U> complete_rows;
+  complete_rows.assign(cores.size(), 0U);
   for (std::size_t core_index = 0; core_index < cores.size(); ++core_index) {
     if (std::holds_alternative<BoundValuesCore>(cores[core_index])) {
-      complete_rows[core_index] = true;
+      complete_rows[core_index] = 1U;
     } else {
       complete_rows[core_index] =
-          std::get<BoundSelectCore>(cores[core_index]).quantifier == SelectQuantifier::Distinct;
+          std::get<BoundSelectCore>(cores[core_index]).quantifier == SelectQuantifier::Distinct
+              ? 1U
+              : 0U;
     }
   }
   for (std::size_t operation = 0; operation < bound_select.compound_operators().size();
        ++operation) {
     if (bound_select.compound_operators()[operation] != CompoundOperator::UnionAll) {
-      std::fill_n(complete_rows.begin(), operation + 2U, true);
+      std::fill_n(complete_rows.begin(), operation + 2U, std::uint8_t{1U});
     }
   }
   if (layout.set_then_order) {
-    std::ranges::fill(complete_rows, true);
+    std::ranges::fill(complete_rows.span(), std::uint8_t{1U});
   }
 
   layout.core_layouts.reserve(cores.size());
   for (std::size_t core_index = 0; core_index < cores.size(); ++core_index) {
+    const bool is_complete = complete_rows[core_index] != 0U;
     auto core_layout = planner_detail::BuildCoreOrderLayout(
         core_index, BoundCoreResultColumns(cores[core_index]), terms,
-        bound_select.limit() != nullptr && !complete_rows[core_index]
+        bound_select.limit() != nullptr && !is_complete
             ? OrderEvaluationSchedule::KeysThenAdmissionThenPayload
             : OrderEvaluationSchedule::PayloadThenKeys,
-        complete_rows[core_index]);
+        is_complete);
     if (!core_layout.has_value()) {
       return std::unexpected(std::move(core_layout.error()));
     }
@@ -648,6 +654,7 @@ std::expected<LogicalCoreOrderLayout, LogicalPlanError> BuildCoreOrderLayout(
                                                     .expression = term.expression});
     }
   }
+  layout.payload_values.reserve(results.size());
   for (std::size_t column = 0; column < results.size(); ++column) {
     if (layout.output_fields[column].kind != SortOutputFieldKind::Key) {
       layout.payload_values.push_back(value_for_column(column));
@@ -979,7 +986,7 @@ class LogicalPlanBuilder final {
       return LogicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
     };
 
-    std::vector<LogicalNodeId> core_roots;
+    compiler_detail::SmallBuffer<LogicalNodeId, 8U> core_roots;
     core_roots.reserve(bound_select.query_cores().size());
     for (std::size_t core_index = 0; core_index < bound_select.query_cores().size(); ++core_index) {
       const BoundQueryCore& core = bound_select.query_cores()[core_index];
@@ -1084,7 +1091,7 @@ class LogicalPlanBuilder final {
       core_roots.push_back(input);
     }
 
-    LogicalNodeId input = core_roots.front();
+    LogicalNodeId input = core_roots[0];
     for (std::size_t index = 0; index < bound_select.compound_operators().size(); ++index) {
       std::vector<BoundCollationId> collations{
           bound_select.compound_collations().begin(),

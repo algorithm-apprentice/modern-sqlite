@@ -366,7 +366,7 @@ struct SubqueryRewriter final {
   };
 
   void ScanSourceRefs(BoundExpressionId root, const BoundTableSource& target,
-                      std::vector<std::size_t>* local_col_counts, SourceRefScan* scan) const {
+                      std::span<std::size_t> local_col_counts, SourceRefScan* scan) const {
     struct Frame {
       BoundExpressionId id;
       std::size_t next_child = 0U;
@@ -383,11 +383,10 @@ struct SubqueryRewriter final {
           if (col->column.value() < impl->source_columns.size()) {
             const BoundSourceColumn& sc = impl->source_columns[col->column.value()];
             if (sc.source == target.id) {
-              if (local_col_counts != nullptr &&
-                  col->column.value() >= target.source_column_begin) {
+              if (!local_col_counts.empty() && col->column.value() >= target.source_column_begin) {
                 const std::size_t local = col->column.value() - target.source_column_begin;
-                if (local < local_col_counts->size()) {
-                  ++(*local_col_counts)[local];
+                if (local < local_col_counts.size()) {
+                  ++local_col_counts[local];
                 }
               }
             } else if (scan != nullptr) {
@@ -426,7 +425,8 @@ struct SubqueryRewriter final {
     }
   }
 
-  void CollectLeafExpressions(BoundExpressionId root, std::vector<BoundExpressionId>* out) const {
+  template <typename OutBuffer>
+  void CollectLeafExpressions(BoundExpressionId root, OutBuffer* out) const {
     struct Frame {
       BoundExpressionId id;
       std::size_t next_child = 0U;
@@ -996,12 +996,13 @@ struct SubqueryRewriter final {
       return false;
     }
     if (outer_q.core_count != 1U) {
+      compiler_detail::SmallBuffer<std::size_t, 16U> counts;
       for (const BoundOrderingTerm& term : outer_q.order_by) {
-        std::vector<std::size_t> counts(S.source_column_count, 0U);
+        counts.assign(S.source_column_count, 0U);
         SourceRefScan scan{};
-        ScanSourceRefs(term.expression, S, &counts, &scan);
+        ScanSourceRefs(term.expression, S, counts.span(), &scan);
         if (scan.saw_target_rowid ||
-            std::ranges::any_of(counts, [](std::size_t n) { return n > 0U; })) {
+            std::ranges::any_of(counts.span(), [](std::size_t n) { return n > 0U; })) {
           return false;
         }
       }
@@ -1053,7 +1054,8 @@ struct SubqueryRewriter final {
 
     // Scan all references to S AND pre-check expression depths BEFORE any mutation so deep valid
     // SQL cleanly declines flattening instead of failing with ExpressionDepthExceeded.
-    std::vector<std::size_t> ref_counts(S.source_column_count, 0U);
+    compiler_detail::SmallBuffer<std::size_t, 16U> ref_counts;
+    ref_counts.assign(S.source_column_count, 0U);
     SourceRefScan outer_scan{};
     bool depth_exceeded = false;
     const auto scan_expr = [&](BoundExpressionId e) {
@@ -1061,7 +1063,7 @@ struct SubqueryRewriter final {
         depth_exceeded = true;
         return;
       }
-      ScanSourceRefs(e, S, &ref_counts, &outer_scan);
+      ScanSourceRefs(e, S, ref_counts.span(), &outer_scan);
     };
     for (const BoundTableSource& ts : outer_core->table_sources) {
       if (ts.on.has_value()) {
@@ -1122,7 +1124,7 @@ struct SubqueryRewriter final {
 
     // Validate projected columns of sub_core (checking subqueries even on unreferenced columns so
     // child queries are never orphaned!).
-    std::vector<BoundExpressionId> replacements;
+    compiler_detail::SmallBuffer<BoundExpressionId, 16U> replacements;
     replacements.reserve(sub_core->result_columns.size());
     for (std::size_t c = 0; c < sub_core->result_columns.size(); ++c) {
       const BoundExpressionId rep = sub_core->result_columns[c].expression;
@@ -1146,7 +1148,7 @@ struct SubqueryRewriter final {
     SmallExprMap subst_cache{impl->expressions.size()};
     const CloneOptions keep_opts{.on_origin_mode = OnOriginMode::Keep};
     const auto rewrite_id = [&](BoundExpressionId& id) -> BindExpected<void> {
-      auto next = SubstituteColumns(id, S, replacements, keep_opts, subst_cache);
+      auto next = SubstituteColumns(id, S, replacements.span(), keep_opts, subst_cache);
       if (!next.has_value()) {
         return std::unexpected(std::move(next.error()));
       }
@@ -1217,10 +1219,11 @@ struct SubqueryRewriter final {
         }
       }
       const auto expand_leaves = [&](std::vector<BoundExpressionId>& leaves) -> BindExpected<void> {
-        std::vector<BoundExpressionId> rebuilt;
+        compiler_detail::SmallBuffer<BoundExpressionId, 16U> rebuilt;
         rebuilt.reserve(leaves.size());
-        std::vector<BoundSourceLeafIdentity> seen_identities;
+        compiler_detail::SmallBuffer<BoundSourceLeafIdentity, 16U> seen_identities;
         seen_identities.reserve(leaves.size());
+        compiler_detail::SmallBuffer<BoundExpressionId, 16U> extracted;
         const auto push_unique_leaf = [&](BoundExpressionId candidate) {
           if (candidate.value() >= impl->expressions.size()) {
             return;
@@ -1230,7 +1233,7 @@ struct SubqueryRewriter final {
           if (!identity.has_value()) {
             return;
           }
-          if (std::ranges::find(seen_identities, *identity) == seen_identities.end()) {
+          if (!std::ranges::contains(seen_identities.span(), *identity)) {
             seen_identities.push_back(*identity);
             rebuilt.push_back(candidate);
           }
@@ -1243,14 +1246,14 @@ struct SubqueryRewriter final {
           if (next == leaf) {
             push_unique_leaf(leaf);
           } else {
-            std::vector<BoundExpressionId> extracted;
+            extracted.clear();
             CollectLeafExpressions(next, &extracted);
-            for (const BoundExpressionId sub_leaf : extracted) {
+            for (const BoundExpressionId sub_leaf : extracted.span()) {
               push_unique_leaf(sub_leaf);
             }
           }
         }
-        leaves = std::move(rebuilt);
+        leaves.assign(rebuilt.begin(), rebuilt.end());
         return {};
       };
       if (auto r = expand_leaves(agg.source_leaves); !r.has_value()) {
@@ -1299,79 +1302,93 @@ struct SubqueryRewriter final {
 
     const std::optional<BoundExpressionId> outer_on = outer_core->table_sources[pos].on;
 
-    std::vector<BoundTableSource> spliced = sub_core->table_sources;
-    spliced[0].join = S.join;
-    if (left_join_flatten) {
-      std::optional<BoundExpressionId> combined_on = outer_on;
-      if (sub_core->where.has_value()) {
-        const CloneOptions stamp_opts{
-            .on_origin_mode = OnOriginMode::Stamp,
-            .stamp_on_origin = BoundOnOrigin{static_cast<std::uint8_t>(pos)},
-        };
-        auto stamped = RestampOnOrigin(*sub_core->where, stamp_opts);
-        if (!stamped.has_value()) {
-          return std::unexpected(std::move(stamped.error()));
-        }
-        if (combined_on.has_value()) {
-          auto merged = AppendLogicalAnd(*combined_on, *stamped,
-                                         BoundOnOrigin{static_cast<std::uint8_t>(pos)});
-          if (!merged.has_value()) {
-            return std::unexpected(std::move(merged.error()));
+    const auto prepare_first_spliced = [&](BoundTableSource& first_spliced) -> BindExpected<void> {
+      first_spliced.join = S.join;
+      if (left_join_flatten) {
+        std::optional<BoundExpressionId> combined_on = outer_on;
+        if (sub_core->where.has_value()) {
+          const CloneOptions stamp_opts{
+              .on_origin_mode = OnOriginMode::Stamp,
+              .stamp_on_origin = BoundOnOrigin{static_cast<std::uint8_t>(pos)},
+          };
+          auto stamped = RestampOnOrigin(*sub_core->where, stamp_opts);
+          if (!stamped.has_value()) {
+            return std::unexpected(std::move(stamped.error()));
           }
-          combined_on = *merged;
-        } else {
-          combined_on = *stamped;
-        }
-      }
-      spliced[0].on = combined_on;
-      for (std::size_t c = 0; c < spliced[0].source_column_count; ++c) {
-        if (spliced[0].source_column_begin + c < impl->source_columns.size()) {
-          impl->source_columns[spliced[0].source_column_begin + c].source_nullable = true;
-        }
-      }
-    } else {
-      if (outer_on.has_value()) {
-        if (spliced[0].on.has_value()) {
-          auto merged = AppendLogicalAnd(*outer_on, *spliced[0].on,
-                                         BoundOnOrigin{static_cast<std::uint8_t>(pos)});
-          if (!merged.has_value()) {
-            return std::unexpected(std::move(merged.error()));
+          if (combined_on.has_value()) {
+            auto merged = AppendLogicalAnd(*combined_on, *stamped,
+                                           BoundOnOrigin{static_cast<std::uint8_t>(pos)});
+            if (!merged.has_value()) {
+              return std::unexpected(std::move(merged.error()));
+            }
+            combined_on = *merged;
+          } else {
+            combined_on = *stamped;
           }
-          spliced[0].on = *merged;
-        } else {
-          spliced[0].on = outer_on;
         }
-      }
-      if (sub_core->where.has_value()) {
-        if (outer_core->where.has_value()) {
-          auto merged = AppendLogicalAnd(*outer_core->where, *sub_core->where);
-          if (!merged.has_value()) {
-            return std::unexpected(std::move(merged.error()));
+        first_spliced.on = combined_on;
+        for (std::size_t c = 0; c < first_spliced.source_column_count; ++c) {
+          if (first_spliced.source_column_begin + c < impl->source_columns.size()) {
+            impl->source_columns[first_spliced.source_column_begin + c].source_nullable = true;
           }
-          outer_core->where = *merged;
-        } else {
-          outer_core->where = sub_core->where;
         }
-      }
-      if (sub_core->pre_having_where.has_value()) {
-        if (outer_core->pre_having_where.has_value()) {
-          auto merged =
-              AppendLogicalAnd(*outer_core->pre_having_where, *sub_core->pre_having_where);
-          if (!merged.has_value()) {
-            return std::unexpected(std::move(merged.error()));
+      } else {
+        if (outer_on.has_value()) {
+          if (first_spliced.on.has_value()) {
+            auto merged = AppendLogicalAnd(*outer_on, *first_spliced.on,
+                                           BoundOnOrigin{static_cast<std::uint8_t>(pos)});
+            if (!merged.has_value()) {
+              return std::unexpected(std::move(merged.error()));
+            }
+            first_spliced.on = *merged;
+          } else {
+            first_spliced.on = outer_on;
           }
-          outer_core->pre_having_where = *merged;
-        } else {
-          outer_core->pre_having_where = sub_core->pre_having_where;
+        }
+        if (sub_core->where.has_value()) {
+          if (outer_core->where.has_value()) {
+            auto merged = AppendLogicalAnd(*outer_core->where, *sub_core->where);
+            if (!merged.has_value()) {
+              return std::unexpected(std::move(merged.error()));
+            }
+            outer_core->where = *merged;
+          } else {
+            outer_core->where = sub_core->where;
+          }
+        }
+        if (sub_core->pre_having_where.has_value()) {
+          if (outer_core->pre_having_where.has_value()) {
+            auto merged =
+                AppendLogicalAnd(*outer_core->pre_having_where, *sub_core->pre_having_where);
+            if (!merged.has_value()) {
+              return std::unexpected(std::move(merged.error()));
+            }
+            outer_core->pre_having_where = *merged;
+          } else {
+            outer_core->pre_having_where = sub_core->pre_having_where;
+          }
         }
       }
-    }
+      return {};
+    };
 
-    outer_core->table_sources.erase(outer_core->table_sources.begin() +
-                                    static_cast<std::ptrdiff_t>(pos));
-    outer_core->table_sources.insert(
-        outer_core->table_sources.begin() + static_cast<std::ptrdiff_t>(pos), spliced.begin(),
-        spliced.end());
+    if (sub_core->table_sources.size() == 1U) {
+      BoundTableSource single = std::move(sub_core->table_sources[0]);
+      if (auto prep = prepare_first_spliced(single); !prep.has_value()) {
+        return std::unexpected(std::move(prep.error()));
+      }
+      outer_core->table_sources[pos] = std::move(single);
+    } else {
+      std::vector<BoundTableSource> spliced = sub_core->table_sources;
+      if (auto prep = prepare_first_spliced(spliced[0]); !prep.has_value()) {
+        return std::unexpected(std::move(prep.error()));
+      }
+      outer_core->table_sources.erase(outer_core->table_sources.begin() +
+                                      static_cast<std::ptrdiff_t>(pos));
+      outer_core->table_sources.insert(
+          outer_core->table_sources.begin() + static_cast<std::ptrdiff_t>(pos), spliced.begin(),
+          spliced.end());
+    }
     if (outer_core->table_sources.size() == 1U) {
       outer_core->source_column_begin = outer_core->table_sources[0].source_column_begin;
       outer_core->source_column_count = outer_core->table_sources[0].source_column_count;
@@ -1593,7 +1610,7 @@ struct SubqueryRewriter final {
 
   [[nodiscard]] ArmPushTarget ClassifyArmPushTarget(BoundExpressionId conjunct,
                                                     const BoundTableSource& target,
-                                                    const std::vector<std::size_t>& col_counts,
+                                                    std::span<const std::size_t> col_counts,
                                                     const BoundSelectCore& arm) const {
     if (arm.table_sources.empty() || arm.result_columns.size() != target.source_column_count) {
       return ArmPushTarget::None;
@@ -1690,23 +1707,25 @@ struct SubqueryRewriter final {
           !IsDeterministicNoSubquery(conjunct, false, false)) {
         return false;
       }
-      std::vector<std::size_t> col_counts(S.source_column_count, 0U);
+      compiler_detail::SmallBuffer<std::size_t, 16U> col_counts;
+      col_counts.assign(S.source_column_count, 0U);
       SourceRefScan scan{};
-      ScanSourceRefs(conjunct, S, &col_counts, &scan);
+      ScanSourceRefs(conjunct, S, col_counts.span(), &scan);
       if (scan.saw_other_source || scan.saw_target_rowid || scan.saw_subquery) {
         return false;
       }
-      if (!std::ranges::any_of(col_counts, [](std::size_t n) { return n > 0U; })) {
+      if (!std::ranges::any_of(col_counts.span(), [](std::size_t n) { return n > 0U; })) {
         return false;
       }
 
-      std::vector<ArmPushTarget> arm_targets(sub_q.core_count, ArmPushTarget::None);
+      compiler_detail::SmallBuffer<ArmPushTarget, 8U> arm_targets;
+      arm_targets.assign(sub_q.core_count, ArmPushTarget::None);
       for (std::size_t a = 0; a < sub_q.core_count; ++a) {
         const auto* arm = std::get_if<BoundSelectCore>(&impl->query_cores[sub_q.core_begin + a]);
         if (arm == nullptr) {
           return false;
         }
-        arm_targets[a] = ClassifyArmPushTarget(conjunct, S, col_counts, *arm);
+        arm_targets[a] = ClassifyArmPushTarget(conjunct, S, col_counts.span(), *arm);
         if (arm_targets[a] == ArmPushTarget::None) {
           return false;
         }
@@ -1715,13 +1734,13 @@ struct SubqueryRewriter final {
       const CloneOptions clear_opts{.on_origin_mode = OnOriginMode::Clear};
       for (std::size_t a = 0; a < sub_q.core_count; ++a) {
         auto& arm = std::get<BoundSelectCore>(impl->query_cores[sub_q.core_begin + a]);
-        std::vector<BoundExpressionId> reps;
+        compiler_detail::SmallBuffer<BoundExpressionId, 16U> reps;
         reps.reserve(arm.result_columns.size());
         for (const BoundResultColumn& rc : arm.result_columns) {
           reps.push_back(rc.expression);
         }
         SmallExprMap cache{impl->expressions.size()};
-        auto pushed = SubstituteColumns(conjunct, S, reps, clear_opts, cache);
+        auto pushed = SubstituteColumns(conjunct, S, reps.span(), clear_opts, cache);
         if (!pushed.has_value()) {
           return std::unexpected(std::move(pushed.error()));
         }

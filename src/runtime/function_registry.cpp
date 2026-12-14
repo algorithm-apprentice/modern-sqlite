@@ -2380,6 +2380,8 @@ const FunctionRegistry& CoreFunctionRegistry() noexcept {
         fn.builtin_kind_ = BuiltinScalarKind::Sqrt;
       } else if (n == "like") {
         fn.builtin_kind_ = BuiltinScalarKind::Like;
+      } else if (n == "round") {
+        fn.builtin_kind_ = BuiltinScalarKind::Round;
       }
     }
     return arr;

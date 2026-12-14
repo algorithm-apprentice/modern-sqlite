@@ -80,7 +80,10 @@ enum class BuiltinScalarKind : std::uint8_t {
   Abs,
   Sqrt,
   Like,
+  Round,
 };
+
+[[nodiscard]] double RoundSqliteReal(double value, int digits) noexcept;
 
 static_assert(ColumnArgumentUse{} == ColumnArgumentUse::FullValue);
 

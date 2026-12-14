@@ -267,24 +267,26 @@ namespace {
 }
 
 [[nodiscard]] bool CompiledStatementIsReadOnly(const CompiledStatement& compiled) noexcept {
-  if (compiled.triggered != nullptr || compiled.vtab_mutation != nullptr ||
-      compiled.alter.has_value() || compiled.create_vtab.has_value() ||
-      compiled.drop_object.has_value() || compiled.temp_ddl.has_value() ||
-      compiled.reindex.has_value() || compiled.ctas.has_value() || compiled.vacuum.has_value()) {
+  const ColdCommandState* const cold = compiled.cold.get();
+  if (cold != nullptr &&
+      (cold->triggered != nullptr || cold->vtab_mutation != nullptr || cold->alter.has_value() ||
+       cold->create_vtab.has_value() || cold->drop_object.has_value() ||
+       cold->temp_ddl.has_value() || cold->reindex.has_value() || cold->ctas.has_value() ||
+       cold->vacuum.has_value())) {
     return false;
   }
   if (compiled.execution != nullptr && compiled.execution->program != nullptr) {
     return compiled.execution->program->read_only();
   }
-  if (compiled.pragma.has_value()) {
-    const BoundPragmaKind kind = compiled.pragma->kind;
+  if (cold != nullptr && cold->pragma.has_value()) {
+    const BoundPragmaKind kind = cold->pragma->kind;
     if (kind == BoundPragmaKind::WalCheckpoint || kind == BoundPragmaKind::IncrementalVacuum) {
       return false;
     }
     if (kind == BoundPragmaKind::Optimize) {
-      return IsPragmaOptimizeDebugOnly(*compiled.pragma);
+      return IsPragmaOptimizeDebugOnly(*cold->pragma);
     }
-    if (!compiled.pragma->has_argument) {
+    if (!cold->pragma->has_argument) {
       return true;
     }
     return kind != BoundPragmaKind::UserVersion && kind != BoundPragmaKind::SchemaVersion &&
@@ -295,40 +297,44 @@ namespace {
 }
 
 [[nodiscard]] std::string_view SyntheticOperationName(const CompiledStatement& compiled) noexcept {
-  if (compiled.pragma.has_value()) {
+  const ColdCommandState* const cold = compiled.cold.get();
+  if (cold == nullptr) {
+    return "Noop";
+  }
+  if (cold->pragma.has_value()) {
     return "Pragma";
   }
-  if (compiled.alter.has_value()) {
+  if (cold->alter.has_value()) {
     return "AlterTable";
   }
-  if (compiled.create_vtab.has_value()) {
+  if (cold->create_vtab.has_value()) {
     return "VCreate";
   }
-  if (compiled.drop_object.has_value()) {
+  if (cold->drop_object.has_value()) {
     return "DropObject";
   }
-  if (compiled.temp_ddl.has_value()) {
+  if (cold->temp_ddl.has_value()) {
     return "TempDdl";
   }
-  if (compiled.reindex.has_value()) {
+  if (cold->reindex.has_value()) {
     return "Reindex";
   }
-  if (compiled.ctas.has_value()) {
+  if (cold->ctas.has_value()) {
     return "CreateTableAsSelect";
   }
-  if (compiled.attach_detach.has_value()) {
-    return compiled.attach_detach->is_attach ? "Attach" : "Detach";
+  if (cold->attach_detach.has_value()) {
+    return cold->attach_detach->is_attach ? "Attach" : "Detach";
   }
-  if (compiled.vacuum.has_value()) {
+  if (cold->vacuum.has_value()) {
     return "Vacuum";
   }
-  if (compiled.transaction.has_value()) {
+  if (cold->transaction.has_value()) {
     return "Transaction";
   }
-  if (compiled.triggered != nullptr) {
+  if (cold->triggered != nullptr) {
     return "TriggeredMutation";
   }
-  if (compiled.vtab_mutation != nullptr) {
+  if (cold->vtab_mutation != nullptr) {
     return "VUpdate";
   }
   return "Noop";
@@ -397,7 +403,7 @@ CompiledStatement ConvertCompiledToExplain(
 
   CompiledStatement explain_stmt{};
   explain_stmt.parameter_names = std::move(compiled.parameter_names);
-  explain_stmt.explain = std::move(data);
+  explain_stmt.ensure_cold().explain = std::move(data);
   explain_stmt.refreshes_catalog = false;
   return explain_stmt;
 }

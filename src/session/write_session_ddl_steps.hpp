@@ -11,11 +11,11 @@ template <typename Statement>
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
     auto acquired = AcquireVersionedDdlTransaction(
         stmt, already_recompiled, VersionedDdlAcquireOptions{.label = "ALTER TABLE"}, [&]() {
-          return stmt.alter.has_value()
+          return stmt.cold != nullptr && stmt.cold->alter.has_value()
                      ? VersionedDdlDescriptor{
                            .present = true,
-                           .required_version = stmt.alter->required_catalog_version,
-                           .target_db = stmt.alter->database_index,
+                           .required_version = stmt.cold->alter->required_catalog_version,
+                           .target_db = stmt.cold->alter->database_index,
                        }
                      : VersionedDdlDescriptor{};
         });
@@ -38,7 +38,7 @@ template <typename Statement>
         .foreign_keys = stmt.state->foreign_keys,
         .registrations = reg_snap.get(),
     };
-    const Status executed = ExecuteAlterTable(*stmt.alter, alter_ctx);
+    const Status executed = ExecuteAlterTable(*stmt.cold->alter, alter_ctx);
     if (!executed.has_value()) {
       return FailRollbackCombined(stmt, executed.error(), "ALTER TABLE rollback");
     }
@@ -57,11 +57,11 @@ template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepDropObjectImpl(Statement& stmt,
                                                    bool already_recompiled = false) {
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
-    if (stmt.drop_object.has_value() && !stmt.drop_object->no_op &&
-        stmt.state->catalog != nullptr &&
-        stmt.drop_object->required_catalog_version == stmt.state->catalog->version() &&
-        (stmt.drop_object->kind == BoundDropObjectKind::Table ||
-         stmt.drop_object->kind == BoundDropObjectKind::Index) &&
+    if (stmt.cold != nullptr && stmt.cold->drop_object.has_value() &&
+        !stmt.cold->drop_object->no_op && stmt.state->catalog != nullptr &&
+        stmt.cold->drop_object->required_catalog_version == stmt.state->catalog->version() &&
+        (stmt.cold->drop_object->kind == BoundDropObjectKind::Table ||
+         stmt.cold->drop_object->kind == BoundDropObjectKind::Index) &&
         (stmt.state->coordinator.statement_active() ||
          stmt.state->attached_dbs.HasAnyActiveStatement())) {
       return stmt.Fail(DdlStepError(ErrorCode::Locked, "database table is locked"));
@@ -75,12 +75,12 @@ template <typename Statement>
             .sync_shadow_tables = stmt.state->foreign_keys,
         },
         [&]() {
-          return stmt.drop_object.has_value()
+          return stmt.cold != nullptr && stmt.cold->drop_object.has_value()
                      ? VersionedDdlDescriptor{
                            .present = true,
-                           .required_version = stmt.drop_object->required_catalog_version,
-                           .target_db = stmt.drop_object->database_index,
-                           .no_op = stmt.drop_object->no_op,
+                           .required_version = stmt.cold->drop_object->required_catalog_version,
+                           .target_db = stmt.cold->drop_object->database_index,
+                           .no_op = stmt.cold->drop_object->no_op,
                            .always_write_main =
                                stmt.state->foreign_keys && !stmt.state->read_only,
                        }
@@ -89,9 +89,9 @@ template <typename Statement>
     if (!acquired.has_value()) {
       return std::unexpected(std::move(acquired.error()));
     }
-    if (stmt.drop_object.has_value() && !acquired->no_op &&
-        (stmt.drop_object->kind == BoundDropObjectKind::Table ||
-         stmt.drop_object->kind == BoundDropObjectKind::Index)) {
+    if (stmt.cold != nullptr && stmt.cold->drop_object.has_value() && !acquired->no_op &&
+        (stmt.cold->drop_object->kind == BoundDropObjectKind::Table ||
+         stmt.cold->drop_object->kind == BoundDropObjectKind::Index)) {
       const std::size_t own_extra_count = stmt.extra_statements.statements.size();
       if (stmt.state->coordinator.active_statement_count() > 1U ||
           stmt.state->attached_dbs.TotalActiveStatementCount() > own_extra_count) {
@@ -126,10 +126,10 @@ template <typename Statement>
       }
       drop_vtab_sp.armed = true;
     }
-    auto executed = ExecuteDropObject(*stmt.drop_object, drop_ctx);
+    auto executed = ExecuteDropObject(*stmt.cold->drop_object, drop_ctx);
     if (!executed.has_value()) {
-      const bool was_drop_table =
-          stmt.drop_object.has_value() && stmt.drop_object->kind == BoundDropObjectKind::Table;
+      const bool was_drop_table = stmt.cold != nullptr && stmt.cold->drop_object.has_value() &&
+                                  stmt.cold->drop_object->kind == BoundDropObjectKind::Table;
       const ErrorCode err_code = executed.error().code();
       const Status rolled = stmt.RollbackActiveStatement(err_code);
       drop_vtab_sp.RollbackAndRelease();
@@ -158,11 +158,13 @@ template <typename Statement>
     stmt.pending_changes = executed->fk_delete_changes;
     stmt.pending_deferred_fk = executed->delta_deferred_fk;
     stmt.pending_deferred_imm_fk = executed->delta_deferred_imm_fk;
-    const bool drop_is_table =
-        stmt.drop_object.has_value() && stmt.drop_object->kind == BoundDropObjectKind::Table;
-    const bool drop_is_vtab = stmt.drop_object.has_value() && stmt.drop_object->is_virtual_table;
-    const std::string dropped_name =
-        stmt.drop_object.has_value() ? stmt.drop_object->object_name : "";
+    const bool drop_is_table = stmt.cold != nullptr && stmt.cold->drop_object.has_value() &&
+                               stmt.cold->drop_object->kind == BoundDropObjectKind::Table;
+    const bool drop_is_vtab = stmt.cold != nullptr && stmt.cold->drop_object.has_value() &&
+                              stmt.cold->drop_object->is_virtual_table;
+    const std::string dropped_name = (stmt.cold != nullptr && stmt.cold->drop_object.has_value())
+                                         ? stmt.cold->drop_object->object_name
+                                         : "";
     const auto dropped_vtab_snap =
         drop_is_vtab ? stmt.state->registrations.FindConnectedVirtualTableSnapshot(dropped_name)
                      : std::nullopt;
@@ -217,11 +219,12 @@ template <typename Statement>
                                                        .write_all_extra_writable = true,
                                                    },
                                                    [&]() {
-                                                     return stmt.reindex.has_value()
+                                                     return stmt.cold != nullptr &&
+                                                                    stmt.cold->reindex.has_value()
                      ? VersionedDdlDescriptor{
                            .present = true,
-                           .required_version = stmt.reindex->required_catalog_version,
-                           .no_op = stmt.reindex->indexes.empty(),
+                           .required_version = stmt.cold->reindex->required_catalog_version,
+                           .no_op = stmt.cold->reindex->indexes.empty(),
                        }
                      : VersionedDdlDescriptor{};
                                                    });
@@ -235,7 +238,7 @@ template <typename Statement>
         *stmt.state, stmt.state->database, acquired->writer, current_schema_format, reg_snap.get(),
         stmt.extra_statements.vm_views,
         stmt.active_statement.has_value() ? stmt.active_statement->writer() : nullptr);
-    auto executed = ExecuteReindex(*stmt.reindex, ctx);
+    auto executed = ExecuteReindex(*stmt.cold->reindex, ctx);
     if (!executed.has_value()) {
       return FailRollbackCombined(stmt, std::move(executed.error()), "REINDEX rollback");
     }
@@ -259,11 +262,13 @@ template <typename Statement>
                                                        .check_interrupted_before_tx = true,
                                                    },
                                                    [&]() {
-                                                     return stmt.create_vtab.has_value()
+                                                     return stmt.cold != nullptr &&
+                                                                    stmt.cold->create_vtab
+                                                                        .has_value()
                      ? VersionedDdlDescriptor{
                            .present = true,
-                           .required_version = stmt.create_vtab->required_catalog_version,
-                           .no_op = stmt.create_vtab->no_op,
+                           .required_version = stmt.cold->create_vtab->required_catalog_version,
+                           .no_op = stmt.cold->create_vtab->no_op,
                            .always_write_main = true,
                        }
                      : VersionedDdlDescriptor{};
@@ -274,22 +279,22 @@ template <typename Statement>
     const std::uint32_t fmt =
         stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_format() : 4U;
     auto created = ExecuteCreateVirtualTable(
-        *stmt.create_vtab, CreateVirtualTableContext{
-                               .pager = stmt.state->pager,
-                               .database = stmt.state->database,
-                               .writer = acquired->writer,
-                               .schema_format = fmt,
-                               .mutation_generation = stmt.state->mutation_generation,
-                               .catalog = stmt.state->catalog,
-                               .registrations = &stmt.state->registrations,
-                           });
+        *stmt.cold->create_vtab, CreateVirtualTableContext{
+                                     .pager = stmt.state->pager,
+                                     .database = stmt.state->database,
+                                     .writer = acquired->writer,
+                                     .schema_format = fmt,
+                                     .mutation_generation = stmt.state->mutation_generation,
+                                     .catalog = stmt.state->catalog,
+                                     .registrations = &stmt.state->registrations,
+                                 });
     if (!created.has_value()) {
       return FailRollbackCombined(stmt, std::move(created.error()),
                                   "CREATE VIRTUAL TABLE rollback");
     }
-    const std::string created_name = stmt.create_vtab->table_name;
-    const std::string created_module = stmt.create_vtab->module_name;
-    const std::vector<std::string> created_args = stmt.create_vtab->module_arguments;
+    const std::string created_name = stmt.cold->create_vtab->table_name;
+    const std::string created_module = stmt.cold->create_vtab->module_name;
+    const std::vector<std::string> created_args = stmt.cold->create_vtab->module_arguments;
     stmt.success_pending = true;
     auto completed = stmt.CompletePendingSuccess();
     if (!completed.has_value()) {
@@ -340,10 +345,13 @@ template <typename Statement>
                                                            .sync_shadow_tables = true,
                                                        },
                                                        [&]() {
-                                                         return stmt.vtab_mutation != nullptr
+                                                         return stmt.cold != nullptr &&
+                                                                        stmt.cold->vtab_mutation !=
+                                                                            nullptr
                          ? VersionedDdlDescriptor{
                                .present = true,
-                               .required_version = stmt.vtab_mutation->required_catalog_version,
+                               .required_version =
+                                   stmt.cold->vtab_mutation->required_catalog_version,
                                .always_write_main = true,
                            }
                          : VersionedDdlDescriptor{};
@@ -358,7 +366,7 @@ template <typename Statement>
         const auto reg_snap = stmt.state->registrations.snapshot();
         VirtualTableMutationResult partial_on_fail{};
         auto executed = ExecuteVirtualTableMutation(
-            *stmt.vtab_mutation, stmt.vtab_parameters,
+            *stmt.cold->vtab_mutation, stmt.cold->vtab_parameters,
             VirtualTableMutationContext{
                 .database = stmt.state->database,
                 .writer = acquired->writer,
@@ -377,7 +385,7 @@ template <typename Statement>
             },
             &partial_on_fail);
         if (!executed.has_value()) {
-          if (stmt.vtab_mutation->conflict_action == ConflictAction::Fail &&
+          if (stmt.cold->vtab_mutation->conflict_action == ConflictAction::Fail &&
               executed.error().code() == ErrorCode::Constraint && partial_on_fail.changes > 0U) {
             if (is_autocommit) {
               if (auto synced =
@@ -418,7 +426,7 @@ template <typename Statement>
             return stmt.Fail(std::move(executed.error()));
           }
           const std::optional<StatementRollbackMode> mode_override =
-              (stmt.vtab_mutation->conflict_action == ConflictAction::Rollback &&
+              (stmt.cold->vtab_mutation->conflict_action == ConflictAction::Rollback &&
                executed.error().code() == ErrorCode::Constraint)
                   ? std::optional<StatementRollbackMode>{StatementRollbackMode::TransactionScope}
                   : std::nullopt;
@@ -491,12 +499,13 @@ template <typename Statement>
                                                        .sync_shadow_tables = true,
                                                    },
                                                    [&]() {
-                                                     return stmt.ctas.has_value()
+                                                     return stmt.cold != nullptr &&
+                                                                    stmt.cold->ctas.has_value()
                      ? VersionedDdlDescriptor{
                            .present = true,
-                           .required_version = stmt.ctas->required_catalog_version,
-                           .target_db = stmt.ctas->database_index,
-                           .no_op = stmt.ctas->no_op,
+                           .required_version = stmt.cold->ctas->required_catalog_version,
+                           .target_db = stmt.cold->ctas->database_index,
+                           .no_op = stmt.cold->ctas->no_op,
                        }
                      : VersionedDdlDescriptor{};
                                                    });
@@ -514,7 +523,7 @@ template <typename Statement>
         .interrupted = &stmt.state->interrupted,
     };
     const Status executed = ExecuteCreateTableAsSelect(
-        *stmt.ctas, stmt.execution != nullptr ? &stmt.execution->vm : nullptr, ctas_ctx);
+        *stmt.cold->ctas, stmt.execution != nullptr ? &stmt.execution->vm : nullptr, ctas_ctx);
     if (!executed.has_value()) {
       return FailRollbackCombined(stmt, executed.error(), "CREATE TABLE AS SELECT rollback");
     }
@@ -546,13 +555,14 @@ template <typename Statement>
                                                      const bool trig_active =
                                                          stmt.state->catalog != nullptr &&
                                                          !stmt.state->catalog->triggers().empty();
-                                                     return stmt.triggered != nullptr
+                                                     return stmt.cold != nullptr &&
+                                                                    stmt.cold->triggered != nullptr
                      ? VersionedDdlDescriptor{
                            .present = true,
-                           .required_version = stmt.triggered->required_catalog_version,
-                           .target_db = stmt.triggered->target_database_index,
+                           .required_version = stmt.cold->triggered->required_catalog_version,
+                           .target_db = stmt.cold->triggered->target_database_index,
                            .always_write_main =
-                               stmt.triggered->target_database_index == kMainDatabaseIndex ||
+                               stmt.cold->triggered->target_database_index == kMainDatabaseIndex ||
                                (trig_active && !stmt.state->read_only),
                            .write_all_extra_writable = trig_active,
                        }
@@ -608,7 +618,8 @@ template <typename Statement>
       }
       stmt_vtab_sp.armed = true;
     }
-    auto outcome = ExecuteTriggeredMutation(exec_ctx, *stmt.triggered, stmt.triggered_parameters);
+    auto outcome =
+        ExecuteTriggeredMutation(exec_ctx, *stmt.cold->triggered, stmt.cold->triggered_parameters);
     if (!outcome.has_value()) {
       const auto& fail = outcome.error();
       if (fail.last_insert_rowid.has_value()) {
@@ -698,8 +709,8 @@ template <typename Statement>
       stmt_vtab_sp.Release();
       ++stmt.state->mutation_generation;
       stmt.success_pending = true;
-      stmt.returning_rows = std::move(outcome->returning_rows);
-      stmt.returning_row_index = 0U;
+      stmt.cold->returning_rows = std::move(outcome->returning_rows);
+      stmt.cold->returning_row_index = 0U;
       stmt.lifecycle = decltype(stmt.lifecycle)::Row;
       return WriteStep::Row;
     }
@@ -718,7 +729,7 @@ template <typename Statement>
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepPragmaHeaderWriteImpl(Statement& stmt) {
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
-    if (!stmt.pragma.has_value()) {
+    if (stmt.cold == nullptr || !stmt.cold->pragma.has_value()) {
       return stmt.Fail(DdlStepInternal("PRAGMA header write missing bound command"));
     }
     if (stmt.state->interrupted.load(std::memory_order_acquire)) {
@@ -748,10 +759,10 @@ template <typename Statement>
         return stmt.FailAndRollback(std::move(init.error()));
       }
     }
-    const auto raw_val = static_cast<std::uint32_t>(stmt.pragma->int_value.value_or(0));
-    const bool updates_schema = stmt.pragma->kind == BoundPragmaKind::SchemaVersion;
+    const auto raw_val = static_cast<std::uint32_t>(stmt.cold->pragma->int_value.value_or(0));
+    const bool updates_schema = stmt.cold->pragma->kind == BoundPragmaKind::SchemaVersion;
     Status updated;
-    if (stmt.pragma->kind == BoundPragmaKind::UserVersion) {
+    if (stmt.cold->pragma->kind == BoundPragmaKind::UserVersion) {
       updated = writer->SetUserVersion(raw_val);
     } else if (updates_schema) {
       updated = writer->SetSchemaCookie(raw_val);
@@ -778,7 +789,7 @@ template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepTempSchemaDdlImpl(Statement& stmt,
                                                       bool already_recompiled = false) {
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
-    if (!stmt.temp_ddl.has_value()) {
+    if (stmt.cold == nullptr || !stmt.cold->temp_ddl.has_value()) {
       return stmt.Fail(DdlStepInternal("TEMP schema DDL execution missing bound command"));
     }
     if (stmt.state->interrupted.load(std::memory_order_acquire)) {
@@ -794,7 +805,7 @@ template <typename Statement>
         return stmt.Fail(std::move(refreshed.error()));
       }
     }
-    if (stmt.temp_ddl->required_catalog_version != stmt.state->catalog->version()) {
+    if (stmt.cold->temp_ddl->required_catalog_version != stmt.state->catalog->version()) {
       if (already_recompiled) {
         return stmt.Fail(DdlStepError(ErrorCode::SchemaChanged, "database schema has changed"));
       }
@@ -802,15 +813,15 @@ template <typename Statement>
       if (!recompiled.has_value()) {
         return stmt.Fail(std::move(recompiled.error()));
       }
-      if (!stmt.temp_ddl.has_value()) {
+      if (stmt.cold == nullptr || !stmt.cold->temp_ddl.has_value()) {
         return stmt.Step();
       }
       return StepTempSchemaDdlImpl(stmt, true);
     }
-    if (!stmt.temp_ddl->no_op) {
+    if (!stmt.cold->temp_ddl->no_op) {
       auto previous_entries = stmt.state->temp_schema_entries;
       const bool previous_opened = stmt.state->temp_schema_ever_opened;
-      const BoundSchemaDdl& ddl = *stmt.temp_ddl;
+      const BoundSchemaDdl& ddl = *stmt.cold->temp_ddl;
       switch (ddl.kind) {
         case BoundSchemaDdlKind::CreateView:
           stmt.state->temp_schema_entries.push_back(TempSchemaEntry{
@@ -868,7 +879,7 @@ template <typename Statement>
 
 template <typename Statement>
 [[nodiscard]] Status ExecuteTransactionCommandImpl(Statement& stmt) {
-  if (!stmt.transaction.has_value()) {
+  if (stmt.cold == nullptr || !stmt.cold->transaction.has_value()) {
     return std::unexpected(DdlStepInternal("transaction command is missing"));
   }
   Status status = std::visit(
@@ -1128,7 +1139,7 @@ template <typename Statement>
           return ex_rolled;
         }
       },
-      *stmt.transaction);
+      *stmt.cold->transaction);
   if (!status.has_value()) {
     return std::unexpected(stmt.FormatTransactionError(std::move(status.error())));
   }
@@ -1138,10 +1149,10 @@ template <typename Statement>
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepAttachDetachImpl(Statement& stmt) {
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
-    if (!stmt.attach_detach.has_value()) {
+    if (stmt.cold == nullptr || !stmt.cold->attach_detach.has_value()) {
       return stmt.Fail(DdlStepInternal("ATTACH/DETACH execution missing command"));
     }
-    const AttachDetachCommand& cmd = *stmt.attach_detach;
+    const AttachDetachCommand& cmd = *stmt.cold->attach_detach;
     if (!stmt.state->coordinator.autocommit()) {
       return stmt.Fail(DdlStepError(ErrorCode::Generic,
                                     cmd.is_attach ? "cannot ATTACH database within transaction"
@@ -1240,10 +1251,10 @@ template <typename Statement>
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepVacuumImpl(Statement& stmt) {
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
-    if (!stmt.vacuum.has_value()) {
+    if (stmt.cold == nullptr || !stmt.cold->vacuum.has_value()) {
       return stmt.Fail(DdlStepInternal("VACUUM execution missing command"));
     }
-    const VacuumCommand& cmd = *stmt.vacuum;
+    const VacuumCommand& cmd = *stmt.cold->vacuum;
     if (!stmt.state->coordinator.autocommit()) {
       return stmt.Fail(DdlStepError(ErrorCode::Generic, "cannot VACUUM from within a transaction"));
     }
@@ -1385,10 +1396,10 @@ template <typename Statement>
     if (!stmt.candidate_generation.has_value()) {
       return stmt.FailAndRollback(DdlStepInternal("schema candidate generation is missing"));
     }
-    if (stmt.dropped_main_view_name.has_value()) {
+    if (stmt.cold != nullptr && stmt.cold->dropped_main_view_name.has_value()) {
       std::erase_if(stmt.state->temp_schema_entries, [&](const TempSchemaEntry& entry) {
         return entry.object_type == "trigger" && entry.target_scope == SchemaScope::Main &&
-               CatalogNamesEqual(entry.target_name, *stmt.dropped_main_view_name);
+               CatalogNamesEqual(entry.target_name, *stmt.cold->dropped_main_view_name);
       });
     }
     if (stmt.execution->program->uses_extra_databases()) {
@@ -1439,7 +1450,7 @@ template <typename Statement>
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepExecutionImpl(Statement& stmt) try {
   using State = decltype(stmt.lifecycle);
-  if (stmt.triggered != nullptr) {
+  if (stmt.cold != nullptr && stmt.cold->triggered != nullptr) {
     return stmt.StepTriggered(true);
   }
   if (stmt.lifecycle == State::Ready) {

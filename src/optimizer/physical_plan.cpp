@@ -718,8 +718,13 @@ class PhysicalPlanBuilder final {
         if (joined_plans.empty() || !joined_plans[scan->core_index].has_value()) {
           return std::unexpected(InvariantFailure("joined scan has no core access analysis"));
         }
+#ifdef NDEBUG
+        auto selected = TakeJoinedAccessLeaf(*joined_plans[scan->core_index],
+                                             logical_plan.bound_select(), scan->source);
+#else
         auto selected = BuildJoinedAccessLeaf(*joined_plans[scan->core_index],
                                               logical_plan.bound_select(), scan->source);
+#endif
         if (!selected.has_value()) {
           return std::unexpected(std::move(selected.error()));
         }

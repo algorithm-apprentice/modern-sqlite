@@ -1678,5 +1678,77 @@ TEST(RecordPrefixComparison, RejectsShortRecordsAndInvalidOrderingMetadata) {
   ExpectValuePrefixComparison(one_field, two_fields, {}, std::weak_ordering::equivalent);
 }
 
+TEST(RecordCodec, FastScalarDecodersMatchFullSignedIntegerBoundaries) {
+  constexpr std::array<std::int64_t, 16> kIntValues{
+      0,
+      1,
+      -1,
+      127,
+      -128,
+      32767,
+      -32768,
+      8388607,
+      -8388608,
+      2147483647LL,
+      -2147483648LL,
+      140737488355327LL,
+      -140737488355328LL,
+      std::numeric_limits<std::int64_t>::max(),
+      std::numeric_limits<std::int64_t>::min(),
+      -42,
+  };
+  std::vector<SqlValue> fields;
+  fields.reserve(kIntValues.size() + 4U);
+  for (const std::int64_t v : kIntValues) {
+    fields.push_back(SqlValue::Integer(v));
+  }
+  fields.push_back(SqlValue::Real(-3.5));
+  fields.emplace_back();
+  fields.push_back(SqlValue::Text("fast_scalar_text"));
+  fields.push_back(SqlValue::Blob(Bytes({0x10, 0x20, 0x30})));
+
+  const auto encoded = EncodeRecord(fields);
+  ASSERT_TRUE(encoded.has_value());
+  const ByteView bytes = encoded->view();
+
+  RecordColumnLayout layout;
+  ASSERT_TRUE(layout.Prepare(fields.size() + 4U).has_value());
+  for (std::size_t i = 0; i < kIntValues.size(); ++i) {
+    const FastRecordScalar cached = layout.TryReadLocalScalar(bytes, i, i > 0U, true);
+    ASSERT_EQ(FastRecordScalarKind::Integer, cached.kind) << i;
+    EXPECT_EQ(kIntValues[i], cached.integer_value) << i;
+    const FastRecordScalar inlined = TryReadInlineRecordField(bytes, i, true);
+    ASSERT_EQ(FastRecordScalarKind::Integer, inlined.kind) << i;
+    EXPECT_EQ(kIntValues[i], inlined.integer_value) << i;
+  }
+
+  const FastRecordScalar real_col = layout.TryReadLocalScalar(bytes, kIntValues.size(), true, true);
+  ASSERT_EQ(FastRecordScalarKind::Real, real_col.kind);
+  EXPECT_DOUBLE_EQ(-3.5, real_col.real_value);
+
+  const FastRecordScalar null_col =
+      layout.TryReadLocalScalar(bytes, kIntValues.size() + 1U, true, true);
+  EXPECT_EQ(FastRecordScalarKind::Null, null_col.kind);
+
+  const FastRecordScalar text_col =
+      layout.TryReadLocalScalar(bytes, kIntValues.size() + 2U, true, true);
+  ASSERT_EQ(FastRecordScalarKind::Text, text_col.kind);
+  EXPECT_EQ(16U, text_col.bytes_value.size());
+
+  const FastRecordScalar blob_col =
+      layout.TryReadLocalScalar(bytes, kIntValues.size() + 3U, true, true);
+  ASSERT_EQ(FastRecordScalarKind::Blob, blob_col.kind);
+  EXPECT_EQ(3U, blob_col.bytes_value.size());
+
+  const FastRecordScalar missing_col =
+      layout.TryReadLocalScalar(bytes, fields.size() + 2U, true, true);
+  EXPECT_EQ(FastRecordScalarKind::Missing, missing_col.kind);
+
+  // Truncated payload must fail safely to Fallback.
+  const ByteView truncated = bytes.first(bytes.size() - 2U);
+  EXPECT_EQ(FastRecordScalarKind::Fallback,
+            TryReadInlineRecordField(truncated, fields.size() - 1U, true).kind);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

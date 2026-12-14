@@ -192,7 +192,7 @@ std::expected<WhereLoopPlan, OptimizerError> WhereLoopBuilder::Run() {
     return std::move(plan_);
   }
   plan_.loops.reserve(
-      std::min<std::size_t>(std::max<std::size_t>(core_.table_sources.size() * 4U, 4U), 32U));
+      std::min<std::size_t>(std::max<std::size_t>(core_.table_sources.size() * 6U, 8U), 32U));
   SourceMask prerequisites = 0;
   SourceMask prior = 0;
   bool first_past_right = false;
@@ -839,6 +839,66 @@ std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
       .virtual_table = selected.virtual_table.has_value()
                            ? std::optional<PhysicalVirtualTablePlan>{*selected.virtual_table}
                            : std::nullopt,
+  };
+}
+
+std::expected<PhysicalNodePayload, OptimizerError> TakeJoinedAccessLeaf(
+    JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, BoundSourceId source_id) {
+  const auto& core = std::get<BoundSelectCore>(bound.query_cores()[analysis.core_index]);
+  const auto position = SourcePosition(core.table_sources, source_id);
+  const auto level = position.has_value() ? JoinedSourceLevel(analysis, *position) : std::nullopt;
+  if (!level.has_value()) {
+    return std::unexpected(InvariantFailure("joined leaf has no selected access"));
+  }
+  auto& selected = analysis.plan.loops[analysis.plan.selected[*level]];
+  const SourceInfo source = ResolveTableSource(bound, core.table_sources[*position]);
+  if (auto* rowid = std::get_if<RowIdCandidatePlan>(&selected.payload); rowid != nullptr) {
+    return PhysicalRowIdLookupNode{
+        .core_index = analysis.core_index,
+        .source = source_id,
+        .source_kind = source.source_kind,
+        .table = source.table,
+        .root_page = source.root_page,
+        .key = rowid->key,
+        .constraint =
+            PhysicalAccessPredicate{.predicate = rowid->constraint.predicate,
+                                    .conjunct_position = rowid->constraint.conjunct_position,
+                                    .origin = rowid->constraint.origin},
+        .in_source = std::move(rowid->in_source),
+        .direction = selected.direction,
+    };
+  }
+  if (auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload); range != nullptr) {
+    PhysicalRowIdRangeNode node = std::move(range->node);
+    node.direction = selected.direction;
+    return node;
+  }
+  if (auto* index = std::get_if<IndexCandidatePlan>(&selected.payload); index != nullptr) {
+    PhysicalIndexScanNode node = std::move(index->node);
+    node.direction = selected.direction;
+    return node;
+  }
+  if (auto* automatic = std::get_if<AutomaticCandidatePlan>(&selected.payload);
+      automatic != nullptr) {
+    PhysicalAutomaticIndexNode node = std::move(automatic->node);
+    node.direction = selected.direction;
+    return node;
+  }
+  if (selected.published.kind != PhysicalAccessKind::TableScan) {
+    return std::unexpected(InvariantFailure("joined selected access has an unsupported payload"));
+  }
+  return PhysicalTableScanNode{
+      .core_index = analysis.core_index,
+      .source = source_id,
+      .source_kind = source.source_kind,
+      .table = source.table,
+      .subquery = source.subquery,
+      .root_page = source.root_page,
+      .direction = selected.direction,
+      .virtual_table =
+          selected.virtual_table.has_value()
+              ? std::optional<PhysicalVirtualTablePlan>{std::move(*selected.virtual_table)}
+              : std::nullopt,
   };
 }
 

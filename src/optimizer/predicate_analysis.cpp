@@ -1946,6 +1946,34 @@ bool InsertWhereLoop(WhereLoopPlan& plan, ReadAccessCandidate& candidate, std::s
   return true;
 }
 
+bool InsertWhereLoop(WhereLoopPlan& plan, ReadAccessCandidate&& candidate, std::size_t& budget) {
+  if (budget == 0U) {
+    plan.search_limited = true;
+    return false;
+  }
+  --budget;
+  AdjustLoopSubsetCost(plan.loops, candidate);
+  const auto replacement = FindLesserLoop(plan.loops, candidate);
+  if (!replacement.has_value()) {
+    return true;
+  }
+  if (*replacement == plan.loops.size()) {
+    plan.loops.push_back(std::move(candidate));
+    return true;
+  }
+  plan.loops[*replacement] = std::move(candidate);
+  std::size_t tail = *replacement + 1U;
+  while (tail < plan.loops.size()) {
+    const auto superseded = FindLesserLoop(plan.loops, plan.loops[*replacement], tail);
+    if (!superseded.has_value() || *superseded == plan.loops.size()) {
+      break;
+    }
+    tail = *superseded;
+    plan.loops.erase(plan.loops.begin() + static_cast<std::ptrdiff_t>(tail));
+  }
+  return true;
+}
+
 bool IsJoinBarrier(SourceJoinKind join) noexcept {
   return join == SourceJoinKind::Cross || SourceJoinPreservesLeft(join) ||
          SourceJoinPreservesRight(join);

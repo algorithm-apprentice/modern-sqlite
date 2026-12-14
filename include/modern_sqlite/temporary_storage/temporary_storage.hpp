@@ -300,6 +300,7 @@ class RecordSorter final {
   [[nodiscard]] Result<RecordView> current_record() const;
   [[nodiscard]] bool TryBorrowCurrentBytes(ByteView& out) const noexcept;
   [[nodiscard]] bool TryNextInMemory(bool& advanced_out) noexcept;
+  [[nodiscard]] bool TryNextInMemoryBytes(bool& advanced_out, ByteView& current_bytes_out) noexcept;
   [[nodiscard]] Result<bool> Next();
   [[nodiscard]] Result<std::weak_ordering> CompareCurrent(const RecordView& record) const;
   [[nodiscard]] Status Reset();

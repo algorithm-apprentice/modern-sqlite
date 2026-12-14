@@ -1505,6 +1505,7 @@ void ProgramBuilder::HintEmissionCapacity(EmissionCapacityHint hint) {
   reserve_exact(input_.symbols, hint.symbols, limits_.maximum_symbols);
   reserve_exact(input_.cursors, hint.cursors, limits_.maximum_cursors);
   reserve_exact(input_.write_cursors, hint.write_cursors, limits_.maximum_cursors);
+  reserve_exact(input_.aggregates, hint.aggregates, limits_.maximum_aggregates);
 }
 
 ProgramResult<Label> ProgramBuilder::CreateLabel() {
