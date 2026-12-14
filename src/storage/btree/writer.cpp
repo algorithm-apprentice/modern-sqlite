@@ -236,8 +236,8 @@ namespace {
                                             std::span<const IndexColumnOrder> columns,
                                             RecordCodecOptions record_options, int prefix_bias,
                                             BtreePageSearchResult& result_out,
-                                            const PageFrame* frame = nullptr,
-                                            std::uint64_t hint_key = 0U) noexcept {
+                                            [[maybe_unused]] const PageFrame* frame = nullptr,
+                                            [[maybe_unused]] std::uint64_t hint_key = 0U) noexcept {
   const auto n = static_cast<std::uint32_t>(view.cell_count());
   if (n == 0U) {
     result_out = BtreePageSearchResult{.cell_index = 0U, .insertion_index = 0U, .comparison = -1};
