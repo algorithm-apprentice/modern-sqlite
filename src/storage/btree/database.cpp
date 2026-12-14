@@ -249,6 +249,7 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
     if (peek == nullptr) {
       return false;
     }
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::CacheHits, 1U);
     std::optional<BtreePageView> view = btree_internal::TryParseCachedPage(*peek, cur_page, geom);
     if (!view.has_value()) {
       auto parsed = btree_internal::ParseCachedPage(*peek, cur_page, geom);
