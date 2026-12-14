@@ -33,8 +33,9 @@ class PageFrame final {
     std::uint64_t prefix_word = 0;
     std::array<std::int64_t, 15> pivots{};
     std::uint16_t cell_count = 0;
-    // 0 = empty, 1 = warmed, 2 = int64, 3 = ineligible, 4 = text,
-    // 5 = table leaf bounds (pivots[0..1], prefix_len=dense), 6 = table interior pivots[0..14].
+    // 0 = empty, 1 = warmed, 2 = int64 interior, 3 = ineligible, 4 = text interior,
+    // 5 = table leaf bounds (pivots[0..1], prefix_len=dense), 6 = table interior pivots[0..14],
+    // 7 = int64 index leaf fence bounds (pivots[0..1]).
     std::uint8_t state = 0;
     std::uint8_t prefix_len = 0;
 
@@ -60,6 +61,7 @@ class PageFrame final {
   void SetHeaderHint(HeaderHint hint) const noexcept { header_hint_ = hint; }
   [[nodiscard]] IndexPivotHint& index_pivot_hint() const noexcept { return index_pivot_hint_; }
   void ClearPivotHint() noexcept { index_pivot_hint_.Clear(); }
+  void ClearHeaderHintOnly() noexcept { header_hint_.key = 0U; }
   void ClearHeaderHint() noexcept {
     header_hint_.key = 0U;
     index_pivot_hint_.Clear();
@@ -198,6 +200,7 @@ class PageCache final {
   [[nodiscard]] const PageFrame* TryPeekCachedFrameSlow(PageNumber page_number) const noexcept;
   struct UnpinnedDirtyBorrowOptions {
     bool preserve_header_hint = false;
+    bool preserve_pivot_hint = false;
     bool require_needs_sync = false;
     bool allow_clean_to_dirty = false;
   };
@@ -327,7 +330,7 @@ class PageCache final {
   void EnforceCapacity() noexcept;
 
   static constexpr std::size_t kInitialHashBuckets = 256;
-  static constexpr std::size_t kMaximumDirectPages = 8192;
+  static constexpr std::size_t kMaximumDirectPages = 65536;
   static constexpr std::size_t kMaximumPermutationPages = 5;
 
   ByteCount page_size_;

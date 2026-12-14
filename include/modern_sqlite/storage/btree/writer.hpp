@@ -70,6 +70,9 @@ struct BulkIndexRealPair {
 struct TableLeafHint {
   PageNumber leaf_page{};
   std::size_t cell_index = 0;
+  std::uint32_t local_payload_offset = 0;
+  std::uint32_t local_payload_size = 0;
+  bool has_local_payload = false;
 };
 
 enum class IndexFastMutationStatus : std::uint8_t {

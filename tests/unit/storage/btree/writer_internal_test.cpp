@@ -5436,5 +5436,60 @@ TEST(BtreeBalance, NonrootBalanceShallowsNonEmptyChildWithoutPlantingHintOnFreed
   RequireStatus(pager->Rollback());
 }
 
+TEST(CellArray, LazyAppendComputesSizesOnDemandAndRejectsOutOfRangePointers) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<Pager> pager = OpenInitialized(vfs);
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginWrite());
+  const BtreePageGeometry geometry = TakeValue(
+      BtreePageGeometry::Create(pager->header()->page_size(), pager->header()->usable_size()));
+  ByteBuffer workspace_reconstruction_scratch{ByteCount{512}};
+  BtreeWriteWorkspace workspace = TakeValue(
+      BtreeWriteWorkspace::Create(ByteCount{512}, workspace_reconstruction_scratch.mutable_view()));
+  {
+    MutationPageOwner owner{*pager};
+    const AllocatedBtreePage alloc = TakeValue(AllocateBtreePage(owner, geometry));
+    MutableBtreePage page = TakeValue(
+        MutableBtreePage::Initialize(owner, alloc.owner_slot, geometry, BtreePageType::LeafIndex));
+    for (std::size_t i = 0U; i < 6U; ++i) {
+      std::array<std::byte, 12> cell{};
+      cell[0] = std::byte{11};
+      cell[1] = std::byte{3};
+      cell[2] = std::byte{1};
+      cell[3] = std::byte{1};
+      cell[4] = static_cast<std::byte>(i + 1U);
+      cell[5] = static_cast<std::byte>(i + 10U);
+      RequireStatus(page.InsertCell(i, ByteView{cell}, std::nullopt, {}, workspace));
+    }
+
+    const ByteView bytes = TakeValue(owner.Frame(alloc.owner_slot)).get().bytes();
+    const BtreePageView view = TakeValue(BtreePageView::Parse(bytes, page.page_number(), geometry));
+    CellArray lazy = TakeValue(CellArray::CreateFromWorkspace(geometry, workspace));
+    RequireStatus(lazy.AppendPageLazy(bytes, page.page_number(), view));
+    ASSERT_EQ(6U, lazy.size());
+    for (std::size_t i = 0U; i < 6U; ++i) {
+      EXPECT_EQ(0U, lazy.locator(i).size);
+    }
+    EXPECT_EQ(12U, TakeValue(lazy.EnsureCellSize(3U)));
+    EXPECT_EQ(12U, lazy.locator(3U).size);
+    EXPECT_EQ(0U, lazy.locator(0U).size);
+    EXPECT_EQ(72U, TakeValue(lazy.PopulateCellSizes(0U, 6U)));
+    for (std::size_t i = 0U; i < 6U; ++i) {
+      EXPECT_EQ(12U, lazy.locator(i).size);
+    }
+    lazy.ReturnToWorkspace(workspace);
+
+    // Corrupt a cell pointer below cell_content_offset and confirm AppendPageLazy rejects it.
+    MutableByteView bad = TakeValue(owner.MutableBytes(alloc.owner_slot));
+    Store16(bad, 8U, 4U);
+    CellArray lazy_bad = TakeValue(CellArray::CreateFromWorkspace(geometry, workspace));
+    const Status bad_status = lazy_bad.AppendPageLazy(ByteView{bad}, page.page_number(), view);
+    ASSERT_FALSE(bad_status.has_value());
+    EXPECT_EQ(ErrorCode::Corruption, bad_status.error().code());
+    lazy_bad.ReturnToWorkspace(workspace);
+  }
+  RequireStatus(pager->Rollback());
+}
+
 }  // namespace
 }  // namespace modern_sqlite::btree_internal

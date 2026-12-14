@@ -30,6 +30,7 @@
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "modern_sqlite/storage/database_format.hpp"
 #include "writer_core.hpp"
+#include "writer_index_search.hpp"
 #include "writer_internal.hpp"
 #include "writer_ptrmap.hpp"
 
@@ -231,262 +232,6 @@ namespace {
   return ByteView{buf.data(), total_size};
 }
 
-[[nodiscard]] bool TrySearchIndexPageCached(const BtreePageView& view,
-                                            std::span<const SqlValue> key,
-                                            std::span<const IndexColumnOrder> columns,
-                                            RecordCodecOptions record_options, int prefix_bias,
-                                            BtreePageSearchResult& result_out,
-                                            [[maybe_unused]] const PageFrame* frame = nullptr,
-                                            [[maybe_unused]] std::uint64_t hint_key = 0U) noexcept {
-  const auto n = static_cast<std::uint32_t>(view.cell_count());
-  if (n == 0U) {
-    result_out = BtreePageSearchResult{.cell_index = 0U, .insertion_index = 0U, .comparison = -1};
-    return true;
-  }
-  const auto has_default_null_placement = [](const IndexColumnOrder& col) noexcept {
-    return col.null_placement() == (col.direction() == IndexSortDirection::Descending
-                                        ? IndexNullPlacement::Last
-                                        : IndexNullPlacement::First);
-  };
-  const bool allow_const = record_options.schema_format >= DatabaseSchemaFormat::Four;
-  if (key.size() == 1U && key[0].type() == SqlValueType::Integer &&
-      has_default_null_placement(columns[0]) &&
-      (columns[0].direction() == IndexSortDirection::Ascending ||
-       columns[0].direction() == IndexSortDirection::Descending)) {
-    const bool desc0 = columns[0].direction() == IndexSortDirection::Descending;
-    const std::int64_t target0 = key[0].integer_value().value_or(0);
-    const IndexInt64ProbeOptions probe_options{
-        .target = target0,
-        .prefix_bias = prefix_bias,
-        .descending = desc0,
-        .allow_const_ints = allow_const,
-    };
-    if (prefix_bias == 0) {
-      if (view.TrySearchIndexInt64(probe_options, result_out)) {
-        return true;
-      }
-    } else {
-      std::uint32_t lo = 0U;
-      std::uint32_t hi = n;
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-      if (frame != nullptr && hint_key != 0U && !view.is_leaf() && n >= 16U) {
-        PageFrame::IndexPivotHint& hint = frame->index_pivot_hint();
-        const std::uint64_t pkey =
-            hint_key ^ (desc0 ? 0x2000000000000001ULL : 0x2000000000000000ULL);
-        if (hint.state != 2U || hint.key != pkey || hint.cell_count != n) {
-          if (hint.state != 3U || hint.key != pkey || hint.cell_count != n) {
-            if (view.TryBuildIndexInt64Pivots(allow_const, desc0, hint.pivots)) {
-              hint.key = pkey;
-              hint.cell_count = static_cast<std::uint16_t>(n);
-              hint.state = 2U;
-            } else {
-              hint.key = pkey;
-              hint.cell_count = static_cast<std::uint16_t>(n);
-              hint.state = 3U;
-            }
-          }
-        }
-        if (hint.state == 2U) [[likely]] {
-          std::uint32_t k_lo = 1U;
-          std::uint32_t k_hi = 1U;
-          for (int step = 0; step < 4; ++step) {
-            const std::int64_t p_lo = hint.pivots[k_lo - 1U];
-            const std::int64_t p_hi = hint.pivots[k_hi - 1U];
-            k_lo = (k_lo << 1U) +
-                   static_cast<std::uint32_t>(desc0 ? (p_lo > target0) : (p_lo < target0));
-            k_hi = (k_hi << 1U) +
-                   static_cast<std::uint32_t>(desc0 ? (p_hi >= target0) : (p_hi <= target0));
-          }
-          const std::uint32_t j_lo = k_lo - 16U;
-          const std::uint32_t j_hi = k_hi - 16U;
-          lo = j_lo == 0U ? 0U : (((j_lo * n) >> 4U) + 1U);
-          hi = j_hi == 15U ? n : (((j_hi + 1U) * n) >> 4U);
-        }
-      }
-#endif
-      if (view.TrySearchIndexInt64Range(probe_options, lo, hi, result_out)) {
-        return true;
-      }
-    }
-  } else if (key.size() == 2U && key[0].type() == SqlValueType::Integer &&
-             key[1].type() == SqlValueType::Integer && has_default_null_placement(columns[0]) &&
-             has_default_null_placement(columns[1]) &&
-             (columns[0].direction() == IndexSortDirection::Ascending ||
-              columns[0].direction() == IndexSortDirection::Descending) &&
-             (columns[1].direction() == IndexSortDirection::Ascending ||
-              columns[1].direction() == IndexSortDirection::Descending)) {
-    const bool desc0 = columns[0].direction() == IndexSortDirection::Descending;
-    const std::int64_t target0 = key[0].integer_value().value_or(0);
-    std::uint32_t lo = 0U;
-    std::uint32_t hi = n;
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-    if (frame != nullptr && hint_key != 0U && !view.is_leaf() && n >= 16U) {
-      PageFrame::IndexPivotHint& hint = frame->index_pivot_hint();
-      const std::uint64_t pkey = hint_key ^ (desc0 ? 0x2000000000000001ULL : 0x2000000000000000ULL);
-      if (hint.state != 2U || hint.key != pkey || hint.cell_count != n) {
-        if (hint.state != 3U || hint.key != pkey || hint.cell_count != n) {
-          if (view.TryBuildIndexInt64Pivots(allow_const, desc0, hint.pivots)) {
-            hint.key = pkey;
-            hint.cell_count = static_cast<std::uint16_t>(n);
-            hint.state = 2U;
-          } else {
-            hint.key = pkey;
-            hint.cell_count = static_cast<std::uint16_t>(n);
-            hint.state = 3U;
-          }
-        }
-      }
-      if (hint.state == 2U) [[likely]] {
-        std::uint32_t k_lo = 1U;
-        std::uint32_t k_hi = 1U;
-        for (int step = 0; step < 4; ++step) {
-          const std::int64_t p_lo = hint.pivots[k_lo - 1U];
-          const std::int64_t p_hi = hint.pivots[k_hi - 1U];
-          k_lo = (k_lo << 1U) +
-                 static_cast<std::uint32_t>(desc0 ? (p_lo > target0) : (p_lo < target0));
-          k_hi = (k_hi << 1U) +
-                 static_cast<std::uint32_t>(desc0 ? (p_hi >= target0) : (p_hi <= target0));
-        }
-        const std::uint32_t j_lo = k_lo - 16U;
-        const std::uint32_t j_hi = k_hi - 16U;
-        lo = j_lo == 0U ? 0U : (((j_lo * n) >> 4U) + 1U);
-        hi = j_hi == 15U ? n : (((j_hi + 1U) * n) >> 4U);
-      }
-    }
-#endif
-    if (view.TrySearchIndexTwoInt64Range(
-            IndexTwoInt64ProbeOptions{
-                .target0 = target0,
-                .target1 = key[1].integer_value().value_or(0),
-                .prefix_bias = prefix_bias,
-                .descending0 = desc0,
-                .descending1 = columns[1].direction() == IndexSortDirection::Descending,
-                .allow_const_ints = allow_const,
-            },
-            lo, hi, result_out)) {
-      return true;
-    }
-  } else if ((key.size() == 1U || (key.size() == 2U && key[1].type() == SqlValueType::Integer &&
-                                   has_default_null_placement(columns[1]) &&
-                                   (columns[1].direction() == IndexSortDirection::Ascending ||
-                                    columns[1].direction() == IndexSortDirection::Descending))) &&
-             key[0].type() == SqlValueType::Text && &columns[0].collation() == &BinaryCollation() &&
-             has_default_null_placement(columns[0]) &&
-             (columns[0].direction() == IndexSortDirection::Ascending ||
-              columns[0].direction() == IndexSortDirection::Descending)) {
-    const auto text_val = key[0].text_value();
-    if (text_val.has_value()) {
-      const bool desc0 = columns[0].direction() == IndexSortDirection::Descending;
-      const std::string_view sv = text_val->bytes();
-      std::uint32_t lo = 0U;
-      std::uint32_t hi = n;
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-      if (frame != nullptr && hint_key != 0U && !view.is_leaf() && n >= 16U) {
-        PageFrame::IndexPivotHint& hint = frame->index_pivot_hint();
-        const std::uint64_t pkey =
-            hint_key ^ (desc0 ? 0x4000000000000001ULL : 0x4000000000000000ULL);
-        if (hint.state != 4U || hint.key != pkey || hint.cell_count != n) {
-          if (hint.state != 3U || hint.key != pkey || hint.cell_count != n) {
-            IndexTextPivotBuildResult built{};
-            if (view.TryBuildIndexTextPivots(allow_const, desc0, built)) {
-              hint.key = pkey;
-              hint.prefix_word = built.prefix_word;
-              hint.pivots = built.pivots;
-              hint.cell_count = static_cast<std::uint16_t>(n);
-              hint.prefix_len = built.prefix_len;
-              hint.state = 4U;
-            } else {
-              hint.key = pkey;
-              hint.cell_count = static_cast<std::uint16_t>(n);
-              hint.state = 3U;
-            }
-          }
-        }
-        if (hint.state == 4U && sv.size() >= hint.prefix_len) [[likely]] {
-          const auto load_be8 = [](std::string_view s, std::size_t off) noexcept -> std::uint64_t {
-            if (off >= s.size()) {
-              return 0U;
-            }
-            const std::size_t rem = s.size() - off;
-            std::uint64_t w = 0U;
-            std::memcpy(&w, s.data() + off, rem >= 8U ? 8U : rem);
-            if constexpr (std::endian::native == std::endian::little) {
-              w = std::byteswap(w);
-            }
-            return w;
-          };
-          const bool pref_ok =
-              hint.prefix_len == 0U ||
-              (load_be8(sv, 0U) >> ((8U - hint.prefix_len) * 8U)) == hint.prefix_word;
-          if (pref_ok) {
-            const std::uint64_t tw = load_be8(sv, hint.prefix_len);
-            std::uint32_t k_lo = 1U;
-            std::uint32_t k_hi = 1U;
-            for (int step = 0; step < 4; ++step) {
-              const auto p_lo = std::bit_cast<std::uint64_t>(hint.pivots[k_lo - 1U]);
-              const auto p_hi = std::bit_cast<std::uint64_t>(hint.pivots[k_hi - 1U]);
-              k_lo = (k_lo << 1U) + static_cast<std::uint32_t>(desc0 ? (p_lo > tw) : (p_lo < tw));
-              k_hi = (k_hi << 1U) + static_cast<std::uint32_t>(desc0 ? (p_hi >= tw) : (p_hi <= tw));
-            }
-            const std::uint32_t j_lo = k_lo - 16U;
-            const std::uint32_t j_hi = k_hi - 16U;
-            lo = j_lo == 0U ? 0U : (((j_lo * n) >> 4U) + 1U);
-            hi = j_hi == 15U ? n : (((j_hi + 1U) * n) >> 4U);
-          }
-        }
-      }
-#endif
-      if (view.TrySearchIndexTextBinaryRange(
-              IndexTextProbeOptions{
-                  .target = sv,
-                  .prefix_bias = prefix_bias,
-                  .descending = desc0,
-                  .allow_const_ints = allow_const,
-                  .has_second_int64 = key.size() == 2U,
-                  .target1 = key.size() == 2U ? key[1].integer_value().value_or(0) : 0,
-                  .descending1 =
-                      key.size() == 2U && columns[1].direction() == IndexSortDirection::Descending,
-              },
-              lo, hi, result_out)) {
-        return true;
-      }
-    }
-  }
-
-  const EqualPrefixResult eq_mode =
-      prefix_bias == 0 ? EqualPrefixResult::Equivalent
-                       : (prefix_bias > 0 ? EqualPrefixResult::Greater : EqualPrefixResult::Less);
-  std::size_t lower = 0U;
-  std::size_t upper = view.cell_count();
-  std::size_t index = 0U;
-  int comparison = -1;
-  while (lower < upper) {
-    index = lower + ((upper - lower - 1U) / 2U);
-    ByteView local_payload{};
-    if (!view.TryDecodeIndexLocalCell(index, local_payload)) {
-      return false;
-    }
-    auto cmp = CompareEncodedIndexRecord(local_payload, key, columns, eq_mode, record_options);
-    if (!cmp.has_value()) {
-      return false;
-    }
-    if (cmp->ordering == std::weak_ordering::less) {
-      lower = index + 1U;
-      comparison = -1;
-    } else if (cmp->ordering == std::weak_ordering::greater) {
-      upper = index;
-      comparison = 1;
-    } else {
-      result_out =
-          BtreePageSearchResult{.cell_index = index, .insertion_index = index, .comparison = 0};
-      return true;
-    }
-  }
-  result_out = BtreePageSearchResult{
-      .cell_index = index, .insertion_index = lower, .comparison = comparison};
-  return true;
-}
-
 [[nodiscard]] bool TryCountLocalRecordFields(ByteView payload, std::size_t& count_out) noexcept {
   if (payload.empty()) {
     return false;
@@ -625,6 +370,7 @@ Status BtreeWriterCore::OnSavepointRollback() {
   for (auto& [page, entry] : root_incarnations_) {
     entry.verified = false;
     entry.rightmost_leaf_valid = false;
+    entry.last_lookup_leaf = PageNumber{};
   }
   if (const DatabaseHeader* const header = pager_->header(); header != nullptr) {
     auto next_geometry = BtreePageGeometry::Create(header->page_size(), header->usable_size());
@@ -675,6 +421,7 @@ Status BtreeWriterCore::InitializeDatabase(BtreeDatabaseOptions options) {
 void BtreeWriterCore::InvalidateAllRightmostHints() noexcept {
   for (auto& [page, entry] : root_incarnations_) {
     entry.rightmost_leaf_valid = false;
+    entry.last_lookup_leaf = PageNumber{};
   }
 }
 
@@ -872,12 +619,14 @@ void BtreeWriterCore::InvalidateRoot(PageNumber root_page) noexcept {
     ++found->incarnation;
     found->verified = false;
     found->rightmost_leaf_valid = false;
+    found->last_lookup_leaf = PageNumber{};
   }
 }
 
 void BtreeWriterCore::InvalidateRightmostHint(PageNumber root_page) noexcept {
   if (RootEntry* found = FindRootEntry(root_page); found != nullptr) {
     found->rightmost_leaf_valid = false;
+    found->last_lookup_leaf = PageNumber{};
   }
 }
 
@@ -976,6 +725,7 @@ Result<std::uint64_t> BtreeWriterCore::TrackRoot(PageNumber root_page, bool recr
       if (recreate) {
         ++entry->second.incarnation;
         entry->second.rightmost_leaf_valid = false;
+        entry->second.last_lookup_leaf = PageNumber{};
       }
       entry->second.verified = verified;
       entry->second.is_table = is_table;
@@ -1076,6 +826,7 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
   const std::size_t cell_size = unpadded < 4U ? 4U : unpadded;
 
   const auto columns = info.columns();
+  const PreparedIndexKey prepared_key = PrepareIndexKey(values, columns, record_options_, 0);
   const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
   const std::uint32_t page_count = pager_->page_count();
   const std::uint32_t locking_page = geom.locking_page().value();
@@ -1114,8 +865,8 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
       return StatusKind::Fallback;
     }
     BtreePageSearchResult search{};
-    if (!TrySearchIndexPageCached(page_view, values, columns, record_options_, 0, search, peek,
-                                  hint_key)) {
+    if (!TrySearchIndexPagePrepared(page_view, prepared_key, values, columns, record_options_,
+                                    search, peek, hint_key)) {
       return StatusKind::Fallback;
     }
     if (!page_view.is_leaf()) {
@@ -1210,8 +961,19 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
       updated_fragments = alloc.updated_fragments;
     }
 
-    const MutableByteView writable =
-        pager_->TryBorrowUnpinnedWritableBytes(cur_page, /*preserve_header_hint=*/true);
+    bool keep_leaf_bounds = false;
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    PageFrame::IndexPivotHint& leaf_hint = peek->index_pivot_hint();
+    if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
+      const std::uint64_t pkey =
+          hint_key ^ (prepared_key.desc0 ? 0x7000000000000001ULL : 0x7000000000000000ULL);
+      keep_leaf_bounds =
+          (leaf_hint.state == 7U && leaf_hint.key == pkey && leaf_hint.cell_count == cell_count);
+    }
+#endif
+    const MutableByteView writable = pager_->TryBorrowUnpinnedWritableBytes(
+        cur_page, keep_leaf_bounds ? Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot
+                                   : Pager::UnpinnedWritableHintPolicy::PreserveHeader);
     if (writable.empty()) {
       return StatusKind::Fallback;
     }
@@ -1247,6 +1009,18 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
     UpdateLeafHeaderHintWithKey(*peek, hint_key, BtreePageType::LeafIndex, hdr, cell_count + 1U,
                                 updated_content_offset, updated_first_fb, updated_fragments,
                                 updated_free);
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    if (keep_leaf_bounds) [[likely]] {
+      if (leaf_hint.state == 7U) {
+        if (search.insertion_index == 0U) {
+          leaf_hint.pivots[0] = prepared_key.target0;
+        } else if (search.insertion_index == cell_count) {
+          leaf_hint.pivots[1] = prepared_key.target0;
+        }
+      }
+      leaf_hint.cell_count = static_cast<std::uint16_t>(cell_count + 1U);
+    }
+#endif
     return StatusKind::Done;
   }
   return StatusKind::Fallback;
@@ -1261,6 +1035,7 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
   }
   const BtreePageGeometry geom = *geometry_;
   const auto columns = info.columns();
+  const PreparedIndexKey prepared_key = PrepareIndexKey(values, columns, record_options_, 0);
   const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
   const std::uint32_t page_count = pager_->page_count();
   const std::uint32_t locking_page = geom.locking_page().value();
@@ -1301,8 +1076,8 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
       return StatusKind::Fallback;
     }
     BtreePageSearchResult search{};
-    if (!TrySearchIndexPageCached(page_view, values, columns, record_options_, 0, search, peek,
-                                  hint_key)) {
+    if (!TrySearchIndexPagePrepared(page_view, prepared_key, values, columns, record_options_,
+                                    search, peek, hint_key)) {
       return StatusKind::Fallback;
     }
     if (!page_view.is_leaf()) {
@@ -1372,8 +1147,20 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
                            plan)) {
       return StatusKind::Fallback;
     }
-    const MutableByteView writable =
-        pager_->TryBorrowUnpinnedWritableBytes(cur_page, /*preserve_header_hint=*/true);
+    bool keep_leaf_bounds = false;
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    PageFrame::IndexPivotHint& leaf_hint = peek->index_pivot_hint();
+    if (!plan.empties_root && search.cell_index > 0U && search.cell_index + 1U < plan.cell_count &&
+        prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
+      const std::uint64_t pkey =
+          hint_key ^ (prepared_key.desc0 ? 0x7000000000000001ULL : 0x7000000000000000ULL);
+      keep_leaf_bounds = (leaf_hint.state == 7U && leaf_hint.key == pkey &&
+                          leaf_hint.cell_count == plan.cell_count);
+    }
+#endif
+    const MutableByteView writable = pager_->TryBorrowUnpinnedWritableBytes(
+        cur_page, keep_leaf_bounds ? Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot
+                                   : Pager::UnpinnedWritableHintPolicy::PreserveHeader);
     if (writable.empty()) {
       return StatusKind::Fallback;
     }
@@ -1398,6 +1185,11 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
       UpdateLeafHeaderHintWithKey(*peek, hint_key, BtreePageType::LeafIndex, hdr, new_count,
                                   plan.updated_content_offset, plan.updated_first_freeblock,
                                   plan.new_fragments, plan.new_free_bytes);
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+      if (keep_leaf_bounds) [[likely]] {
+        leaf_hint.cell_count = static_cast<std::uint16_t>(new_count);
+      }
+#endif
     }
     return StatusKind::Done;
   }
@@ -1415,6 +1207,8 @@ bool BtreeWriterCore::TryFastFindIndexPrefixRowId(
   if (key.empty() || key.size() >= columns.size()) {
     return false;
   }
+  const PreparedIndexKey prepared_key =
+      PrepareIndexKey(key, columns, record_options_, /*prefix_bias=*/1);
   PageNumber cur_page = root_page;
   std::optional<BtreePageView> best_interior_view;
   std::size_t best_interior_index = 0U;
@@ -1449,8 +1243,8 @@ bool BtreeWriterCore::TryFastFindIndexPrefixRowId(
       return false;
     }
     BtreePageSearchResult search{};
-    if (!TrySearchIndexPageCached(page_view, key, columns, record_options_, /*prefix_bias=*/1,
-                                  search, peek, hint_key)) {
+    if (!TrySearchIndexPagePrepared(page_view, prepared_key, key, columns, record_options_, search,
+                                    peek, hint_key)) {
       return false;
     }
     if (!page_view.is_leaf()) {

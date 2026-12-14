@@ -1015,6 +1015,14 @@ bool Vm::Impl::TryPeekSingleRowLookup(CursorId cursor_id, std::int64_t key_int, 
   const PageNumber root_page(program_->cursor(cursor_id).root_page.value());
   ByteView local_payload{};
   if (writer_ != nullptr) {
+    if (TryMatchTableLeafPayload(root_page, key_int, local_payload)) [[likely]] {
+      found_out = true;
+      rt.ClearRecordCache();
+      rt.row_state = RuntimeCursor::RowState::Ordinary;
+      rt.peek_single_row_rowid = key_int;
+      PrimeFastLocalRow(rt, local_payload, key_int);
+      return true;
+    }
     const std::optional<TableLeafHint> leaf_hint = TryMatchTableLeafHint(root_page, key_int);
     TableLeafHint new_hint{};
     if (!writer_->TryPeekTableRowFast(root_page, key_int, leaf_hint, found_out, local_payload,
@@ -1522,7 +1530,30 @@ void Vm::Impl::ClearExecution() noexcept {
   if (!coroutines_.empty()) {
     std::ranges::fill(coroutines_, CoroutineContinuation{});
   }
-  CloseCapabilities(std::nullopt);
+  bool need_close_caps = has_any_aux_capabilities_;
+  if (!need_close_caps && !cursors_.empty()) {
+    for (const RuntimeCursor& cursor : cursors_) {
+      if (!std::holds_alternative<std::monostate>(cursor.storage) ||
+          cursor.row_state != RuntimeCursor::RowState::Ordinary || cursor.has_fast_local_row ||
+          cursor.has_fast_rowid || cursor.column_cache.bytes || cursor.peek_single_row_active) {
+        need_close_caps = true;
+        break;
+      }
+    }
+  }
+  if (!need_close_caps && !write_cursors_.empty()) {
+    for (RuntimeWriteCursor& cursor : write_cursors_) {
+      cursor.fast_open = false;
+      if (cursor.index_refill.has_value() || cursor.table.has_value() || cursor.index.has_value())
+          [[unlikely]] {
+        need_close_caps = true;
+        break;
+      }
+    }
+  }
+  if (need_close_caps) [[unlikely]] {
+    CloseCapabilities(std::nullopt);
+  }
   if (statement_temporary_storage_.has_value()) {
     statement_temporary_storage_.reset();
   }

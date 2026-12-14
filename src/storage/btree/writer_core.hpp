@@ -589,6 +589,8 @@ class BtreeWriterCore final {
     PageNumber rightmost_leaf{};
     std::int64_t rightmost_max_rowid = 0;
     std::uint64_t rightmost_write_generation = 0;
+    mutable PageNumber last_lookup_leaf{};
+    mutable std::uint64_t last_lookup_generation = 0;
     bool verified = false;
     bool is_table = false;
     bool rightmost_leaf_valid = false;

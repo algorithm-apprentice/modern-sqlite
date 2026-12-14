@@ -1430,6 +1430,10 @@ Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& v
           Error::Create(ErrorCode::OutOfRange, "parameter index is out of range"));
     }
     auto* const cold = impl_->cold.get();
+    if (cold == nullptr && impl_->execution != nullptr) [[likely]] {
+      return impl_->execution->vm.Bind(
+          ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), value);
+    }
     if (impl_->execution == nullptr &&
         (cold == nullptr || (cold->triggered == nullptr && cold->vtab_mutation == nullptr &&
                              !cold->ctas.has_value() && !cold->explain.has_value()))) {

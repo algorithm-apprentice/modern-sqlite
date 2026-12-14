@@ -301,9 +301,11 @@ MutableByteView PageCache::TryBorrowUnpinnedDirtyBytes(
     AppendDirtyNewest(*entry);
     ++dirty_page_count_;
   }
-  entry->frame.ClearPivotHint();
+  if (!options.preserve_pivot_hint) {
+    entry->frame.ClearPivotHint();
+  }
   if (!options.preserve_header_hint) {
-    entry->frame.ClearHeaderHint();
+    entry->frame.ClearHeaderHintOnly();
   }
   return entry->frame.bytes_.mutable_view();
 }
@@ -442,6 +444,29 @@ std::size_t PageCache::ReclaimClean() noexcept {
 
 void PageCache::SetCapacityPages(std::size_t capacity_pages) noexcept {
   capacity_pages_ = capacity_pages == 0U ? 1U : capacity_pages;
+  const std::size_t desired_direct =
+      capacity_pages_ <= (kMaximumDirectPages / 2U)
+          ? std::max<std::size_t>(kInitialHashBuckets, capacity_pages_ * 2U)
+          : kMaximumDirectPages;
+  if (desired_direct > direct_pages_.size()) {
+    const std::size_t old_size = direct_pages_.size();
+    try {
+      direct_pages_.resize(desired_direct, nullptr);
+      for (const std::unique_ptr<Entry>& entry : entries_) {
+        if (entry != nullptr && entry->active) {
+          const std::uint32_t pg = entry->frame.page_number_.value();
+          if (pg >= old_size && pg < direct_pages_.size()) {
+            direct_pages_[pg] = entry.get();
+          }
+        }
+      }
+    } catch (const std::bad_alloc&) {
+      // Best-effort acceleration; shrink back if needed and keep hash lookup active.
+      direct_pages_.resize(old_size);
+    } catch (const std::length_error&) {
+      direct_pages_.resize(old_size);
+    }
+  }
   EnforceCapacity();
 }
 

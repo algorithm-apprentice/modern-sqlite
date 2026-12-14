@@ -3286,5 +3286,169 @@ TEST(BtreeWriter, MutationCursorDeleteEmptyingRootInvalidatesMaxRowIdHint) {
   RequireStatus(pager.EndRead());
 }
 
+TEST(BtreeWriter, Int64LeafFenceKeyInterpolationHandlesAscDescDuplicatesBoundariesAndSplits) {
+  test::WritePagerMemoryVfs<test::kWritePagerFileCapacity> vfs{false};
+  auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 256U);
+  ASSERT_NE(nullptr, database);
+  Pager& pager = database->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+  RequireStatus(session.InitializeDatabase());
+
+  for (const IndexSortDirection dir0 :
+       {IndexSortDirection::Ascending, IndexSortDirection::Descending}) {
+    const std::array cols{
+        IndexColumnOrder{BinaryCollation(), dir0,
+                         dir0 == IndexSortDirection::Descending ? IndexNullPlacement::Last
+                                                                : IndexNullPlacement::First},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
+    };
+    const IndexComparisonInfo info = TakeValue(IndexComparisonInfo::CopyOf(cols));
+    IndexBtreeWriter index = TakeValue(session.CreateIndexBtree(info));
+    std::vector<std::pair<std::int64_t, std::int64_t>> expected;
+
+    const auto insert_pair = [&](std::int64_t k0, std::int64_t k1) {
+      const std::array vals{SqlValue::Integer(k0), SqlValue::Integer(k1)};
+      const auto st = index.TryInsertFast(vals, std::nullopt);
+      if (st == IndexBtreeWriter::FastMutationStatus::Fallback) {
+        RequireStatus(index.Insert(vals));
+      } else {
+        EXPECT_EQ(IndexBtreeWriter::FastMutationStatus::Done, st);
+      }
+      expected.emplace_back(k0, k1);
+    };
+
+    // Uniformly spread keys across multiple leaf pages (triggers lazy BalanceNonroot splits).
+    for (std::int64_t i = 1; i <= 500; ++i) {
+      insert_pair((i * 37) % 1000, i);
+    }
+    // Extreme boundary inserts (< k_first and > k_last) updating leaf fence keys in-place.
+    insert_pair(-100000, 1001);
+    insert_pair(100000, 1002);
+    // Heavy duplicate cluster exercising span == 0 fallback to binary search on second column.
+    for (std::int64_t d = 1; d <= 120; ++d) {
+      insert_pair(500, 2000 + d);
+    }
+    // Delete both interior and boundary entries (testing fence-key preserve & clear).
+    for (const auto& victim : std::array<std::pair<std::int64_t, std::int64_t>, 4>{
+             std::pair{-100000, 1001},
+             std::pair{100000, 1002},
+             std::pair{500, 2060},
+             std::pair{(10 * 37) % 1000, 10},
+         }) {
+      const std::array vals{SqlValue::Integer(victim.first), SqlValue::Integer(victim.second)};
+      const auto st = index.TryDeleteFast(vals);
+      if (st == IndexBtreeWriter::FastMutationStatus::Fallback) {
+        EXPECT_TRUE(TakeValue(index.Delete(vals)));
+      } else {
+        EXPECT_EQ(IndexBtreeWriter::FastMutationStatus::Done, st);
+      }
+      std::erase(expected, victim);
+    }
+    // Verify non-integer insertion cleanly clears int64 fence keys without misordering.
+    RequireStatus(index.Insert(std::array{SqlValue{}, SqlValue::Integer(9999)}));
+
+    std::sort(expected.begin(), expected.end(), [dir0](const auto& a, const auto& b) {
+      if (a.first != b.first) {
+        return dir0 == IndexSortDirection::Ascending ? (a.first < b.first) : (a.first > b.first);
+      }
+      return a.second < b.second;
+    });
+
+    IndexBtreeCursor scan = TakeValue(IndexBtreeCursor::Open(*database, index.root_page(), info));
+    std::vector<std::pair<std::int64_t, std::int64_t>> actual;
+    std::size_t null_count = 0U;
+    for (bool ok = TakeValue(scan.First()); ok; ok = TakeValue(scan.Next())) {
+      const ByteBuffer payload = TakeValue(scan.CopyPayload());
+      const RecordView rec = TakeValue(RecordView::Parse(payload.view()));
+      const RecordFieldView f0 = TakeValue(rec.field(0U));
+      const RecordFieldView f1 = TakeValue(rec.field(1U));
+      if (f0.type() == SqlValueType::Null) {
+        ++null_count;
+      } else {
+        actual.emplace_back(f0.integer_value().value(), f1.integer_value().value());
+      }
+    }
+    EXPECT_EQ(1U, null_count);
+    EXPECT_EQ(expected, actual);
+  }
+
+  RequireStatus(pager.Commit());
+  RequireStatus(pager.EndRead());
+}
+
+TEST(BtreeWriter, TableLookupLeafCacheAndPayloadHintSurviveInPlaceReplaceAndInvalidateOnDelete) {
+  test::WritePagerMemoryVfs<test::kWritePagerFileCapacity> vfs{false};
+  auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 256U);
+  ASSERT_NE(nullptr, database);
+  Pager& pager = database->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+  RequireStatus(session.InitializeDatabase());
+  TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+
+  for (std::int64_t id = 1; id <= 300; ++id) {
+    const std::string payload = "init_" + std::to_string(id) + "_padding_bytes";
+    RequireStatus(table.Insert(id, AsBytes(payload)));
+  }
+
+  // Sequential contains + in-place update exercises last_lookup_leaf + TableLeafHint::local_payload
+  // + PreserveHeaderAndPivot across both same-size and variable-size updates.
+  for (std::int64_t id = 1; id <= 300; ++id) {
+    bool found = false;
+    TableLeafHint hint{};
+    ASSERT_TRUE(session.TryContainsTableRowIdFast(table.root_page(), id, found, &hint));
+    ASSERT_TRUE(found);
+    ASSERT_TRUE(hint.has_local_payload);
+    const std::string expected = "init_" + std::to_string(id) + "_padding_bytes";
+    const PageFrame* const frame = pager.TryPeekCachedFrame(hint.leaf_page);
+    ASSERT_NE(nullptr, frame);
+    const ByteView payload_view =
+        frame->bytes().subspan(hint.local_payload_offset, hint.local_payload_size);
+    EXPECT_EQ(expected, std::string_view(reinterpret_cast<const char*>(payload_view.data()),
+                                         payload_view.size()));
+    const std::string updated = (id % 2 == 0) ? ("same_" + std::to_string(id) + "_padding_bytes")
+                                              : ("short_" + std::to_string(id));
+    if (!session.TryUpdateTableInPlaceFast(table.root_page(), id, AsBytes(updated), hint)) {
+      EXPECT_TRUE(TakeValue(table.UpdateExisting(id, AsBytes(updated), hint)));
+    }
+  }
+
+  // Structural delete must invalidate last_lookup_leaf cleanly so deleted rows are never falsely
+  // reported present.
+  for (std::int64_t id = 1; id <= 150; ++id) {
+    EXPECT_TRUE(TakeValue(table.Delete(id)));
+  }
+  for (std::int64_t id = 1; id <= 150; ++id) {
+    bool found = true;
+    TableLeafHint hint{};
+    ASSERT_TRUE(session.TryContainsTableRowIdFast(table.root_page(), id, found, &hint));
+    EXPECT_FALSE(found);
+  }
+  for (std::int64_t id = 151; id <= 300; ++id) {
+    bool found = false;
+    TableLeafHint hint{};
+    ASSERT_TRUE(session.TryContainsTableRowIdFast(table.root_page(), id, found, &hint));
+    ASSERT_TRUE(found);
+    ASSERT_TRUE(hint.has_local_payload);
+    const std::string expected = (id % 2 == 0) ? ("same_" + std::to_string(id) + "_padding_bytes")
+                                               : ("short_" + std::to_string(id));
+    const PageFrame* const frame = pager.TryPeekCachedFrame(hint.leaf_page);
+    ASSERT_NE(nullptr, frame);
+    const ByteView payload_view =
+        frame->bytes().subspan(hint.local_payload_offset, hint.local_payload_size);
+    EXPECT_EQ(expected, std::string_view(reinterpret_cast<const char*>(payload_view.data()),
+                                         payload_view.size()));
+  }
+
+  RequireStatus(pager.Commit());
+  RequireStatus(pager.EndRead());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

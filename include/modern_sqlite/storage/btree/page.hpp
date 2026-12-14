@@ -216,6 +216,11 @@ struct IndexTextPivotBuildResult {
   std::array<std::int64_t, 15> pivots{};
 };
 
+struct IndexLeafInt64Bounds {
+  std::int64_t k_first = 0;
+  std::int64_t k_last = 0;
+};
+
 struct TableLeafRowidBounds {
   std::int64_t k_first = 0;
   std::int64_t k_last = 0;
@@ -411,6 +416,11 @@ class BtreePageView final {
   [[nodiscard]] bool TrySearchIndexTwoInt64Range(IndexTwoInt64ProbeOptions options,
                                                  std::uint32_t lo, std::uint32_t hi,
                                                  BtreePageSearchResult& result) const noexcept;
+  [[nodiscard]] bool TrySearchIndexTwoInt64WithGuess(IndexTwoInt64ProbeOptions options,
+                                                     std::uint32_t guess,
+                                                     BtreePageSearchResult& result) const noexcept;
+  [[nodiscard]] bool TryBuildIndexInt64LeafBounds(bool allow_const_ints, bool descending,
+                                                  IndexLeafInt64Bounds& out) const noexcept;
   [[nodiscard]] bool TrySearchIndexTextBinary(IndexTextProbeOptions options,
                                               BtreePageSearchResult& result) const noexcept;
   [[nodiscard]] bool TrySearchIndexTextBinaryRange(IndexTextProbeOptions options, std::uint32_t lo,

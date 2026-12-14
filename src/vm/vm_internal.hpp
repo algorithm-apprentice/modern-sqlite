@@ -634,6 +634,15 @@ struct RuntimeWriteCursor {
   std::optional<RuntimeIndexRefill> index_refill;
   std::optional<IndexComparisonInfo> cached_index_info;
   bool fast_open = false;
+
+  void CloseFast() noexcept {
+    fast_open = false;
+    if (index_refill.has_value() || table.has_value() || index.has_value()) [[unlikely]] {
+      index_refill.reset();
+      table.reset();
+      index.reset();
+    }
+  }
 };
 
 struct Stat1PreviousField {
@@ -1613,6 +1622,25 @@ struct Vm::Impl {
     return std::nullopt;
   }
 
+  [[nodiscard]] bool TryMatchTableLeafPayload(PageNumber root_page, std::int64_t rowid,
+                                              ByteView& payload_out) const noexcept {
+    if (has_last_table_leaf_hint_ && last_table_has_payload_ && last_table_root_ == root_page &&
+        last_table_rowid_ == rowid && last_table_fast_row_epoch_ == fast_row_epoch_ &&
+        last_table_write_counter_ == column_write_counter_ && pager_ != nullptr &&
+        last_table_data_version_ == pager_->data_version()) {
+      if (const PageFrame* const frame = pager_->TryPeekCachedFrame(last_table_leaf_);
+          frame != nullptr) [[likely]] {
+        const ByteView bytes = frame->bytes();
+        if (last_table_payload_offset_ <= bytes.size() &&
+            last_table_payload_size_ <= bytes.size() - last_table_payload_offset_) [[likely]] {
+          payload_out = bytes.subspan(last_table_payload_offset_, last_table_payload_size_);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   void RecordTableLeafHint(PageNumber root_page, TableLeafHint hint, std::int64_t rowid) noexcept {
     if (hint.leaf_page.value() != 0U && pager_ != nullptr) {
       last_table_root_ = root_page;
@@ -1621,6 +1649,10 @@ struct Vm::Impl {
       last_table_rowid_ = rowid;
       last_table_write_counter_ = column_write_counter_;
       last_table_data_version_ = pager_->data_version();
+      last_table_fast_row_epoch_ = fast_row_epoch_;
+      last_table_payload_offset_ = hint.local_payload_offset;
+      last_table_payload_size_ = hint.local_payload_size;
+      last_table_has_payload_ = hint.has_local_payload;
       has_last_table_leaf_hint_ = true;
     }
   }
@@ -1634,12 +1666,17 @@ struct Vm::Impl {
   std::size_t rowid_list_index_ = 0;
   bool rowid_list_positioned_ = false;
   bool execution_dirty_ = false;
+  bool has_any_aux_capabilities_ = false;
   PageNumber last_table_root_{};
   PageNumber last_table_leaf_{};
   std::size_t last_table_cell_index_ = 0;
   std::int64_t last_table_rowid_ = 0;
   std::uint32_t last_table_write_counter_ = 0;
+  std::uint32_t last_table_fast_row_epoch_ = 0;
   std::uint64_t last_table_data_version_ = 0;
+  std::uint32_t last_table_payload_offset_ = 0;
+  std::uint32_t last_table_payload_size_ = 0;
+  bool last_table_has_payload_ = false;
   bool has_last_table_leaf_hint_ = false;
   const Pager* last_validated_pager_ = nullptr;
   const TemporaryStorageFactory* last_validated_temp_ = nullptr;
