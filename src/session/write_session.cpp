@@ -75,6 +75,13 @@ using session_detail::ToStatementAccess;
 
 }  // namespace
 
+namespace session_detail {
+ColdCommandState::ColdCommandState() = default;
+ColdCommandState::~ColdCommandState() = default;
+ColdCommandState::ColdCommandState(ColdCommandState&&) noexcept = default;
+ColdCommandState& ColdCommandState::operator=(ColdCommandState&&) noexcept = default;
+}  // namespace session_detail
+
 WriteSession::State::~State() {
   prepared_cache.Clear();
   attached_dbs.RollbackAllOnClose();
@@ -244,6 +251,58 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       return std::unexpected(std::move(synced.error()));
     }
     auto reg_snap = registrations.snapshot();
+    if (std::holds_alternative<SelectStatement>(tree.statement()) &&
+        authorizer.callback == nullptr && collation_needed_callback == nullptr &&
+        explain_mode == ExplainMode::None) {
+      auto bound_select = BindSelectStatement(
+          std::move(tree), catalog,
+          reg_snap->bind_environment().WithAllowVirtualTables(compile_allow_virtual_tables));
+      if (!bound_select.has_value()) {
+        if (schema_check != nullptr) {
+          *schema_check = bound_select.error().requires_schema_check;
+        }
+        return std::unexpected(BindFailure(bound_select.error(), source_offset));
+      }
+      if (auto lim = session_detail::ValidateSelectLimits(limits, *bound_select);
+          !lim.has_value()) {
+        return std::unexpected(std::move(lim.error()));
+      }
+      std::vector<std::optional<std::string>> select_params;
+      if (!bound_select->parameters().empty()) {
+        session_detail::CopyParameterNames(*bound_select, select_params);
+      }
+      auto logical = BuildLogicalPlan(std::move(*bound_select));
+      if (!logical.has_value()) {
+        return std::unexpected(LogicalFailure(logical.error()));
+      }
+      auto physical = OptimizeLogicalPlan(
+          std::move(*logical), OptimizerOptions{
+                                   .allow_file_backed_automatic_indexes =
+                                       temporary_storage.file_spill_enabled() || in_memory,
+                                   .reverse_unordered_selects = reverse_unordered_selects,
+                                   .virtual_tables = reg_snap->virtual_table_registry(),
+                                   .publish_access_candidates = false,
+                               });
+      if (!physical.has_value()) {
+        return std::unexpected(OptimizerFailure(physical.error()));
+      }
+      auto lowered = LowerPlan(*physical);
+      if (!lowered.has_value()) {
+        return std::unexpected(LoweringFailure(lowered.error()));
+      }
+      auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
+      RecordProgramTouchedTables(*program);
+      auto vm = Vm::Create(*program, reg_snap->vm_environment(), limits.vm_limits());
+      if (!vm.has_value()) {
+        return std::unexpected(std::move(vm.error()));
+      }
+      CompiledStatement output{
+          .execution = std::make_unique<StatementExecution>(std::move(reg_snap), std::move(program),
+                                                            std::move(*vm)),
+          .parameter_names = std::move(select_params),
+      };
+      return output;
+    }
     const bool is_dml_statement = std::holds_alternative<InsertStatement>(tree.statement()) ||
                                   std::holds_alternative<UpdateStatement>(tree.statement()) ||
                                   std::holds_alternative<DeleteStatement>(tree.statement());
@@ -272,11 +331,11 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
         }
         std::vector<std::optional<std::string>> vparams = (*maybe_vtab_mut)->parameter_names;
         std::vector<SqlValue> vvals(vparams.size());
-        return CompiledStatement{
-            .vtab_mutation = std::move(*maybe_vtab_mut),
-            .vtab_parameters = std::move(vvals),
-            .parameter_names = std::move(vparams),
-        };
+        CompiledStatement output{.parameter_names = std::move(vparams)};
+        auto& cold = output.ensure_cold();
+        cold.vtab_mutation = std::move(*maybe_vtab_mut);
+        cold.vtab_parameters = std::move(vvals);
+        return output;
       }
       auto maybe_triggered = session_detail::MaybePrepareTriggeredMutation(
           tree, catalog,
@@ -305,11 +364,11 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
         }
         std::vector<std::optional<std::string>> trig_params = (*maybe_triggered)->parameter_names;
         std::vector<SqlValue> trig_values(trig_params.size());
-        return CompiledStatement{
-            .triggered = std::move(*maybe_triggered),
-            .triggered_parameters = std::move(trig_values),
-            .parameter_names = std::move(trig_params),
-        };
+        CompiledStatement output{.parameter_names = std::move(trig_params)};
+        auto& cold = output.ensure_cold();
+        cold.triggered = std::move(*maybe_triggered);
+        cold.triggered_parameters = std::move(trig_values);
+        return output;
       }
     }
     auto bound = BindWithCollationNeededRetry(std::move(tree), reg_snap);
@@ -363,14 +422,13 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
     };
     if (auto* attach_stmt = std::get_if<BoundAttachDatabase>(&*bound); attach_stmt != nullptr) {
       CompiledStatement output{
-          .attach_detach =
-              session_detail::AttachDetachCommand{
-                  .is_attach = true,
-                  .literal_path = std::move(attach_stmt->literal_path),
-                  .schema_name = std::move(attach_stmt->schema_name),
-              },
           .parameter_names = std::move(attach_stmt->parameter_names),
           .refreshes_catalog = true,
+      };
+      output.ensure_cold().attach_detach = session_detail::AttachDetachCommand{
+          .is_attach = true,
+          .literal_path = std::move(attach_stmt->literal_path),
+          .schema_name = std::move(attach_stmt->schema_name),
       };
       if (attach_stmt->path_query.has_value()) {
         auto exec = compile_scalar_select(std::move(*attach_stmt->path_query));
@@ -382,26 +440,23 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       return output;
     }
     if (auto* detach_stmt = std::get_if<BoundDetachDatabase>(&*bound); detach_stmt != nullptr) {
-      return CompiledStatement{
-          .attach_detach =
-              session_detail::AttachDetachCommand{
-                  .is_attach = false,
-                  .schema_name = std::move(detach_stmt->schema_name),
-              },
-          .refreshes_catalog = true,
+      CompiledStatement output{.refreshes_catalog = true};
+      output.ensure_cold().attach_detach = session_detail::AttachDetachCommand{
+          .is_attach = false,
+          .schema_name = std::move(detach_stmt->schema_name),
       };
+      return output;
     }
     if (auto* vacuum_stmt = std::get_if<BoundVacuum>(&*bound); vacuum_stmt != nullptr) {
       CompiledStatement output{
-          .vacuum =
-              session_detail::VacuumCommand{
-                  .database_index = vacuum_stmt->database_index,
-                  .schema_name = std::move(vacuum_stmt->schema_name),
-                  .has_into = vacuum_stmt->has_into,
-                  .into_literal_path = std::move(vacuum_stmt->into_literal_path),
-              },
           .parameter_names = std::move(vacuum_stmt->parameter_names),
           .refreshes_catalog = !vacuum_stmt->has_into,
+      };
+      output.ensure_cold().vacuum = session_detail::VacuumCommand{
+          .database_index = vacuum_stmt->database_index,
+          .schema_name = std::move(vacuum_stmt->schema_name),
+          .has_into = vacuum_stmt->has_into,
+          .into_literal_path = std::move(vacuum_stmt->into_literal_path),
       };
       if (vacuum_stmt->into_path_query.has_value()) {
         auto exec = compile_scalar_select(std::move(*vacuum_stmt->into_path_query));
@@ -414,10 +469,9 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
     }
     if (const auto* schema_ddl = std::get_if<BoundSchemaDdl>(&*bound);
         schema_ddl != nullptr && schema_ddl->scope == SchemaScope::Temp) {
-      return CompiledStatement{
-          .temp_ddl = *schema_ddl,
-          .refreshes_catalog = !schema_ddl->no_op,
-      };
+      CompiledStatement output{.refreshes_catalog = !schema_ddl->no_op};
+      output.ensure_cold().temp_ddl = *schema_ddl;
+      return output;
     }
     std::optional<std::string> dropped_main_view_name;
     if (const auto* schema_ddl = std::get_if<BoundSchemaDdl>(&*bound);
@@ -444,9 +498,11 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
     }
 
     CompiledStatement output{
-        .dropped_main_view_name = std::move(dropped_main_view_name),
         .parameter_names = std::move(parameter_names),
     };
+    if (dropped_main_view_name.has_value()) {
+      output.ensure_cold().dropped_main_view_name = std::move(dropped_main_view_name);
+    }
     if (const auto* read = std::get_if<PhysicalPlan>(&*physical); read != nullptr) {
       if (explain_mode == ExplainMode::QueryPlan) {
         explain_qplan_rows = ExplainQueryPlanRows(*read);
@@ -498,28 +554,29 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       return output;
     }
     if (const auto* pragma = std::get_if<BoundPragma>(&*physical); pragma != nullptr) {
-      output.pragma = *pragma;
-      output.pragma_columns = session_detail::PragmaResultColumns(*pragma);
+      auto& cold = output.ensure_cold();
+      cold.pragma = *pragma;
+      cold.pragma_columns = session_detail::PragmaResultColumns(*pragma);
       return output;
     }
     if (const auto* alter_stmt = std::get_if<BoundAlterTable>(&*physical); alter_stmt != nullptr) {
-      output.alter = *alter_stmt;
+      output.ensure_cold().alter = *alter_stmt;
       output.refreshes_catalog = true;
       return output;
     }
     if (const auto* create_vtab_stmt = std::get_if<BoundCreateVirtualTable>(&*physical);
         create_vtab_stmt != nullptr) {
-      output.create_vtab = *create_vtab_stmt;
+      output.ensure_cold().create_vtab = *create_vtab_stmt;
       output.refreshes_catalog = !create_vtab_stmt->no_op;
       return output;
     }
     if (const auto* drop_stmt = std::get_if<BoundDropObject>(&*physical); drop_stmt != nullptr) {
-      output.drop_object = *drop_stmt;
+      output.ensure_cold().drop_object = *drop_stmt;
       output.refreshes_catalog = !drop_stmt->no_op;
       return output;
     }
     if (const auto* reindex_stmt = std::get_if<BoundReindex>(&*physical); reindex_stmt != nullptr) {
-      output.reindex = *reindex_stmt;
+      output.ensure_cold().reindex = *reindex_stmt;
       return output;
     }
     if (auto* ctas_plan = std::get_if<PhysicalCreateTableAsSelectPlan>(&*physical);
@@ -540,8 +597,9 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
         output.execution = std::make_unique<StatementExecution>(std::move(reg_snap),
                                                                 std::move(program), std::move(*vm));
       }
-      output.ctas_parameters.resize(output.parameter_names.size());
-      output.ctas = session_detail::CtasExecutionSpec{
+      auto& cold = output.ensure_cold();
+      cold.ctas_parameters.resize(output.parameter_names.size());
+      cold.ctas = session_detail::CtasExecutionSpec{
           .required_catalog_version = ctas_plan->required_catalog_version,
           .database_index = ctas_plan->database_index,
           .table_name = std::move(ctas_plan->table_name),
@@ -549,7 +607,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
           .columns = std::move(ctas_plan->columns),
           .no_op = ctas_plan->no_op,
       };
-      output.refreshes_catalog = !output.ctas->no_op;
+      output.refreshes_catalog = !cold.ctas->no_op;
       return output;
     }
     std::visit(
@@ -564,11 +622,11 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
                         !std::is_same_v<T, BoundAttachDatabase> &&
                         !std::is_same_v<T, BoundDetachDatabase> &&
                         !std::is_same_v<T, BoundVacuum>) {
-            output.transaction.emplace(std::forward<decltype(command)>(command));
+            output.ensure_cold().transaction.emplace(std::forward<decltype(command)>(command));
           }
         },
         std::move(*physical));
-    if (!output.transaction.has_value()) {
+    if (output.cold == nullptr || !output.cold->transaction.has_value()) {
       return std::unexpected(Internal("physical statement plan has no executable payload"));
     }
     return output;
@@ -579,8 +637,9 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
   }
   auto explain_compiled = session_detail::ConvertCompiledToExplain(explain_mode, std::move(*result),
                                                                    explain_qplan_rows);
-  if (explain_compiled.explain.has_value() && catalog != nullptr) {
-    explain_compiled.explain->required_catalog_version = catalog->version();
+  if (explain_compiled.cold != nullptr && explain_compiled.cold->explain.has_value() &&
+      catalog != nullptr) {
+    explain_compiled.cold->explain->required_catalog_version = catalog->version();
   }
   return explain_compiled;
 }
@@ -776,15 +835,24 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
           .reverse_unordered_selects = state_->reverse_unordered_selects,
       };
     };
-    if (state_->authorizer.callback == nullptr && state_->catalog_initialized &&
-        state_->catalog != nullptr && !state_->coordinator.pending_completion().has_value() &&
-        state_->prepared_cache.MightContain(source.bytes())) {
+    const bool can_use_read_cache = state_->authorizer.callback == nullptr &&
+                                    state_->catalog_initialized && state_->catalog != nullptr &&
+                                    !state_->coordinator.pending_completion().has_value();
+    const std::optional<std::uint64_t> sql_hash =
+        (can_use_read_cache && !source.bytes().empty() &&
+         source.bytes().size() <= session_detail::PreparedReadCache::kMaxCachedSqlBytes)
+            ? std::optional<std::uint64_t>{session_detail::PreparedReadCache::HashSql(
+                  source.bytes())}
+            : std::nullopt;
+    if (can_use_read_cache && sql_hash.has_value() &&
+        state_->prepared_cache.MightContain(source.bytes(), sql_hash)) {
       if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
         return std::unexpected(std::move(cleaned.error()));
       }
       if (state_->catalog_initialized && state_->catalog != nullptr &&
           !state_->coordinator.pending_completion().has_value()) {
-        auto hit = state_->prepared_cache.Lookup(make_cache_key(), state_->limits.vm_limits());
+        auto hit =
+            state_->prepared_cache.Lookup(make_cache_key(), state_->limits.vm_limits(), sql_hash);
         if (!hit.has_value()) {
           return std::unexpected(std::move(hit.error()));
         }
@@ -858,7 +926,7 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
         session_detail::PreparedReadCache::IsCacheableReadProgram(*compiled->execution->program)) {
       compiled->cache_slot = state_->prepared_cache.TryInsert(
           make_cache_key(), consumed, compiled->execution->registrations,
-          compiled->execution->program, compiled->parameter_names);
+          compiled->execution->program, compiled->parameter_names, sql_hash);
     }
 #endif
     auto impl = std::make_unique<WriteStatement::Impl>(

@@ -45,6 +45,9 @@ struct SessionRegistrationSnapshot;
 [[nodiscard]] Status ValidateParameterCountLimit(const SessionLimitsState& limits,
                                                  std::size_t parameter_count);
 
+[[nodiscard]] Status ValidateSelectLimits(const SessionLimitsState& limits,
+                                          const BoundSelect& select);
+
 [[nodiscard]] Status ValidateStatementLimits(const SessionLimitsState& limits,
                                              const BoundStatement& statement);
 

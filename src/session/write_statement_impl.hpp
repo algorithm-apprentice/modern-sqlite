@@ -32,22 +32,16 @@ struct WriteStatement::Impl final {
   ~Impl();
 
   void RefreshFastStepEligible() noexcept {
-    fast_step_eligible = lifecycle != session_detail::StatementState::Finalized &&
-                         execution != nullptr && !execution->program->uses_extra_databases() &&
-                         !refreshes_catalog && !pragma.has_value() && !transaction.has_value() &&
-                         triggered == nullptr && !alter.has_value() && !create_vtab.has_value() &&
-                         vtab_mutation == nullptr && !drop_object.has_value() &&
-                         !temp_ddl.has_value() && !reindex.has_value() && !ctas.has_value() &&
-                         !attach_detach.has_value() && !vacuum.has_value() && !authorized_noop;
+    fast_step_eligible =
+        lifecycle != session_detail::StatementState::Finalized && execution != nullptr &&
+        !execution->program->uses_extra_databases() && !refreshes_catalog &&
+        (cold == nullptr || !cold->has_non_data_step_command()) && !authorized_noop;
   }
 
   [[nodiscard]] bool valid() const noexcept {
     return lifecycle != session_detail::StatementState::Finalized &&
-           (execution != nullptr || triggered != nullptr || vtab_mutation != nullptr ||
-            pragma.has_value() || alter.has_value() || create_vtab.has_value() ||
-            drop_object.has_value() || temp_ddl.has_value() || reindex.has_value() ||
-            ctas.has_value() || attach_detach.has_value() || vacuum.has_value() ||
-            transaction.has_value() || explain.has_value() || authorized_noop);
+           (execution != nullptr || (cold != nullptr && cold->has_any_command()) ||
+            authorized_noop);
   }
 
   [[nodiscard]] Result<void> Recompile();
@@ -88,30 +82,8 @@ struct WriteStatement::Impl final {
   std::shared_ptr<WriteSession::State> state;
   std::string sql;
   std::vector<std::optional<std::string>> parameter_names;
-  std::vector<SqlValue> triggered_parameters;
-  std::vector<SqlValue> vtab_parameters;
-  std::vector<SqlValue> ctas_parameters;
   std::unique_ptr<StatementExecution> execution;
-  std::unique_ptr<session_detail::TriggeredMutation> triggered;
-  std::unique_ptr<session_detail::PreparedVirtualTableMutation> vtab_mutation;
-  std::optional<BoundPragma> pragma;
-  std::vector<ResultColumnMetadata> pragma_columns;
-  std::optional<BoundAlterTable> alter;
-  std::optional<BoundCreateVirtualTable> create_vtab;
-  std::optional<BoundDropObject> drop_object;
-  std::optional<BoundSchemaDdl> temp_ddl;
-  std::optional<std::string> dropped_main_view_name;
-  std::optional<BoundReindex> reindex;
-  std::optional<session_detail::CtasExecutionSpec> ctas;
-  std::optional<session_detail::AttachDetachCommand> attach_detach;
-  std::optional<session_detail::VacuumCommand> vacuum;
-  std::vector<std::vector<SqlValue>> pragma_rows{};
-  std::size_t pragma_row_index = 0U;
-  std::vector<std::vector<SqlValue>> returning_rows{};
-  std::size_t returning_row_index = 0U;
-  std::optional<session_detail::TransactionCommand> transaction;
-  std::optional<session_detail::ExplainPlanData> explain;
-  std::size_t explain_row_index = 0U;
+  std::unique_ptr<session_detail::ColdCommandState> cold;
   std::optional<TransactionStatement> active_statement;
   std::optional<TransactionCoordinator::FastStatementToken> active_fast_statement;
   session_detail::ExtraStatementGroup extra_statements{};

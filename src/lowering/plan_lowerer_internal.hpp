@@ -2071,7 +2071,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::vector<std::optional<lowering_internal::AggregateModifierRuntime>>
       aggregate_modifier_runtimes_;
   compiler_detail::SmallBuffer<BoundExpressionId, 8U> grouped_retained_leaves_;
-  compiler_detail::SmallBuffer<std::optional<RegisterId>, 8U> grouped_key_expression_registers_;
+  compiler_detail::SmallBuffer<std::optional<RegisterId>, 32U> grouped_key_expression_registers_;
   std::vector<std::unique_ptr<GroupedOutputOnceDefinition>> grouped_output_once_definitions_;
   std::span<const BoundExpressionId> global_representative_leaves_;
 
@@ -2088,9 +2088,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   compiler_detail::SmallBuffer<SymbolId, 8U>& function_symbols_;
   compiler_detail::SmallBuffer<SymbolId, 8U>& aggregate_function_symbols_;
   std::optional<SymbolId>& binary_symbol_;
-  compiler_detail::SmallBuffer<std::optional<CursorFieldId>, 16U> source_cursor_fields_;
+  compiler_detail::SmallBuffer<std::optional<CursorFieldId>, 32U> source_cursor_fields_;
   compiler_detail::SmallBuffer<std::optional<SourceCursorBinding>, 8U> source_cursor_bindings_;
-  compiler_detail::SmallBuffer<std::uint8_t, 16U> source_field_real_affinity_;
+  compiler_detail::SmallBuffer<std::uint8_t, 32U> source_field_real_affinity_;
   std::vector<RegisterId> source_snapshot_registers_;
   std::optional<RegisterId> source_rowid_register_;
   struct CheckRegisterBinding {

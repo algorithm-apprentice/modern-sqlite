@@ -35,6 +35,15 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenSorterInstruction& ope
   if (!created.has_value()) {
     return std::unexpected(std::move(created.error()));
   }
+  auto& sc = sorter_caches_[operation.sorter.value()];
+  sc.Invalidate();
+  const std::uint32_t field_count = program_->sorter(operation.sorter).field_count;
+  if (sc.columns.prepared_field_count() != field_count) {
+    auto prepared = sc.columns.Prepare(field_count);
+    if (!prepared.has_value()) {
+      return std::unexpected(std::move(prepared.error()));
+    }
+  }
   runtime.emplace(std::move(*created));
   return std::nullopt;
 }
@@ -80,6 +89,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindSorterInstruction& o
     index.index_refill.emplace(RuntimeIndexRefill{.cursor = std::move(*cursor)});
   }
   auto rewound = runtime.Rewind();
+  sorter_caches_[operation.sorter.value()].Invalidate();
   if (!rewound.has_value()) {
     return std::unexpected(std::move(rewound.error()));
   }
@@ -140,6 +150,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadSorterFieldInstruction
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const NextSorterInstruction& operation) {
   RecordSorter& runtime = VerifiedOpen(sorters_[operation.sorter.value()]);
+  sorter_caches_[operation.sorter.value()].Invalidate();
   auto advanced = runtime.Next();
   if (!advanced.has_value()) {
     return std::unexpected(std::move(advanced.error()));
@@ -151,6 +162,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const NextSorterInstruction& ope
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const ResetSorterInstruction& operation) {
   RecordSorter& runtime = VerifiedOpen(sorters_[operation.sorter.value()]);
+  sorter_caches_[operation.sorter.value()].Invalidate();
   auto reset = runtime.Reset();
   if (!reset.has_value()) {
     return std::unexpected(std::move(reset.error()));
@@ -159,6 +171,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResetSorterInstruction& op
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseSorterInstruction& operation) {
   std::optional<RecordSorter>& slot = sorters_[operation.sorter.value()];
+  sorter_caches_[operation.sorter.value()].Invalidate();
   VerifiedOpen(slot).Close();
   slot.reset();
   return std::nullopt;
@@ -878,46 +891,87 @@ void Vm::Impl::InitPeekSingleRowEligibility() {
   if (is_write && (cursors_.size() != 1U || write_cursors_.empty())) {
     return;
   }
-  bool any_candidate = false;
+  std::size_t remaining_candidates = 0U;
   for (std::size_t i = 0U; i < cursors_.size(); ++i) {
     const ReadCursorDescriptor& desc = program_->cursor(CursorId{static_cast<std::uint32_t>(i)});
     if (desc.database_index == 0U && desc.storage == CursorStorageKind::RowIdTable) {
       cursors_[i].peek_single_row_eligible = true;
-      any_candidate = true;
+      ++remaining_candidates;
     }
   }
-  if (!any_candidate) {
+  if (remaining_candidates == 0U) {
     return;
   }
+  const auto disqualify = [&](CursorId cursor) noexcept {
+    if (cursor.value() < cursors_.size() && cursors_[cursor.value()].peek_single_row_eligible) {
+      cursors_[cursor.value()].peek_single_row_eligible = false;
+      --remaining_candidates;
+    }
+  };
   for (const Instruction& ins : program_->instructions()) {
-    std::visit(
-        [&](const auto& op) {
-          using Op = std::remove_cvref_t<decltype(op)>;
-          if constexpr (std::is_same_v<Op, OpenReadCursorInstruction> ||
-                        std::is_same_v<Op, CloseCursorInstruction> ||
-                        std::is_same_v<Op, ReadRowIdInstruction> ||
-                        std::is_same_v<Op, ReadFieldInstruction> ||
-                        std::is_same_v<Op, CallColumnScalarInstruction> ||
-                        std::is_same_v<Op, NullRowInstruction>) {
-            // Eligible for unpinned single-row peek.
-          } else if constexpr (std::is_same_v<Op, SeekRowIdInstruction>) {
-            if (op.mode != RowIdSeekMode::Equal && op.cursor.value() < cursors_.size()) {
-              cursors_[op.cursor.value()].peek_single_row_eligible = false;
-            }
-          } else if constexpr (std::is_same_v<Op, SeekTableRowIdInstruction>) {
-            if ((is_write || op.without_rowid_pk_count != 0U) &&
-                op.cursor.value() < cursors_.size()) {
-              cursors_[op.cursor.value()].peek_single_row_eligible = false;
-            }
-          } else if constexpr (requires { op.cursor; }) {
-            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(op.cursor)>, CursorId>) {
-              if (op.cursor.value() < cursors_.size()) {
-                cursors_[op.cursor.value()].peek_single_row_eligible = false;
-              }
-            }
-          }
-        },
-        ins);
+    switch (InstructionKindOf(ins)) {
+      case InstructionKind::SeekRowId: {
+        const auto& op = InstructionGet<SeekRowIdInstruction>(ins);
+        if (op.mode != RowIdSeekMode::Equal) {
+          disqualify(op.cursor);
+        }
+        break;
+      }
+      case InstructionKind::SeekTableRowId: {
+        const auto& op = InstructionGet<SeekTableRowIdInstruction>(ins);
+        if (is_write || op.without_rowid_pk_count != 0U) {
+          disqualify(op.cursor);
+        }
+        break;
+      }
+      case InstructionKind::OpenMutation:
+        disqualify(InstructionGet<OpenMutationCursorInstruction>(ins).cursor);
+        break;
+      case InstructionKind::Rewind:
+        disqualify(InstructionGet<RewindInstruction>(ins).cursor);
+        break;
+      case InstructionKind::Next:
+        disqualify(InstructionGet<NextInstruction>(ins).cursor);
+        break;
+      case InstructionKind::Last:
+        disqualify(InstructionGet<LastInstruction>(ins).cursor);
+        break;
+      case InstructionKind::Previous:
+        disqualify(InstructionGet<PreviousInstruction>(ins).cursor);
+        break;
+      case InstructionKind::SeekIndex:
+        disqualify(InstructionGet<SeekIndexInstruction>(ins).cursor);
+        break;
+      case InstructionKind::CheckIndexRange:
+        disqualify(InstructionGet<CheckIndexRangeInstruction>(ins).cursor);
+        break;
+      case InstructionKind::DeleteCurrentTable:
+        disqualify(InstructionGet<DeleteCurrentTableInstruction>(ins).cursor);
+        break;
+      case InstructionKind::UpdateCurrentTable:
+        disqualify(InstructionGet<UpdateCurrentTableInstruction>(ins).cursor);
+        break;
+      case InstructionKind::ComputeIndexStat1:
+        disqualify(InstructionGet<ComputeIndexStat1Instruction>(ins).cursor);
+        break;
+      case InstructionKind::ComputeTableStat1:
+        disqualify(InstructionGet<ComputeTableStat1Instruction>(ins).cursor);
+        break;
+      case InstructionKind::SeekRelationPrefix:
+        disqualify(InstructionGet<SeekRelationPrefixInstruction>(ins).cursor);
+        break;
+      case InstructionKind::NextRelationPrefix:
+        disqualify(InstructionGet<NextRelationPrefixInstruction>(ins).cursor);
+        break;
+      case InstructionKind::FilterVirtualCursor:
+        disqualify(InstructionGet<FilterVirtualCursorInstruction>(ins).cursor);
+        break;
+      default:
+        break;
+    }
+    if (remaining_candidates == 0U) {
+      break;
+    }
   }
 }
 
@@ -968,6 +1022,7 @@ bool Vm::Impl::TryPeekSingleRowLookup(CursorId cursor_id, std::int64_t key_int, 
       return false;
     }
     rt.ClearRecordCache();
+    rt.row_state = RuntimeCursor::RowState::Ordinary;
     if (!found_out) {
       rt.peek_single_row_rowid.reset();
     } else {
@@ -982,6 +1037,7 @@ bool Vm::Impl::TryPeekSingleRowLookup(CursorId cursor_id, std::int64_t key_int, 
     return false;
   }
   rt.ClearRecordCache();
+  rt.row_state = RuntimeCursor::RowState::Ordinary;
   if (!found_out) {
     rt.peek_single_row_rowid.reset();
   } else {
@@ -1404,6 +1460,7 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
   if (!sorters_.empty()) {
     for (std::size_t index = 0; index < sorters_.size(); ++index) {
       if (selected(SorterId{static_cast<std::uint32_t>(index)})) {
+        sorter_caches_[index].Invalidate();
         sorters_[index].reset();
       }
     }

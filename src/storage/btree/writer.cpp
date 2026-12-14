@@ -1176,7 +1176,7 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
     const std::size_t pointer_end = hdr + 8U + (cell_count * 2U);
     const std::size_t first_fb = page_view.first_freeblock();
     const std::size_t content_offset = page_view.cell_content_offset().value();
-    const std::optional<std::size_t> updated_free =
+    std::optional<std::size_t> updated_free =
         (cached_free.has_value() && *cached_free >= cell_size + 2U)
             ? std::optional<std::size_t>{*cached_free - (cell_size + 2U)}
             : std::nullopt;
@@ -1191,6 +1191,7 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
       direct_unallocated = true;
       new_offset = content_offset - cell_size;
       updated_content_offset = new_offset;
+      updated_free = (content_offset - pointer_end) + updated_fragments - (cell_size + 2U);
     } else {
       if (!PlanLeafAllocateSpace(ro,
                                  LeafAllocRequest{
@@ -1318,14 +1319,6 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
     if (search.comparison != 0) {
       return StatusKind::NotFound;
     }
-    ByteView local_payload{};
-    if (!page_view.TryDecodeLeafLocalCell(search.cell_index, local_payload)) {
-      return StatusKind::Fallback;
-    }
-    std::size_t field_count = 0U;
-    if (!TryCountLocalRecordFields(local_payload, field_count) || field_count != values.size()) {
-      return StatusKind::Fallback;
-    }
     const ByteView ro = peek->bytes();
     const std::size_t hdr = cur_page == PageNumber{1} ? 100U : 0U;
     const std::size_t usable_size = geom.usable_size().value();
@@ -1335,12 +1328,36 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
     }
     const std::size_t cell_offset =
         LoadBigEndian<std::uint16_t>(ro.subspan(ptr_off, 2U).first<2U>());
-    const std::size_t cell_end =
-        static_cast<std::size_t>(local_payload.data() - ro.data()) + local_payload.size();
-    if (cell_end < cell_offset || cell_end > usable_size) {
-      return StatusKind::Fallback;
+    std::size_t cell_size = 0U;
+    bool fast_cell_ok = false;
+    if (values.size() == 2U && cell_offset >= page_view.cell_content_offset().value() &&
+        cell_offset + 4U <= usable_size) [[likely]] {
+      const std::byte* const cp = ro.data() + cell_offset;
+      const auto ps = std::to_integer<std::uint8_t>(cp[0]);
+      if (ps < 0x80U && ps >= 3U && ps <= geom.maximum_index_local_payload().value() &&
+          cell_offset + 1U + ps <= usable_size && std::to_integer<std::uint8_t>(cp[1]) == 3U &&
+          std::to_integer<std::uint8_t>(cp[2]) < 0x80U &&
+          std::to_integer<std::uint8_t>(cp[3]) < 0x80U) [[likely]] {
+        cell_size = std::max<std::size_t>(4U, 1U + static_cast<std::size_t>(ps));
+        fast_cell_ok = true;
+      }
     }
-    const std::size_t cell_size = std::max<std::size_t>(4U, cell_end - cell_offset);
+    if (!fast_cell_ok) {
+      ByteView local_payload{};
+      if (!page_view.TryDecodeLeafLocalCell(search.cell_index, local_payload)) {
+        return StatusKind::Fallback;
+      }
+      std::size_t field_count = 0U;
+      if (!TryCountLocalRecordFields(local_payload, field_count) || field_count != values.size()) {
+        return StatusKind::Fallback;
+      }
+      const std::size_t cell_end =
+          static_cast<std::size_t>(local_payload.data() - ro.data()) + local_payload.size();
+      if (cell_end < cell_offset || cell_end > usable_size) {
+        return StatusKind::Fallback;
+      }
+      cell_size = std::max<std::size_t>(4U, cell_end - cell_offset);
+    }
     LeafFreeSpacePlan plan{};
     if (!PlanLeafFreeSpace(ro,
                            LeafFreeSpaceRequest{

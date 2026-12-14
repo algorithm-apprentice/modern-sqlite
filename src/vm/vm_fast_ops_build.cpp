@@ -24,11 +24,9 @@ using vm_detail::InsnPass1;
 using vm_detail::InstructionLocation;
 using vm_detail::IsBuiltinCollationPtr;
 using vm_detail::IsPureValueInstruction;
-using vm_detail::kFastOpFlagBackward;
 using vm_detail::kFastOpFlagBinaryNonNumericCmp;
 using vm_detail::kFastOpFlagCallColUseCache;
 using vm_detail::kFastOpFlagCallScalarBorrow;
-using vm_detail::kFastOpFlagCheckHashJoinEmptyBack;
 using vm_detail::kFastOpFlagCmpJumpBinaryNonNumeric;
 using vm_detail::kFastOpFlagCmpJumpOnMatch;
 using vm_detail::kFastOpFlagCmpJumpOnNull;
@@ -36,7 +34,6 @@ using vm_detail::kFastOpFlagHashJoinPure;
 using vm_detail::kFastOpFlagIndexBin;
 using vm_detail::kFastOpFlagIndexDesc;
 using vm_detail::kFastOpFlagOpenReadTable;
-using vm_detail::kFastOpFlagProbeRelFoundBack;
 using vm_detail::kFastOpFlagProbeRelSameNull;
 using vm_detail::kFastOpFlagReadFieldBorrow;
 using vm_detail::kFastOpFlagReadFieldRealAffinity;
@@ -164,7 +161,7 @@ void Vm::Impl::BuildFastOps() {
   fast_ops_.hoisted_constants.clear();
 
   if (!program_->subroutines().empty() || !program_->coroutines().empty() ||
-      !program_->write_cursors().empty()) {
+      program_->write_cursors().size() > kMaxFastId) {
     return;
   }
   const std::span<const Instruction> insns = program_->instructions();
@@ -174,12 +171,18 @@ void Vm::Impl::BuildFastOps() {
     return;
   }
 
-  // Only build FastOp stream when the program has scan loops, B-tree seeks, or recursive queues.
+  // Only build FastOp stream when the program has scan loops, B-tree seeks, recursive queues,
+  // or write-cursor DML mutations.
   bool has_fast_work = false;
   for (const Instruction& ins : insns) {
     if (IsInstruction<NextInstruction>(ins) || IsInstruction<PreviousInstruction>(ins) ||
         IsInstruction<SeekRowIdInstruction>(ins) || IsInstruction<SeekTableRowIdInstruction>(ins) ||
-        IsInstruction<SeekIndexInstruction>(ins) || IsInstruction<PopRelationInstruction>(ins)) {
+        IsInstruction<SeekIndexInstruction>(ins) || IsInstruction<PopRelationInstruction>(ins) ||
+        IsInstruction<InsertTableInstruction>(ins) || IsInstruction<UpdateTableInstruction>(ins) ||
+        IsInstruction<UpdateCurrentTableInstruction>(ins) ||
+        IsInstruction<DeleteTableInstruction>(ins) ||
+        IsInstruction<DeleteCurrentTableInstruction>(ins) ||
+        IsInstruction<InsertIndexInstruction>(ins) || IsInstruction<DeleteIndexInstruction>(ins)) {
       has_fast_work = true;
       break;
     }
@@ -380,8 +383,8 @@ void Vm::Impl::BuildFastOps() {
                               desc.storage == CursorStorageKind::EphemeralTable ||
                               desc.storage == CursorStorageKind::EphemeralIndex;
         const bool is_record_field = non_vtab && src.kind == CursorFieldSourceKind::RecordField &&
-                                     src.record_field <= kMaxFastId &&
-                                     !rf->missing_value_affinity.has_value();
+                                     src.record_field <= kMaxFastId;
+        const bool cse_ok = !rf->missing_value_affinity.has_value();
         const bool is_rowid_field = desc.storage == CursorStorageKind::RowIdTable &&
                                     src.kind == CursorFieldSourceKind::RowId;
 
@@ -399,21 +402,25 @@ void Vm::Impl::BuildFastOps() {
               InstructionGet<RealAffinityInstruction>(insns[pc + 1U]).output == rf->output;
 
           if (fused_real) {
-            if (const auto prev = LookupFieldCache(real_field_cache.span(), cur_id, field_desc_id);
-                prev.has_value() &&
-                can_cse_dup(
-                    CseDupQuery{.reg = out_r, .expected_writes = 2U, .bb = insn_info[pc].bb})) {
-              reg_info[out_r].alias = *prev;
-              if (reg_info[out_r].disqualified_borrow != 0U) {
-                reg_info[*prev].disqualified_borrow = 1U;
+            if (cse_ok) {
+              if (const auto prev =
+                      LookupFieldCache(real_field_cache.span(), cur_id, field_desc_id);
+                  prev.has_value() &&
+                  can_cse_dup(
+                      CseDupQuery{.reg = out_r, .expected_writes = 2U, .bb = insn_info[pc].bb})) {
+                reg_info[out_r].alias = *prev;
+                if (reg_info[out_r].disqualified_borrow != 0U) {
+                  reg_info[*prev].disqualified_borrow = 1U;
+                }
+                pending_steps += 2U;
+                fast_ops_.orig_to_fast_pc[pc + 1U] =
+                    static_cast<std::uint32_t>(fast_ops_.ops.size());
+                ++pc;
+                if (pending_steps >= kStepFlushThreshold) {
+                  flush_pending_steps(pc);
+                }
+                continue;
               }
-              pending_steps += 2U;
-              fast_ops_.orig_to_fast_pc[pc + 1U] = static_cast<std::uint32_t>(fast_ops_.ops.size());
-              ++pc;
-              if (pending_steps >= kStepFlushThreshold) {
-                flush_pending_steps(pc);
-              }
-              continue;
             }
             fast_ops_.ops.push_back(FastOp{
                 .op = FastOpCode::ReadField,
@@ -427,7 +434,7 @@ void Vm::Impl::BuildFastOps() {
                 .d = 0U,
                 .orig_pc = pc,
             });
-            if (reg_info[out_r].write_count == 2U) {
+            if (cse_ok && reg_info[out_r].write_count == 2U) {
               real_field_cache.push_back(FieldKey{.cursor = cur_id,
                                                   .field = field_desc_id,
                                                   .reg = static_cast<std::uint16_t>(out_r)});
@@ -441,19 +448,21 @@ void Vm::Impl::BuildFastOps() {
             continue;
           }
 
-          if (const auto prev = LookupFieldCache(raw_field_cache.span(), cur_id, field_desc_id);
-              prev.has_value() &&
-              can_cse_dup(
-                  CseDupQuery{.reg = out_r, .expected_writes = 1U, .bb = insn_info[pc].bb})) {
-            reg_info[out_r].alias = *prev;
-            if (reg_info[out_r].disqualified_borrow != 0U) {
-              reg_info[*prev].disqualified_borrow = 1U;
+          if (cse_ok) {
+            if (const auto prev = LookupFieldCache(raw_field_cache.span(), cur_id, field_desc_id);
+                prev.has_value() &&
+                can_cse_dup(
+                    CseDupQuery{.reg = out_r, .expected_writes = 1U, .bb = insn_info[pc].bb})) {
+              reg_info[out_r].alias = *prev;
+              if (reg_info[out_r].disqualified_borrow != 0U) {
+                reg_info[*prev].disqualified_borrow = 1U;
+              }
+              ++pending_steps;
+              if (pending_steps >= kStepFlushThreshold) {
+                flush_pending_steps(pc);
+              }
+              continue;
             }
-            ++pending_steps;
-            if (pending_steps >= kStepFlushThreshold) {
-              flush_pending_steps(pc);
-            }
-            continue;
           }
           fast_ops_.ops.push_back(FastOp{
               .op = FastOpCode::ReadField,
@@ -466,7 +475,7 @@ void Vm::Impl::BuildFastOps() {
               .d = 0U,
               .orig_pc = pc,
           });
-          if (reg_info[out_r].write_count == 1U) {
+          if (cse_ok && reg_info[out_r].write_count == 1U) {
             raw_field_cache.push_back(FieldKey{.cursor = cur_id,
                                                .field = field_desc_id,
                                                .reg = static_cast<std::uint16_t>(out_r)});
@@ -1671,6 +1680,191 @@ void Vm::Impl::BuildFastOps() {
         }
         break;
       }
+      case InstructionKind::OpenWrite:
+      case InstructionKind::CloseWrite:
+      case InstructionKind::ResolveInsertRowId:
+      case InstructionKind::CheckInsertRowId:
+      case InstructionKind::BuildTableRecord:
+      case InstructionKind::InsertTable:
+      case InstructionKind::UpdateTable:
+      case InstructionKind::UpdateCurrentTable:
+      case InstructionKind::DeleteTable:
+      case InstructionKind::InsertIndex:
+      case InstructionKind::DeleteIndex: {
+        const auto emit_write = [&](FastOp fop, bool clear_cse) {
+          ++pending_steps;
+          fast_ops_.ops.push_back(fop);
+          if (clear_cse) {
+            raw_field_cache.clear();
+            real_field_cache.clear();
+          }
+          if (pending_steps >= kStepFlushThreshold) {
+            flush_pending_steps(pc);
+          }
+        };
+        if (const auto* ow = InstructionAs<OpenWriteCursorInstruction>(&ins); ow != nullptr) {
+          emit_write(FastOp{.op = FastOpCode::OpenWrite,
+                            .flags = 0U,
+                            .a = static_cast<std::uint16_t>(ow->cursor.value()),
+                            .b = 0U,
+                            .c = 0U,
+                            .d = 0U,
+                            .orig_pc = pc},
+                     true);
+          continue;
+        }
+        if (const auto* cw = InstructionAs<CloseWriteCursorInstruction>(&ins); cw != nullptr) {
+          emit_write(FastOp{.op = FastOpCode::CloseWrite,
+                            .flags = 0U,
+                            .a = static_cast<std::uint16_t>(cw->cursor.value()),
+                            .b = 0U,
+                            .c = 0U,
+                            .d = 0U,
+                            .orig_pc = pc},
+                     true);
+          continue;
+        }
+        if (const auto* rir = InstructionAs<ResolveInsertRowIdInstruction>(&ins);
+            rir != nullptr && !rir->autoinc_max.has_value()) {
+          emit_write(FastOp{.op = FastOpCode::ResolveInsertRowId,
+                            .flags = 0U,
+                            .a = resolve_reg(rir->input),
+                            .b = 0U,
+                            .c = static_cast<std::uint16_t>(rir->output.value()),
+                            .d = 0U,
+                            .orig_pc = pc},
+                     false);
+          continue;
+        }
+        if (const auto* cir = InstructionAs<CheckInsertRowIdInstruction>(&ins); cir != nullptr) {
+          emit_write(FastOp{.op = FastOpCode::CheckInsertRowId,
+                            .flags = 0U,
+                            .a = static_cast<std::uint16_t>(cir->cursor.value()),
+                            .b = resolve_reg(cir->rowid),
+                            .c = 0U,
+                            .d = 0U,
+                            .orig_pc = pc},
+                     false);
+          continue;
+        }
+        if (const auto* btr = InstructionAs<BuildTableRecordInstruction>(&ins); btr != nullptr) {
+          emit_write(FastOp{.op = FastOpCode::BuildTableRecord,
+                            .flags = static_cast<std::uint8_t>(btr->affinity_mode),
+                            .a = static_cast<std::uint16_t>(btr->cursor.value()),
+                            .b = static_cast<std::uint16_t>(btr->first_value.value()),
+                            .c = static_cast<std::uint16_t>(btr->output.value()),
+                            .d = btr->value_count,
+                            .orig_pc = pc},
+                     false);
+          continue;
+        }
+        if (const auto* it = InstructionAs<InsertTableInstruction>(&ins); it != nullptr) {
+          emit_write(FastOp{.op = FastOpCode::InsertTable,
+                            .flags = 0U,
+                            .a = static_cast<std::uint16_t>(it->cursor.value()),
+                            .b = resolve_reg(it->rowid),
+                            .c = resolve_reg(it->record),
+                            .d = 0U,
+                            .orig_pc = pc},
+                     true);
+          continue;
+        }
+        if (const auto* ut = InstructionAs<UpdateTableInstruction>(&ins); ut != nullptr) {
+          emit_write(FastOp{.op = FastOpCode::UpdateTable,
+                            .flags = 0U,
+                            .a = static_cast<std::uint16_t>(ut->cursor.value()),
+                            .b = resolve_reg(ut->old_rowid),
+                            .c = resolve_reg(ut->record),
+                            .d = resolve_reg(ut->new_rowid),
+                            .orig_pc = pc},
+                     true);
+          continue;
+        }
+        if (const auto* uct = InstructionAs<UpdateCurrentTableInstruction>(&ins); uct != nullptr) {
+          emit_write(FastOp{.op = FastOpCode::UpdateCurrentTable,
+                            .flags = 0U,
+                            .a = static_cast<std::uint16_t>(uct->cursor.value()),
+                            .b = resolve_reg(uct->record),
+                            .c = 0U,
+                            .d = 0U,
+                            .orig_pc = pc},
+                     true);
+          continue;
+        }
+        if (const auto* dt = InstructionAs<DeleteTableInstruction>(&ins); dt != nullptr) {
+          emit_write(FastOp{.op = FastOpCode::DeleteTable,
+                            .flags = 0U,
+                            .a = static_cast<std::uint16_t>(dt->cursor.value()),
+                            .b = resolve_reg(dt->rowid),
+                            .c = 0U,
+                            .d = 0U,
+                            .orig_pc = pc},
+                     true);
+          continue;
+        }
+        if (const auto* ii = InstructionAs<InsertIndexInstruction>(&ins);
+            ii != nullptr && ii->value_count <= kMaxFastId) {
+          emit_write(FastOp{.op = FastOpCode::InsertIndex,
+                            .flags = 0U,
+                            .a = static_cast<std::uint16_t>(ii->cursor.value()),
+                            .b = static_cast<std::uint16_t>(ii->first_value.value()),
+                            .c = static_cast<std::uint16_t>(ii->value_count),
+                            .d = 0U,
+                            .orig_pc = pc},
+                     true);
+          continue;
+        }
+        if (const auto* di = InstructionAs<DeleteIndexInstruction>(&ins);
+            di != nullptr && di->value_count <= kMaxFastId) {
+          emit_write(FastOp{.op = FastOpCode::DeleteIndex,
+                            .flags = 0U,
+                            .a = static_cast<std::uint16_t>(di->cursor.value()),
+                            .b = static_cast<std::uint16_t>(di->first_value.value()),
+                            .c = static_cast<std::uint16_t>(di->value_count),
+                            .d = 0U,
+                            .orig_pc = pc},
+                     true);
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::CheckRowIdExists: {
+        const auto* cre = &InstructionGet<CheckRowIdExistsInstruction>(ins);
+        if (!cre->ignored_rowid.has_value()) {
+          ++pending_steps;
+          fast_ops_.ops.push_back(FastOp{
+              .op = FastOpCode::CheckRowIdExists,
+              .flags = 0U,
+              .a = static_cast<std::uint16_t>(cre->cursor.value()),
+              .b = resolve_reg(cre->rowid),
+              .c = pending_steps,
+              .d = cre->not_found_target.value(),
+              .orig_pc = pc,
+          });
+          pending_steps = 0U;
+          raw_field_cache.clear();
+          real_field_cache.clear();
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::DeleteCurrentTable: {
+        const auto* dct = &InstructionGet<DeleteCurrentTableInstruction>(ins);
+        ++pending_steps;
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::DeleteCurrentTable,
+            .flags = 0U,
+            .a = static_cast<std::uint16_t>(dct->cursor.value()),
+            .b = 0U,
+            .c = pending_steps,
+            .d = dct->exhausted_target.value(),
+            .orig_pc = pc,
+        });
+        pending_steps = 0U;
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
       case InstructionKind::ResultRow: {
         const auto* row = &InstructionGet<ResultRowInstruction>(ins);
         if (row->count <= kMaxFastId) {
@@ -1733,93 +1927,7 @@ void Vm::Impl::BuildFastOps() {
   fast_ops_.orig_to_fast_pc[n] = static_cast<std::uint32_t>(fast_ops_.ops.size());
 
   // Patch jump targets from original PCs to compacted FastOp PCs and mark backward edges.
-  for (std::uint32_t fpc = 0U; fpc < fast_ops_.ops.size(); ++fpc) {
-    FastOp& fop = fast_ops_.ops[fpc];
-    switch (fop.op) {
-      case FastOpCode::Jump:
-      case FastOpCode::JumpIfTrue:
-      case FastOpCode::JumpIfFalse:
-      case FastOpCode::JumpIfTrueOrNull:
-      case FastOpCode::JumpIfFalseOrNull:
-      case FastOpCode::JumpIfNull:
-      case FastOpCode::JumpIfNotNull:
-      case FastOpCode::JumpIfCmpEq:
-      case FastOpCode::JumpIfCmpNe:
-      case FastOpCode::JumpIfCmpLt:
-      case FastOpCode::JumpIfCmpLe:
-      case FastOpCode::JumpIfCmpGt:
-      case FastOpCode::JumpIfCmpGe:
-      case FastOpCode::JumpIfCmpIs:
-      case FastOpCode::JumpIfCmpIsNot:
-      case FastOpCode::Next:
-      case FastOpCode::Previous:
-      case FastOpCode::SeekRowIdEqual:
-      case FastOpCode::SeekIndex1:
-      case FastOpCode::CheckIndexRange1:
-      case FastOpCode::InsertRelation:
-      case FastOpCode::PopRelation:
-      case FastOpCode::RewindRelation:
-      case FastOpCode::ContainsRelation:
-      case FastOpCode::CheckRelationMembership:
-      case FastOpCode::NextSorter:
-      case FastOpCode::CheckTopN:
-      case FastOpCode::ProbeHashJoin:
-      case FastOpCode::NextHashJoin: {
-        const std::uint32_t target = fast_ops_.orig_to_fast_pc[fop.d];
-        fop.d = target;
-        if (target <= fpc) {
-          fop.flags |= kFastOpFlagBackward;
-        }
-        break;
-      }
-      case FastOpCode::ProbeRelationMembership: {
-        const std::uint32_t found_target = fast_ops_.orig_to_fast_pc[fop.c];
-        const std::uint32_t missing_target = fast_ops_.orig_to_fast_pc[fop.d];
-        if (found_target > kMaxFastId) {
-          fop.op = FastOpCode::FallbackOrig;
-          fop.flags = 0U;
-          fop.a = 1U;
-          fop.b = 0U;
-          fop.c = 0U;
-          fop.d = 0U;
-        } else {
-          fop.c = static_cast<std::uint16_t>(found_target);
-          fop.d = missing_target;
-          if (found_target <= fpc) {
-            fop.flags |= kFastOpFlagProbeRelFoundBack;
-          }
-          if (missing_target <= fpc) {
-            fop.flags |= kFastOpFlagBackward;
-          }
-        }
-        break;
-      }
-      case FastOpCode::CheckHashJoin: {
-        const std::uint32_t ready_target = fast_ops_.orig_to_fast_pc[fop.b];
-        const std::uint32_t empty_target = fast_ops_.orig_to_fast_pc[fop.d];
-        if (ready_target > kMaxFastId) {
-          fop.op = FastOpCode::FallbackOrig;
-          fop.flags = 0U;
-          fop.a = fop.c;
-          fop.b = 0U;
-          fop.c = 0U;
-          fop.d = 0U;
-        } else {
-          fop.b = static_cast<std::uint16_t>(ready_target);
-          fop.d = empty_target;
-          if (ready_target <= fpc) {
-            fop.flags |= kFastOpFlagBackward;
-          }
-          if (empty_target <= fpc) {
-            fop.flags |= kFastOpFlagCheckHashJoinEmptyBack;
-          }
-        }
-        break;
-      }
-      default:
-        break;
-    }
-  }
+  vm_detail::PatchFastOpJumps(fast_ops_.ops, fast_ops_.orig_to_fast_pc);
   // Post-pass: mark single-epoch non-escaping ReadField and Substr FastOps for zero-copy
   // ephemeral borrowing (kFlagEphemeralBorrow) directly into the pinned cursor leaf page.
   const std::size_t nf = fast_ops_.ops.size();
@@ -1868,6 +1976,8 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::CheckTopN:
         case FastOpCode::ProbeHashJoin:
         case FastOpCode::NextHashJoin:
+        case FastOpCode::CheckRowIdExists:
+        case FastOpCode::DeleteCurrentTable:
           if (fop.d < nf) {
             fast_insn[fop.d].is_leader = 1U;
           }
@@ -1936,6 +2046,18 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::NextHashJoin:
         case FastOpCode::NullHashJoin:
         case FastOpCode::StepAggregate:
+        case FastOpCode::OpenWrite:
+        case FastOpCode::CloseWrite:
+        case FastOpCode::ResolveInsertRowId:
+        case FastOpCode::CheckInsertRowId:
+        case FastOpCode::CheckRowIdExists:
+        case FastOpCode::InsertTable:
+        case FastOpCode::UpdateTable:
+        case FastOpCode::UpdateCurrentTable:
+        case FastOpCode::DeleteTable:
+        case FastOpCode::DeleteCurrentTable:
+        case FastOpCode::InsertIndex:
+        case FastOpCode::DeleteIndex:
         case FastOpCode::ResultRow:
         case FastOpCode::Halt:
         case FastOpCode::FallbackOrig:
@@ -2194,6 +2316,70 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::ResultRow:
           for (std::uint32_t i = 0U; i < fop.b; ++i) {
             const std::uint32_t r = static_cast<std::uint32_t>(fop.a) + i;
+            note_fast_read(r, fpc);
+            if (r < nregs) {
+              reg_info[r].disqualified_borrow = 1U;
+            }
+          }
+          break;
+        case FastOpCode::OpenWrite:
+        case FastOpCode::CloseWrite:
+        case FastOpCode::DeleteCurrentTable:
+          break;
+        case FastOpCode::ResolveInsertRowId:
+          note_fast_read(fop.a, fpc);
+          if (fop.a < nregs) {
+            reg_info[fop.a].disqualified_borrow = 1U;
+          }
+          note_fast_write(fop.c, fpc);
+          break;
+        case FastOpCode::CheckInsertRowId:
+        case FastOpCode::CheckRowIdExists:
+        case FastOpCode::UpdateCurrentTable:
+        case FastOpCode::DeleteTable:
+          note_fast_read(fop.b, fpc);
+          if (fop.b < nregs) {
+            reg_info[fop.b].disqualified_borrow = 1U;
+          }
+          break;
+        case FastOpCode::BuildTableRecord:
+          for (std::uint32_t i = 0U; i < fop.d; ++i) {
+            const std::uint32_t r = static_cast<std::uint32_t>(fop.b) + i;
+            note_fast_read(r, fpc);
+            if (r < nregs) {
+              reg_info[r].disqualified_borrow = 1U;
+            }
+          }
+          note_fast_write(fop.c, fpc);
+          break;
+        case FastOpCode::InsertTable:
+          note_fast_read(fop.b, fpc);
+          note_fast_read(fop.c, fpc);
+          if (fop.b < nregs) {
+            reg_info[fop.b].disqualified_borrow = 1U;
+          }
+          if (fop.c < nregs) {
+            reg_info[fop.c].disqualified_borrow = 1U;
+          }
+          break;
+        case FastOpCode::UpdateTable:
+          note_fast_read(fop.b, fpc);
+          note_fast_read(fop.c, fpc);
+          note_fast_read(fop.d, fpc);
+          if (fop.b < nregs) {
+            reg_info[fop.b].disqualified_borrow = 1U;
+          }
+          if (fop.c < nregs) {
+            reg_info[fop.c].disqualified_borrow = 1U;
+          }
+          if (fop.d < nregs) {
+            reg_info[fop.d].disqualified_borrow = 1U;
+          }
+          break;
+        case FastOpCode::InsertIndex:
+        case FastOpCode::DeleteIndex:
+          for (std::uint32_t i = 0U; i < fop.c; ++i) {
+            const std::uint32_t r = static_cast<std::uint32_t>(fop.b) + i;
             note_fast_read(r, fpc);
             if (r < nregs) {
               reg_info[r].disqualified_borrow = 1U;

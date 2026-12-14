@@ -215,6 +215,9 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
     return summary.logical_ok || summary.retained_ok;
   };
   const auto add_vec = [&]<typename T>(const std::vector<T>& values) noexcept -> bool {
+    if (values.capacity() == 0U) {
+      return true;
+    }
     std::size_t logical_bytes = 0;
     std::size_t retained_bytes = 0;
     if (summary.logical_ok &&

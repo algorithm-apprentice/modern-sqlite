@@ -42,8 +42,14 @@ using TransactionCommand =
     std::variant<BoundBeginTransaction, BoundCommitTransaction, BoundRollbackTransaction,
                  BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
 
-struct CompiledStatement {
-  std::unique_ptr<PreparedStatementExecution> execution{};
+struct ColdCommandState {
+  ColdCommandState();
+  ~ColdCommandState();
+  ColdCommandState(ColdCommandState&&) noexcept;
+  ColdCommandState& operator=(ColdCommandState&&) noexcept;
+  ColdCommandState(const ColdCommandState&) = delete;
+  ColdCommandState& operator=(const ColdCommandState&) = delete;
+
   std::unique_ptr<TriggeredMutation> triggered{};
   std::vector<SqlValue> triggered_parameters{};
   std::unique_ptr<PreparedVirtualTableMutation> vtab_mutation{};
@@ -62,10 +68,49 @@ struct CompiledStatement {
   std::optional<VacuumCommand> vacuum{};
   std::optional<TransactionCommand> transaction{};
   std::optional<ExplainPlanData> explain{};
+  std::vector<std::vector<SqlValue>> pragma_rows{};
+  std::size_t pragma_row_index = 0U;
+  std::vector<std::vector<SqlValue>> returning_rows{};
+  std::size_t returning_row_index = 0U;
+  std::size_t explain_row_index = 0U;
+
+  [[nodiscard]] bool has_any_command() const noexcept {
+    return triggered != nullptr || vtab_mutation != nullptr || pragma.has_value() ||
+           alter.has_value() || create_vtab.has_value() || drop_object.has_value() ||
+           temp_ddl.has_value() || reindex.has_value() || ctas.has_value() ||
+           attach_detach.has_value() || vacuum.has_value() || transaction.has_value() ||
+           explain.has_value();
+  }
+
+  [[nodiscard]] bool has_non_data_step_command() const noexcept {
+    return pragma.has_value() || transaction.has_value() || triggered != nullptr ||
+           alter.has_value() || create_vtab.has_value() || vtab_mutation != nullptr ||
+           drop_object.has_value() || temp_ddl.has_value() || reindex.has_value() ||
+           ctas.has_value() || attach_detach.has_value() || vacuum.has_value();
+  }
+
+  [[nodiscard]] bool has_non_data_row_command() const noexcept {
+    return pragma.has_value() || triggered != nullptr || alter.has_value() ||
+           create_vtab.has_value() || vtab_mutation != nullptr || drop_object.has_value() ||
+           temp_ddl.has_value() || reindex.has_value() || ctas.has_value() ||
+           attach_detach.has_value() || vacuum.has_value();
+  }
+};
+
+struct CompiledStatement {
+  std::unique_ptr<PreparedStatementExecution> execution{};
+  std::unique_ptr<ColdCommandState> cold{};
   std::vector<std::optional<std::string>> parameter_names{};
   std::size_t cache_slot = PreparedReadCache::kNoSlot;
   bool refreshes_catalog = false;
   bool authorized_noop = false;
+
+  [[nodiscard]] ColdCommandState& ensure_cold() {
+    if (cold == nullptr) {
+      cold = std::make_unique<ColdCommandState>();
+    }
+    return *cold;
+  }
 };
 
 struct SessionLimitsState {

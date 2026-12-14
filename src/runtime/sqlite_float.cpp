@@ -522,6 +522,28 @@ double RoundSqliteReal(SqliteRoundArgs args) noexcept {
   const bool negative = std::signbit(value);
   const double magnitude = std::fabs(value);
 
+  // Fast IEEE-754 path when 1 <= precision <= 9 and magnitude * 10^precision < 1e12:
+  // both 10^precision (exact for precision <= 22) and the rounded integer k < 2^52 are exact
+  // doubles, so k / 10^precision is IEEE-754 correctly rounded (bit-identical to decimal-to-binary)
+  // whenever the scaled value is safely away from a halfway boundary (|frac - 0.5| > 1e-3, >> 1
+  // ulp).
+  if (precision <= 9) {
+    static constexpr std::array<double, 10> kPow10{
+        1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+    };
+    const double scale = kPow10[static_cast<std::size_t>(precision)];
+    const double scaled = magnitude * scale;
+    if (scaled < 1e12) {
+      const double fl = std::floor(scaled);
+      const double frac = scaled - fl;
+      if (std::fabs(frac - 0.5) > 1e-3) {
+        const double rounded_int = frac > 0.5 ? (fl + 1.0) : fl;
+        const double rounded = rounded_int / scale;
+        return negative ? -rounded : rounded;
+      }
+    }
+  }
+
   const auto bits = std::bit_cast<Uint64>(magnitude);
   int exponent = static_cast<int>((bits >> 52U) & UINT64_C(0x7ff));
   Uint64 mantissa = bits & UINT64_C(0x000fffffffffffff);
@@ -630,3 +652,11 @@ std::string FormatSqliteReal(double value) {
 }
 
 }  // namespace modern_sqlite::internal
+
+namespace modern_sqlite {
+
+double RoundSqliteReal(double value, int digits) noexcept {
+  return internal::RoundSqliteReal(internal::SqliteRoundArgs{.value = value, .digits = digits});
+}
+
+}  // namespace modern_sqlite

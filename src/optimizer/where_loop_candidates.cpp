@@ -943,7 +943,7 @@ bool WhereLoopBuilder::AddRowIdTerms(std::size_t position, const SourceInfo& sou
               .transitive = match.transitive,
           };
           AdjustOutput(loop, ToLogEst(source.estimated_rows));
-          return InsertWhereLoop(plan_, loop, budget_);
+          return InsertWhereLoop(plan_, std::move(loop), budget_);
         }
         if (match.constraint.kind != IndexConstraintKind::Equality) {
           if (!AddRowIdRange(position, source, prerequisites, match, std::nullopt)) {
@@ -1165,7 +1165,7 @@ bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& sour
                 .source_position = position,
                 .prerequisites = prerequisites | match.prerequisites,
             };
-            return InsertWhereLoop(plan_, loop, budget_);
+            return InsertWhereLoop(plan_, std::move(loop), budget_);
           })) {
     return false;
   }
@@ -1237,7 +1237,7 @@ bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& sour
         .source_position = position,
         .prerequisites = prerequisites | spec.bound_prereqs,
     };
-    return InsertWhereLoop(plan_, loop, budget_);
+    return InsertWhereLoop(plan_, std::move(loop), budget_);
   };
 
   struct RangeMatchEntry {

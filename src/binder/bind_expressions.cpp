@@ -1972,6 +1972,9 @@ BindExpected<BoundAggregateFunctionId> StatementBinder::InternAggregateFunction(
                                        "bound aggregate function ID overflow"));
   }
   const BoundAggregateFunctionId id{static_cast<std::uint32_t>(impl_->aggregate_functions.size())};
+  if (impl_->aggregate_functions.capacity() == 0U) {
+    impl_->aggregate_functions.reserve(4U);
+  }
   impl_->aggregate_functions.push_back(BoundAggregateFunction{
       .name = std::string{function.name()},
       .deterministic = function.is_deterministic(),

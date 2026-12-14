@@ -1168,57 +1168,74 @@ Status ValidateParameterCountLimit(const SessionLimitsState& limits, std::size_t
   return {};
 }
 
+namespace {
+
+[[nodiscard]] Status CheckBoundExprArgLimits(int fn_arg_limit,
+                                             std::span<const BoundExpression> exprs,
+                                             std::span<const BoundScalarFunction> fns) {
+  if (fn_arg_limit < 0) {
+    return {};
+  }
+  const auto max_args = static_cast<std::size_t>(fn_arg_limit);
+  for (const BoundExpression& expr : exprs) {
+    if (const auto* call = std::get_if<BoundScalarCallExpression>(&expr.payload);
+        call != nullptr && call->arguments.size() > max_args) {
+      const std::string name = call->function.value() < fns.size()
+                                   ? fns[call->function.value()].name
+                                   : std::string{"function"};
+      return std::unexpected(
+          ExtError(ErrorCode::Generic, "too many arguments on function " + name));
+    }
+    if (const auto* coal = std::get_if<BoundCoalesceExpression>(&expr.payload);
+        coal != nullptr && coal->arguments.size() > max_args) {
+      return std::unexpected(
+          ExtError(ErrorCode::Generic, "too many arguments on function coalesce"));
+    }
+    if (const auto* cond = std::get_if<BoundConditionalExpression>(&expr.payload);
+        cond != nullptr && cond->arguments.size() > max_args) {
+      return std::unexpected(ExtError(ErrorCode::Generic, "too many arguments on function iif"));
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
+Status ValidateSelectLimits(const SessionLimitsState& limits, const BoundSelect& sel) {
+  const int var_limit = limits.Get(WriteSession::LimitId::VariableNumber);
+  if (var_limit >= 0 && sel.parameters().size() > static_cast<std::size_t>(var_limit)) {
+    return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
+  }
+  const int fn_arg_limit = limits.Get(WriteSession::LimitId::FunctionArg);
+  if (auto st = CheckBoundExprArgLimits(fn_arg_limit, sel.expressions(), sel.functions());
+      !st.has_value()) {
+    return st;
+  }
+  if (fn_arg_limit >= 0) {
+    const auto max_args = static_cast<std::size_t>(fn_arg_limit);
+    const auto agg_fns = sel.aggregate_functions();
+    for (const BoundAggregateInvocation& inv : sel.aggregate_invocations()) {
+      if (inv.arguments.size() > max_args) {
+        const std::string name = inv.function.value() < agg_fns.size()
+                                     ? agg_fns[inv.function.value()].name
+                                     : std::string{"aggregate"};
+        return std::unexpected(
+            ExtError(ErrorCode::Generic, "too many arguments on function " + name));
+      }
+    }
+  }
+  return {};
+}
+
 Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStatement& statement) {
   const int var_limit = limits.Get(WriteSession::LimitId::VariableNumber);
   const int fn_arg_limit = limits.Get(WriteSession::LimitId::FunctionArg);
   const auto check_exprs = [&](std::span<const BoundExpression> exprs,
                                std::span<const BoundScalarFunction> fns) -> Status {
-    if (fn_arg_limit < 0) {
-      return {};
-    }
-    const auto max_args = static_cast<std::size_t>(fn_arg_limit);
-    for (const BoundExpression& expr : exprs) {
-      if (const auto* call = std::get_if<BoundScalarCallExpression>(&expr.payload);
-          call != nullptr && call->arguments.size() > max_args) {
-        const std::string name = call->function.value() < fns.size()
-                                     ? fns[call->function.value()].name
-                                     : std::string{"function"};
-        return std::unexpected(
-            ExtError(ErrorCode::Generic, "too many arguments on function " + name));
-      }
-      if (const auto* coal = std::get_if<BoundCoalesceExpression>(&expr.payload);
-          coal != nullptr && coal->arguments.size() > max_args) {
-        return std::unexpected(
-            ExtError(ErrorCode::Generic, "too many arguments on function coalesce"));
-      }
-      if (const auto* cond = std::get_if<BoundConditionalExpression>(&expr.payload);
-          cond != nullptr && cond->arguments.size() > max_args) {
-        return std::unexpected(ExtError(ErrorCode::Generic, "too many arguments on function iif"));
-      }
-    }
-    return {};
+    return CheckBoundExprArgLimits(fn_arg_limit, exprs, fns);
   };
   const auto check_select = [&](const BoundSelect& sel) -> Status {
-    if (var_limit >= 0 && sel.parameters().size() > static_cast<std::size_t>(var_limit)) {
-      return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
-    }
-    if (auto st = check_exprs(sel.expressions(), sel.functions()); !st.has_value()) {
-      return st;
-    }
-    if (fn_arg_limit >= 0) {
-      const auto max_args = static_cast<std::size_t>(fn_arg_limit);
-      const auto agg_fns = sel.aggregate_functions();
-      for (const BoundAggregateInvocation& inv : sel.aggregate_invocations()) {
-        if (inv.arguments.size() > max_args) {
-          const std::string name = inv.function.value() < agg_fns.size()
-                                       ? agg_fns[inv.function.value()].name
-                                       : std::string{"aggregate"};
-          return std::unexpected(
-              ExtError(ErrorCode::Generic, "too many arguments on function " + name));
-        }
-      }
-    }
-    return {};
+    return ValidateSelectLimits(limits, sel);
   };
   if (const auto* sel = std::get_if<BoundSelect>(&statement); sel != nullptr) {
     return check_select(*sel);

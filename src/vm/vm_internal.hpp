@@ -48,6 +48,57 @@
 namespace modern_sqlite {
 namespace vm_detail {
 
+template <typename T, std::size_t InlineCap>
+class FixedSmallArray final {
+ public:
+  using value_type = T;
+  using iterator = T*;
+  using const_iterator = const T*;
+
+  FixedSmallArray() noexcept : data_(inline_.data()) {}
+  explicit FixedSmallArray(std::size_t count) : size_(count) {
+    if (count > InlineCap) {
+      heap_.resize(count);
+      data_ = heap_.data();
+    } else {
+      data_ = inline_.data();
+    }
+  }
+  FixedSmallArray(std::size_t count, const T& value) : size_(count) {
+    if (count > InlineCap) {
+      heap_.assign(count, value);
+      data_ = heap_.data();
+    } else {
+      data_ = inline_.data();
+      for (std::size_t i = 0U; i < count; ++i) {
+        inline_[i] = value;
+      }
+    }
+  }
+  FixedSmallArray(const FixedSmallArray&) = delete;
+  FixedSmallArray& operator=(const FixedSmallArray&) = delete;
+  FixedSmallArray(FixedSmallArray&&) = delete;
+  FixedSmallArray& operator=(FixedSmallArray&&) = delete;
+  ~FixedSmallArray() = default;
+
+  [[nodiscard]] T* data() noexcept { return data_; }
+  [[nodiscard]] const T* data() const noexcept { return data_; }
+  [[nodiscard]] std::size_t size() const noexcept { return size_; }
+  [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
+  [[nodiscard]] T& operator[](std::size_t index) noexcept { return data_[index]; }
+  [[nodiscard]] const T& operator[](std::size_t index) const noexcept { return data_[index]; }
+  [[nodiscard]] T* begin() noexcept { return data_; }
+  [[nodiscard]] T* end() noexcept { return data_ + size_; }
+  [[nodiscard]] const T* begin() const noexcept { return data_; }
+  [[nodiscard]] const T* end() const noexcept { return data_ + size_; }
+
+ private:
+  T* data_ = nullptr;
+  std::size_t size_ = 0U;
+  std::array<T, InlineCap> inline_{};
+  std::vector<T> heap_{};
+};
+
 using DispatchResult = Result<std::optional<VmStep>>;
 inline constexpr std::size_t kSharedColumnThresholdBytes = 4'000U;
 
@@ -392,6 +443,9 @@ struct RegPass1 {
 void MarkBasicBlockLeaders(const Instruction& ins, std::uint32_t pc, std::size_t insn_count,
                            std::span<InsnPass1> insn_info) noexcept;
 
+void PatchFastOpJumps(std::span<FastOp> ops,
+                      std::span<const std::uint32_t> orig_to_fast_pc) noexcept;
+
 void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instruction& ins,
                                  InstructionLocation loc,
                                  std::span<const std::uint32_t> resolved_call_slots,
@@ -516,6 +570,22 @@ struct RuntimeIndexRefill {
   std::int64_t previous_rowid = 0;
   std::int64_t previous_int_key = 0;
   bool has_previous_int_key = false;
+};
+
+struct SorterRowCache {
+  ByteView row_bytes{};
+  RecordColumnLayout columns;
+  bool has_row = false;
+  bool columns_ready = false;
+
+  void Invalidate() noexcept {
+    row_bytes = {};
+    if (columns_ready) {
+      columns.Invalidate();
+      columns_ready = false;
+    }
+    has_row = false;
+  }
 };
 
 struct RuntimeWriteCursor {
@@ -1299,13 +1369,16 @@ struct Vm::Impl {
   [[nodiscard]] Result<bool> ExecFastNullRow(const vm_detail::FastOp& op);
   [[nodiscard]] std::uint8_t ExecFastCheckIndexRange1(const vm_detail::FastOp& op,
                                                       bool allow_format4_ints) noexcept;
-  [[nodiscard]] bool TryPopulateFastRowForReadField(vm_detail::RuntimeCursor& rt) noexcept;
+  [[nodiscard]] bool TryPopulateFastRowForReadField(CursorId cursor_id,
+                                                    vm_detail::RuntimeCursor& rt) noexcept;
   [[nodiscard]] std::uint8_t ExecFastSeekIndex1(const vm_detail::FastOp& op, bool any_peek_used);
   [[nodiscard]] Status ExecFastReadHashJoinField(const vm_detail::FastOp& op);
-  [[nodiscard]] Result<bool> ExecFastReadSorterField(const vm_detail::FastOp& op,
-                                                     bool allow_format4_ints);
   [[nodiscard]] Result<bool> ExecFastCallColumnScalar(const vm_detail::FastOp& op,
                                                       bool allow_format4_ints);
+  [[nodiscard]] Result<bool> ExecFastCallScalarCold(const vm_detail::FastOp& op,
+                                                    BuiltinScalarKind bkind);
+  [[nodiscard]] Result<bool> ExecFastWriteOp(const vm_detail::FastOp& op, bool allow_format4_ints);
+  [[nodiscard]] Result<bool> ExecFastJumpWriteOp(const vm_detail::FastOp& op, bool& jumped_out);
   [[nodiscard]] bool TryBuildFastOpsSafe() noexcept;
 
   [[nodiscard]] bool CheckProgressCallback(std::uint64_t delta_ops) noexcept;
@@ -1333,12 +1406,13 @@ struct Vm::Impl {
   std::span<const Collation* const> available_collations_;
   const VirtualTableRegistry* virtual_tables_;
   VmLimits limits_;
-  std::vector<SqlValue> registers_;
-  std::vector<SqlValue> parameters_;
-  std::vector<vm_detail::RuntimeCursor> cursors_;
+  vm_detail::FixedSmallArray<SqlValue, 32U> registers_;
+  vm_detail::FixedSmallArray<SqlValue, 8U> parameters_;
+  vm_detail::FixedSmallArray<vm_detail::RuntimeCursor, 4U> cursors_;
   std::vector<vm_detail::RuntimeWriteCursor> write_cursors_;
   std::optional<StatementTemporaryStorage> statement_temporary_storage_;
   std::vector<std::optional<RecordSorter>> sorters_;
+  std::vector<vm_detail::SorterRowCache> sorter_caches_;
   std::vector<std::optional<BoundedTopN>> top_ns_;
   std::vector<vm_detail::ResolvedHashGroupConfig> hash_group_configs_;
   std::vector<std::optional<vm_detail::RuntimeHashGroup>> hash_groups_;
@@ -1411,12 +1485,12 @@ struct Vm::Impl {
 
   std::vector<std::optional<EphemeralRelation>> relations_;
   std::vector<WindowRelationSubtypeState> relation_subtypes_;
-  std::vector<vm_detail::RuntimeAggregate> aggregates_;
+  vm_detail::FixedSmallArray<vm_detail::RuntimeAggregate, 4U> aggregates_;
   std::vector<vm_detail::RuntimeWindow> windows_;
   std::vector<std::vector<RecordValueComparisonKey>> record_comparison_columns_;
   std::vector<CoroutineContinuation> coroutines_;
-  std::vector<std::uint32_t> once_epochs_;
-  std::vector<const Collation*> resolved_collations_;
+  vm_detail::FixedSmallArray<std::uint32_t, 8U> once_epochs_;
+  vm_detail::FixedSmallArray<const Collation*, 8U> resolved_collations_;
   std::vector<vm_detail::ResolvedCall> resolved_calls_;
   std::vector<std::uint32_t> resolved_call_slots_;
   vm_detail::VmFastOpProgram fast_ops_;
@@ -1440,9 +1514,11 @@ struct Vm::Impl {
   ByteBuffer record_build_buffer_{};
   [[nodiscard]] std::uint64_t CurrentCursorInvalidationEpoch() const noexcept {
     std::uint64_t epoch = database_ != nullptr ? database_->cursor_invalidation_epoch() : 0U;
-    for (const VmAttachedDatabase& extra : extra_databases_) {
-      if (extra.database != nullptr) {
-        epoch += extra.database->cursor_invalidation_epoch();
+    if (!extra_databases_.empty()) [[unlikely]] {
+      for (const VmAttachedDatabase& extra : extra_databases_) {
+        if (extra.database != nullptr) {
+          epoch += extra.database->cursor_invalidation_epoch();
+        }
       }
     }
     return epoch;
@@ -1450,7 +1526,7 @@ struct Vm::Impl {
 
   void SyncExternalCursorInvalidation() noexcept {
     const std::uint64_t epoch = CurrentCursorInvalidationEpoch();
-    if (epoch == cursor_invalidation_epoch_) {
+    if (epoch == cursor_invalidation_epoch_) [[likely]] {
       return;
     }
     cursor_invalidation_epoch_ = epoch;

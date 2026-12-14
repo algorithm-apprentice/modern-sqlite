@@ -200,9 +200,11 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
                                     modern_sqlite::SchemaVersionRequirement schema) {
   using namespace modern_sqlite;
   const VmEnvironment environment = VmEnvironment::Core();
-  std::array<std::size_t, 2> creation_counts{};
-  std::array<std::size_t, 2> creation_bytes{};
-  for (std::uint32_t sites = 0; sites < 2U; ++sites) {
+  constexpr std::array<std::uint32_t, 3> kSiteCounts{0U, 1U, 9U};
+  std::array<std::size_t, 3> creation_counts{};
+  std::array<std::size_t, 3> creation_bytes{};
+  for (std::size_t idx = 0; idx < kSiteCounts.size(); ++idx) {
+    const std::uint32_t sites = kSiteCounts[idx];
     ProgramInput input;
     input.schema_version = schema;
     input.register_count = 2;
@@ -228,6 +230,18 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
     if (sites != 0U) {
       input.instructions[2] =
           OnceInstruction{.site = OnceId{0}, .already_seen_target = InstructionAddress(5)};
+      if (sites > 1U) {
+        const auto row_pc = static_cast<std::uint32_t>(5U + (sites - 1U));
+        std::vector<Instruction> extra;
+        extra.reserve(sites - 1U);
+        for (std::uint32_t s = 1U; s < sites; ++s) {
+          extra.push_back(OnceInstruction{
+              .site = OnceId{s},
+              .already_seen_target = InstructionAddress(row_pc),
+          });
+        }
+        input.instructions.insert(input.instructions.begin() + 5, extra.begin(), extra.end());
+      }
     }
     const auto program = BytecodeProgram::Create(input);
     if (!program.has_value()) {
@@ -241,8 +255,8 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
       if (!vm.has_value()) {
         return false;
       }
-      creation_counts[sites] = allocation_count.load(std::memory_order_relaxed) - count_before;
-      creation_bytes[sites] = allocation_bytes.load(std::memory_order_relaxed) - bytes_before;
+      creation_counts[idx] = allocation_count.load(std::memory_order_relaxed) - count_before;
+      creation_bytes[idx] = allocation_bytes.load(std::memory_order_relaxed) - bytes_before;
       const auto execution_before = allocation_count.load(std::memory_order_relaxed);
       for (std::size_t invocation = 0; invocation < 4U; ++invocation) {
         if (!vm->AttachExecutionContext(VmExecutionContext{database, schema.generation})
@@ -267,8 +281,10 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
       return false;
     }
   }
-  return creation_counts[1] == creation_counts[0] + 1U &&
-         creation_bytes[1] == creation_bytes[0] + sizeof(std::uint32_t);
+  // Up to 8 once sites stay inline with zero extra heap allocations; >8 spills exactly once.
+  return creation_counts[1] == creation_counts[0] && creation_bytes[1] == creation_bytes[0] &&
+         creation_counts[2] == creation_counts[0] + 1U &&
+         creation_bytes[2] == creation_bytes[0] + (9U * sizeof(std::uint32_t));
 }
 
 [[nodiscard]] bool CheckValueCoroutineControl(modern_sqlite::BtreeDatabase& database,

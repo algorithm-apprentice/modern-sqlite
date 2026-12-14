@@ -1571,12 +1571,12 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
       return std::unexpected(std::move(shape.error()));
     }
   }
-  std::vector<BoundSourceId> source_dependencies;
+  compiler_detail::SmallBuffer<BoundSourceId, 8U> source_dependencies;
   std::vector<BoundQueryContextCapture> alias_dependencies;
   std::vector<BoundAggregateContextCapture> aggregate_dependencies;
   auto dependency = [&](const BoundQueryCapture& capture) {
     if (const auto* source = std::get_if<BoundSourceCapture>(&capture); source != nullptr) {
-      if (!std::ranges::contains(source_dependencies, source->identity.source)) {
+      if (!std::ranges::contains(source_dependencies.span(), source->identity.source)) {
         source_dependencies.push_back(source->identity.source);
       }
     } else if (const auto* context = std::get_if<BoundQueryContextCapture>(&capture);
@@ -1836,6 +1836,9 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
                        properties, ExpressionFlagSource::Syntax);
   if (!expression.has_value()) {
     return std::unexpected(std::move(expression.error()));
+  }
+  if (pending_aggregates_.capacity() == 0U) {
+    pending_aggregates_.reserve(4U);
   }
   pending_aggregates_.push_back(PendingAggregateInvocation{
       .syntax = syntax,

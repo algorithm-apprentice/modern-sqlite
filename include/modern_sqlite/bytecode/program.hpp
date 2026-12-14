@@ -1902,6 +1902,7 @@ struct EmissionCapacityHint {
   std::size_t symbols = 0;
   std::size_t cursors = 0;
   std::size_t write_cursors = 0;
+  std::size_t aggregates = 0;
 };
 
 class ProgramBuilder final {

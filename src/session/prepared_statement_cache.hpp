@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -135,11 +136,39 @@ class PreparedReadCache final {
 
   [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
 
-  [[nodiscard]] bool MightContain(std::string_view sql) const noexcept {
+  [[nodiscard]] static std::uint64_t HashSql(std::string_view sql) noexcept {
+    const char* p = sql.data();
+    std::size_t n = sql.size();
+    std::uint64_t h =
+        14695981039346656037ULL ^ (static_cast<std::uint64_t>(n) * 0x9e3779b97f4a7c15ULL);
+    while (n >= 8U) {
+      std::uint64_t w = 0U;
+      std::memcpy(&w, p, sizeof(w));
+      h ^= w;
+      h *= 0xbf58476d1ce4e5b9ULL;
+      h ^= h >> 31U;
+      p += 8U;
+      n -= 8U;
+    }
+    if (n != 0U) {
+      std::uint64_t tail = 0U;
+      std::memcpy(&tail, p, n);
+      h ^= tail;
+      h *= 0x94d049bb133111ebULL;
+    }
+    h ^= h >> 30U;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27U;
+    return h;
+  }
+
+  [[nodiscard]] bool MightContain(
+      std::string_view sql,
+      std::optional<std::uint64_t> precomputed_hash = std::nullopt) const noexcept {
     if (size_ == 0U || sql.empty() || sql.size() > kMaxCachedSqlBytes) {
       return false;
     }
-    const std::uint64_t hash = HashSql(sql);
+    const std::uint64_t hash = precomputed_hash.has_value() ? *precomputed_hash : HashSql(sql);
     const std::size_t base = (static_cast<std::size_t>(hash) & (kSetCount - 1U)) * kWays;
     for (std::size_t way = 0U; way < kWays; ++way) {
       const Entry& entry = entries_[base + way];
@@ -150,11 +179,14 @@ class PreparedReadCache final {
     return false;
   }
 
-  [[nodiscard]] Result<std::optional<Hit>> Lookup(const LookupKey& key, VmLimits vm_limits = {}) {
+  [[nodiscard]] Result<std::optional<Hit>> Lookup(
+      const LookupKey& key, VmLimits vm_limits = {},
+      std::optional<std::uint64_t> precomputed_hash = std::nullopt) {
     if (size_ == 0U || key.source_sql.empty() || key.source_sql.size() > kMaxCachedSqlBytes) {
       return std::optional<Hit>{};
     }
-    const std::uint64_t hash = HashSql(key.source_sql);
+    const std::uint64_t hash =
+        precomputed_hash.has_value() ? *precomputed_hash : HashSql(key.source_sql);
     const std::size_t set_idx = static_cast<std::size_t>(hash) & (kSetCount - 1U);
     const std::size_t base = set_idx * kWays;
     for (std::size_t way = 0U; way < kWays; ++way) {
@@ -197,13 +229,15 @@ class PreparedReadCache final {
       const LookupKey& key, std::size_t consumed_offset,
       std::shared_ptr<const SessionRegistrationSnapshot> registrations,
       std::shared_ptr<const BytecodeProgram> program,
-      const std::vector<std::optional<std::string>>& parameter_names) noexcept {
+      const std::vector<std::optional<std::string>>& parameter_names,
+      std::optional<std::uint64_t> precomputed_hash = std::nullopt) noexcept {
     if (key.source_sql.empty() || key.source_sql.size() > kMaxCachedSqlBytes ||
         consumed_offset > key.source_sql.size() || registrations == nullptr || program == nullptr ||
         program->register_count() > kMaxCachedRegisters) {
       return kNoSlot;
     }
-    const std::uint64_t hash = HashSql(key.source_sql);
+    const std::uint64_t hash =
+        precomputed_hash.has_value() ? *precomputed_hash : HashSql(key.source_sql);
     const std::uint64_t adm_tag = hash != 0U ? hash : 1U;
     const std::size_t adm_idx = static_cast<std::size_t>(hash) & (kAdmissionSlots - 1U);
     if (admission_ring_[adm_idx] != adm_tag) {
@@ -302,18 +336,6 @@ class PreparedReadCache final {
       occupied = false;
     }
   };
-
-  [[nodiscard]] static std::uint64_t HashSql(std::string_view sql) noexcept {
-    std::uint64_t h = 14695981039346656037ULL ^ sql.size();
-    for (const char ch : sql) {
-      h ^= static_cast<unsigned char>(ch);
-      h *= 1099511628211ULL;
-    }
-    h ^= h >> 30U;
-    h *= 0xbf58476d1ce4e5b9ULL;
-    h ^= h >> 27U;
-    return h;
-  }
 
   std::array<Entry, kCapacity> entries_{};
   std::array<std::uint8_t, kSetCount> set_next_way_{};

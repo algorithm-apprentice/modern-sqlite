@@ -1196,6 +1196,9 @@ struct WhereLoopPlan {
 [[nodiscard]] bool InsertWhereLoop(WhereLoopPlan& plan, ReadAccessCandidate& candidate,
                                    std::size_t& budget);
 
+[[nodiscard]] bool InsertWhereLoop(WhereLoopPlan& plan, ReadAccessCandidate&& candidate,
+                                   std::size_t& budget);
+
 [[nodiscard]] bool IsJoinBarrier(SourceJoinKind join) noexcept;
 
 [[nodiscard]] std::size_t ComputePathWidth(WhereLoopPlan& plan, const BoundSelectCore& core);
@@ -1266,6 +1269,9 @@ struct JoinedCoreAccessAnalysis {
 
 [[nodiscard]] std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
     const JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, BoundSourceId source_id);
+
+[[nodiscard]] std::expected<PhysicalNodePayload, OptimizerError> TakeJoinedAccessLeaf(
+    JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, BoundSourceId source_id);
 
 [[nodiscard]] std::vector<PhysicalJoinPredicatePlacement> PublishJoinedPredicates(
     const JoinedCoreAccessAnalysis& analysis, BoundSourceId owner);

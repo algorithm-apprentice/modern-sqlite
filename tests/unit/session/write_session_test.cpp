@@ -3734,5 +3734,244 @@ TEST(WriteSession, Phase12PeekSingleRowLeftJoinCacheAdmissionAndRecursiveDirectW
   }
 }
 
+TEST(WriteSessionTest, Phase13WriteFastOpsSorterIndexSearchAndColdCommands) {
+  auto db_r = WriteSession::Open(":memory:");
+  ASSERT_TRUE(db_r.has_value());
+  WriteSession& db = *db_r;
+
+  // 1. ColdCommandState boxing: alternate DDL, PRAGMA, EXPLAIN, SAVEPOINT, and hot SELECT/DML.
+  ExecuteDone(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, k1 INT NOT NULL, tag TEXT, v REAL)");
+  ExecuteDone(db, "CREATE INDEX idx_t_k1_v ON t(k1, v)");
+  ExecuteDone(db, "CREATE INDEX idx_t_tag ON t(tag)");
+  EXPECT_FALSE(QueryRows(db, "PRAGMA table_info(t)").empty());
+  EXPECT_FALSE(QueryRows(db, "EXPLAIN SELECT * FROM t WHERE id = 1").empty());
+  ExecuteDone(db, "SAVEPOINT sp1");
+  ExecuteDone(db, "INSERT INTO t VALUES(1, 10, 'prefix_01_alpha', 1.5)");
+  ExecuteDone(db, "ROLLBACK TO sp1");
+  ExecuteDone(db, "RELEASE sp1");
+  EXPECT_EQ(0, QueryRows(db, "SELECT COUNT(*) FROM t")[0][0].integer_value());
+
+  // 2. Write FastOps (> 64 rows): bulk INSERT, auto-rowid fallback, constraints, and update hook.
+  int hook_inserts = 0;
+  int hook_updates = 0;
+  int hook_deletes = 0;
+  struct HookState {
+    int* ins;
+    int* upd;
+    int* del;
+  } hook_state{&hook_inserts, &hook_updates, &hook_deletes};
+  db.SetUpdateHook(
+      +[](void* ud, int op, const char*, const char*, std::int64_t) noexcept {
+        auto* st = static_cast<HookState*>(ud);
+        if (op == 18) {
+          ++(*st->ins);
+        } else if (op == 23) {
+          ++(*st->upd);
+        } else if (op == 9) {
+          ++(*st->del);
+        }
+      },
+      &hook_state);
+
+  ExecuteDone(db, "BEGIN");
+  {
+    auto ins = db.Prepare(Utf8View{"INSERT INTO t VALUES(?, ?, ?, ?)"});
+    ASSERT_TRUE(ins.has_value());
+    ASSERT_TRUE(ins->statement.has_value());
+    for (int i = 1; i <= 150; ++i) {
+      // Keys of length 9..16 sharing an 8-byte prefix ("prefix00") to exercise target_w1 compare.
+      const std::string tag = "prefix00" + std::string(1U + static_cast<std::size_t>(i % 8),
+                                                       static_cast<char>('a' + (i % 26)));
+      ASSERT_TRUE(ins->statement->BindInt64(1, i).has_value());
+      ASSERT_TRUE(ins->statement->BindInt64(2, (i % 15) - 7).has_value());
+      ASSERT_TRUE(ins->statement->Bind(3, SqlValue::Text(tag)).has_value());
+      ASSERT_TRUE(
+          ins->statement->Bind(4, SqlValue::Real(static_cast<double>(i) * 0.25)).has_value());
+      const auto st = ins->statement->Step();
+      ASSERT_TRUE(st.has_value());
+      EXPECT_EQ(WriteStep::Done, *st);
+      ASSERT_TRUE(ins->statement->Reset().has_value());
+    }
+    // Auto-rowid NULL fallback and NOT NULL / UNIQUE constraint failure paths.
+    ASSERT_TRUE(ins->statement->Bind(1, SqlValue{}).has_value());
+    ASSERT_TRUE(ins->statement->BindInt64(2, 99).has_value());
+    ASSERT_TRUE(ins->statement->Bind(3, SqlValue::Text("prefix00_auto")).has_value());
+    ASSERT_TRUE(ins->statement->Bind(4, SqlValue::Real(2.0)).has_value());
+    ASSERT_TRUE(ins->statement->Step().has_value());
+    ASSERT_TRUE(ins->statement->Reset().has_value());
+
+    ASSERT_TRUE(ins->statement->BindInt64(1, 5).has_value());
+    ASSERT_TRUE(ins->statement->BindInt64(2, 1).has_value());
+    ASSERT_TRUE(ins->statement->Bind(3, SqlValue::Text("dup")).has_value());
+    ASSERT_TRUE(ins->statement->Bind(4, SqlValue::Real(0.0)).has_value());
+    EXPECT_FALSE(ins->statement->Step().has_value());
+    EXPECT_FALSE(ins->statement->Reset().has_value());
+
+    ASSERT_TRUE(ins->statement->BindInt64(1, 500).has_value());
+    ASSERT_TRUE(ins->statement->Bind(2, SqlValue{}).has_value());
+    ASSERT_TRUE(ins->statement->Bind(3, SqlValue::Text("null_k1")).has_value());
+    ASSERT_TRUE(ins->statement->Bind(4, SqlValue::Real(0.0)).has_value());
+    EXPECT_FALSE(ins->statement->Step().has_value());
+    EXPECT_FALSE(ins->statement->Reset().has_value());
+    ASSERT_TRUE(ins->statement->Finalize().has_value());
+  }
+  ExecuteDone(db, "COMMIT");
+  EXPECT_EQ(151, hook_inserts);
+
+  // 3. Peek single-row stale-epoch re-peek after intervening write.
+  {
+    auto peek = db.Prepare(Utf8View{"SELECT k1, tag FROM t WHERE id = ?"});
+    ASSERT_TRUE(peek.has_value());
+    ASSERT_TRUE(peek->statement.has_value());
+    ASSERT_TRUE(peek->statement->BindInt64(1, 42).has_value());
+    ASSERT_EQ(WriteStep::Row, *peek->statement->Step());
+    const std::int64_t before = peek->statement->row()[0].integer_value().value_or(-999);
+    ASSERT_EQ(WriteStep::Done, *peek->statement->Step());
+    ASSERT_TRUE(peek->statement->Reset().has_value());
+
+    ExecuteDone(db, "UPDATE t SET k1 = k1 + 100 WHERE id = 42");
+    ASSERT_TRUE(peek->statement->BindInt64(1, 42).has_value());
+    ASSERT_EQ(WriteStep::Row, *peek->statement->Step());
+    EXPECT_EQ(before + 100, peek->statement->row()[0].integer_value().value_or(-999));
+    ASSERT_TRUE(peek->statement->Finalize().has_value());
+  }
+
+  // 4. ALTER TABLE ADD COLUMN (missing_value_affinity) + bulk UPDATE via TableBtreeMutationCursor.
+  ExecuteDone(db, "ALTER TABLE t ADD COLUMN extra INT DEFAULT 77");
+  ExecuteDone(db, "UPDATE t SET k1 = k1 + 1, extra = extra + 3 WHERE id <= 120");
+  EXPECT_EQ(121, hook_updates);
+  EXPECT_EQ(80, QueryRows(db, "SELECT extra FROM t WHERE id = 10")[0][0].integer_value());
+  EXPECT_EQ(77, QueryRows(db, "SELECT extra FROM t WHERE id = 140")[0][0].integer_value());
+
+  // 5. Bulk UPSERT (> 64 rows) mixing conflict updates and fresh inserts.
+  db.SetUpdateHook(nullptr, nullptr);
+  ExecuteDone(db, "BEGIN");
+  {
+    auto up = db.Prepare(Utf8View{
+        "INSERT INTO t(id, k1, tag, v, extra) VALUES(?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET k1 = excluded.k1, v = excluded.v, extra = excluded.extra"});
+    ASSERT_TRUE(up.has_value());
+    ASSERT_TRUE(up->statement.has_value());
+    for (int i = 100; i <= 200; ++i) {
+      ASSERT_TRUE(up->statement->BindInt64(1, i).has_value());
+      ASSERT_TRUE(up->statement->BindInt64(2, i % 20).has_value());
+      ASSERT_TRUE(up->statement->Bind(3, SqlValue::Text("prefix00_upsert_" + std::to_string(i % 9)))
+                      .has_value());
+      ASSERT_TRUE(up->statement->Bind(4, SqlValue::Real(static_cast<double>(i) * 0.5)).has_value());
+      ASSERT_TRUE(up->statement->BindInt64(5, i).has_value());
+      const auto st = up->statement->Step();
+      ASSERT_TRUE(st.has_value());
+      EXPECT_EQ(WriteStep::Done, *st);
+      ASSERT_TRUE(up->statement->Reset().has_value());
+    }
+    ASSERT_TRUE(up->statement->Finalize().has_value());
+  }
+  ExecuteDone(db, "COMMIT");
+  EXPECT_EQ(200, QueryRows(db, "SELECT COUNT(*) FROM t")[0][0].integer_value());
+
+  // 6. Bulk DELETE via TableBtreeMutationCursor + self-INSERT SELECT (active_batch flush safety).
+  ExecuteDone(db, "DELETE FROM t WHERE id > 150");
+  EXPECT_EQ(150, QueryRows(db, "SELECT COUNT(*) FROM t")[0][0].integer_value());
+  ExecuteDone(db,
+              "INSERT INTO t(id, k1, tag, v, extra) "
+              "SELECT id + 1000, k1, tag, v, extra FROM t WHERE id <= 100");
+  EXPECT_EQ(250, QueryRows(db, "SELECT COUNT(*) FROM t")[0][0].integer_value());
+
+  // 7. RecordSorter FastOps drain (TryNextInMemoryBytes + SorterRowCache) with multi-type columns
+  //    and repeated Reset()/re-execute.
+  {
+    auto srt = db.Prepare(
+        Utf8View{"SELECT id, k1, tag, v, extra FROM t ORDER BY k1 DESC, tag ASC, id ASC"});
+    ASSERT_TRUE(srt.has_value());
+    ASSERT_TRUE(srt->statement.has_value());
+    std::int64_t first_pass_count = 0;
+    std::int64_t prev_k1 = std::numeric_limits<std::int64_t>::max();
+    while (true) {
+      const auto st = srt->statement->Step();
+      ASSERT_TRUE(st.has_value());
+      if (*st != WriteStep::Row) {
+        break;
+      }
+      const std::int64_t cur_k1 = srt->statement->row()[1].integer_value().value_or(0);
+      EXPECT_LE(cur_k1, prev_k1);
+      prev_k1 = cur_k1;
+      ++first_pass_count;
+    }
+    EXPECT_EQ(250, first_pass_count);
+    ASSERT_TRUE(srt->statement->Reset().has_value());
+    std::int64_t second_pass_count = 0;
+    while (*srt->statement->Step() == WriteStep::Row) {
+      ++second_pass_count;
+    }
+    EXPECT_EQ(250, second_pass_count);
+    ASSERT_TRUE(srt->statement->Finalize().has_value());
+  }
+
+  // 8. Index fast paths: 9..16-byte shared-prefix text binary search + 2-int64 lazy-v1 index.
+  ExecuteDone(db, "CREATE TABLE p2(id INTEGER PRIMARY KEY, a INT, b INT)");
+  ExecuteDone(db, "CREATE INDEX idx_p2_ab ON p2(a, b)");
+  ExecuteDone(db, "BEGIN");
+  for (int i = 1; i <= 200; ++i) {
+    ExecuteDone(db, "INSERT INTO p2 VALUES(" + std::to_string(i) + ", " +
+                        std::to_string((i % 10) - 5) + ", " + std::to_string((i * 7) % 30 - 15) +
+                        ")");
+  }
+  ExecuteDone(db, "COMMIT");
+  EXPECT_EQ(QueryRows(db, "SELECT COUNT(*) FROM p2 WHERE +a = -2 AND +b >= -5 AND +b <= 5")[0][0]
+                .integer_value(),
+            QueryRows(db, "SELECT COUNT(*) FROM p2 WHERE a = -2 AND b >= -5 AND b <= 5")[0][0]
+                .integer_value());
+  EXPECT_EQ(
+      QueryRows(db, "SELECT COUNT(*) FROM t WHERE +tag = 'prefix00bbbb'")[0][0].integer_value(),
+      QueryRows(db, "SELECT COUNT(*) FROM t WHERE tag = 'prefix00bbbb'")[0][0].integer_value());
+
+  // 9. FixedSmallArray heap-spill path (> 32 registers, > 8 parameters, > 4 cursors).
+  {
+    auto wide = db.Prepare(
+        Utf8View{"SELECT a.id + b.id + c.id + d.id + e.id + ? + ? + ? + ? + ? + ? + ? + ? + ? + ? "
+                 "FROM p2 a JOIN p2 b ON b.id = a.id JOIN p2 c ON c.id = b.id "
+                 "JOIN p2 d ON d.id = c.id JOIN p2 e ON e.id = d.id WHERE a.id = 1"});
+    ASSERT_TRUE(wide.has_value());
+    ASSERT_TRUE(wide->statement.has_value());
+    for (int p = 1; p <= 10; ++p) {
+      ASSERT_TRUE(wide->statement->BindInt64(static_cast<std::size_t>(p), p).has_value());
+    }
+    ASSERT_EQ(WriteStep::Row, *wide->statement->Step());
+    EXPECT_EQ(5 + 55, wide->statement->row()[0].integer_value().value_or(0));
+    ASSERT_TRUE(wide->statement->Finalize().has_value());
+  }
+
+  // 10. Paused multi-row peek_single_row JOIN + same-connection DELETE (both StepFast & FastOps):
+  //     both rowid and non-rowid columns of the deleted peek cursor must read as NULL cleanly.
+  for (const int delete_after_row : {1, 75}) {
+    ExecuteDone(db, "BEGIN");
+    ExecuteDone(db,
+                "INSERT OR REPLACE INTO t(id, k1, tag, v, extra) VALUES(42, 7, 'alive', 1.0, 9)");
+    auto paused = db.Prepare(
+        Utf8View{"SELECT t1.id, t1.tag, p2.id FROM t t1 CROSS JOIN p2 WHERE t1.id = 42"});
+    ASSERT_TRUE(paused.has_value());
+    ASSERT_TRUE(paused->statement.has_value());
+    for (int row_num = 1; row_num <= delete_after_row; ++row_num) {
+      const auto st = paused->statement->Step();
+      ASSERT_TRUE(st.has_value());
+      ASSERT_EQ(WriteStep::Row, *st);
+      EXPECT_EQ(42, paused->statement->row()[0].integer_value());
+      EXPECT_EQ("alive", Text(paused->statement->row()[1]));
+    }
+    ExecuteDone(db, "DELETE FROM t WHERE id = 42");
+    const auto after_del = paused->statement->Step();
+    ASSERT_TRUE(after_del.has_value()) << after_del.error().ToString();
+    ASSERT_EQ(WriteStep::Row, *after_del);
+    EXPECT_EQ(SqlValueType::Null, paused->statement->row()[0].type());
+    EXPECT_EQ(SqlValueType::Null, paused->statement->row()[1].type());
+    ASSERT_TRUE(paused->statement->Finalize().has_value());
+    ExecuteDone(db, "ROLLBACK");
+  }
+
+  const auto ic = QueryRows(db, "PRAGMA integrity_check");
+  ASSERT_EQ(1U, ic.size());
+  EXPECT_EQ("ok", Text(ic[0][0]));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

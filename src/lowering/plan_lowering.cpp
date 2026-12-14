@@ -501,7 +501,10 @@ LoweringResult<void> PlanLowerer::CreateStatementBuilder(CatalogVersion version)
         ProgramFailure(registers.error(), "unable to allocate initial bytecode registers"));
   }
   const std::size_t est_insns = std::clamp<std::size_t>(
-      12U + (expressions_.size() * 2U) + static_cast<std::size_t>(register_count_), 12U, 256U);
+      16U + (expressions_.size() * 2U) + static_cast<std::size_t>(register_count_) +
+          (aggregate_invocations_.size() * 16U) +
+          (bound_select_ != nullptr ? bound_select_->owner().query_count() * 8U : 0U),
+      16U, 512U);
   const std::size_t est_labels = std::clamp<std::size_t>(est_insns / 5U, 4U, 48U);
   std::size_t est_constants = 0U;
   for (const BoundExpression& expression : expressions_) {
@@ -509,6 +512,9 @@ LoweringResult<void> PlanLowerer::CreateStatementBuilder(CatalogVersion version)
         std::holds_alternative<BoundLiteralTokenExpression>(expression.payload)) {
       ++est_constants;
     }
+  }
+  if (limit_ != nullptr || aggregate_program_ != nullptr || !streaming_cores_.empty()) {
+    est_constants += 4U;
   }
   const std::size_t est_symbols =
       collations_.size() + functions_.size() + aggregate_functions_.size();
@@ -545,6 +551,7 @@ LoweringResult<void> PlanLowerer::CreateStatementBuilder(CatalogVersion version)
       .symbols = est_symbols,
       .cursors = est_cursors,
       .write_cursors = est_write_cursors,
+      .aggregates = aggregate_invocations_.size(),
   });
   builder_.emplace(std::move(*created));
   return {};

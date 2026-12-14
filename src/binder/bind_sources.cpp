@@ -88,7 +88,13 @@ BindExpected<void> StatementBinder::BindSource(const SelectCore& select,
   }
   if (total_source_columns <=
       std::numeric_limits<std::size_t>::max() - source_scope_.column_begin) {
-    impl_->source_columns.reserve(source_scope_.column_begin + total_source_columns);
+    const std::size_t needed = source_scope_.column_begin + total_source_columns;
+    const std::size_t slack =
+        !tree_.select_queries().empty() && impl_->source_columns.capacity() == 0U ? 8U : 0U;
+    if (needed > impl_->source_columns.capacity()) {
+      impl_->source_columns.reserve(
+          needed <= std::numeric_limits<std::size_t>::max() - slack ? needed + slack : needed);
+    }
   }
   for (std::size_t index = 0; index < select.from.size(); ++index) {
     auto bound = BindTableSource(select.from[index], prepared.sources[index].definition,
