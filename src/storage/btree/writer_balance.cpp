@@ -2043,6 +2043,50 @@ struct FastLeafCellSpan {
   return true;
 }
 
+struct FastIndexLeafRange {
+  std::size_t from = 0;
+  std::size_t count = 0;
+  std::uint8_t slot_val = 0;
+};
+
+[[nodiscard]] inline bool TryFillFastIndexLeafRange(const FastLeafSpanParams& params,
+                                                    FastIndexLeafRange range,
+                                                    CellLocator* out_base) noexcept {
+  const std::byte* const base = params.page.data();
+  const std::byte* const ptrs = base + params.ptr_array_offset;
+  const std::size_t content_off = params.content_offset;
+  const std::size_t usable_sz = params.usable_size;
+  const std::size_t max_off = usable_sz - 4U;
+  const std::size_t max_loc = params.max_local;
+  const auto flags_borrowed = static_cast<std::uint8_t>(CellLocatorFlags::Borrowed);
+  for (std::size_t i = 0U; i < range.count; ++i) {
+    std::uint16_t raw_off = 0U;
+    std::memcpy(&raw_off, ptrs + ((range.from + i) * 2U), sizeof(raw_off));
+    const std::size_t offset =
+        std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
+    if (offset >= content_off && offset <= max_off) [[likely]] {
+      const std::byte* const ptr = base + offset;
+      const std::size_t avail = usable_sz - offset;
+      const auto b0 = std::to_integer<std::uint8_t>(ptr[0]);
+      if (b0 < 0x80U && b0 <= max_loc) [[likely]] {
+        const std::size_t unpadded = 1U + b0;
+        const std::size_t encoded_size = unpadded < 4U ? 4U : unpadded;
+        if (encoded_size <= avail) [[likely]] {
+          out_base[i] = CellLocator{
+              .offset = static_cast<std::uint32_t>(offset),
+              .size = static_cast<std::uint16_t>(encoded_size),
+              .source_slot = range.slot_val,
+              .flags = flags_borrowed,
+          };
+          continue;
+        }
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 Status CellArray::AppendPage(const MutableBtreePage& page) {
@@ -2093,6 +2137,48 @@ Status CellArray::AppendPage(const MutableBtreePage& page, const BtreePageView& 
   };
   const std::uint8_t slot_val = *source_slot;
   const bool can_fast_push = is_leaf && cells_.capacity() >= cells_.size() + total;
+  if (can_fast_push && !is_table && page.staged_count_ <= 1U) [[likely]] {
+    const std::size_t old_size = cells_.size();
+    const std::size_t old_copied = copied_size_;
+    const std::size_t old_staged_sources = staged_source_count_;
+    const auto rollback_fast_push = [&]() {
+      cells_.resize(old_size);
+      copied_size_ = old_copied;
+      for (std::size_t s = old_staged_sources; s < staged_source_count_; ++s) {
+        staged_sources_[s] = {};
+      }
+      staged_source_count_ = old_staged_sources;
+    };
+    const std::optional<StagedCell>& first_staged = page.staged_cells_[0];
+    const StagedCell* const staged0 =
+        (page.staged_count_ == 1U && first_staged.has_value()) ? &*first_staged : nullptr;
+    if (page.staged_count_ == 0U || (staged0 != nullptr && staged0->index <= page.cell_count_)) {
+      const std::size_t staged_idx = staged0 != nullptr ? staged0->index : total;
+      const std::size_t prefix = std::min(staged_idx, page.cell_count_);
+      cells_.resize(old_size + prefix);
+      bool all_fast = TryFillFastIndexLeafRange(
+          fast_params, FastIndexLeafRange{.from = 0U, .count = prefix, .slot_val = slot_val},
+          cells_.data() + old_size);
+      if (all_fast && staged0 != nullptr) {
+        auto appended = AppendStaged(staged0->bytes);
+        if (!appended.has_value()) {
+          rollback_fast_push();
+          return appended;
+        }
+        const std::size_t suffix = page.cell_count_ - staged_idx;
+        const std::size_t suffix_start = cells_.size();
+        cells_.resize(suffix_start + suffix);
+        all_fast = TryFillFastIndexLeafRange(
+            fast_params,
+            FastIndexLeafRange{.from = staged_idx, .count = suffix, .slot_val = slot_val},
+            cells_.data() + suffix_start);
+      }
+      if (all_fast) [[likely]] {
+        return {};
+      }
+      rollback_fast_push();
+    }
+  }
   for (std::size_t logical = 0U; logical < total; ++logical) {
     if (staged < page.staged_count_) {
       const std::optional<StagedCell>& candidate = page.staged_cells_[staged];
@@ -2181,57 +2267,21 @@ Status CellArray::AppendPage(ByteView page, PageNumber page_number, const BtreeP
     CellLocator* const out_base = cells_.data() + old_size;
     const auto flags_borrowed = static_cast<std::uint8_t>(CellLocatorFlags::Borrowed);
     if (!is_table) {
-      const std::byte* const base = fast_params.page.data();
-      const std::byte* const ptrs = base + fast_params.ptr_array_offset;
-      const std::size_t content_off = fast_params.content_offset;
-      const std::size_t usable_sz = fast_params.usable_size;
-      const std::size_t max_off = usable_sz - 4U;
-      const std::size_t max_loc = fast_params.max_local;
-      for (std::size_t index = 0U; index < count; ++index) {
-        std::uint16_t raw_off = 0U;
-        std::memcpy(&raw_off, ptrs + (index * 2U), sizeof(raw_off));
-        const std::size_t offset =
-            std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
-        if (offset >= content_off && offset <= max_off) [[likely]] {
-          const std::byte* const ptr = base + offset;
-          const std::size_t avail = usable_sz - offset;
-          const auto b0 = std::to_integer<std::uint8_t>(ptr[0]);
-          if (b0 < 0x80U && b0 <= max_loc) [[likely]] {
-            const std::size_t unpadded = 1U + b0;
-            const std::size_t encoded_size = unpadded < 4U ? 4U : unpadded;
-            if (encoded_size <= avail) [[likely]] {
-              out_base[index] = CellLocator{
-                  .offset = static_cast<std::uint32_t>(offset),
-                  .size = static_cast<std::uint16_t>(encoded_size),
-                  .source_slot = slot_val,
-                  .flags = flags_borrowed,
-              };
-              continue;
-            }
-          }
+      if (TryFillFastIndexLeafRange(
+              fast_params, FastIndexLeafRange{.from = 0U, .count = count, .slot_val = slot_val},
+              out_base)) [[likely]] {
+        return {};
+      }
+      cells_.resize(old_size);
+      for (std::size_t rem = 0U; rem < count; ++rem) {
+        auto span = view.cell_span(rem);
+        if (!span.has_value()) {
+          return std::unexpected(std::move(span.error()));
         }
-        FastLeafCellSpan fast_span{};
-        if (TryDecodeFastLeafCellSpan(fast_params, index, fast_span)) {
-          out_base[index] = CellLocator{
-              .offset = fast_span.offset,
-              .size = fast_span.size,
-              .source_slot = slot_val,
-              .flags = flags_borrowed,
-          };
-        } else {
-          cells_.resize(old_size + index);
-          for (std::size_t rem = index; rem < count; ++rem) {
-            auto span = view.cell_span(rem);
-            if (!span.has_value()) {
-              return std::unexpected(std::move(span.error()));
-            }
-            auto appended = AppendLocator(slot_val, span->offset.value(),
-                                          span->encoded_size.value(), CellLocatorFlags::Borrowed);
-            if (!appended.has_value()) {
-              return appended;
-            }
-          }
-          return {};
+        auto appended = AppendLocator(slot_val, span->offset.value(), span->encoded_size.value(),
+                                      CellLocatorFlags::Borrowed);
+        if (!appended.has_value()) {
+          return appended;
         }
       }
       return {};

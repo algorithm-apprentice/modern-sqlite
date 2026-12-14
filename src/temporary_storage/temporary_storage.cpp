@@ -930,6 +930,11 @@ bool temporary_storage_detail::StatementStorageAccess::Failed(
   return state.failed;
 }
 
+const bool* temporary_storage_detail::StatementStorageAccess::FailedFlag(
+    const StatementState& state) noexcept {
+  return &state.failed;
+}
+
 void temporary_storage_detail::StatementStorageAccess::MarkFailed(StatementState& state) noexcept {
   state.failed = true;
 }

@@ -148,7 +148,7 @@ bool StatementBinder::IsParserTimeConstant(ExpressionId id, ParserConstantMode m
     std::size_t next_child = 0;
     bool entered = false;
   };
-  compiler_detail::ContinuationStack<Frame> pending;
+  compiler_detail::ContinuationStack<Frame, 8U> pending;
   Frame current{.syntax = id};
   std::optional<bool> result;
   while (true) {

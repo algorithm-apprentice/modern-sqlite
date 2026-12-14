@@ -123,6 +123,16 @@ class ProgramBuilderEmitter {
     return {};
   }
 
+  template <typename Op>
+    requires(!std::is_same_v<std::decay_t<Op>, Instruction> &&
+             requires(ProgramBuilder& b, Op&& o) { b.TryAppendSimpleFast(std::forward<Op>(o)); })
+  [[nodiscard]] LoweringResult<void> Append(Op&& op) {
+    if (builder_.TryAppendSimpleFast(std::forward<Op>(op))) [[likely]] {
+      return {};
+    }
+    return Append(Instruction{std::forward<Op>(op)});
+  }
+
   [[nodiscard]] LoweringResult<Label> CreateLabel() {
     return ConvertProgramResult(builder_.CreateLabel(), "unable to create a bytecode label");
   }

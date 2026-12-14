@@ -58,7 +58,7 @@ LoweringResult<void> PlanLowerer::EmitExpressionLoop(BoundExpressionId id, Regis
 }
 
 LoweringResult<void> PlanLowerer::EmitOperationLoop(EmissionRequest request) {
-  compiler_detail::ContinuationStack<EmissionFrame, 4U> pending;
+  compiler_detail::ContinuationStack<EmissionFrame, 8U> pending;
   EmissionFrame current{.request = request};
   std::optional<RegisterId> child_value;
   bool resume = false;

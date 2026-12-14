@@ -190,8 +190,8 @@ struct ReadPredicateTerm {
   SourceMask right_prerequisites = 0;
   const BoundComparisonExpression* comparison = nullptr;
   const BoundBetweenExpression* between = nullptr;
-  std::optional<LikePrefixConstraint> like_prefix{};
-  std::optional<InListConstraint> in_list{};
+  OptionalBox<LikePrefixConstraint> like_prefix{};
+  OptionalBox<InListConstraint> in_list{};
   std::optional<LoopColumnReference> left_column{};
   std::optional<LoopColumnReference> right_column{};
   LogEst truth_probability = 1;
@@ -211,7 +211,7 @@ struct ReadPredicateAnalysis {
 struct RowIdCandidatePlan {
   BoundExpressionId key{0};
   std::size_t selected_term = 0;
-  ReadPredicateTerm constraint{};
+  PhysicalAccessPredicate constraint{};
   std::optional<PhysicalInKeySource> in_source{};
 };
 
@@ -364,7 +364,7 @@ struct AutomaticCandidatePlan {
 };
 
 struct VirtualTableCandidatePlan {
-  PhysicalVirtualTablePlan plan{};
+  OptionalBox<PhysicalVirtualTablePlan> plan{};
   SmallBitset selected_terms{};
 };
 
@@ -381,7 +381,7 @@ struct ReadAccessCandidate {
   std::size_t sort_index = 0;
   bool transitive = false;
   PhysicalScanDirection direction = PhysicalScanDirection::Forward;
-  std::optional<PhysicalVirtualTablePlan> virtual_table{};
+  OptionalBox<PhysicalVirtualTablePlan> virtual_table{};
 };
 
 [[nodiscard]] std::uint64_t DerivedTableRowSize(const CatalogTable& table) noexcept;
@@ -669,7 +669,7 @@ template <typename Bound>
     BoundExpressionId expression;
     std::size_t next_child = 0;
   };
-  compiler_detail::ContinuationStack<Frame> pending;
+  compiler_detail::ContinuationStack<Frame, 8U> pending;
   Frame current{.expression = id};
   while (true) {
     if (!IsValidExpressionId(bound_select, current.expression)) {
@@ -1246,7 +1246,7 @@ struct NonjoinedCoreAccessAnalysis {
     LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt);
 
 [[nodiscard]] PhysicalCoreAccessPlan PublishCoreAccessPlan(
-    const NonjoinedCoreAccessAnalysis& analysis);
+    const NonjoinedCoreAccessAnalysis& analysis, bool publish_candidates = true);
 
 [[nodiscard]] PhysicalNodePayload BuildNonjoinedAccessLeaf(
     const NonjoinedCoreAccessAnalysis& analysis);

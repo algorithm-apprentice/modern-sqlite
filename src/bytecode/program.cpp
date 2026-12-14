@@ -594,15 +594,14 @@ ProgramResult<BytecodeProgram> BytecodeProgram::CreateFromBuilder(
       vec = std::move(exact);
     }
   };
-  if (reserved_instruction_capacity || !input.coroutines.empty()) {
+  if (!input.coroutines.empty()) {
     shrink_vec(input.instructions);
-    if (!input.coroutines.empty()) {
-      shrink_vec(input.constants);
-      shrink_vec(input.symbols);
-      shrink_vec(input.cursors);
-      shrink_vec(input.write_cursors);
-    }
+    shrink_vec(input.constants);
+    shrink_vec(input.symbols);
+    shrink_vec(input.cursors);
+    shrink_vec(input.write_cursors);
   }
+  (void)reserved_instruction_capacity;
   OwnedBytesSummary owned = ComputeOwnedBytesSummary(input, limits);
   if (!owned.logical_ok) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
@@ -639,68 +638,119 @@ ProgramResult<BytecodeProgram> BytecodeProgram::CreateFromBuilder(
                          std::move(verified->coroutine_ownership));
 }
 
+bool BytecodeProgram::writes_database(std::uint16_t database_index) const noexcept {
+  if (input_.transaction_access != ProgramTransactionAccess::Write) {
+    return false;
+  }
+  for (const WriteCursorDescriptor& wc : input_.write_cursors) {
+    if (wc.database_index == database_index) {
+      return true;
+    }
+  }
+  for (const Instruction& inst : input_.instructions) {
+    if (const auto* mut = std::get_if<OpenMutationCursorInstruction>(&inst); mut != nullptr) {
+      if (input_.cursors[mut->cursor.value()].database_index == database_index) {
+        return true;
+      }
+    } else if (const auto* init = std::get_if<EnsureDatabaseInitializedInstruction>(&inst);
+               init != nullptr) {
+      if (init->database_index == database_index) {
+        return true;
+      }
+    } else if (const auto* ct = std::get_if<CreateTableRootInstruction>(&inst); ct != nullptr) {
+      if (ct->database_index == database_index) {
+        return true;
+      }
+    } else if (const auto* ci = std::get_if<CreateIndexRootInstruction>(&inst); ci != nullptr) {
+      if (ci->database_index == database_index) {
+        return true;
+      }
+    } else if (const auto* inc = std::get_if<IncrementSchemaCookieInstruction>(&inst);
+               inc != nullptr) {
+      if (inc->database_index == database_index) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::optional<std::uint16_t> BytecodeProgram::extra_write_database_index() const noexcept {
+  if (input_.transaction_access != ProgramTransactionAccess::Write) {
+    return std::nullopt;
+  }
+  for (const WriteCursorDescriptor& wc : input_.write_cursors) {
+    if (wc.database_index != 0U) {
+      return wc.database_index;
+    }
+  }
+  for (const Instruction& inst : input_.instructions) {
+    if (const auto* mut = std::get_if<OpenMutationCursorInstruction>(&inst); mut != nullptr) {
+      const std::uint16_t idx = input_.cursors[mut->cursor.value()].database_index;
+      if (idx != 0U) {
+        return idx;
+      }
+    } else if (const auto* init = std::get_if<EnsureDatabaseInitializedInstruction>(&inst);
+               init != nullptr && init->database_index != 0U) {
+      return init->database_index;
+    } else if (const auto* ct = std::get_if<CreateTableRootInstruction>(&inst);
+               ct != nullptr && ct->database_index != 0U) {
+      return ct->database_index;
+    } else if (const auto* ci = std::get_if<CreateIndexRootInstruction>(&inst);
+               ci != nullptr && ci->database_index != 0U) {
+      return ci->database_index;
+    } else if (const auto* inc = std::get_if<IncrementSchemaCookieInstruction>(&inst);
+               inc != nullptr && inc->database_index != 0U) {
+      return inc->database_index;
+    }
+  }
+  return std::nullopt;
+}
+
 const SqlValue& BytecodeProgram::constant(ConstantId id) const noexcept {
   return input_.constants[id.value()];
 }
-
 std::string_view BytecodeProgram::symbol(SymbolId id) const noexcept {
   return input_.symbols[id.value()];
 }
-
 const ReadCursorDescriptor& BytecodeProgram::cursor(CursorId id) const noexcept {
   return input_.cursors[id.value()];
 }
-
 const WriteCursorDescriptor& BytecodeProgram::write_cursor(WriteCursorId id) const noexcept {
   return input_.write_cursors[id.value()];
 }
-
 const OrderingRecordDescriptor& BytecodeProgram::sorter(SorterId id) const noexcept {
   return input_.sorters[id.value()];
 }
-
 const OrderingRecordDescriptor& BytecodeProgram::top_n(TopNId id) const noexcept {
   return input_.top_ns[id.value()];
 }
-
 const HashGroupDescriptor& BytecodeProgram::hash_group(HashGroupId id) const noexcept {
   return input_.hash_groups[id.value()];
 }
-
 const HashJoinDescriptor& BytecodeProgram::hash_join(HashJoinId id) const noexcept {
   return input_.hash_joins[id.value()];
 }
-
 const OrderingRecordDescriptor& BytecodeProgram::relation(RelationId id) const noexcept {
   return input_.relations[id.value()];
 }
-
 const RecordComparisonDescriptor& BytecodeProgram::record_comparison(
     RecordComparisonId id) const noexcept {
   return input_.record_comparisons[id.value()];
 }
-
-const Instruction& BytecodeProgram::instruction(InstructionAddress address) const noexcept {
-  return input_.instructions[address.value()];
-}
-
 const AggregateDescriptor& BytecodeProgram::aggregate(AggregateId id) const noexcept {
   return input_.aggregates[id.value()];
 }
-
 const WindowDescriptor& BytecodeProgram::window(WindowId id) const noexcept {
   return input_.windows[id.value()];
 }
-
 const ConflictDeleteDescriptor& BytecodeProgram::conflict_delete(
     ConflictDeleteId id) const noexcept {
   return input_.conflict_deletes[id.value()];
 }
-
 const SubroutineDescriptor& BytecodeProgram::subroutine(SubroutineId id) const noexcept {
   return input_.subroutines[id.value()];
 }
-
 const CoroutineDescriptor& BytecodeProgram::coroutine(CoroutineId id) const noexcept {
   return input_.coroutines[id.value()];
 }

@@ -671,16 +671,19 @@ std::expected<NonjoinedCoreAccessAnalysis, OptimizerError> AnalyzeNonjoinedCoreA
   return analysis;
 }
 
-PhysicalCoreAccessPlan PublishCoreAccessPlan(const NonjoinedCoreAccessAnalysis& analysis) {
+PhysicalCoreAccessPlan PublishCoreAccessPlan(const NonjoinedCoreAccessAnalysis& analysis,
+                                             bool publish_candidates) {
   PhysicalCoreAccessPlan published{
       .core_index = analysis.core_index,
       .candidates = {},
       .selected_candidate = analysis.selected_access,
       .search_limited = analysis.search_limited,
   };
-  published.candidates.reserve(analysis.access_candidates.size());
-  for (const ReadAccessCandidate& candidate : analysis.access_candidates) {
-    published.candidates.push_back(candidate.published);
+  if (publish_candidates) {
+    published.candidates.reserve(analysis.access_candidates.size());
+    for (const ReadAccessCandidate& candidate : analysis.access_candidates) {
+      published.candidates.push_back(candidate.published);
+    }
   }
   return published;
 }
@@ -729,7 +732,9 @@ PhysicalNodePayload BuildNonjoinedAccessLeaf(const NonjoinedCoreAccessAnalysis& 
       .subquery = analysis.source.subquery,
       .root_page = analysis.source.root_page,
       .direction = analysis.direction,
-      .virtual_table = selected.virtual_table,
+      .virtual_table = selected.virtual_table.has_value()
+                           ? std::optional<PhysicalVirtualTablePlan>{*selected.virtual_table}
+                           : std::nullopt,
   };
 }
 
@@ -831,7 +836,9 @@ std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
       .subquery = source.subquery,
       .root_page = source.root_page,
       .direction = selected.direction,
-      .virtual_table = selected.virtual_table,
+      .virtual_table = selected.virtual_table.has_value()
+                           ? std::optional<PhysicalVirtualTablePlan>{*selected.virtual_table}
+                           : std::nullopt,
   };
 }
 

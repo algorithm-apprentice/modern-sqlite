@@ -344,6 +344,22 @@ struct TopNRealThreshold {
   double worst_key = 0.0;
 };
 
+enum class TopNFastThresholdKind : std::uint8_t {
+  None = 0,
+  Int64Asc = 1,
+  Int64Desc = 2,
+  RealAsc = 3,
+  RealDesc = 4,
+};
+
+struct TopNFastThreshold {
+  TopNFastThresholdKind kind = TopNFastThresholdKind::None;
+  bool multi_key = false;
+  const bool* statement_failed = nullptr;
+  std::int64_t int_key = 0;
+  double real_key = 0.0;
+};
+
 class BoundedTopN final {
  public:
   BoundedTopN(const BoundedTopN&) = delete;
@@ -363,6 +379,33 @@ class BoundedTopN final {
   [[nodiscard]] Result<TopNCheckResult> CheckCandidateValues(std::span<const SqlValue> key);
   [[nodiscard]] std::optional<TopNInt64Threshold> TryGetInt64RejectThreshold() const noexcept;
   [[nodiscard]] std::optional<TopNRealThreshold> TryGetRealRejectThreshold() const noexcept;
+  [[nodiscard]] bool TryFastRejectFirstKey(const SqlValue& key0) const noexcept {
+    if (fast_threshold_ == nullptr) {
+      return false;
+    }
+    const TopNFastThreshold& t = *fast_threshold_;
+    if (t.statement_failed != nullptr && *t.statement_failed) [[unlikely]] {
+      return false;
+    }
+    if (t.kind == TopNFastThresholdKind::RealDesc) {
+      if (const auto rv = key0.real_value(); rv.has_value()) [[likely]] {
+        return *rv < t.real_key || (!t.multi_key && *rv == t.real_key);
+      }
+    } else if (t.kind == TopNFastThresholdKind::RealAsc) {
+      if (const auto rv = key0.real_value(); rv.has_value()) [[likely]] {
+        return *rv > t.real_key || (!t.multi_key && *rv == t.real_key);
+      }
+    } else if (t.kind == TopNFastThresholdKind::Int64Desc) {
+      if (const auto iv = key0.integer_value(); iv.has_value()) [[likely]] {
+        return *iv < t.int_key || (!t.multi_key && *iv == t.int_key);
+      }
+    } else if (t.kind == TopNFastThresholdKind::Int64Asc) {
+      if (const auto iv = key0.integer_value(); iv.has_value()) [[likely]] {
+        return *iv > t.int_key || (!t.multi_key && *iv == t.int_key);
+      }
+    }
+    return false;
+  }
   [[nodiscard]] Status Insert(ByteBuffer record);
   // Borrows input only until return; queue records own their bytes.
   [[nodiscard]] Status InsertEncoded(ByteView record);
@@ -388,6 +431,7 @@ class BoundedTopN final {
                                                   StatementTemporaryStorage& storage);
 
   mutable std::unique_ptr<Impl> impl_;
+  mutable const TopNFastThreshold* fast_threshold_ = nullptr;
 };
 
 // Borrows the VFS and pager. Both must outlive the factory, statement storage,

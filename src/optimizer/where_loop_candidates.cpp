@@ -540,9 +540,17 @@ bool WhereLoopBuilder::TryShortcut() {
           plan_.loops.push_back(ReadAccessCandidate{
               .published = AccessPathCandidate{.kind = PhysicalAccessKind::RowIdLookup,
                                                .cost = RowIdCost(source.estimated_rows, true)},
-              .payload = RowIdCandidatePlan{.key = match.constraint.key,
-                                            .selected_term = match.term,
-                                            .constraint = terms_[match.term]},
+              .payload =
+                  RowIdCandidatePlan{
+                      .key = match.constraint.key,
+                      .selected_term = match.term,
+                      .constraint =
+                          PhysicalAccessPredicate{
+                              .predicate = terms_[match.term].predicate,
+                              .conjunct_position = terms_[match.term].conjunct_position,
+                              .origin = terms_[match.term].origin,
+                          },
+                  },
               .single_row_shortcut = true,
               .transitive = match.transitive,
           });
@@ -921,7 +929,12 @@ bool WhereLoopBuilder::AddRowIdTerms(std::size_t position, const SourceInfo& sou
                   RowIdCandidatePlan{
                       .key = BoundExpressionId{0},
                       .selected_term = match.term,
-                      .constraint = terms_[match.term],
+                      .constraint =
+                          PhysicalAccessPredicate{
+                              .predicate = terms_[match.term].predicate,
+                              .conjunct_position = terms_[match.term].conjunct_position,
+                              .origin = terms_[match.term].origin,
+                          },
                       .in_source = match.constraint.in_source,
                   },
               .source_position = position,
@@ -953,9 +966,17 @@ bool WhereLoopBuilder::AddRowIdTerms(std::size_t position, const SourceInfo& sou
         ReadAccessCandidate loop{
             .published = AccessPathCandidate{.kind = PhysicalAccessKind::RowIdLookup,
                                              .cost = RowIdCost(source.estimated_rows)},
-            .payload = RowIdCandidatePlan{.key = match.constraint.key,
-                                          .selected_term = match.term,
-                                          .constraint = terms_[match.term]},
+            .payload =
+                RowIdCandidatePlan{
+                    .key = match.constraint.key,
+                    .selected_term = match.term,
+                    .constraint =
+                        PhysicalAccessPredicate{
+                            .predicate = terms_[match.term].predicate,
+                            .conjunct_position = terms_[match.term].conjunct_position,
+                            .origin = terms_[match.term].origin,
+                        },
+                },
             .source_position = position,
             .prerequisites = prerequisites | match.prerequisites,
             .sort_index = order_candidates_ ? 1U : 0U,
@@ -1392,12 +1413,12 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
         error_ = std::move(probed.error());
         return false;
       }
-      const auto est_rows = probed->plan.estimated_rows > 0
-                                ? static_cast<std::uint64_t>(probed->plan.estimated_rows)
+      const auto est_rows = probed->plan->estimated_rows > 0
+                                ? static_cast<std::uint64_t>(probed->plan->estimated_rows)
                                 : 1ULL;
-      const LogEst run_cost = probed->plan.estimated_cost > 0.0
+      const LogEst run_cost = probed->plan->estimated_cost > 0.0
                                   ? ToLogEst(static_cast<std::uint64_t>(
-                                        std::min<double>(probed->plan.estimated_cost, 1e15)))
+                                        std::min<double>(probed->plan->estimated_cost, 1e15)))
                                   : LogEst{0};
       ReadAccessCandidate vcand{
           .published =

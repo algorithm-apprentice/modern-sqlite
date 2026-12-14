@@ -33,7 +33,9 @@ class PageFrame final {
     std::uint64_t prefix_word = 0;
     std::array<std::int64_t, 15> pivots{};
     std::uint16_t cell_count = 0;
-    std::uint8_t state = 0;  // 0 = empty, 1 = warmed, 2 = int64, 3 = ineligible, 4 = text
+    // 0 = empty, 1 = warmed, 2 = int64, 3 = ineligible, 4 = text,
+    // 5 = table leaf bounds (pivots[0..1], prefix_len=dense), 6 = table interior pivots[0..14].
+    std::uint8_t state = 0;
     std::uint8_t prefix_len = 0;
 
     void Clear() noexcept {
@@ -52,7 +54,7 @@ class PageFrame final {
   ~PageFrame() = default;
 
   [[nodiscard]] PageNumber page_number() const noexcept { return page_number_; }
-  [[nodiscard]] ByteView bytes() const noexcept { return bytes_.view(); }
+  [[nodiscard]] ByteView bytes() const noexcept { return cached_view_; }
   [[nodiscard]] bool dirty() const noexcept { return dirty_; }
   [[nodiscard]] const HeaderHint& header_hint() const noexcept { return header_hint_; }
   void SetHeaderHint(HeaderHint hint) const noexcept { header_hint_ = hint; }
@@ -68,10 +70,16 @@ class PageFrame final {
   friend class Pager;
 
   PageFrame(PageNumber page_number, ByteBuffer bytes) noexcept
-      : page_number_(page_number), bytes_(std::move(bytes)) {}
+      : page_number_(page_number), bytes_(std::move(bytes)), cached_view_(bytes_.view()) {}
+
+  void SetBytes(ByteBuffer bytes) noexcept {
+    bytes_ = std::move(bytes);
+    cached_view_ = bytes_.view();
+  }
 
   PageNumber page_number_;
   ByteBuffer bytes_;
+  ByteView cached_view_{};
   bool dirty_ = false;
   mutable HeaderHint header_hint_{};
   mutable IndexPivotHint index_pivot_hint_{};
@@ -181,27 +189,13 @@ class PageCache final {
   [[nodiscard]] std::optional<Pin> TryLookupExclusiveFast(PageNumber page_number) noexcept;
   [[nodiscard]] const PageFrame* TryPeekCachedFrameFast(PageNumber page_number) const noexcept {
     const std::uint32_t pg = page_number.value();
-    if (pg == 0U) {
-      return nullptr;
+    if (pg != 0U && pg < direct_pages_.size()) [[likely]] {
+      const Entry* const entry = direct_pages_[pg];
+      return (entry != nullptr && !entry->exclusively_pinned) ? &entry->frame : nullptr;
     }
-    Entry* entry = nullptr;
-    if (pg < direct_pages_.size()) {
-      entry = direct_pages_[pg];
-    } else {
-      const std::size_t bucket_count = buckets_.size();
-      if (bucket_count == 0U) {
-        return nullptr;
-      }
-      entry = buckets_[static_cast<std::size_t>(pg) & (bucket_count - 1U)];
-      while (entry != nullptr && entry->frame.page_number_ != page_number) {
-        entry = entry->hash_next;
-      }
-    }
-    if (entry == nullptr || entry->exclusively_pinned) {
-      return nullptr;
-    }
-    return &entry->frame;
+    return TryPeekCachedFrameSlow(page_number);
   }
+  [[nodiscard]] const PageFrame* TryPeekCachedFrameSlow(PageNumber page_number) const noexcept;
   struct UnpinnedDirtyBorrowOptions {
     bool preserve_header_hint = false;
     bool require_needs_sync = false;

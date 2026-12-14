@@ -115,6 +115,7 @@ class PreparedReadCache final {
       entry.Reset();
     }
     set_next_way_.fill(0U);
+    admission_ring_.fill(0U);
     size_ = 0U;
   }
 
@@ -203,6 +204,12 @@ class PreparedReadCache final {
       return kNoSlot;
     }
     const std::uint64_t hash = HashSql(key.source_sql);
+    const std::uint64_t adm_tag = hash != 0U ? hash : 1U;
+    const std::size_t adm_idx = static_cast<std::size_t>(hash) & (kAdmissionSlots - 1U);
+    if (admission_ring_[adm_idx] != adm_tag) {
+      admission_ring_[adm_idx] = adm_tag;
+      return kNoSlot;
+    }
     const std::size_t set_idx = static_cast<std::size_t>(hash) & (kSetCount - 1U);
     const std::size_t base = set_idx * kWays;
     std::size_t chosen_way = set_next_way_[set_idx];
@@ -268,6 +275,7 @@ class PreparedReadCache final {
  private:
   static constexpr std::size_t kWays = 2U;
   static constexpr std::size_t kSetCount = kCapacity / kWays;
+  static constexpr std::size_t kAdmissionSlots = 128U;
 
   struct Entry {
     std::uint64_t hash = 0U;
@@ -309,6 +317,7 @@ class PreparedReadCache final {
 
   std::array<Entry, kCapacity> entries_{};
   std::array<std::uint8_t, kSetCount> set_next_way_{};
+  std::array<std::uint64_t, kAdmissionSlots> admission_ring_{};
   std::size_t size_ = 0U;
 };
 

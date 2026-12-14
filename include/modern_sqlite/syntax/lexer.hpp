@@ -197,6 +197,7 @@ class Lexer final {
   explicit constexpr Lexer(Utf8View source) noexcept : source_(source) {}
 
   [[nodiscard]] Token Next() noexcept;
+  [[nodiscard]] Token NextSignificant() noexcept;
 
   [[nodiscard]] constexpr ByteOffset position() const noexcept { return position_; }
   [[nodiscard]] constexpr bool finished() const noexcept { return ByteAt(position_.value()) == 0U; }

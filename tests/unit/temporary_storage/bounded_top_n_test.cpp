@@ -385,7 +385,7 @@ TEST(BoundedTopN, KeepsZeroBoundRootAndFileLazyInBothModes) {
 TEST(BoundedTopN, ReservesQueueSuffixFieldsForPositiveBounds) {
   {
     TopNEnvironment accepted;
-    BoundedTopN top_n =
+    const BoundedTopN top_n =
         TakeValue(accepted.storage().CreateTopN(WideDescriptor(kMaximumRecordFieldCount - 2U), 1));
     EXPECT_TRUE(top_n.valid());
   }
@@ -399,7 +399,7 @@ TEST(BoundedTopN, ReservesQueueSuffixFieldsForPositiveBounds) {
   }
   {
     TopNEnvironment zero;
-    BoundedTopN top_n =
+    const BoundedTopN top_n =
         TakeValue(zero.storage().CreateTopN(WideDescriptor(kMaximumRecordFieldCount - 1U), 0));
     EXPECT_TRUE(top_n.valid());
     EXPECT_EQ(0U, zero.storage().relation_cache_allocated_pages());
@@ -637,7 +637,7 @@ TEST(BoundedTopNApi, KeepsBorrowedStatementStateStableAcrossStorageMove) {
   test::WritePagerFixedVfs vfs;
   std::unique_ptr<BtreeDatabase> pager_database =
       TakeValue(BtreeDatabase::Open(vfs, test::kWritePagerInputPath));
-  Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+  const Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
@@ -880,6 +880,26 @@ TEST(BoundedTopN, PostEvictionInsertFailurePoisonsTheSharedArena) {
   ASSERT_FALSE(sibling_result.has_value());
   EXPECT_EQ(ErrorCode::Misuse, sibling_result.error().code());
   EXPECT_FALSE(sibling.valid());
+
+  // Also verify inline TryFastRejectFirstKey declines rejection once statement storage is poisoned.
+  FileTopNEnvironment poison_env{ByteCount{4096}};
+  RecordSorterDescriptor heap_desc = Descriptor();
+  heap_desc.prefer_in_memory_heap = true;
+  BoundedTopN heap_sibling = TakeValue(poison_env.storage().CreateTopN(heap_desc, 1));
+  EXPECT_EQ(
+      TopNCheckResult::Accepted,
+      TakeValue(heap_sibling.CheckCandidateValues(std::array<SqlValue, 1>{SqlValue::Integer(5)})));
+  RequireStatus(heap_sibling.Insert(Row(5, 1)));
+  EXPECT_TRUE(heap_sibling.TryFastRejectFirstKey(SqlValue::Integer(10)));
+
+  BoundedTopN failing = TakeValue(poison_env.storage().CreateTopN(Descriptor(), 1));
+  poison_env.vfs().FailPathlessWriteAfter(0U, ErrorCode::Io);
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(failing.CheckCandidate(Key(2))));
+  const Status poisoned = failing.Insert(
+      BlobRow(BlobRowSpec{.key = 2, .payload_size = 5000U, .fill = std::byte{0x33}}));
+  ASSERT_FALSE(poisoned.has_value());
+  EXPECT_TRUE(poison_env.storage().failed());
+  EXPECT_FALSE(heap_sibling.TryFastRejectFirstKey(SqlValue::Integer(10)));
 }
 
 TEST(BoundedTopN, MultiColumnNumericFastPathRealIntTiesNullsAndInPlaceReuse) {
@@ -939,6 +959,62 @@ TEST(BoundedTopN, MultiColumnNumericFastPathRealIntTiesNullsAndInPlaceReuse) {
     const bool has_next = TakeValue(top_n.Next());
     EXPECT_EQ(idx + 1U < expected_tags.size(), has_next);
   }
+}
+
+TEST(BoundedTopN, InlineFastRejectThresholdTracksHeapStateMovesResetAndClose) {
+  TopNEnvironment environment;
+  RecordSorterDescriptor desc;
+  desc.field_count = 2;
+  desc.key_field_count = 1;
+  desc.prefer_in_memory_heap = true;
+  desc.key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                                       IndexNullPlacement::Last}};
+  BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(desc, 2));
+
+  // Not yet full -> never fast-rejects.
+  EXPECT_FALSE(top_n.TryFastRejectFirstKey(SqlValue::Real(-1000.0)));
+  EXPECT_EQ(TopNCheckResult::Accepted,
+            TakeValue(top_n.CheckCandidateValues(std::array<SqlValue, 1>{SqlValue::Real(10.5)})));
+  RequireStatus(
+      top_n.Insert(Encode(std::array<SqlValue, 2>{SqlValue::Real(10.5), SqlValue::Integer(1)})));
+  EXPECT_FALSE(top_n.TryFastRejectFirstKey(SqlValue::Real(1.0)));
+
+  EXPECT_EQ(TopNCheckResult::Accepted,
+            TakeValue(top_n.CheckCandidateValues(std::array<SqlValue, 1>{SqlValue::Real(20.5)})));
+  RequireStatus(
+      top_n.Insert(Encode(std::array<SqlValue, 2>{SqlValue::Real(20.5), SqlValue::Integer(2)})));
+
+  // Full heap (worst = 10.5 DESC, single-key): <= 10.5 rejects; > 10.5, Integer, NaN, NULL do not.
+  EXPECT_TRUE(top_n.TryFastRejectFirstKey(SqlValue::Real(10.0)));
+  EXPECT_TRUE(top_n.TryFastRejectFirstKey(SqlValue::Real(10.5)));
+  EXPECT_FALSE(top_n.TryFastRejectFirstKey(SqlValue::Real(10.6)));
+  EXPECT_FALSE(top_n.TryFastRejectFirstKey(SqlValue::Integer(5)));
+  EXPECT_FALSE(
+      top_n.TryFastRejectFirstKey(SqlValue::Real(std::numeric_limits<double>::quiet_NaN())));
+  EXPECT_FALSE(top_n.TryFastRejectFirstKey(SqlValue{}));
+
+  // Move keeps threshold pointer valid on target and cleared on moved-from object.
+  BoundedTopN moved{std::move(top_n)};
+  // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+  EXPECT_FALSE(top_n.TryFastRejectFirstKey(SqlValue::Real(1.0)));
+  EXPECT_TRUE(moved.TryFastRejectFirstKey(SqlValue::Real(10.0)));
+
+  // CandidatePending clears threshold until Insert completes.
+  EXPECT_EQ(TopNCheckResult::Accepted,
+            TakeValue(moved.CheckCandidateValues(std::array<SqlValue, 1>{SqlValue::Real(30.5)})));
+  EXPECT_FALSE(moved.TryFastRejectFirstKey(SqlValue::Real(1.0)));
+  RequireStatus(
+      moved.Insert(Encode(std::array<SqlValue, 2>{SqlValue::Real(30.5), SqlValue::Integer(3)})));
+  EXPECT_TRUE(moved.TryFastRejectFirstKey(SqlValue::Real(20.5)));
+  EXPECT_FALSE(moved.TryFastRejectFirstKey(SqlValue::Real(21.0)));
+
+  // Rewind, Reset, and Close all clear fast threshold cleanly.
+  RequireStatus(moved.Rewind());
+  EXPECT_FALSE(moved.TryFastRejectFirstKey(SqlValue::Real(1.0)));
+  RequireStatus(moved.Reset());
+  EXPECT_FALSE(moved.TryFastRejectFirstKey(SqlValue::Real(1.0)));
+  moved.Close();
+  EXPECT_FALSE(moved.TryFastRejectFirstKey(SqlValue::Real(1.0)));
 }
 
 }  // namespace

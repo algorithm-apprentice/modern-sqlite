@@ -1203,6 +1203,18 @@ struct Vm::Impl {
 
   [[nodiscard]] vm_detail::RuntimeWriteCursor& WriteCursor(WriteCursorId cursor_id) noexcept;
   void InitPeekSingleRowEligibility();
+  void DeactivatePeekSingleRowCursor(vm_detail::RuntimeCursor& rt) noexcept {
+    if (rt.peek_single_row_active) {
+      rt.peek_single_row_active = false;
+      rt.peek_single_row_rowid.reset();
+      if (peek_single_row_active_count_ > 0U) {
+        --peek_single_row_active_count_;
+      }
+    }
+  }
+  [[nodiscard]] Result<bool> TryOpenPeekSingleRowCursor(CursorId cursor_id);
+  [[nodiscard]] bool TryPeekSingleRowLookup(CursorId cursor_id, std::int64_t key_int,
+                                            bool& found_out);
   [[nodiscard]] Result<TableBtreeWriter*> RequireTableWriter(WriteCursorId cursor_id);
   [[nodiscard]] Result<IndexBtreeWriter*> RequireIndexWriter(WriteCursorId cursor_id);
   [[nodiscard]] Status MaterializePeekSingleRowCursor(CursorId cursor_id,
@@ -1285,8 +1297,9 @@ struct Vm::Impl {
   [[nodiscard]] Result<std::uint8_t> ExecFastProbeRelationMembership(const vm_detail::FastOp& op);
   [[nodiscard]] Result<bool> ExecFastOpenRead(const vm_detail::FastOp& op);
   [[nodiscard]] Result<bool> ExecFastNullRow(const vm_detail::FastOp& op);
-  [[nodiscard]] Result<std::uint8_t> ExecFastCheckIndexRange1(const vm_detail::FastOp& op,
-                                                              bool allow_format4_ints);
+  [[nodiscard]] std::uint8_t ExecFastCheckIndexRange1(const vm_detail::FastOp& op,
+                                                      bool allow_format4_ints) noexcept;
+  [[nodiscard]] bool TryPopulateFastRowForReadField(vm_detail::RuntimeCursor& rt) noexcept;
   [[nodiscard]] std::uint8_t ExecFastSeekIndex1(const vm_detail::FastOp& op, bool any_peek_used);
   [[nodiscard]] Status ExecFastReadHashJoinField(const vm_detail::FastOp& op);
   [[nodiscard]] Result<bool> ExecFastReadSorterField(const vm_detail::FastOp& op,
@@ -1332,6 +1345,7 @@ struct Vm::Impl {
   std::vector<vm_detail::ResolvedHashJoinConfig> hash_join_configs_;
   std::vector<std::optional<vm_detail::RuntimeHashJoin>> hash_joins_;
   bool deferred_sum_overflow_ = false;
+  std::uint32_t peek_single_row_active_count_ = 0U;
   struct WindowRelationSubtypeState {
     bool track = false;
     std::uint32_t field_count = 0U;

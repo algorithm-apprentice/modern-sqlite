@@ -2225,7 +2225,8 @@ void Vm::Impl::BuildFastOps() {
       FastOp& fop = fast_ops_.ops[fpc];
       if (fop.op == FastOpCode::ReadField) {
         if ((fop.flags & kFastOpFlagReadFieldRecord) != 0U && can_borrow_reg(fop.c, fpc) &&
-            (fop.a >= cursor_peek_eligible.size() || cursor_peek_eligible[fop.a] == 0U)) {
+            (fop.a >= cursor_peek_eligible.size() || cursor_peek_eligible[fop.a] == 0U) &&
+            (fop.a >= cursors_.size() || !cursors_[fop.a].peek_single_row_eligible)) {
           fop.flags |= kFastOpFlagReadFieldBorrow;
           fast_reg[fop.c].is_ephemeral = 1U;
         }

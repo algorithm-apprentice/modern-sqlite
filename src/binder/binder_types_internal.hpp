@@ -784,7 +784,8 @@ struct BoundSelect::Impl final {
   SyntaxTree syntax;
   CatalogSnapshotPtr catalog;
   std::uint64_t registration_generation = 0;
-  std::array<char, 256> inline_source_strings_{};
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  std::array<char, 256> inline_source_strings_;
   std::size_t inline_source_strings_used_ = 0U;
   std::forward_list<std::string> owned_source_strings;
   std::vector<BoundSourceColumn> source_columns;

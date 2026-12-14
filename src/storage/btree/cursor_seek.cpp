@@ -281,6 +281,63 @@ bool CursorCore::TryPeekTableEqualLocalFast(std::int64_t target,
   }
 }
 
+namespace {
+
+[[nodiscard]] inline bool TrySearchIndexInt64WithPivots(const PageFrame& frame,
+                                                        const BtreePageView& page,
+                                                        BtreePageGeometry geom,
+                                                        const IndexInt64ProbeOptions& probe,
+                                                        BtreePageSearchResult& out) noexcept {
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+  const auto n = static_cast<std::uint32_t>(page.cell_count());
+  if (n >= 16U && probe.prefix_bias != 0) [[likely]] {
+    const std::uint64_t pkey = BtreePageView::HeaderHintKey(page.page_number(), geom) ^
+                               (probe.descending ? 0x2000000000000001ULL : 0x2000000000000000ULL);
+    PageFrame::IndexPivotHint& hint = frame.index_pivot_hint();
+    if (hint.state != 2U || hint.key != pkey || hint.cell_count != n) {
+      if (hint.state != 3U || hint.key != pkey || hint.cell_count != n) {
+        if (page.TryBuildIndexInt64Pivots(probe.allow_const_ints, probe.descending, hint.pivots)) {
+          hint.key = pkey;
+          hint.cell_count = static_cast<std::uint16_t>(n);
+          hint.state = 2U;
+        } else {
+          hint.key = pkey;
+          hint.cell_count = static_cast<std::uint16_t>(n);
+          hint.state = 3U;
+        }
+      }
+    }
+    if (hint.state == 2U) [[likely]] {
+      const bool desc = probe.descending;
+      const bool upper = probe.prefix_bias < 0;
+      const std::int64_t target = probe.target;
+      std::uint32_t k = 1U;
+      if (upper) {
+        for (int step = 0; step < 4; ++step) {
+          const std::int64_t p = hint.pivots[k - 1U];
+          k = (k << 1U) + static_cast<std::uint32_t>(desc ? (p >= target) : (p <= target));
+        }
+      } else {
+        for (int step = 0; step < 4; ++step) {
+          const std::int64_t p = hint.pivots[k - 1U];
+          k = (k << 1U) + static_cast<std::uint32_t>(desc ? (p > target) : (p < target));
+        }
+      }
+      const std::uint32_t j = k - 16U;
+      const std::uint32_t lo = j == 0U ? 0U : (((j * n) >> 4U) + 1U);
+      const std::uint32_t hi = j == 15U ? n : (((j + 1U) * n) >> 4U);
+      return page.TrySearchIndexInt64Range(probe, lo, hi, out);
+    }
+  }
+#else
+  (void)frame;
+  (void)geom;
+#endif
+  return page.TrySearchIndexInt64(probe, out);
+}
+
+}  // namespace
+
 bool CursorCore::TrySeekIndexInt64GeLocalFast(std::int64_t target,
                                               BtreeSeekLocalResult& out) noexcept {
   if (table_ || empty_database_ || resume_seek_from_depth_ || resume_descend_child_ ||
@@ -310,7 +367,8 @@ bool CursorCore::TrySeekIndexInt64GeLocalFast(std::int64_t target,
   std::size_t depth = 0U;
   while (true) {
     BtreePageSearchResult found_pos{};
-    if (!cur_page->TrySearchIndexInt64(probe, found_pos)) {
+    if (!TrySearchIndexInt64WithPivots(FrameAt(depth).pin.frame(), *cur_page, geom, probe,
+                                       found_pos)) {
       if (depth > 0U) {
         for (std::size_t fi = depth + 1U; fi < frame_count_; ++fi) {
           frames_[fi].reset();
@@ -417,7 +475,8 @@ bool CursorCore::TrySeekIndexInt64LeLocalFast(std::int64_t target,
   std::size_t depth = 0U;
   while (true) {
     BtreePageSearchResult found_pos{};
-    if (!cur_page->TrySearchIndexInt64(probe, found_pos)) {
+    if (!TrySearchIndexInt64WithPivots(FrameAt(depth).pin.frame(), *cur_page, geom, probe,
+                                       found_pos)) {
       if (depth > 0U) {
         for (std::size_t fi = depth + 1U; fi < frame_count_; ++fi) {
           frames_[fi].reset();

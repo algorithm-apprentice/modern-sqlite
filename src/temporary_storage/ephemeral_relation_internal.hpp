@@ -139,11 +139,9 @@ enum class BuiltinHashCollation : std::uint8_t {
 }
 
 [[nodiscard]] inline std::uint64_t Mix64(std::uint64_t x) noexcept {
-  x ^= x >> 30U;
+  x ^= x >> 32U;
   x *= 0xbf58476d1ce4e5b9ULL;
-  x ^= x >> 27U;
-  x *= 0x94d049bb133111ebULL;
-  x ^= x >> 31U;
+  x ^= x >> 32U;
   return x;
 }
 
@@ -151,13 +149,43 @@ inline void HashCombine(std::uint64_t& seed, std::uint64_t value) noexcept {
   seed = Mix64(seed ^ (value + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U)));
 }
 
-inline void HashBytes(std::uint64_t& seed, std::span<const std::byte> bytes) noexcept {
-  std::uint64_t h = 14695981039346656037ULL;
-  for (const std::byte b : bytes) {
-    h ^= static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(b));
-    h *= 1099511628211ULL;
+inline void HashRawBytes(std::uint64_t& seed, const void* raw_data, std::size_t len) noexcept {
+  const auto* data = static_cast<const unsigned char*>(raw_data);
+  std::uint64_t h =
+      0x517cc1b727220a95ULL ^ (static_cast<std::uint64_t>(len) * 0x9e3779b185ebca87ULL);
+  while (len >= 8U) {
+    std::uint64_t w = 0U;
+    std::memcpy(&w, data, 8U);
+    h = (h ^ w) * 0x9e3779b185ebca87ULL;
+    h ^= h >> 32U;
+    data += 8U;
+    len -= 8U;
+  }
+  if (len != 0U) {
+    std::uint64_t tail = 0U;
+    if ((len & 4U) != 0U) {
+      std::uint32_t w4 = 0U;
+      std::memcpy(&w4, data, 4U);
+      tail = w4;
+      data += 4U;
+    }
+    if ((len & 2U) != 0U) {
+      std::uint16_t w2 = 0U;
+      std::memcpy(&w2, data, 2U);
+      tail = (tail << 16U) | w2;
+      data += 2U;
+    }
+    if ((len & 1U) != 0U) {
+      tail = (tail << 8U) | static_cast<std::uint64_t>(*data);
+    }
+    h = (h ^ tail) * 0x9e3779b185ebca87ULL;
+    h ^= h >> 32U;
   }
   HashCombine(seed, h);
+}
+
+inline void HashBytes(std::uint64_t& seed, std::span<const std::byte> bytes) noexcept {
+  HashRawBytes(seed, bytes.data(), bytes.size());
 }
 
 inline void HashText(std::uint64_t& seed, std::string_view text,
@@ -167,21 +195,39 @@ inline void HashText(std::uint64_t& seed, std::string_view text,
       text.remove_suffix(1U);
     }
   }
-  std::uint64_t h = 14695981039346656037ULL;
-  if (collation == BuiltinHashCollation::NoCase) {
-    for (const char ch : text) {
-      auto c = static_cast<unsigned char>(ch);
-      if (c >= 'A' && c <= 'Z') {
-        c = static_cast<unsigned char>(c + 32U);
+  if (collation != BuiltinHashCollation::NoCase) [[likely]] {
+    HashRawBytes(seed, text.data(), text.size());
+    return;
+  }
+  std::uint64_t h =
+      0x517cc1b727220a95ULL ^ (static_cast<std::uint64_t>(text.size()) * 0x9e3779b185ebca87ULL);
+  const auto* data = reinterpret_cast<const unsigned char*>(text.data());
+  std::size_t len = text.size();
+  while (len >= 8U) {
+    std::uint64_t w = 0U;
+    for (std::size_t i = 0U; i < 8U; ++i) {
+      unsigned char c = data[i];
+      if (static_cast<unsigned char>(c - 'A') <= 25U) {
+        c = static_cast<unsigned char>(c | 0x20U);
       }
-      h ^= static_cast<std::uint64_t>(c);
-      h *= 1099511628211ULL;
+      w |= static_cast<std::uint64_t>(c) << (i * 8U);
     }
-  } else {
-    for (const char ch : text) {
-      h ^= static_cast<std::uint64_t>(static_cast<unsigned char>(ch));
-      h *= 1099511628211ULL;
+    h = (h ^ w) * 0x9e3779b185ebca87ULL;
+    h ^= h >> 32U;
+    data += 8U;
+    len -= 8U;
+  }
+  if (len != 0U) {
+    std::uint64_t tail = 0U;
+    for (std::size_t i = 0U; i < len; ++i) {
+      unsigned char c = data[i];
+      if (static_cast<unsigned char>(c - 'A') <= 25U) {
+        c = static_cast<unsigned char>(c | 0x20U);
+      }
+      tail = (tail << 8U) | static_cast<std::uint64_t>(c);
     }
+    h = (h ^ tail) * 0x9e3779b185ebca87ULL;
+    h ^= h >> 32U;
   }
   HashCombine(seed, h);
 }

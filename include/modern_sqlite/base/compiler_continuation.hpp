@@ -89,18 +89,31 @@ template <typename T, std::size_t InlineCap>
 }
 
 template <typename T, std::size_t InlineCap>
+struct SmallBufferInlineHolder {
+  std::array<T, InlineCap> data = MakeSmallBufferInlineArray<T, InlineCap>();
+};
+
+template <typename T, std::size_t InlineCap>
+  requires std::is_trivially_default_constructible_v<T>
+struct SmallBufferInlineHolder<T, InlineCap> {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init,modernize-use-equals-default)
+  SmallBufferInlineHolder() noexcept {}
+  std::array<T, InlineCap> data;  // NOLINT(cppcoreguidelines-pro-type-member-init)
+};
+
+template <typename T, std::size_t InlineCap>
 class SmallBuffer final {
   static_assert(InlineCap >= 1U);
   static_assert(std::is_trivially_copyable_v<T>);
 
  public:
-  SmallBuffer() = default;
+  SmallBuffer() noexcept = default;
   SmallBuffer(const SmallBuffer& other) : size_(other.size_), using_heap_(other.using_heap_) {
     if (using_heap_) {
       heap_ = other.heap_;
     } else {
       for (std::size_t index = 0; index < size_; ++index) {
-        inline_[index] = other.inline_[index];
+        inline_.data[index] = other.inline_.data[index];
       }
     }
   }
@@ -113,7 +126,7 @@ class SmallBuffer final {
         heap_.clear();
         using_heap_ = false;
         for (std::size_t index = 0; index < other.size_; ++index) {
-          inline_[index] = other.inline_[index];
+          inline_.data[index] = other.inline_.data[index];
         }
       }
       size_ = other.size_;
@@ -127,7 +140,7 @@ class SmallBuffer final {
       heap_ = std::move(other.heap_);
     } else {
       for (std::size_t index = 0; index < size_; ++index) {
-        inline_[index] = other.inline_[index];
+        inline_.data[index] = other.inline_.data[index];
       }
     }
   }
@@ -141,7 +154,7 @@ class SmallBuffer final {
       } else {
         heap_.clear();
         for (std::size_t index = 0; index < size_; ++index) {
-          inline_[index] = other.inline_[index];
+          inline_.data[index] = other.inline_.data[index];
         }
       }
     }
@@ -155,9 +168,9 @@ class SmallBuffer final {
     return using_heap_ ? heap_.capacity() : InlineCap;
   }
   [[nodiscard]] std::size_t max_size() const noexcept { return heap_.max_size(); }
-  [[nodiscard]] T* data() noexcept { return using_heap_ ? heap_.data() : inline_.data(); }
+  [[nodiscard]] T* data() noexcept { return using_heap_ ? heap_.data() : inline_.data.data(); }
   [[nodiscard]] const T* data() const noexcept {
-    return using_heap_ ? heap_.data() : inline_.data();
+    return using_heap_ ? heap_.data() : inline_.data.data();
   }
   [[nodiscard]] T& operator[](std::size_t index) noexcept {
     assert(index < size_);
@@ -185,8 +198,8 @@ class SmallBuffer final {
     }
     if (!using_heap_) {
       heap_.reserve(new_capacity);
-      heap_.insert(heap_.end(), inline_.begin(),
-                   inline_.begin() + static_cast<std::ptrdiff_t>(size_));
+      heap_.insert(heap_.end(), inline_.data.begin(),
+                   inline_.data.begin() + static_cast<std::ptrdiff_t>(size_));
       using_heap_ = true;
     } else {
       heap_.reserve(new_capacity);
@@ -197,15 +210,15 @@ class SmallBuffer final {
     const T fill = MakeSmallBufferDefault<T>();
     if (!using_heap_ && new_size <= InlineCap) {
       for (std::size_t index = size_; index < new_size; ++index) {
-        inline_[index] = fill;
+        inline_.data[index] = fill;
       }
       size_ = new_size;
       return;
     }
     if (!using_heap_) {
       heap_.reserve(new_size);
-      heap_.insert(heap_.end(), inline_.begin(),
-                   inline_.begin() + static_cast<std::ptrdiff_t>(size_));
+      heap_.insert(heap_.end(), inline_.data.begin(),
+                   inline_.data.begin() + static_cast<std::ptrdiff_t>(size_));
       heap_.resize(new_size, fill);
       using_heap_ = true;
     } else {
@@ -217,7 +230,7 @@ class SmallBuffer final {
   void assign(std::size_t new_size, const T& value) {
     if (!using_heap_ && new_size <= InlineCap) {
       for (std::size_t index = 0; index < new_size; ++index) {
-        inline_[index] = value;
+        inline_.data[index] = value;
       }
       size_ = new_size;
       return;
@@ -233,7 +246,7 @@ class SmallBuffer final {
     if (!using_heap_ && count <= InlineCap) {
       std::size_t index = 0U;
       for (const T& item : range) {
-        inline_[index++] = item;
+        inline_.data[index++] = item;
       }
       size_ = count;
       return;
@@ -245,13 +258,13 @@ class SmallBuffer final {
 
   void push_back(const T& value) {
     if (!using_heap_ && size_ < InlineCap) {
-      inline_[size_++] = value;
+      inline_.data[size_++] = value;
       return;
     }
     if (!using_heap_) {
       heap_.reserve(InlineCap * 2U);
-      heap_.insert(heap_.end(), inline_.begin(),
-                   inline_.begin() + static_cast<std::ptrdiff_t>(size_));
+      heap_.insert(heap_.end(), inline_.data.begin(),
+                   inline_.data.begin() + static_cast<std::ptrdiff_t>(size_));
       using_heap_ = true;
     }
     heap_.push_back(value);
@@ -261,13 +274,13 @@ class SmallBuffer final {
   template <typename... Args>
   T& emplace_back(Args&&... args) {
     if (!using_heap_ && size_ < InlineCap) {
-      inline_[size_] = T{std::forward<Args>(args)...};
-      return inline_[size_++];
+      inline_.data[size_] = T{std::forward<Args>(args)...};
+      return inline_.data[size_++];
     }
     if (!using_heap_) {
       heap_.reserve(InlineCap * 2U);
-      heap_.insert(heap_.end(), inline_.begin(),
-                   inline_.begin() + static_cast<std::ptrdiff_t>(size_));
+      heap_.insert(heap_.end(), inline_.data.begin(),
+                   inline_.data.begin() + static_cast<std::ptrdiff_t>(size_));
       using_heap_ = true;
     }
     T& ref = heap_.emplace_back(std::forward<Args>(args)...);
@@ -275,8 +288,16 @@ class SmallBuffer final {
     return ref;
   }
 
+  void pop_back() noexcept {
+    assert(size_ > 0U);
+    if (using_heap_) {
+      heap_.pop_back();
+    }
+    --size_;
+  }
+
  private:
-  std::array<T, InlineCap> inline_ = MakeSmallBufferInlineArray<T, InlineCap>();
+  SmallBufferInlineHolder<T, InlineCap> inline_{};
   std::vector<T> heap_{};
   std::size_t size_ = 0U;
   bool using_heap_ = false;

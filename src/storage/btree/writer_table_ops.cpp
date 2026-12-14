@@ -739,9 +739,18 @@ bool BtreeWriterCore::TryContainsTableRowIdFast(PageNumber root_page, std::int64
     return false;
   }
   const BtreePageGeometry geom = *geometry_;
+  const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
+  const std::uint32_t page_count = pager_->page_count();
+  const std::uint32_t locking_page = geom.locking_page().value();
   PageNumber cur_page = root_page;
   for (std::size_t depth = 0U; depth < kMaximumBtreeDepth; ++depth) {
-    const PageFrame* const peek = pager_->TryPeekCachedFrame(cur_page);
+    const std::uint32_t pg = cur_page.value();
+    if (pg == 0U || pg > page_count || pg == locking_page) {
+      return false;
+    }
+    const PageFrame* const peek = fast_cache != nullptr
+                                      ? fast_cache->TryPeekCachedFrameFast(cur_page)
+                                      : pager_->TryPeekCachedFrame(cur_page);
     if (peek == nullptr) {
       return false;
     }
@@ -760,26 +769,80 @@ bool BtreeWriterCore::TryContainsTableRowIdFast(PageNumber root_page, std::int64
     if (!page_view.is_table()) {
       return false;
     }
-    if (page_view.cell_count() == 0U) {
+    const std::size_t n = page_view.cell_count();
+    if (n == 0U) {
       if (depth == 0U && page_view.is_leaf()) {
         found_out = false;
         return true;
       }
       return false;
     }
-    auto search = page_view.SearchRowid(rowid);
-    if (!search.has_value()) {
-      return false;
-    }
     if (page_view.is_leaf()) {
-      found_out = (search->comparison == 0);
+      BtreePageSearchResult search{};
+      if (!page_view.TrySearchRowid(rowid, search)) {
+        const auto slow = page_view.SearchRowid(rowid);
+        if (!slow.has_value()) {
+          return false;
+        }
+        search = *slow;
+      }
+      found_out = (search.comparison == 0);
       if (found_out && hint_out != nullptr) {
-        *hint_out = TableLeafHint{.leaf_page = cur_page, .cell_index = search->cell_index};
+        *hint_out = TableLeafHint{.leaf_page = cur_page, .cell_index = search.cell_index};
       }
       return true;
     }
+    std::size_t child_slot = 0U;
+    bool searched = false;
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    if (n >= 16U) [[likely]] {
+      const std::uint64_t hkey = BtreePageView::HeaderHintKey(cur_page, geom);
+      PageFrame::IndexPivotHint& hint = peek->index_pivot_hint();
+      if (hint.state != 6U || hint.key != hkey || hint.cell_count != n) {
+        if (hint.state != 3U || hint.key != hkey || hint.cell_count != n) {
+          if (page_view.TryBuildTableInteriorPivots(hint.pivots)) {
+            hint.key = hkey;
+            hint.cell_count = static_cast<std::uint16_t>(n);
+            hint.state = 6U;
+          } else {
+            hint.key = hkey;
+            hint.cell_count = static_cast<std::uint16_t>(n);
+            hint.state = 3U;
+          }
+        }
+      }
+      if (hint.state == 6U) [[likely]] {
+        const auto& piv = hint.pivots;
+        std::size_t j = 0U;
+        j += (piv[j + 7U] < rowid) ? 8U : 0U;
+        j += (piv[j + 3U] < rowid) ? 4U : 0U;
+        j += (piv[j + 1U] < rowid) ? 2U : 0U;
+        j += (piv[j] < rowid) ? 1U : 0U;
+        if (j < 15U && piv[j] == rowid) {
+          child_slot = ((j + 1U) * n) / 16U;
+          searched = true;
+        } else {
+          const std::size_t lo = (j == 0U) ? 0U : (((j * n) / 16U) + 1U);
+          const std::size_t hi = (j == 15U) ? n : (((j + 1U) * n) / 16U);
+          searched = page_view.TrySearchInteriorRowidRange(
+              rowid, InteriorRowidRange{.lo = lo, .hi = hi}, child_slot);
+        }
+      }
+    }
+#endif
+    if (!searched) {
+      BtreePageSearchResult search{};
+      if (!page_view.TrySearchRowid(rowid, search)) {
+        const auto slow = page_view.SearchRowid(rowid);
+        if (!slow.has_value()) {
+          return false;
+        }
+        search = *slow;
+      }
+      child_slot = search.insertion_index;
+    }
     PageNumber next_page{};
-    if (!page_view.TryReadInteriorChild(search->insertion_index, next_page)) {
+    if (!page_view.TryReadInteriorChild(child_slot, next_page)) {
       return false;
     }
     cur_page = next_page;

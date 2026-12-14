@@ -1364,7 +1364,8 @@ LoweringResult<std::optional<PlanLowerer::DirectColumnSource>> PlanLowerer::Find
   if (!binding.has_value()) {
     return std::unexpected(std::move(binding.error()));
   }
-  if (binding->hash_join.has_value()) {
+  if (binding->hash_join.has_value() ||
+      (binding->is_recursive_working && recursive_working_row_base_.has_value())) {
     return std::optional<DirectColumnSource>{};
   }
   return std::optional<DirectColumnSource>{DirectColumnSource{
@@ -1470,6 +1471,21 @@ LoweringResult<void> PlanLowerer::EmitColumnValue(const BoundColumnExpression& c
     auto binding = SourceCursor(bound_select_->source_columns()[column.column.value()].source);
     if (!binding.has_value()) {
       return std::unexpected(std::move(binding.error()));
+    }
+    if (binding->is_recursive_working && recursive_working_row_base_.has_value()) {
+      const std::uint32_t field_idx =
+          AssumeValue(source_cursor_fields_[column.column.value()]).value();
+      if (auto copied = Append(CopyInstruction{
+              .input = RegisterId{recursive_working_row_base_->value() + field_idx},
+              .output = destination,
+          });
+          !copied.has_value()) {
+        return copied;
+      }
+      if (source_field_real_affinity_[column.column.value()]) {
+        return Append(RealAffinityInstruction{.input = destination, .output = destination});
+      }
+      return {};
     }
     if (binding->hash_join.has_value()) {
       if (auto read = Append(ReadHashJoinFieldInstruction{

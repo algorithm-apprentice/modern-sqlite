@@ -204,7 +204,7 @@ Result<PageCache::Pin> PageCache::Insert(PageNumber page_number, ByteBuffer byte
   if (!slot.has_value()) {
     return std::unexpected(std::move(slot.error()));
   }
-  (*slot)->frame.bytes_ = std::move(bytes);
+  (*slot)->frame.SetBytes(std::move(bytes));
   Fill fill{*this, **slot, page_number};
   return PublishFill(fill, false);
 }
@@ -225,7 +225,7 @@ Result<PageCache::Pin> PageCache::InsertExclusive(PageNumber page_number, ByteBu
   if (!slot.has_value()) {
     return std::unexpected(std::move(slot.error()));
   }
-  (*slot)->frame.bytes_ = std::move(bytes);
+  (*slot)->frame.SetBytes(std::move(bytes));
   Fill fill{*this, **slot, page_number};
   return PublishFill(fill, true);
 }
@@ -341,6 +341,22 @@ std::optional<PageCache::Pin> PageCache::TryLookupFast(PageNumber page_number) n
   ++entry->pin_count;
   ++total_pin_count_;
   return Pin{*this, *entry, entry->frame, false};
+}
+
+const PageFrame* PageCache::TryPeekCachedFrameSlow(PageNumber page_number) const noexcept {
+  const std::uint32_t pg = page_number.value();
+  const std::size_t bucket_count = buckets_.size();
+  if (pg == 0U || bucket_count == 0U) {
+    return nullptr;
+  }
+  const Entry* entry = buckets_[static_cast<std::size_t>(pg) & (bucket_count - 1U)];
+  while (entry != nullptr && entry->frame.page_number_ != page_number) {
+    entry = entry->hash_next;
+  }
+  if (entry == nullptr || entry->exclusively_pinned) {
+    return nullptr;
+  }
+  return &entry->frame;
 }
 
 std::optional<PageCache::Pin> PageCache::TryLookupExclusiveFast(PageNumber page_number) noexcept {

@@ -18,10 +18,13 @@
 #include <vector>
 
 #include "modern_sqlite/base/result.hpp"
+#include "modern_sqlite/binder/bound_select.hpp"
+#include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/catalog/catalog_loader.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/storage/btree/database.hpp"
 #include "modern_sqlite/syntax/ast.hpp"
+#include "modern_sqlite/syntax/parser.hpp"
 #include "tests/unit/pager/write_pager_test_support.hpp"
 
 namespace modern_sqlite {
@@ -1007,10 +1010,10 @@ TEST(WriteSession, ChecksNewRowidsBeforeEvaluatingOrdinaryUpdateQueries) {
     ErrorCode expected;
   };
   for (const Case test : {
-           Case{"UPDATE u SET v=(SELECT 1 LIMIT 'x'),id=(SELECT abs(-9223372036854775808))",
-                ErrorCode::Generic},
-           Case{"UPDATE u SET v=(SELECT abs(-9223372036854775808)),id=(SELECT 'x')",
-                ErrorCode::TypeMismatch},
+           Case{.sql = "UPDATE u SET v=(SELECT 1 LIMIT 'x'),id=(SELECT abs(-9223372036854775808))",
+                .expected = ErrorCode::Generic},
+           Case{.sql = "UPDATE u SET v=(SELECT abs(-9223372036854775808)),id=(SELECT 'x')",
+                .expected = ErrorCode::TypeMismatch},
        }) {
     SCOPED_TRACE(test.sql);
     {
@@ -1197,9 +1200,9 @@ TEST(WriteSession, ComparesUsingColumnsWithCanonicalAffinityAndNullSemantics) {
   ASSERT_EQ(3U, forward.size());
   EXPECT_EQ("A", Text(forward[0][0]));
   EXPECT_EQ("n", Text(forward[1][0]));
-  for (std::size_t index = 0; index < forward.size(); ++index) {
-    EXPECT_EQ(SqlValueType::Null, forward[index][1].type());
-    EXPECT_EQ(SqlValueType::Null, forward[index][3].type());
+  for (const auto& row : forward) {
+    EXPECT_EQ(SqlValueType::Null, row[1].type());
+    EXPECT_EQ(SqlValueType::Null, row[3].type());
   }
   EXPECT_EQ(SqlValueType::Null, forward[2][0].type());
   const auto reversed =
@@ -1588,13 +1591,13 @@ TEST(WriteSession, AcceptsTemporaryStorageOptionsAndRejectsInvalidConfiguration)
 TEST(WriteSession, PropagatesTemporaryStoreModeToStatementJournalSpillPolicy) {
   constexpr std::size_t kRowCount = 300;
   constexpr std::size_t kPayloadBytes = 400;
-  constexpr std::size_t kFileCapacity = 256U * 1024U;
+  constexpr std::size_t kFileCapacity = std::size_t{256U} * 1024U;
   using LargeWriteVfs = test::WritePagerMemoryVfs<kFileCapacity>;
 
   for (const TemporaryStoreMode mode : {TemporaryStoreMode::File, TemporaryStoreMode::Memory}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     auto owned_vfs = std::make_unique<LargeWriteVfs>(false);
-    LargeWriteVfs* const vfs = owned_vfs.get();
+    const LargeWriteVfs* const vfs = owned_vfs.get();
     WriteSession session =
         TakeValue(WriteSession::Open(std::move(owned_vfs), test::kWritePagerDatabasePath,
                                      WriteSessionOptions{
@@ -2685,7 +2688,7 @@ TEST(WriteSession, ZeroPinPointLookupsHandleEdgeCasesMutationsAndEarlyReset) {
   ExecuteDone(session, "INSERT INTO t VALUES (403, 2500.5, 888, 'realkey')");
   ExecuteDone(session, "COMMIT");
 
-  auto step_fast_or_slow = [](WriteStatement& st) -> WriteStep {
+  const auto step_fast_or_slow = [](WriteStatement& st) -> WriteStep {
     WriteStep out = WriteStep::Done;
     if (st.TryStepFast(out)) {
       return out;
@@ -2726,7 +2729,7 @@ TEST(WriteSession, ZeroPinPointLookupsHandleEdgeCasesMutationsAndEarlyReset) {
   ASSERT_TRUE(idx_pt.TryBindInt64Fast(1, 2000));
   std::vector<std::int64_t> dup_vals;
   while (step_fast_or_slow(idx_pt) == WriteStep::Row) {
-    dup_vals.push_back(*idx_pt.row()[0].integer_value());
+    dup_vals.push_back(TakeOptional(idx_pt.row()[0].integer_value(), "expected integer"));
   }
   ASSERT_EQ(2U, dup_vals.size());
   EXPECT_EQ(20000, dup_vals[0]);
@@ -2789,8 +2792,9 @@ TEST(WriteSession, ZeroPinRangeAndJoinAggregatesHandleDuplicatesNullsAndFallback
       QueryRows(session, "SELECT count(*), sum(t.v + t2.w) FROM t2 JOIN t ON t.k = t2.k");
   ASSERT_EQ(1U, join_rows.size());
   EXPECT_EQ(4, join_rows[0][0].integer_value());
-  ASSERT_TRUE(join_rows[0][1].real_value().has_value());
-  EXPECT_DOUBLE_EQ(324.5, *join_rows[0][1].real_value());
+  const auto join_sum = join_rows[0][1].real_value();
+  ASSERT_TRUE(join_sum.has_value());
+  EXPECT_DOUBLE_EQ(324.5, *join_sum);
 }
 
 TEST(WriteSession, FastPointInsertUpdateAndBulkIndexBuildMaintainExactSemantics) {
@@ -2898,7 +2902,7 @@ TEST(WriteSession, FastPointInsertUpdateAndBulkIndexBuildMaintainExactSemantics)
 
   const auto ic = QueryRows(session, "PRAGMA integrity_check");
   ASSERT_EQ(1U, ic.size());
-  EXPECT_EQ("ok", ic[0][0].text_value()->bytes());
+  EXPECT_EQ("ok", Text(ic[0][0]));
 }
 
 TEST(WriteSession, FastFilteredScanAndLikeAggregatesHandleEdgeCasesAndFallback) {
@@ -2969,8 +2973,9 @@ TEST(WriteSession, FastFilteredScanAndLikeAggregatesHandleEdgeCasesAndFallback) 
     ASSERT_EQ(1U, rows.size());
     // 39 original + row 103 (3000) + row 104 (3500.5) = 41 rows; sum = 162500.5.
     EXPECT_EQ(41, rows[0][0].integer_value());
-    ASSERT_TRUE(rows[0][1].real_value().has_value());
-    EXPECT_DOUBLE_EQ(162500.5, *rows[0][1].real_value());
+    const auto sum_val = rows[0][1].real_value();
+    ASSERT_TRUE(sum_val.has_value());
+    EXPECT_DOUBLE_EQ(162500.5, *sum_val);
   }
   {
     const auto rows = QueryRows(session, "SELECT count(*) FROM users WHERE email LIKE '123%'");
@@ -2993,8 +2998,14 @@ TEST(WriteSession, FastHashJoinAggregatesHandleNullsDuplicatesOverflowAndFallbac
     // Duplicate key 3 in build table + NULL key + NULL payload.
     const std::string k_sql = (j == 10) ? "NULL" : std::to_string(j == 9 ? 3 : j % 5);
     const std::string w_sql = (j == 8) ? "NULL" : std::to_string(j * 10);
-    ExecuteDone(session,
-                "INSERT INTO b VALUES(" + std::to_string(j) + "," + k_sql + "," + w_sql + ")");
+    std::string sql = "INSERT INTO b VALUES(";
+    sql += std::to_string(j);
+    sql += ',';
+    sql += k_sql;
+    sql += ',';
+    sql += w_sql;
+    sql += ')';
+    ExecuteDone(session, sql);
   }
   ExecuteDone(session, "COMMIT");
 
@@ -3008,11 +3019,13 @@ TEST(WriteSession, FastHashJoinAggregatesHandleNullsDuplicatesOverflowAndFallbac
     std::optional<std::int64_t> w;
   };
   std::vector<RowA> va;
+  va.reserve(51U);
   for (int i = 1; i <= 50; ++i) {
-    va.push_back(RowA{.k = i % 10, .v = i * 2});
+    va.push_back(RowA{.k = i % 10, .v = static_cast<std::int64_t>(i) * 2});
   }
   va.push_back(RowA{.k = std::nullopt, .v = 1000});
   std::vector<RowB> vb;
+  vb.reserve(10U);
   for (int j = 1; j <= 10; ++j) {
     vb.push_back(RowB{
         .k = (j == 10) ? std::nullopt : std::optional<std::int64_t>{j == 9 ? 3 : j % 5},
@@ -3025,8 +3038,9 @@ TEST(WriteSession, FastHashJoinAggregatesHandleNullsDuplicatesOverflowAndFallbac
     if (!ra.k.has_value()) {
       continue;
     }
+    const std::int64_t rak = *ra.k;
     for (const auto& rb : vb) {
-      if (rb.k.has_value() && *ra.k == *rb.k) {
+      if (rb.k.has_value() && rak == *rb.k) {
         ++exp_cnt;
         if (rb.w.has_value()) {
           exp_sum += ra.v + *rb.w;
@@ -3251,7 +3265,7 @@ TEST(WriteSession, TieredFastOpsOsrMatchesAcrossRowCountBoundariesAndReset) {
     for (int i = 1; i <= bound; ++i) {
       if ((i * 3) % 2 == 0) {
         ++expected_cnt;
-        expected_sum += i * 3;
+        expected_sum += static_cast<std::int64_t>(i) * 3;
         expected_len += static_cast<std::int64_t>(("row_" + std::to_string(i)).size());
       }
     }
@@ -3282,12 +3296,12 @@ TEST(WriteSession, TieredFastOpsOsrMatchesAcrossRowCountBoundariesAndReset) {
 TEST(WriteSession, InterleavedReadWriteTransactionsSavepointsAndSchemaInRollbackAndWal) {
   for (const bool use_wal : {false, true}) {
     SCOPED_TRACE(use_wal ? "wal" : "rollback");
-    TemporaryDirectory dir;
+    const TemporaryDirectory dir;
     WriteSession session = TakeValue(WriteSession::Open(dir.DatabasePath().string()));
     if (use_wal) {
       const auto mode = QueryRows(session, "PRAGMA journal_mode = wal");
       ASSERT_EQ(1U, mode.size());
-      EXPECT_EQ("wal", mode[0][0].text_value()->bytes());
+      EXPECT_EQ("wal", Text(mode[0][0]));
     }
     ExecuteDone(session, "PRAGMA cache_size = 8");
     ExecuteDone(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v TEXT)");
@@ -3488,6 +3502,235 @@ TEST(WriteSession, InterleavedReadWriteTransactionsSavepointsAndSchemaInRollback
     const auto check = QueryRows(session, "PRAGMA integrity_check");
     ASSERT_EQ(1U, check.size());
     EXPECT_EQ("ok", check[0][0].text_value()->bytes());
+  }
+}
+
+TEST(WriteSession, Phase12PeekSingleRowLeftJoinCacheAdmissionAndRecursiveDirectWorkingRow) {
+  auto session = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(session, "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, score REAL)");
+  ExecuteDone(session, "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER, tag TEXT)");
+  ExecuteDone(session, "CREATE INDEX idx_c_pid ON c(pid)");
+  ExecuteDone(session, "INSERT INTO p VALUES (1,'alpha',10),(2,'beta',20),(3,'gamma',30)");
+  ExecuteDone(session, "INSERT INTO c VALUES (1,1,'x'),(2,1,'yy'),(3,99,'orphan')");
+
+  // 1. Multi-cursor read-only peek_single_row with LEFT JOIN VirtualNull and CallColumnScalar.
+  {
+    const auto rows = QueryRows(session,
+                                "SELECT c.id, p.name, LENGTH(p.name), typeof(p.score) "
+                                "FROM c LEFT JOIN p ON p.id = c.pid ORDER BY c.id");
+    ASSERT_EQ(3U, rows.size());
+    EXPECT_EQ("alpha", Text(rows[0][1]));
+    EXPECT_EQ(5, rows[0][2].integer_value());
+    EXPECT_EQ("real", Text(rows[0][3]));
+    EXPECT_EQ(SqlValueType::Null, rows[2][1].type());
+    EXPECT_EQ(SqlValueType::Null, rows[2][2].type());
+    EXPECT_EQ("null", Text(rows[2][3]));
+  }
+
+  // 2. PreparedReadCache 2-hit admission: one-shot unique queries must not break hot reuse.
+  {
+    const std::string hot_sql = "SELECT name FROM p WHERE id = 2";
+    EXPECT_EQ("beta", Text(QueryRows(session, hot_sql)[0][0]));
+    EXPECT_EQ("beta", Text(QueryRows(session, hot_sql)[0][0]));
+    for (int i = 0; i < 40; ++i) {
+      const std::string cold_sql =
+          "SELECT name FROM p WHERE id = 1 AND score > " + std::to_string(i - 50);
+      EXPECT_EQ("alpha", Text(QueryRows(session, cold_sql)[0][0]));
+    }
+    EXPECT_EQ("beta", Text(QueryRows(session, hot_sql)[0][0]));
+  }
+
+  // 3. Recursive CTE direct working-row binding + hoisted read cursors + UNION / LIMIT / REAL.
+  {
+    ExecuteDone(session, "CREATE TABLE rtree(id INTEGER PRIMARY KEY, parent_id INTEGER, w REAL)");
+    ExecuteDone(session, "CREATE INDEX idx_rtree_parent ON rtree(parent_id)");
+    ExecuteDone(session,
+                "INSERT INTO rtree VALUES (1,NULL,1),(2,1,2),(3,1,3),(4,2,4),(5,2,5),(6,3,6)");
+
+    const auto full = QueryRows(
+        session,
+        "WITH RECURSIVE walk(id, depth, w) AS ("
+        "  SELECT id, 0, w FROM rtree WHERE id = 1 "
+        "  UNION ALL "
+        "  SELECT t.id, walk.depth + 1, t.w FROM rtree t JOIN walk ON t.parent_id = walk.id"
+        ") SELECT COUNT(*), MAX(depth), SUM(w) FROM walk");
+    ASSERT_EQ(1U, full.size());
+    EXPECT_EQ(6, full[0][0].integer_value());
+    EXPECT_EQ(2, full[0][1].integer_value());
+    EXPECT_DOUBLE_EQ(21.0, full[0][2].real_value().value_or(0.0));
+
+    // Early LIMIT termination must cleanly close hoisted read cursors.
+    const auto limited =
+        QueryRows(session,
+                  "WITH RECURSIVE walk(id, depth) AS ("
+                  "  SELECT id, 0 FROM rtree WHERE id = 1 "
+                  "  UNION ALL "
+                  "  SELECT t.id, walk.depth + 1 FROM rtree t JOIN walk ON t.parent_id = walk.id"
+                  ") SELECT id FROM walk LIMIT 3");
+    EXPECT_EQ(3U, limited.size());
+
+    // UNION deduplication + correlated subquery fallback path.
+    const auto dedup =
+        QueryRows(session,
+                  "WITH RECURSIVE walk(id, d) AS ("
+                  "  SELECT id, 0 FROM rtree WHERE id = 1 "
+                  "  UNION "
+                  "  SELECT t.id, walk.d + 1 FROM rtree t JOIN walk ON t.parent_id = walk.id "
+                  "  WHERE walk.d < (SELECT 2)"
+                  ") SELECT COUNT(*) FROM walk");
+    ASSERT_EQ(1U, dedup.size());
+    EXPECT_EQ(6, dedup[0][0].integer_value());
+
+    // Direct working-row binding with CallColumnScalar (LENGTH / typeof / octet_length) + LEFT
+    // JOIN.
+    const auto rec_scalar =
+        QueryRows(session,
+                  "WITH RECURSIVE walk(id, path) AS ("
+                  "  SELECT id, 'n1' FROM rtree WHERE id = 1 "
+                  "  UNION ALL "
+                  "  SELECT t.id, walk.path || '/' || CAST(t.id AS TEXT) "
+                  "  FROM walk JOIN rtree t ON t.parent_id = walk.id "
+                  "  WHERE LENGTH(walk.path) < 10 AND typeof(walk.id) = 'integer' "
+                  "    AND octet_length(walk.path) >= 2"
+                  ") SELECT COUNT(*), MAX(LENGTH(path)) FROM walk");
+    ASSERT_EQ(1U, rec_scalar.size());
+    EXPECT_EQ(6, rec_scalar[0][0].integer_value());
+    EXPECT_EQ(6, rec_scalar[0][1].integer_value());
+  }
+
+  // 4. Multi-cursor peek_single_row under tight cache_size=2 with overflow columns,
+  // CallColumnScalar,
+  //    and text comparison on both StepFast (<64 rows) and TryRunFastOps (>=100 rows).
+  {
+    auto tight = TakeValue(WriteSession::Open(":memory:"));
+    ExecuteDone(tight, "PRAGMA page_size = 512");
+    ExecuteDone(tight, "PRAGMA cache_size = 2");
+    ExecuteDone(tight, "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, tag TEXT, pad TEXT)");
+    ExecuteDone(tight, "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER, tag TEXT, big TEXT)");
+    ExecuteDone(tight, "BEGIN");
+    const std::string big_pad(600U, 'Z');
+    for (int i = 1; i <= 120; ++i) {
+      std::string p_sql = "INSERT INTO p VALUES(";
+      p_sql += std::to_string(i);
+      p_sql += ",'name_";
+      p_sql += std::to_string(i);
+      p_sql += "','t";
+      p_sql += std::to_string(i % 7);
+      p_sql += "','";
+      p_sql += big_pad;
+      p_sql += "')";
+      ExecuteDone(tight, p_sql);
+
+      std::string c_sql = "INSERT INTO c VALUES(";
+      c_sql += std::to_string(i);
+      c_sql += ',';
+      c_sql += std::to_string(((i * 13) % 120) + 1);
+      c_sql += ",'t";
+      c_sql += std::to_string((((i * 13) % 120) + 1) % 7);
+      c_sql += "','";
+      c_sql += big_pad;
+      c_sql += "')";
+      ExecuteDone(tight, c_sql);
+    }
+    ExecuteDone(tight, "COMMIT");
+
+    // StepFast (< 64 rows) and TryRunFastOps (>= 100 rows) must both stay valid without UAF.
+    const auto fast_small = QueryRows(
+        tight,
+        "SELECT COUNT(*), SUM(LENGTH(p.name)) FROM c JOIN p ON p.id = c.pid "
+        "WHERE c.id <= 30 AND LENGTH(p.name) > 0 AND p.tag = c.tag AND LENGTH(c.big) = 600");
+    ASSERT_EQ(1U, fast_small.size());
+    EXPECT_EQ(30, fast_small[0][0].integer_value());
+
+    const auto fast_osr =
+        QueryRows(tight,
+                  "SELECT COUNT(*), SUM(LENGTH(p.name)) FROM c JOIN p ON p.id = c.pid "
+                  "WHERE LENGTH(p.name) > 0 AND p.tag = c.tag AND LENGTH(c.big) = 600");
+    ASSERT_EQ(1U, fast_osr.size());
+    EXPECT_EQ(120, fast_osr[0][0].integer_value());
+  }
+
+  // 5. Multi-sibling index leaf splits mixing short keys and >=128-byte/overflow keys (AppendPage
+  //    staged-source rollback) + ASC/DESC int64 pivot seeks with heavy duplicates & mixed REALs.
+  {
+    auto idx_db = TakeValue(WriteSession::Open(":memory:"));
+    ExecuteDone(idx_db, "PRAGMA page_size = 512");
+    ExecuteDone(idx_db, "CREATE TABLE m(id INTEGER PRIMARY KEY, k INT, s TEXT)");
+    ExecuteDone(idx_db, "CREATE INDEX idx_m_s ON m(s)");
+    ExecuteDone(idx_db, "CREATE INDEX idx_m_k_asc ON m(k ASC)");
+    ExecuteDone(idx_db, "CREATE INDEX idx_m_k_desc ON m(k DESC)");
+    ExecuteDone(idx_db, "BEGIN");
+    const std::string long_key(220U, 'q');
+    for (int i = 1; i <= 240; ++i) {
+      std::string sql = "INSERT INTO m VALUES(";
+      sql += std::to_string(i);
+      sql += ',';
+      sql += (i % 25 == 0) ? "10.5" : std::to_string((i % 12) * 10);
+      sql += ",'";
+      if (i % 3 == 0) {
+        sql += long_key;
+        sql += std::to_string(i);
+      } else {
+        sql += "k_";
+        sql += std::to_string((i * 37) % 500);
+      }
+      sql += "')";
+      ExecuteDone(idx_db, sql);
+    }
+    ExecuteDone(idx_db, "COMMIT");
+    const auto ic = QueryRows(idx_db, "PRAGMA integrity_check");
+    ASSERT_EQ(1U, ic.size());
+    EXPECT_EQ("ok", Text(ic[0][0]));
+
+    const auto asc_ge = QueryRows(idx_db, "SELECT COUNT(*) FROM m WHERE k >= 10 AND k <= 30");
+    const auto asc_gt = QueryRows(idx_db, "SELECT COUNT(*) FROM m WHERE k > 10 AND k < 30");
+    ASSERT_EQ(1U, asc_ge.size());
+    ASSERT_EQ(1U, asc_gt.size());
+    EXPECT_EQ(QueryRows(idx_db, "SELECT COUNT(*) FROM m WHERE +k >= 10 AND +k <= 30")[0][0]
+                  .integer_value(),
+              asc_ge[0][0].integer_value());
+    EXPECT_EQ(
+        QueryRows(idx_db, "SELECT COUNT(*) FROM m WHERE +k > 10 AND +k < 30")[0][0].integer_value(),
+        asc_gt[0][0].integer_value());
+  }
+
+  // 6. Single-core SELECT must preserve BoundSelectCore::result_columns metadata intact.
+  {
+    auto ddl = ParseOne(Utf8View{"CREATE TABLE Items(id INTEGER PRIMARY KEY, Name TEXT)"});
+    ASSERT_TRUE(ddl.has_value());
+    ASSERT_TRUE(ddl->tree.has_value());
+    CatalogInput cat_in{
+        .schema_name = "main",
+        .version = CatalogVersion{.schema_cookie = 1, .generation = 1},
+    };
+    cat_in.definitions.push_back(std::move(*ddl->tree));
+    cat_in.tables.push_back(CatalogTableInput{
+        .definition = SchemaDefinitionId{0},
+        .name = "Items",
+        .root_page = RootPageId{2},
+        .columns =
+            {
+                CatalogColumnInput{.name = "id", .declared_type = "INTEGER", .primary_key = true},
+                CatalogColumnInput{.name = "Name", .declared_type = "TEXT"},
+            },
+        .rowid_alias = ColumnId{0},
+    });
+    const auto catalog = CatalogSnapshot::Create(std::move(cat_in));
+    ASSERT_TRUE(catalog.has_value());
+    auto parsed = ParseOne(Utf8View{"SELECT id, Name FROM Items"});
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_TRUE(parsed->tree.has_value());
+    const auto bound = BindSelectStatement(std::move(*parsed->tree), *catalog);
+    ASSERT_TRUE(bound.has_value());
+    ASSERT_EQ(1U, bound->query_cores().size());
+    const auto& core = std::get<BoundSelectCore>(bound->query_cores().front());
+    ASSERT_EQ(2U, core.result_columns.size());
+    EXPECT_EQ(std::optional<std::string>{"INTEGER"}, core.result_columns[0].declared_type);
+    EXPECT_EQ(std::optional<std::string>{"main"}, core.result_columns[0].database_name);
+    EXPECT_EQ(std::optional<std::string>{"Items"}, core.result_columns[0].table_name);
+    EXPECT_EQ(std::optional<std::string>{"id"}, core.result_columns[0].origin_name);
+    EXPECT_EQ(std::optional<std::string>{"TEXT"}, core.result_columns[1].declared_type);
+    EXPECT_EQ(std::optional<std::string>{"Name"}, core.result_columns[1].origin_name);
   }
 }
 

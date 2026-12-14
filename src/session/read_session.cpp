@@ -169,6 +169,7 @@ struct ReadSession::State final {
         std::move(*logical),
         OptimizerOptions{
             .allow_file_backed_automatic_indexes = temporary_storage.file_spill_enabled(),
+            .publish_access_candidates = false,
         });
     if (!physical.has_value()) {
       return std::unexpected(OptimizerFailure(physical.error()));

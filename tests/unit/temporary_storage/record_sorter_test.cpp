@@ -200,10 +200,16 @@ struct BlobRecordSpec {
   return Encode(fields);
 }
 
-[[nodiscard]] ByteBuffer BlobRecordWithStorageSize(std::int64_t key, std::size_t storage_size) {
-  for (std::size_t payload_size = storage_size; payload_size > 0U; --payload_size) {
-    ByteBuffer record = BlobRecord({.key = key, .payload_size = payload_size});
-    if (record.size().value() + SqliteVarintLength(record.size().value()).value() == storage_size) {
+struct BlobRecordStorageSpec {
+  std::int64_t key = 0;
+  std::size_t storage_size = 0;
+};
+
+[[nodiscard]] ByteBuffer BlobRecordWithStorageSize(BlobRecordStorageSpec spec) {
+  for (std::size_t payload_size = spec.storage_size; payload_size > 0U; --payload_size) {
+    ByteBuffer record = BlobRecord({.key = spec.key, .payload_size = payload_size});
+    if (record.size().value() + SqliteVarintLength(record.size().value()).value() ==
+        spec.storage_size) {
       return record;
     }
   }
@@ -414,7 +420,8 @@ TEST(RecordSorter, KeepsGeometricGrowthAfterCrossingAMultiOwnerFairShare) {
   constexpr std::size_t kRecordCount = 1000;
   SorterEnvironment environment{ByteCount{1U << 16U}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
-  RecordSorter sibling = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
+  const RecordSorter sibling =
+      TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
 
   std::size_t growth_count = 0;
   ByteCount previous_usage{0};
@@ -755,7 +762,8 @@ TEST(RecordSorter, ClipsBufferedIoToMidPageSharedExtents) {
 TEST(RecordSorter, ReadsVarintsAndPayloadsAcrossPhysicalPageBoundaries) {
   SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
-  ByteBuffer first = BlobRecordWithStorageSize(1, test::kWritePagerPageSize - 1U);
+  ByteBuffer first =
+      BlobRecordWithStorageSize({.key = 1, .storage_size = test::kWritePagerPageSize - 1U});
   const auto first_blob =
       TakeValue(TakeValue(RecordView::Parse(first.view())).field(1)).blob_value();
   ASSERT_TRUE(first_blob.has_value());
@@ -789,7 +797,8 @@ TEST(RecordSorter, FlushesPageSizedAndOversizedRecordsBeforeExactExtentEof) {
     SCOPED_TRACE(storage_size);
     SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::File};
     RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
-    ASSERT_TRUE(sorter.Insert(BlobRecordWithStorageSize(1, storage_size)).has_value());
+    ASSERT_TRUE(sorter.Insert(BlobRecordWithStorageSize({.key = 1, .storage_size = storage_size}))
+                    .has_value());
     EXPECT_EQ(storage_size, environment.vfs().pathless_file_bytes().size());
     const std::size_t page_calls = 1U + (storage_size - 1U) / test::kWritePagerPageSize;
     EXPECT_EQ(page_calls, environment.vfs().total_subjournal_writes());
@@ -808,8 +817,8 @@ TEST(RecordSorter, PoisonsStatementOnFullOrFinalPmaFlushFailure) {
     SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::File};
     RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
     environment.vfs().FailPathlessWriteAfter(successful_flushes, ErrorCode::Io);
-    const auto failed =
-        sorter.Insert(BlobRecordWithStorageSize(1, test::kWritePagerPageSize * 2U + 1U));
+    const auto failed = sorter.Insert(
+        BlobRecordWithStorageSize({.key = 1, .storage_size = test::kWritePagerPageSize * 2U + 1U}));
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_FALSE(sorter.valid());
@@ -832,7 +841,9 @@ TEST(RecordSorter, RejectsShortPmaRefillsWithoutPublishingARecord) {
     SCOPED_TRACE(successful_refills);
     SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::File};
     RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
-    ASSERT_TRUE(sorter.Insert(BlobRecordWithStorageSize(1, test::kWritePagerPageSize * 2U + 1U))
+    ASSERT_TRUE(sorter
+                    .Insert(BlobRecordWithStorageSize(
+                        {.key = 1, .storage_size = test::kWritePagerPageSize * 2U + 1U}))
                     .has_value());
     environment.vfs().ShortPathlessReadAfter(successful_refills, maximum_bytes);
     const auto failed = sorter.Rewind();
@@ -863,7 +874,7 @@ TEST(RecordSorter, RejectsMalformedPmaHeadersPayloadsAndFieldShapes) {
     RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
     const std::array<SqlValue, 2> fields{SqlValue::Integer(0), SqlValue::Integer(0)};
     ASSERT_TRUE(sorter.Insert(Encode(fields)).has_value());
-    MutableByteView bytes = environment.vfs().mutable_pathless_file_bytes();
+    const MutableByteView bytes = environment.vfs().mutable_pathless_file_bytes();
     switch (kind) {
       case CorruptionKind::TruncatedVarint:
         std::ranges::fill(bytes, std::byte{0x80});
@@ -1272,11 +1283,189 @@ TEST(RecordSorter, PmaMergeBorrowsCurrentBytesAndPreservesPrefixOrderingAcrossBo
     const RecordView parsed = TakeValue(RecordView::Parse(borrowed));
     EXPECT_EQ(input[idx].k0, TakeValue(parsed.field(0)).integer_value());
     EXPECT_EQ(input[idx].k1, TakeValue(parsed.field(1)).integer_value());
-    EXPECT_EQ(input[idx].payload_len, TakeValue(parsed.field(2)).text_value()->bytes().size());
+    const auto text_val = TakeValue(parsed.field(2)).text_value();
+    ASSERT_TRUE(text_val.has_value());
+    EXPECT_EQ(input[idx].payload_len, text_val->bytes().size());
     EXPECT_EQ(idx + 1U < input.size(), TakeValue(sorter.Next()));
   }
   EXPECT_EQ(ByteCount{0}, sorter.memory_usage());
   EXPECT_EQ(ByteCount{0}, environment.storage().retained_bytes());
+}
+
+TEST(RecordSorter, ContiguousRadixHandlesExactRealsNonExactRealsAndTightBudgetFallback) {
+  // 1. Exact dyadic REALs + NULLs + negative zero + mixed Integer/Real DESC with 300+ rows.
+  {
+    const RecordSorterDescriptor desc{
+        .field_count = 3,
+        .key_field_count = 2,
+        .key_columns =
+            {
+                IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                                 IndexNullPlacement::Last},
+                IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                 IndexNullPlacement::First},
+            },
+    };
+    SorterEnvironment environment{ByteCount{std::size_t{4U} * 1024U * 1024U},
+                                  TemporaryStoreMode::Memory};
+    RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(desc));
+    struct Row {
+      std::optional<double> k0;
+      std::int64_t k1;
+      bool is_int = false;
+    };
+    std::vector<Row> expected;
+    expected.reserve(320U);
+    for (std::int64_t i = 0; i < 320; ++i) {
+      if (i % 40 == 0) {
+        expected.push_back(Row{.k0 = std::nullopt, .k1 = i});
+        const std::array<SqlValue, 3> fields{SqlValue{}, SqlValue::Integer(i),
+                                             SqlValue::Integer(i)};
+        ASSERT_TRUE(sorter.Insert(fields).has_value());
+      } else if (i % 7 == 0) {
+        const std::int64_t iv = ((i * 19) % 50) - 25;
+        expected.push_back(Row{.k0 = static_cast<double>(iv), .k1 = i, .is_int = true});
+        const std::array<SqlValue, 3> fields{SqlValue::Integer(iv), SqlValue::Integer(i),
+                                             SqlValue::Integer(i)};
+        ASSERT_TRUE(sorter.Insert(fields).has_value());
+      } else {
+        const double dv = (i == 13) ? -0.0 : (static_cast<double>(((i * 37) % 80) - 40) + 0.25);
+        expected.push_back(Row{.k0 = dv == 0.0 ? 0.0 : dv, .k1 = i});
+        const std::array<SqlValue, 3> fields{SqlValue::Real(dv), SqlValue::Integer(i),
+                                             SqlValue::Integer(i)};
+        ASSERT_TRUE(sorter.Insert(fields).has_value());
+      }
+    }
+    ASSERT_TRUE(sorter.Rewind().has_value());
+    std::ranges::stable_sort(expected, [](const Row& a, const Row& b) {
+      if (a.k0.has_value() != b.k0.has_value()) {
+        return a.k0.has_value();  // NULLS LAST
+      }
+      if (a.k0.has_value() && *a.k0 != *b.k0) {
+        return *a.k0 > *b.k0;  // DESC
+      }
+      return a.k1 < b.k1;  // ASC
+    });
+    for (std::size_t idx = 0U; idx < expected.size(); ++idx) {
+      const RecordView cur = TakeValue(sorter.current_record());
+      EXPECT_EQ(expected[idx].k1, TakeValue(cur.field(2)).integer_value()) << "idx=" << idx;
+      EXPECT_EQ(idx + 1U < expected.size(), TakeValue(sorter.Next()));
+    }
+    ASSERT_TRUE(sorter.Reset().has_value());
+    EXPECT_EQ(ByteCount{0}, sorter.memory_usage());
+  }
+
+  // 2. Non-exact REALs differing ONLY in the bottom 2 mantissa bits (radix-partition + tie sort).
+  {
+    const RecordSorterDescriptor desc{
+        .field_count = 2,
+        .key_field_count = 1,
+        .key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                         IndexNullPlacement::First}},
+    };
+    SorterEnvironment environment{ByteCount{std::size_t{4U} * 1024U * 1024U},
+                                  TemporaryStoreMode::Memory};
+    RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(desc));
+    std::vector<std::pair<double, std::int64_t>> rows;
+    rows.reserve(300U);
+    const std::uint64_t base_bits = std::bit_cast<std::uint64_t>(1.5) & ~std::uint64_t{3U};
+    for (std::int64_t i = 0; i < 300; ++i) {
+      const auto ulp_offset = static_cast<std::uint64_t>((299 - i) % 16);
+      const auto dv = std::bit_cast<double>(base_bits + ulp_offset);
+      rows.emplace_back(dv, i);
+      const std::array<SqlValue, 2> fields{SqlValue::Real(dv), SqlValue::Integer(i)};
+      ASSERT_TRUE(sorter.Insert(fields).has_value());
+    }
+    ASSERT_TRUE(sorter.Rewind().has_value());
+    std::ranges::stable_sort(rows, [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (std::size_t idx = 0U; idx < rows.size(); ++idx) {
+      const RecordView cur = TakeValue(sorter.current_record());
+      EXPECT_EQ(rows[idx].second, TakeValue(cur.field(1)).integer_value()) << "idx=" << idx;
+      EXPECT_EQ(idx + 1U < rows.size(), TakeValue(sorter.Next()));
+    }
+  }
+
+  // 3. Tight memory budget with a sibling owner: optional contiguous radix scratch must NOT
+  //    force-spill the sibling or poison statement storage on injected I/O failure.
+  {
+    const RecordSorterDescriptor desc{
+        .field_count = 2,
+        .key_field_count = 1,
+        .key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                         IndexNullPlacement::First}},
+    };
+    SorterEnvironment environment{ByteCount{std::size_t{20U} * 1024U}, TemporaryStoreMode::File};
+    RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(desc));
+    RecordSorter sibling = TakeValue(environment.storage().CreateRecordSorter(desc));
+    for (std::int64_t i = 0; i < 60; ++i) {
+      const std::array<SqlValue, 2> fields{SqlValue::Integer(100 - i), SqlValue::Integer(i)};
+      ASSERT_TRUE(sibling.Insert(fields).has_value());
+    }
+    for (std::int64_t i = 0; i < 300; ++i) {
+      const std::array<SqlValue, 2> fields{SqlValue::Integer(300 - i), SqlValue::Integer(i)};
+      ASSERT_TRUE(sorter.Insert(fields).has_value());
+    }
+    const std::size_t writes_before = environment.vfs().total_subjournal_writes();
+    environment.vfs().FailPathlessWriteAfter(0U, ErrorCode::Io);
+    ASSERT_TRUE(sorter.Rewind().has_value());
+    EXPECT_FALSE(environment.storage().failed());
+    EXPECT_EQ(writes_before, environment.vfs().total_subjournal_writes());
+    EXPECT_EQ(1, TakeValue(TakeValue(sorter.current_record()).field(0)).integer_value());
+    ASSERT_TRUE(sibling.Rewind().has_value());
+    EXPECT_EQ(41, TakeValue(TakeValue(sibling.current_record()).field(0)).integer_value());
+  }
+
+  // 4. Negative non-exact REALs, +/-Inf, and INT64_MAX vs 2^63 boundary ordering.
+  {
+    const RecordSorterDescriptor desc{
+        .field_count = 2,
+        .key_field_count = 1,
+        .key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                         IndexNullPlacement::First}},
+    };
+    SorterEnvironment environment{ByteCount{std::size_t{4U} * 1024U * 1024U},
+                                  TemporaryStoreMode::Memory};
+    RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(desc));
+    const std::uint64_t neg_base = std::bit_cast<std::uint64_t>(-1.5) & ~std::uint64_t{3U};
+    for (std::int64_t i = 0; i < 280; ++i) {
+      const auto ulp = static_cast<std::uint64_t>(i % 16);
+      const auto dv = std::bit_cast<double>(neg_base + ulp);
+      const std::array<SqlValue, 2> fields{SqlValue::Real(dv), SqlValue::Integer(i)};
+      ASSERT_TRUE(sorter.Insert(fields).has_value());
+    }
+    ASSERT_TRUE(
+        sorter
+            .Insert(std::array<SqlValue, 2>{
+                SqlValue::Real(-std::numeric_limits<double>::infinity()), SqlValue::Integer(-1)})
+            .has_value());
+    ASSERT_TRUE(
+        sorter
+            .Insert(std::array<SqlValue, 2>{SqlValue::Real(std::numeric_limits<double>::infinity()),
+                                            SqlValue::Integer(-2)})
+            .has_value());
+    ASSERT_TRUE(
+        sorter
+            .Insert(std::array<SqlValue, 2>{
+                SqlValue::Integer(std::numeric_limits<std::int64_t>::max()), SqlValue::Integer(-3)})
+            .has_value());
+    ASSERT_TRUE(sorter
+                    .Insert(std::array<SqlValue, 2>{SqlValue::Real(9223372036854775808.0),
+                                                    SqlValue::Integer(-4)})
+                    .has_value());
+    ASSERT_TRUE(sorter.Rewind().has_value());
+    // First row must be -Inf, last three must be INT64_MAX < 2^63 < +Inf.
+    std::vector<std::int64_t> order;
+    order.reserve(284U);
+    do {
+      const RecordView cur = TakeValue(sorter.current_record());
+      order.push_back(TakeValue(cur.field(1)).integer_value().value_or(0));
+    } while (TakeValue(sorter.Next()));
+    ASSERT_EQ(284U, order.size());
+    EXPECT_EQ(-1, order.front());
+    EXPECT_EQ(-3, order[281]);
+    EXPECT_EQ(-4, order[282]);
+    EXPECT_EQ(-2, order[283]);
+  }
 }
 
 }  // namespace

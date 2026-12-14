@@ -303,15 +303,21 @@ TEST(BtreePage, SearchesNativeNearestCellsAndIndependentInsertionSlots) {
     int comparison;
   };
   constexpr std::array cases{
-      Case{std::numeric_limits<std::int64_t>::min(), 0, 0, 1},
-      Case{1, 0, 0, 1},
-      Case{2, 0, 0, 0},
-      Case{3, 0, 1, -1},
-      Case{4, 1, 1, 0},
-      Case{5, 2, 2, 1},
-      Case{6, 2, 2, 0},
-      Case{7, 2, 3, -1},
-      Case{std::numeric_limits<std::int64_t>::max(), 2, 3, -1},
+      Case{.target = std::numeric_limits<std::int64_t>::min(),
+           .cell = 0,
+           .insertion = 0,
+           .comparison = 1},
+      Case{.target = 1, .cell = 0, .insertion = 0, .comparison = 1},
+      Case{.target = 2, .cell = 0, .insertion = 0, .comparison = 0},
+      Case{.target = 3, .cell = 0, .insertion = 1, .comparison = -1},
+      Case{.target = 4, .cell = 1, .insertion = 1, .comparison = 0},
+      Case{.target = 5, .cell = 2, .insertion = 2, .comparison = 1},
+      Case{.target = 6, .cell = 2, .insertion = 2, .comparison = 0},
+      Case{.target = 7, .cell = 2, .insertion = 3, .comparison = -1},
+      Case{.target = std::numeric_limits<std::int64_t>::max(),
+           .cell = 2,
+           .insertion = 3,
+           .comparison = -1},
   };
   for (const BtreePageType type : {BtreePageType::LeafTable, BtreePageType::InteriorTable}) {
     const ByteBuffer bytes =
@@ -1012,6 +1018,7 @@ TEST(BtreePage, TrySearchRowidMatchesSearchRowidAcrossDenseSparseAndSkewedLeaves
 
   // Sparse leaf with gaps.
   std::vector<std::int64_t> sparse;
+  sparse.reserve(64U);
   for (std::int64_t i = 0; i < 64; ++i) {
     sparse.push_back(10 + i * 7 + (i % 3));
   }
@@ -1119,7 +1126,7 @@ TEST(BtreePageView, SearchesTwoInt64AndTextInt64IndexCellsAcrossDirectionsAndLen
     }
     if (v >= -32768 && v <= 32767) {
       hdr.push_back(std::byte{2});
-      const auto u = static_cast<std::uint16_t>(v);
+      const auto u = static_cast<unsigned>(static_cast<std::uint16_t>(v));
       body.push_back(static_cast<std::byte>((u >> 8U) & 0xFFU));
       body.push_back(static_cast<std::byte>(u & 0xFFU));
       return;
@@ -1206,6 +1213,7 @@ TEST(BtreePageView, SearchesTwoInt64AndTextInt64IndexCellsAcrossDirectionsAndLen
         return desc1 ? (a.second > b.second) : (a.second < b.second);
       });
       std::vector<std::vector<std::byte>> cells;
+      cells.reserve(keys.size());
       for (const auto& [k0, k1] : keys) {
         cells.push_back(make_two_int_cell(k0, k1));
       }
@@ -1268,6 +1276,7 @@ TEST(BtreePageView, SearchesTwoInt64AndTextInt64IndexCellsAcrossDirectionsAndLen
         return desc_int ? (a.second > b.second) : (a.second < b.second);
       });
       std::vector<std::vector<std::byte>> cells;
+      cells.reserve(keys.size());
       for (const auto& [txt, rid] : keys) {
         cells.push_back(make_text_int_cell(txt, rid));
       }
@@ -1306,6 +1315,171 @@ TEST(BtreePageView, SearchesTwoInt64AndTextInt64IndexCellsAcrossDirectionsAndLen
           },
           miss));
       EXPECT_NE(0, miss.comparison);
+    }
+  }
+}
+
+TEST(BtreePage, TableLeafBoundsAndInteriorPivotsMatchFullRowidSearch) {
+  const BtreePageGeometry geometry = Geometry(4096, 4096);
+  // 1. Dense & sparse leaf table pages via TryBuildTableLeafBounds + TryPeekLeafRowidWithBounds.
+  for (const bool dense : {true, false}) {
+    std::vector<std::int64_t> keys;
+    keys.reserve(64U);
+    for (std::int64_t i = 0; i < 64; ++i) {
+      keys.push_back(dense ? (500 + i) : (500 + i * 3 + (i > 30 ? 17 : 0)));
+    }
+    std::vector<std::vector<std::byte>> cells;
+    cells.reserve(keys.size());
+    for (const std::int64_t key : keys) {
+      cells.push_back(
+          PayloadCell(geometry, BtreePageType::LeafTable, {.payload_size = 8, .rowid = key}));
+    }
+    const std::vector<std::byte> page_bytes =
+        MakeBtreePage(geometry, PageNumber{2}, BtreePageType::LeafTable, cells);
+    const auto page = BtreePageView::Parse(page_bytes, PageNumber{2}, geometry);
+    ASSERT_TRUE(page.has_value());
+
+    TableLeafRowidBounds bounds{};
+    ASSERT_TRUE(page->TryBuildTableLeafBounds(bounds));
+    EXPECT_EQ(keys.front(), bounds.k_first);
+    EXPECT_EQ(keys.back(), bounds.k_last);
+    EXPECT_EQ(dense, bounds.dense);
+
+    for (const std::int64_t target : std::array<std::int64_t, 11>{
+             0, 499, 500, 501, 530, 563, 564, 593, 650, keys.back(), keys.back() + 1}) {
+      const auto slow = page->SearchRowid(target);
+      ASSERT_TRUE(slow.has_value());
+      bool found = false;
+      ByteView local{};
+      ASSERT_TRUE(page->TryPeekLeafRowidWithBounds(target, bounds, found, local));
+      EXPECT_EQ(slow->comparison == 0, found) << "dense=" << dense << " target=" << target;
+      if (found) {
+        EXPECT_EQ(8U, local.size());
+      }
+    }
+  }
+
+  // 2. Interior table page 15-pivot Eytzinger narrowing vs full SearchRowid.
+  std::vector<std::vector<std::byte>> interior_cells;
+  interior_cells.reserve(64U);
+  for (std::uint32_t i = 0; i < 64U; ++i) {
+    std::vector<std::byte> cell(4U);
+    Write32(cell, 0U, 10U + i);
+    AppendVarint(cell, static_cast<std::uint64_t>(i + 1U) * 100U);
+    interior_cells.push_back(std::move(cell));
+  }
+  const std::vector<std::byte> interior_bytes = MakeBtreePage(
+      geometry, PageNumber{3}, BtreePageType::InteriorTable, interior_cells, PageNumber{99});
+  const auto interior = BtreePageView::Parse(interior_bytes, PageNumber{3}, geometry);
+  ASSERT_TRUE(interior.has_value());
+
+  std::array<std::int64_t, 15> pivots{};
+  ASSERT_TRUE(interior->TryBuildTableInteriorPivots(pivots));
+  const std::size_t n = interior->cell_count();
+  for (const std::int64_t target : std::array<std::int64_t, 12>{1, 99, 100, 101, 400, 1600, 3200,
+                                                                3250, 6399, 6400, 6401, 99999}) {
+    const auto slow = interior->SearchRowid(target);
+    ASSERT_TRUE(slow.has_value());
+    std::size_t j = 0U;
+    j += (pivots[j + 7U] < target) ? 8U : 0U;
+    j += (pivots[j + 3U] < target) ? 4U : 0U;
+    j += (pivots[j + 1U] < target) ? 2U : 0U;
+    j += (pivots[j] < target) ? 1U : 0U;
+    std::size_t slot = 0U;
+    if (j < 15U && pivots[j] == target) {
+      slot = ((j + 1U) * n) / 16U;
+    } else {
+      const std::size_t lo = (j == 0U) ? 0U : (((j * n) / 16U) + 1U);
+      const std::size_t hi = (j == 15U) ? n : (((j + 1U) * n) / 16U);
+      ASSERT_TRUE(interior->TrySearchInteriorRowidRange(
+          target, InteriorRowidRange{.lo = lo, .hi = hi}, slot));
+    }
+    EXPECT_EQ(slow->insertion_index, slot) << "target=" << target;
+  }
+
+  // 3. Large TwoInt64 leaf interpolation & narrowed range across duplicates + format-4 const ints.
+  for (const bool desc0 : {false, true}) {
+    for (const bool desc1 : {false, true}) {
+      std::vector<std::pair<std::int64_t, std::int64_t>> pairs;
+      pairs.reserve(120U);
+      for (std::int64_t k0 = 0; k0 < 40; ++k0) {
+        pairs.emplace_back(k0, 0);
+        pairs.emplace_back(k0, 1);
+        pairs.emplace_back(k0, 50 + k0 * 3);
+      }
+      std::ranges::sort(pairs, [&](const auto& a, const auto& b) {
+        if (a.first != b.first) {
+          return desc0 ? (a.first > b.first) : (a.first < b.first);
+        }
+        return desc1 ? (a.second > b.second) : (a.second < b.second);
+      });
+      const auto push_int = [](std::vector<std::byte>& hdr, std::vector<std::byte>& body,
+                               std::int64_t v) {
+        if (v == 0) {
+          hdr.push_back(std::byte{8});
+          return;
+        }
+        if (v == 1) {
+          hdr.push_back(std::byte{9});
+          return;
+        }
+        if (v >= -128 && v <= 127) {
+          hdr.push_back(std::byte{1});
+          body.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(v)));
+          return;
+        }
+        hdr.push_back(std::byte{2});
+        const auto u = static_cast<unsigned>(static_cast<std::uint16_t>(v));
+        body.push_back(static_cast<std::byte>((u >> 8U) & 0xFFU));
+        body.push_back(static_cast<std::byte>(u & 0xFFU));
+      };
+      std::vector<std::vector<std::byte>> idx_cells;
+      idx_cells.reserve(pairs.size());
+      for (const auto& [k0, k1] : pairs) {
+        std::vector<std::byte> hdr{std::byte{3}};
+        std::vector<std::byte> body;
+        push_int(hdr, body, k0);
+        push_int(hdr, body, k1);
+        std::vector<std::byte> cell;
+        AppendVarint(cell, hdr.size() + body.size());
+        cell.insert(cell.end(), hdr.begin(), hdr.end());
+        cell.insert(cell.end(), body.begin(), body.end());
+        idx_cells.push_back(std::move(cell));
+      }
+      const std::vector<std::byte> idx_bytes =
+          MakeBtreePage(geometry, PageNumber{6}, BtreePageType::LeafIndex, idx_cells);
+      const auto idx_page = BtreePageView::Parse(idx_bytes, PageNumber{6}, geometry);
+      ASSERT_TRUE(idx_page.has_value());
+      for (std::size_t i = 0U; i < pairs.size(); ++i) {
+        BtreePageSearchResult found{};
+        ASSERT_TRUE(idx_page->TrySearchIndexTwoInt64(
+            IndexTwoInt64ProbeOptions{
+                .target0 = pairs[i].first,
+                .target1 = pairs[i].second,
+                .prefix_bias = 0,
+                .descending0 = desc0,
+                .descending1 = desc1,
+                .allow_const_ints = true,
+            },
+            found));
+        EXPECT_EQ(0, found.comparison);
+        EXPECT_EQ(i, found.cell_index);
+      }
+      for (const auto& [m0, m1] : std::array<std::pair<std::int64_t, std::int64_t>, 4>{
+               {{-5, 0}, {0, 2}, {19, 10}, {99, 0}}}) {
+        BtreePageSearchResult miss{};
+        ASSERT_TRUE(idx_page->TrySearchIndexTwoInt64(
+            IndexTwoInt64ProbeOptions{
+                .target0 = m0,
+                .target1 = m1,
+                .prefix_bias = 0,
+                .descending0 = desc0,
+                .descending1 = desc1,
+                .allow_const_ints = true,
+            },
+            miss));
+        EXPECT_NE(0, miss.comparison);
+      }
     }
   }
 }

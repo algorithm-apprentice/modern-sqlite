@@ -336,6 +336,9 @@ std::expected<void, ParseError> Parser::ParseFromJoinList(std::vector<TableSourc
            EqualsAsciiCaseInsensitive(Text(Peek()), "right") ||
            EqualsAsciiCaseInsensitive(Text(Peek()), "full") ||
            EqualsAsciiCaseInsensitive(Text(Peek()), "natural")))) {
+    if (out.size() == 1U && out.capacity() < 4U) {
+      out.reserve(4U);
+    }
     const Token operation = Consume();
     const bool natural = operation.kind == TokenKind::JoinKeyword &&
                          EqualsAsciiCaseInsensitive(Text(operation), "natural");

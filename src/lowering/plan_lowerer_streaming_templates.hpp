@@ -184,13 +184,16 @@ template <typename RowConsumer>
         return opened;
       }
     }
-    if (source.cursor.has_value()) {
+    const bool skip_direct_working =
+        recursive_working_row_base_.has_value() && source.declaration != nullptr &&
+        source.declaration->kind == BoundSourceKind::RecursiveWorkingTable;
+    if (source.cursor.has_value() && !skip_direct_working && !IsHoistedReadCursor(*source.cursor)) {
       if (auto opened = Append(OpenReadCursorInstruction{.cursor = *source.cursor});
           !opened.has_value()) {
         return opened;
       }
     }
-    if (source.table_cursor.has_value()) {
+    if (source.table_cursor.has_value() && !IsHoistedReadCursor(*source.table_cursor)) {
       if (auto opened =
               Append(OpenReadCursorInstruction{.cursor = AssumeValue(source.table_cursor)});
           !opened.has_value()) {

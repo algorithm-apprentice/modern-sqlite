@@ -221,6 +221,15 @@ Result<bool> Vm::Impl::ExecFastOpenRead(const FastOp& op) {
     return false;
   }
   if ((op.flags & vm_detail::kFastOpFlagOpenReadTable) != 0U) {
+    if (rt.peek_single_row_eligible) {
+      auto opened = TryOpenPeekSingleRowCursor(CursorId{op.a});
+      if (!opened.has_value()) {
+        return std::unexpected(std::move(opened.error()));
+      }
+      if (*opened) {
+        return true;
+      }
+    }
     if (auto& tbl = rt.reusable_table_cursor; tbl.has_value()) {
       TableBtreeCursor& cursor = *tbl;
       if (cursor.TryReopenFast(*database_, PageNumber(op.d))) {
@@ -253,10 +262,15 @@ Result<bool> Vm::Impl::ExecFastOpenRead(const FastOp& op) {
 Result<bool> Vm::Impl::ExecFastNullRow(const FastOp& op) {
   RuntimeCursor& rt = cursors_[op.a];
   rt.ClearRecordCache();
-  const bool can_park = op.flags == 0U && write_cursors_.empty() && pager_ != nullptr &&
-                        pager_->cache_page_count() < pager_->cache_capacity_pages();
   const auto target_state =
       op.flags != 0U ? RuntimeCursor::RowState::VirtualNull : RuntimeCursor::RowState::Ordinary;
+  if (rt.peek_single_row_active) {
+    rt.peek_single_row_rowid.reset();
+    rt.row_state = target_state;
+    return true;
+  }
+  const bool can_park = op.flags == 0U && write_cursors_.empty() && pager_ != nullptr &&
+                        pager_->cache_page_count() < pager_->cache_capacity_pages();
   if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
     if (can_park) {
       tbl->ParkPosition();
@@ -285,18 +299,74 @@ Result<bool> Vm::Impl::ExecFastNullRow(const FastOp& op) {
   return false;
 }
 
+bool Vm::Impl::TryPopulateFastRowForReadField(RuntimeCursor& rt) noexcept {
+  if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+    ByteView local{};
+    std::int64_t rid = 0;
+    if (tbl->TryBorrowLocalPayload(local, &rid)) {
+      if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+        rt.columns.Invalidate();
+      }
+      rt.row_bytes = local;
+      rt.fast_rowid = rid;
+      rt.column_cache_status = 0;
+      rt.fast_row_counter = fast_row_epoch_;
+      rt.has_fast_local_row = true;
+      rt.has_fast_rowid = true;
+      rt.fast_columns_ready = false;
+      return true;
+    }
+    return false;
+  }
+  if (const auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+    ByteView local{};
+    if (idx->TryBorrowLocalPayload(local)) {
+      if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+        rt.columns.Invalidate();
+      }
+      rt.row_bytes = local;
+      rt.column_cache_status = 0;
+      rt.fast_row_counter = fast_row_epoch_;
+      rt.has_fast_local_row = true;
+      rt.has_fast_rowid = false;
+      rt.fast_columns_ready = false;
+      return true;
+    }
+    return false;
+  }
+  if (const auto* rel = std::get_if<RelationId>(&rt.storage);
+      rel != nullptr && (rel->value() >= relation_subtypes_.size() ||
+                         relation_subtypes_[rel->value()].subtypes.empty())) {
+    ByteView local{};
+    if (Relation(*rel).TryBorrowCurrentBytes(local)) {
+      if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+        rt.columns.Invalidate();
+      }
+      rt.row_bytes = local;
+      rt.column_cache_status = 0;
+      rt.fast_row_counter = fast_row_epoch_;
+      rt.has_fast_local_row = true;
+      rt.has_fast_rowid = false;
+      rt.fast_columns_ready = false;
+      return true;
+    }
+  }
+  return false;
+}
+
 // Returns 0 = continue (in range), 1 = ended (jump to op.d), 2 = fallback to Execute.
-Result<std::uint8_t> Vm::Impl::ExecFastCheckIndexRange1(const FastOp& op, bool allow_format4_ints) {
+std::uint8_t Vm::Impl::ExecFastCheckIndexRange1(const FastOp& op,
+                                                bool allow_format4_ints) noexcept {
   RuntimeCursor& rt = cursors_[op.a];
   if (rt.row_state != RuntimeCursor::RowState::Ordinary || !rt.has_fast_local_row ||
       rt.fast_row_counter != fast_row_epoch_) {
-    return std::uint8_t{2U};
+    return 2U;
   }
   const SqlValue& kv = registers_[op.b];
   const SqlValueType kt = kv.type();
   if (kt != SqlValueType::Integer && kt != SqlValueType::Real &&
       !(kt == SqlValueType::Text && (op.flags & vm_detail::kFastOpFlagIndexBin) != 0U)) {
-    return std::uint8_t{2U};
+    return 2U;
   }
   const FastRecordScalar col = TryReadInlineRecordField(rt.row_bytes, 0U, allow_format4_ints);
   bool compared = false;
@@ -319,7 +389,7 @@ Result<std::uint8_t> Vm::Impl::ExecFastCheckIndexRange1(const FastOp& op, bool a
     compared = true;
   }
   if (!compared) {
-    return std::uint8_t{2U};
+    return 2U;
   }
   if ((op.flags & vm_detail::kFastOpFlagIndexDesc) != 0U) {
     cmp = -cmp;
@@ -342,7 +412,7 @@ Result<std::uint8_t> Vm::Impl::ExecFastCheckIndexRange1(const FastOp& op, bool a
       ended = cmp <= 0;
       break;
   }
-  return ended ? std::uint8_t{1U} : std::uint8_t{0U};
+  return ended ? 1U : 0U;
 }
 
 // Returns 0 = found (continue), 1 = missing (jump to op.d), 2 = fallback to Execute.

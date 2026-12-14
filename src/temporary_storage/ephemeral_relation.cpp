@@ -759,12 +759,13 @@ Result<EphemeralInsertResult> EphemeralRelation::Impl::InsertMemoryValues(
     return std::unexpected(std::move(probed.error()));
   }
   const bool allow_const = descriptor.record_options.schema_format >= DatabaseSchemaFormat::Four;
-  std::array<std::byte, 256> stack_rec{};
+  if (probed->found_entry.has_value() && mode == EphemeralInsertMode::KeepExisting) {
+    return EphemeralInsertResult::Duplicate;
+  }
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  std::array<std::byte, 256> stack_rec;
   ByteView preencoded{};
   if (probed->found_entry.has_value()) {
-    if (mode == EphemeralInsertMode::KeepExisting) {
-      return EphemeralInsertResult::Duplicate;
-    }
     preencoded = TryEncodeValuesStack(values, allow_const, stack_rec);
     if (!preencoded.empty()) {
       auto dst = AllocateInSlab(mem, preencoded.size());
@@ -1219,6 +1220,46 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertValues(std::span<const Sq
   }
 
   if (impl_->memory_eligible && !impl_->has_btree()) {
+    if (mode == EphemeralInsertMode::KeepExisting && impl_->all_binary_key_collations &&
+        impl_->memory.has_value() && !impl_->memory->buckets.empty()) {
+      const auto& mem = *impl_->memory;
+      const std::span<const SqlValue> key = values.first(impl_->descriptor.key_field_count);
+      const std::uint64_t hash = HashValueKeyPrefix(key, impl_->hash_collations);
+      const std::size_t mask = mem.buckets.size() - 1U;
+      std::size_t slot = static_cast<std::size_t>(hash) & mask;
+      const bool allow_const =
+          impl_->descriptor.record_options.schema_format >= DatabaseSchemaFormat::Four;
+      const bool single_int = key.size() == 1U && key[0].type() == SqlValueType::Integer;
+      const bool single_text = key.size() == 1U && key[0].type() == SqlValueType::Text;
+      while (true) {
+        const std::uint32_t entry_idx = mem.buckets[slot];
+        if (entry_idx == Impl::kEmptyBucket) {
+          break;
+        }
+        if (entry_idx != Impl::kTombstoneBucket) {
+          const auto& entry = mem.entries[entry_idx];
+          if (entry.hash == hash) {
+            if (single_int) {
+              const FastRecordScalar fast = TryReadInlineRecordField(entry.bytes, 0U, allow_const);
+              if (fast.kind == FastRecordScalarKind::Integer &&
+                  fast.integer_value == SqlValueAccess::Integer(key[0])) {
+                return EphemeralInsertResult::Duplicate;
+              }
+            } else if (single_text) {
+              const FastRecordScalar fast = TryReadInlineRecordField(entry.bytes, 0U, allow_const);
+              if (fast.kind == FastRecordScalarKind::Text &&
+                  AsStringView(fast.bytes_value) == SqlValueAccess::Text(key[0]).bytes()) {
+                return EphemeralInsertResult::Duplicate;
+              }
+            } else if (key.size() >= 2U &&
+                       TryCompareRecordBinaryKeyFast(entry.bytes, key, allow_const) > 0) {
+              return EphemeralInsertResult::Duplicate;
+            }
+          }
+        }
+        slot = (slot + 1U) & mask;
+      }
+    }
     auto inserted = impl_->InsertMemoryValues(values, mode);
     if (inserted.has_value()) {
       return *inserted;
