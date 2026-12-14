@@ -1292,14 +1292,4 @@ Result<SyntaxTree> SyntaxTree::CreateFromParser(std::string source,
                     std::move(select_queries), explain_mode,           source_offset};
 }
 
-const Expression& SyntaxTree::expression(ExpressionId id) const noexcept {
-  assert(id.value < expressions_.size());
-  return expressions_[id.value];
-}
-
-const SelectStatement& SyntaxTree::select_query(SelectQueryId id) const noexcept {
-  assert(id.value < select_queries_.size());
-  return select_queries_[id.value];
-}
-
 }  // namespace modern_sqlite

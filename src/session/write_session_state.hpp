@@ -208,7 +208,7 @@ struct WriteSession::State final : public session_detail::PragmaVtabSessionHost 
   [[nodiscard]] Status CleanupPreparation();
   [[nodiscard]] Status InitializePrepareCatalog();
   [[nodiscard]] Status RefreshCatalog();
-  [[nodiscard]] Result<session_detail::CompiledStatement> Compile(SyntaxTree tree,
+  [[nodiscard]] Result<session_detail::CompiledStatement> Compile(SyntaxTree& tree,
                                                                   bool* schema_check = nullptr);
 
   struct SavepointFkSnapshot {

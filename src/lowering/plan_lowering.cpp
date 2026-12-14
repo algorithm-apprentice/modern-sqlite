@@ -483,28 +483,29 @@ LoweringResult<void> PlanLowerer::PrepareMutationQueries() {
 }
 
 LoweringResult<void> PlanLowerer::CreateStatementBuilder(CatalogVersion version) {
-  auto created = ProgramBuilder::Create(
-      SchemaVersionRequirement{
-          .schema_cookie = version.schema_cookie,
-          .generation = version.generation,
-      },
-      ProgramResourceCounts{
-          .registers = 0,
-          .parameters = parameter_count_,
-      },
-      limits_);
+  auto created = ProgramBuilder::EmplaceInto(builder_,
+                                             SchemaVersionRequirement{
+                                                 .schema_cookie = version.schema_cookie,
+                                                 .generation = version.generation,
+                                             },
+                                             ProgramResourceCounts{
+                                                 .registers = 0,
+                                                 .parameters = parameter_count_,
+                                             },
+                                             limits_);
   if (!created.has_value()) {
     return std::unexpected(ProgramFailure(created.error(), "unable to create bytecode builder"));
   }
-  if (auto registers = created->AllocateRegisters(register_count_); !registers.has_value()) {
+  ProgramBuilder& builder = AssumeValue(builder_);
+  if (auto registers = builder.AllocateRegisters(register_count_); !registers.has_value()) {
     return std::unexpected(
         ProgramFailure(registers.error(), "unable to allocate initial bytecode registers"));
   }
   const std::size_t est_insns = std::clamp<std::size_t>(
-      16U + (expressions_.size() * 2U) + static_cast<std::size_t>(register_count_) +
+      8U + (expressions_.size() * 2U) + static_cast<std::size_t>(register_count_) +
           (aggregate_invocations_.size() * 16U) +
           (bound_select_ != nullptr ? bound_select_->owner().query_count() * 8U : 0U),
-      16U, 512U);
+      12U, 512U);
   const std::size_t est_labels = std::clamp<std::size_t>(est_insns / 5U, 4U, 48U);
   std::size_t est_constants = 0U;
   for (const BoundExpression& expression : expressions_) {
@@ -544,7 +545,7 @@ LoweringResult<void> PlanLowerer::CreateStatementBuilder(CatalogVersion version)
     est_cursors = 1U;
     est_write_cursors = 1U + bound_delete_->target().indexes.size();
   }
-  created->HintEmissionCapacity(EmissionCapacityHint{
+  builder.HintEmissionCapacity(EmissionCapacityHint{
       .instructions = est_insns,
       .labels = est_labels,
       .constants = est_constants,
@@ -553,11 +554,10 @@ LoweringResult<void> PlanLowerer::CreateStatementBuilder(CatalogVersion version)
       .write_cursors = est_write_cursors,
       .aggregates = aggregate_invocations_.size(),
   });
-  builder_.emplace(std::move(*created));
   return {};
 }
 
-LowerPlanResult PlanLowerer::RunRead() {
+LoweringResult<std::vector<ResultColumnMetadata>> PlanLowerer::EmitReadToBuilder() {
   if (auto prepared = PrepareReadLayout(); !prepared.has_value()) {
     return std::unexpected(std::move(prepared.error()));
   }
@@ -623,10 +623,29 @@ LowerPlanResult PlanLowerer::RunRead() {
         .origin_name = column.origin_name,
     });
   }
+  return result_columns;
+}
 
-  auto built =
-      ConvertProgramResult(std::move(AssumeValue(builder_)).Build(std::move(result_columns)),
-                           "lowered bytecode failed verification");
+LowerPlanResult PlanLowerer::RunRead() {
+  auto cols = EmitReadToBuilder();
+  if (!cols.has_value()) {
+    return std::unexpected(std::move(cols.error()));
+  }
+  auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).Build(std::move(*cols)),
+                                    "lowered bytecode failed verification");
+  if (!built.has_value()) {
+    return std::unexpected(std::move(built.error()));
+  }
+  return std::move(*built);
+}
+
+LowerPlanSharedResult PlanLowerer::RunReadShared() {
+  auto cols = EmitReadToBuilder();
+  if (!cols.has_value()) {
+    return std::unexpected(std::move(cols.error()));
+  }
+  auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).BuildShared(std::move(*cols)),
+                                    "lowered bytecode failed verification");
   if (!built.has_value()) {
     return std::unexpected(std::move(built.error()));
   }
@@ -2138,6 +2157,17 @@ LowerPlanResult LowerPlan(const PhysicalPlan& plan, ProgramLimits limits) {
   }
   lowering_detail::StatementLoweringState state;
   return lowering_detail::PlanLowerer(plan, limits, state).Run();
+}
+
+LowerPlanSharedResult LowerPlanShared(const PhysicalPlan& plan, ProgramLimits limits) {
+  if (!plan.valid()) {
+    return std::unexpected(PlanLoweringError{
+        .code = PlanLoweringErrorCode::InvalidInput,
+        .detail = "physical plan is invalid",
+    });
+  }
+  lowering_detail::StatementLoweringState state;
+  return lowering_detail::PlanLowerer(plan, limits, state).RunReadShared();
 }
 
 LowerPlanResult LowerPlan(const PhysicalMutationPlan& plan, ProgramLimits limits) {

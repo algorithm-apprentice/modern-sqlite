@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -202,6 +203,8 @@ class Parser final {
  public:
   Parser(Utf8View source, ByteOffset base_offset, ParseOptions options,
          ExplainMode explain_mode = ExplainMode::None) noexcept;
+  Parser(Utf8View source, ByteOffset base_offset, ParseOptions options, ExplainMode explain_mode,
+         Token first_token, ByteOffset lexer_offset) noexcept;
   [[nodiscard]] ParseResult Parse();
 
  private:
@@ -228,7 +231,21 @@ class Parser final {
   [[nodiscard]] Token Contextualize(Token token) const noexcept;
   [[nodiscard]] Token ReadSignificant() noexcept;
   [[nodiscard]] Token FillLookahead(std::size_t index) noexcept;
-  [[nodiscard]] Token Peek(std::size_t index = 0) noexcept {
+  [[nodiscard]] Token Peek() noexcept {
+    if (lookahead_count_ != 0U) [[likely]] {
+      return lookahead_[0];
+    }
+    Token token = lexer_.NextSignificant();
+    if (token.kind == TokenKind::Window || token.kind == TokenKind::Over ||
+        token.kind == TokenKind::Filter) [[unlikely]] {
+      token = Contextualize(token);
+    }
+    last_read_kind_ = token.kind;
+    lookahead_[0] = token;
+    lookahead_count_ = 1U;
+    return token;
+  }
+  [[nodiscard]] Token Peek(std::size_t index) noexcept {
     assert(index < lookahead_.size());
     if (lookahead_count_ > index) [[likely]] {
       return lookahead_[index];
@@ -273,7 +290,8 @@ class Parser final {
     expressions_.emplace_back();
     expressions_.back().span = span;
     expressions_.back().payload.template emplace<std::remove_cvref_t<Payload>>(std::move(payload));
-    expression_depths_.push_back(depth);
+    expression_depths_.push_back(static_cast<std::uint32_t>(
+        std::min<std::size_t>(depth, std::numeric_limits<std::uint32_t>::max())));
     return id;
   }
   [[nodiscard]] std::size_t Depth(ExpressionId id) const noexcept;
@@ -429,7 +447,7 @@ class Parser final {
   std::optional<TokenKind> last_read_kind_;
   ByteOffset last_consumed_end_;
   std::vector<Expression> expressions_;
-  compiler_detail::SmallBuffer<std::size_t, 64U> expression_depths_;
+  compiler_detail::SmallBuffer<std::uint32_t, 64U> expression_depths_;
   std::vector<SelectStatement> select_queries_;
   std::size_t query_recursion_depth_ = 0;
   ParseOptions options_;

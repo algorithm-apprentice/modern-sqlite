@@ -1347,14 +1347,24 @@ LoweringResult<std::optional<PlanLowerer::DirectColumnSource>> PlanLowerer::Find
   if (bound_select_ == nullptr) {
     return std::optional<DirectColumnSource>{};
   }
-  const BoundExpression expression{.payload = column};
-  const auto identity = BoundSourceLeafIdentityOf(expression, bound_select_->source_columns());
-  auto owner = SourceFrame(AssumeValue(identity));
-  if (!owner.has_value()) {
-    return std::unexpected(std::move(owner.error()));
+  const std::span<const BoundSourceColumn> src_cols = source_columns_;
+  if (column.column.value() >= src_cols.size()) [[unlikely]] {
+    return std::unexpected(InternalFailure("bound column ID is out of range"));
   }
-  if (*owner != this) {
-    return (*owner)->FindDirectColumnSource(column);
+  const BoundSourceColumn& src_col = src_cols[column.column.value()];
+  if (!bound_select_->query().captures.empty()) [[unlikely]] {
+    const BoundSourceLeafIdentity identity{
+        .source = src_col.source,
+        .column =
+            src_col.rowid_alias ? std::nullopt : std::optional<BoundSourceColumnId>{column.column},
+    };
+    auto owner = SourceFrame(identity);
+    if (!owner.has_value()) {
+      return std::unexpected(std::move(owner.error()));
+    }
+    if (*owner != this) {
+      return (*owner)->FindDirectColumnSource(column);
+    }
   }
   if (((grouped_aggregate_query_ || global_representative_query_) &&
        read_registers_->aggregate_expression_source !=
@@ -1367,7 +1377,7 @@ LoweringResult<std::optional<PlanLowerer::DirectColumnSource>> PlanLowerer::Find
       !source_cursor_fields_[column.column.value()].has_value()) {
     return std::unexpected(InternalFailure("bound column has no cursor field"));
   }
-  auto binding = SourceCursor(bound_select_->source_columns()[column.column.value()].source);
+  auto binding = SourceCursor(src_col.source);
   if (!binding.has_value()) {
     return std::unexpected(std::move(binding.error()));
   }
@@ -1435,10 +1445,17 @@ LoweringResult<void> PlanLowerer::EmitColumnValue(const BoundColumnExpression& c
       });
     }
   }
-  if (bound_select_ != nullptr) {
-    const BoundExpression expression{.payload = column};
-    const auto identity = BoundSourceLeafIdentityOf(expression, bound_select_->source_columns());
-    auto owner = SourceFrame(AssumeValue(identity));
+  if (bound_select_ != nullptr && !bound_select_->query().captures.empty()) [[unlikely]] {
+    if (column.column.value() >= source_columns_.size()) [[unlikely]] {
+      return std::unexpected(InternalFailure("bound column ID is out of range"));
+    }
+    const BoundSourceColumn& src_col = source_columns_[column.column.value()];
+    const BoundSourceLeafIdentity identity{
+        .source = src_col.source,
+        .column =
+            src_col.rowid_alias ? std::nullopt : std::optional<BoundSourceColumnId>{column.column},
+    };
+    auto owner = SourceFrame(identity);
     if (!owner.has_value()) {
       return std::unexpected(std::move(owner.error()));
     }
@@ -1474,22 +1491,22 @@ LoweringResult<void> PlanLowerer::EmitColumnValue(const BoundColumnExpression& c
   }
   if (bound_select_ != nullptr && column.column.value() < source_cursor_fields_.size() &&
       source_cursor_fields_[column.column.value()].has_value() &&
-      column.column.value() < source_field_real_affinity_.size()) {
-    auto binding = SourceCursor(bound_select_->source_columns()[column.column.value()].source);
+      column.column.value() < source_field_real_affinity_.size()) [[likely]] {
+    auto binding = SourceCursor(source_columns_[column.column.value()].source);
     if (!binding.has_value()) {
       return std::unexpected(std::move(binding.error()));
     }
+    const CursorFieldId field_id = AssumeValue(source_cursor_fields_[column.column.value()]);
+    const bool real_aff = source_field_real_affinity_[column.column.value()] != 0U;
     if (binding->is_recursive_working && recursive_working_row_base_.has_value()) {
-      const std::uint32_t field_idx =
-          AssumeValue(source_cursor_fields_[column.column.value()]).value();
       if (auto copied = Append(CopyInstruction{
-              .input = RegisterId{recursive_working_row_base_->value() + field_idx},
+              .input = RegisterId{recursive_working_row_base_->value() + field_id.value()},
               .output = destination,
           });
           !copied.has_value()) {
         return copied;
       }
-      if (source_field_real_affinity_[column.column.value()]) {
+      if (real_aff) {
         return Append(RealAffinityInstruction{.input = destination, .output = destination});
       }
       return {};
@@ -1497,17 +1514,18 @@ LoweringResult<void> PlanLowerer::EmitColumnValue(const BoundColumnExpression& c
     if (binding->hash_join.has_value()) {
       if (auto read = Append(ReadHashJoinFieldInstruction{
               .hash_join = *binding->hash_join,
-              .field = AssumeValue(source_cursor_fields_[column.column.value()]).value(),
+              .field = field_id.value(),
               .output = destination,
           });
           !read.has_value()) {
         return read;
       }
-      if (source_field_real_affinity_[column.column.value()]) {
+      if (real_aff) {
         return Append(RealAffinityInstruction{.input = destination, .output = destination});
       }
       return {};
     }
+    return EmitCursorFieldValue(binding->cursor, field_id, destination, real_aff);
   }
   auto direct = FindDirectColumnSource(column);
   if (!direct.has_value()) {

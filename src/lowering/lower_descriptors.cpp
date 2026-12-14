@@ -932,13 +932,23 @@ LoweringResult<void> PlanLowerer::AddStreamingAggregateDescriptors() {
 }
 
 LoweringResult<SymbolId> PlanLowerer::SymbolForName(std::string_view name) {
+  if (binary_symbol_.has_value() && name == "BINARY") [[likely]] {
+    return *binary_symbol_;
+  }
   const std::span<const std::string> existing = AssumeValue(builder_).symbols();
   for (std::size_t index = 0; index < existing.size(); ++index) {
     if (NamesEqual(existing[index], name)) {
+      if (!binary_symbol_.has_value() && name == "BINARY") {
+        binary_symbol_ = SymbolId{static_cast<std::uint32_t>(index)};
+      }
       return SymbolId{static_cast<std::uint32_t>(index)};
     }
   }
-  return AddNamedSymbol(name);
+  auto added = AddNamedSymbol(name);
+  if (added.has_value() && !binary_symbol_.has_value() && name == "BINARY") {
+    binary_symbol_ = *added;
+  }
+  return added;
 }
 
 LoweringResult<CursorFieldSource> PlanLowerer::CatalogFieldSource(const CatalogColumn& column,
@@ -1408,19 +1418,35 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       }
       descriptor.record_field_count = table.stored_column_count;
       descriptor.fields.reserve(active_columns.size());
+      const std::optional<ColumnId> rowid_col = table.rowid_alias;
+      const std::size_t table_col_count = table.columns.size();
       for (std::size_t index = 0; index < active_columns.size(); ++index) {
         const std::size_t source_index = active_source_column_begin_ + index;
         const BoundSourceColumn& source_column = active_columns[index];
         if (!source_column.catalog_column.has_value() ||
-            source_column.catalog_column->value >= table.columns.size()) {
+            source_column.catalog_column->value >= table_col_count) [[unlikely]] {
           return std::unexpected(InternalFailure("bound source column is not a table column"));
         }
         const ColumnId column_id = *source_column.catalog_column;
-        auto field = CatalogFieldSource(table, column_id);
-        if (!field.has_value()) {
-          return std::unexpected(std::move(field.error()));
+        if (rowid_col.has_value() && *rowid_col == column_id) {
+          descriptor.fields.push_back(
+              CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0});
+        } else {
+          const CatalogColumn& col = table.columns[column_id.value];
+          if (!col.default_expression.has_value() && !col.is_virtual() &&
+              col.storage_index.has_value()) [[likely]] {
+            descriptor.fields.push_back(CursorFieldSource{
+                .kind = CursorFieldSourceKind::RecordField,
+                .record_field = *col.storage_index,
+            });
+          } else {
+            auto field = CatalogFieldSource(table, column_id);
+            if (!field.has_value()) {
+              return std::unexpected(std::move(field.error()));
+            }
+            descriptor.fields.push_back(*field);
+          }
         }
-        descriptor.fields.push_back(*field);
         source_field_real_affinity_[source_index] =
             source_column.affinity == TypeAffinity::Real ? std::uint8_t{1U} : std::uint8_t{0U};
         source_cursor_fields_[source_index] =

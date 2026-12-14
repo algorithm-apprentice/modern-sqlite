@@ -52,8 +52,9 @@ Vm::Impl::Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimi
       coroutines_(program.coroutines().size()),
       once_epochs_(program.once_site_count()),
       resolved_collations_(program.symbols().size(), nullptr) {
-  InitWindowSubtypeTracking();
-  InitPeekSingleRowEligibility();
+  if (!program.windows().empty()) [[unlikely]] {
+    InitWindowSubtypeTracking();
+  }
   has_any_aux_capabilities_ = !sorters_.empty() || !top_ns_.empty() || !hash_groups_.empty() ||
                               !hash_joins_.empty() || !relations_.empty() || !aggregates_.empty();
 }

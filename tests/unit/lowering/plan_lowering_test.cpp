@@ -12725,5 +12725,29 @@ TEST(PlanLowering, SelectsHashJoinModeWhenEligibleAndFallsBackOtherwise) {
   EXPECT_EQ(RelationPurpose::Lookup, reversed.relation(RelationId{0}).relation_purpose);
 }
 
+TEST(PlanLowering, LowerPlanSharedMatchesLowerPlan) {
+  const CatalogSnapshotPtr catalog = TestCatalog();
+  for (const std::string_view sql : {
+           "SELECT name, score FROM items WHERE id = 2",
+           "SELECT a.id, b.name FROM items a JOIN items b ON b.id = a.id ORDER BY a.id DESC LIMIT "
+           "2",
+           "SELECT name, count(*), sum(score) FROM items GROUP BY name HAVING count(*) > 0",
+       }) {
+    SCOPED_TRACE(sql);
+    const PhysicalPlan plan = OptimizeOrThrow(sql, catalog);
+    const auto by_value = LowerPlan(plan);
+    ASSERT_TRUE(by_value.has_value()) << by_value.error().detail;
+    const auto by_shared = LowerPlanShared(plan);
+    ASSERT_TRUE(by_shared.has_value()) << by_shared.error().detail;
+    ASSERT_NE(nullptr, *by_shared);
+    EXPECT_EQ(by_value->instructions().size(), (*by_shared)->instructions().size());
+    EXPECT_EQ(by_value->cursors().size(), (*by_shared)->cursors().size());
+    EXPECT_EQ(by_value->constants().size(), (*by_shared)->constants().size());
+    EXPECT_EQ(by_value->symbols().size(), (*by_shared)->symbols().size());
+    EXPECT_EQ(by_value->result_columns().size(), (*by_shared)->result_columns().size());
+    EXPECT_EQ(by_value->verification_metrics(), (*by_shared)->verification_metrics());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

@@ -153,8 +153,7 @@ Result<void> WriteStatement::Impl::Recompile() {
     ~CompileVtabScope() { flag = prev; }
   };
   const CompileVtabScope vtab_scope{state->compile_allow_virtual_tables, allow_virtual_tables};
-  auto compiled =
-      session_detail::CompilePreparedStatement(*state, std::move(*parsed->tree), Utf8View{sql});
+  auto compiled = session_detail::CompilePreparedStatement(*state, *parsed->tree, Utf8View{sql});
   if (!compiled.has_value()) {
     return std::unexpected(std::move(compiled.error()));
   }

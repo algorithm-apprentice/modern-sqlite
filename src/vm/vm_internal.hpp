@@ -1321,7 +1321,6 @@ struct Vm::Impl {
   void InvalidateRelationBorrower(RelationId id) noexcept;
 
   [[nodiscard]] vm_detail::RuntimeWriteCursor& WriteCursor(WriteCursorId cursor_id) noexcept;
-  void InitPeekSingleRowEligibility();
   void DeactivatePeekSingleRowCursor(vm_detail::RuntimeCursor& rt) noexcept {
     if (rt.peek_single_row_active) {
       rt.peek_single_row_active = false;

@@ -882,99 +882,6 @@ void Vm::Impl::InvalidateRelationBorrower(RelationId id) noexcept {
     Cursor(*borrower).ClearRecordCache();
   }
 }
-void Vm::Impl::InitPeekSingleRowEligibility() {
-  if (cursors_.empty()) {
-    return;
-  }
-  const bool is_write =
-      program_->transaction_access() == ProgramTransactionAccess::Write || !write_cursors_.empty();
-  if (is_write && (cursors_.size() != 1U || write_cursors_.empty())) {
-    return;
-  }
-  std::size_t remaining_candidates = 0U;
-  for (std::size_t i = 0U; i < cursors_.size(); ++i) {
-    const ReadCursorDescriptor& desc = program_->cursor(CursorId{static_cast<std::uint32_t>(i)});
-    if (desc.database_index == 0U && desc.storage == CursorStorageKind::RowIdTable) {
-      cursors_[i].peek_single_row_eligible = true;
-      ++remaining_candidates;
-    }
-  }
-  if (remaining_candidates == 0U) {
-    return;
-  }
-  const auto disqualify = [&](CursorId cursor) noexcept {
-    if (cursor.value() < cursors_.size() && cursors_[cursor.value()].peek_single_row_eligible) {
-      cursors_[cursor.value()].peek_single_row_eligible = false;
-      --remaining_candidates;
-    }
-  };
-  for (const Instruction& ins : program_->instructions()) {
-    switch (InstructionKindOf(ins)) {
-      case InstructionKind::SeekRowId: {
-        const auto& op = InstructionGet<SeekRowIdInstruction>(ins);
-        if (op.mode != RowIdSeekMode::Equal) {
-          disqualify(op.cursor);
-        }
-        break;
-      }
-      case InstructionKind::SeekTableRowId: {
-        const auto& op = InstructionGet<SeekTableRowIdInstruction>(ins);
-        if (is_write || op.without_rowid_pk_count != 0U) {
-          disqualify(op.cursor);
-        }
-        break;
-      }
-      case InstructionKind::OpenMutation:
-        disqualify(InstructionGet<OpenMutationCursorInstruction>(ins).cursor);
-        break;
-      case InstructionKind::Rewind:
-        disqualify(InstructionGet<RewindInstruction>(ins).cursor);
-        break;
-      case InstructionKind::Next:
-        disqualify(InstructionGet<NextInstruction>(ins).cursor);
-        break;
-      case InstructionKind::Last:
-        disqualify(InstructionGet<LastInstruction>(ins).cursor);
-        break;
-      case InstructionKind::Previous:
-        disqualify(InstructionGet<PreviousInstruction>(ins).cursor);
-        break;
-      case InstructionKind::SeekIndex:
-        disqualify(InstructionGet<SeekIndexInstruction>(ins).cursor);
-        break;
-      case InstructionKind::CheckIndexRange:
-        disqualify(InstructionGet<CheckIndexRangeInstruction>(ins).cursor);
-        break;
-      case InstructionKind::DeleteCurrentTable:
-        disqualify(InstructionGet<DeleteCurrentTableInstruction>(ins).cursor);
-        break;
-      case InstructionKind::UpdateCurrentTable:
-        disqualify(InstructionGet<UpdateCurrentTableInstruction>(ins).cursor);
-        break;
-      case InstructionKind::ComputeIndexStat1:
-        disqualify(InstructionGet<ComputeIndexStat1Instruction>(ins).cursor);
-        break;
-      case InstructionKind::ComputeTableStat1:
-        disqualify(InstructionGet<ComputeTableStat1Instruction>(ins).cursor);
-        break;
-      case InstructionKind::SeekRelationPrefix:
-        disqualify(InstructionGet<SeekRelationPrefixInstruction>(ins).cursor);
-        break;
-      case InstructionKind::NextRelationPrefix:
-        disqualify(InstructionGet<NextRelationPrefixInstruction>(ins).cursor);
-        break;
-      case InstructionKind::FilterVirtualCursor:
-        disqualify(InstructionGet<FilterVirtualCursorInstruction>(ins).cursor);
-        break;
-      default:
-        break;
-    }
-    if (remaining_candidates == 0U) {
-      break;
-    }
-  }
-}
-
 Result<bool> Vm::Impl::TryOpenPeekSingleRowCursor(CursorId cursor_id) {
   RuntimeCursor& rt = Cursor(cursor_id);
   if (!rt.peek_single_row_eligible || (writer_ == nullptr && database_ == nullptr)) {
@@ -2224,43 +2131,127 @@ Status Vm::Impl::Initialize() {
   }
 
   const std::span<const Instruction> instructions = program_->instructions();
+  const bool peek_is_write =
+      program_->transaction_access() == ProgramTransactionAccess::Write || !write_cursors_.empty();
+  std::size_t peek_candidates = 0U;
+  if (!cursors_.empty() && (!peek_is_write || (cursors_.size() == 1U && !write_cursors_.empty()))) {
+    for (std::size_t i = 0U; i < cursors_.size(); ++i) {
+      const ReadCursorDescriptor& desc = program_->cursor(CursorId{static_cast<std::uint32_t>(i)});
+      if (desc.database_index == 0U && desc.storage == CursorStorageKind::RowIdTable) {
+        cursors_[i].peek_single_row_eligible = true;
+        ++peek_candidates;
+      }
+    }
+  }
+  const auto disqualify_peek = [&](CursorId cursor) noexcept {
+    if (peek_candidates != 0U && cursor.value() < cursors_.size() &&
+        cursors_[cursor.value()].peek_single_row_eligible) {
+      cursors_[cursor.value()].peek_single_row_eligible = false;
+      --peek_candidates;
+    }
+  };
   for (std::size_t index = 0; index < instructions.size(); ++index) {
     const Instruction& instruction = instructions[index];
-    if (const auto* compare = InstructionAs<CompareInstruction>(&instruction); compare != nullptr) {
-      auto collation = ResolveCollation(compare->collation);
-      if (!collation.has_value()) {
-        return std::unexpected(std::move(collation.error()));
+    switch (InstructionKindOf(instruction)) {
+      case InstructionKind::Compare: {
+        auto collation =
+            ResolveCollation(InstructionGet<CompareInstruction>(instruction).collation);
+        if (!collation.has_value()) {
+          return std::unexpected(std::move(collation.error()));
+        }
+        break;
       }
-      continue;
+      case InstructionKind::CallScalar:
+      case InstructionKind::CallColumnScalar: {
+        const bool is_call = InstructionKindOf(instruction) == InstructionKind::CallScalar;
+        const SymbolId function_symbol =
+            is_call ? InstructionGet<CallScalarInstruction>(instruction).function
+                    : InstructionGet<CallColumnScalarInstruction>(instruction).function;
+        const std::size_t argument_count =
+            is_call ? InstructionGet<CallScalarInstruction>(instruction).argument_count : 1U;
+        auto function = functions_->Resolve(program_->symbol(function_symbol), argument_count);
+        if (!function.has_value()) {
+          return std::unexpected(std::move(function.error()));
+        }
+        auto collation =
+            is_call ? ResolveCollation(InstructionGet<CallScalarInstruction>(instruction).collation)
+                    : RegisteredCollation(BinaryCollation().name());
+        if (!collation.has_value()) {
+          return std::unexpected(std::move(collation.error()));
+        }
+        const bool is_builtin_collation = *collation == &BinaryCollation() ||
+                                          *collation == &NoCaseCollation() ||
+                                          *collation == &RTrimCollation();
+        const bool is_pure_builtin = (*function)->is_library_builtin() &&
+                                     (!(*function)->uses_collation() || is_builtin_collation);
+        resolved_calls_.push_back(vm_detail::ResolvedCall{
+            .address = static_cast<std::uint32_t>(index),
+            .function = *function,
+            .collation = *collation,
+            .builtin_kind = (*function)->builtin_kind(),
+            .is_pure_builtin = is_pure_builtin,
+        });
+        break;
+      }
+      case InstructionKind::SeekRowId: {
+        const auto& op = InstructionGet<SeekRowIdInstruction>(instruction);
+        if (op.mode != RowIdSeekMode::Equal) {
+          disqualify_peek(op.cursor);
+        }
+        break;
+      }
+      case InstructionKind::SeekTableRowId: {
+        const auto& op = InstructionGet<SeekTableRowIdInstruction>(instruction);
+        if (peek_is_write || op.without_rowid_pk_count != 0U) {
+          disqualify_peek(op.cursor);
+        }
+        break;
+      }
+      case InstructionKind::OpenMutation:
+        disqualify_peek(InstructionGet<OpenMutationCursorInstruction>(instruction).cursor);
+        break;
+      case InstructionKind::Rewind:
+        disqualify_peek(InstructionGet<RewindInstruction>(instruction).cursor);
+        break;
+      case InstructionKind::Next:
+        disqualify_peek(InstructionGet<NextInstruction>(instruction).cursor);
+        break;
+      case InstructionKind::Last:
+        disqualify_peek(InstructionGet<LastInstruction>(instruction).cursor);
+        break;
+      case InstructionKind::Previous:
+        disqualify_peek(InstructionGet<PreviousInstruction>(instruction).cursor);
+        break;
+      case InstructionKind::SeekIndex:
+        disqualify_peek(InstructionGet<SeekIndexInstruction>(instruction).cursor);
+        break;
+      case InstructionKind::CheckIndexRange:
+        disqualify_peek(InstructionGet<CheckIndexRangeInstruction>(instruction).cursor);
+        break;
+      case InstructionKind::DeleteCurrentTable:
+        disqualify_peek(InstructionGet<DeleteCurrentTableInstruction>(instruction).cursor);
+        break;
+      case InstructionKind::UpdateCurrentTable:
+        disqualify_peek(InstructionGet<UpdateCurrentTableInstruction>(instruction).cursor);
+        break;
+      case InstructionKind::ComputeIndexStat1:
+        disqualify_peek(InstructionGet<ComputeIndexStat1Instruction>(instruction).cursor);
+        break;
+      case InstructionKind::ComputeTableStat1:
+        disqualify_peek(InstructionGet<ComputeTableStat1Instruction>(instruction).cursor);
+        break;
+      case InstructionKind::SeekRelationPrefix:
+        disqualify_peek(InstructionGet<SeekRelationPrefixInstruction>(instruction).cursor);
+        break;
+      case InstructionKind::NextRelationPrefix:
+        disqualify_peek(InstructionGet<NextRelationPrefixInstruction>(instruction).cursor);
+        break;
+      case InstructionKind::FilterVirtualCursor:
+        disqualify_peek(InstructionGet<FilterVirtualCursorInstruction>(instruction).cursor);
+        break;
+      default:
+        break;
     }
-    const auto* call = InstructionAs<CallScalarInstruction>(&instruction);
-    const auto* column = InstructionAs<CallColumnScalarInstruction>(&instruction);
-    if (call == nullptr && column == nullptr) {
-      continue;
-    }
-    const SymbolId function_symbol = call != nullptr ? call->function : column->function;
-    const std::size_t argument_count = call != nullptr ? call->argument_count : 1U;
-    auto function = functions_->Resolve(program_->symbol(function_symbol), argument_count);
-    if (!function.has_value()) {
-      return std::unexpected(std::move(function.error()));
-    }
-    auto collation = call != nullptr ? ResolveCollation(call->collation)
-                                     : RegisteredCollation(BinaryCollation().name());
-    if (!collation.has_value()) {
-      return std::unexpected(std::move(collation.error()));
-    }
-    const bool is_builtin_collation = *collation == &BinaryCollation() ||
-                                      *collation == &NoCaseCollation() ||
-                                      *collation == &RTrimCollation();
-    const bool is_pure_builtin = (*function)->is_library_builtin() &&
-                                 (!(*function)->uses_collation() || is_builtin_collation);
-    resolved_calls_.push_back(vm_detail::ResolvedCall{
-        .address = static_cast<std::uint32_t>(index),
-        .function = *function,
-        .collation = *collation,
-        .builtin_kind = (*function)->builtin_kind(),
-        .is_pure_builtin = is_pure_builtin,
-    });
   }
   if (!resolved_calls_.empty()) {
     resolved_call_slots_.assign(instructions.size(), vm_detail::kNoResolvedCallSlot);

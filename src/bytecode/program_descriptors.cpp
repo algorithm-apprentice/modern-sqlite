@@ -202,6 +202,97 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
                                            const ProgramLimits& limits) noexcept {
   OwnedBytesSummary summary{};
   const std::size_t max_bytes = limits.maximum_owned_bytes;
+  // Fast zero-overflow-branch path for typical small/medium queries with default or large limits.
+  if (max_bytes >= (std::size_t{1} << 20U) && input.write_cursors.capacity() == 0U &&
+      input.sorters.capacity() == 0U && input.hash_groups.capacity() == 0U &&
+      input.hash_joins.capacity() == 0U && input.relations.capacity() == 0U &&
+      input.record_comparisons.capacity() == 0U && input.windows.capacity() == 0U &&
+      input.conflict_deletes.capacity() == 0U && input.subroutines.capacity() == 0U &&
+      input.coroutines.capacity() == 0U && input.instructions.capacity() <= 4096U &&
+      input.constants.capacity() <= 4096U && input.symbols.capacity() <= 4096U &&
+      input.cursors.capacity() <= 256U && input.top_ns.capacity() <= 64U &&
+      input.result_columns.capacity() <= 256U && input.aggregates.capacity() <= 256U) [[likely]] {
+    std::size_t lb = (input.constants.size() * sizeof(SqlValue)) +
+                     (input.symbols.size() * sizeof(std::string)) +
+                     (input.cursors.size() * sizeof(ReadCursorDescriptor)) +
+                     (input.top_ns.size() * sizeof(OrderingRecordDescriptor)) +
+                     (input.result_columns.size() * sizeof(ResultColumnMetadata)) +
+                     (input.instructions.size() * sizeof(Instruction)) +
+                     (input.aggregates.size() * sizeof(AggregateDescriptor));
+    std::size_t rb = (input.constants.capacity() * sizeof(SqlValue)) +
+                     (input.symbols.capacity() * sizeof(std::string)) +
+                     (input.cursors.capacity() * sizeof(ReadCursorDescriptor)) +
+                     (input.top_ns.capacity() * sizeof(OrderingRecordDescriptor)) +
+                     (input.result_columns.capacity() * sizeof(ResultColumnMetadata)) +
+                     (input.instructions.capacity() * sizeof(Instruction)) +
+                     (input.aggregates.capacity() * sizeof(AggregateDescriptor));
+    bool simple_ok = true;
+    for (const auto& value : input.constants) {
+      const SqlValueType t = value.type();
+      if (t == SqlValueType::Text || t == SqlValueType::Blob || value.has_pointer()) [[unlikely]] {
+        const std::size_t dyn_l = DynamicValueBytes(value, OwnedByteMeasure::LogicalSize);
+        const std::size_t dyn_r = value.owned_capacity_bytes();
+        if (dyn_l > (std::size_t{1} << 18U) || dyn_r > (std::size_t{1} << 18U)) {
+          simple_ok = false;
+          break;
+        }
+        lb += dyn_l;
+        rb += dyn_r;
+      }
+    }
+    if (simple_ok) {
+      for (const auto& symbol : input.symbols) {
+        if (symbol.capacity() > 4096U) {
+          simple_ok = false;
+          break;
+        }
+        lb += symbol.size();
+        rb += symbol.capacity();
+      }
+    }
+    if (simple_ok) {
+      for (const auto& cursor : input.cursors) {
+        if (cursor.fields.capacity() > 4096U || cursor.index_columns.capacity() > 4096U) {
+          simple_ok = false;
+          break;
+        }
+        lb += (cursor.fields.size() * sizeof(CursorFieldSource)) +
+              (cursor.index_columns.size() * sizeof(IndexColumnMetadata));
+        rb += (cursor.fields.capacity() * sizeof(CursorFieldSource)) +
+              (cursor.index_columns.capacity() * sizeof(IndexColumnMetadata));
+      }
+    }
+    if (simple_ok) {
+      for (const auto& top_n : input.top_ns) {
+        if (top_n.key_columns.capacity() > 1024U) {
+          simple_ok = false;
+          break;
+        }
+        lb += top_n.key_columns.size() * sizeof(OrderingColumnMetadata);
+        rb += top_n.key_columns.capacity() * sizeof(OrderingColumnMetadata);
+      }
+    }
+    if (simple_ok) {
+      for (const auto& column : input.result_columns) {
+        if (column.name.capacity() > 4096U ||
+            (column.declared_type.has_value() && column.declared_type->capacity() > 4096U)) {
+          simple_ok = false;
+          break;
+        }
+        lb += column.name.size();
+        rb += column.name.capacity();
+        if (column.declared_type.has_value()) {
+          lb += column.declared_type->size();
+          rb += column.declared_type->capacity();
+        }
+      }
+    }
+    if (simple_ok && lb <= max_bytes && rb <= max_bytes) [[likely]] {
+      summary.logical = lb;
+      summary.retained = rb;
+      return summary;
+    }
+  }
   const auto add_pair = [&](std::size_t logical_bytes,
                             std::size_t retained_bytes) noexcept -> bool {
     if (summary.logical_ok &&
@@ -215,8 +306,19 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
     return summary.logical_ok || summary.retained_ok;
   };
   const auto add_vec = [&]<typename T>(const std::vector<T>& values) noexcept -> bool {
-    if (values.capacity() == 0U) {
+    const std::size_t cap = values.capacity();
+    if (cap == 0U) {
       return true;
+    }
+    constexpr std::size_t kSafeCap = std::numeric_limits<std::size_t>::max() / sizeof(T);
+    if (summary.logical_ok && summary.retained_ok && cap <= kSafeCap) [[likely]] {
+      const std::size_t lb = values.size() * sizeof(T);
+      const std::size_t rb = cap * sizeof(T);
+      if (lb <= max_bytes - summary.logical && rb <= max_bytes - summary.retained) [[likely]] {
+        summary.logical += lb;
+        summary.retained += rb;
+        return true;
+      }
     }
     std::size_t logical_bytes = 0;
     std::size_t retained_bytes = 0;
@@ -226,7 +328,7 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
       summary.logical_ok = false;
     }
     if (summary.retained_ok &&
-        (!CheckedMultiply(values.capacity(), sizeof(T), &retained_bytes) ||
+        (!CheckedMultiply(cap, sizeof(T), &retained_bytes) ||
          !CheckedAdd(retained_bytes, &summary.retained) || summary.retained > max_bytes)) {
       summary.retained_ok = false;
     }
@@ -237,9 +339,12 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
     return summary;
   }
   for (const auto& value : input.constants) {
-    if (!add_pair(DynamicValueBytes(value, OwnedByteMeasure::LogicalSize),
-                  value.owned_capacity_bytes())) {
-      return summary;
+    const SqlValueType t = value.type();
+    if (t == SqlValueType::Text || t == SqlValueType::Blob || value.has_pointer()) [[unlikely]] {
+      if (!add_pair(DynamicValueBytes(value, OwnedByteMeasure::LogicalSize),
+                    value.owned_capacity_bytes())) {
+        return summary;
+      }
     }
   }
   if (!add_vec(input.symbols)) {
@@ -527,11 +632,32 @@ ProgramInput CloneProgramInput(const ProgramInput& input) {
 }
 
 ProgramResult<void> CheckCounts(const ProgramInput& input, const ProgramLimits& limits) {
-  if (input.instructions.empty()) {
+  const std::size_t insn_count = input.instructions.size();
+  if (insn_count == 0U) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::EmptyProgram));
   }
-  if (input.instructions.size() > limits.maximum_instructions ||
-      input.instructions.size() > std::numeric_limits<std::uint32_t>::max()) {
+  const std::size_t combined_sizes =
+      insn_count | input.cursors.size() | input.write_cursors.size() | input.sorters.size() |
+      input.top_ns.size() | input.hash_groups.size() | input.hash_joins.size() |
+      input.relations.size() | input.record_comparisons.size() | input.constants.size() |
+      input.symbols.size() | input.result_columns.size() | input.aggregates.size() |
+      input.windows.size() | input.conflict_deletes.size() |
+      static_cast<std::size_t>(input.register_count) |
+      static_cast<std::size_t>(input.parameter_count);
+  if (combined_sizes <= 256U && input.once_site_count <= insn_count &&
+      input.subroutines.size() <= insn_count &&
+      input.coroutines.size() <= insn_count - input.subroutines.size() &&
+      limits.maximum_instructions >= 256U && limits.maximum_registers >= 256U &&
+      limits.maximum_cursors >= 512U && limits.maximum_sorters >= 256U &&
+      limits.maximum_top_ns >= 256U && limits.maximum_hash_groups >= 256U &&
+      limits.maximum_hash_joins >= 256U && limits.maximum_relations >= 256U &&
+      limits.maximum_record_comparisons >= 256U && limits.maximum_parameters >= 256U &&
+      limits.maximum_constants >= 256U && limits.maximum_symbols >= 256U &&
+      limits.maximum_result_columns >= 256U && limits.maximum_aggregates >= 256U) [[likely]] {
+    return {};
+  }
+  if (insn_count > limits.maximum_instructions ||
+      insn_count > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
   if (input.once_site_count > input.instructions.size()) {

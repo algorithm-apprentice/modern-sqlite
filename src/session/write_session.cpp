@@ -230,17 +230,73 @@ Status WriteSession::State::RefreshCatalog() {
   return statement->Succeed();
 }
 
-Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* schema_check) {
+Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree& tree, bool* schema_check) {
+  if (schema_check != nullptr) {
+    *schema_check = false;
+  }
+  if (catalog == nullptr) {
+    return std::unexpected(Internal("statement compilation requires a catalog"));
+  }
   const ExplainMode explain_mode = tree.explain_mode();
   const ByteOffset source_offset = tree.source_offset();
+  if (explain_mode == ExplainMode::None &&
+      std::holds_alternative<SelectStatement>(tree.statement()) && authorizer.callback == nullptr &&
+      collation_needed_callback == nullptr) [[likely]] {
+    if (auto synced = registrations.SyncConnectedVirtualTables(catalog, nullptr, 4U, std::nullopt,
+                                                               vtab_tx.touched);
+        !synced.has_value()) {
+      return std::unexpected(std::move(synced.error()));
+    }
+    auto reg_snap = registrations.snapshot();
+    auto bound_select = BindSelectStatement(
+        std::move(tree), catalog,
+        reg_snap->bind_environment().WithAllowVirtualTables(compile_allow_virtual_tables));
+    if (!bound_select.has_value()) {
+      if (schema_check != nullptr) {
+        *schema_check = bound_select.error().requires_schema_check;
+      }
+      return std::unexpected(BindFailure(bound_select.error(), source_offset));
+    }
+    if (auto lim = session_detail::ValidateSelectLimits(limits, *bound_select); !lim.has_value()) {
+      return std::unexpected(std::move(lim.error()));
+    }
+    std::vector<std::optional<std::string>> select_params;
+    if (!bound_select->parameters().empty()) {
+      session_detail::CopyParameterNames(*bound_select, select_params);
+    }
+    auto logical = BuildLogicalPlan(std::move(*bound_select));
+    if (!logical.has_value()) {
+      return std::unexpected(LogicalFailure(logical.error()));
+    }
+    auto physical = OptimizeLogicalPlan(std::move(*logical),
+                                        OptimizerOptions{
+                                            .allow_file_backed_automatic_indexes =
+                                                temporary_storage.file_spill_enabled() || in_memory,
+                                            .reverse_unordered_selects = reverse_unordered_selects,
+                                            .virtual_tables = reg_snap->virtual_table_registry(),
+                                            .publish_access_candidates = false,
+                                        });
+    if (!physical.has_value()) {
+      return std::unexpected(OptimizerFailure(physical.error()));
+    }
+    auto lowered = LowerPlanShared(*physical);
+    if (!lowered.has_value()) {
+      return std::unexpected(LoweringFailure(lowered.error()));
+    }
+    std::shared_ptr<BytecodeProgram> program = std::move(*lowered);
+    RecordProgramTouchedTables(*program);
+    auto vm = Vm::Create(*program, reg_snap->vm_environment(), limits.vm_limits());
+    if (!vm.has_value()) {
+      return std::unexpected(std::move(vm.error()));
+    }
+    return CompiledStatement{
+        .execution = session_detail::PreparedStatementExecutionHandle{StatementExecution{
+            std::move(reg_snap), std::move(program), std::move(*vm)}},
+        .parameter_names = std::move(select_params),
+    };
+  }
   std::vector<ExplainQueryPlanRow> explain_qplan_rows;
   const auto compile_inner = [&]() -> Result<CompiledStatement> {
-    if (schema_check != nullptr) {
-      *schema_check = false;
-    }
-    if (catalog == nullptr) {
-      return std::unexpected(Internal("statement compilation requires a catalog"));
-    }
     if (!compile_allow_virtual_tables &&
         std::holds_alternative<CreateVirtualTableStatement>(tree.statement())) {
       return std::unexpected(Error::Create(ErrorCode::Generic, "unsafe use of virtual table"));
@@ -251,58 +307,6 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       return std::unexpected(std::move(synced.error()));
     }
     auto reg_snap = registrations.snapshot();
-    if (std::holds_alternative<SelectStatement>(tree.statement()) &&
-        authorizer.callback == nullptr && collation_needed_callback == nullptr &&
-        explain_mode == ExplainMode::None) {
-      auto bound_select = BindSelectStatement(
-          std::move(tree), catalog,
-          reg_snap->bind_environment().WithAllowVirtualTables(compile_allow_virtual_tables));
-      if (!bound_select.has_value()) {
-        if (schema_check != nullptr) {
-          *schema_check = bound_select.error().requires_schema_check;
-        }
-        return std::unexpected(BindFailure(bound_select.error(), source_offset));
-      }
-      if (auto lim = session_detail::ValidateSelectLimits(limits, *bound_select);
-          !lim.has_value()) {
-        return std::unexpected(std::move(lim.error()));
-      }
-      std::vector<std::optional<std::string>> select_params;
-      if (!bound_select->parameters().empty()) {
-        session_detail::CopyParameterNames(*bound_select, select_params);
-      }
-      auto logical = BuildLogicalPlan(std::move(*bound_select));
-      if (!logical.has_value()) {
-        return std::unexpected(LogicalFailure(logical.error()));
-      }
-      auto physical = OptimizeLogicalPlan(
-          std::move(*logical), OptimizerOptions{
-                                   .allow_file_backed_automatic_indexes =
-                                       temporary_storage.file_spill_enabled() || in_memory,
-                                   .reverse_unordered_selects = reverse_unordered_selects,
-                                   .virtual_tables = reg_snap->virtual_table_registry(),
-                                   .publish_access_candidates = false,
-                               });
-      if (!physical.has_value()) {
-        return std::unexpected(OptimizerFailure(physical.error()));
-      }
-      auto lowered = LowerPlan(*physical);
-      if (!lowered.has_value()) {
-        return std::unexpected(LoweringFailure(lowered.error()));
-      }
-      auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
-      RecordProgramTouchedTables(*program);
-      auto vm = Vm::Create(*program, reg_snap->vm_environment(), limits.vm_limits());
-      if (!vm.has_value()) {
-        return std::unexpected(std::move(vm.error()));
-      }
-      CompiledStatement output{
-          .execution = session_detail::PreparedStatementExecutionHandle{StatementExecution{
-              std::move(reg_snap), std::move(program), std::move(*vm)}},
-          .parameter_names = std::move(select_params),
-      };
-      return output;
-    }
     const bool is_dml_statement = std::holds_alternative<InsertStatement>(tree.statement()) ||
                                   std::holds_alternative<UpdateStatement>(tree.statement()) ||
                                   std::holds_alternative<DeleteStatement>(tree.statement());
@@ -407,11 +411,11 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       if (!physical.has_value()) {
         return std::unexpected(OptimizerFailure(physical.error()));
       }
-      auto lowered = LowerPlan(std::get<PhysicalPlan>(*physical));
+      auto lowered = LowerPlanShared(std::get<PhysicalPlan>(*physical));
       if (!lowered.has_value()) {
         return std::unexpected(LoweringFailure(lowered.error()));
       }
-      auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
+      std::shared_ptr<BytecodeProgram> program = std::move(*lowered);
       RecordProgramTouchedTables(*program);
       auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
       if (!vm.has_value()) {
@@ -507,11 +511,11 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       if (explain_mode == ExplainMode::QueryPlan) {
         explain_qplan_rows = ExplainQueryPlanRows(*read);
       }
-      auto lowered = LowerPlan(*read);
+      auto lowered = LowerPlanShared(*read);
       if (!lowered.has_value()) {
         return std::unexpected(LoweringFailure(lowered.error()));
       }
-      auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
+      std::shared_ptr<BytecodeProgram> program = std::move(*lowered);
       RecordProgramTouchedTables(*program);
       auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
       if (!vm.has_value()) {
@@ -909,9 +913,9 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
     const CompileVtabScope vtab_scope{state_->compile_allow_virtual_tables,
                                       options.allow_virtual_tables};
     auto compiled = completes_transaction && pending.has_value() && state_->catalog != nullptr
-                        ? state_->Compile(std::move(*parsed->tree))
-                        : session_detail::CompilePreparedStatement(
-                              *state_, std::move(*parsed->tree), Utf8View{retained_sql});
+                        ? state_->Compile(*parsed->tree)
+                        : session_detail::CompilePreparedStatement(*state_, *parsed->tree,
+                                                                   Utf8View{retained_sql});
     if (!compiled.has_value()) {
       if (compiled.error().code() == ErrorCode::Interrupted &&
           !state_->coordinator.statement_active()) {

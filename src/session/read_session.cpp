@@ -138,7 +138,7 @@ struct ReadSession::State final {
     return pager->EndRead();
   }
 
-  [[nodiscard]] Result<CompiledStatement> Compile(SyntaxTree tree, bool* schema_check = nullptr) {
+  [[nodiscard]] Result<CompiledStatement> Compile(SyntaxTree& tree, bool* schema_check = nullptr) {
     if (schema_check != nullptr) {
       *schema_check = false;
     }
@@ -226,8 +226,7 @@ struct ReadStatement::Impl final {
       return std::unexpected(Internal("retained statement SQL did not reparse exactly"));
     }
 
-    auto compiled =
-        session_detail::CompilePreparedStatement(*state, std::move(*parsed->tree), Utf8View{sql});
+    auto compiled = session_detail::CompilePreparedStatement(*state, *parsed->tree, Utf8View{sql});
     if (!compiled.has_value()) {
       return std::unexpected(std::move(compiled.error()));
     }
@@ -714,7 +713,6 @@ Result<ReadPrepareOutput> ReadSession::Prepare(Utf8View source) {
       return std::unexpected(Internal("parser returned an out-of-range tail offset"));
     }
     std::string retained_sql{source.bytes().substr(0, consumed)};
-    SyntaxTree tree = std::move(*parsed->tree);
 
     if (state_->active_readers == 0U) {
       auto cleanup = state_->CleanupBarrier();
@@ -724,7 +722,7 @@ Result<ReadPrepareOutput> ReadSession::Prepare(Utf8View source) {
     }
 
     auto compiled =
-        session_detail::CompilePreparedStatement(*state_, std::move(tree), Utf8View{retained_sql});
+        session_detail::CompilePreparedStatement(*state_, *parsed->tree, Utf8View{retained_sql});
     if (!compiled.has_value()) {
       if (compiled.error().code() == ErrorCode::Interrupted && state_->active_readers == 0U) {
         state_->interrupted.store(false, std::memory_order_release);

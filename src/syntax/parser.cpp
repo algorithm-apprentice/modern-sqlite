@@ -9,6 +9,16 @@ Parser::Parser(Utf8View source, ByteOffset base_offset, ParseOptions options,
       lexer_(source),
       options_(options),
       explain_mode_(explain_mode) {}
+Parser::Parser(Utf8View source, ByteOffset base_offset, ParseOptions options,
+               ExplainMode explain_mode, Token first_token, ByteOffset lexer_offset) noexcept
+    : source_(source),
+      base_offset_(base_offset),
+      lexer_(source, lexer_offset),
+      lookahead_{first_token, Token{}, Token{}, Token{}},
+      lookahead_count_(1U),
+      last_read_kind_(first_token.kind),
+      options_(options),
+      explain_mode_(explain_mode) {}
 ParseResult Parser::Parse() {
   const std::size_t estimated_expressions =
       std::clamp<std::size_t>(source_.size_bytes() / 7U, 8U, 256U);
@@ -40,6 +50,17 @@ ParseResult Parser::Parse() {
   std::string owned_source{
       source_.bytes().substr(0, source_end),
   };
+#ifdef NDEBUG
+  (void)invariant_token;
+  ParseOutput output{
+      .tree = std::nullopt,
+      .next_offset = next_offset,
+  };
+  output.tree.emplace(SyntaxTree{std::move(owned_source), std::move(expressions_),
+                                 std::move(*statement), std::move(select_queries_), explain_mode_,
+                                 base_offset_});
+  return output;
+#else
   auto tree = SyntaxTree::CreateFromParser(std::move(owned_source), std::move(expressions_),
                                            std::move(*statement), std::move(select_queries_),
                                            explain_mode_, base_offset_);
@@ -56,6 +77,7 @@ ParseResult Parser::Parse() {
       .tree = std::move(*tree),
       .next_offset = next_offset,
   };
+#endif
 }
 ByteOffset Parser::AbsoluteOffset(ByteOffset local) const noexcept {
   return ByteOffset{base_offset_.value() + local.value()};
@@ -1748,6 +1770,19 @@ ParseResult ParseOne(Utf8View source, ParseOptions options) {
     const Utf8View statement_source{
         source.bytes().substr(statement_begin),
     };
+    if (first_stmt_token.kind != TokenKind::Window && first_stmt_token.kind != TokenKind::Over &&
+        first_stmt_token.kind != TokenKind::Filter) [[likely]] {
+      const Token local_first{
+          .kind = first_stmt_token.kind,
+          .span = syntax_detail::MakeSpan(ByteOffset{0},
+                                          ByteOffset{first_stmt_token.span.length().value()}),
+      };
+      const ByteOffset local_lexer_offset{lexer.position().value() - statement_begin};
+      return syntax_detail::Parser{statement_source, first_stmt_token.span.begin(),
+                                   options,          explain_mode,
+                                   local_first,      local_lexer_offset}
+          .Parse();
+    }
     return syntax_detail::Parser{statement_source, first_stmt_token.span.begin(), options,
                                  explain_mode}
         .Parse();
