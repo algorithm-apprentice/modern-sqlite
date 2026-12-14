@@ -167,6 +167,135 @@ using ephemeral_detail::ValidateDescriptor;
   return ByteView{buf.data(), total_size};
 }
 
+// Directly encodes `[seq, values...]` into `buf` without allocating or populating scratch
+// SqlValues.
+[[nodiscard]] ByteView TryEncodeSeqValuesStack(std::int64_t seq, std::span<const SqlValue> values,
+                                               bool allow_const,
+                                               std::array<std::byte, 256>& buf) noexcept {
+  const std::size_t n = values.size();
+  if (n > 15U) {
+    return {};
+  }
+  const RecordIntSpec seq_spec = SelectRecordIntSpec(seq, allow_const);
+  std::array<std::uint64_t, 15> serial_types;  // NOLINT(cppcoreguidelines-pro-type-member-init)
+  std::array<std::uint8_t, 15> st_vlens;       // NOLINT(cppcoreguidelines-pro-type-member-init)
+  std::array<std::uint8_t, 15> int_lens;       // NOLINT(cppcoreguidelines-pro-type-member-init)
+  std::size_t total_st_bytes = 1U;             // seq serial_type is always <= 9 (< 0x80)
+  std::size_t total_body_bytes = seq_spec.byte_len;
+  for (std::size_t i = 0U; i < n; ++i) {
+    const SqlValue& v = values[i];
+    std::uint64_t st = 0U;
+    std::size_t body = 0U;
+    switch (v.type()) {
+      case SqlValueType::Null:
+        break;
+      case SqlValueType::Integer: {
+        const RecordIntSpec spec = SelectRecordIntSpec(SqlValueAccess::Integer(v), allow_const);
+        st = spec.serial_type;
+        body = spec.byte_len;
+        int_lens[i] = spec.byte_len;
+        break;
+      }
+      case SqlValueType::Real: {
+        const double d = SqlValueAccess::Real(v);
+        if (!std::isnan(d)) {
+          st = 7U;
+          body = 8U;
+        }
+        break;
+      }
+      case SqlValueType::Text: {
+        const std::size_t len = SqlValueAccess::Text(v).bytes().size();
+        if (len > 240U) {
+          return {};
+        }
+        st = 13U + (2U * len);
+        body = len;
+        break;
+      }
+      case SqlValueType::Blob: {
+        const std::size_t len = SqlValueAccess::Blob(v).size();
+        if (len > 240U) {
+          return {};
+        }
+        st = 12U + (2U * len);
+        body = len;
+        break;
+      }
+    }
+    const std::uint8_t vlen = st < 0x80U ? 1U : (st < 0x4000U ? 2U : 0U);
+    if (vlen == 0U) {
+      return {};
+    }
+    serial_types[i] = st;
+    st_vlens[i] = vlen;
+    total_st_bytes += vlen;
+    total_body_bytes += body;
+  }
+  const std::size_t hdr_vlen = (total_st_bytes + 1U) < 0x80U ? 1U : 2U;
+  const std::size_t hdr_len = hdr_vlen + total_st_bytes;
+  const std::size_t total_size = hdr_len + total_body_bytes;
+  if (total_size > buf.size()) {
+    return {};
+  }
+  std::size_t pos = 0U;
+  if (hdr_vlen == 1U) {
+    buf[pos++] = static_cast<std::byte>(hdr_len);
+  } else {
+    buf[pos++] = static_cast<std::byte>(0x80U | ((hdr_len >> 7U) & 0x7FU));
+    buf[pos++] = static_cast<std::byte>(hdr_len & 0x7FU);
+  }
+  buf[pos++] = static_cast<std::byte>(seq_spec.serial_type);
+  for (std::size_t i = 0U; i < n; ++i) {
+    const std::uint64_t st = serial_types[i];
+    if (st_vlens[i] == 1U) {
+      buf[pos++] = static_cast<std::byte>(st);
+    } else {
+      buf[pos++] = static_cast<std::byte>(0x80U | ((st >> 7U) & 0x7FU));
+      buf[pos++] = static_cast<std::byte>(st & 0x7FU);
+    }
+  }
+  EncodeRecordSignedInt(buf.data() + pos, seq, seq_spec.byte_len);
+  pos += seq_spec.byte_len;
+  for (std::size_t i = 0U; i < n; ++i) {
+    const SqlValue& v = values[i];
+    switch (v.type()) {
+      case SqlValueType::Null:
+        break;
+      case SqlValueType::Integer:
+        EncodeRecordSignedInt(buf.data() + pos, SqlValueAccess::Integer(v), int_lens[i]);
+        pos += int_lens[i];
+        break;
+      case SqlValueType::Real: {
+        const double d = SqlValueAccess::Real(v);
+        if (!std::isnan(d)) {
+          StoreBigEndian<std::uint64_t>(MutableByteView{buf}.subspan(pos, 8U).first<8U>(),
+                                        std::bit_cast<std::uint64_t>(d));
+          pos += 8U;
+        }
+        break;
+      }
+      case SqlValueType::Text: {
+        const std::string_view sv = SqlValueAccess::Text(v).bytes();
+        if (!sv.empty()) {
+          std::memcpy(buf.data() + pos, sv.data(), sv.size());
+          pos += sv.size();
+        }
+        break;
+      }
+      case SqlValueType::Blob: {
+        const ByteView bv = SqlValueAccess::Blob(v);
+        if (!bv.empty()) {
+          std::memcpy(buf.data() + pos, bv.data(), bv.size());
+          pos += bv.size();
+        }
+        break;
+      }
+    }
+  }
+  return ByteView{buf.data(), total_size};
+}
+
 // Returns 1 if definitely equal under BINARY collation, 0 if definitely not equal,
 // -1 if fallback to RecordView::Parse + CompareIndexRecord is needed.
 [[nodiscard]] int TryCompareRecordBinaryKeyFast(ByteView rec, std::span<const SqlValue> key,
@@ -275,6 +404,20 @@ void EphemeralRelation::Impl::ReleaseMemoryBackend() noexcept {
   const std::size_t to_release = memory->accounted_bytes;
   memory.reset();
   if (to_release != 0U && memory_account.has_value()) {
+    const auto released = Account().Release(ByteCount{to_release});
+    if (!released.has_value()) {
+      std::terminate();
+    }
+  }
+}
+
+void EphemeralRelation::Impl::ReleaseMemoryDelta(MemoryBackend& mem, std::size_t delta) noexcept {
+  const std::size_t to_release = std::min(delta, mem.accounted_bytes);
+  if (to_release == 0U) {
+    return;
+  }
+  mem.accounted_bytes -= to_release;
+  if (memory_account.has_value()) {
     const auto released = Account().Release(ByteCount{to_release});
     if (!released.has_value()) {
       std::terminate();
@@ -931,7 +1074,8 @@ Result<EphemeralRelation> EphemeralRelation::Create(const EphemeralRelationDescr
         impl->memory_eligible = true;
       } else if (descriptor.purpose == EphemeralRelationPurpose::Membership ||
                  descriptor.purpose == EphemeralRelationPurpose::ReusableMembership ||
-                 descriptor.purpose == EphemeralRelationPurpose::Lookup) {
+                 descriptor.purpose == EphemeralRelationPurpose::Lookup ||
+                 descriptor.purpose == EphemeralRelationPurpose::OrderedLookup) {
         bool all_builtin = true;
         bool all_binary = !descriptor.key_columns.empty();
         impl->hash_collations.reserve(descriptor.key_columns.size());
@@ -999,6 +1143,10 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertEncoded(ByteView record,
   if (!IsValid(mode)) {
     return std::unexpected(Misuse("ephemeral relation insertion mode is invalid"));
   }
+  if (impl_->descriptor.purpose == EphemeralRelationPurpose::OrderedLookup &&
+      mode != EphemeralInsertMode::KeepExisting) {
+    return std::unexpected(Misuse("ordered lookup relation only supports keep-existing inserts"));
+  }
   auto view = RecordView::Parse(record, impl_->descriptor.record_options);
   if (!view.has_value()) {
     Error error = std::move(view.error());
@@ -1059,6 +1207,10 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertValues(std::span<const Sq
   }
   if (!IsValid(mode)) {
     return std::unexpected(Misuse("ephemeral relation insertion mode is invalid"));
+  }
+  if (impl_->descriptor.purpose == EphemeralRelationPurpose::OrderedLookup &&
+      mode != EphemeralInsertMode::KeepExisting) {
+    return std::unexpected(Misuse("ordered lookup relation only supports keep-existing inserts"));
   }
   if (values.size() != impl_->descriptor.field_count) {
     Error error = Misuse("ephemeral relation record field count does not match the descriptor");
@@ -1155,21 +1307,25 @@ Status EphemeralRelation::AppendRow(std::span<const SqlValue> values) {
     try {
       struct ClearScratch {
         std::vector<SqlValue>& scratch;
-        ~ClearScratch() { scratch.clear(); }
+        ~ClearScratch() {
+          if (!scratch.empty()) {
+            scratch.clear();
+          }
+        }
       };
-      impl_->append_scratch.resize(values.size() + 1U);
       const ClearScratch clear{.scratch = impl_->append_scratch};
-      impl_->append_scratch[0] = SqlValue::Integer(impl_->next_sequence + 1);
-      for (std::size_t index = 0; index < values.size(); ++index) {
-        SqlValueAccess::BorrowStable(impl_->append_scratch[index + 1U], values[index]);
-      }
       const bool allow_const =
           impl_->descriptor.record_options.schema_format >= DatabaseSchemaFormat::Four;
-      std::array<std::byte, 256> stack_rec{};
+      std::array<std::byte, 256> stack_rec;  // NOLINT(cppcoreguidelines-pro-type-member-init)
       const ByteView stack_view =
-          TryEncodeValuesStack(impl_->append_scratch, allow_const, stack_rec);
+          TryEncodeSeqValuesStack(impl_->next_sequence + 1, values, allow_const, stack_rec);
       std::size_t rec_size = stack_view.size();
       if (stack_view.empty()) {
+        impl_->append_scratch.resize(values.size() + 1U);
+        impl_->append_scratch[0] = SqlValue::Integer(impl_->next_sequence + 1);
+        for (std::size_t index = 0; index < values.size(); ++index) {
+          SqlValueAccess::BorrowStable(impl_->append_scratch[index + 1U], values[index]);
+        }
         auto encoded_size =
             EncodedRecordSize(impl_->append_scratch, impl_->descriptor.record_options);
         if (!encoded_size.has_value()) {
@@ -1326,21 +1482,25 @@ Status EphemeralRelation::EnqueueRow(std::span<const SqlValue> values) {
     try {
       struct ClearScratch {
         std::vector<SqlValue>& scratch;
-        ~ClearScratch() { scratch.clear(); }
+        ~ClearScratch() {
+          if (!scratch.empty()) {
+            scratch.clear();
+          }
+        }
       };
-      impl_->append_scratch.resize(values.size() + 1U);
       const ClearScratch clear{.scratch = impl_->append_scratch};
-      impl_->append_scratch[0] = SqlValue::Integer(impl_->next_sequence + 1);
-      for (std::size_t index = 0; index < values.size(); ++index) {
-        SqlValueAccess::BorrowStable(impl_->append_scratch[index + 1U], values[index]);
-      }
       const bool allow_const =
           impl_->descriptor.record_options.schema_format >= DatabaseSchemaFormat::Four;
-      std::array<std::byte, 256> stack_rec{};
+      std::array<std::byte, 256> stack_rec;  // NOLINT(cppcoreguidelines-pro-type-member-init)
       const ByteView stack_view =
-          TryEncodeValuesStack(impl_->append_scratch, allow_const, stack_rec);
+          TryEncodeSeqValuesStack(impl_->next_sequence + 1, values, allow_const, stack_rec);
       std::size_t rec_size = stack_view.size();
       if (stack_view.empty()) {
+        impl_->append_scratch.resize(values.size() + 1U);
+        impl_->append_scratch[0] = SqlValue::Integer(impl_->next_sequence + 1);
+        for (std::size_t index = 0; index < values.size(); ++index) {
+          SqlValueAccess::BorrowStable(impl_->append_scratch[index + 1U], values[index]);
+        }
         auto encoded_size =
             EncodedRecordSize(impl_->append_scratch, impl_->descriptor.record_options);
         if (!encoded_size.has_value()) {
@@ -1510,48 +1670,85 @@ Result<bool> EphemeralRelation::PopFirst(std::span<SqlValue> output) {
     const ByteView entry_bytes = mem.entries[mem.queue_head].bytes;
     const bool allow_const =
         impl_->descriptor.record_options.schema_format >= DatabaseSchemaFormat::Four;
-    bool fast_ok = payload_count <= 8U;
-    if (fast_ok) {
-      for (std::size_t index = 0U; index < payload_count; ++index) {
-        const FastRecordScalar col = TryReadInlineRecordField(entry_bytes, index + 1U, allow_const);
-        switch (col.kind) {
-          case FastRecordScalarKind::Integer:
-            SqlValueAccess::SetInteger(output[index], col.integer_value);
-            break;
-          case FastRecordScalarKind::Null:
-            SqlValueAccess::SetNull(output[index]);
-            break;
-          case FastRecordScalarKind::Real:
-            SqlValueAccess::SetReal(output[index], col.real_value);
-            break;
-          case FastRecordScalarKind::Text: {
-            auto copied =
-                SqlValueAccess::CopyText(output[index], Utf8View{AsStringView(col.bytes_value)});
-            if (!copied.has_value()) {
-              impl_->MarkStatementFailed();
-              Error error = std::move(copied.error());
-              Close();
-              return std::unexpected(std::move(error));
+    bool fast_ok = false;
+    if (payload_count <= 15U && !entry_bytes.empty()) {
+      const auto hdr = std::to_integer<std::uint8_t>(entry_bytes[0]);
+      if (hdr < 0x80U && hdr == 2U + payload_count && hdr <= entry_bytes.size()) {
+        const auto seq_st = std::to_integer<std::uint8_t>(entry_bytes[1]);
+        if (seq_st <= 9U) {
+          static constexpr std::array<std::uint8_t, 10> kFixedLens = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0};
+          std::size_t off = static_cast<std::size_t>(hdr) + kFixedLens[seq_st];
+          if (off <= entry_bytes.size()) {
+            fast_ok = true;
+            for (std::size_t index = 0U; index < payload_count; ++index) {
+              const auto st = std::to_integer<std::uint8_t>(entry_bytes[2U + index]);
+              if (st >= 0x80U) {
+                fast_ok = false;
+                break;
+              }
+              if (st == 0U) {
+                SqlValueAccess::SetNull(output[index]);
+              } else if (st == 8U || st == 9U) {
+                if (!allow_const) {
+                  fast_ok = false;
+                  break;
+                }
+                SqlValueAccess::SetInteger(output[index], st == 8U ? 0 : 1);
+              } else if (st <= 6U) {
+                const std::uint8_t len = kFixedLens[st];
+                if (off + len > entry_bytes.size()) {
+                  fast_ok = false;
+                  break;
+                }
+                SqlValueAccess::SetInteger(output[index],
+                                           DecodeRecordSignedInt(entry_bytes.data() + off, len));
+                off += len;
+              } else if (st == 7U) {
+                if (off + 8U > entry_bytes.size()) {
+                  fast_ok = false;
+                  break;
+                }
+                const auto bits =
+                    LoadBigEndian<std::uint64_t>(entry_bytes.subspan(off, 8U).first<8U>());
+                const auto rv = std::bit_cast<double>(bits);
+                if (std::isnan(rv)) {
+                  SqlValueAccess::SetNull(output[index]);
+                } else {
+                  SqlValueAccess::SetReal(output[index], rv);
+                }
+                off += 8U;
+              } else if (st >= 12U) {
+                const std::size_t len = (st - 12U) >> 1U;
+                if (off + len > entry_bytes.size()) {
+                  fast_ok = false;
+                  break;
+                }
+                if ((st & 1U) != 0U) {
+                  auto copied = SqlValueAccess::CopyText(
+                      output[index], Utf8View{AsStringView(entry_bytes.subspan(off, len))});
+                  if (!copied.has_value()) {
+                    impl_->MarkStatementFailed();
+                    Error error = std::move(copied.error());
+                    Close();
+                    return std::unexpected(std::move(error));
+                  }
+                } else {
+                  auto copied =
+                      SqlValueAccess::CopyBlob(output[index], entry_bytes.subspan(off, len));
+                  if (!copied.has_value()) {
+                    impl_->MarkStatementFailed();
+                    Error error = std::move(copied.error());
+                    Close();
+                    return std::unexpected(std::move(error));
+                  }
+                }
+                off += len;
+              } else {
+                fast_ok = false;
+                break;
+              }
             }
-            break;
           }
-          case FastRecordScalarKind::Blob: {
-            auto copied = SqlValueAccess::CopyBlob(output[index], col.bytes_value);
-            if (!copied.has_value()) {
-              impl_->MarkStatementFailed();
-              Error error = std::move(copied.error());
-              Close();
-              return std::unexpected(std::move(error));
-            }
-            break;
-          }
-          case FastRecordScalarKind::Missing:
-          case FastRecordScalarKind::Fallback:
-            fast_ok = false;
-            break;
-        }
-        if (!fast_ok) {
-          break;
         }
       }
     }
@@ -1747,7 +1944,8 @@ Result<bool> EphemeralRelation::PopFirst(std::span<SqlValue> output) {
 Result<bool> EphemeralRelation::Contains(ByteView key) {
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::Queue) {
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Queue ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::OrderedLookup) {
     return std::unexpected(Misuse("ephemeral relation membership requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -1793,7 +1991,8 @@ Result<bool> EphemeralRelation::Contains(ByteView key) {
 Result<bool> EphemeralRelation::ContainsValues(std::span<const SqlValue> key) {
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::Queue) {
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Queue ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::OrderedLookup) {
     return std::unexpected(Misuse("ephemeral relation membership requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -1908,7 +2107,8 @@ Result<bool> EphemeralRelation::HasNullKey() const {
 Result<bool> EphemeralRelation::Erase(ByteView key) {
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::Queue) {
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Queue ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::OrderedLookup) {
     return std::unexpected(Misuse("ephemeral relation erase requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -1954,6 +2154,86 @@ Result<bool> EphemeralRelation::Erase(ByteView key) {
     return false;
   }
   auto erased = impl_->Btree().root.writer().DeleteEncoded(key);
+  if (!erased.has_value()) {
+    impl_->MarkBtreeFailure();
+    Error error = std::move(erased.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  if (*erased) {
+    if (impl_->count == 0U) {
+      impl_->MarkBtreeFailure();
+      Error error = Internal("ephemeral relation record count underflowed");
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    --impl_->count;
+  }
+  return *erased;
+}
+
+Result<bool> EphemeralRelation::EraseValues(std::span<const SqlValue> key) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Queue ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::OrderedLookup) {
+    return std::unexpected(Misuse("ephemeral relation erase requires the writing state"));
+  }
+  auto usable = impl_->CheckStorage();
+  if (!usable.has_value()) {
+    Error error = std::move(usable.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  if (key.size() != impl_->descriptor.key_field_count) {
+    Error error = Misuse("ephemeral relation key field count does not match the descriptor");
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  if (impl_->has_memory()) {
+    Impl::MemoryBackend& mem = impl_->Memory();
+    if (mem.buckets.empty() || impl_->count == 0U) {
+      return false;
+    }
+    const std::uint64_t hash = HashValueKeyPrefix(key, impl_->hash_collations);
+    auto probed = impl_->ProbeMemoryValues(mem, key, hash);
+    if (!probed.has_value()) {
+      Error error = std::move(probed.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    if (!probed->found_entry.has_value()) {
+      return false;
+    }
+    mem.entries[*probed->found_entry].live = false;
+    mem.buckets[probed->insert_slot] = Impl::kTombstoneBucket;
+    if (impl_->count == 0U) {
+      Error error = Internal("ephemeral relation record count underflowed");
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    --impl_->count;
+    return true;
+  }
+  if (!impl_->has_btree()) {
+    return false;
+  }
+  const bool allow_const =
+      impl_->descriptor.record_options.schema_format >= DatabaseSchemaFormat::Four;
+  std::array<std::byte, 256> stack_buf;  // NOLINT(cppcoreguidelines-pro-type-member-init)
+  const ByteView encoded_stack = TryEncodeValuesStack(key, allow_const, stack_buf);
+  Result<bool> erased = false;
+  if (!encoded_stack.empty()) {
+    erased = impl_->Btree().root.writer().DeleteEncoded(encoded_stack);
+  } else {
+    auto encoded = EncodeRecord(key, impl_->descriptor.record_options);
+    if (!encoded.has_value()) {
+      Error error = std::move(encoded.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    erased = impl_->Btree().root.writer().DeleteEncoded(encoded->view());
+  }
   if (!erased.has_value()) {
     impl_->MarkBtreeFailure();
     Error error = std::move(erased.error());

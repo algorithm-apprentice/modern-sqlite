@@ -1092,13 +1092,16 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
                 value->collations != node.collations) {
               return false;
             }
-            if (node.operation != CompoundOperator::UnionAll &&
+            const bool ephemeral_set = UsesEphemeralSetCompound(logical_plan.bound_select());
+            if (node.operation != CompoundOperator::UnionAll && !ephemeral_set &&
                 !UsesUnionLimitOne(logical_plan.bound_select(), current_compound)) {
               return false;
             }
-            const PhysicalCompoundStrategy expected = node.operation == CompoundOperator::UnionAll
-                                                          ? PhysicalCompoundStrategy::Concatenate
-                                                          : PhysicalCompoundStrategy::UnionLimitOne;
+            const PhysicalCompoundStrategy expected =
+                node.operation == CompoundOperator::UnionAll
+                    ? PhysicalCompoundStrategy::Concatenate
+                    : (ephemeral_set ? PhysicalCompoundStrategy::EphemeralSet
+                                     : PhysicalCompoundStrategy::UnionLimitOne);
             return value->strategy == expected;
           } else if constexpr (std::is_same_v<Node, LogicalAdvancedOrderNode>) {
             const auto* value = std::get_if<PhysicalAdvancedOrderNode>(&physical);
@@ -1541,11 +1544,31 @@ std::expected<LogicalCoreOrderLayout, OptimizerError> BuildPhysicalOrderLayout(
   return layout;
 }
 
+bool UsesEphemeralSetCompound(const BoundQueryView& bound) noexcept {
+  const auto operations = bound.compound_operators();
+  const auto cores = bound.query_cores();
+  if (operations.size() != 1U || cores.size() != 2U || !bound.order_by().empty()) {
+    return false;
+  }
+  const CompoundOperator op = operations.front();
+  if (op == CompoundOperator::UnionAll) {
+    return false;
+  }
+  if (op == CompoundOperator::Union && bound.limit() != nullptr) {
+    return false;
+  }
+  const auto has_table = [](const BoundQueryCore& core) noexcept {
+    const auto* select = std::get_if<BoundSelectCore>(&core);
+    return select != nullptr && !select->table_sources.empty();
+  };
+  return has_table(cores[0]) && has_table(cores[1]);
+}
+
 std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundPlan::Build(
     const LogicalQueryView& logical) {
   const auto bound = logical.bound_select();
   const auto operations = bound.compound_operators();
-  if (operations.empty()) {
+  if (operations.empty() || UsesEphemeralSetCompound(bound)) {
     return std::nullopt;
   }
   const bool limit_one = BoundQueryHasSingleRowDemand(bound.query(), bound.expressions());

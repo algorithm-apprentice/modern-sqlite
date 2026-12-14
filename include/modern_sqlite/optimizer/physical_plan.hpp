@@ -238,6 +238,16 @@ struct PhysicalIndexScanNode {
   bool operator==(const PhysicalIndexScanNode&) const noexcept = default;
 };
 
+struct PhysicalAutomaticRange {
+  ColumnId column{0};
+  std::string collation_name{};
+  TypeAffinity affinity = TypeAffinity::None;
+  PhysicalRangeBound lower_bound{};
+  PhysicalRangeBound upper_bound{};
+
+  bool operator==(const PhysicalAutomaticRange&) const noexcept = default;
+};
+
 struct PhysicalAutomaticIndexNode {
   std::size_t core_index = 0;
   BoundSourceId source{0};
@@ -246,6 +256,7 @@ struct PhysicalAutomaticIndexNode {
   RootPageId table_root_page{};
   std::optional<BoundQueryId> subquery{};
   std::vector<PhysicalIndexEquality> equalities{};
+  std::optional<PhysicalAutomaticRange> range{};
   std::vector<ColumnId> covering_columns{};
   std::vector<BoundExpressionId> construction_predicates{};
   PhysicalScanDirection direction = PhysicalScanDirection::Forward;
@@ -321,6 +332,7 @@ enum class PhysicalCompoundStrategy : std::uint8_t {
   Concatenate,
   UnionLimitOne,
   OrderedMerge,
+  EphemeralSet,
 };
 
 struct PhysicalCompoundNode {

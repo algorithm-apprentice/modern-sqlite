@@ -511,10 +511,10 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
     return std::unexpected(InternalFailure("automatic index table is invalid"));
   }
   const CatalogTable& table = catalog.table(*automatic.table);
-  const std::size_t field_count =
-      automatic.equalities.size() + automatic.covering_columns.size() + 1U;
+  const std::size_t key_cols = automatic.range.has_value() ? 1U : automatic.equalities.size();
+  const std::size_t field_count = key_cols + automatic.covering_columns.size() + 1U;
   if (table.without_rowid || table.root_page != automatic.table_root_page ||
-      automatic.equalities.empty() ||
+      (automatic.equalities.empty() && !automatic.range.has_value()) ||
       table.columns.size() > std::numeric_limits<std::uint32_t>::max() ||
       field_count > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(InternalFailure("automatic index record shape is invalid"));
@@ -605,7 +605,8 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
       .field_count = static_cast<std::uint32_t>(field_count),
       .key_field_count = static_cast<std::uint32_t>(field_count),
       .key_columns = {},
-      .relation_purpose = RelationPurpose::Lookup,
+      .relation_purpose =
+          automatic.range.has_value() ? RelationPurpose::OrderedLookup : RelationPurpose::Lookup,
   };
   ReadCursorDescriptor view{
       .root_page = RootPageNumber(0),
@@ -644,15 +645,27 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
     }
     return {};
   };
-  for (const PhysicalIndexEquality& equality : automatic.equalities) {
-    auto collation = SymbolForName(equality.collation_name);
+  if (automatic.range.has_value()) {
+    auto collation = SymbolForName(automatic.range->collation_name);
     if (!collation.has_value()) {
       return std::unexpected(std::move(collation.error()));
     }
-    if (auto added = add_column(equality.column, *collation, BytecodeSortOrder::Ascending,
+    if (auto added = add_column(automatic.range->column, *collation, BytecodeSortOrder::Ascending,
                                 BytecodeNullPlacement::First);
         !added.has_value()) {
       return added;
+    }
+  } else {
+    for (const PhysicalIndexEquality& equality : automatic.equalities) {
+      auto collation = SymbolForName(equality.collation_name);
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+      if (auto added = add_column(equality.column, *collation, BytecodeSortOrder::Ascending,
+                                  BytecodeNullPlacement::First);
+          !added.has_value()) {
+        return added;
+      }
     }
   }
   auto binary = SymbolForName("BINARY");
@@ -810,9 +823,16 @@ LoweringResult<void> PlanLowerer::EmitAutomaticIndexBuild(
     }
     return {};
   };
-  for (const PhysicalIndexEquality& equality : automatic.equalities) {
-    if (auto read = emit_column(equality.column, equality.build_key_affinity); !read.has_value()) {
+  if (automatic.range.has_value()) {
+    if (auto read = emit_column(automatic.range->column, TypeAffinity::None); !read.has_value()) {
       return read;
+    }
+  } else {
+    for (const PhysicalIndexEquality& equality : automatic.equalities) {
+      if (auto read = emit_column(equality.column, equality.build_key_affinity);
+          !read.has_value()) {
+        return read;
+      }
     }
   }
   for (const ColumnId column : automatic.covering_columns) {
@@ -1130,24 +1150,73 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
     if (auto bound = BindLabel(*ready); !bound.has_value()) {
       return bound;
     }
-    if (auto keys = EmitIndexEqualityExpressions(automatic->equalities, *done); !keys.has_value()) {
-      return keys;
-    }
-    auto count = EmitIndexKeyBlock(automatic->equalities, nullptr, {}, *source.access_key_first,
-                                   source.access_key_capacity);
-    if (!count.has_value()) {
-      return std::unexpected(std::move(count.error()));
-    }
-    auto sought =
-        source.hash_join.has_value()
-            ? ConvertProgramResult(AssumeValue(builder_).EmitProbeHashJoin(
-                                       *source.hash_join, *source.access_key_first, *count, *done),
-                                   "unable to probe automatic hash-join")
-            : ConvertProgramResult(AssumeValue(builder_).EmitSeekRelationPrefix(
-                                       cursor, *source.access_key_first, *count, *done),
-                                   "unable to position automatic lookup");
-    if (!sought.has_value()) {
-      return std::unexpected(std::move(sought.error()));
+    if (automatic->range.has_value()) {
+      if (source.access_key_capacity < 2U) {
+        return std::unexpected(InternalFailure("automatic range index requires two key registers"));
+      }
+      const RegisterId lower_reg = *source.access_key_first;
+      const RegisterId upper_reg{lower_reg.value() + 1U};
+      if (auto lo = EmitExpression(automatic->range->lower_bound.key, lower_reg); !lo.has_value()) {
+        return lo;
+      }
+      if (auto lo_null = EmitJumpIf(lower_reg, JumpCondition::IfNull, *done);
+          !lo_null.has_value()) {
+        return lo_null;
+      }
+      if (auto hi = EmitExpression(automatic->range->upper_bound.key, upper_reg); !hi.has_value()) {
+        return hi;
+      }
+      if (auto hi_null = EmitJumpIf(upper_reg, JumpCondition::IfNull, *done);
+          !hi_null.has_value()) {
+        return hi_null;
+      }
+      const auto apply_bound_affinity = [&](RegisterId reg,
+                                            TypeAffinity probe_aff) -> LoweringResult<void> {
+        if (probe_aff == TypeAffinity::None || probe_aff == TypeAffinity::Blob) {
+          return {};
+        }
+        const TypeAffinity key_aff =
+            probe_aff == TypeAffinity::Real ? TypeAffinity::Numeric : probe_aff;
+        return Append(ApplyAffinityInstruction{.input = reg, .affinity = key_aff, .output = reg});
+      };
+      if (auto a1 = apply_bound_affinity(lower_reg, automatic->range->lower_bound.probe_affinity);
+          !a1.has_value()) {
+        return a1;
+      }
+      if (auto a2 = apply_bound_affinity(upper_reg, automatic->range->upper_bound.probe_affinity);
+          !a2.has_value()) {
+        return a2;
+      }
+      auto sought = ConvertProgramResult(
+          AssumeValue(builder_).EmitSeekIndex(cursor, lower_reg, 1U, *done,
+                                              automatic->range->lower_bound.inclusive
+                                                  ? IndexSeekMode::GreaterOrEqual
+                                                  : IndexSeekMode::Greater),
+          "unable to position automatic range lookup");
+      if (!sought.has_value()) {
+        return std::unexpected(std::move(sought.error()));
+      }
+    } else {
+      if (auto keys = EmitIndexEqualityExpressions(automatic->equalities, *done);
+          !keys.has_value()) {
+        return keys;
+      }
+      auto count = EmitIndexKeyBlock(automatic->equalities, nullptr, {}, *source.access_key_first,
+                                     source.access_key_capacity);
+      if (!count.has_value()) {
+        return std::unexpected(std::move(count.error()));
+      }
+      auto sought = source.hash_join.has_value()
+                        ? ConvertProgramResult(
+                              AssumeValue(builder_).EmitProbeHashJoin(
+                                  *source.hash_join, *source.access_key_first, *count, *done),
+                              "unable to probe automatic hash-join")
+                        : ConvertProgramResult(AssumeValue(builder_).EmitSeekRelationPrefix(
+                                                   cursor, *source.access_key_first, *count, *done),
+                                               "unable to position automatic lookup");
+      if (!sought.has_value()) {
+        return std::unexpected(std::move(sought.error()));
+      }
     }
   } else if (index_scan != nullptr) {
     const IndexTraversal& traversal = AssumeValue(index_traversal);
@@ -1281,6 +1350,17 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
             *index_scan, *null_scan, cursor, AssumeValue(source.access_key_first), end_key_count);
         !checked.has_value()) {
       return checked;
+    }
+  } else if (automatic != nullptr && automatic->range.has_value()) {
+    const RegisterId upper_reg{AssumeValue(source.access_key_first).value() + 1U};
+    auto checked = ConvertProgramResult(
+        AssumeValue(builder_).EmitCheckIndexRange(cursor, upper_reg, 1U, *done,
+                                                  automatic->range->upper_bound.inclusive
+                                                      ? IndexRangeEndMode::Inclusive
+                                                      : IndexRangeEndMode::Exclusive),
+        "unable to check automatic range index upper bound");
+    if (!checked.has_value()) {
+      return std::unexpected(std::move(checked.error()));
     }
   } else if (index_scan != nullptr && positioned_end.has_value()) {
     auto checked = ConvertProgramResult(
@@ -1472,14 +1552,18 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
         return finished;
       }
     } else if (automatic != nullptr) {
-      auto next = source.hash_join.has_value()
-                      ? ConvertProgramResult(
-                            AssumeValue(builder_).EmitNextHashJoin(*source.hash_join, *row),
-                            "unable to advance automatic hash-join")
-                      : ConvertProgramResult(AssumeValue(builder_).EmitNextRelationPrefix(
-                                                 cursor, AssumeValue(source.access_key_first),
-                                                 source.access_key_capacity, *row),
-                                             "unable to advance automatic lookup prefix");
+      auto next =
+          automatic->range.has_value()
+              ? ConvertProgramResult(AssumeValue(builder_).EmitNext(cursor, *row),
+                                     "unable to advance automatic range lookup")
+              : (source.hash_join.has_value()
+                     ? ConvertProgramResult(
+                           AssumeValue(builder_).EmitNextHashJoin(*source.hash_join, *row),
+                           "unable to advance automatic hash-join")
+                     : ConvertProgramResult(AssumeValue(builder_).EmitNextRelationPrefix(
+                                                cursor, AssumeValue(source.access_key_first),
+                                                source.access_key_capacity, *row),
+                                            "unable to advance automatic lookup prefix"));
       if (!next.has_value()) {
         return std::unexpected(std::move(next.error()));
       }
@@ -2194,6 +2278,9 @@ LoweringResult<void> PlanLowerer::EmitStreamingCore(const StreamingCorePlan& cor
 LoweringResult<void> PlanLowerer::EmitStreamingPlan() {
   if (!streaming_query_ || streaming_cores_.empty()) {
     return std::unexpected(InternalFailure("streaming query emission has no cores"));
+  }
+  if (ephemeral_set_compound_ != nullptr) {
+    return EmitEphemeralSetCompound();
   }
   auto completion = CreateLabel();
   if (!completion.has_value()) {

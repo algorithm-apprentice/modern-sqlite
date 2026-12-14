@@ -4699,5 +4699,57 @@ TEST(PhysicalPlan, ExpressionIndexMatchingCoveringOrderingAndMinMax) {
   }
 }
 
+TEST(PhysicalPlan, SelectsAutomaticRangeIndexAndEphemeralSetCompound) {
+  const CatalogSnapshotPtr catalog = TestCatalog("Items", 10000);
+  const OptimizerOptions auto_opts{.allow_file_backed_automatic_indexes = true};
+  // Two-sided range join selects an Automatic Ordered Covering Index with range metadata.
+  const PhysicalPlan range_join = OptimizeOrThrow(
+      "SELECT COUNT(*) FROM Items AS a JOIN Items AS b "
+      "ON b.Value >= a.Value AND b.Value < a.Value + 10",
+      catalog, BindEnvironment::Core(), auto_opts);
+  const auto range_auto = std::ranges::find_if(range_join.nodes(), [](const PhysicalNode& node) {
+    const auto* automatic = std::get_if<PhysicalAutomaticIndexNode>(&node.payload);
+    return automatic != nullptr && automatic->range.has_value();
+  });
+  ASSERT_NE(range_join.nodes().end(), range_auto) << ExplainPhysicalPlan(range_join);
+  const auto& range_node = std::get<PhysicalAutomaticIndexNode>(range_auto->payload);
+  EXPECT_TRUE(range_node.equalities.empty());
+  EXPECT_TRUE(range_node.range->lower_bound.inclusive);
+  EXPECT_FALSE(range_node.range->upper_bound.inclusive);
+
+  // BETWEEN range join also selects Automatic Ordered Covering Index.
+  const PhysicalPlan between_join = OptimizeOrThrow(
+      "SELECT COUNT(*) FROM Items AS a JOIN Items AS b "
+      "ON b.Value BETWEEN a.Value AND a.Value + 10",
+      catalog, BindEnvironment::Core(), auto_opts);
+  const auto between_auto =
+      std::ranges::find_if(between_join.nodes(), [](const PhysicalNode& node) {
+        const auto* automatic = std::get_if<PhysicalAutomaticIndexNode>(&node.payload);
+        return automatic != nullptr && automatic->range.has_value();
+      });
+  ASSERT_NE(between_join.nodes().end(), between_auto) << ExplainPhysicalPlan(between_join);
+
+  // Two-table unordered EXCEPT / INTERSECT / UNION select EphemeralSet; ORDER BY keeps
+  // OrderedMerge and UNION ... LIMIT N keeps OrderedMerge.
+  const PhysicalPlan except_plan = OptimizeOrThrow(
+      "SELECT Value FROM Items WHERE id > 1 EXCEPT SELECT Value FROM Items WHERE id < 5", catalog);
+  const auto except_node = std::ranges::find_if(except_plan.nodes(), [](const PhysicalNode& node) {
+    return std::holds_alternative<PhysicalCompoundNode>(node.payload);
+  });
+  ASSERT_NE(except_plan.nodes().end(), except_node);
+  EXPECT_EQ(PhysicalCompoundStrategy::EphemeralSet,
+            std::get<PhysicalCompoundNode>(except_node->payload).strategy);
+  EXPECT_NE(std::string::npos, ExplainPhysicalPlan(except_plan).find("EPHEMERAL SET"));
+
+  const PhysicalPlan ordered_except = OptimizeOrThrow(
+      "SELECT Value FROM Items EXCEPT SELECT Value FROM Items ORDER BY Value DESC", catalog);
+  const auto ord_node = std::ranges::find_if(ordered_except.nodes(), [](const PhysicalNode& node) {
+    return std::holds_alternative<PhysicalCompoundNode>(node.payload);
+  });
+  ASSERT_NE(ordered_except.nodes().end(), ord_node);
+  EXPECT_EQ(PhysicalCompoundStrategy::OrderedMerge,
+            std::get<PhysicalCompoundNode>(ord_node->payload).strategy);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

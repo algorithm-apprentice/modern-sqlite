@@ -36,6 +36,82 @@ struct AggregateCleanupGuard {
   }
 };
 
+struct ExactSigned128 {
+  std::uint64_t lo = 0U;
+  std::int64_t hi = 0;
+
+  constexpr void Add(std::int64_t v) noexcept {
+    const auto uv = static_cast<std::uint64_t>(v);
+    const std::uint64_t next_lo = lo + uv;
+    const std::int64_t carry = next_lo < lo ? 1 : 0;
+    const std::int64_t sign_ext = v < 0 ? -1 : 0;
+    lo = next_lo;
+    hi = static_cast<std::int64_t>(static_cast<std::uint64_t>(hi) +
+                                   static_cast<std::uint64_t>(sign_ext) +
+                                   static_cast<std::uint64_t>(carry));
+  }
+
+  constexpr void Sub(std::int64_t v) noexcept {
+    const auto uv = static_cast<std::uint64_t>(v);
+    const std::int64_t borrow = lo < uv ? 1 : 0;
+    const std::int64_t sign_ext = v < 0 ? -1 : 0;
+    lo = lo - uv;
+    hi = static_cast<std::int64_t>(static_cast<std::uint64_t>(hi) -
+                                   static_cast<std::uint64_t>(sign_ext) -
+                                   static_cast<std::uint64_t>(borrow));
+  }
+
+  [[nodiscard]] constexpr bool FitsInt64(std::int64_t& out) const noexcept {
+    const auto signed_lo = static_cast<std::int64_t>(lo);
+    const std::int64_t expected_hi = signed_lo < 0 ? -1 : 0;
+    if (hi != expected_hi) {
+      return false;
+    }
+    out = signed_lo;
+    return true;
+  }
+};
+
+struct KbnAccumulator {
+  double sum = 0.0;
+  double err = 0.0;
+
+  void InitFromInt64(std::int64_t value) noexcept {
+    constexpr std::int64_t kExactDoubleLimit = INT64_C(4503599627370496);
+    if (value <= -kExactDoubleLimit || value >= kExactDoubleLimit) {
+      const std::int64_t small = value % INT64_C(16384);
+      sum = static_cast<double>(value - small);
+      err = static_cast<double>(small);
+      return;
+    }
+    sum = static_cast<double>(value);
+    err = 0.0;
+  }
+
+  void StepDouble(double value) noexcept {
+    const double next = sum + value;
+    if (std::fabs(sum) > std::fabs(value)) {
+      err += (sum - next) + value;
+    } else {
+      err += (value - next) + sum;
+    }
+    sum = next;
+  }
+
+  void StepInt64(std::int64_t value) noexcept {
+    constexpr std::int64_t kExactDoubleLimit = INT64_C(4503599627370496);
+    if (value <= -kExactDoubleLimit || value >= kExactDoubleLimit) {
+      const std::int64_t small = value % INT64_C(16384);
+      StepDouble(static_cast<double>(value - small));
+      StepDouble(static_cast<double>(small));
+      return;
+    }
+    StepDouble(static_cast<double>(value));
+  }
+
+  [[nodiscard]] double Total() const noexcept { return std::isfinite(err) ? (sum + err) : sum; }
+};
+
 [[nodiscard]] int CompareOrderedValue(const SqlValue& left, const SqlValue& right,
                                       const Collation& collation, BytecodeSortOrder order,
                                       BytecodeNullPlacement null_placement) noexcept {
@@ -982,7 +1058,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
             bool ran_fast_builtin = false;
             if (!inv.filter_field.has_value() && inv.argument_fields.size() <= 1U &&
                 (bkind == BuiltinAggregateKind::Sum || bkind == BuiltinAggregateKind::Total ||
-                 bkind == BuiltinAggregateKind::Count)) {
+                 bkind == BuiltinAggregateKind::Average || bkind == BuiltinAggregateKind::Count)) {
               const bool has_arg = inv.argument_fields.size() == 1U;
               const std::uint32_t arg_col = has_arg ? inv.argument_fields[0] : 0U;
               bool numeric_compatible = true;
@@ -998,9 +1074,10 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
               }
               if (numeric_compatible) {
                 std::int64_t int_acc = 0;
-                double real_acc = 0.0;
-                bool is_real = (bkind == BuiltinAggregateKind::Total);
-                bool has_non_null = false;
+                KbnAccumulator kbn{};
+                std::size_t non_null_count = 0U;
+                bool approximate = false;
+                bool overflow = false;
                 std::size_t stepped_until = 0U;
                 for (std::size_t r = 0U; r < part_size; ++r) {
                   if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
@@ -1018,36 +1095,57 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
                       const SqlValueType t = v.type();
                       if (t == SqlValueType::Integer) {
                         const std::int64_t iv = SqlValueAccess::Integer(v);
-                        has_non_null = true;
-                        if (is_real) {
-                          real_acc += static_cast<double>(iv);
-                        } else {
+                        ++non_null_count;
+                        if (!approximate) {
                           if ((iv > 0 && int_acc > std::numeric_limits<std::int64_t>::max() - iv) ||
                               (iv < 0 && int_acc < std::numeric_limits<std::int64_t>::min() - iv)) {
-                            return std::unexpected(
-                                Error::Create(ErrorCode::Generic, "integer overflow"));
+                            overflow = true;
+                            kbn.InitFromInt64(int_acc);
+                            approximate = true;
+                            kbn.StepInt64(iv);
+                          } else {
+                            int_acc += iv;
                           }
-                          int_acc += iv;
+                        } else {
+                          kbn.StepInt64(iv);
                         }
                       } else if (t == SqlValueType::Real) {
                         const double rv = SqlValueAccess::Real(v);
-                        has_non_null = true;
-                        if (!is_real) {
-                          real_acc = static_cast<double>(int_acc);
-                          is_real = true;
+                        ++non_null_count;
+                        if (!approximate) {
+                          kbn.InitFromInt64(int_acc);
+                          approximate = true;
+                        } else {
+                          overflow = false;
                         }
-                        real_acc += rv;
+                        kbn.StepDouble(rv);
                       }
                     }
                     ++stepped_until;
                   }
-                  if (bkind == BuiltinAggregateKind::Total ||
-                      (bkind != BuiltinAggregateKind::Count && has_non_null && is_real)) {
-                    set_result(r, SqlValue::Real(real_acc));
-                  } else if (bkind != BuiltinAggregateKind::Count && !has_non_null) {
-                    set_result(r, SqlValue{});
-                  } else {
+                  if (bkind == BuiltinAggregateKind::Count) {
                     set_result(r, SqlValue::Integer(int_acc));
+                  } else if (bkind == BuiltinAggregateKind::Sum) {
+                    if (overflow) {
+                      return std::unexpected(Error::Create(ErrorCode::Generic, "integer overflow"));
+                    }
+                    if (non_null_count == 0U) {
+                      set_result(r, SqlValue{});
+                    } else if (approximate) {
+                      set_result(r, SqlValue::Real(kbn.Total()));
+                    } else {
+                      set_result(r, SqlValue::Integer(int_acc));
+                    }
+                  } else if (bkind == BuiltinAggregateKind::Total) {
+                    set_result(r, SqlValue::Real(approximate ? kbn.Total()
+                                                             : static_cast<double>(int_acc)));
+                  } else {
+                    if (non_null_count == 0U) {
+                      set_result(r, SqlValue{});
+                    } else {
+                      const double total = approximate ? kbn.Total() : static_cast<double>(int_acc);
+                      set_result(r, SqlValue::Real(total / static_cast<double>(non_null_count)));
+                    }
                   }
                 }
                 ran_fast_builtin = true;
@@ -1090,6 +1188,158 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
               set_result(r, std::move(*val));
             }
             continue;
+          }
+
+          // Sliding-window incremental path for built-in COUNT/SUM/TOTAL/AVG (O(M) for integers
+          // and counts, falling back per-row to exact forward accumulation for floats/overflow).
+          if (inv.kind == BytecodeWindowFunctionKind::Aggregate &&
+              inv.exclude == BytecodeWindowFrameExclude::NoOthers &&
+              inv.argument_fields.size() <= 1U) {
+            const BuiltinAggregateKind bkind = inv_rt.aggregate_function->builtin_kind();
+            if (bkind == BuiltinAggregateKind::Count ||
+                (inv.argument_fields.size() == 1U &&
+                 (bkind == BuiltinAggregateKind::Sum || bkind == BuiltinAggregateKind::Total ||
+                  bkind == BuiltinAggregateKind::Average))) {
+              const bool has_arg = inv.argument_fields.size() == 1U;
+              const std::uint32_t arg_col = has_arg ? inv.argument_fields[0] : 0U;
+              const bool has_filter = inv.filter_field.has_value();
+              ExactSigned128 int_sum{};
+              ExactSigned128 pos_sum{};
+              ExactSigned128 neg_sum{};
+              std::size_t non_null_count = 0U;
+              std::size_t non_int_count = 0U;
+              std::size_t win_start = 0U;
+              std::size_t win_end = 0U;
+              std::vector<SqlValue> fallback_args(inv.argument_fields.size());
+              const AggregateFunctionContext agg_ctx(*inv_rt.aggregate_collation,
+                                                     ByteCount{limits_.maximum_value_bytes});
+              const auto add_row = [&](std::size_t idx) noexcept {
+                if (has_filter && !passes_filter(idx)) {
+                  return;
+                }
+                if (bkind == BuiltinAggregateKind::Count) {
+                  if (!has_arg || row_at(idx)[arg_col].type() != SqlValueType::Null) {
+                    ++non_null_count;
+                  }
+                  return;
+                }
+                const SqlValue& v = row_at(idx)[arg_col];
+                const SqlValueType t = v.type();
+                if (t == SqlValueType::Integer) {
+                  ++non_null_count;
+                  const std::int64_t iv = SqlValueAccess::Integer(v);
+                  int_sum.Add(iv);
+                  if (iv > 0) {
+                    pos_sum.Add(iv);
+                  } else if (iv < 0) {
+                    neg_sum.Add(iv);
+                  }
+                } else if (t != SqlValueType::Null) {
+                  ++non_null_count;
+                  ++non_int_count;
+                }
+              };
+              const auto remove_row = [&](std::size_t idx) noexcept {
+                if (has_filter && !passes_filter(idx)) {
+                  return;
+                }
+                if (bkind == BuiltinAggregateKind::Count) {
+                  if (!has_arg || row_at(idx)[arg_col].type() != SqlValueType::Null) {
+                    --non_null_count;
+                  }
+                  return;
+                }
+                const SqlValue& v = row_at(idx)[arg_col];
+                const SqlValueType t = v.type();
+                if (t == SqlValueType::Integer) {
+                  --non_null_count;
+                  const std::int64_t iv = SqlValueAccess::Integer(v);
+                  int_sum.Sub(iv);
+                  if (iv > 0) {
+                    pos_sum.Sub(iv);
+                  } else if (iv < 0) {
+                    neg_sum.Sub(iv);
+                  }
+                } else if (t != SqlValueType::Null) {
+                  --non_null_count;
+                  --non_int_count;
+                }
+              };
+              for (std::size_t r = 0U; r < part_size; ++r) {
+                if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+                  return std::unexpected(std::move(ok.error()));
+                }
+                const auto [f_start, f_end] = compute_bounds(r);
+                if (f_start >= win_end || f_start < win_start || f_end < win_end) {
+                  int_sum = {};
+                  pos_sum = {};
+                  neg_sum = {};
+                  non_null_count = 0U;
+                  non_int_count = 0U;
+                  win_start = f_start;
+                  win_end = f_start;
+                }
+                while (win_end < f_end) {
+                  add_row(win_end);
+                  ++win_end;
+                }
+                while (win_start < f_start) {
+                  remove_row(win_start);
+                  ++win_start;
+                }
+                if (bkind == BuiltinAggregateKind::Count) {
+                  set_result(r, SqlValue::Integer(static_cast<std::int64_t>(non_null_count)));
+                  continue;
+                }
+                if (non_null_count == 0U) {
+                  set_result(
+                      r, bkind == BuiltinAggregateKind::Total ? SqlValue::Real(0.0) : SqlValue{});
+                  continue;
+                }
+                std::int64_t exact_sum = 0;
+                std::int64_t exact_pos = 0;
+                std::int64_t exact_neg = 0;
+                if (non_int_count == 0U && int_sum.FitsInt64(exact_sum) &&
+                    pos_sum.FitsInt64(exact_pos) && neg_sum.FitsInt64(exact_neg)) {
+                  if (bkind == BuiltinAggregateKind::Sum) {
+                    set_result(r, SqlValue::Integer(exact_sum));
+                  } else if (bkind == BuiltinAggregateKind::Total) {
+                    set_result(r, SqlValue::Real(static_cast<double>(exact_sum)));
+                  } else {
+                    set_result(r, SqlValue::Real(static_cast<double>(exact_sum) /
+                                                 static_cast<double>(non_null_count)));
+                  }
+                  continue;
+                }
+                // Exact forward fallback for floating-point/text/overflow frames.
+                AggregateState state = inv_rt.aggregate_function->CreateState();
+                const AggregateCleanupGuard cleanup_guard{
+                    .fn = inv_rt.aggregate_function,
+                    .st = &state,
+                };
+                for (std::size_t i = f_start; i < f_end; ++i) {
+                  if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+                    return std::unexpected(std::move(ok.error()));
+                  }
+                  if (has_filter && !passes_filter(i)) {
+                    continue;
+                  }
+                  for (std::size_t a = 0; a < inv.argument_fields.size(); ++a) {
+                    fallback_args[a] = row_at(i)[inv.argument_fields[a]].Clone();
+                  }
+                  auto stepped = inv_rt.aggregate_function->Step(state, agg_ctx, fallback_args);
+                  if (!stepped.has_value()) {
+                    return std::unexpected(std::move(stepped.error()));
+                  }
+                }
+                auto final_val = inv_rt.aggregate_function->Finalize(state);
+                if (!final_val.has_value()) {
+                  return std::unexpected(std::move(final_val.error()));
+                }
+                set_result(r, std::move(*final_val));
+              }
+              continue;
+            }
           }
 
           // Sliding-window incremental path for custom window functions with xInverse.

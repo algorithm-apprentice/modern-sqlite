@@ -662,16 +662,16 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
     const bool probe_membership =
         descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
         descriptor.relation_purpose == RelationPurpose::ScopedMembership;
+    const bool lookup = descriptor.relation_purpose == RelationPurpose::Lookup ||
+                        descriptor.relation_purpose == RelationPurpose::OrderedLookup;
     const bool materialized = descriptor.relation_purpose == RelationPurpose::Materialized;
     const bool queue = descriptor.relation_purpose == RelationPurpose::Queue;
     if (descriptor.field_count == 0U || descriptor.key_field_count == 0U ||
         descriptor.key_field_count > descriptor.field_count ||
         descriptor.key_columns.size() != descriptor.key_field_count ||
-        (descriptor.relation_purpose == RelationPurpose::Lookup &&
-         descriptor.key_field_count != descriptor.field_count) ||
+        (lookup && descriptor.key_field_count != descriptor.field_count) ||
         (descriptor.relation_purpose != RelationPurpose::Membership &&
-         (!relation || (descriptor.relation_purpose != RelationPurpose::Lookup &&
-                        !probe_membership && !materialized && !queue))) ||
+         (!relation || (!lookup && !probe_membership && !materialized && !queue))) ||
         (descriptor.track_nulls && !probe_membership) ||
         (probe_membership &&
          (descriptor.field_count != 1U ||
@@ -733,7 +733,8 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
       }
       const OrderingRecordDescriptor& owner = input.relations[cursor.relation->value()];
       const bool valid_owner = cursor.storage == CursorStorageKind::EphemeralIndex
-                                   ? (owner.relation_purpose == RelationPurpose::Lookup &&
+                                   ? ((owner.relation_purpose == RelationPurpose::Lookup ||
+                                       owner.relation_purpose == RelationPurpose::OrderedLookup) &&
                                       owner.field_count == cursor.record_field_count)
                                    : (owner.relation_purpose == RelationPurpose::Materialized &&
                                       owner.field_count < kMaximumRecordFieldCount &&

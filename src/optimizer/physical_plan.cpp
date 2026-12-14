@@ -933,7 +933,9 @@ class PhysicalPlanBuilder final {
               const PhysicalCompoundStrategy strategy =
                   node.operation == CompoundOperator::UnionAll
                       ? PhysicalCompoundStrategy::Concatenate
-                      : PhysicalCompoundStrategy::UnionLimitOne;
+                      : (UsesEphemeralSetCompound(logical_plan.bound_select())
+                             ? PhysicalCompoundStrategy::EphemeralSet
+                             : PhysicalCompoundStrategy::UnionLimitOne);
               return PhysicalCompoundNode{
                   .left = mapped[node.left.value()],
                   .right = mapped[node.right.value()],
@@ -1867,6 +1869,9 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
             break;
           case PhysicalCompoundStrategy::OrderedMerge:
             strategy = "ORDERED MERGE";
+            break;
+          case PhysicalCompoundStrategy::EphemeralSet:
+            strategy = "EPHEMERAL SET";
             break;
         }
         append_line("COMPOUND USING " + strategy);

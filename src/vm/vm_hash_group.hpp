@@ -127,6 +127,71 @@ class RuntimeHashGroup final {
     }
   }
 
+  // Ultra-fast zero-allocation inline path for single-column BINARY TEXT group keys hitting an
+  // existing group (with 1-slot consecutive-key cache for clustered outer-join keys).
+  [[nodiscard]] bool TryStepFastTextHit(std::span<const SqlValue> values, Status& status_out) {
+    if (!config_->single_binary_key || buckets_.empty()) {
+      return false;
+    }
+    const auto key_opt = values[0].text_value();
+    if (!key_opt.has_value()) {
+      return false;
+    }
+    const std::string_view key = key_opt->bytes();
+    const auto step_at = [&](std::uint32_t group_index) -> bool {
+      const std::size_t agg_count = config_->aggregates.size();
+      const std::size_t base = static_cast<std::size_t>(group_index) * agg_count;
+      for (std::size_t i = 0U; i < agg_count; ++i) {
+        const ResolvedHashGroupAggregate& agg = config_->aggregates[i];
+        if (agg.has_filter && EvaluateSqlTruth(values[agg.filter_offset]) != SqlTruthValue::True) {
+          continue;
+        }
+        const std::span<const SqlValue> args = agg.arg_count == 0U
+                                                   ? std::span<const SqlValue>{}
+                                                   : values.subspan(agg.arg_offset, agg.arg_count);
+        AggregateStepEffect effect = AggregateStepEffect::NoRepresentativePreference;
+        if (!agg.function->TryStepFast(agg_states_[base + i], args, effect)) {
+          status_out = StepAggregatesAt(
+              std::span<AggregateState>{agg_states_}.subspan(base, agg_count), values, i);
+          return true;
+        }
+      }
+      status_out = {};
+      return true;
+    };
+    if (last_text_slot_ < buckets_.size()) {
+      const Bucket& cached = buckets_[last_text_slot_];
+      if (cached.group_index != kEmptyBucket && cached.is_int_key == 0U) {
+        if (const auto gk_opt = group_keys_[cached.group_index].text_value();
+            gk_opt.has_value() && gk_opt->bytes() == key) {
+          return step_at(cached.group_index);
+        }
+      }
+    }
+    std::uint64_t h = 14695981039346656037ULL;
+    for (const char ch : key) {
+      h ^= static_cast<std::uint64_t>(static_cast<unsigned char>(ch));
+      h *= 1099511628211ULL;
+    }
+    h ^= 0x3333333333333333ULL;
+    const std::size_t mask = buckets_.size() - 1U;
+    std::size_t slot = static_cast<std::size_t>(h) & mask;
+    while (true) {
+      const Bucket& b = buckets_[slot];
+      if (b.group_index == kEmptyBucket) {
+        return false;
+      }
+      if (b.is_int_key == 0U && b.hash == h) {
+        if (const auto gk_opt = group_keys_[b.group_index].text_value();
+            gk_opt.has_value() && gk_opt->bytes() == key) {
+          last_text_slot_ = static_cast<std::uint32_t>(slot);
+          return step_at(b.group_index);
+        }
+      }
+      slot = (slot + 1U) & mask;
+    }
+  }
+
   [[nodiscard]] Status Step(std::span<const SqlValue> values,
                             const SpillStorageProvider& spill_provider);
   [[nodiscard]] Result<bool> Rewind();
@@ -183,6 +248,7 @@ class RuntimeHashGroup final {
   std::vector<std::uint32_t> sorted_order_{};
   std::size_t sorted_pos_ = 0;
   std::vector<SqlValue> current_outputs_{};
+  std::uint32_t last_text_slot_ = kEmptyBucket;
   bool current_group_overflowed_ = false;
 };
 

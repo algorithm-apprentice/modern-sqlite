@@ -1776,7 +1776,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const NextInstruction& operation
           }
           return !cursor->Eof();
         } else if constexpr (std::is_same_v<T, RelationId>) {
-          return Relation(cursor).Advance();
+          const auto purpose = program_->relation(cursor).relation_purpose;
+          return purpose == RelationPurpose::OrderedLookup ? Relation(cursor).AdvanceOrdered()
+                                                           : Relation(cursor).Advance();
         } else {
           return cursor.Next();
         }
@@ -2030,7 +2032,6 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekTableRowIdInstruction&
 DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekIndexInstruction& operation) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
   runtime.ClearRecordCache();
-  auto& cursor = runtime.VerifiedStorage<IndexBtreeCursor>();
   BtreeSeekMode mode = BtreeSeekMode::Equal;
   switch (operation.mode) {
     case IndexSeekMode::Equal:
@@ -2053,6 +2054,26 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekIndexInstruction& oper
   }
   const std::span<const SqlValue> key = std::span<const SqlValue>{registers_}.subspan(
       operation.first_key.value(), operation.key_count);
+  if (const auto* rel = std::get_if<RelationId>(&runtime.storage); rel != nullptr) {
+    auto found = Relation(*rel).SeekOrdered(key, mode);
+    if (!found.has_value()) {
+      return std::unexpected(std::move(found.error()));
+    }
+    if (!*found) {
+      program_counter_ = operation.missing_target.value();
+    } else {
+      ByteView local{};
+      if (Relation(*rel).TryBorrowCurrentBytes(local)) {
+        runtime.row_bytes = local;
+        runtime.fast_row_counter = fast_row_epoch_;
+        runtime.has_fast_local_row = true;
+        runtime.has_fast_rowid = false;
+        runtime.fast_columns_ready = false;
+      }
+    }
+    return std::nullopt;
+  }
+  auto& cursor = runtime.VerifiedStorage<IndexBtreeCursor>();
   auto found = cursor.SeekWithLocal(key, mode);
   if (!found.has_value()) {
     return std::unexpected(std::move(found.error()));
@@ -2091,11 +2112,16 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckIndexRangeInstruction
     }
     return std::nullopt;
   }
-  auto& cursor = runtime.VerifiedStorage<IndexBtreeCursor>();
-  assert(cursor.valid());
   const std::span<const SqlValue> key = std::span<const SqlValue>{registers_}.subspan(
       operation.first_key.value(), operation.key_count);
-  auto comparison = cursor.CompareCurrent(key);
+  Result<std::weak_ordering> comparison = std::weak_ordering::equivalent;
+  if (const auto* rel = std::get_if<RelationId>(&runtime.storage); rel != nullptr) {
+    comparison = Relation(*rel).CompareCurrentOrdered(key);
+  } else {
+    auto& cursor = runtime.VerifiedStorage<IndexBtreeCursor>();
+    assert(cursor.valid());
+    comparison = cursor.CompareCurrent(key);
+  }
   if (!comparison.has_value()) {
     return std::unexpected(std::move(comparison.error()));
   }

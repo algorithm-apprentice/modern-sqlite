@@ -26,6 +26,7 @@ class TemporaryStorageFactory;
 class TemporaryMemoryAccount;
 class TemporaryFileLease;
 class StatementTemporaryStorage;
+enum class BtreeSeekMode : std::uint8_t;
 struct RecordSorterDescriptor;
 struct EphemeralRelationDescriptor;
 
@@ -156,6 +157,7 @@ struct RecordSorterDescriptor {
 enum class EphemeralRelationPurpose : std::uint8_t {
   Membership,
   Lookup,
+  OrderedLookup,
   ReusableMembership,
   Materialized,
   Queue,
@@ -223,13 +225,25 @@ class EphemeralRelation final {
   [[nodiscard]] Result<bool> ContainsValues(std::span<const SqlValue> key);
   [[nodiscard]] Result<bool> HasNullKey() const;
   [[nodiscard]] Result<bool> Erase(ByteView key);
+  [[nodiscard]] Result<bool> EraseValues(std::span<const SqlValue> key);
   [[nodiscard]] Status SealForLookup();
   [[nodiscard]] Result<bool> SeekPrefix(std::span<const SqlValue> key);
   [[nodiscard]] Result<bool> NextPrefix(std::span<const SqlValue> key);
+  [[nodiscard]] Result<bool> SeekOrdered(std::span<const SqlValue> key, BtreeSeekMode mode);
+  [[nodiscard]] Result<std::weak_ordering> CompareCurrentOrdered(
+      std::span<const SqlValue> key) const;
+  [[nodiscard]] Result<bool> AdvanceOrdered();
+  [[nodiscard]] bool TrySeekOrderedInt64InMemory(std::int64_t key, bool exclusive, bool& found_out,
+                                                 ByteView& bytes_out) noexcept;
+  [[nodiscard]] bool TryAdvanceOrderedInMemory(bool& has_row_out, ByteView& bytes_out) noexcept;
   [[nodiscard]] Result<bool> First();
   [[nodiscard]] Result<bool> Last();
   [[nodiscard]] Result<bool> Advance();
   [[nodiscard]] Result<bool> Previous();
+  [[nodiscard]] bool TryFirstMaterializedInMemory(bool& has_row_out, ByteView& bytes_out) noexcept;
+  [[nodiscard]] bool TryAdvanceMaterializedInMemory(bool& has_row_out,
+                                                    ByteView& bytes_out) noexcept;
+  [[nodiscard]] bool TryBorrowCurrentBytes(ByteView& bytes_out) const noexcept;
   [[nodiscard]] Status ClearPosition();
   [[nodiscard]] Status Rewind();
   // The view is invalidated by seek, advance, clear, reset, close, move

@@ -102,6 +102,301 @@ Status Vm::Impl::ExecFastInsertTopN(const FastOp& op) {
   return runtime.Insert(std::move(*encoded));
 }
 
+Result<bool> Vm::Impl::ExecFastCheckTopN(const FastOp& op) {
+  BoundedTopN& runtime = vm_detail::VerifiedOpen(top_ns_[op.a]);
+  const SqlValue* const regs = registers_.data();
+  const SqlValue& k0 = regs[op.b];
+  if (k0.type() == SqlValueType::Integer) {
+    if (const auto thresh = runtime.TryGetInt64RejectThreshold(); thresh.has_value()) {
+      const std::int64_t v = SqlValueAccess::Integer(k0);
+      const bool rejected =
+          thresh->descending
+              ? (v < thresh->worst_key || (!thresh->multi_key && v == thresh->worst_key))
+              : (v > thresh->worst_key || (!thresh->multi_key && v == thresh->worst_key));
+      if (rejected) [[likely]] {
+        return true;
+      }
+    }
+  } else if (k0.type() == SqlValueType::Real) {
+    if (const auto thresh = runtime.TryGetRealRejectThreshold(); thresh.has_value()) {
+      const double v = SqlValueAccess::Real(k0);
+      const bool rejected =
+          thresh->descending
+              ? (v < thresh->worst_key || (!thresh->multi_key && v == thresh->worst_key))
+              : (v > thresh->worst_key || (!thresh->multi_key && v == thresh->worst_key));
+      if (rejected) [[likely]] {
+        return true;
+      }
+    }
+  }
+  const std::span<const SqlValue> key{regs + op.b, op.c};
+  auto checked = runtime.CheckCandidateValues(key);
+  if (!checked.has_value()) {
+    return std::unexpected(std::move(checked.error()));
+  }
+  return *checked == TopNCheckResult::Rejected;
+}
+
+Status Vm::Impl::ExecFastInsertRelation(const FastOp& op, bool& duplicate_out) {
+  duplicate_out = false;
+  EphemeralRelation& runtime = Relation(RelationId{op.a});
+  const std::span<const SqlValue> values{registers_.data() + op.b, op.c};
+  InvalidateRelationBorrower(RelationId{op.a});
+  if ((op.flags & vm_detail::kFastOpFlagRelMaterialized) != 0U) {
+    auto appended = runtime.AppendRow(values);
+    if (!appended.has_value()) {
+      return appended;
+    }
+    return RecordRelationRowSubtypes(RelationId{op.a}, values);
+  }
+  if ((op.flags & vm_detail::kFastOpFlagRelQueue) != 0U) {
+    return runtime.EnqueueRow(values);
+  }
+  const EphemeralInsertMode mode = (op.flags & vm_detail::kFastOpFlagRelReplace) != 0U
+                                       ? EphemeralInsertMode::ReplaceExisting
+                                       : EphemeralInsertMode::KeepExisting;
+  auto inserted = runtime.InsertValues(values, mode);
+  if (!inserted.has_value()) {
+    return std::unexpected(std::move(inserted.error()));
+  }
+  duplicate_out = (*inserted != EphemeralInsertResult::Inserted);
+  return {};
+}
+
+void Vm::Impl::TryBuildFastOpsSafe() noexcept {
+  fast_ops_attempted_ = true;
+  try {
+    BuildFastOps();
+  } catch (const std::bad_alloc&) {
+    fast_ops_.ops.clear();
+    fast_ops_.orig_to_fast_pc.clear();
+    fast_ops_.hoisted_constants.clear();
+  }
+}
+
+// Returns 0 = jump to op.d (missing), 1 = jump to op.c (found), 2 = jump to orig null_target.
+Result<std::uint8_t> Vm::Impl::ExecFastProbeRelationMembership(const FastOp& op) {
+  EphemeralRelation& relation = Relation(RelationId{op.a});
+  const SqlValue& key = registers_[op.b];
+  if (key.type() == SqlValueType::Null) {
+    if (relation.record_count() == 0U ||
+        (op.flags & vm_detail::kFastOpFlagProbeRelSameNull) != 0U) {
+      return std::uint8_t{0U};
+    }
+    return std::uint8_t{2U};
+  }
+  auto contained = relation.Contains(std::span<const SqlValue>{&key, 1U});
+  if (!contained.has_value()) {
+    return std::unexpected(std::move(contained.error()));
+  }
+  if (*contained) {
+    return std::uint8_t{1U};
+  }
+  if ((op.flags & vm_detail::kFastOpFlagProbeRelSameNull) != 0U) {
+    return std::uint8_t{0U};
+  }
+  auto has_null = relation.HasNullKey();
+  if (!has_null.has_value()) {
+    return std::unexpected(std::move(has_null.error()));
+  }
+  return *has_null ? std::uint8_t{2U} : std::uint8_t{0U};
+}
+
+Result<bool> Vm::Impl::ExecFastOpenRead(const FastOp& op) {
+  RuntimeCursor& rt = cursors_[op.a];
+  if ((op.flags & vm_detail::kFastOpFlagOpenReadRelation) != 0U) {
+    if (rt.columns.prepared_field_count() == op.c && relations_[op.d].has_value()) {
+      rt.ClearRecordCache();
+      if (rt.column_cache.bytes) {
+        rt.column_cache.bytes.reset();
+      }
+      rt.storage = RelationId{op.d};
+      return true;
+    }
+    return false;
+  }
+  if (database_ == nullptr || rt.columns.prepared_field_count() != op.c) {
+    return false;
+  }
+  if ((op.flags & vm_detail::kFastOpFlagOpenReadTable) != 0U) {
+    if (auto& tbl = rt.reusable_table_cursor; tbl.has_value()) {
+      TableBtreeCursor& cursor = *tbl;
+      if (cursor.TryReopenFast(*database_, PageNumber(op.d))) {
+        rt.ClearRecordCache();
+        if (rt.column_cache.bytes) {
+          rt.column_cache.bytes.reset();
+        }
+        rt.storage = std::move(cursor);
+        tbl.reset();
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto& idx = rt.reusable_index_cursor; idx.has_value()) {
+    IndexBtreeCursor& cursor = *idx;
+    if (cursor.TryReopenFast(*database_, PageNumber(op.d))) {
+      rt.ClearRecordCache();
+      if (rt.column_cache.bytes) {
+        rt.column_cache.bytes.reset();
+      }
+      rt.storage = std::move(cursor);
+      idx.reset();
+      return true;
+    }
+  }
+  return false;
+}
+
+Result<bool> Vm::Impl::ExecFastNullRow(const FastOp& op) {
+  RuntimeCursor& rt = cursors_[op.a];
+  rt.ClearRecordCache();
+  const bool can_park = op.flags == 0U && write_cursors_.empty() && pager_ != nullptr &&
+                        pager_->cache_page_count() < pager_->cache_capacity_pages();
+  const auto target_state =
+      op.flags != 0U ? RuntimeCursor::RowState::VirtualNull : RuntimeCursor::RowState::Ordinary;
+  if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+    if (can_park) {
+      tbl->ParkPosition();
+    } else if (auto cleared = tbl->ClearPosition(); !cleared.has_value()) {
+      return std::unexpected(std::move(cleared.error()));
+    }
+    rt.row_state = target_state;
+    return true;
+  }
+  if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+    if (can_park) {
+      idx->ParkPosition();
+    } else if (auto cleared = idx->ClearPosition(); !cleared.has_value()) {
+      return std::unexpected(std::move(cleared.error()));
+    }
+    rt.row_state = target_state;
+    return true;
+  }
+  if (const auto* rel = std::get_if<RelationId>(&rt.storage); rel != nullptr) {
+    if (auto cleared = Relation(*rel).ClearPosition(); !cleared.has_value()) {
+      return std::unexpected(std::move(cleared.error()));
+    }
+    rt.row_state = target_state;
+    return true;
+  }
+  return false;
+}
+
+// Returns 0 = continue (in range), 1 = ended (jump to op.d), 2 = fallback to Execute.
+Result<std::uint8_t> Vm::Impl::ExecFastCheckIndexRange1(const FastOp& op, bool allow_format4_ints) {
+  RuntimeCursor& rt = cursors_[op.a];
+  if (rt.row_state != RuntimeCursor::RowState::Ordinary || !rt.has_fast_local_row ||
+      rt.fast_row_counter != fast_row_epoch_) {
+    return std::uint8_t{2U};
+  }
+  const SqlValue& kv = registers_[op.b];
+  const SqlValueType kt = kv.type();
+  if (kt != SqlValueType::Integer && kt != SqlValueType::Real &&
+      !(kt == SqlValueType::Text && (op.flags & vm_detail::kFastOpFlagIndexBin) != 0U)) {
+    return std::uint8_t{2U};
+  }
+  const FastRecordScalar col = TryReadInlineRecordField(rt.row_bytes, 0U, allow_format4_ints);
+  bool compared = false;
+  int cmp = 0;
+  if (col.kind == FastRecordScalarKind::Integer && kt == SqlValueType::Integer) {
+    const std::int64_t lv = col.integer_value;
+    const std::int64_t rv = SqlValueAccess::Integer(kv);
+    cmp = lv < rv ? -1 : (lv > rv ? 1 : 0);
+    compared = true;
+  } else if (col.kind == FastRecordScalarKind::Real && kt == SqlValueType::Real) {
+    const double lv = col.real_value;
+    const double rv = SqlValueAccess::Real(kv);
+    cmp = lv < rv ? -1 : (lv > rv ? 1 : 0);
+    compared = true;
+  } else if (col.kind == FastRecordScalarKind::Text && kt == SqlValueType::Text) {
+    const std::string_view lv = AsStringView(col.bytes_value);
+    const std::string_view rv = SqlValueAccess::Text(kv).bytes();
+    const int sc = lv.compare(rv);
+    cmp = sc < 0 ? -1 : (sc > 0 ? 1 : 0);
+    compared = true;
+  }
+  if (!compared) {
+    return std::uint8_t{2U};
+  }
+  if ((op.flags & vm_detail::kFastOpFlagIndexDesc) != 0U) {
+    cmp = -cmp;
+  }
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, 1);
+  const auto mode =
+      static_cast<IndexRangeEndMode>((static_cast<std::uint32_t>(op.flags) >> 1U) & 0x03U);
+  bool ended = false;
+  switch (mode) {
+    case IndexRangeEndMode::Inclusive:
+      ended = cmp > 0;
+      break;
+    case IndexRangeEndMode::Exclusive:
+      ended = cmp >= 0;
+      break;
+    case IndexRangeEndMode::ReverseInclusive:
+      ended = cmp < 0;
+      break;
+    case IndexRangeEndMode::ReverseExclusive:
+      ended = cmp <= 0;
+      break;
+  }
+  return ended ? std::uint8_t{1U} : std::uint8_t{0U};
+}
+
+// Returns 0 = found (continue), 1 = missing (jump to op.d), 2 = fallback to Execute.
+std::uint8_t Vm::Impl::ExecFastSeekIndex1(const FastOp& op, bool any_peek_used) {
+  const SqlValue& key = registers_[op.b];
+  if (key.type() != SqlValueType::Integer) {
+    return 2U;
+  }
+  RuntimeCursor& rt = cursors_[op.a];
+  if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+    rt.ClearRecordCache();
+    if (rt.column_cache.bytes) {
+      rt.column_cache.bytes.reset();
+    }
+    BtreeSeekLocalResult seek_res{};
+    const bool is_le = (op.flags & vm_detail::kFastOpFlagSeekIndexLe) != 0U;
+    const bool seek_ok = is_le
+                             ? idx->TrySeekInt64LeLocalFast(SqlValueAccess::Integer(key), seek_res)
+                             : idx->TrySeekInt64GeLocalFast(SqlValueAccess::Integer(key), seek_res);
+    if (!seek_ok) {
+      return 2U;
+    }
+    if (any_peek_used) {
+      fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    }
+    if (!seek_res.found) {
+      return 1U;
+    }
+    if (seek_res.has_local) {
+      rt.row_bytes = seek_res.local_payload;
+      rt.fast_row_counter = fast_row_epoch_;
+      rt.has_fast_local_row = true;
+    }
+    return 0U;
+  }
+  if (const auto* rel = std::get_if<RelationId>(&rt.storage);
+      rel != nullptr && (op.flags & vm_detail::kFastOpFlagSeekIndexLe) == 0U) {
+    rt.ClearRecordCache();
+    bool found_rel = false;
+    ByteView local{};
+    const bool exclusive = (op.flags & vm_detail::kFastOpFlagSeekIndexGt) != 0U;
+    if (!Relation(*rel).TrySeekOrderedInt64InMemory(SqlValueAccess::Integer(key), exclusive,
+                                                    found_rel, local)) {
+      return 2U;
+    }
+    if (!found_rel) {
+      return 1U;
+    }
+    rt.row_bytes = local;
+    rt.fast_row_counter = fast_row_epoch_;
+    rt.has_fast_local_row = true;
+    return 0U;
+  }
+  return 2U;
+}
+
 Status Vm::Impl::ExecFastReadHashJoinField(const FastOp& op) {
   SqlValue* const regs = registers_.data();
   const vm_detail::RuntimeHashJoin& rt = vm_detail::VerifiedOpen(hash_joins_[op.a]);

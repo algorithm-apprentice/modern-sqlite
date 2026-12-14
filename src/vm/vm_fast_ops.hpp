@@ -221,6 +221,7 @@ enum class FastOpCode : std::uint8_t {
   ApplyAffinity,
   OpenRead,
   Close,
+  NullRow,
   ReadField,
   ReadRowId,
   SeekRowIdEqual,
@@ -228,6 +229,11 @@ enum class FastOpCode : std::uint8_t {
   SeekIndex1,
   CheckIndexRange1,
   InsertRelation,
+  DeleteRelation,
+  PopRelation,
+  SealRelation,
+  ResetRelation,
+  RewindRelation,
   ContainsRelation,
   CheckRelationMembership,
   ProbeRelationMembership,
@@ -259,13 +265,18 @@ inline constexpr std::uint8_t kFastOpFlagHashJoinPure = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagCheckHashJoinEmptyBack = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagSeekPeekOnly = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagSeekIndexLe = 0x02U;
+inline constexpr std::uint8_t kFastOpFlagSeekIndexGt = 0x04U;
 inline constexpr std::uint8_t kFastOpFlagRelReplace = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagProbeRelFoundBack = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagRelPure = 0x04U;
+inline constexpr std::uint8_t kFastOpFlagRelMaterialized = 0x08U;
+inline constexpr std::uint8_t kFastOpFlagRelQueue = 0x10U;
 inline constexpr std::uint8_t kFastOpFlagProbeRelSameNull = 0x08U;
 inline constexpr std::uint8_t kFastOpFlagSorterPure = 0x04U;
 inline constexpr std::uint8_t kFastOpFlagTopNPure = 0x04U;
 inline constexpr std::uint8_t kFastOpFlagOpenReadTable = 0x01U;
+inline constexpr std::uint8_t kFastOpFlagOpenReadRelation = 0x02U;
+inline constexpr std::uint8_t kFastOpFlagCloseRelation = 0x01U;
 inline constexpr std::uint8_t kFastOpFlagIndexDesc = 0x08U;
 inline constexpr std::uint8_t kFastOpFlagIndexBin = 0x10U;
 inline constexpr std::uint8_t kFastOpFlagBinaryNonNumericCmp = 0x01U;

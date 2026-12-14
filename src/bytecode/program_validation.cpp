@@ -490,7 +490,13 @@ class InstructionChecker final {
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralIndex) {
+      const ReadCursorDescriptor& next_cursor = input.cursors[operation.cursor.value()];
+      const bool ordered_ephemeral =
+          next_cursor.storage == CursorStorageKind::EphemeralIndex &&
+          next_cursor.relation.has_value() &&
+          input.relations[next_cursor.relation->value()].relation_purpose ==
+              RelationPurpose::OrderedLookup;
+      if (next_cursor.storage == CursorStorageKind::EphemeralIndex && !ordered_ephemeral) {
         return std::unexpected(
             ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
@@ -571,12 +577,17 @@ class InstructionChecker final {
       if (!IsValid(operation.mode)) {
         return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
-      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::Index) {
+      const ReadCursorDescriptor& cursor = input.cursors[operation.cursor.value()];
+      const bool ordered_ephemeral = cursor.storage == CursorStorageKind::EphemeralIndex &&
+                                     cursor.relation.has_value() &&
+                                     input.relations[cursor.relation->value()].relation_purpose ==
+                                         RelationPurpose::OrderedLookup;
+      if (cursor.storage != CursorStorageKind::Index && !ordered_ephemeral) {
         return std::unexpected(ErrorAt(ProgramErrorCode::IndexOperationRequiresIndex, index,
                                        operation.cursor.value()));
       }
-      const ReadCursorDescriptor& cursor = input.cursors[operation.cursor.value()];
-      if (operation.key_count == 0U || operation.key_count > cursor.index_columns.size()) {
+      const std::size_t key_limit = ordered_ephemeral ? 1U : cursor.index_columns.size();
+      if (operation.key_count == 0U || operation.key_count > key_limit) {
         return std::unexpected(
             ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.key_count));
       }
@@ -601,6 +612,10 @@ class InstructionChecker final {
             ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       const OrderingRecordDescriptor& relation = input.relations[cursor.relation->value()];
+      if (relation.relation_purpose == RelationPurpose::OrderedLookup) {
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index, cursor.relation->value()));
+      }
       if (operation.key_count == 0U || operation.key_count > relation.key_field_count) {
         return std::unexpected(
             ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.key_count));
@@ -1290,7 +1305,7 @@ class InstructionChecker final {
         return result;
       }
       const auto purpose = input.relations[operation.relation.value()].relation_purpose;
-      if (purpose != RelationPurpose::Lookup &&
+      if (purpose != RelationPurpose::Lookup && purpose != RelationPurpose::OrderedLookup &&
           !(std::is_same_v<Operation, SealRelationInstruction> &&
             (purpose == RelationPurpose::ReusableMembership ||
              purpose == RelationPurpose::ScopedMembership ||
@@ -1347,7 +1362,8 @@ class InstructionChecker final {
       }
       const OrderingRecordDescriptor& descriptor = input.relations[operation.relation.value()];
       if ((descriptor.relation_purpose == RelationPurpose::Materialized ||
-           descriptor.relation_purpose == RelationPurpose::Queue) &&
+           descriptor.relation_purpose == RelationPurpose::Queue ||
+           descriptor.relation_purpose == RelationPurpose::OrderedLookup) &&
           operation.mode != RelationInsertMode::KeepExisting) {
         return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                        operation.relation.value()));
@@ -1368,7 +1384,8 @@ class InstructionChecker final {
       }
       const OrderingRecordDescriptor& descriptor = input.relations[operation.relation.value()];
       if (descriptor.relation_purpose == RelationPurpose::Materialized ||
-          descriptor.relation_purpose == RelationPurpose::Queue) {
+          descriptor.relation_purpose == RelationPurpose::Queue ||
+          descriptor.relation_purpose == RelationPurpose::OrderedLookup) {
         return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                        operation.relation.value()));
       }
@@ -1388,7 +1405,8 @@ class InstructionChecker final {
       }
       const OrderingRecordDescriptor& descriptor = input.relations[operation.relation.value()];
       if (descriptor.relation_purpose == RelationPurpose::Materialized ||
-          descriptor.relation_purpose == RelationPurpose::Queue) {
+          descriptor.relation_purpose == RelationPurpose::Queue ||
+          descriptor.relation_purpose == RelationPurpose::OrderedLookup) {
         return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                        operation.relation.value()));
       }

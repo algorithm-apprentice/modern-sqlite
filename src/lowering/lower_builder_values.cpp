@@ -146,6 +146,66 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
       if (row->count != bound_select_->result_columns().size()) {
         return std::unexpected(InternalFailure("coroutine row destination has invalid width"));
       }
+      if (const auto* set_sink = std::get_if<SetRelationOutputSink>(&destination.sink);
+          set_sink != nullptr) {
+        if (set_sink->delete_mode) {
+          if (auto del =
+                  ConvertProgramResult(AssumeValue(builder_).Append(DeleteRelationInstruction{
+                                           .relation = set_sink->target,
+                                           .first_key = row->first,
+                                           .key_count = row->count,
+                                       }),
+                                       "unable to emit compound set deletion");
+              !del.has_value()) {
+            return std::unexpected(std::move(del.error()));
+          }
+          return {};
+        }
+        auto done = CreateLabel();
+        if (!done.has_value()) {
+          return std::unexpected(std::move(done.error()));
+        }
+        if (set_sink->intersect_probe.has_value()) {
+          auto matched = CreateLabel();
+          if (!matched.has_value()) {
+            return std::unexpected(std::move(matched.error()));
+          }
+          if (auto contains = ConvertProgramResult(
+                  AssumeValue(builder_).EmitContainsRelation(*set_sink->intersect_probe, row->first,
+                                                             row->count, *matched),
+                  "unable to emit compound intersect probe");
+              !contains.has_value()) {
+            return std::unexpected(std::move(contains.error()));
+          }
+          if (auto skipped = EmitJump(*done); !skipped.has_value()) {
+            return skipped;
+          }
+          if (auto bound = BindLabel(*matched); !bound.has_value()) {
+            return bound;
+          }
+        }
+        if (set_sink->mark_nonempty.has_value()) {
+          auto one = EnsureOneConstant();
+          if (!one.has_value()) {
+            return std::unexpected(std::move(one.error()));
+          }
+          if (auto marked =
+                  ConvertProgramResult(AssumeValue(builder_).Append(LoadConstantInstruction{
+                                           .constant = *one, .output = *set_sink->mark_nonempty}),
+                                       "unable to mark compound set left arm nonempty");
+              !marked.has_value()) {
+            return std::unexpected(std::move(marked.error()));
+          }
+        }
+        if (auto ins = ConvertProgramResult(
+                AssumeValue(builder_).EmitInsertRelation(set_sink->target, row->first, row->count,
+                                                         RelationInsertMode::KeepExisting, *done),
+                "unable to emit compound set insertion");
+            !ins.has_value()) {
+          return std::unexpected(std::move(ins.error()));
+        }
+        return BindLabel(*done);
+      }
       if (row->first != read_registers_->result_block_first) {
         if (auto moved = Append(MoveInstruction{.first_input = row->first,
                                                 .first_output = read_registers_->result_block_first,

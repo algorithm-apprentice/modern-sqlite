@@ -761,7 +761,7 @@ bool PlanLowerer::HasOrdering() const noexcept {
 bool PlanLowerer::HasLimit() const noexcept {
   return read_registers_->limit_register.has_value() &&
          (!read_registers_->row_destination.has_value() ||
-          !read_registers_->row_destination->is_ordered());
+          !read_registers_->row_destination->suppresses_limit());
 }
 
 std::span<const BoundOrderingTerm> PlanLowerer::RequestedOrderTerms() const noexcept {
@@ -1359,14 +1359,18 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
       } else if (const auto* automatic =
                      std::get_if<PhysicalAutomaticIndexNode>(&source.access->payload);
                  automatic != nullptr) {
-        if (automatic->equalities.empty()) {
+        if (automatic->equalities.empty() && !automatic->range.has_value()) {
           return std::unexpected(InternalFailure("automatic index prefix metadata is invalid"));
         }
         const std::size_t extra_rowid =
             automatic->source_kind == BoundSourceKind::CatalogTable ? 1U : 0U;
-        auto keys = AllocateRegisters(automatic->equalities.size());
-        auto record = AllocateRegisters(automatic->equalities.size() +
-                                        automatic->covering_columns.size() + extra_rowid);
+        const std::size_t key_cols =
+            automatic->range.has_value() ? 1U : automatic->equalities.size();
+        const std::size_t key_regs =
+            automatic->range.has_value() ? 2U : automatic->equalities.size();
+        auto keys = AllocateRegisters(key_regs);
+        auto record =
+            AllocateRegisters(key_cols + automatic->covering_columns.size() + extra_rowid);
         if (!keys.has_value()) {
           return std::unexpected(std::move(keys.error()));
         }
@@ -1374,7 +1378,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
           return std::unexpected(std::move(record.error()));
         }
         source.access_key_first = *keys;
-        source.access_key_capacity = static_cast<std::uint32_t>(automatic->equalities.size());
+        source.access_key_capacity = static_cast<std::uint32_t>(key_regs);
         source.construction_record_first = *record;
       }
       if (source.join != nullptr && SourceJoinPreservesLeft(source.join->join)) {
@@ -1765,6 +1769,14 @@ LoweringResult<void> PlanLowerer::BuildStreamingRegisterLayout() {
   }
   if (auto range = AllocateRowIdRangeRegisters(streaming_cores_); !range.has_value()) {
     return range;
+  }
+  if (ephemeral_set_compound_ != nullptr &&
+      ephemeral_set_compound_->operation != CompoundOperator::Union) {
+    auto flag = AllocateRegisters(1);
+    if (!flag.has_value()) {
+      return std::unexpected(std::move(flag.error()));
+    }
+    read_registers_->ephemeral_set_has_left = *flag;
   }
   return FinishRegisterLayout();
 }

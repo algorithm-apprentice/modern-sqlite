@@ -2514,7 +2514,7 @@ TEST_F(ReadLoweringAggregateIntegration,
            .calls = 1,
            .relations = 1},
       Case{.sql = "SELECT x IN (1,deterministic_trace(2),3) FROM t "
-                  "UNION SELECT x IN (1,deterministic_trace(2),3) FROM t",
+                  "UNION SELECT x IN (1,deterministic_trace(2),3) FROM t ORDER BY 1",
            .calls = 2,
            .relations = 2},
   };

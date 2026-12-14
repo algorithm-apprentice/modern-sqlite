@@ -944,7 +944,7 @@ LoweringResult<void> PlanLowerer::EmitSubqueryBodies() {
       continue;
     }
     if (auto emitted = child->EmitReadSubroutine(); !emitted.has_value()) {
-      return emitted;
+      return std::unexpected(std::move(emitted.error()));
     }
     if (auto producers = child->EmitNativeCoroutineBodies(); !producers.has_value()) {
       return producers;
@@ -1664,6 +1664,290 @@ LoweringResult<void> PlanLowerer::EmitInlineQuery(PlanLowerer& parent) {
   }
   lexical_parent_ = binding;
   return EmitNestedQueryBody();
+}
+
+LoweringResult<void> PlanLowerer::EmitEphemeralSetCompound() {
+  if (ephemeral_set_compound_ == nullptr || streaming_cores_.size() != 2U) {
+    return std::unexpected(InternalFailure("ephemeral set compound requires two streaming cores"));
+  }
+  const PhysicalCompoundNode& compound = *ephemeral_set_compound_;
+  const std::size_t col_count = bound_select_->result_columns().size();
+  if (col_count == 0U || compound.collations.size() != col_count) {
+    return std::unexpected(InternalFailure("ephemeral set compound collation width mismatch"));
+  }
+  const bool may_stop_early = HasLimit();
+  const bool skip_right_if_left_empty = compound.operation != CompoundOperator::Union;
+  const bool left_statically_empty =
+      streaming_cores_[0].empty != nullptr && streaming_cores_[0].aggregate == nullptr;
+  auto done = CreateLabel();
+  auto left_done = CreateLabel();
+  if (!done.has_value() || !left_done.has_value()) {
+    return std::unexpected(InternalFailure("unable to allocate ephemeral set compound labels"));
+  }
+
+  OrderingRecordDescriptor rel_desc{
+      .field_count = static_cast<std::uint32_t>(col_count),
+      .key_field_count = static_cast<std::uint32_t>(col_count),
+      .key_columns = {},
+      .relation_purpose = RelationPurpose::Membership,
+  };
+  rel_desc.key_columns.reserve(col_count);
+  for (const BoundCollationId cid : compound.collations) {
+    auto sym = CollationSymbol(cid);
+    if (!sym.has_value()) {
+      return std::unexpected(std::move(sym.error()));
+    }
+    rel_desc.key_columns.push_back(OrderingColumnMetadata{.collation = *sym});
+  }
+  auto set_rel = ConvertProgramResult(AssumeValue(builder_).AddRelation(rel_desc),
+                                      "unable to declare compound set relation");
+  if (!set_rel.has_value()) {
+    return std::unexpected(std::move(set_rel.error()));
+  }
+  std::optional<RelationId> out_rel;
+  if (compound.operation == CompoundOperator::Intersect) {
+    auto added_out = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(rel_desc)),
+                                          "unable to declare compound intersect output relation");
+    if (!added_out.has_value()) {
+      return std::unexpected(std::move(added_out.error()));
+    }
+    out_rel = *added_out;
+  }
+
+  if (auto lim = EmitLimitInitialization(*done); !lim.has_value()) {
+    return lim;
+  }
+  if (skip_right_if_left_empty && !left_statically_empty) {
+    if (!read_registers_->ephemeral_set_has_left.has_value()) {
+      return std::unexpected(InternalFailure("ephemeral set compound lost nonempty flag register"));
+    }
+    auto zero = EnsureZeroConstant();
+    if (!zero.has_value()) {
+      return std::unexpected(std::move(zero.error()));
+    }
+    if (auto init = Append(LoadConstantInstruction{
+            .constant = *zero, .output = *read_registers_->ephemeral_set_has_left});
+        !init.has_value()) {
+      return init;
+    }
+  }
+  if (auto opened = Append(OpenRelationInstruction{.relation = *set_rel}); !opened.has_value()) {
+    return opened;
+  }
+  if (out_rel.has_value()) {
+    if (auto opened = Append(OpenRelationInstruction{.relation = *out_rel}); !opened.has_value()) {
+      return opened;
+    }
+  }
+
+  const PhysicalLimitNode* const saved_limit = std::exchange(limit_, nullptr);
+  const auto saved_dest = read_registers_->row_destination;
+  const auto restore_guard = [&]() noexcept {
+    limit_ = saved_limit;
+    read_registers_->row_destination = saved_dest;
+  };
+
+  read_registers_->row_destination = SelectOutputContext{
+      .sink =
+          SetRelationOutputSink{
+              .target = *set_rel,
+              .mark_nonempty = (skip_right_if_left_empty && !left_statically_empty)
+                                   ? read_registers_->ephemeral_set_has_left
+                                   : std::nullopt,
+          },
+      .final_completion = *left_done,
+  };
+  if (auto left_st = EmitStreamingCore(streaming_cores_[0], *left_done); !left_st.has_value()) {
+    restore_guard();
+    return left_st;
+  }
+  if (auto bound = BindLabel(*left_done); !bound.has_value()) {
+    restore_guard();
+    return bound;
+  }
+
+  if (skip_right_if_left_empty && left_statically_empty) {
+    restore_guard();
+    const auto close_relations = [&]() -> LoweringResult<void> {
+      if (out_rel.has_value()) {
+        if (auto cl = Append(CloseRelationInstruction{.relation = *out_rel}); !cl.has_value()) {
+          return cl;
+        }
+      }
+      return Append(CloseRelationInstruction{.relation = *set_rel});
+    };
+    if (auto cl = close_relations(); !cl.has_value()) {
+      return cl;
+    }
+    if (auto bound = BindLabel(*done); !bound.has_value()) {
+      return bound;
+    }
+    return Append(HaltInstruction{});
+  }
+  auto right_done = CreateLabel();
+  auto loop = CreateLabel();
+  auto advance = CreateLabel();
+  auto exhausted_close = CreateLabel();
+  if (!right_done.has_value() || !loop.has_value() || !advance.has_value() ||
+      !exhausted_close.has_value()) {
+    restore_guard();
+    return std::unexpected(InternalFailure("unable to allocate ephemeral set compound labels"));
+  }
+  std::optional<Label> positioned_close;
+  if (may_stop_early) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      restore_guard();
+      return std::unexpected(std::move(label.error()));
+    }
+    positioned_close = *label;
+  }
+  std::optional<Label> writing_close;
+  if (skip_right_if_left_empty) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      restore_guard();
+      return std::unexpected(std::move(label.error()));
+    }
+    writing_close = *label;
+  }
+  if (skip_right_if_left_empty) {
+    if (auto skip = EmitJumpIf(*read_registers_->ephemeral_set_has_left, JumpCondition::IfFalse,
+                               *writing_close);
+        !skip.has_value()) {
+      restore_guard();
+      return skip;
+    }
+  }
+  SetRelationOutputSink right_sink{};
+  if (compound.operation == CompoundOperator::Except) {
+    right_sink = SetRelationOutputSink{.target = *set_rel, .delete_mode = true};
+  } else if (out_rel.has_value()) {
+    right_sink = SetRelationOutputSink{.target = *out_rel, .intersect_probe = *set_rel};
+  } else {
+    right_sink = SetRelationOutputSink{.target = *set_rel};
+  }
+  read_registers_->row_destination = SelectOutputContext{
+      .sink = right_sink,
+      .final_completion = *right_done,
+  };
+  if (auto right_st = EmitStreamingCore(streaming_cores_[1], *right_done); !right_st.has_value()) {
+    restore_guard();
+    return right_st;
+  }
+  if (auto bound = BindLabel(*right_done); !bound.has_value()) {
+    restore_guard();
+    return bound;
+  }
+  restore_guard();
+
+  // Always scan *set_rel (populated by left arm) so INTERSECT preserves left-arm representatives
+  // (e.g. exact casing under COLLATE NOCASE or 1 vs 1.0), filtering by membership in *out_rel.
+  if (auto rewound =
+          ConvertProgramResult(AssumeValue(builder_).EmitRewindRelation(*set_rel, *exhausted_close),
+                               "unable to rewind compound set relation");
+      !rewound.has_value()) {
+    return std::unexpected(std::move(rewound.error()));
+  }
+  if (auto bound = BindLabel(*loop); !bound.has_value()) {
+    return bound;
+  }
+  for (std::size_t col = 0U; col < col_count; ++col) {
+    if (auto rd = Append(ReadRelationFieldInstruction{
+            .relation = *set_rel,
+            .field = static_cast<std::uint32_t>(col),
+            .output = RegisterId{read_registers_->result_block_first.value() +
+                                 static_cast<std::uint32_t>(col)},
+        });
+        !rd.has_value()) {
+      return rd;
+    }
+  }
+  if (out_rel.has_value()) {
+    auto emit_hit = CreateLabel();
+    if (!emit_hit.has_value()) {
+      return std::unexpected(std::move(emit_hit.error()));
+    }
+    if (auto contains = ConvertProgramResult(AssumeValue(builder_).EmitContainsRelation(
+                                                 *out_rel, read_registers_->result_block_first,
+                                                 static_cast<std::uint32_t>(col_count), *emit_hit),
+                                             "unable to filter compound intersect left row");
+        !contains.has_value()) {
+      return std::unexpected(std::move(contains.error()));
+    }
+    if (auto skipped = EmitJump(*advance); !skipped.has_value()) {
+      return skipped;
+    }
+    if (auto bound = BindLabel(*emit_hit); !bound.has_value()) {
+      return bound;
+    }
+  }
+  if (auto off = EmitOffset(*advance); !off.has_value()) {
+    return off;
+  }
+  if (auto row = Append(ResultRowInstruction{
+          .first = read_registers_->result_block_first,
+          .count = static_cast<std::uint32_t>(col_count),
+      });
+      !row.has_value()) {
+    return row;
+  }
+  if (positioned_close.has_value()) {
+    if (auto lim = EmitDistinctLimitAfterRow(
+            DistinctLimitTargets{.advance = *advance, .completion = *positioned_close});
+        !lim.has_value()) {
+      return lim;
+    }
+  }
+  if (auto bound = BindLabel(*advance); !bound.has_value()) {
+    return bound;
+  }
+  if (auto nxt = ConvertProgramResult(AssumeValue(builder_).EmitNextRelation(*set_rel, *loop),
+                                      "unable to advance compound set relation");
+      !nxt.has_value()) {
+    return std::unexpected(std::move(nxt.error()));
+  }
+
+  const auto close_relations = [&]() -> LoweringResult<void> {
+    if (out_rel.has_value()) {
+      if (auto cl = Append(CloseRelationInstruction{.relation = *out_rel}); !cl.has_value()) {
+        return cl;
+      }
+    }
+    return Append(CloseRelationInstruction{.relation = *set_rel});
+  };
+  if (auto bound = BindLabel(*exhausted_close); !bound.has_value()) {
+    return bound;
+  }
+  if (auto cl = close_relations(); !cl.has_value()) {
+    return cl;
+  }
+  if (positioned_close.has_value()) {
+    if (auto jmp = EmitJump(*done); !jmp.has_value()) {
+      return jmp;
+    }
+    if (auto bound = BindLabel(*positioned_close); !bound.has_value()) {
+      return bound;
+    }
+    if (auto cl = close_relations(); !cl.has_value()) {
+      return cl;
+    }
+  }
+  if (writing_close.has_value()) {
+    if (auto jmp = EmitJump(*done); !jmp.has_value()) {
+      return jmp;
+    }
+    if (auto bound = BindLabel(*writing_close); !bound.has_value()) {
+      return bound;
+    }
+    if (auto cl = close_relations(); !cl.has_value()) {
+      return cl;
+    }
+  }
+  if (auto bound = BindLabel(*done); !bound.has_value()) {
+    return bound;
+  }
+  return Append(HaltInstruction{});
 }
 
 }  // namespace modern_sqlite::lowering_detail

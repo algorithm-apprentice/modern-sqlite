@@ -1086,66 +1086,249 @@ bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& sour
       std::ranges::any_of(plan_.JoinKinds(core_.table_sources.size()), SourceJoinPreservesRight)) {
     return true;
   }
-  return VisitAutomaticDrivers(
-      position, source, AllSources(core_.table_sources.size()) & ~SourceBit(position),
-      [&](ColumnId column, const Match& match) {
-        const auto& comparison = *terms_[match.term].comparison;
-        const CatalogIndexTerm key{
-            .target = column,
-            .collation_name = bound_.collations()[comparison.collation.value()].name,
-        };
-        PhysicalIndexEquality equality = Equality(key, source, match);
-        equality.collation_name = bound_.collations()[comparison.collation.value()].name;
-        if (eligible_subquery) {
-          const auto aff = ResolveAutomaticSubqueryAffinities(bound_, decl, column, comparison,
-                                                              match.constraint.key);
-          if (!aff.has_value()) {
-            return true;
-          }
-          equality.build_key_affinity = aff->build_key;
-          equality.probe_affinity = aff->probe;
-        }
-        AutomaticCandidatePlan automatic{
-            .node =
-                PhysicalAutomaticIndexNode{
-                    .core_index = core_index_,
-                    .source = source.id,
-                    .source_kind = source.source_kind,
-                    .table = source.table,
-                    .table_root_page = source.root_page,
-                    .subquery = source.subquery,
-                    .equalities = {equality},
+  if (!VisitAutomaticDrivers(
+          position, source, AllSources(core_.table_sources.size()) & ~SourceBit(position),
+          [&](ColumnId column, const Match& match) {
+            const auto& comparison = *terms_[match.term].comparison;
+            const CatalogIndexTerm key{
+                .target = column,
+                .collation_name = bound_.collations()[comparison.collation.value()].name,
+            };
+            PhysicalIndexEquality equality = Equality(key, source, match);
+            equality.collation_name = bound_.collations()[comparison.collation.value()].name;
+            if (eligible_subquery) {
+              const auto aff = ResolveAutomaticSubqueryAffinities(bound_, decl, column, comparison,
+                                                                  match.constraint.key);
+              if (!aff.has_value()) {
+                return true;
+              }
+              equality.build_key_affinity = aff->build_key;
+              equality.probe_affinity = aff->probe;
+            }
+            AutomaticCandidatePlan automatic{
+                .node =
+                    PhysicalAutomaticIndexNode{
+                        .core_index = core_index_,
+                        .source = source.id,
+                        .source_kind = source.source_kind,
+                        .table = source.table,
+                        .table_root_page = source.root_page,
+                        .subquery = source.subquery,
+                        .equalities = {equality},
+                    },
+                .selected_terms = SmallBitset{terms_.size()},
+            };
+            automatic.selected_terms.Set(match.term);
+            const LogEst rows = ToLogEst(source.estimated_rows);
+            const LogEst setup_cost =
+                eligible_subquery
+                    ? std::max<LogEst>(0, rows + 5)
+                    : std::max<LogEst>(0, LogEstLogarithm(rows) + rows + kAutomaticIndexSetupBias);
+            const LogEst run_cost = eligible_subquery
+                                        ? kAutomaticIndexOutput
+                                        : AddLogEst(LogEstLogarithm(rows), kAutomaticIndexOutput);
+            ReadAccessCandidate loop{
+                .published =
+                    AccessPathCandidate{
+                        .kind = PhysicalAccessKind::AutomaticIndex,
+                        .cost =
+                            AccessPathCost{
+                                .setup_log_est = setup_cost,
+                                .run_log_est = run_cost,
+                                .output_log_est = kAutomaticIndexOutput,
+                            },
+                        .covering = true,
+                        .equality_term_count = 1,
+                    },
+                .payload = std::move(automatic),
+                .source_position = position,
+                .prerequisites = prerequisites | match.prerequisites,
+            };
+            return InsertWhereLoop(plan_, loop, budget_);
+          })) {
+    return false;
+  }
+  if (!eligible_catalog) {
+    return true;
+  }
+  // Consider an automatic ordered covering index for two-sided range join predicates
+  // (e.g. `e.ts >= w.s AND e.ts < w.e` or `e.ts BETWEEN w.s AND w.e`) whose bounds
+  // depend on an outer source.
+  const CatalogTable& table = bound_.catalog()->table(*source.table);
+  const SourceMask other_sources = AllSources(core_.table_sources.size()) & ~SourceBit(position);
+  const auto joins = plan_.JoinKinds(core_.table_sources.size());
+  const LogEst rows = ToLogEst(source.estimated_rows);
+  const LogEst setup_cost =
+      std::max<LogEst>(0, LogEstLogarithm(rows) + rows + kAutomaticIndexSetupBias);
+  struct RangeLoopCandidateSpec {
+    ColumnId column{0};
+    std::string_view collation_name{};
+    TypeAffinity affinity = TypeAffinity::None;
+    PhysicalRangeBound lower_bound{};
+    PhysicalRangeBound upper_bound{};
+    std::size_t lower_term = 0;
+    std::size_t upper_term = 0;
+    SourceMask bound_prereqs = 0;
+  };
+  const auto add_range_loop = [&](const RangeLoopCandidateSpec& spec) -> bool {
+    if ((spec.bound_prereqs & other_sources) == 0U || (spec.bound_prereqs & ~other_sources) != 0U) {
+      return true;
+    }
+    const LogEst range_output = RangeEstimate(rows, spec.lower_bound, spec.upper_bound);
+    const LogEst run_cost = AddLogEst(LogEstLogarithm(rows), range_output);
+    AutomaticCandidatePlan automatic{
+        .node =
+            PhysicalAutomaticIndexNode{
+                .core_index = core_index_,
+                .source = source.id,
+                .source_kind = source.source_kind,
+                .table = source.table,
+                .table_root_page = source.root_page,
+                .subquery = source.subquery,
+                .range =
+                    PhysicalAutomaticRange{
+                        .column = spec.column,
+                        .collation_name = std::string{spec.collation_name},
+                        .affinity = spec.affinity,
+                        .lower_bound = spec.lower_bound,
+                        .upper_bound = spec.upper_bound,
+                    },
+            },
+        .selected_terms = SmallBitset{terms_.size()},
+    };
+    automatic.selected_terms.Set(spec.lower_term);
+    automatic.selected_terms.Set(spec.upper_term);
+    ReadAccessCandidate loop{
+        .published =
+            AccessPathCandidate{
+                .kind = PhysicalAccessKind::AutomaticIndex,
+                .cost =
+                    AccessPathCost{
+                        .setup_log_est = setup_cost,
+                        .run_log_est = run_cost,
+                        .output_log_est = range_output,
+                    },
+                .covering = true,
+                .equality_term_count = 0,
+                .range_bound_count = 2,
+            },
+        .payload = std::move(automatic),
+        .source_position = position,
+        .prerequisites = prerequisites | spec.bound_prereqs,
+    };
+    return InsertWhereLoop(plan_, loop, budget_);
+  };
+
+  struct RangeMatchEntry {
+    ColumnId column{0};
+    std::string_view collation_name{};
+    TypeAffinity affinity = TypeAffinity::None;
+    Match match{};
+  };
+  std::vector<RangeMatchEntry> lowers;
+  std::vector<RangeMatchEntry> uppers;
+  VisitComparisons([&](std::size_t term_index, bool commuted) {
+    const auto& term = terms_[term_index];
+    const auto column = commuted ? term.right_column : term.left_column;
+    if (!column.has_value() || column->source_position != position || !column->column.has_value() ||
+        table.rowid_alias == column->column ||
+        !ConstraintCompatibleWithSource(core_, position, joins, term)) {
+      return true;
+    }
+    auto match = ComparisonMatch(term_index, commuted);
+    if (!match.has_value() ||
+        (match->constraint.kind != IndexConstraintKind::Lower &&
+         match->constraint.kind != IndexConstraintKind::Upper) ||
+        (match->prerequisites & ~other_sources) != 0U) {
+      return true;
+    }
+    const TypeAffinity col_aff = table.columns[column->column->value].affinity;
+    if (!IndexAffinityMatches(term.comparison->affinity, col_aff) ||
+        !GoodAutomaticColumn(source, *column->column)) {
+      return true;
+    }
+    const RangeMatchEntry entry{
+        .column = *column->column,
+        .collation_name = bound_.collations()[term.comparison->collation.value()].name,
+        .affinity = col_aff,
+        .match = *match,
+    };
+    if (match->constraint.kind == IndexConstraintKind::Lower) {
+      lowers.push_back(entry);
+    } else {
+      uppers.push_back(entry);
+    }
+    return true;
+  });
+  for (const RangeMatchEntry& lo : lowers) {
+    for (const RangeMatchEntry& hi : uppers) {
+      if (lo.column != hi.column || !CatalogNamesEqual(lo.collation_name, hi.collation_name)) {
+        continue;
+      }
+      if (!add_range_loop(RangeLoopCandidateSpec{
+              .column = lo.column,
+              .collation_name = lo.collation_name,
+              .affinity = lo.affinity,
+              .lower_bound = RangeBound(lo.match, lo.affinity),
+              .upper_bound = RangeBound(hi.match, hi.affinity),
+              .lower_term = lo.match.term,
+              .upper_term = hi.match.term,
+              .bound_prereqs = lo.match.prerequisites | hi.match.prerequisites,
+          })) {
+        return false;
+      }
+    }
+  }
+  for (std::size_t term_index = 0; term_index < terms_.size(); ++term_index) {
+    const auto& term = terms_[term_index];
+    if (term.between == nullptr || term.between->negated || !term.left_column.has_value() ||
+        term.left_column->source_position != position || !term.left_column->column.has_value() ||
+        table.rowid_alias == term.left_column->column ||
+        !ConstraintCompatibleWithSource(core_, position, joins, term)) {
+      continue;
+    }
+    const ColumnId col = *term.left_column->column;
+    const TypeAffinity col_aff = table.columns[col.value].affinity;
+    const BoundBetweenExpression& between = *term.between;
+    const std::string_view lo_coll = bound_.collations()[between.low_collation.value()].name;
+    const std::string_view hi_coll = bound_.collations()[between.high_collation.value()].name;
+    if (!IndexAffinityMatches(between.low_affinity, col_aff) ||
+        !IndexAffinityMatches(between.high_affinity, col_aff) ||
+        !CatalogNamesEqual(lo_coll, hi_coll) || !GoodAutomaticColumn(source, col)) {
+      continue;
+    }
+    const SourceMask between_prereqs =
+        term.left_prerequisites | term.right_prerequisites | term.key_floor;
+    if (!add_range_loop(RangeLoopCandidateSpec{
+            .column = col,
+            .collation_name = lo_coll,
+            .affinity = col_aff,
+            .lower_bound =
+                PhysicalRangeBound{
+                    .key = between.low,
+                    .predicate = term.predicate,
+                    .conjunct_position = term.conjunct_position,
+                    .origin = term.origin,
+                    .inclusive = true,
+                    .probe_affinity = IndexProbeAffinity(bound_, between.low, col_aff),
                 },
-            .selected_terms = SmallBitset{terms_.size()},
-        };
-        automatic.selected_terms.Set(match.term);
-        const LogEst rows = ToLogEst(source.estimated_rows);
-        const LogEst setup_cost =
-            eligible_subquery
-                ? std::max<LogEst>(0, rows + 5)
-                : std::max<LogEst>(0, LogEstLogarithm(rows) + rows + kAutomaticIndexSetupBias);
-        const LogEst run_cost = eligible_subquery
-                                    ? kAutomaticIndexOutput
-                                    : AddLogEst(LogEstLogarithm(rows), kAutomaticIndexOutput);
-        ReadAccessCandidate loop{
-            .published =
-                AccessPathCandidate{
-                    .kind = PhysicalAccessKind::AutomaticIndex,
-                    .cost =
-                        AccessPathCost{
-                            .setup_log_est = setup_cost,
-                            .run_log_est = run_cost,
-                            .output_log_est = kAutomaticIndexOutput,
-                        },
-                    .covering = true,
-                    .equality_term_count = 1,
+            .upper_bound =
+                PhysicalRangeBound{
+                    .key = between.high,
+                    .predicate = term.predicate,
+                    .conjunct_position = term.conjunct_position,
+                    .origin = term.origin,
+                    .inclusive = true,
+                    .probe_affinity = IndexProbeAffinity(bound_, between.high, col_aff),
                 },
-            .payload = std::move(automatic),
-            .source_position = position,
-            .prerequisites = prerequisites | match.prerequisites,
-        };
-        return InsertWhereLoop(plan_, loop, budget_);
-      });
+            .lower_term = term_index,
+            .upper_term = term_index,
+            .bound_prereqs = between_prereqs,
+        })) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites) {
@@ -1676,46 +1859,48 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAcce
   const CatalogTable* const table =
       !is_subquery ? &bound_.catalog()->table(AssumePresent(source.table)) : nullptr;
   const SourceInfo information = ResolveTableSource(bound_, source);
-  automatic.node.equalities.clear();
-  automatic.selected_terms.ClearAll();
   for (const auto& term : terms_) {
     if (CanFilterAutomaticIndex(bound_, core_, plan_.JoinKinds(core_.table_sources.size()),
                                 loop.source_position, term)) {
       automatic.node.construction_predicates.push_back(term.predicate);
     }
   }
-  SourceMask indexed_columns = 0;
-  VisitAutomaticDrivers(
-      loop.source_position, information, ready, [&](ColumnId column, const Match& match) {
-        const SourceMask bit = SourceBit(std::min(column.value, kTopColumn));
-        if ((indexed_columns & bit) != 0U) {
-          return true;
-        }
-        const auto& comparison = *terms_[match.term].comparison;
-        const CatalogIndexTerm key{
-            .target = column,
-            .collation_name = bound_.collations()[comparison.collation.value()].name,
-        };
-        PhysicalIndexEquality equality = Equality(key, information, match);
-        equality.collation_name = bound_.collations()[comparison.collation.value()].name;
-        if (is_subquery) {
-          const auto aff = ResolveAutomaticSubqueryAffinities(bound_, source, column, comparison,
-                                                              match.constraint.key);
-          if (!aff.has_value()) {
+  if (!automatic.node.range.has_value()) {
+    automatic.node.equalities.clear();
+    automatic.selected_terms.ClearAll();
+    SourceMask indexed_columns = 0;
+    VisitAutomaticDrivers(
+        loop.source_position, information, ready, [&](ColumnId column, const Match& match) {
+          const SourceMask bit = SourceBit(std::min(column.value, kTopColumn));
+          if ((indexed_columns & bit) != 0U) {
             return true;
           }
-          equality.build_key_affinity = aff->build_key;
-          equality.probe_affinity = aff->probe;
-        }
-        automatic.node.equalities.push_back(equality);
-        automatic.selected_terms.Set(match.term);
-        indexed_columns |= bit;
-        return true;
-      });
-  if (automatic.node.equalities.empty()) {
-    return std::unexpected(InvariantFailure("selected automatic loop has no available key"));
+          const auto& comparison = *terms_[match.term].comparison;
+          const CatalogIndexTerm key{
+              .target = column,
+              .collation_name = bound_.collations()[comparison.collation.value()].name,
+          };
+          PhysicalIndexEquality equality = Equality(key, information, match);
+          equality.collation_name = bound_.collations()[comparison.collation.value()].name;
+          if (is_subquery) {
+            const auto aff = ResolveAutomaticSubqueryAffinities(bound_, source, column, comparison,
+                                                                match.constraint.key);
+            if (!aff.has_value()) {
+              return true;
+            }
+            equality.build_key_affinity = aff->build_key;
+            equality.probe_affinity = aff->probe;
+          }
+          automatic.node.equalities.push_back(equality);
+          automatic.selected_terms.Set(match.term);
+          indexed_columns |= bit;
+          return true;
+        });
+    if (automatic.node.equalities.empty()) {
+      return std::unexpected(InvariantFailure("selected automatic loop has no available key"));
+    }
   }
-  if (is_subquery) {
+  if (table == nullptr) {
     auto required = DiscoverRequiredSubqueryValues(bound_, source, terms_, {}, &core_);
     for (const auto& equality : automatic.node.equalities) {
       if (!equality.is_expression && equality.build_key_affinity == TypeAffinity::None &&
@@ -1740,6 +1925,9 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAcce
         required.columns.Set(equality.column.value, false);
       }
     }
+    if (automatic.node.range.has_value() && automatic.node.range->column.value < kTopColumn) {
+      required.columns.Set(automatic.node.range->column.value, false);
+    }
     bool wide_columns = false;
     for (std::size_t column = kTopColumn; column < required.columns.size(); ++column) {
       if (required.columns.Test(column)) {
@@ -1753,13 +1941,15 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAcce
         automatic.node.covering_columns.push_back(ColumnId{column});
       }
     }
-    if (automatic.node.equalities.size() + automatic.node.covering_columns.size() + 1U >
-        kMaximumRecordFieldCount) {
+    const std::size_t key_cols =
+        automatic.node.range.has_value() ? 1U : automatic.node.equalities.size();
+    if (key_cols + automatic.node.covering_columns.size() + 1U > kMaximumRecordFieldCount) {
       return std::unexpected(OptimizerFailure(OptimizerErrorCode::UnsupportedFeature,
                                               "automatic index exceeds record field limit"));
     }
   }
   loop.published.equality_term_count = static_cast<std::uint32_t>(automatic.node.equalities.size());
+  loop.published.range_bound_count = automatic.node.range.has_value() ? 2U : 0U;
   return {};
 }
 

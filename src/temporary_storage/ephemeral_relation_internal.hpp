@@ -81,6 +81,7 @@ namespace modern_sqlite::ephemeral_detail {
   }
   if (descriptor.purpose != EphemeralRelationPurpose::Membership &&
       descriptor.purpose != EphemeralRelationPurpose::Lookup &&
+      descriptor.purpose != EphemeralRelationPurpose::OrderedLookup &&
       descriptor.purpose != EphemeralRelationPurpose::ReusableMembership &&
       descriptor.purpose != EphemeralRelationPurpose::Materialized &&
       descriptor.purpose != EphemeralRelationPurpose::Queue) {
@@ -302,6 +303,7 @@ struct EphemeralMemoryBackend {
   std::vector<EphemeralMemoryEntry> entries;
   std::vector<std::uint32_t> buckets;
   std::vector<std::uint32_t> sorted_order;
+  std::vector<std::pair<std::int64_t, std::uint32_t>> int64_sorted_keys;
   std::vector<std::uint32_t> lookup_heads;
   std::vector<std::uint32_t> lookup_next;
   std::size_t lookup_prefix_width = 0;
@@ -531,6 +533,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
   }
 
   void ReleaseMemoryBackend() noexcept;
+  void ReleaseMemoryDelta(MemoryBackend& mem, std::size_t delta) noexcept;
   [[nodiscard]] Status ReserveMemoryDelta(MemoryBackend& mem, std::size_t delta);
   [[nodiscard]] Result<MutableByteView> AllocateInSlab(MemoryBackend& mem, std::size_t size);
   [[nodiscard]] Status EnsureHashTableCapacity(MemoryBackend& mem);
