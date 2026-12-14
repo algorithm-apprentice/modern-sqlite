@@ -330,6 +330,27 @@ struct VmFastOpProgram {
   std::vector<HoistedConstant> hoisted_constants;
 };
 
+[[nodiscard]] inline bool IsNoOpInPlaceAffinity(const SqlValue& src, TypeAffinity affinity,
+                                                std::size_t max_value_bytes) noexcept {
+  const SqlValueType t = src.type();
+  if (t == SqlValueType::Integer) [[likely]] {
+    return affinity != TypeAffinity::Real && affinity != TypeAffinity::Text;
+  }
+  if (t == SqlValueType::Text) {
+    return (affinity == TypeAffinity::Text || affinity == TypeAffinity::None ||
+            affinity == TypeAffinity::Blob) &&
+           src.text_value().value_or(Utf8View{}).bytes().size() <= max_value_bytes;
+  }
+  if (t == SqlValueType::Real) {
+    return affinity == TypeAffinity::Real || affinity == TypeAffinity::None ||
+           affinity == TypeAffinity::Blob;
+  }
+  if (t == SqlValueType::Null) {
+    return !src.has_pointer();
+  }
+  return src.blob_value().value_or(ByteView{}).size() <= max_value_bytes;
+}
+
 }  // namespace modern_sqlite::vm_detail
 
 #endif  // MODERN_SQLITE_SRC_VM_VM_FAST_OPS_HPP_

@@ -1677,12 +1677,14 @@ template <typename Statement>
     if (!stmt.active_fast_statement.has_value() || stmt.active_fast_statement->writer == nullptr) {
       return false;
     }
-    const VmExecutionContext ctx{*stmt.active_fast_statement->writer, generation,
-                                 state.temporary_storage, &state.interrupted};
+    const VmExecutionContext ctx = VmExecutionContext::ForWriteFast(
+        *state.database, state.database->pager(), *stmt.active_fast_statement->writer, generation,
+        state.temporary_storage, &state.interrupted);
     attached_fast = stmt.execution->vm.TryAttachExecutionContextFast(ctx);
   } else {
-    const VmExecutionContext ctx{*state.database, generation, state.temporary_storage,
-                                 &state.interrupted};
+    const VmExecutionContext ctx =
+        VmExecutionContext::ForReadFast(*state.database, state.database->pager(), generation,
+                                        state.temporary_storage, &state.interrupted);
     attached_fast = stmt.execution->vm.TryAttachExecutionContextFast(ctx);
   }
   if (!attached_fast) {

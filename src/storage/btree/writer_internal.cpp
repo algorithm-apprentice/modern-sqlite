@@ -1587,15 +1587,11 @@ Status MutableBtreePage::DropCell(std::size_t index) {
   if (!page.has_value()) {
     return std::unexpected(std::move(page.error()));
   }
-  auto offset = page->cell_offset(index);
-  auto cell = page->cell(index);
-  if (!offset.has_value()) {
-    return std::unexpected(std::move(offset.error()));
+  auto span = page->cell_span(index);
+  if (!span.has_value()) {
+    return std::unexpected(std::move(span.error()));
   }
-  if (!cell.has_value()) {
-    return std::unexpected(std::move(cell.error()));
-  }
-  auto freed = FreeSpace(offset->value(), cell->encoded_size().value());
+  auto freed = FreeSpace(span->offset.value(), span->encoded_size.value());
   if (!freed.has_value()) {
     return freed;
   }
@@ -1888,7 +1884,8 @@ Status MutableBtreePage::Rebuild(const CellArray& cells, std::size_t first, std:
 Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t first,
                                              std::size_t count, ByteView target_copy,
                                              bool verified_cells,
-                                             std::optional<std::size_t> known_total_bytes) {
+                                             std::optional<std::size_t> known_total_bytes,
+                                             CellArray* mutable_cells) {
   if (cells.geometry_.page_size() != geometry_.page_size() ||
       cells.geometry_.usable_size() != geometry_.usable_size()) {
     return std::unexpected(Misuse("rebuilt B-tree cells use different page geometry"));
@@ -1913,6 +1910,12 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
   if (verified_cells) {
     if (known_total_bytes.has_value()) {
       total_size = *known_total_bytes;
+    } else if (mutable_cells != nullptr) {
+      auto populated = mutable_cells->PopulateCellSizes(first, count);
+      if (!populated.has_value()) {
+        return std::unexpected(std::move(populated.error()));
+      }
+      total_size = *populated;
     } else {
       for (std::size_t index = 0U; index < count; ++index) {
         const std::size_t cell_size = cells.locator(first + index).size;
@@ -1954,18 +1957,75 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
   std::size_t content = geometry_.usable_size().value();
   std::byte* const dst_data = bytes->data();
   if (verified_cells) {
-    for (std::size_t index = 0U; index < count; ++index) {
-      const ByteView resolved = cells.ResolveVerifiedForTarget(first + index, target, target_copy);
-      if (resolved.size() > content || content - resolved.size() < pointer_end) {
-        return std::unexpected(Corruption("rebuilt B-tree cells exceed the usable page"));
+    if (mutable_cells != nullptr) {
+      const std::size_t usable_sz = geometry_.usable_size().value();
+      const std::size_t max_idx_local = geometry_.maximum_index_local_payload().value();
+      const bool is_leaf_idx = mutable_cells->lazy_page_type_ == BtreePageType::LeafIndex;
+      const std::byte* const target_ptr = target.data();
+      const std::size_t target_sz = target.size();
+      const std::byte* const copy_ptr = target_copy.data();
+      CellLocator* const loc_base = mutable_cells->cells_.data() + first;
+      for (std::size_t index = 0U; index < count; ++index) {
+        CellLocator& loc = loc_base[index];
+        const std::byte* src_ptr = nullptr;
+        std::size_t cell_sz = 0U;
+        if (loc.flags == static_cast<std::uint8_t>(CellLocatorFlags::Staged)) [[unlikely]] {
+          const ByteView staged = mutable_cells->staged_sources_[loc.source_slot];
+          src_ptr = staged.data();
+          cell_sz = staged.size();
+        } else {
+          const ByteView src = mutable_cells->sources_[loc.source_slot];
+          const bool from_target = (src.data() == target_ptr && src.size() == target_sz);
+          const std::byte* const base = from_target ? copy_ptr : src.data();
+          std::uint16_t sz = loc.size;
+          if (sz == 0U) {
+            if (is_leaf_idx && loc.offset < usable_sz) [[likely]] {
+              const auto b0 = std::to_integer<std::uint8_t>(base[loc.offset]);
+              if (b0 < 0x80U && b0 <= max_idx_local) [[likely]] {
+                const std::size_t s = b0 < 3U ? 4U : (1U + static_cast<std::size_t>(b0));
+                if (s <= usable_sz - loc.offset) [[likely]] {
+                  sz = static_cast<std::uint16_t>(s);
+                  loc.size = sz;
+                }
+              }
+            }
+            if (sz == 0U) [[unlikely]] {
+              auto slow_sz = mutable_cells->ComputeAndCacheCellSizeFromBase(
+                  first + index, from_target ? target_copy : src);
+              if (!slow_sz.has_value()) {
+                return std::unexpected(std::move(slow_sz.error()));
+              }
+              sz = static_cast<std::uint16_t>(*slow_sz);
+            }
+          }
+          src_ptr = base + loc.offset;
+          cell_sz = sz;
+        }
+        if (cell_sz > content || content - cell_sz < pointer_end) [[unlikely]] {
+          return std::unexpected(Corruption("rebuilt B-tree cells exceed the usable page"));
+        }
+        content -= cell_sz;
+        Store16(*bytes, BigEndian16{
+                            .offset = cell_pointer_offset_ + index * 2U,
+                            .value = content,
+                        });
+        std::memcpy(dst_data + static_cast<std::ptrdiff_t>(content), src_ptr, cell_sz);
       }
-      content -= resolved.size();
-      Store16(*bytes, BigEndian16{
-                          .offset = cell_pointer_offset_ + index * 2U,
-                          .value = content,
-                      });
-      std::memcpy(dst_data + static_cast<std::ptrdiff_t>(content), resolved.data(),
-                  resolved.size());
+    } else {
+      for (std::size_t index = 0U; index < count; ++index) {
+        const ByteView resolved =
+            cells.ResolveVerifiedForTarget(first + index, target, target_copy);
+        if (resolved.size() > content || content - resolved.size() < pointer_end) {
+          return std::unexpected(Corruption("rebuilt B-tree cells exceed the usable page"));
+        }
+        content -= resolved.size();
+        Store16(*bytes, BigEndian16{
+                            .offset = cell_pointer_offset_ + index * 2U,
+                            .value = content,
+                        });
+        std::memcpy(dst_data + static_cast<std::ptrdiff_t>(content), resolved.data(),
+                    resolved.size());
+      }
     }
   } else {
     for (std::size_t index = 0U; index < count; ++index) {
@@ -1985,6 +2045,10 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
                    resolved->size());
     }
   }
+  if (verified_cells && known_total_bytes.has_value() &&
+      content != geometry_.usable_size().value() - total_size) {
+    return std::unexpected(Corruption("rebuilt B-tree cell sizes disagree with page free space"));
+  }
   Store16(*bytes, BigEndian16{.offset = header_offset_ + 1U, .value = 0U});
   Store16(*bytes, BigEndian16{.offset = header_offset_ + 3U, .value = count});
   Store16(*bytes, BigEndian16{.offset = header_offset_ + 5U, .value = content});
@@ -1993,6 +2057,146 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
   free_bytes_ = content - pointer_end;
   ClearStagedCells();
   return {};
+}
+
+Result<MutableBtreePage::FreeSortedResult> MutableBtreePage::FreeSpaceSortedInBytes(
+    MutableByteView dst, CellArray& cells, FreeSortedRanges ranges) {
+  FreeSortedResult result{};
+  const std::size_t usable_size = geometry_.usable_size().value();
+  const std::size_t first_fb = Load16(dst, header_offset_ + 1U);
+  std::size_t content = Load16(dst, header_offset_ + 5U);
+  if (content == 0U && usable_size == 65536U) {
+    content = 65536U;
+  }
+  const std::size_t recorded_frags = std::to_integer<std::uint8_t>(dst[header_offset_ + 7U]);
+  if (content < cell_pointer_offset_ || content > usable_size) {
+    return std::unexpected(Corruption("B-tree cell content offset is invalid"));
+  }
+
+  std::array<std::uint32_t, 512> intervals{};
+  std::size_t icount = 0U;
+  std::size_t fb = first_fb;
+  std::size_t prev_end = 0U;
+  while (fb != 0U) {
+    if (icount >= intervals.size()) {
+      result.overflowed_stack = true;
+      return result;
+    }
+    if (fb < content || fb > usable_size - 4U || (prev_end != 0U && fb < prev_end + 4U)) {
+      return std::unexpected(Corruption("B-tree freeblock chain is invalid"));
+    }
+    const std::size_t fb_sz = Load16(dst, fb + 2U);
+    if (fb_sz < 4U || fb_sz > usable_size - fb) {
+      return std::unexpected(Corruption("B-tree freeblock size is invalid"));
+    }
+    intervals[icount++] =
+        (static_cast<std::uint32_t>(fb) << 16U) | static_cast<std::uint32_t>(fb_sz);
+    prev_end = fb + fb_sz;
+    fb = Load16(dst, fb);
+  }
+
+  const ByteView target{dst};
+  const auto collect_range = [&](std::size_t first, std::size_t count,
+                                 std::size_t& freed_counter) -> Status {
+    for (std::size_t index = first; index < first + count; ++index) {
+      const std::optional<std::size_t> offset = cells.OffsetWithinTargetVerified(index, target);
+      if (!offset.has_value()) {
+        continue;
+      }
+      std::size_t size = cells.TryEnsureCellSizeFast(index);
+      if (size == 0U) [[unlikely]] {
+        auto cell_size = cells.EnsureCellSize(index);
+        if (!cell_size.has_value()) {
+          return std::unexpected(std::move(cell_size.error()));
+        }
+        size = *cell_size;
+      }
+      const std::size_t start = *offset;
+      if (start < cell_pointer_offset_ || size < 4U || start > usable_size - 4U ||
+          size > usable_size - start) {
+        return std::unexpected(Corruption("edited B-tree cell range exceeds the target page"));
+      }
+      if (icount >= intervals.size()) {
+        result.overflowed_stack = true;
+        return {};
+      }
+      intervals[icount++] =
+          (static_cast<std::uint32_t>(start) << 16U) | static_cast<std::uint32_t>(size);
+      ++freed_counter;
+    }
+    return {};
+  };
+
+  if (auto st = collect_range(ranges.prefix_first, ranges.prefix_count, result.prefix_freed);
+      !st.has_value()) {
+    return std::unexpected(std::move(st.error()));
+  }
+  if (result.overflowed_stack) {
+    return result;
+  }
+  if (auto st = collect_range(ranges.suffix_first, ranges.suffix_count, result.suffix_freed);
+      !st.has_value()) {
+    return std::unexpected(std::move(st.error()));
+  }
+  if (result.overflowed_stack || result.prefix_freed + result.suffix_freed == 0U) {
+    return result;
+  }
+
+  owner_->NoteMutation();
+  std::sort(intervals.begin(), intervals.begin() + static_cast<std::ptrdiff_t>(icount));
+
+  std::size_t mcount = 0U;
+  std::size_t absorbed_frags = 0U;
+  std::size_t cur_s = intervals[0] >> 16U;
+  std::size_t cur_e = cur_s + (intervals[0] & 0xFFFFU);
+  for (std::size_t i = 1U; i < icount; ++i) {
+    const std::size_t next_s = intervals[i] >> 16U;
+    const std::size_t next_e = next_s + (intervals[i] & 0xFFFFU);
+    if (next_s < cur_e) {
+      return std::unexpected(Corruption("B-tree freeblocks overlap"));
+    }
+    if (cur_e + 3U >= next_s) {
+      absorbed_frags += next_s - cur_e;
+      cur_e = next_e;
+    } else {
+      intervals[mcount++] =
+          (static_cast<std::uint32_t>(cur_s) << 16U) | static_cast<std::uint32_t>(cur_e - cur_s);
+      cur_s = next_s;
+      cur_e = next_e;
+    }
+  }
+  intervals[mcount++] =
+      (static_cast<std::uint32_t>(cur_s) << 16U) | static_cast<std::uint32_t>(cur_e - cur_s);
+  if (absorbed_frags > recorded_frags) {
+    return std::unexpected(Corruption("B-tree fragment count is inconsistent"));
+  }
+  dst[header_offset_ + 7U] = static_cast<std::byte>(recorded_frags - absorbed_frags);
+
+  std::size_t fb_begin = 0U;
+  const std::size_t first_s = intervals[0] >> 16U;
+  const std::size_t first_sz = intervals[0] & 0xFFFFU;
+  if (first_s <= content) {
+    if (first_s < content) {
+      return std::unexpected(Corruption("B-tree free range overlaps the unallocated region"));
+    }
+    content = first_s + first_sz;
+    Store16(dst, BigEndian16{.offset = header_offset_ + 5U, .value = content});
+    fb_begin = 1U;
+  }
+  if (fb_begin == mcount) {
+    Store16(dst, BigEndian16{.offset = header_offset_ + 1U, .value = 0U});
+  } else {
+    Store16(dst, BigEndian16{.offset = header_offset_ + 1U, .value = intervals[fb_begin] >> 16U});
+    for (std::size_t i = fb_begin; i < mcount; ++i) {
+      const std::size_t s = intervals[i] >> 16U;
+      const std::size_t sz = intervals[i] & 0xFFFFU;
+      const std::size_t nxt = (i + 1U < mcount) ? (intervals[i + 1U] >> 16U) : 0U;
+      Store16(dst, BigEndian16{.offset = s, .value = nxt});
+      Store16(dst, BigEndian16{.offset = s + 2U, .value = sz});
+    }
+  }
+  result.freeblock_count = mcount - fb_begin;
+  return result;
 }
 
 }  // namespace modern_sqlite::btree_internal

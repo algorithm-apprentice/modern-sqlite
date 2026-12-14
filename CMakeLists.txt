@@ -229,6 +229,7 @@ set(
     src/storage/btree/page_index_search.cpp
     src/storage/btree/writer.cpp
     src/storage/btree/writer_balance.cpp
+    src/storage/btree/writer_cell_array.cpp
     src/storage/btree/writer_ptrmap.cpp
     src/storage/btree/writer_bulk_index.cpp
     src/storage/btree/writer_cursor.cpp
@@ -1685,7 +1686,9 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/storage/btree/page_index_search.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_balance.cpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_cell_array.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_core.hpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_index_search.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_ptrmap.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_ptrmap.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_cursor.cpp"

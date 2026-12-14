@@ -98,6 +98,34 @@ class VmExecutionContext final {
                      const TemporaryStorageFactory& temporary_storage,
                      const std::atomic<bool>* interrupt_flag = nullptr) noexcept;
 
+  [[nodiscard]] static VmExecutionContext ForReadFast(
+      BtreeDatabase& database, Pager& pager, std::optional<std::uint64_t> catalog_generation,
+      const TemporaryStorageFactory& temporary_storage,
+      const std::atomic<bool>* interrupt_flag = nullptr) noexcept {
+    VmExecutionContext ctx;
+    ctx.database_ = &database;
+    ctx.pager_ = &pager;
+    ctx.catalog_generation_ = catalog_generation;
+    ctx.temporary_storage_ = &temporary_storage;
+    ctx.interrupt_flag_ = interrupt_flag;
+    return ctx;
+  }
+
+  [[nodiscard]] static VmExecutionContext ForWriteFast(
+      BtreeDatabase& database, Pager& pager, TransactionWriter& writer,
+      std::optional<std::uint64_t> catalog_generation,
+      const TemporaryStorageFactory& temporary_storage,
+      const std::atomic<bool>* interrupt_flag = nullptr) noexcept {
+    VmExecutionContext ctx;
+    ctx.database_ = &database;
+    ctx.pager_ = &pager;
+    ctx.catalog_generation_ = catalog_generation;
+    ctx.writer_ = &writer;
+    ctx.temporary_storage_ = &temporary_storage;
+    ctx.interrupt_flag_ = interrupt_flag;
+    return ctx;
+  }
+
   VmExecutionContext& WithExtraDatabases(
       std::span<const VmAttachedDatabase> extra_databases) noexcept {
     extra_databases_ = extra_databases;
@@ -116,6 +144,8 @@ class VmExecutionContext final {
 
  private:
   friend class Vm;
+
+  VmExecutionContext() noexcept = default;
 
   BtreeDatabase* database_ = nullptr;
   Pager* pager_ = nullptr;

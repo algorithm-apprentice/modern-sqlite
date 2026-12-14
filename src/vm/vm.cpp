@@ -54,6 +54,8 @@ Vm::Impl::Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimi
       resolved_collations_(program.symbols().size(), nullptr) {
   InitWindowSubtypeTracking();
   InitPeekSingleRowEligibility();
+  has_any_aux_capabilities_ = !sorters_.empty() || !top_ns_.empty() || !hash_groups_.empty() ||
+                              !hash_joins_.empty() || !relations_.empty() || !aggregates_.empty();
 }
 Vm::Impl::~Impl() { ClearExecution(); }
 Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
@@ -179,8 +181,30 @@ Status Vm::Impl::Bind(ParameterId parameter, const SqlValue& value) {
   if (ValueByteSize(value) > limits_.maximum_value_bytes) {
     return std::unexpected(VmError(ErrorCode::TooLarge, "bound value exceeds the VM value limit"));
   }
+  const std::uint8_t st = value.subtype();
+  SqlValue& dst = parameters_[parameter.value()];
+  if (value.type() == SqlValueType::Text) [[likely]] {
+    Status copied = SqlValueAccess::CopyText(dst, SqlValueAccess::Text(value));
+    if (!copied.has_value()) {
+      return copied;
+    }
+    if (st != 0U) {
+      dst.set_subtype(st);
+    }
+    return {};
+  }
+  if (value.type() == SqlValueType::Blob) {
+    Status copied = SqlValueAccess::CopyBlob(dst, SqlValueAccess::Blob(value));
+    if (!copied.has_value()) {
+      return copied;
+    }
+    if (st != 0U) {
+      dst.set_subtype(st);
+    }
+    return {};
+  }
   SqlValue replacement = value.Clone();
-  parameters_[parameter.value()] = std::move(replacement);
+  dst = std::move(replacement);
   return {};
 }
 Status Vm::Impl::TransferBindingsFrom(Impl& source) {

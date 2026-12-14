@@ -738,6 +738,65 @@ TEST(PageCache, ReleasesTemporaryOverflowSlotsAfterPinsSubside) {
   EXPECT_EQ(1U, PageCacheTestPeer::allocated_slots(*cache));
 }
 
+TEST(PageCache, SetCapacityPagesGrowsDirectLookupAndPreservesPivotHintWhenRequested) {
+  auto cache = MakeCache(8, 64);
+  ASSERT_NE(nullptr, cache);
+
+  {
+    auto pin = cache->Insert(PageNumber{5000}, MakePage(0x55));
+    ASSERT_TRUE(pin.has_value());
+  }
+  const PageFrame* const before = cache->TryPeekCachedFrameFast(PageNumber{5000});
+  ASSERT_NE(nullptr, before);
+
+  cache->SetCapacityPages(8000U);
+  const PageFrame* const after = cache->TryPeekCachedFrameFast(PageNumber{5000});
+  ASSERT_EQ(before, after);
+  {
+    auto pin = cache->Insert(PageNumber{7500}, MakePage(0x77));
+    ASSERT_TRUE(pin.has_value());
+  }
+  const PageFrame* const high = cache->TryPeekCachedFrameFast(PageNumber{7500});
+  ASSERT_NE(nullptr, high);
+  EXPECT_EQ(std::byte{0x77}, high->bytes()[0]);
+
+  high->SetHeaderHint(PageFrame::HeaderHint{.key = 0x9999ULL});
+  high->index_pivot_hint().key = 0x1234ULL;
+  high->index_pivot_hint().state = 5U;
+  high->index_pivot_hint().pivots[0] = 10;
+  high->index_pivot_hint().pivots[1] = 99;
+  const MutableByteView kept =
+      cache->TryBorrowUnpinnedDirtyBytes(PageNumber{7500}, PageCache::UnpinnedDirtyBorrowOptions{
+                                                               .preserve_header_hint = true,
+                                                               .preserve_pivot_hint = true,
+                                                               .allow_clean_to_dirty = true,
+                                                           });
+  ASSERT_FALSE(kept.empty());
+  EXPECT_EQ(0x9999ULL, high->header_hint().key);
+  EXPECT_EQ(5U, high->index_pivot_hint().state);
+  EXPECT_EQ(10, high->index_pivot_hint().pivots[0]);
+
+  const MutableByteView pivot_only =
+      cache->TryBorrowUnpinnedDirtyBytes(PageNumber{7500}, PageCache::UnpinnedDirtyBorrowOptions{
+                                                               .preserve_header_hint = false,
+                                                               .preserve_pivot_hint = true,
+                                                               .allow_clean_to_dirty = true,
+                                                           });
+  ASSERT_FALSE(pivot_only.empty());
+  EXPECT_EQ(0U, high->header_hint().key);
+  EXPECT_EQ(5U, high->index_pivot_hint().state);
+  EXPECT_EQ(10, high->index_pivot_hint().pivots[0]);
+
+  const MutableByteView cleared =
+      cache->TryBorrowUnpinnedDirtyBytes(PageNumber{7500}, PageCache::UnpinnedDirtyBorrowOptions{
+                                                               .preserve_header_hint = true,
+                                                               .preserve_pivot_hint = false,
+                                                               .allow_clean_to_dirty = true,
+                                                           });
+  ASSERT_FALSE(cleared.empty());
+  EXPECT_EQ(0U, high->index_pivot_hint().state);
+}
+
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION
 TEST(PageCacheInstrumentation, CountsOnlyValidHitAndMissLookups) {
   using instrumentation::Counter;

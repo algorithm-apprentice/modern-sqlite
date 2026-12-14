@@ -302,9 +302,17 @@ class Pager final {
   // maintenance is required; returns an empty view to request normal WritePage() promotion.
   [[nodiscard]] MutableByteView TryBorrowAlreadyWritableBytes(
       const ReadPagePin& pin, bool preserve_header_hint = false) noexcept;
+  enum class UnpinnedWritableHintPolicy : std::uint8_t {
+    ClearAll = 0,
+    PreserveHeader = 1,
+    PreserveHeaderAndPivot = 2,
+    PreservePivotOnly = 3,
+  };
+
   // Zero-pin writable borrow for an unpinned dirty cached page whose rollback capture is clear.
   [[nodiscard]] MutableByteView TryBorrowUnpinnedWritableBytes(
-      PageNumber page_number, bool preserve_header_hint = false) noexcept;
+      PageNumber page_number,
+      UnpinnedWritableHintPolicy hint_policy = UnpinnedWritableHintPolicy::ClearAll) noexcept;
   [[nodiscard]] Status MarkPageDontWrite(WritePagePin& pin);
   [[nodiscard]] Status MarkPageDontWrite(PageNumber page_number);
   [[nodiscard]] Status PermutePageNumbers(std::span<const PageNumberRekey> pages);

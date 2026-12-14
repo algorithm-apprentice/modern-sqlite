@@ -895,6 +895,11 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         continue;
       }
       case FastOpCode::ApplyAffinity: {
+        if (op.a == op.c &&
+            vm_detail::IsNoOpInPlaceAffinity(regs[op.a], static_cast<TypeAffinity>(op.flags),
+                                             limits_.maximum_value_bytes)) [[likely]] {
+          continue;
+        }
         auto st = ExecFastApplyAffinity(op);
         if (!st.has_value()) {
           return fail_step(op.orig_pc, std::move(st.error()));
@@ -1801,13 +1806,13 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
                 rt.has_deferred_peek_rowid = peek_only;
                 if (!peek_only && !write_cursors_.empty() && seek_res.leaf_page.value() != 0U &&
                     pager_ != nullptr && program_->cursor(CursorId{op.a}).database_index == 0U) {
-                  last_table_root_ = PageNumber(program_->cursor(CursorId{op.a}).root_page.value());
-                  last_table_leaf_ = seek_res.leaf_page;
-                  last_table_cell_index_ = seek_res.cell_index;
-                  last_table_rowid_ = seek_res.rowid;
-                  last_table_write_counter_ = column_write_counter_;
-                  last_table_data_version_ = pager_->data_version();
-                  has_last_table_leaf_hint_ = true;
+                  RecordTableLeafHint(
+                      PageNumber(program_->cursor(CursorId{op.a}).root_page.value()),
+                      TableLeafHint{
+                          .leaf_page = seek_res.leaf_page,
+                          .cell_index = seek_res.cell_index,
+                      },
+                      seek_res.rowid);
                 }
               }
               continue;
@@ -2361,9 +2366,16 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         }
         continue;
       }
-      case FastOpCode::OpenWrite:
       case FastOpCode::CloseWrite:
+        write_cursors_[op.a].CloseFast();
+        continue;
       case FastOpCode::ResolveInsertRowId:
+        if (regs[op.a].type() == SqlValueType::Integer) [[likely]] {
+          SqlValueAccess::SetInteger(regs[op.c], SqlValueAccess::Integer(regs[op.a]));
+          continue;
+        }
+        [[fallthrough]];
+      case FastOpCode::OpenWrite:
       case FastOpCode::CheckInsertRowId:
       case FastOpCode::BuildTableRecord:
       case FastOpCode::InsertTable:

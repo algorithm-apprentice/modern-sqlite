@@ -572,8 +572,8 @@ MutableByteView Pager::TryBorrowAlreadyWritableBytes(const ReadPagePin& read_pin
   return writable;
 }
 
-MutableByteView Pager::TryBorrowUnpinnedWritableBytes(PageNumber page_number,
-                                                      bool preserve_header_hint) noexcept {
+MutableByteView Pager::TryBorrowUnpinnedWritableBytes(
+    PageNumber page_number, UnpinnedWritableHintPolicy hint_policy) noexcept {
   const std::uint32_t pg = page_number.value();
   const bool wal_or_ephemeral = (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr);
   const bool valid_state = state_ == PagerState::WriterCacheModified ||
@@ -596,9 +596,14 @@ MutableByteView Pager::TryBorrowUnpinnedWritableBytes(PageNumber page_number,
   }
   const bool allow_clean_to_dirty =
       wal_or_ephemeral && (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages());
+  const bool preserve_header = hint_policy == UnpinnedWritableHintPolicy::PreserveHeader ||
+                               hint_policy == UnpinnedWritableHintPolicy::PreserveHeaderAndPivot;
+  const bool preserve_pivot = hint_policy == UnpinnedWritableHintPolicy::PreserveHeaderAndPivot ||
+                              hint_policy == UnpinnedWritableHintPolicy::PreservePivotOnly;
   const MutableByteView writable = cache_->TryBorrowUnpinnedDirtyBytes(
       page_number, PageCache::UnpinnedDirtyBorrowOptions{
-                       .preserve_header_hint = preserve_header_hint,
+                       .preserve_header_hint = preserve_header,
+                       .preserve_pivot_hint = preserve_pivot,
                        .require_needs_sync = require_needs_sync,
                        .allow_clean_to_dirty = allow_clean_to_dirty,
                    });

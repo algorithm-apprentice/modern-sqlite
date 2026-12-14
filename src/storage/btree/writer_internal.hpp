@@ -365,6 +365,20 @@ class MutableBtreePage final {
   MutableBtreePage(MutationPageOwner& owner, std::size_t owner_slot, BtreePageGeometry geometry,
                    PageNumber page_number, BtreePageType type, Metadata metadata) noexcept;
 
+  struct FreeSortedRanges {
+    std::size_t prefix_first = 0U;
+    std::size_t prefix_count = 0U;
+    std::size_t suffix_first = 0U;
+    std::size_t suffix_count = 0U;
+  };
+
+  struct FreeSortedResult {
+    std::size_t prefix_freed = 0U;
+    std::size_t suffix_freed = 0U;
+    std::size_t freeblock_count = 0U;
+    bool overflowed_stack = false;
+  };
+
   [[nodiscard]] Result<MutableByteView> Bytes();
   [[nodiscard]] Result<ByteView> Bytes() const;
   [[nodiscard]] Result<ByteView> LogicalCell(std::size_t index) const;
@@ -372,10 +386,16 @@ class MutableBtreePage final {
   [[nodiscard]] Status SetChildAt(std::size_t child_index, PageNumber child);
   [[nodiscard]] Status EditImpl(const CellArray& cells, std::size_t old_first,
                                 std::size_t new_first, std::size_t count,
-                                BtreeWriteWorkspace& workspace, bool verified_cells);
+                                BtreeWriteWorkspace& workspace, bool verified_cells,
+                                CellArray* mutable_cells = nullptr,
+                                std::optional<std::size_t> known_total_bytes = std::nullopt);
+  [[nodiscard]] Result<FreeSortedResult> FreeSpaceSortedInBytes(MutableByteView dst,
+                                                                CellArray& cells,
+                                                                FreeSortedRanges ranges);
   [[nodiscard]] Status RebuildFromSnapshot(
       const CellArray& cells, std::size_t first, std::size_t count, ByteView target_copy,
-      bool verified_cells = false, std::optional<std::size_t> known_total_bytes = std::nullopt);
+      bool verified_cells = false, std::optional<std::size_t> known_total_bytes = std::nullopt,
+      CellArray* mutable_cells = nullptr);
   [[nodiscard]] Status ValidateCellImage(ByteView cell, std::optional<PageNumber> left_child) const;
   [[nodiscard]] Result<std::optional<std::size_t>> FindFreeblock(std::size_t size);
   [[nodiscard]] Result<std::optional<std::size_t>> FindFreeblockInBytes(MutableByteView bytes,
@@ -410,7 +430,7 @@ class CellArray final {
   ~CellArray() = default;
 
   void ReturnToWorkspace(BtreeWriteWorkspace& workspace) noexcept {
-    cells_.clear();
+    cell_count_ = 0U;
     workspace.balance_cells_scratch() = std::move(cells_);
     workspace.balance_copied_scratch() = std::move(copied_cells_);
   }
@@ -419,11 +439,52 @@ class CellArray final {
   [[nodiscard]] Status AppendPage(const MutableBtreePage& page, const BtreePageView& view);
   [[nodiscard]] Status AppendPage(ByteView page, PageNumber page_number);
   [[nodiscard]] Status AppendPage(ByteView page, PageNumber page_number, const BtreePageView& view);
+  [[nodiscard]] Status AppendPageLazy(const MutableBtreePage& page, const BtreePageView& view);
+  [[nodiscard]] Status AppendPageLazy(ByteView page, PageNumber page_number,
+                                      const BtreePageView& view);
   [[nodiscard]] Status AppendBorrowed(ByteView source, std::size_t offset, std::size_t size);
   [[nodiscard]] Status AppendCopied(ByteView cell);
   [[nodiscard]] Result<ByteView> Cell(std::size_t index) const;
+  [[nodiscard]] std::uint16_t TryEnsureCellSizeFast(std::size_t index) noexcept {
+    if (index >= cell_count_) [[unlikely]] {
+      return 0U;
+    }
+    CellLocator& loc = cells_[index];
+    if (loc.size != 0U) [[likely]] {
+      return loc.size;
+    }
+    if (lazy_page_type_ == BtreePageType::LeafIndex &&
+        loc.flags == static_cast<std::uint8_t>(CellLocatorFlags::Borrowed)) [[likely]] {
+      const std::size_t usable_size = geometry_.usable_size().value();
+      const std::size_t offset = loc.offset;
+      if (offset < usable_size) [[likely]] {
+        const std::byte* const ptr = sources_[loc.source_slot].data() + offset;
+        const auto b0 = std::to_integer<std::uint8_t>(ptr[0]);
+        if (b0 < 0x80U && b0 <= geometry_.maximum_index_local_payload().value()) [[likely]] {
+          const std::size_t sz = b0 < 3U ? 4U : (1U + static_cast<std::size_t>(b0));
+          if (sz <= usable_size - offset) [[likely]] {
+            loc.size = static_cast<std::uint16_t>(sz);
+            return loc.size;
+          }
+        }
+      }
+    }
+    return 0U;
+  }
+  [[nodiscard]] Result<std::size_t> EnsureCellSize(std::size_t index) {
+    if (const std::uint16_t fast = TryEnsureCellSizeFast(index); fast != 0U) [[likely]] {
+      return static_cast<std::size_t>(fast);
+    }
+    if (index >= cell_count_) {
+      return std::unexpected(
+          Error::Create(ErrorCode::Corruption, "non-root balance cell index is out of range"));
+    }
+    return ComputeAndCacheCellSize(index);
+  }
+  [[nodiscard]] Result<ByteView> CellEnsure(std::size_t index);
+  [[nodiscard]] Result<std::size_t> PopulateCellSizes(std::size_t first, std::size_t count);
 
-  [[nodiscard]] std::size_t size() const noexcept { return cells_.size(); }
+  [[nodiscard]] std::size_t size() const noexcept { return cell_count_; }
   [[nodiscard]] const CellLocator& locator(std::size_t index) const noexcept {
     return cells_[index];
   }
@@ -474,16 +535,21 @@ class CellArray final {
   }
   [[nodiscard]] Result<ByteView> ResolveForTarget(std::size_t index, ByteView target,
                                                   ByteView target_copy) const;
+  [[nodiscard]] Result<std::size_t> ComputeAndCacheCellSizeFromBase(std::size_t index,
+                                                                    ByteView source);
+  [[nodiscard]] Result<std::size_t> ComputeAndCacheCellSize(std::size_t index);
 
   BtreePageGeometry geometry_;
   std::size_t maximum_cells_;
   std::vector<CellLocator> cells_;
+  std::size_t cell_count_ = 0;
   ByteBuffer copied_cells_;
   std::size_t copied_size_ = 0;
   std::array<ByteView, kMaximumCellSources> sources_{};
   std::size_t source_count_ = 0;
   std::array<ByteView, kStagedCellSlots> staged_sources_{};
   std::size_t staged_source_count_ = 0;
+  BtreePageType lazy_page_type_ = BtreePageType::LeafTable;
 };
 
 struct TableSeekResult {
