@@ -297,8 +297,8 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
         return std::unexpected(std::move(vm.error()));
       }
       CompiledStatement output{
-          .execution = std::make_unique<StatementExecution>(std::move(reg_snap), std::move(program),
-                                                            std::move(*vm)),
+          .execution = session_detail::PreparedStatementExecutionHandle{StatementExecution{
+              std::move(reg_snap), std::move(program), std::move(*vm)}},
           .parameter_names = std::move(select_params),
       };
       return output;
@@ -392,7 +392,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
     }
     const VmLimits vm_limits = limits.vm_limits();
     const auto compile_scalar_select =
-        [&](BoundSelect query) -> Result<std::unique_ptr<StatementExecution>> {
+        [&](BoundSelect query) -> Result<session_detail::PreparedStatementExecutionHandle> {
       auto logical = BuildLogicalStatementPlan(BoundStatement{std::move(query)});
       if (!logical.has_value()) {
         return std::unexpected(LogicalFailure(logical.error()));
@@ -417,8 +417,8 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       if (!vm.has_value()) {
         return std::unexpected(std::move(vm.error()));
       }
-      return std::make_unique<StatementExecution>(std::move(reg_snap), std::move(program),
-                                                  std::move(*vm));
+      return session_detail::PreparedStatementExecutionHandle{
+          StatementExecution{std::move(reg_snap), std::move(program), std::move(*vm)}};
     };
     if (auto* attach_stmt = std::get_if<BoundAttachDatabase>(&*bound); attach_stmt != nullptr) {
       CompiledStatement output{
@@ -517,8 +517,8 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       if (!vm.has_value()) {
         return std::unexpected(std::move(vm.error()));
       }
-      output.execution = std::make_unique<StatementExecution>(std::move(reg_snap),
-                                                              std::move(program), std::move(*vm));
+      output.execution = session_detail::PreparedStatementExecutionHandle{
+          StatementExecution{std::move(reg_snap), std::move(program), std::move(*vm)}};
       return output;
     }
     if (const auto* mutation = std::get_if<PhysicalMutationPlan>(&*physical); mutation != nullptr) {
@@ -549,8 +549,8 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       if (!vm.has_value()) {
         return std::unexpected(std::move(vm.error()));
       }
-      output.execution = std::make_unique<StatementExecution>(std::move(reg_snap),
-                                                              std::move(program), std::move(*vm));
+      output.execution = session_detail::PreparedStatementExecutionHandle{
+          StatementExecution{std::move(reg_snap), std::move(program), std::move(*vm)}};
       return output;
     }
     if (const auto* pragma = std::get_if<BoundPragma>(&*physical); pragma != nullptr) {
@@ -594,8 +594,8 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
         if (!vm.has_value()) {
           return std::unexpected(std::move(vm.error()));
         }
-        output.execution = std::make_unique<StatementExecution>(std::move(reg_snap),
-                                                                std::move(program), std::move(*vm));
+        output.execution = session_detail::PreparedStatementExecutionHandle{
+            StatementExecution{std::move(reg_snap), std::move(program), std::move(*vm)}};
       }
       auto& cold = output.ensure_cold();
       cold.ctas_parameters.resize(output.parameter_names.size());

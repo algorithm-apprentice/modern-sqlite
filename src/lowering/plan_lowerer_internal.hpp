@@ -27,6 +27,7 @@
 #include "global_aggregate_access.hpp"
 #include "grouped_aggregate_lowering.hpp"
 #include "modern_sqlite/base/compiler_continuation.hpp"
+#include "modern_sqlite/base/small_vector.hpp"
 #include "modern_sqlite/lowering/plan_lowering.hpp"
 #include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/text/text.hpp"
@@ -136,18 +137,18 @@ struct StatementLoweringState {
   std::size_t next_register = 0;
   bool expression_layout_initialized = false;
   bool write_statement = false;
-  compiler_detail::SmallBuffer<std::optional<RegisterId>, 32U> expression_register_blocks;
+  compiler_detail::SmallVector<std::optional<RegisterId>, 32U> expression_register_blocks;
   ExpressionRegisterOwner expression_register_owner{};
   std::vector<PrivateExpressionRegisters> private_expression_registers;
   std::optional<ProgramBuilder> builder;
-  compiler_detail::SmallBuffer<std::optional<ConstantId>, 32U> literal_constants;
+  compiler_detail::SmallVector<std::optional<ConstantId>, 32U> literal_constants;
   std::optional<ConstantId> null_constant;
   std::optional<ConstantId> zero_constant;
   std::optional<ConstantId> one_constant;
   std::optional<ConstantId> maximum_integer_constant;
-  compiler_detail::SmallBuffer<SymbolId, 8U> collation_symbols;
-  compiler_detail::SmallBuffer<SymbolId, 8U> function_symbols;
-  compiler_detail::SmallBuffer<SymbolId, 8U> aggregate_function_symbols;
+  compiler_detail::SmallVector<SymbolId, 8U> collation_symbols;
+  compiler_detail::SmallVector<SymbolId, 8U> function_symbols;
+  compiler_detail::SmallVector<SymbolId, 8U> aggregate_function_symbols;
   std::optional<SymbolId> binary_symbol;
   std::vector<SubqueryCallBinding> subqueries;
   std::vector<std::unique_ptr<PlanLowerer>> query_frames;
@@ -455,6 +456,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     RegisterId reg;
   };
 
+  using AggregateLeafRegisterList = compiler_detail::SmallVector<AggregateLeafRegister, 4U>;
+
   struct StreamingCorePlan {
     std::size_t core_index = 0;
     const BoundQueryCore* bound = nullptr;
@@ -467,7 +470,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     const PhysicalIndexScanNode* index_scan = nullptr;
     const PhysicalNestedLoopJoinNode* join = nullptr;
     const PhysicalCoreAccessPlan* access_plan = nullptr;
-    std::vector<JoinedSourcePlan> joined_sources{};
+    compiler_detail::SmallVector<JoinedSourcePlan, 3U> joined_sources{};
     std::span<const PhysicalNode> source_nodes{};
     const PhysicalValuesNode* values = nullptr;
     const PhysicalFilterNode* filter = nullptr;
@@ -484,7 +487,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<SorterId> group_sorter{};
     std::optional<HashGroupId> group_hash_group{};
     std::span<const BoundExpressionId> global_representative_leaves{};
-    compiler_detail::SmallBuffer<BoundExpressionId, 8U> grouped_retained_leaves{};
+    compiler_detail::SmallVector<BoundExpressionId, 8U> grouped_retained_leaves{};
     bool global_filtered_controller_defaults = false;
     std::optional<std::size_t> native_scope{};
   };
@@ -568,6 +571,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   };
 
   struct ReadRegisterLayout {
+    ReadRegisterLayout() noexcept = default;
     RegisterId result_block_first{0};
     std::optional<SelectOutputContext> row_destination;
     std::optional<RegisterId> limit_input;
@@ -605,9 +609,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<RegisterId> grouped_representative_effect_register;
     std::optional<RegisterId> grouped_representative_replace_register;
     std::vector<RegisterId> grouped_retained_leaf_registers;
-    std::vector<RegisterId> grouped_representative_registers;
-    std::vector<AggregateLeafRegister> grouped_sorted_register_map;
-    std::vector<AggregateLeafRegister> grouped_representative_register_map;
+    compiler_detail::SmallVector<RegisterId, 4U> grouped_representative_registers;
+    AggregateLeafRegisterList grouped_sorted_register_map;
+    AggregateLeafRegisterList grouped_representative_register_map;
     std::optional<RegisterId> global_has_representative_row_register;
     std::optional<RegisterId> global_representative_effect_register;
     std::optional<RegisterId> global_representative_replace_register;
@@ -617,7 +621,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::vector<RegisterId> streaming_grouped_representative_registers;
     std::vector<RegisterId> streaming_grouped_retained_registers;
     std::vector<RegisterId> global_representative_registers;
-    std::vector<AggregateLeafRegister> global_representative_register_map;
+    AggregateLeafRegisterList global_representative_register_map;
     std::optional<CursorId> cursor;
     std::optional<CursorId> index_cursor;
     std::optional<SorterId> sorter;
@@ -743,7 +747,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<void> MapAggregateLeafRegisters(
       std::span<const BoundExpressionId> leaves, std::span<const RegisterId> registers,
-      std::vector<AggregateLeafRegister>& mapping);
+      AggregateLeafRegisterList& mapping);
 
   [[nodiscard]] bool HasAggregateRepresentativeController() const;
   [[nodiscard]] bool ExpressionIsHashGroupSafe(BoundExpressionId root) const;
@@ -2055,28 +2059,28 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   bool streaming_requires_snapshot_ = false;
   std::size_t active_source_column_begin_ = 0;
   std::size_t active_source_column_count_ = 0;
-  std::vector<StreamingCorePlan> streaming_cores_;
+  compiler_detail::SmallVector<StreamingCorePlan, 1U> streaming_cores_;
   std::optional<PhysicalNodeId> native_compound_root_;
-  std::vector<NativeProducer> native_producers_;
+  compiler_detail::SmallVector<NativeProducer, 1U> native_producers_;
   ReadRegisterLayout pooled_read_registers_;
   ReadRegisterLayout* read_registers_ = &pooled_read_registers_;
 
   std::size_t& next_register_;
   std::uint32_t register_count_ = 0;
   std::uint32_t parameter_count_ = 0;
-  compiler_detail::SmallBuffer<std::optional<RegisterId>, 32U>& expression_register_blocks_;
-  compiler_detail::SmallBuffer<std::optional<RegisterId>, 8U> aggregate_argument_blocks_;
-  compiler_detail::SmallBuffer<std::optional<RegisterId>, 8U> aggregate_result_registers_;
-  compiler_detail::SmallBuffer<std::optional<AggregateId>, 8U> aggregate_descriptors_;
-  std::vector<std::optional<lowering_internal::AggregateModifierRuntime>>
+  compiler_detail::SmallVector<std::optional<RegisterId>, 32U>& expression_register_blocks_;
+  compiler_detail::SmallVector<std::optional<RegisterId>, 8U> aggregate_argument_blocks_;
+  compiler_detail::SmallVector<std::optional<RegisterId>, 8U> aggregate_result_registers_;
+  compiler_detail::SmallVector<std::optional<AggregateId>, 8U> aggregate_descriptors_;
+  compiler_detail::SmallVector<std::optional<lowering_internal::AggregateModifierRuntime>, 2U>
       aggregate_modifier_runtimes_;
-  compiler_detail::SmallBuffer<BoundExpressionId, 8U> grouped_retained_leaves_;
-  compiler_detail::SmallBuffer<std::optional<RegisterId>, 32U> grouped_key_expression_registers_;
+  compiler_detail::SmallVector<BoundExpressionId, 8U> grouped_retained_leaves_;
+  compiler_detail::SmallVector<std::optional<RegisterId>, 32U> grouped_key_expression_registers_;
   std::vector<std::unique_ptr<GroupedOutputOnceDefinition>> grouped_output_once_definitions_;
   std::span<const BoundExpressionId> global_representative_leaves_;
 
   std::optional<ProgramBuilder>& builder_;
-  compiler_detail::SmallBuffer<std::optional<ConstantId>, 32U>& literal_constants_;
+  compiler_detail::SmallVector<std::optional<ConstantId>, 32U>& literal_constants_;
   std::optional<ConstantId>& null_constant_;
   std::optional<ConstantId>& zero_constant_;
   std::optional<ConstantId>& one_constant_;
@@ -2084,13 +2088,13 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::optional<ConstantId> indexed_min_max_null_constant_;
   std::optional<ConstantId> grouped_representative_replace_constant_;
   std::optional<ConstantId> global_representative_replace_constant_;
-  compiler_detail::SmallBuffer<SymbolId, 8U>& collation_symbols_;
-  compiler_detail::SmallBuffer<SymbolId, 8U>& function_symbols_;
-  compiler_detail::SmallBuffer<SymbolId, 8U>& aggregate_function_symbols_;
+  compiler_detail::SmallVector<SymbolId, 8U>& collation_symbols_;
+  compiler_detail::SmallVector<SymbolId, 8U>& function_symbols_;
+  compiler_detail::SmallVector<SymbolId, 8U>& aggregate_function_symbols_;
   std::optional<SymbolId>& binary_symbol_;
-  compiler_detail::SmallBuffer<std::optional<CursorFieldId>, 32U> source_cursor_fields_;
-  compiler_detail::SmallBuffer<std::optional<SourceCursorBinding>, 8U> source_cursor_bindings_;
-  compiler_detail::SmallBuffer<std::uint8_t, 32U> source_field_real_affinity_;
+  compiler_detail::SmallVector<std::optional<CursorFieldId>, 32U> source_cursor_fields_;
+  compiler_detail::SmallVector<std::optional<SourceCursorBinding>, 8U> source_cursor_bindings_;
+  compiler_detail::SmallVector<std::uint8_t, 32U> source_field_real_affinity_;
   std::vector<RegisterId> source_snapshot_registers_;
   std::optional<RegisterId> source_rowid_register_;
   struct CheckRegisterBinding {

@@ -73,11 +73,70 @@ struct PreparedStatementExecution {
               return c.storage == CursorStorageKind::VirtualTable;
             })) {}
 
+  PreparedStatementExecution(const PreparedStatementExecution&) = delete;
+  PreparedStatementExecution& operator=(const PreparedStatementExecution&) = delete;
+  PreparedStatementExecution(PreparedStatementExecution&&) noexcept = default;
+  // Deleted so forward-order member move-assignment can never destroy registrations/program
+  // before vm. Replace via PreparedStatementExecutionHandle (which resets before emplacing).
+  PreparedStatementExecution& operator=(PreparedStatementExecution&&) = delete;
+  ~PreparedStatementExecution() = default;
+
   // registrations and program are declared before vm so VM states release before either drops.
   std::shared_ptr<const SessionRegistrationSnapshot> registrations;
   std::shared_ptr<const BytecodeProgram> program;
   Vm vm;
   bool uses_virtual_tables = false;
+};
+
+// Inline nullable execution owner with unique_ptr-like move semantics (moved-from is empty)
+// so WriteSession::Prepare avoids an extra heap allocation per statement.
+class PreparedStatementExecutionHandle final {
+ public:
+  PreparedStatementExecutionHandle() noexcept = default;
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  PreparedStatementExecutionHandle(std::nullptr_t) noexcept {}
+  explicit PreparedStatementExecutionHandle(PreparedStatementExecution value) noexcept
+      : storage_(std::move(value)) {}
+  PreparedStatementExecutionHandle(const PreparedStatementExecutionHandle&) = delete;
+  PreparedStatementExecutionHandle& operator=(const PreparedStatementExecutionHandle&) = delete;
+  PreparedStatementExecutionHandle(PreparedStatementExecutionHandle&& other) noexcept
+      : storage_(std::move(other.storage_)) {
+    other.storage_.reset();
+  }
+  PreparedStatementExecutionHandle& operator=(PreparedStatementExecutionHandle&& other) noexcept {
+    if (this != &other) {
+      // Reset first so old vm is destroyed before old program and registrations.
+      storage_.reset();
+      if (other.storage_.has_value()) {
+        storage_.emplace(std::move(*other.storage_));  // NOLINT(bugprone-unchecked-optional-access)
+        other.storage_.reset();
+      }
+    }
+    return *this;
+  }
+  PreparedStatementExecutionHandle& operator=(std::nullptr_t) noexcept {
+    storage_.reset();
+    return *this;
+  }
+  ~PreparedStatementExecutionHandle() = default;
+
+  [[nodiscard]] explicit operator bool() const noexcept { return storage_.has_value(); }
+  [[nodiscard]] friend bool operator==(const PreparedStatementExecutionHandle& h,
+                                       std::nullptr_t) noexcept {
+    return !h.storage_.has_value();
+  }
+  [[nodiscard]] PreparedStatementExecution* operator->() noexcept {
+    assert(storage_.has_value());
+    return std::addressof(*storage_);  // NOLINT(bugprone-unchecked-optional-access)
+  }
+  [[nodiscard]] const PreparedStatementExecution* operator->() const noexcept {
+    assert(storage_.has_value());
+    return std::addressof(*storage_);  // NOLINT(bugprone-unchecked-optional-access)
+  }
+  void reset() noexcept { storage_.reset(); }
+
+ private:
+  std::optional<PreparedStatementExecution> storage_{};
 };
 
 class PreparedReadCache final {
@@ -101,7 +160,7 @@ class PreparedReadCache final {
     std::size_t consumed_offset = 0U;
     std::string retained_sql;
     std::vector<std::optional<std::string>> parameter_names;
-    std::unique_ptr<PreparedStatementExecution> execution;
+    PreparedStatementExecutionHandle execution;
   };
 
   PreparedReadCache() = default;
@@ -200,7 +259,7 @@ class PreparedReadCache final {
           entry.reverse_unordered_selects == key.reverse_unordered_selects &&
           entry.source_sql == key.source_sql) {
         set_next_way_[set_idx] = static_cast<std::uint8_t>(way ^ 1U);
-        std::unique_ptr<PreparedStatementExecution> exec;
+        PreparedStatementExecutionHandle exec;
         if (entry.recycled_execution != nullptr) {
           exec = std::move(entry.recycled_execution);
         } else {
@@ -208,8 +267,8 @@ class PreparedReadCache final {
           if (!vm.has_value()) {
             return std::unexpected(std::move(vm.error()));
           }
-          exec = std::make_unique<PreparedStatementExecution>(entry.registrations, entry.program,
-                                                              std::move(*vm));
+          exec = PreparedStatementExecutionHandle{
+              PreparedStatementExecution{entry.registrations, entry.program, std::move(*vm)}};
         }
         Hit hit{
             .slot = slot,
@@ -286,7 +345,7 @@ class PreparedReadCache final {
     }
   }
 
-  void TryRecycle(std::size_t slot, std::unique_ptr<PreparedStatementExecution> exec,
+  void TryRecycle(std::size_t slot, PreparedStatementExecutionHandle exec,
                   std::uint64_t catalog_generation,
                   std::uint64_t registration_generation) noexcept {
     if (slot >= kCapacity || exec == nullptr) {
@@ -324,7 +383,7 @@ class PreparedReadCache final {
     std::shared_ptr<const BytecodeProgram> program;
     std::vector<std::optional<std::string>> parameter_names;
     // Declared AFTER registrations & program so recycled VM destroys first.
-    std::unique_ptr<PreparedStatementExecution> recycled_execution;
+    PreparedStatementExecutionHandle recycled_execution;
     bool occupied = false;
 
     void Reset() noexcept {

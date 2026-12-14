@@ -50,28 +50,52 @@ namespace vm_detail {
 
 template <typename T, std::size_t InlineCap>
 class FixedSmallArray final {
+  static_assert(InlineCap > 0U, "FixedSmallArray requires a positive inline capacity");
+
+  using RawArray = T[InlineCap];  // NOLINT(modernize-avoid-c-arrays)
+
  public:
   using value_type = T;
   using iterator = T*;
   using const_iterator = const T*;
 
-  FixedSmallArray() noexcept : data_(inline_.data()) {}
-  explicit FixedSmallArray(std::size_t count) : size_(count) {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  FixedSmallArray() noexcept : data_(InlineData()) {}
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  explicit FixedSmallArray(std::size_t count) {
     if (count > InlineCap) {
       heap_.resize(count);
       data_ = heap_.data();
+      size_ = count;
     } else {
-      data_ = inline_.data();
+      data_ = InlineData();
+      try {
+        while (size_ < count) {
+          std::construct_at(data_ + size_);
+          ++size_;
+        }
+      } catch (...) {
+        DestroyInline();
+        throw;
+      }
     }
   }
-  FixedSmallArray(std::size_t count, const T& value) : size_(count) {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  FixedSmallArray(std::size_t count, const T& value) {
     if (count > InlineCap) {
       heap_.assign(count, value);
       data_ = heap_.data();
+      size_ = count;
     } else {
-      data_ = inline_.data();
-      for (std::size_t i = 0U; i < count; ++i) {
-        inline_[i] = value;
+      data_ = InlineData();
+      try {
+        while (size_ < count) {
+          std::construct_at(data_ + size_, value);
+          ++size_;
+        }
+      } catch (...) {
+        DestroyInline();
+        throw;
       }
     }
   }
@@ -79,7 +103,11 @@ class FixedSmallArray final {
   FixedSmallArray& operator=(const FixedSmallArray&) = delete;
   FixedSmallArray(FixedSmallArray&&) = delete;
   FixedSmallArray& operator=(FixedSmallArray&&) = delete;
-  ~FixedSmallArray() = default;
+  ~FixedSmallArray() {
+    if (heap_.empty() && size_ != 0U) {
+      DestroyInline();
+    }
+  }
 
   [[nodiscard]] T* data() noexcept { return data_; }
   [[nodiscard]] const T* data() const noexcept { return data_; }
@@ -93,9 +121,21 @@ class FixedSmallArray final {
   [[nodiscard]] const T* end() const noexcept { return data_ + size_; }
 
  private:
+  [[nodiscard]] T* InlineData() noexcept {
+    return *std::launder(static_cast<RawArray*>(static_cast<void*>(raw_.data())));
+  }
+
+  void DestroyInline() noexcept {
+    while (size_ > 0U) {
+      --size_;
+      std::destroy_at(data_ + size_);
+    }
+  }
+
+  // Declared before data_ so raw_ is constructed before FixedSmallArray() initializes data_.
+  alignas(T) std::array<std::byte, sizeof(T) * InlineCap> raw_;
   T* data_ = nullptr;
   std::size_t size_ = 0U;
-  std::array<T, InlineCap> inline_{};
   std::vector<T> heap_{};
 };
 

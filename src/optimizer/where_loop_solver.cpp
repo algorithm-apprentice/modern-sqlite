@@ -38,6 +38,38 @@ template <typename OrderEvaluator, typename SortCost>
   for (std::size_t index = 0; index < 2U * width; ++index) {
     headers[index].loops = sequences.subspan(index * count, count);
   }
+  struct SolverLoop {
+    SourceMask self;
+    SourceMask prerequisites;
+    LogEst run_log_est;
+    LogEst setup_log_est;
+    LogEst output_log_est;
+    bool is_auto_index;
+  };
+  constexpr std::size_t kInlineSolverLoops = 32U;
+  std::array<SolverLoop, kInlineSolverLoops> inline_solver_loops;
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+  std::unique_ptr<SolverLoop[]> heap_solver_loops;
+  const std::size_t loop_count = plan.loops.size();
+  std::span<SolverLoop> solver_loops;
+  if (loop_count <= kInlineSolverLoops) {
+    solver_loops = std::span{inline_solver_loops}.first(loop_count);
+  } else {
+    // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+    heap_solver_loops = std::make_unique_for_overwrite<SolverLoop[]>(loop_count);
+    solver_loops = std::span{heap_solver_loops.get(), loop_count};
+  }
+  for (std::size_t i = 0; i < loop_count; ++i) {
+    const ReadAccessCandidate& candidate = plan.loops[i];
+    solver_loops[i] = SolverLoop{
+        .self = SourceBit(candidate.source_position),
+        .prerequisites = candidate.prerequisites,
+        .run_log_est = candidate.published.cost.run_log_est,
+        .setup_log_est = candidate.published.cost.setup_log_est,
+        .output_log_est = candidate.published.cost.output_log_est,
+        .is_auto_index = candidate.published.kind == PhysicalAccessKind::AutomaticIndex,
+    };
+  }
   std::span<Path> from{headers.data() + width, width};
   std::span<Path> to{headers.data(), width};
   from[0].rows = std::min(outer_loops, kMaximumOuterLoopEstimate);
@@ -51,17 +83,16 @@ template <typename OrderEvaluator, typename SortCost>
   for (std::size_t level = 0; level < count; ++level) {
     std::size_t to_count = 0;
     for (const Path& prefix : from.first(from_count)) {
-      for (std::size_t choice = 0; choice < plan.loops.size(); ++choice) {
-        const ReadAccessCandidate& loop = plan.loops[choice];
-        const SourceMask self = SourceBit(loop.source_position);
-        if ((loop.prerequisites & ~prefix.visited) != 0U || (self & prefix.visited) != 0U ||
-            (loop.published.kind == PhysicalAccessKind::AutomaticIndex && prefix.rows < 3)) {
+      for (std::size_t choice = 0; choice < loop_count; ++choice) {
+        const SolverLoop& sloop = solver_loops[choice];
+        const SourceMask self = sloop.self;
+        if ((sloop.prerequisites & ~prefix.visited) != 0U || (self & prefix.visited) != 0U ||
+            (sloop.is_auto_index && prefix.rows < 3)) {
           continue;
         }
-        const auto& loop_cost = loop.published.cost;
-        LogEst unsorted = loop_cost.run_log_est + prefix.rows;
-        if (loop_cost.setup_log_est != 0) {
-          unsorted = AddLogEst(loop_cost.setup_log_est, unsorted);
+        LogEst unsorted = sloop.run_log_est + prefix.rows;
+        if (sloop.setup_log_est != 0) {
+          unsorted = AddLogEst(sloop.setup_log_est, unsorted);
         }
         unsorted = AddLogEst(unsorted, prefix.unsorted);
         WherePathOrder order = prefix.order;
@@ -78,7 +109,7 @@ template <typename OrderEvaluator, typename SortCost>
         } else {
           unsorted -= 2;
         }
-        const LogEst rows = prefix.rows + loop_cost.output_log_est;
+        const LogEst rows = prefix.rows + sloop.output_log_est;
         const SourceMask visited = prefix.visited | self;
         std::size_t target = 0;
         while (target < to_count &&
@@ -98,7 +129,7 @@ template <typename OrderEvaluator, typename SortCost>
           if (previous.cost < cost || (previous.cost == cost && previous.rows < rows) ||
               (previous.cost == cost && previous.rows == rows && previous.unsorted < unsorted) ||
               (previous.cost == cost && previous.rows == rows && previous.unsorted == unsorted &&
-               LoopIsNoBetter(bound, loop, plan.loops[previous.loops[level]]))) {
+               LoopIsNoBetter(bound, plan.loops[choice], plan.loops[previous.loops[level]]))) {
             continue;
           }
         }
@@ -191,8 +222,7 @@ std::expected<WhereLoopPlan, OptimizerError> WhereLoopBuilder::Run() {
     plan_.ordered_prefix = static_cast<std::uint8_t>(order_terms_.size());
     return std::move(plan_);
   }
-  plan_.loops.reserve(
-      std::min<std::size_t>(std::max<std::size_t>(core_.table_sources.size() * 6U, 8U), 32U));
+  plan_.loops.reserve(std::min<std::size_t>(core_.table_sources.size() * 3U + 1U, 24U));
   SourceMask prerequisites = 0;
   SourceMask prior = 0;
   bool first_past_right = false;
@@ -640,7 +670,7 @@ std::expected<NonjoinedCoreAccessAnalysis, OptimizerError> AnalyzeNonjoinedCoreA
     return analysis;
   }
 
-  auto planned = WhereLoopBuilder{bound_select, core_index,  analysis.predicates.terms,
+  auto planned = WhereLoopBuilder{bound_select, core_index,  analysis.predicates.terms.span(),
                                   options,      outer_loops, order}
                      .Run();
   if (!planned.has_value()) {
@@ -747,7 +777,7 @@ std::expected<JoinedCoreAccessAnalysis, OptimizerError> AnalyzeJoinedCoreAccess(
       .terms = CollectLoopTerms(bound, core),
   };
   auto planned =
-      WhereLoopBuilder{bound, core_index, analysis.terms, options, outer_loops, order}.Run();
+      WhereLoopBuilder{bound, core_index, analysis.terms.span(), options, outer_loops, order}.Run();
   if (!planned.has_value()) {
     return std::unexpected(std::move(planned.error()));
   }

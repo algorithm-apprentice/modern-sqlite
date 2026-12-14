@@ -100,6 +100,16 @@ BindExpected<StatementBinder::BindingOutput<purpose>> StatementBinder::BindExpre
       }
     }
   }
+  if constexpr (purpose == BindingPurpose::Executable) {
+    if (ordinary_names_ == nullptr && syntax_normalization_.empty()) {
+      const auto& payload = tree_.expression(id).payload;
+      if (std::holds_alternative<LiteralExpression>(payload) ||
+          std::holds_alternative<IdentifierExpression>(payload) ||
+          std::holds_alternative<VariableExpression>(payload)) {
+        return BindExecutableLeaf(id, scope, root_height);
+      }
+    }
+  }
   const std::size_t height = BindingRootHeight(id, root_height);
   if (!ResolutionHeightAllowed(height)) {
     return std::unexpected(ResolutionHeightError(tree_.expression(id).span));
@@ -145,6 +155,75 @@ BindExpected<StatementBinder::BindingOutput<purpose>> StatementBinder::BindExpre
     }
     return RecordExpressionOrigin(*bound, id);
   }
+}
+
+BindExpected<BoundExpressionId> StatementBinder::BindExecutableLeaf(ExpressionId id,
+                                                                    BindScope scope,
+                                                                    std::size_t root_height) {
+  const Expression& expression = tree_.expression(id);
+  const auto& payload = expression.payload;
+  const auto* literal = std::get_if<LiteralExpression>(&payload);
+  const auto* identifier =
+      literal == nullptr ? std::get_if<IdentifierExpression>(&payload) : nullptr;
+  const auto* variable = (literal == nullptr && identifier == nullptr)
+                             ? std::get_if<VariableExpression>(&payload)
+                             : nullptr;
+  const std::size_t height =
+      (binding_validated_template_ || expression_owner_ == active_query_)
+          ? 0U
+          : (root_height != 0U ? root_height
+                               : (identifier != nullptr ? identifier->name.parts.size() : 1U));
+  if (!ResolutionHeightAllowed(height)) {
+    return std::unexpected(ResolutionHeightError(expression.span));
+  }
+  struct RestoreLeafState {
+    StatementBinder& binder;
+    std::optional<BoundQueryId> previous_owner;
+    bool previous_value;
+    bool previous_subquery;
+    bool previous_function;
+    std::optional<BoundOnOrigin> previous_on_origin;
+    std::size_t height;
+    ~RestoreLeafState() {
+      binder.resolution_height_ -= height;
+      binder.expression_owner_ = previous_owner;
+      binder.active_value_required_ = previous_value;
+      binder.active_syntax_query_flag_ = previous_subquery;
+      binder.active_syntax_function_flag_ = previous_function;
+      binder.active_on_origin_ = previous_on_origin;
+    }
+  };
+  const bool is_current_time =
+      literal != nullptr &&
+      (literal->kind == LiteralKind::CurrentDate || literal->kind == LiteralKind::CurrentTime ||
+       literal->kind == LiteralKind::CurrentTimestamp);
+  const RestoreLeafState restore{
+      .binder = *this,
+      .previous_owner = std::exchange(expression_owner_, active_query_),
+      .previous_value =
+          std::exchange(active_value_required_, scope.requires_value && !binding_only_),
+      .previous_subquery = std::exchange(active_syntax_query_flag_, false),
+      .previous_function = std::exchange(active_syntax_function_flag_, is_current_time),
+      .previous_on_origin = std::exchange(active_on_origin_, scope.on_origin),
+      .height = height,
+  };
+  resolution_height_ += height;
+  assert(literal != nullptr || identifier != nullptr || variable != nullptr);
+  auto bound = literal != nullptr
+                   ? BindLiteral(*literal, expression.span, scope)
+                   : (identifier != nullptr ? BindIdentifier(*identifier, scope)
+                                            : BindVariable(id, *variable, expression.span));
+  if (!bound.has_value()) {
+    return std::unexpected(std::move(bound.error()));
+  }
+  if (bound->value() < impl_->expression_origins.size() && id.value < tree_.expressions().size()) {
+    auto& origin = impl_->expression_origins[bound->value()];
+    if (!origin.has_value()) {
+      origin = id;
+    }
+    return *bound;
+  }
+  return RecordExpressionOrigin(*bound, id);
 }
 
 BindExpected<BoundExpressionId> StatementBinder::RecordExpressionOrigin(BoundExpressionId bound,

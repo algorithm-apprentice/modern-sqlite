@@ -715,7 +715,8 @@ void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept;
 [[nodiscard]] ProgramResult<void> CheckResultColumnsTextAndMetadata(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckTextAndMetadata(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckInstructions(
-    const ProgramInput& input, std::optional<InstructionOwnership> ownership = std::nullopt);
+    const ProgramInput& input, std::optional<InstructionOwnership> ownership = std::nullopt,
+    std::span<std::uint64_t> merge_targets = {}, bool* has_rowid_list = nullptr);
 
 [[nodiscard]] bool CoroutineContains(const ProgramInput& input,
                                      std::span<const std::optional<std::uint32_t>> ownership,
@@ -724,25 +725,37 @@ void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept;
     const Instruction& instruction) noexcept;
 [[nodiscard]] ProgramResult<SubroutineAnalysis> AnalyzeSubroutineGraph(
     const ProgramInput& input, const ProgramLimits& limits, std::size_t existing_analysis_words);
-[[nodiscard]] ProgramResult<ProgramAnalysis> AnalyzeProgram(const ProgramInput& input,
-                                                            const ProgramLimits& limits,
-                                                            std::size_t owned_bytes);
+[[nodiscard]] ProgramResult<ProgramAnalysis> AnalyzeProgram(
+    const ProgramInput& input, const ProgramLimits& limits, std::size_t owned_bytes,
+    std::span<const std::uint64_t> precomputed_merge_targets = {},
+    std::optional<bool> precomputed_has_rowid_list = std::nullopt);
 
 class ProgramAnalyzer final {
  public:
   ProgramAnalyzer(const ProgramInput& input_program, const ProgramLimits& program_limits,
-                  std::size_t initial_owned_bytes) noexcept
-      : input(input_program), limits(program_limits), owned_bytes(initial_owned_bytes) {}
+                  std::size_t initial_owned_bytes,
+                  std::span<const std::uint64_t> precomputed_targets = {},
+                  std::optional<bool> precomputed_rowid_list = std::nullopt) noexcept
+      : input(input_program),
+        limits(program_limits),
+        owned_bytes(initial_owned_bytes),
+        precomputed_merge_targets_(precomputed_targets),
+        precomputed_has_rowid_list_(precomputed_rowid_list) {}
 
   [[nodiscard]] ProgramResult<ProgramAnalysis> Run();
 
  private:
-  [[nodiscard]] ProgramResult<void> Initialize();
-  [[nodiscard]] ProgramResult<void> DiscoverInvocationCandidates();
-  [[nodiscard]] ProgramResult<void> DiscoverEntryConstants();
-  [[nodiscard]] ProgramResult<void> RunWorklist();
-  [[nodiscard]] ProgramResult<void> StepInstruction();
-  [[nodiscard]] ProgramResult<void> VerifyCoroutineRegisterOwnership();
+  [[nodiscard]] bool Fail(ProgramError error) noexcept {
+    error_ = error;
+    return false;
+  }
+
+  [[nodiscard]] bool Initialize();
+  [[nodiscard]] bool DiscoverInvocationCandidates();
+  [[nodiscard]] bool DiscoverEntryConstants();
+  [[nodiscard]] bool RunWorklist();
+  [[nodiscard]] bool StepInstruction();
+  [[nodiscard]] bool VerifyCoroutineRegisterOwnership();
 
   [[nodiscard]] bool ChargeAnalysisWork() noexcept {
     if (processed_edge_words >= limits.maximum_analysis_edge_words) {
@@ -771,16 +784,14 @@ class ProgramAnalyzer final {
     }
     return states.subspan(instruction * state_words, state_words);
   }
-  [[nodiscard]] ProgramResult<void> MergeState(std::size_t target,
-                                               std::span<const std::uint64_t> incoming,
-                                               bool from_fallthrough = false,
-                                               bool from_entry_jump = false);
-  [[nodiscard]] ProgramResult<void> EnterScope();
+  [[nodiscard]] bool MergeState(std::size_t target, std::span<const std::uint64_t> incoming,
+                                bool from_fallthrough = false, bool from_entry_jump = false);
+  [[nodiscard]] bool EnterScope();
 
-  [[nodiscard]] ProgramResult<void> RequireInitialized(RegisterId id, bool record_read = true);
-  [[nodiscard]] ProgramResult<void> RequireRange(RegisterId first, std::uint32_t count);
-  [[nodiscard]] ProgramResult<void> RequireStoppedCoroutines() const;
-  [[nodiscard]] ProgramResult<void> RequirePrivateResources(bool closing) const;
+  [[nodiscard]] bool RequireInitialized(RegisterId id, bool record_read = true);
+  [[nodiscard]] bool RequireRange(RegisterId first, std::uint32_t count);
+  [[nodiscard]] bool RequireStoppedCoroutines();
+  [[nodiscard]] bool RequirePrivateResources(bool closing);
   void SetRegisterDefined(RegisterId id, bool defined) noexcept;
   void InitializeRegister(RegisterId id) noexcept;
   [[nodiscard]] CursorState CursorStateOf(CursorId cursor) const noexcept;
@@ -802,49 +813,52 @@ class ProgramAnalyzer final {
   void SetRelationState(RelationId relation, CapabilityState value) noexcept;
   [[nodiscard]] AggregateCapabilityState AggregateState(AggregateId aggregate) const noexcept;
   void SetAggregateState(AggregateId aggregate, AggregateCapabilityState value) noexcept;
-  [[nodiscard]] ProgramResult<void> Fallthrough();
-  [[nodiscard]] ProgramResult<void> FallthroughAndContinue();
-  [[nodiscard]] ProgramResult<void> RequireOpen(CursorId cursor) const;
-  [[nodiscard]] ProgramResult<void> RequirePositioned(CursorId cursor);
-  [[nodiscard]] ProgramResult<void> RequireCursorInputs(std::size_t producer);
-  [[nodiscard]] ProgramResult<void> RequireWriteOpen(WriteCursorId cursor) const;
-  [[nodiscard]] ProgramResult<void> RequireRowIdListOpen() const;
-  [[nodiscard]] ProgramResult<void> RequireRowIdListPositioned() const;
-  [[nodiscard]] ProgramResult<void> RequireSorterOpen(SorterId sorter) const;
-  [[nodiscard]] ProgramResult<void> RequireSorterWriting(SorterId sorter) const;
-  [[nodiscard]] ProgramResult<void> RequireSorterPositioned(SorterId sorter) const;
-  [[nodiscard]] ProgramResult<void> RequireTopNOpen(TopNId top_n) const;
-  [[nodiscard]] ProgramResult<void> RequireTopNWriting(TopNId top_n) const;
-  [[nodiscard]] ProgramResult<void> RequireTopNPositioned(TopNId top_n) const;
-  [[nodiscard]] ProgramResult<void> RequireHashGroupWriting(HashGroupId hash_group) const;
-  [[nodiscard]] ProgramResult<void> RequireHashGroupPositioned(HashGroupId hash_group) const;
-  [[nodiscard]] ProgramResult<void> RequireHashJoinOpen(HashJoinId hash_join) const;
-  [[nodiscard]] ProgramResult<void> RequireHashJoinWriting(HashJoinId hash_join) const;
-  [[nodiscard]] ProgramResult<void> RequireHashJoinLookupReady(HashJoinId hash_join) const;
-  [[nodiscard]] ProgramResult<void> RequireHashJoinPositioned(HashJoinId hash_join);
-  [[nodiscard]] ProgramResult<void> RequireRelationOpen(RelationId relation) const;
-  [[nodiscard]] ProgramResult<void> RequireRelationWriting(RelationId relation) const;
-  [[nodiscard]] ProgramResult<void> RequireRelationPositioned(RelationId relation) const;
-  [[nodiscard]] ProgramResult<void> RequireRelationLookupReady(RelationId relation) const;
-  [[nodiscard]] ProgramResult<void> RequireRelationBorrower(RelationId relation, bool closed) const;
-  [[nodiscard]] ProgramResult<void> RequireAggregateOpen(AggregateId aggregate) const;
-  [[nodiscard]] ProgramResult<void> RequireAggregateAccumulating(AggregateId aggregate) const;
-  [[nodiscard]] ProgramResult<void> RequireAggregateFinalized(AggregateId aggregate) const;
+  [[nodiscard]] bool Fallthrough();
+  [[nodiscard]] bool FallthroughAndContinue();
+  [[nodiscard]] bool RequireOpen(CursorId cursor);
+  [[nodiscard]] bool RequirePositioned(CursorId cursor);
+  [[nodiscard]] bool RequireCursorInputs(std::size_t producer);
+  [[nodiscard]] bool RequireWriteOpen(WriteCursorId cursor);
+  [[nodiscard]] bool RequireRowIdListOpen();
+  [[nodiscard]] bool RequireRowIdListPositioned();
+  [[nodiscard]] bool RequireSorterOpen(SorterId sorter);
+  [[nodiscard]] bool RequireSorterWriting(SorterId sorter);
+  [[nodiscard]] bool RequireSorterPositioned(SorterId sorter);
+  [[nodiscard]] bool RequireTopNOpen(TopNId top_n);
+  [[nodiscard]] bool RequireTopNWriting(TopNId top_n);
+  [[nodiscard]] bool RequireTopNPositioned(TopNId top_n);
+  [[nodiscard]] bool RequireHashGroupWriting(HashGroupId hash_group);
+  [[nodiscard]] bool RequireHashGroupPositioned(HashGroupId hash_group);
+  [[nodiscard]] bool RequireHashJoinOpen(HashJoinId hash_join);
+  [[nodiscard]] bool RequireHashJoinWriting(HashJoinId hash_join);
+  [[nodiscard]] bool RequireHashJoinLookupReady(HashJoinId hash_join);
+  [[nodiscard]] bool RequireHashJoinPositioned(HashJoinId hash_join);
+  [[nodiscard]] bool RequireRelationOpen(RelationId relation);
+  [[nodiscard]] bool RequireRelationWriting(RelationId relation);
+  [[nodiscard]] bool RequireRelationPositioned(RelationId relation);
+  [[nodiscard]] bool RequireRelationLookupReady(RelationId relation);
+  [[nodiscard]] bool RequireRelationBorrower(RelationId relation, bool closed);
+  [[nodiscard]] bool RequireAggregateOpen(AggregateId aggregate);
+  [[nodiscard]] bool RequireAggregateAccumulating(AggregateId aggregate);
+  [[nodiscard]] bool RequireAggregateFinalized(AggregateId aggregate);
 
   template <typename Operation>
-  [[nodiscard]] ProgramResult<void> TransferSorterOrTopN(const Operation& operation);
+  [[nodiscard]] bool TransferSorterOrTopN(const Operation& operation);
   template <typename Operation>
-  [[nodiscard]] ProgramResult<void> TransferRelationOrAggregate(const Operation& operation);
+  [[nodiscard]] bool TransferRelationOrAggregate(const Operation& operation);
   template <typename Operation>
-  [[nodiscard]] ProgramResult<void> TransferCursorOp(const Operation& operation);
+  [[nodiscard]] bool TransferCursorOp(const Operation& operation);
   template <typename Operation>
-  [[nodiscard]] ProgramResult<void> TransferMutationOrSchemaOp(const Operation& operation);
+  [[nodiscard]] bool TransferMutationOrSchemaOp(const Operation& operation);
   template <typename Operation>
-  [[nodiscard]] ProgramResult<void> TransferValueOrControlOp(const Operation& operation);
+  [[nodiscard]] bool TransferValueOrControlOp(const Operation& operation);
 
   const ProgramInput& input;
   const ProgramLimits& limits;
   std::size_t owned_bytes = 0;
+  std::span<const std::uint64_t> precomputed_merge_targets_{};
+  std::optional<bool> precomputed_has_rowid_list_{};
+  ProgramError error_{};
 
   std::size_t instruction_count = 0;
   std::size_t register_words = 0;

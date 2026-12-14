@@ -1218,6 +1218,9 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<BoundExpressionId> RecordExpressionOrigin(BoundExpressionId bound,
                                                                        ExpressionId syntax);
 
+  [[nodiscard]] BindExpected<BoundExpressionId> BindExecutableLeaf(ExpressionId id, BindScope scope,
+                                                                   std::size_t root_height);
+
   [[nodiscard]] BindingRootMethod SelectBindingRoot(ExpressionId id) const;
 
   [[nodiscard]] std::size_t BindingRootHeight(ExpressionId id, std::size_t requested_height) const;
@@ -1663,10 +1666,10 @@ class StatementBinder final {
   ComparisonNameState* comparison_names_ = nullptr;
   OrdinaryNameState* ordinary_names_ = nullptr;
   std::size_t query_binding_base_ = 0;
-  compiler_detail::SmallBuffer<std::optional<BoundQueryId>, 8U> query_bindings_;
+  compiler_detail::SmallVector<std::optional<BoundQueryId>, 8U> query_bindings_;
   PreparedQuerySources root_source_preparation_;
   std::vector<PreparedQuerySources> query_source_preparations_;
-  std::vector<ActiveCteScope> cte_scopes_;
+  compiler_detail::SmallVector<ActiveCteScope, 1U> cte_scopes_;
   std::uint32_t next_cte_group_id_ = 1U;
   std::optional<std::size_t> active_cte_scope_;
   std::vector<SelectQueryId> expanding_ctes_;
@@ -1686,13 +1689,13 @@ class StatementBinder final {
   std::vector<PendingWindowInvocation> active_windows_;
   bool active_query_has_set_compound_ = false;
   bool discarded_order_saw_aggregate_ = false;
-  std::vector<PendingAggregateInvocation> pending_aggregates_;
+  compiler_detail::SmallVector<PendingAggregateInvocation, 4U> pending_aggregates_;
   std::vector<DeferredAggregateReplay> deferred_aggregate_replays_;
   std::vector<DiscardedOrderBinding> discarded_order_bindings_;
   bool replaying_discarded_aggregate_ = false;
-  std::vector<CoreBindingMetadata> core_metadata_;
+  compiler_detail::SmallVector<CoreBindingMetadata, 2U> core_metadata_;
   std::vector<std::optional<BoundParameterId>> parameter_bindings_;
-  compiler_detail::SmallBuffer<SyntaxNormalization, 32U> syntax_normalization_;
+  compiler_detail::SmallVector<SyntaxNormalization, 32U> syntax_normalization_;
   std::vector<NativeValuesConstruction> values_constructions_;
   std::uint32_t owned_next_values_producer_id_ = 0;
   std::uint32_t* next_values_producer_id_ = &owned_next_values_producer_id_;

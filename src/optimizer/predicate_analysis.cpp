@@ -1268,15 +1268,14 @@ std::expected<void, OptimizerError> PrepareLoopTerms(const BoundQueryView& bound
   return {};
 }
 
-std::vector<ReadPredicateTerm> CollectLoopTerms(const BoundQueryView& bound,
-                                                const BoundSelectCore& core) {
+ReadPredicateTermList CollectLoopTerms(const BoundQueryView& bound, const BoundSelectCore& core) {
   std::size_t total_terms = core.where.has_value() ? CountConjuncts(bound, *core.where) : 0U;
   for (const BoundTableSource& source : core.table_sources) {
     if (source.on.has_value()) {
       total_terms += CountConjuncts(bound, *source.on);
     }
   }
-  std::vector<ReadPredicateTerm> terms;
+  ReadPredicateTermList terms;
   terms.reserve(total_terms);
   const auto append = [&](BoundExpressionId expression, std::optional<BoundSourceId> owner) {
     std::size_t position = 0;

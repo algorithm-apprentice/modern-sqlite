@@ -490,10 +490,20 @@ namespace {
   if (auto checked = CheckDescriptors(input); !checked) {
     return std::unexpected(checked.error());
   }
-  if (auto checked = CheckInstructions(input); !checked) {
+  static constexpr std::size_t kInlineMergeTargetWords = 16U;
+  std::array<std::uint64_t, kInlineMergeTargetWords> merge_targets_buf{};
+  const std::size_t target_words =
+      bytecode_detail::CeilingDivide(input.instructions.size(), bytecode_detail::kBitsPerWord);
+  const std::span<std::uint64_t> merge_targets =
+      target_words <= kInlineMergeTargetWords
+          ? std::span<std::uint64_t>{merge_targets_buf}.first(target_words)
+          : std::span<std::uint64_t>{};
+  bool has_rowid_list = false;
+  if (auto checked = CheckInstructions(input, std::nullopt, merge_targets, &has_rowid_list);
+      !checked) {
     return std::unexpected(checked.error());
   }
-  return AnalyzeProgram(input, limits, *owned_bytes);
+  return AnalyzeProgram(input, limits, *owned_bytes, merge_targets, has_rowid_list);
 }
 
 }  // namespace
@@ -525,7 +535,17 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(const ProgramInput& input
   if (auto checked = CheckDescriptors(input); !checked) {
     return std::unexpected(checked.error());
   }
-  if (auto checked = CheckInstructions(input); !checked) {
+  static constexpr std::size_t kInlineMergeTargetWords = 16U;
+  std::array<std::uint64_t, kInlineMergeTargetWords> merge_targets_buf{};
+  const std::size_t target_words =
+      bytecode_detail::CeilingDivide(input.instructions.size(), bytecode_detail::kBitsPerWord);
+  const std::span<std::uint64_t> merge_targets =
+      target_words <= kInlineMergeTargetWords
+          ? std::span<std::uint64_t>{merge_targets_buf}.first(target_words)
+          : std::span<std::uint64_t>{};
+  bool has_rowid_list = false;
+  if (auto checked = CheckInstructions(input, std::nullopt, merge_targets, &has_rowid_list);
+      !checked) {
     return std::unexpected(checked.error());
   }
 
@@ -534,7 +554,7 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(const ProgramInput& input
   if (!owned_bytes) {
     return std::unexpected(owned_bytes.error());
   }
-  auto verified = AnalyzeProgram(canonical, limits, *owned_bytes);
+  auto verified = AnalyzeProgram(canonical, limits, *owned_bytes, merge_targets, has_rowid_list);
   if (!verified) {
     return std::unexpected(verified.error());
   }
@@ -560,7 +580,17 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   if (auto checked = CheckDescriptors(input); !checked) {
     return std::unexpected(checked.error());
   }
-  if (auto checked = CheckInstructions(input); !checked) {
+  static constexpr std::size_t kInlineMergeTargetWords = 16U;
+  std::array<std::uint64_t, kInlineMergeTargetWords> merge_targets_buf{};
+  const std::size_t target_words =
+      bytecode_detail::CeilingDivide(input.instructions.size(), bytecode_detail::kBitsPerWord);
+  const std::span<std::uint64_t> merge_targets =
+      target_words <= kInlineMergeTargetWords
+          ? std::span<std::uint64_t>{merge_targets_buf}.first(target_words)
+          : std::span<std::uint64_t>{};
+  bool has_rowid_list = false;
+  if (auto checked = CheckInstructions(input, std::nullopt, merge_targets, &has_rowid_list);
+      !checked) {
     return std::unexpected(checked.error());
   }
   if (!owned.retained_ok) {
@@ -568,7 +598,7 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   }
 
   NormalizeRequiresDatabaseSnapshot(input);
-  auto verified = AnalyzeProgram(input, limits, owned.retained);
+  auto verified = AnalyzeProgram(input, limits, owned.retained, merge_targets, has_rowid_list);
   if (!verified) {
     return std::unexpected(verified.error());
   }
@@ -621,7 +651,17 @@ ProgramResult<BytecodeProgram> BytecodeProgram::CreateFromBuilder(
   if (auto checked = CheckDescriptors(input); !checked) {
     return std::unexpected(checked.error());
   }
-  if (auto checked = CheckInstructions(input); !checked) {
+  static constexpr std::size_t kInlineMergeTargetWords = 16U;
+  std::array<std::uint64_t, kInlineMergeTargetWords> merge_targets_buf{};
+  const std::size_t target_words =
+      bytecode_detail::CeilingDivide(input.instructions.size(), bytecode_detail::kBitsPerWord);
+  const std::span<std::uint64_t> merge_targets =
+      target_words <= kInlineMergeTargetWords
+          ? std::span<std::uint64_t>{merge_targets_buf}.first(target_words)
+          : std::span<std::uint64_t>{};
+  bool has_rowid_list = false;
+  if (auto checked = CheckInstructions(input, std::nullopt, merge_targets, &has_rowid_list);
+      !checked) {
     return std::unexpected(checked.error());
   }
   if (!owned.retained_ok) {
@@ -629,7 +669,7 @@ ProgramResult<BytecodeProgram> BytecodeProgram::CreateFromBuilder(
   }
 
   NormalizeRequiresDatabaseSnapshot(input);
-  auto verified = AnalyzeProgram(input, limits, owned.retained);
+  auto verified = AnalyzeProgram(input, limits, owned.retained, merge_targets, has_rowid_list);
   if (!verified) {
     return std::unexpected(verified.error());
   }

@@ -1893,20 +1893,24 @@ BindExpected<void> StatementBinder::BindResults(const SelectCore& select,
     if (!bound.has_value()) {
       return std::unexpected(std::move(bound.error()));
     }
-    BoundResultColumn output{
-        .expression = *bound,
-        .affinity = Properties(*bound).affinity,
-    };
-    PopulateImplicitResultMetadata(*bound, expression.span, output);
+    std::optional<std::string> explicit_alias;
     if (result.alias.has_value()) {
       BindExpected<std::string> alias = Dequote(*result.alias);
       if (!alias.has_value()) {
         return std::unexpected(std::move(alias.error()));
       }
-      output.name = std::move(*alias);
+      explicit_alias = std::move(*alias);
+    }
+    BoundResultColumn& output = impl_->result_columns.emplace_back(*bound);
+    output.affinity = Properties(*bound).affinity;
+    PopulateImplicitResultMetadata(*bound, expression.span, output,
+                                   explicit_alias.has_value()
+                                       ? std::optional<std::string_view>{std::string_view{}}
+                                       : std::nullopt);
+    if (explicit_alias.has_value()) {
+      output.name = std::move(*explicit_alias);
     }
 
-    impl_->result_columns.push_back(std::move(output));
     impl_->result_definitions.push_back(ResultDefinition{
         .syntax = result.expression,
         .has_subqueries = impl_->nested_queries.size() != first_query,
@@ -1925,22 +1929,27 @@ void StatementBinder::PopulateImplicitResultMetadata(
              &impl_->expressions[expression.value()].payload)) {
     expression = alias->target;
   }
-  result.declared_type = ExpressionDeclaredType(expression);
   const BoundExpression& bound = impl_->expressions[expression.value()];
   if (const auto* column = std::get_if<BoundColumnExpression>(&bound.payload); column != nullptr) {
     const BoundSourceColumn& source = impl_->source_columns[column->column.value()];
-    result.name = std::string{synthetic_name.value_or(source.name)};
+    if (source.declared_type.has_value()) {
+      result.declared_type.emplace(*source.declared_type);
+    } else {
+      result.declared_type.reset();
+    }
+    result.name.assign(synthetic_name.value_or(source.name));
     if (source.origin_database.has_value()) {
-      result.database_name = std::string{*source.origin_database};
+      result.database_name.emplace(*source.origin_database);
     }
     if (source.origin_table.has_value()) {
-      result.table_name = std::string{*source.origin_table};
+      result.table_name.emplace(*source.origin_table);
     }
     if (source.origin_column.has_value()) {
-      result.origin_name = std::string{*source.origin_column};
+      result.origin_name.emplace(*source.origin_column);
     }
     return;
   }
+  result.declared_type = ExpressionDeclaredType(expression);
   if (const auto* rowid = std::get_if<BoundRowIdExpression>(&bound.payload); rowid != nullptr) {
     const auto owner = std::ranges::find(source_scope_.states, rowid->source, &SourceState::id);
     if (owner != source_scope_.states.end()) {

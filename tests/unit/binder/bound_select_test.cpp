@@ -5352,10 +5352,15 @@ TEST(Binder, MaterializesPinnedLiteralBoundariesAndDqsFallback) {
                   BindOptions{.enable_double_quoted_strings = false});
   ExpectBindError("SELECT 0x10000000000000000", catalog, BindErrorCode::InvalidLiteral,
                   "hex literal too big: 0x10000000000000000");
-  const BoundSelect current_date = BindOrThrow("SELECT CURRENT_DATE", catalog);
-  ASSERT_EQ(1U, current_date.result_columns().size());
-  EXPECT_EQ(BoundExpressionKind::CurrentTime,
-            BoundExpressionKindOf(ResultExpression(current_date, 0)));
+  const BoundSelect current_date =
+      BindOrThrow("SELECT CURRENT_DATE, CURRENT_TIME, CURRENT_TIMESTAMP, 1", catalog);
+  ASSERT_EQ(4U, current_date.result_columns().size());
+  for (std::size_t idx = 0U; idx < 3U; ++idx) {
+    EXPECT_EQ(BoundExpressionKind::CurrentTime,
+              BoundExpressionKindOf(ResultExpression(current_date, idx)));
+    EXPECT_TRUE(ResultExpression(current_date, idx).properties.has_function_flag);
+  }
+  EXPECT_FALSE(ResultExpression(current_date, 3U).properties.has_function_flag);
 }
 
 TEST(Binder, ResolvesRowidBooleanAndAliasQualificationRules) {

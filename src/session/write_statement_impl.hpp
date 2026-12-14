@@ -82,7 +82,7 @@ struct WriteStatement::Impl final {
   std::shared_ptr<WriteSession::State> state;
   std::string sql;
   std::vector<std::optional<std::string>> parameter_names;
-  std::unique_ptr<StatementExecution> execution;
+  session_detail::PreparedStatementExecutionHandle execution;
   std::unique_ptr<session_detail::ColdCommandState> cold;
   std::optional<TransactionStatement> active_statement;
   std::optional<TransactionCoordinator::FastStatementToken> active_fast_statement;
