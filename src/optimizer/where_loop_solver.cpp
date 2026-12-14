@@ -654,13 +654,11 @@ std::expected<NonjoinedCoreAccessAnalysis, OptimizerError> AnalyzeNonjoinedCoreA
   };
   analysis.predicates = AnalyzeReadPredicate(bound_select, analysis.source, core.where);
   if (analysis.source.single_row) {
-    analysis.access_candidates.push_back(ReadAccessCandidate{
-        .published =
-            AccessPathCandidate{
-                .kind = PhysicalAccessKind::SingleRow,
-                .cost = AccessPathCost{},
-            },
-    });
+    ReadAccessCandidate& entry = analysis.access_candidates.emplace_back();
+    entry.published = AccessPathCandidate{
+        .kind = PhysicalAccessKind::SingleRow,
+        .cost = AccessPathCost{},
+    };
     analysis.output_log_est =
         RequestsInputDistinct(
             bound_select, core,
