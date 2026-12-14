@@ -6712,5 +6712,193 @@ TEST(BytecodeProgramTest, VerifiesPackedCapabilitiesAcrossWordBoundariesAndLarge
   EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, VerifyError(bad_mut));
 }
 
+TEST(BytecodeProgramTest, FastVerifierMatchesCanonicalAcrossInstructionTiersAndBoundaries) {
+  const auto make_linear = [](std::size_t load_count, std::uint32_t reg_count) {
+    ProgramInput input;
+    input.register_count = reg_count;
+    input.constants.push_back(SqlValue::Integer(1));
+    input.instructions.reserve(load_count + 1U);
+    for (std::size_t i = 0U; i < load_count; ++i) {
+      input.instructions.emplace_back(LoadConstantInstruction{
+          .constant = Constant(0),
+          .output = Reg(static_cast<std::uint32_t>(i % reg_count)),
+      });
+    }
+    input.instructions.emplace_back(HaltInstruction{});
+    return input;
+  };
+
+  // Exercises <= 64 tier (10, 64), 65..256 tier (72, 256), > 256 fallback (257),
+  // and 64-register boundary + 65-register fallback.
+  for (const auto& [loads, regs] : std::array<std::pair<std::size_t, std::uint32_t>, 6>{{
+           {9U, 8U},
+           {63U, 64U},
+           {71U, 64U},
+           {255U, 64U},
+           {256U, 64U},
+           {65U, 65U},
+       }}) {
+    SCOPED_TRACE(loads);
+    const ProgramInput copy_src = make_linear(loads, regs);
+    const auto canonical = BytecodeProgram::Create(copy_src);
+    ASSERT_TRUE(canonical.has_value());
+
+    ProgramInput move_src = make_linear(loads, regs);
+    const auto fast = BytecodeProgram::Create(std::move(move_src));
+    ASSERT_TRUE(fast.has_value());
+    EXPECT_EQ(canonical->verification_metrics(), fast->verification_metrics());
+
+    const auto verified = VerifyProgram(copy_src);
+    ASSERT_TRUE(verified.has_value());
+    EXPECT_EQ(canonical->verification_metrics().analysis_words, verified->analysis_words);
+    EXPECT_EQ(canonical->verification_metrics().processed_edge_words,
+              verified->processed_edge_words);
+    EXPECT_EQ(canonical->verification_metrics().reachable_instruction_count,
+              verified->reachable_instruction_count);
+
+    ProgramLimits tight{};
+    tight.maximum_analysis_edge_words = verified->processed_edge_words - 1U;
+    const auto tight_err = VerifyProgram(copy_src, tight);
+    ASSERT_FALSE(tight_err.has_value());
+    EXPECT_EQ(ProgramErrorCode::AnalysisWorkLimitExceeded, tight_err.error().code);
+  }
+
+  // Full 64-register boundary with RegRangeMask(0, 64) via ResultRow.
+  {
+    const auto make_full64 = [&]() {
+      ProgramInput full64 = make_linear(64U, 64U);
+      full64.instructions.pop_back();
+      full64.result_columns.reserve(64U);
+      for (std::uint32_t i = 0U; i < 64U; ++i) {
+        full64.result_columns.push_back(IntegerResultColumn("c"));
+      }
+      full64.instructions.emplace_back(ResultRowInstruction{.first = Reg(0), .count = 64U});
+      full64.instructions.emplace_back(HaltInstruction{});
+      full64.instructions.shrink_to_fit();
+      return full64;
+    };
+    const ProgramInput copy_full64 = make_full64();
+    const auto canonical = BytecodeProgram::Create(copy_full64);
+    ASSERT_TRUE(canonical.has_value());
+    ProgramInput move_full64 = make_full64();
+    const auto fast = BytecodeProgram::Create(std::move(move_full64));
+    ASSERT_TRUE(fast.has_value());
+    EXPECT_EQ(canonical->verification_metrics(), fast->verification_metrics());
+  }
+
+  // EncodeRecord overlapping output must be rejected identically on the fast path.
+  {
+    ProgramInput overlap{};
+    overlap.register_count = 4U;
+    overlap.constants.push_back(SqlValue::Integer(1));
+    overlap.instructions = {
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(1)},
+        EncodeRecordInstruction{.first_value = Reg(0), .value_count = 2U, .output = Reg(1)},
+        HaltInstruction{},
+    };
+    EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, VerifyError(overlap));
+    const auto move_rejected = BytecodeProgram::Create(std::move(overlap));
+    ASSERT_FALSE(move_rejected.has_value());
+    EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, move_rejected.error().code);
+  }
+
+  // Move overlapping ranges must be rejected identically on the fast path.
+  {
+    ProgramInput move_overlap{};
+    move_overlap.register_count = 4U;
+    move_overlap.constants.push_back(SqlValue::Integer(1));
+    move_overlap.instructions = {
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(1)},
+        MoveInstruction{.first_input = Reg(0), .first_output = Reg(1), .count = 2U},
+        HaltInstruction{},
+    };
+    EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, VerifyError(move_overlap));
+  }
+}
+
+TEST(BytecodeProgramTest, BuilderEmplaceIntoAndBuildSharedMatchesBuild) {
+  const auto populate = [](ProgramBuilder& builder) {
+    const auto c0 = builder.AddConstant(SqlValue::Integer(42));
+    ASSERT_TRUE(c0.has_value());
+    const auto sym = builder.AddSymbol("BINARY");
+    ASSERT_TRUE(sym.has_value());
+    ASSERT_TRUE(
+        builder.Append(LoadConstantInstruction{.constant = *c0, .output = Reg(0)}).has_value());
+    ASSERT_TRUE(builder.Append(ResultRowInstruction{.first = Reg(0), .count = 1U}).has_value());
+    ASSERT_TRUE(builder.Append(HaltInstruction{}).has_value());
+  };
+
+  std::optional<ProgramBuilder> b1;
+  ASSERT_TRUE(
+      ProgramBuilder::EmplaceInto(b1, SchemaVersionRequirement{.schema_cookie = 5, .generation = 2},
+                                  ProgramResourceCounts{.registers = 2U})
+          .has_value());
+  ASSERT_TRUE(b1.has_value());
+  populate(*b1);
+  const auto built_val = std::move(*b1).Build({IntegerResultColumn("v")});
+  ASSERT_TRUE(built_val.has_value());
+
+  std::optional<ProgramBuilder> b2;
+  ASSERT_TRUE(
+      ProgramBuilder::EmplaceInto(b2, SchemaVersionRequirement{.schema_cookie = 5, .generation = 2},
+                                  ProgramResourceCounts{.registers = 2U})
+          .has_value());
+  ASSERT_TRUE(b2.has_value());
+  populate(*b2);
+  const auto built_shared = std::move(*b2).BuildShared({IntegerResultColumn("v")});
+  ASSERT_TRUE(built_shared.has_value());
+  ASSERT_NE(nullptr, *built_shared);
+
+  EXPECT_EQ(built_val->instructions().size(), (*built_shared)->instructions().size());
+  EXPECT_EQ(built_val->verification_metrics(), (*built_shared)->verification_metrics());
+  EXPECT_EQ(built_val->schema_version(), (*built_shared)->schema_version());
+  EXPECT_EQ(built_val->constant(Constant(0)).integer_value(),
+            (*built_shared)->constant(Constant(0)).integer_value());
+
+  // EmplaceInto error path leaves target empty.
+  std::optional<ProgramBuilder> invalid_builder;
+  const auto failed = ProgramBuilder::EmplaceInto(invalid_builder, SchemaVersionRequirement{},
+                                                  ProgramResourceCounts{.registers = 10U},
+                                                  ProgramLimits{.maximum_registers = 4U});
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(ProgramErrorCode::RegisterLimitExceeded, failed.error().code);
+  EXPECT_FALSE(invalid_builder.has_value());
+
+  // Builders from Create() and EmplaceInto() share a single owner sequence (ForeignLabel check).
+  auto created = ProgramBuilder::Create(SchemaVersionRequirement{}, ProgramResourceCounts{1U});
+  ASSERT_TRUE(created.has_value());
+  std::optional<ProgramBuilder> emplaced;
+  ASSERT_TRUE(
+      ProgramBuilder::EmplaceInto(emplaced, SchemaVersionRequirement{}, ProgramResourceCounts{1U})
+          .has_value());
+  const auto foreign_label = created->CreateLabel();
+  ASSERT_TRUE(foreign_label.has_value());
+  const auto bound_foreign = emplaced->BindLabel(*foreign_label);
+  ASSERT_FALSE(bound_foreign.has_value());
+  EXPECT_EQ(ProgramErrorCode::ForeignLabel, bound_foreign.error().code);
+
+  // SqlValue::Pointer constants must be accounted for identically in move Create().
+  int dummy_target = 0;
+  const auto make_pointer_prog = [&]() {
+    ProgramInput input{};
+    input.register_count = 1U;
+    input.constants.push_back(SqlValue::Pointer(&dummy_target, "test_ptr", nullptr));
+    input.instructions = {
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+        HaltInstruction{},
+    };
+    return input;
+  };
+  const ProgramInput copy_ptr = make_pointer_prog();
+  const auto canonical_ptr = BytecodeProgram::Create(copy_ptr);
+  ASSERT_TRUE(canonical_ptr.has_value());
+  ProgramInput move_ptr = make_pointer_prog();
+  const auto fast_ptr = BytecodeProgram::Create(std::move(move_ptr));
+  ASSERT_TRUE(fast_ptr.has_value());
+  EXPECT_EQ(canonical_ptr->verification_metrics(), fast_ptr->verification_metrics());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

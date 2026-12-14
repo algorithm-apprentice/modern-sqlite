@@ -195,6 +195,10 @@ struct Token {
 class Lexer final {
  public:
   explicit constexpr Lexer(Utf8View source) noexcept : source_(source) {}
+  constexpr Lexer(Utf8View source, ByteOffset start_offset) noexcept
+      : source_(source),
+        position_(start_offset.value() <= source.size_bytes() ? start_offset
+                                                              : ByteOffset{source.size_bytes()}) {}
 
   [[nodiscard]] Token Next() noexcept;
   [[nodiscard]] Token NextSignificant() noexcept;

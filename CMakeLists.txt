@@ -217,6 +217,7 @@ set(
     src/bytecode/program_analysis.cpp
     src/bytecode/program_dataflow.cpp
     src/bytecode/program_descriptors.cpp
+    src/bytecode/program_fast_verify.cpp
     src/bytecode/program_validation.cpp
 )
 set(
@@ -1553,6 +1554,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/bytecode/program_analysis.cpp"
   "${PROJECT_SOURCE_DIR}/src/bytecode/program_dataflow.cpp"
   "${PROJECT_SOURCE_DIR}/src/bytecode/program_descriptors.cpp"
+  "${PROJECT_SOURCE_DIR}/src/bytecode/program_fast_verify.cpp"
   "${PROJECT_SOURCE_DIR}/src/bytecode/program_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/bytecode/program_validation.cpp"
   "${PROJECT_SOURCE_DIR}/src/catalog/catalog.cpp"

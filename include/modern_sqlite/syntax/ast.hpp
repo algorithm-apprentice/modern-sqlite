@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -1208,11 +1209,17 @@ class SyntaxTree final {
   [[nodiscard]] std::span<const Expression> expressions() const noexcept {
     return std::span<const Expression>{expressions_};
   }
-  [[nodiscard]] const Expression& expression(ExpressionId id) const noexcept;
+  [[nodiscard]] const Expression& expression(ExpressionId id) const noexcept {
+    assert(id.value < expressions_.size());
+    return expressions_[id.value];
+  }
   [[nodiscard]] std::span<const SelectStatement> select_queries() const noexcept {
     return select_queries_;
   }
-  [[nodiscard]] const SelectStatement& select_query(SelectQueryId id) const noexcept;
+  [[nodiscard]] const SelectStatement& select_query(SelectQueryId id) const noexcept {
+    assert(id.value < select_queries_.size());
+    return select_queries_[id.value];
+  }
 
  private:
   friend class syntax_detail::Parser;

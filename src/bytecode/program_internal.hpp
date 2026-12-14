@@ -136,10 +136,22 @@ template <typename T>
 }
 
 [[nodiscard]] inline bool IsValidText(std::string_view text, bool allow_empty) noexcept {
-  if ((!allow_empty && text.empty()) || text.find('\0') != std::string_view::npos) {
+  const std::size_t n = text.size();
+  if (!allow_empty && n == 0U) {
     return false;
   }
-  return ValidateUtf8(Utf8View{text}).has_value();
+  const char* const p = text.data();
+  for (std::size_t i = 0U; i < n; ++i) {
+    const auto c = static_cast<unsigned char>(p[i]);
+    if (c == 0U) {
+      return false;
+    }
+    if (c >= 0x80U) [[unlikely]] {
+      return text.find('\0', i) == std::string_view::npos &&
+             ValidateUtf8(Utf8View{text}).has_value();
+    }
+  }
+  return true;
 }
 
 enum class OwnedByteMeasure : std::uint8_t {
@@ -729,6 +741,8 @@ void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept;
     const ProgramInput& input, const ProgramLimits& limits, std::size_t owned_bytes,
     std::span<const std::uint64_t> precomputed_merge_targets = {},
     std::optional<bool> precomputed_has_rowid_list = std::nullopt);
+[[nodiscard]] std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(
+    const ProgramInput& input, const ProgramLimits& limits, std::size_t owned_bytes);
 
 class ProgramAnalyzer final {
  public:

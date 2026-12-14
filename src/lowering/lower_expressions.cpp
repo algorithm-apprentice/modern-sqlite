@@ -1408,8 +1408,53 @@ PlanLowerer::EmissionStepResult PlanLowerer::FinishQueryLogicalEmission(Emission
 }
 
 LoweringResult<void> PlanLowerer::EmitExpression(BoundExpressionId id, RegisterId destination) {
-  const ExpressionEmitter emit = SelectExpressionEmitter(id);
-  return (this->*emit)(id, destination);
+  if (id.value() >= expressions_.size()) [[unlikely]] {
+    return EmitInvalidExpression(id, destination);
+  }
+  if (grouped_aggregate_query_ &&
+      read_registers_->aggregate_expression_source ==
+          lowering_internal::AggregateExpressionSource::Representative &&
+      id.value() < grouped_key_expression_registers_.size() &&
+      grouped_key_expression_registers_[id.value()].has_value()) {
+    return EmitRepresentativeExpression(id, destination);
+  }
+  if (id.value() < covering_index_expressions_.size() &&
+      covering_index_expressions_[id.value()].has_value() &&
+      (!(grouped_aggregate_query_ || global_representative_query_) ||
+       read_registers_->aggregate_expression_source ==
+           lowering_internal::AggregateExpressionSource::AccessRow)) {
+    return EmitCoveringIndexExpression(id, destination);
+  }
+  const BoundExpression& expression = Expression(id);
+  const auto& payload = expression.payload;
+  if (const auto* col = std::get_if<BoundColumnExpression>(&payload); col != nullptr) {
+    return EmitColumnValue(*col, destination);
+  }
+  if (const auto* lit = std::get_if<BoundLiteralExpression>(&payload); lit != nullptr) {
+    return EmitExpressionPayload<BoundLiteralExpression>(id, destination);
+  }
+  if (const auto* tok = std::get_if<BoundLiteralTokenExpression>(&payload); tok != nullptr) {
+    return EmitExpressionPayload<BoundLiteralTokenExpression>(id, destination);
+  }
+  if (const auto* param = std::get_if<BoundParameterExpression>(&payload); param != nullptr) {
+    return EmitExpressionPayload<BoundParameterExpression>(id, destination);
+  }
+  if (const auto* rid = std::get_if<BoundRowIdExpression>(&payload); rid != nullptr) {
+    return EmitRowIdValue(*rid, destination);
+  }
+  if (const auto* agg = std::get_if<BoundAggregateCallExpression>(&payload); agg != nullptr) {
+    return EmitAggregateResult(*agg, destination);
+  }
+  if (const auto* sub = std::get_if<BoundSubqueryExpression>(&payload); sub != nullptr) {
+    return EmitSubqueryValue(sub->query, destination);
+  }
+  if (std::holds_alternative<BoundCurrentTimeExpression>(payload)) {
+    return EmitExpressionPayload<BoundCurrentTimeExpression>(id, destination);
+  }
+  if (payload.valueless_by_exception()) [[unlikely]] {
+    return EmitUnsupportedExpression(id, destination);
+  }
+  return EmitExpressionLoop(id, destination);
 }
 
 LoweringResult<RegisterId> PlanLowerer::EmitExpressionAtHome(BoundExpressionId id) {
@@ -1445,30 +1490,33 @@ PlanLowerer::ExpressionEmitter PlanLowerer::SelectExpressionEmitter(BoundExpress
   if (expression.payload.valueless_by_exception()) {
     return &PlanLowerer::EmitUnsupportedExpression;
   }
-  if (const auto* binary = std::get_if<BoundBinaryExpression>(&expression.payload);
-      binary != nullptr &&
-      (binary->operation == BoundBinaryOperation::LogicalAnd ||
-       binary->operation == BoundBinaryOperation::LogicalOr) &&
-      (ExpressionHasSubqueryFlag(binary->left) || ExpressionHasSubqueryFlag(binary->right))) {
-    return &PlanLowerer::EmitExpressionLoop;
+  if (const auto* col = std::get_if<BoundColumnExpression>(&expression.payload); col != nullptr) {
+    return &PlanLowerer::EmitExpressionPayload<BoundColumnExpression>;
   }
-  return std::visit(
-      [](const auto& payload) -> ExpressionEmitter {
-        using Payload = std::decay_t<decltype(payload)>;
-        if constexpr (std::is_same_v<Payload, BoundLiteralExpression> ||
-                      std::is_same_v<Payload, BoundLiteralTokenExpression> ||
-                      std::is_same_v<Payload, BoundParameterExpression> ||
-                      std::is_same_v<Payload, BoundCurrentTimeExpression> ||
-                      std::is_same_v<Payload, BoundColumnExpression> ||
-                      std::is_same_v<Payload, BoundRowIdExpression> ||
-                      std::is_same_v<Payload, BoundAggregateCallExpression> ||
-                      std::is_same_v<Payload, BoundSubqueryExpression>) {
-          return &PlanLowerer::EmitExpressionPayload<Payload>;
-        } else {
-          return &PlanLowerer::EmitExpressionLoop;
-        }
-      },
-      expression.payload);
+  if (const auto* lit = std::get_if<BoundLiteralExpression>(&expression.payload); lit != nullptr) {
+    return &PlanLowerer::EmitExpressionPayload<BoundLiteralExpression>;
+  }
+  if (const auto* tok = std::get_if<BoundLiteralTokenExpression>(&expression.payload);
+      tok != nullptr) {
+    return &PlanLowerer::EmitExpressionPayload<BoundLiteralTokenExpression>;
+  }
+  if (const auto* param = std::get_if<BoundParameterExpression>(&expression.payload);
+      param != nullptr) {
+    return &PlanLowerer::EmitExpressionPayload<BoundParameterExpression>;
+  }
+  if (std::holds_alternative<BoundRowIdExpression>(expression.payload)) {
+    return &PlanLowerer::EmitExpressionPayload<BoundRowIdExpression>;
+  }
+  if (std::holds_alternative<BoundAggregateCallExpression>(expression.payload)) {
+    return &PlanLowerer::EmitExpressionPayload<BoundAggregateCallExpression>;
+  }
+  if (std::holds_alternative<BoundSubqueryExpression>(expression.payload)) {
+    return &PlanLowerer::EmitExpressionPayload<BoundSubqueryExpression>;
+  }
+  if (std::holds_alternative<BoundCurrentTimeExpression>(expression.payload)) {
+    return &PlanLowerer::EmitExpressionPayload<BoundCurrentTimeExpression>;
+  }
+  return &PlanLowerer::EmitExpressionLoop;
 }
 
 LoweringResult<void> PlanLowerer::EmitInvalidExpression(BoundExpressionId, RegisterId) {

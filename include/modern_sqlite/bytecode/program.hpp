@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <exception>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -1862,9 +1863,25 @@ class BytecodeProgram final {
  private:
   friend class ProgramBuilder;
 
+  struct ConstructTag final {
+    explicit ConstructTag() = default;
+  };
+
   [[nodiscard]] static ProgramResult<BytecodeProgram> CreateFromBuilder(
       ProgramInput&& input, ProgramLimits limits, bool reserved_instruction_capacity);
+  [[nodiscard]] static ProgramResult<std::shared_ptr<BytecodeProgram>> CreateSharedFromBuilder(
+      ProgramInput&& input, ProgramLimits limits, bool reserved_instruction_capacity);
 
+ public:
+  BytecodeProgram(ConstructTag, ProgramInput input, ProgramVerificationMetrics metrics,
+                  std::vector<std::optional<CursorId>> relation_borrowers,
+                  std::vector<std::optional<std::uint32_t>> coroutine_ownership) noexcept
+      : input_(std::move(input)),
+        metrics_(metrics),
+        relation_borrowers_(std::move(relation_borrowers)),
+        coroutine_ownership_(std::move(coroutine_ownership)) {}
+
+ private:
   BytecodeProgram(ProgramInput input, ProgramVerificationMetrics metrics,
                   std::vector<std::optional<CursorId>> relation_borrowers,
                   std::vector<std::optional<std::uint32_t>> coroutine_ownership) noexcept
@@ -1916,6 +1933,10 @@ class ProgramBuilder final {
   [[nodiscard]] static ProgramResult<ProgramBuilder> Create(SchemaVersionRequirement schema_version,
                                                             ProgramResourceCounts resources,
                                                             ProgramLimits limits = {});
+  [[nodiscard]] static ProgramResult<void> EmplaceInto(std::optional<ProgramBuilder>& target,
+                                                       SchemaVersionRequirement schema_version,
+                                                       ProgramResourceCounts resources,
+                                                       ProgramLimits limits = {});
 
   [[nodiscard]] ProgramResult<RegisterId> AllocateRegisters(std::size_t count);
   [[nodiscard]] ProgramResult<OnceId> AddOnceSite();
@@ -2077,10 +2098,24 @@ class ProgramBuilder final {
                                                              JumpCondition condition, Label target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitOnce(OnceId site, Label already_seen_target);
 
+ private:
+  struct ConstructTag final {
+    explicit ConstructTag() = default;
+  };
+
+ public:
+  ProgramBuilder(ConstructTag, std::uint64_t owner, SchemaVersionRequirement schema_version,
+                 ProgramResourceCounts resources, ProgramLimits limits) noexcept
+      : ProgramBuilder(owner, schema_version, resources, limits) {}
+
   [[nodiscard]] ProgramResult<BytecodeProgram> Build(
+      std::vector<ResultColumnMetadata> result_columns) &&;
+  [[nodiscard]] ProgramResult<std::shared_ptr<BytecodeProgram>> BuildShared(
       std::vector<ResultColumnMetadata> result_columns) &&;
 
  private:
+  [[nodiscard]] ProgramResult<void> PrepareForBuild(
+      std::vector<ResultColumnMetadata> result_columns);
   struct PendingSubroutine {
     Label entry;
     Label last;

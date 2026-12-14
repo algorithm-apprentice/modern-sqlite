@@ -258,9 +258,9 @@ template <typename State>
 }
 
 template <typename State>
-[[nodiscard]] auto CompilePreparedStatement(State& state, SyntaxTree tree, Utf8View retained_sql)
-    -> decltype(state.Compile(std::move(tree), nullptr)) {
-  using CompilationResult = decltype(state.Compile(std::move(tree), nullptr));
+[[nodiscard]] auto CompilePreparedStatement(State& state, SyntaxTree& tree, Utf8View retained_sql)
+    -> decltype(state.Compile(tree, nullptr)) {
+  using CompilationResult = decltype(state.Compile(tree, nullptr));
   constexpr std::size_t kMaximumSchemaRetries = 1U;
   const auto finish_prepare_reads = [&]() -> Status {
     Status main_done = state.prepare_read.Finish(*state.pager);
@@ -284,7 +284,7 @@ template <typename State>
                  : CompilationResult{std::unexpected(std::move(initialized.error()))};
     }
     bool schema_check = false;
-    auto compiled = state.Compile(std::move(tree), &schema_check);
+    auto compiled = state.Compile(tree, &schema_check);
     auto ended = finish_prepare_reads();
     if (!ended.has_value()) {
       return !compiled.has_value()

@@ -30,6 +30,7 @@ using bytecode_detail::OwnedByteMeasure;
 using bytecode_detail::OwnedBytesSummary;
 using bytecode_detail::ProgramAnalysis;
 using bytecode_detail::ReserveBuilderAppend;
+using bytecode_detail::TryVerifyAndAnalyzeSingleScopeFast;
 
 [[nodiscard]] std::size_t CursorOwnedBytes(const ReadCursorDescriptor& cursor) noexcept {
   std::size_t result = sizeof(ReadCursorDescriptor);
@@ -490,6 +491,10 @@ namespace {
   if (auto checked = CheckDescriptors(input); !checked) {
     return std::unexpected(checked.error());
   }
+  if (auto fast = TryVerifyAndAnalyzeSingleScopeFast(input, limits, *owned_bytes);
+      fast.has_value()) {
+    return std::move(*fast);
+  }
   static constexpr std::size_t kInlineMergeTargetWords = 16U;
   std::array<std::uint64_t, kInlineMergeTargetWords> merge_targets_buf{};
   const std::size_t target_words =
@@ -580,6 +585,14 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   if (auto checked = CheckDescriptors(input); !checked) {
     return std::unexpected(checked.error());
   }
+  if (owned.retained_ok) {
+    if (auto fast = TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained);
+        fast.has_value()) {
+      NormalizeRequiresDatabaseSnapshot(input);
+      return BytecodeProgram(std::move(input), fast->metrics, std::move(fast->relation_borrowers),
+                             std::move(fast->coroutine_ownership));
+    }
+  }
   static constexpr std::size_t kInlineMergeTargetWords = 16U;
   std::array<std::uint64_t, kInlineMergeTargetWords> merge_targets_buf{};
   const std::size_t target_words =
@@ -607,8 +620,10 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
                          std::move(verified->coroutine_ownership));
 }
 
-ProgramResult<BytecodeProgram> BytecodeProgram::CreateFromBuilder(
-    ProgramInput&& input, ProgramLimits limits, bool reserved_instruction_capacity) {
+namespace {
+
+[[nodiscard]] ProgramResult<ProgramAnalysis> VerifyBuilderInput(ProgramInput& input,
+                                                                ProgramLimits limits) {
   if (auto checked = CheckCounts(input, limits); !checked) {
     return std::unexpected(checked.error());
   }
@@ -631,7 +646,6 @@ ProgramResult<BytecodeProgram> BytecodeProgram::CreateFromBuilder(
     shrink_vec(input.cursors);
     shrink_vec(input.write_cursors);
   }
-  (void)reserved_instruction_capacity;
   OwnedBytesSummary owned = ComputeOwnedBytesSummary(input, limits);
   if (!owned.logical_ok) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
@@ -651,6 +665,13 @@ ProgramResult<BytecodeProgram> BytecodeProgram::CreateFromBuilder(
   if (auto checked = CheckDescriptors(input); !checked) {
     return std::unexpected(checked.error());
   }
+  if (owned.retained_ok) {
+    if (auto fast = TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained);
+        fast.has_value()) {
+      NormalizeRequiresDatabaseSnapshot(input);
+      return std::move(*fast);
+    }
+  }
   static constexpr std::size_t kInlineMergeTargetWords = 16U;
   std::array<std::uint64_t, kInlineMergeTargetWords> merge_targets_buf{};
   const std::size_t target_words =
@@ -669,13 +690,33 @@ ProgramResult<BytecodeProgram> BytecodeProgram::CreateFromBuilder(
   }
 
   NormalizeRequiresDatabaseSnapshot(input);
-  auto verified = AnalyzeProgram(input, limits, owned.retained, merge_targets, has_rowid_list);
+  return AnalyzeProgram(input, limits, owned.retained, merge_targets, has_rowid_list);
+}
+
+}  // namespace
+
+ProgramResult<BytecodeProgram> BytecodeProgram::CreateFromBuilder(
+    ProgramInput&& input, ProgramLimits limits, bool reserved_instruction_capacity) {
+  (void)reserved_instruction_capacity;
+  auto verified = VerifyBuilderInput(input, limits);
   if (!verified) {
     return std::unexpected(verified.error());
   }
   return BytecodeProgram(std::move(input), verified->metrics,
                          std::move(verified->relation_borrowers),
                          std::move(verified->coroutine_ownership));
+}
+
+ProgramResult<std::shared_ptr<BytecodeProgram>> BytecodeProgram::CreateSharedFromBuilder(
+    ProgramInput&& input, ProgramLimits limits, bool reserved_instruction_capacity) {
+  (void)reserved_instruction_capacity;
+  auto verified = VerifyBuilderInput(input, limits);
+  if (!verified) {
+    return std::unexpected(verified.error());
+  }
+  return std::make_shared<BytecodeProgram>(ConstructTag{}, std::move(input), verified->metrics,
+                                           std::move(verified->relation_borrowers),
+                                           std::move(verified->coroutine_ownership));
 }
 
 bool BytecodeProgram::writes_database(std::uint16_t database_index) const noexcept {
@@ -979,6 +1020,15 @@ void ProgramBuilder::PushLabelPatch(LabelPatch patch) {
   label_patch_count_ = label_patches_.size();
 }
 
+namespace {
+
+[[nodiscard]] std::uint64_t AllocateBuilderOwner() noexcept {
+  static std::atomic<std::uint64_t> next_owner{1};
+  return next_owner.fetch_add(1, std::memory_order_relaxed);
+}
+
+}  // namespace
+
 ProgramResult<ProgramBuilder> ProgramBuilder::Create(SchemaVersionRequirement schema_version,
                                                      ProgramResourceCounts resources,
                                                      ProgramLimits limits) {
@@ -988,12 +1038,29 @@ ProgramResult<ProgramBuilder> ProgramBuilder::Create(SchemaVersionRequirement sc
   if (static_cast<std::size_t>(resources.parameters) > limits.maximum_parameters) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::ParameterLimitExceeded));
   }
-  static std::atomic<std::uint64_t> next_owner{1};
-  const std::uint64_t owner = next_owner.fetch_add(1, std::memory_order_relaxed);
+  const std::uint64_t owner = AllocateBuilderOwner();
   if (owner == 0) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidLabel));
   }
   return ProgramBuilder(owner, schema_version, resources, limits);
+}
+
+ProgramResult<void> ProgramBuilder::EmplaceInto(std::optional<ProgramBuilder>& target,
+                                                SchemaVersionRequirement schema_version,
+                                                ProgramResourceCounts resources,
+                                                ProgramLimits limits) {
+  if (static_cast<std::size_t>(resources.registers) > limits.maximum_registers) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::RegisterLimitExceeded));
+  }
+  if (static_cast<std::size_t>(resources.parameters) > limits.maximum_parameters) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::ParameterLimitExceeded));
+  }
+  const std::uint64_t owner = AllocateBuilderOwner();
+  if (owner == 0) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidLabel));
+  }
+  target.emplace(ConstructTag{}, owner, schema_version, resources, limits);
+  return {};
 }
 
 ProgramResult<RegisterId> ProgramBuilder::AllocateRegisters(std::size_t count) {
@@ -2103,8 +2170,8 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitOnce(OnceId site, Label al
                        already_seen_target);
 }
 
-ProgramResult<BytecodeProgram> ProgramBuilder::Build(
-    std::vector<ResultColumnMetadata> result_columns) && {
+ProgramResult<void> ProgramBuilder::PrepareForBuild(
+    std::vector<ResultColumnMetadata> result_columns) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
@@ -2310,8 +2377,25 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
   }
 
   input_.result_columns = std::move(result_columns);
+  return {};
+}
+
+ProgramResult<BytecodeProgram> ProgramBuilder::Build(
+    std::vector<ResultColumnMetadata> result_columns) && {
+  if (auto ready = PrepareForBuild(std::move(result_columns)); !ready) {
+    return std::unexpected(ready.error());
+  }
   return BytecodeProgram::CreateFromBuilder(std::move(input_), limits_,
                                             reserved_instruction_capacity_);
+}
+
+ProgramResult<std::shared_ptr<BytecodeProgram>> ProgramBuilder::BuildShared(
+    std::vector<ResultColumnMetadata> result_columns) && {
+  if (auto ready = PrepareForBuild(std::move(result_columns)); !ready) {
+    return std::unexpected(ready.error());
+  }
+  return BytecodeProgram::CreateSharedFromBuilder(std::move(input_), limits_,
+                                                  reserved_instruction_capacity_);
 }
 
 }  // namespace modern_sqlite

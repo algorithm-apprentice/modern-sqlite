@@ -214,5 +214,58 @@ TEST(Lexer, ReturnsStableNamesForEveryUnderlyingValue) {
   EXPECT_EQ("unknown", TokenKindName(static_cast<TokenKind>(255)));
 }
 
+TEST(Lexer, SupportsStartOffsetAndFastPathTokenClasses) {
+  const std::string_view sql =
+      "SELECT * FROM t WHERE a >= 0 AND b <> 123 AND c << 1 < 0x10 AND d >> 1 <= 0.5 + ? + ?1;";
+  Lexer full{Utf8View{sql}};
+  std::vector<Token> full_tokens;
+  while (true) {
+    const Token tok = full.NextSignificant();
+    full_tokens.push_back(tok);
+    if (tok.kind == TokenKind::EndOfInput) {
+      break;
+    }
+  }
+  ASSERT_GT(full_tokens.size(), 4U);
+
+  // Start after the first token and verify every subsequent token and span matches identically.
+  Lexer resumed{Utf8View{sql}, full_tokens[0].span.end()};
+  for (std::size_t i = 1U; i < full_tokens.size(); ++i) {
+    EXPECT_EQ(full_tokens[i], resumed.NextSignificant());
+  }
+
+  // Out-of-range offset clamps safely to EndOfInput.
+  Lexer past_end{Utf8View{sql}, ByteOffset{sql.size() + 100U}};
+  EXPECT_TRUE(past_end.finished());
+  EXPECT_EQ(TokenKind::EndOfInput, past_end.NextSignificant().kind);
+
+  // Mixed-case keywords, non-ASCII leading identifier bytes, and leading-zero number edge cases.
+  Lexer keywords{
+      Utf8View{"sElEcT wItHoUt SELECT_ \xC3\xA9"
+               "col 0_1 0 99"}};
+  EXPECT_EQ(TokenKind::Select, keywords.NextSignificant().kind);
+  EXPECT_EQ(TokenKind::Without, keywords.NextSignificant().kind);
+  EXPECT_EQ(TokenKind::Identifier, keywords.NextSignificant().kind);
+  EXPECT_EQ(TokenKind::Identifier, keywords.NextSignificant().kind);
+  EXPECT_EQ(TokenKind::QuotedNumber, keywords.NextSignificant().kind);
+  EXPECT_EQ(TokenKind::Integer, keywords.NextSignificant().kind);
+  EXPECT_EQ(TokenKind::Integer, keywords.NextSignificant().kind);
+  EXPECT_EQ(TokenKind::EndOfInput, keywords.NextSignificant().kind);
+
+  // Underscore keywords must not match 0x7F (DEL) via ASCII case-masking.
+  EXPECT_TRUE(IsSqliteKeyword("current_date"));
+  EXPECT_TRUE(IsSqliteKeyword("current_time"));
+  EXPECT_TRUE(IsSqliteKeyword("current_timestamp"));
+  EXPECT_FALSE(
+      IsSqliteKeyword("CURRENT\x7F"
+                      "DATE"));
+  EXPECT_FALSE(
+      IsSqliteKeyword("CURRENT\x7F"
+                      "TIME"));
+  EXPECT_FALSE(
+      IsSqliteKeyword("CURRENT\x7F"
+                      "TIMESTAMP"));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

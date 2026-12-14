@@ -185,6 +185,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
               StatementLoweringState& state) noexcept;
 
   [[nodiscard]] LowerPlanResult Run();
+  [[nodiscard]] LowerPlanSharedResult RunReadShared();
 
  private:
   enum class ReadPlanKind : std::uint8_t {
@@ -208,6 +209,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<void> CreateStatementBuilder(CatalogVersion version);
 
+  [[nodiscard]] LoweringResult<std::vector<ResultColumnMetadata>> EmitReadToBuilder();
   [[nodiscard]] LowerPlanResult RunRead();
 
   [[nodiscard]] LoweringResult<void> AddReadDescriptors();

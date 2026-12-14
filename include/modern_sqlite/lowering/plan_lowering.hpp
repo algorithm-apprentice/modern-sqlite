@@ -43,8 +43,11 @@ struct PlanLoweringError {
 [[nodiscard]] std::string_view PlanLoweringErrorCodeName(PlanLoweringErrorCode code) noexcept;
 
 using LowerPlanResult = std::expected<BytecodeProgram, PlanLoweringError>;
+using LowerPlanSharedResult = std::expected<std::shared_ptr<BytecodeProgram>, PlanLoweringError>;
 
 [[nodiscard]] LowerPlanResult LowerPlan(const PhysicalPlan& plan, ProgramLimits limits = {});
+[[nodiscard]] LowerPlanSharedResult LowerPlanShared(const PhysicalPlan& plan,
+                                                    ProgramLimits limits = {});
 [[nodiscard]] LowerPlanResult LowerPlan(const PhysicalMutationPlan& plan,
                                         ProgramLimits limits = {});
 
