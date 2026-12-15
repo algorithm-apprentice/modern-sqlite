@@ -156,6 +156,7 @@ struct BoundSourceColumn {
   std::size_t source_column_begin = 0;
   bool source_nullable = false;
   bool hidden = false;
+  bool is_virtual_column = false;
   // A direct link to the visible USING/NATURAL representative in this core.
   std::optional<BoundSourceColumnId> merged_into{};
   std::optional<BoundExpressionId> joined_value{};
@@ -1097,12 +1098,42 @@ class BindEnvironment final {
 };
 
 class BoundSelect final {
+ private:
+  struct Impl;
+
  public:
+  // Opaque reusable bound-select allocation detached from any SyntaxTree or CatalogSnapshot.
+  class RecycledStorage final {
+   public:
+    RecycledStorage() noexcept;
+    RecycledStorage(const RecycledStorage&) = delete;
+    RecycledStorage& operator=(const RecycledStorage&) = delete;
+    RecycledStorage(RecycledStorage&&) noexcept;
+    RecycledStorage& operator=(RecycledStorage&&) noexcept;
+    ~RecycledStorage();
+
+    [[nodiscard]] bool empty() const noexcept { return impl_ == nullptr; }
+    void Reset() noexcept;
+
+   private:
+    friend class BoundSelect;
+    friend std::expected<BoundSelect, BindError> BindSelectStatementReusing(
+        RecycledStorage& storage, SyntaxTree tree, CatalogSnapshotPtr catalog,
+        BindEnvironment environment, BindOptions options);
+
+    explicit RecycledStorage(std::unique_ptr<Impl> impl) noexcept;
+
+    std::unique_ptr<Impl> impl_{};
+  };
+
   BoundSelect(const BoundSelect&) = delete;
   BoundSelect& operator=(const BoundSelect&) = delete;
   BoundSelect(BoundSelect&&) noexcept;
   BoundSelect& operator=(BoundSelect&&) noexcept;
   ~BoundSelect();
+
+  [[nodiscard]] RecycledStorage ReleaseStorageForReuse(
+      SyntaxTree::RecycledStorage* syntax_storage = nullptr) && noexcept;
 
   [[nodiscard]] bool valid() const noexcept { return impl_ != nullptr; }
   [[nodiscard]] Utf8View source() const noexcept;
@@ -1141,8 +1172,9 @@ class BoundSelect final {
       const BoundSelect& owner, BoundExpressionId left_id, BoundExpressionId right_id);
   friend std::expected<bool, BindError> NativeBoundExpressionMatchesInteger(
       const BoundSelect& owner, BoundExpressionId id, std::int32_t value);
-
-  struct Impl;
+  friend std::expected<BoundSelect, BindError> BindSelectStatementReusing(
+      RecycledStorage& storage, SyntaxTree tree, CatalogSnapshotPtr catalog,
+      BindEnvironment environment, BindOptions options);
 
   explicit BoundSelect(std::unique_ptr<Impl> impl) noexcept;
 
@@ -1246,6 +1278,10 @@ using BindSelectResult = std::expected<BoundSelect, BindError>;
 
 [[nodiscard]] BindSelectResult BindSelectStatement(
     SyntaxTree tree, CatalogSnapshotPtr catalog,
+    BindEnvironment environment = BindEnvironment::Core(), BindOptions options = {});
+
+[[nodiscard]] BindSelectResult BindSelectStatementReusing(
+    BoundSelect::RecycledStorage& storage, SyntaxTree tree, CatalogSnapshotPtr catalog,
     BindEnvironment environment = BindEnvironment::Core(), BindOptions options = {});
 
 }  // namespace modern_sqlite

@@ -79,7 +79,7 @@ BindExpected<void> StatementBinder::BindSource(const SelectCore& select,
         def.kind == BoundSourceKind::RecursiveWorkingTable) {
       total_source_columns += def.subquery_columns.size();
     } else if (def.kind == BoundSourceKind::VirtualTable) {
-      total_source_columns += def.virtual_columns.size();
+      total_source_columns += def.virtual_columns().size();
     } else if (def.table.has_value()) {
       total_source_columns += catalog_->table(*def.table).columns.size();
     } else {
@@ -230,10 +230,10 @@ std::optional<std::size_t> StatementBinder::FindSourceColumn(const TableSourceDe
   }
   if (source.kind == BoundSourceKind::Subquery ||
       source.kind == BoundSourceKind::RecursiveWorkingTable) {
+    const auto visibility = source.subquery_column_visibility();
     for (std::size_t index = 0; index < source.subquery_columns.size(); ++index) {
-      if (index < source.subquery_column_visibility.size() &&
-          source.subquery_column_visibility[index] ==
-              ParenthesizedColumnVisibility::QualifiedOnly) {
+      if (index < visibility.size() &&
+          visibility[index] == ParenthesizedColumnVisibility::QualifiedOnly) {
         continue;
       }
       if (NamesEqual(source.subquery_columns[index], name)) {
@@ -243,8 +243,9 @@ std::optional<std::size_t> StatementBinder::FindSourceColumn(const TableSourceDe
     return std::nullopt;
   }
   if (source.kind == BoundSourceKind::VirtualTable) {
-    for (std::size_t index = 0; index < source.virtual_columns.size(); ++index) {
-      if (NamesEqual(source.virtual_columns[index].name, name)) {
+    const auto vcols = source.virtual_columns();
+    for (std::size_t index = 0; index < vcols.size(); ++index) {
+      if (NamesEqual(vcols[index].name, name)) {
         return index;
       }
     }
@@ -277,7 +278,7 @@ std::string_view StatementBinder::PreparedColumnName(const PreparedTableSource& 
     return source.definition.subquery_columns[column];
   }
   if (source.definition.kind == BoundSourceKind::VirtualTable) {
-    return source.definition.virtual_columns[column].name;
+    return source.definition.virtual_columns()[column].name;
   }
   const CatalogTable* table = SourceCatalogTable(source.definition);
   return table != nullptr ? table->columns[column].name : kSchemaColumns[column].name;
@@ -292,15 +293,16 @@ bool StatementBinder::PreparedColumnIsMerged(const PreparedTableSource& source,
 
 bool StatementBinder::PreparedColumnIsHidden(const PreparedTableSource& source,
                                              std::size_t column) noexcept {
-  return source.definition.kind == BoundSourceKind::VirtualTable &&
-         column < source.definition.virtual_columns.size() &&
-         source.definition.virtual_columns[column].hidden;
+  const auto vcols = source.definition.virtual_columns();
+  return source.definition.kind == BoundSourceKind::VirtualTable && column < vcols.size() &&
+         vcols[column].hidden;
 }
 
 ParenthesizedColumnVisibility StatementBinder::PreparedColumnVisibility(
     const PreparedTableSource& source, std::size_t column) noexcept {
-  if (column < source.definition.subquery_column_visibility.size()) {
-    return source.definition.subquery_column_visibility[column];
+  const auto visibility = source.definition.subquery_column_visibility();
+  if (column < visibility.size()) {
+    return visibility[column];
   }
   return ParenthesizedColumnVisibility::Both;
 }
@@ -348,7 +350,9 @@ void StatementBinder::PrepareParenthesizedJoinColumns(const SelectCore& core,
   for (std::size_t owner = 0; owner < prepared.sources.size(); ++owner) {
     const PreparedTableSource& src = prepared.sources[owner];
     const TableSourceDefinition& def = src.definition;
-    const bool owner_is_paren = !def.subquery_column_visibility.empty();
+    const auto def_qualifiers = def.subquery_column_qualifiers();
+    const auto def_schemas = def.subquery_column_schemas();
+    const bool owner_is_paren = !def.subquery_column_visibility().empty();
     const std::string default_qual =
         owner_is_paren
             ? std::string{}
@@ -365,14 +369,12 @@ void StatementBinder::PrepareParenthesizedJoinColumns(const SelectCore& core,
         continue;
       }
       const ParenthesizedColumnVisibility inner_vis = PreparedColumnVisibility(src, col);
-      const std::string inner_qual = owner_is_paren ? (col < def.subquery_column_qualifiers.size()
-                                                           ? def.subquery_column_qualifiers[col]
-                                                           : std::string{})
-                                                    : default_qual;
-      const std::string inner_schema = owner_is_paren ? (col < def.subquery_column_schemas.size()
-                                                             ? def.subquery_column_schemas[col]
-                                                             : std::string{})
-                                                      : default_schema;
+      const std::string inner_qual =
+          owner_is_paren ? (col < def_qualifiers.size() ? def_qualifiers[col] : std::string{})
+                         : default_qual;
+      const std::string inner_schema =
+          owner_is_paren ? (col < def_schemas.size() ? def_schemas[col] : std::string{})
+                         : default_schema;
       const std::string col_name{PreparedColumnName(src, col)};
 
       if (inner_vis == ParenthesizedColumnVisibility::QualifiedOnly) {
@@ -513,12 +515,13 @@ BindExpected<std::size_t> StatementBinder::BindUsingColumn(std::size_t source_in
   const std::string_view merged_name = impl_->source_columns[right.value()].name;
   const auto link_paren_qualified_only = [&](std::size_t src_idx) {
     const SourceState& state = source_scope_.states[src_idx];
-    if (state.column_visibility.empty()) {
+    const auto visibility = state.column_visibility();
+    if (visibility.empty()) {
       return;
     }
     for (std::size_t col_idx = 0; col_idx < state.source_column_count; ++col_idx) {
-      if (col_idx >= state.column_visibility.size() ||
-          state.column_visibility[col_idx] != ParenthesizedColumnVisibility::QualifiedOnly) {
+      if (col_idx >= visibility.size() ||
+          visibility[col_idx] != ParenthesizedColumnVisibility::QualifiedOnly) {
         continue;
       }
       const std::size_t abs_idx = state.source_column_begin + col_idx;
@@ -827,7 +830,7 @@ BindExpected<void> StatementBinder::PrepareSelectCoreSources(
          definition->kind == BoundSourceKind::RecursiveWorkingTable)
             ? definition->subquery_columns.size()
             : (definition->kind == BoundSourceKind::VirtualTable
-                   ? definition->virtual_columns.size()
+                   ? definition->virtual_columns().size()
                    : (table != nullptr ? table->columns.size() : kSchemaColumns.size()));
     prepared.sources.push_back(
         PreparedTableSource{.definition = std::move(*definition), .source_column_count = count});
@@ -1252,9 +1255,15 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
           .name = {},
           .alias = std::move(alias),
           .subquery_columns = std::move(columns),
-          .subquery_column_qualifiers = std::move(qualifiers),
-          .subquery_column_schemas = std::move(schemas),
-          .subquery_column_visibility = std::move(visibility),
+          .cold =
+              TableSourceColdMetadata{
+                  .paren_columns =
+                      SourceStateParenthesizedColumns{
+                          .qualifiers = std::move(qualifiers),
+                          .schemas = std::move(schemas),
+                          .visibility = std::move(visibility),
+                      },
+              },
       };
     }
     auto columns = PrepareDerivedTableColumns(*subquery);
@@ -1532,12 +1541,15 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
         .kind = BoundSourceKind::VirtualTable,
         .table = std::nullopt,
         .virtual_table = id,
-        .virtual_module_name = std::move(mod_name),
         .virtual_eponymous = eponymous,
         .virtual_without_rowid = vschema.without_rowid,
-        .virtual_columns = vschema.columns,
         .name = InternSourceString(vname),
         .alias = std::move(alias),
+        .cold =
+            TableSourceColdMetadata{
+                .virtual_module_name = std::move(mod_name),
+                .virtual_columns = vschema.columns,
+            },
     };
   };
 
@@ -1605,7 +1617,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
   const std::size_t column_count =
       virtual_source
           ? definition.subquery_columns.size()
-          : (vtab_source ? definition.virtual_columns.size()
+          : (vtab_source ? definition.virtual_columns().size()
                          : (table != nullptr ? table->columns.size() : kSchemaColumns.size()));
   const std::size_t column_begin = impl_->source_columns.size();
   source_scope_.states.push_back(SourceState{
@@ -1620,9 +1632,8 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
       .virtual_without_rowid = definition.virtual_without_rowid,
       .source_column_begin = column_begin,
       .source_column_count = column_count,
-      .column_qualifiers = definition.subquery_column_qualifiers,
-      .column_schemas = definition.subquery_column_schemas,
-      .column_visibility = definition.subquery_column_visibility,
+      .paren_columns = definition.cold.has_value() ? definition.cold->paren_columns
+                                                   : OptionalBox<SourceStateParenthesizedColumns>{},
   });
   source_scope_.table_sources.push_back(BoundTableSource{
       .id = *source_id,
@@ -1632,7 +1643,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
       .virtual_table = definition.virtual_table,
       .virtual_table_name = vtab_source ? definition.name : std::string_view{},
       .virtual_module_name =
-          vtab_source ? InternSourceString(definition.virtual_module_name) : std::string_view{},
+          vtab_source ? InternSourceString(definition.virtual_module_name()) : std::string_view{},
       .virtual_eponymous = definition.virtual_eponymous,
       .virtual_without_rowid = definition.virtual_without_rowid,
       .span = source.span,
@@ -1646,7 +1657,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
   });
   impl_->source_columns.reserve(column_begin + column_count);
   if (vtab_source) {
-    for (const VirtualTableColumnSpec& col : definition.virtual_columns) {
+    for (const VirtualTableColumnSpec& col : definition.virtual_columns()) {
       const std::string_view col_name = InternSourceString(col.name);
       std::optional<std::string_view> decl_type;
       if (col.declared_type.has_value()) {
@@ -1748,9 +1759,9 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           origin_col = InternSourceString(*col_origin);
         }
       }
-      const bool hidden = index < definition.subquery_column_visibility.size() &&
-                          definition.subquery_column_visibility[index] ==
-                              ParenthesizedColumnVisibility::QualifiedOnly;
+      const auto sub_visibility = definition.subquery_column_visibility();
+      const bool hidden = index < sub_visibility.size() &&
+                          sub_visibility[index] == ParenthesizedColumnVisibility::QualifiedOnly;
       impl_->source_columns.push_back(BoundSourceColumn{
           .source = *source_id,
           .rowid_alias = false,
@@ -1788,7 +1799,6 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
   } else {
     const std::string_view table_db =
         catalog_->SchemaNameForDatabase(table->database_index).value_or(table->schema_name);
-    const std::string_view interned_table_db = InternSourceString(table_db);
     for (std::size_t index = 0; index < table->columns.size(); ++index) {
       const CatalogColumn& column = table->columns[index];
       impl_->source_columns.push_back(BoundSourceColumn{
@@ -1803,7 +1813,8 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           .catalog_column = ColumnId{index},
           .catalog_table = definition.table,
           .source_column_begin = column_begin,
-          .origin_database = interned_table_db,
+          .is_virtual_column = column.is_virtual(),
+          .origin_database = table_db,
           .origin_table = table->name,
           .origin_column = column.name,
       });
@@ -2063,7 +2074,7 @@ BindExpected<void> StatementBinder::BindWildcardColumn(
     }
   }
   const bool matched_inner_paren_qualifier =
-      qualified && value_owner->subquery && !value_owner->column_visibility.empty() &&
+      qualified && value_owner->subquery && !value_owner->column_visibility().empty() &&
       HasInnerParenWildcardMatch(*value_owner, *wildcard_qualifier);
   std::string_view source_name = value_owner->schema_table ? std::string_view{"sqlite_master"}
                                                            : std::string_view{value_owner->name};
@@ -2091,7 +2102,7 @@ BindExpected<void> StatementBinder::BindWildcardColumn(
   if (synthetic_value ||
       (value_owner->subquery && !matched_inner_paren_qualifier &&
        (source_name.empty() ||
-        (value_owner->column_qualifiers.empty() && unique_subquery_alias())) &&
+        (value_owner->column_qualifiers().empty() && unique_subquery_alias())) &&
        !(qualified && WildcardUsesJoinedScope(from, owner_index, column.name)))) {
     auto value = !qualified
                      ? BindJoinedValue(column_id, span, ExpressionFlagSource::ExplicitProperties)
@@ -2143,7 +2154,7 @@ BindExpected<void> StatementBinder::BindWildcardColumn(
   }
   const BoundExpressionId expression = **resolved;
   if (!JoinedValueMatches(column_id, expression)) {
-    if (value_owner->subquery && !value_owner->column_qualifiers.empty()) {
+    if (value_owner->subquery && !value_owner->column_qualifiers().empty()) {
       return std::unexpected(
           SchemaLookupError(BindErrorCode::AmbiguousColumn, span,
                             "ambiguous column name: " + std::string{column.name}));

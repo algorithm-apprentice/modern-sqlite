@@ -4066,5 +4066,97 @@ TEST(WriteSession, RecycledVmStatementAndIndexCursorsPreserveIsolationAndDiagnos
   EXPECT_GT(after_deser[0][0].integer_value().value(), 0);
 }
 
+TEST(WriteSession, CompilerPipelineRecyclingPreservesIsolationAcrossUncachedSelectDmlAndDdl) {
+  auto db = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(db, "CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT, bal INT)");
+  ExecuteDone(db, "CREATE TABLE merchants(id INTEGER PRIMARY KEY, mname TEXT)");
+  ExecuteDone(
+      db,
+      "CREATE TABLE txns(id INTEGER PRIMARY KEY, acct_id INT, merch_id INT, ts INT, amount INT)");
+  ExecuteDone(db, "CREATE INDEX idx_txns_acct_ts ON txns(acct_id, ts)");
+  ExecuteDone(db, "INSERT INTO accounts VALUES (1,'a1',100),(2,'a2',200),(3,'a3',300)");
+  ExecuteDone(db, "INSERT INTO merchants VALUES (10,'m10'),(20,'m20')");
+  ExecuteDone(
+      db, "INSERT INTO txns VALUES (1,1,10,50,15),(2,1,20,60,25),(3,2,10,70,35),(4,3,20,80,45)");
+
+  // Interleave unique-SQL uncached SELECT (PK, 3-way JOIN+ORDER+LIMIT, CTE+GROUP BY+HAVING),
+  // DML (INSERT/UPDATE/DELETE — exercises statement_kind/rollback_mode reset on program pool),
+  // and syntax/bind errors.
+  for (int i = 1; i <= 3; ++i) {
+    const auto pk = QueryRows(db, "SELECT name, bal FROM accounts WHERE id = " + std::to_string(i));
+    ASSERT_EQ(1U, pk.size());
+    EXPECT_EQ(i * 100, pk[0][1].integer_value());
+
+    const auto joined =
+        QueryRows(db,
+                  "SELECT t.id, a.name, m.mname, t.amount FROM txns t "
+                  "JOIN accounts a ON a.id = t.acct_id JOIN merchants m ON m.id = t.merch_id "
+                  "WHERE t.acct_id = " +
+                      std::to_string(i) + " ORDER BY t.ts DESC LIMIT 5");
+    EXPECT_FALSE(joined.empty());
+
+    const auto cte = QueryRows(
+        db, "WITH sub AS (SELECT acct_id, amount FROM txns WHERE acct_id = " + std::to_string(i) +
+                ") SELECT acct_id, SUM(amount), COUNT(*) FROM sub GROUP BY acct_id "
+                "HAVING COUNT(*) > 0");
+    ASSERT_EQ(1U, cte.size());
+    EXPECT_EQ(i, cte[0][0].integer_value());
+
+    ExecuteDone(db, "INSERT INTO txns VALUES (" + std::to_string(100 + i) + ", " +
+                        std::to_string(i) + ", 10, " + std::to_string(200 + i) + ", 5)");
+    ExecuteDone(db, "UPDATE accounts SET bal = bal + 1 WHERE id = " + std::to_string(i));
+    ExecuteDone(db, "DELETE FROM txns WHERE id = " + std::to_string(100 + i));
+
+    EXPECT_FALSE(db.Prepare(Utf8View{"SELECT FROM BAD"}).has_value());
+    EXPECT_FALSE(db.Prepare(Utf8View{"SELECT no_such_col FROM accounts"}).has_value());
+  }
+
+  // Schema change clears all recycled pools and subsequent queries see the new schema cleanly.
+  ExecuteDone(db, "ALTER TABLE accounts ADD COLUMN extra INT DEFAULT 7");
+  const auto after_ddl = QueryRows(db, "SELECT bal, extra FROM accounts WHERE id = 2");
+  ASSERT_EQ(1U, after_ddl.size());
+  EXPECT_EQ(201, after_ddl[0][0].integer_value());
+  EXPECT_EQ(7, after_ddl[0][1].integer_value());
+
+  // Finalizing an uncached statement while recycled_vm is already occupied and recycled_program
+  // is empty must destroy Vm before recycling BytecodeProgram.
+  {
+    auto s1 = TakeValue(db.Prepare(Utf8View{"SELECT name FROM accounts WHERE id = 1"}));
+    auto s2 = TakeValue(db.Prepare(Utf8View{"SELECT bal FROM accounts WHERE id = 2"}));
+    ASSERT_EQ(WriteStep::Row, TakeValue(s1.statement->Step()));
+    ASSERT_EQ(WriteStep::Done, TakeValue(s1.statement->Step()));
+    ASSERT_EQ(WriteStep::Row, TakeValue(s2.statement->Step()));
+    ASSERT_EQ(WriteStep::Done, TakeValue(s2.statement->Step()));
+    // Finalizing s1 occupies both recycled_vm and recycled_program.
+    RequireStatus(s1.statement->Finalize());
+    // Preparing s3 consumes recycled_program (and recycled_vm), then s4/finalize refills
+    // recycled_vm while leaving recycled_program empty if s3 stays live.
+    auto s3 = TakeValue(db.Prepare(Utf8View{"SELECT name, bal FROM accounts WHERE id = 3"}));
+    // Re-occupy recycled_vm with a cached or finalized statement while recycled_program is empty.
+    auto s4 = TakeValue(db.Prepare(Utf8View{"SELECT bal FROM accounts WHERE id = 1"}));
+    ASSERT_EQ(WriteStep::Row, TakeValue(s4.statement->Step()));
+    ASSERT_EQ(WriteStep::Done, TakeValue(s4.statement->Step()));
+    RequireStatus(s4.statement->Finalize());
+    auto s5 = TakeValue(db.Prepare(Utf8View{"SELECT name FROM accounts WHERE id = 2"}));
+    // Finalize s2 (fast-path Done, uncached) while recycled_vm may already be occupied.
+    RequireStatus(s2.statement->Finalize());
+    RequireStatus(s3.statement->Finalize());
+    RequireStatus(s5.statement->Finalize());
+  }
+
+  // DML referencing a VIRTUAL generated column must expand the virtual expression cleanly.
+  ExecuteDone(db,
+              "CREATE TABLE gvirt(id INTEGER PRIMARY KEY, a INT, "
+              "v INT GENERATED ALWAYS AS (a * 3) VIRTUAL)");
+  ExecuteDone(db, "INSERT INTO gvirt(id, a) VALUES (1, 10), (2, 20)");
+  ExecuteDone(db, "UPDATE gvirt SET a = v + 1 WHERE v = 30");
+  ExecuteDone(db, "DELETE FROM gvirt WHERE v = 60");
+  const auto grows = QueryRows(db, "SELECT id, a, v FROM gvirt ORDER BY id");
+  ASSERT_EQ(1U, grows.size());
+  EXPECT_EQ(1, grows[0][0].integer_value());
+  EXPECT_EQ(31, grows[0][1].integer_value());
+  EXPECT_EQ(93, grows[0][2].integer_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

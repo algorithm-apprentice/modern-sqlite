@@ -1,6 +1,7 @@
 #include "modern_sqlite/planner/logical_plan.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -119,8 +120,79 @@ struct AdvancedOrderLayout {
              : OrderEvaluationSchedule::PayloadThenKeys;
 }
 
+struct LogicalPlanPool {
+  std::array<std::vector<BoundExpressionId>, 2U> projections{};
+  std::size_t projections_count = 0U;
+  std::vector<BoundOrderingTerm> order_terms{};
+  std::vector<LogicalCoreOrderLayout> core_layouts{};
+  std::vector<LogicalOrderValue> key_values{};
+  std::vector<LogicalOrderValue> payload_values{};
+  std::vector<SortOutputField> output_fields{};
+
+  void HarvestNodes(std::vector<LogicalNode>& nodes) noexcept {
+    for (LogicalNode& node : nodes) {
+      if (auto* proj = std::get_if<LogicalProjectionNode>(&node.payload); proj != nullptr) {
+        if (projections_count < projections.size() && proj->expressions.capacity() > 0U &&
+            proj->expressions.capacity() <= 32U) {
+          proj->expressions.clear();
+          projections[projections_count++] = std::move(proj->expressions);
+        }
+      } else if (auto* ord = std::get_if<LogicalOrderNode>(&node.payload); ord != nullptr) {
+        if (order_terms.capacity() == 0U && ord->terms.capacity() > 0U &&
+            ord->terms.capacity() <= 16U) {
+          ord->terms.clear();
+          order_terms = std::move(ord->terms);
+        }
+        if (output_fields.capacity() == 0U && ord->output_fields.capacity() > 0U &&
+            ord->output_fields.capacity() <= 32U) {
+          ord->output_fields.clear();
+          output_fields = std::move(ord->output_fields);
+        }
+      } else if (auto* adv = std::get_if<LogicalAdvancedOrderNode>(&node.payload); adv != nullptr) {
+        if (order_terms.capacity() == 0U && adv->terms.capacity() > 0U &&
+            adv->terms.capacity() <= 16U) {
+          adv->terms.clear();
+          order_terms = std::move(adv->terms);
+        }
+        if (!adv->core_layouts.empty()) {
+          LogicalCoreOrderLayout& first = adv->core_layouts.front();
+          if (key_values.capacity() == 0U && first.key_values.capacity() > 0U &&
+              first.key_values.capacity() <= 16U) {
+            first.key_values.clear();
+            key_values = std::move(first.key_values);
+          }
+          if (payload_values.capacity() == 0U && first.payload_values.capacity() > 0U &&
+              first.payload_values.capacity() <= 32U) {
+            first.payload_values.clear();
+            payload_values = std::move(first.payload_values);
+          }
+          if (output_fields.capacity() == 0U && first.output_fields.capacity() > 0U &&
+              first.output_fields.capacity() <= 32U) {
+            first.output_fields.clear();
+            output_fields = std::move(first.output_fields);
+          }
+        }
+        if (core_layouts.capacity() == 0U && adv->core_layouts.capacity() > 0U &&
+            adv->core_layouts.capacity() <= 4U) {
+          adv->core_layouts.clear();
+          core_layouts = std::move(adv->core_layouts);
+        }
+      }
+    }
+  }
+
+  [[nodiscard]] std::vector<BoundExpressionId> TakeProjections() noexcept {
+    if (projections_count == 0U) {
+      return {};
+    }
+    std::vector<BoundExpressionId> out = std::move(projections[--projections_count]);
+    out.clear();
+    return out;
+  }
+};
+
 [[nodiscard]] std::expected<OrderLayout, LogicalPlanError> BuildOrderLayout(
-    const BoundQueryView& bound_select) {
+    const BoundQueryView& bound_select, LogicalPlanPool* pool = nullptr) {
   const std::span<const BoundOrderingTerm> terms = bound_select.order_by();
   const std::span<const BoundResultColumn> results = bound_select.result_columns();
   if (terms.size() > std::numeric_limits<std::uint32_t>::max() ||
@@ -129,6 +201,10 @@ struct AdvancedOrderLayout {
   }
 
   OrderLayout layout;
+  if (pool != nullptr && pool->order_terms.capacity() != 0U) {
+    layout.terms = std::move(pool->order_terms);
+    layout.terms.clear();
+  }
   layout.terms.assign(terms.begin(), terms.end());
   layout.payload_expressions.reserve(results.size());
   auto fields = planner_detail::BuildSortOutputFields(terms, 0U, results);
@@ -147,7 +223,7 @@ struct AdvancedOrderLayout {
 }
 
 [[nodiscard]] std::expected<AdvancedOrderLayout, LogicalPlanError> BuildAdvancedOrderLayout(
-    const BoundQueryView& bound_select) {
+    const BoundQueryView& bound_select, LogicalPlanPool* pool = nullptr) {
   const std::span<const BoundOrderingTerm> terms = bound_select.order_by();
   const std::span<const BoundQueryCore> cores = bound_select.query_cores();
   if (terms.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -155,9 +231,13 @@ struct AdvancedOrderLayout {
   }
 
   AdvancedOrderLayout layout{
-      .terms = std::vector<BoundOrderingTerm>{terms.begin(), terms.end()},
       .set_then_order = BoundQueryHasCompoundOrderWrapper(bound_select.query()),
   };
+  if (pool != nullptr && pool->order_terms.capacity() != 0U) {
+    layout.terms = std::move(pool->order_terms);
+    layout.terms.clear();
+  }
+  layout.terms.assign(terms.begin(), terms.end());
 
   compiler_detail::SmallBuffer<std::uint8_t, 8U> complete_rows;
   complete_rows.assign(cores.size(), 0U);
@@ -181,15 +261,84 @@ struct AdvancedOrderLayout {
     std::ranges::fill(complete_rows.span(), std::uint8_t{1U});
   }
 
+  if (pool != nullptr && pool->core_layouts.capacity() != 0U) {
+    layout.core_layouts = std::move(pool->core_layouts);
+    layout.core_layouts.clear();
+  }
   layout.core_layouts.reserve(cores.size());
   for (std::size_t core_index = 0; core_index < cores.size(); ++core_index) {
     const bool is_complete = complete_rows[core_index] != 0U;
-    auto core_layout = planner_detail::BuildCoreOrderLayout(
-        core_index, BoundCoreResultColumns(cores[core_index]), terms,
+    const auto results = BoundCoreResultColumns(cores[core_index]);
+    const OrderEvaluationSchedule schedule =
         bound_select.limit() != nullptr && !is_complete
             ? OrderEvaluationSchedule::KeysThenAdmissionThenPayload
-            : OrderEvaluationSchedule::PayloadThenKeys,
-        is_complete);
+            : OrderEvaluationSchedule::PayloadThenKeys;
+    if (pool != nullptr && core_index == 0U &&
+        results.size() <= std::numeric_limits<std::uint32_t>::max() &&
+        terms.size() <= std::numeric_limits<std::uint32_t>::max()) {
+      std::vector<SortOutputField> fields = std::move(pool->output_fields);
+      fields.assign(results.size(), SortOutputField{});
+      for (std::size_t term = 0U; term < terms.size(); ++term) {
+        const auto result_column = terms[term].result_column;
+        if (!result_column.has_value()) {
+          continue;
+        }
+        if (*result_column >= results.size()) {
+          return std::unexpected(
+              InvariantError("ORDER BY term references an invalid result column"));
+        }
+        fields[*result_column] = SortOutputField{
+            .kind = SortOutputFieldKind::Key,
+            .field_index = static_cast<std::uint32_t>(term),
+        };
+      }
+      std::uint32_t payload_idx = 0U;
+      for (SortOutputField& field : fields) {
+        if (field.kind == SortOutputFieldKind::Payload) {
+          field.field_index = payload_idx++;
+        }
+      }
+      LogicalCoreOrderLayout core_layout{
+          .core_index = core_index,
+          .key_values = std::move(pool->key_values),
+          .payload_values = std::move(pool->payload_values),
+          .output_fields = std::move(fields),
+          .schedule = schedule,
+      };
+      core_layout.key_values.clear();
+      core_layout.payload_values.clear();
+      const auto value_for_column = [&](std::size_t column) {
+        return is_complete ? LogicalOrderValue{.kind = LogicalOrderValueKind::InputField,
+                                               .expression = std::nullopt,
+                                               .field_index = static_cast<std::uint32_t>(column)}
+                           : LogicalOrderValue{.kind = LogicalOrderValueKind::Expression,
+                                               .expression = results[column].expression};
+      };
+      core_layout.key_values.reserve(terms.size());
+      for (const BoundOrderingTerm& term : terms) {
+        if (term.result_column.has_value()) {
+          if (*term.result_column >= results.size()) {
+            return std::unexpected(InvariantError("core ORDER BY references an invalid field"));
+          }
+          core_layout.key_values.push_back(value_for_column(*term.result_column));
+        } else {
+          core_layout.key_values.push_back(LogicalOrderValue{
+              .kind = LogicalOrderValueKind::Expression,
+              .expression = term.expression,
+          });
+        }
+      }
+      core_layout.payload_values.reserve(results.size());
+      for (std::size_t column = 0U; column < results.size(); ++column) {
+        if (core_layout.output_fields[column].kind != SortOutputFieldKind::Key) {
+          core_layout.payload_values.push_back(value_for_column(column));
+        }
+      }
+      layout.core_layouts.push_back(std::move(core_layout));
+      continue;
+    }
+    auto core_layout =
+        planner_detail::BuildCoreOrderLayout(core_index, results, terms, schedule, is_complete);
     if (!core_layout.has_value()) {
       return std::unexpected(std::move(core_layout.error()));
     }
@@ -601,9 +750,34 @@ struct AdvancedOrderLayout {
 struct LogicalPlan::Impl {
   explicit Impl(BoundSelect input) noexcept : bound_select(std::move(input)) {}
 
-  BoundSelect bound_select;
+  void ResetForPool() noexcept {
+    bound_select.reset();
+    if (!root_query.nodes.empty()) {
+      pool.HarvestNodes(root_query.nodes);
+      root_query.nodes.clear();
+    }
+    if (root_query.nodes.capacity() > 64U) {
+      std::vector<LogicalNode>{}.swap(root_query.nodes);
+    }
+    root_query.query = BoundQueryId{0};
+    root_query.root = LogicalNodeId{0};
+    if (!nested_queries.empty()) {
+      nested_queries.clear();
+    }
+    if (nested_queries.capacity() > 8U) {
+      std::vector<LogicalQueryPlan>{}.swap(nested_queries);
+    }
+  }
+
+  void Reinitialize(BoundSelect input) noexcept {
+    ResetForPool();
+    bound_select.emplace(std::move(input));
+  }
+
+  std::optional<BoundSelect> bound_select;
   LogicalQueryPlan root_query;
   std::vector<LogicalQueryPlan> nested_queries;
+  LogicalPlanPool pool;
 };
 
 struct LogicalMutationPlan::Impl {
@@ -698,7 +872,8 @@ class LogicalPlanBuilder final {
   friend class LogicalStatementPlanBuilder;
 
  public:
-  [[nodiscard]] static BuildLogicalPlanResult Build(BoundSelect bound_select) {
+  [[nodiscard]] static BuildLogicalPlanResult Build(
+      BoundSelect bound_select, std::unique_ptr<LogicalPlan::Impl>* recycled_storage = nullptr) {
     if (!bound_select.valid()) {
       return std::unexpected{
           PlanError(LogicalPlanErrorCode::InvalidInput, "bound select is invalid")};
@@ -707,18 +882,33 @@ class LogicalPlanBuilder final {
       return std::unexpected{
           PlanError(LogicalPlanErrorCode::InternalInvariant, rewritten.error().detail)};
     }
-    auto impl = std::make_unique<LogicalPlan::Impl>(std::move(bound_select));
-    const std::size_t count = impl->bound_select.query_count();
+    std::unique_ptr<LogicalPlan::Impl> impl;
+    if (recycled_storage != nullptr && *recycled_storage != nullptr) {
+      impl = std::move(*recycled_storage);
+      impl->Reinitialize(std::move(bound_select));
+    } else {
+      impl = std::make_unique<LogicalPlan::Impl>(std::move(bound_select));
+    }
+    if (!impl->bound_select.has_value()) {
+      return std::unexpected{InvariantError("logical plan has no bound select")};
+    }
+    const BoundSelect& bound = *impl->bound_select;
+    const std::size_t count = bound.query_count();
     impl->nested_queries.resize(count - 1U);
     for (std::size_t index = 0; index < count; ++index) {
       const BoundQueryId id{static_cast<std::uint32_t>(index)};
       LogicalQueryPlan& query = index == 0U ? impl->root_query : impl->nested_queries[index - 1U];
       query.query = id;
-      if (index > 0U && impl->bound_select.query(id).elided) {
+      if (index > 0U && bound.query(id).elided) {
         continue;
       }
-      if (auto built = BuildQuery(BoundQueryView{impl->bound_select, id}, &query);
+      if (auto built =
+              BuildQuery(BoundQueryView{bound, id}, &query, index == 0U ? &impl->pool : nullptr);
           !built.has_value()) {
+        if (recycled_storage != nullptr) {
+          impl->ResetForPool();
+          *recycled_storage = std::move(impl);
+        }
         return std::unexpected(std::move(built.error()));
       }
     }
@@ -727,7 +917,7 @@ class LogicalPlanBuilder final {
 
  private:
   [[nodiscard]] static std::expected<void, LogicalPlanError> BuildQuery(
-      const BoundQueryView& bound_select, LogicalQueryPlan* impl) {
+      const BoundQueryView& bound_select, LogicalQueryPlan* impl, LogicalPlanPool* pool = nullptr) {
     if (const auto& recursive = bound_select.query().recursive; recursive != nullptr) {
       const std::size_t col_count = bound_select.query().output_columns.size();
       const std::size_t query_count = bound_select.owner().query_count();
@@ -838,7 +1028,7 @@ class LogicalPlanBuilder final {
       return {};
     }
     if (IsAdvancedQuery(bound_select)) {
-      return BuildAdvanced(bound_select, impl);
+      return BuildAdvanced(bound_select, impl, pool);
     }
     const auto& simple_core = std::get<BoundSelectCore>(bound_select.query_cores().front());
     const BoundAggregateProgram* aggregate =
@@ -903,7 +1093,7 @@ class LogicalPlanBuilder final {
     }
 
     if (ordered) {
-      std::expected<OrderLayout, LogicalPlanError> layout = BuildOrderLayout(bound_select);
+      std::expected<OrderLayout, LogicalPlanError> layout = BuildOrderLayout(bound_select, pool);
       if (!layout.has_value()) {
         return std::unexpected{std::move(layout.error())};
       }
@@ -942,7 +1132,8 @@ class LogicalPlanBuilder final {
               },
       });
     } else {
-      std::vector<BoundExpressionId> projections;
+      std::vector<BoundExpressionId> projections =
+          pool != nullptr ? pool->TakeProjections() : std::vector<BoundExpressionId>{};
       projections.reserve(bound_select.result_columns().size());
       for (const BoundResultColumn& result : bound_select.result_columns()) {
         projections.push_back(result.expression);
@@ -968,7 +1159,7 @@ class LogicalPlanBuilder final {
   }
 
   [[nodiscard]] static std::expected<void, LogicalPlanError> BuildAdvanced(
-      const BoundQueryView& bound_select, LogicalQueryPlan* impl) {
+      const BoundQueryView& bound_select, LogicalQueryPlan* impl, LogicalPlanPool* pool = nullptr) {
     std::size_t estimated_nodes =
         bound_select.query_cores().size() * 6U + bound_select.compound_operators().size() + 3U;
     for (const BoundQueryCore& core : bound_select.query_cores()) {
@@ -1059,7 +1250,8 @@ class LogicalPlanBuilder final {
         }
       }
 
-      std::vector<BoundExpressionId> projections;
+      std::vector<BoundExpressionId> projections =
+          pool != nullptr ? pool->TakeProjections() : std::vector<BoundExpressionId>{};
       projections.reserve(select.result_columns.size());
       for (const BoundResultColumn& result : select.result_columns) {
         projections.push_back(result.expression);
@@ -1110,7 +1302,7 @@ class LogicalPlanBuilder final {
 
     if (!bound_select.order_by().empty()) {
       std::expected<AdvancedOrderLayout, LogicalPlanError> layout =
-          BuildAdvancedOrderLayout(bound_select);
+          BuildAdvancedOrderLayout(bound_select, pool);
       if (!layout.has_value()) {
         return std::unexpected{std::move(layout.error())};
       }
@@ -1472,6 +1664,20 @@ ErrorCode LogicalPlanError::base_error_code() const noexcept {
   return ErrorCode::Internal;
 }
 
+LogicalPlan::RecycledStorage::RecycledStorage() noexcept = default;
+
+LogicalPlan::RecycledStorage::RecycledStorage(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+LogicalPlan::RecycledStorage::RecycledStorage(RecycledStorage&&) noexcept = default;
+
+LogicalPlan::RecycledStorage& LogicalPlan::RecycledStorage::operator=(RecycledStorage&&) noexcept =
+    default;
+
+LogicalPlan::RecycledStorage::~RecycledStorage() = default;
+
+void LogicalPlan::RecycledStorage::Reset() noexcept { impl_.reset(); }
+
 LogicalPlan::LogicalPlan(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 LogicalPlan::LogicalPlan(LogicalPlan&&) noexcept = default;
@@ -1480,9 +1686,27 @@ LogicalPlan& LogicalPlan::operator=(LogicalPlan&&) noexcept = default;
 
 LogicalPlan::~LogicalPlan() = default;
 
-bool LogicalPlan::valid() const noexcept { return impl_ != nullptr; }
+void LogicalPlan::ReleaseForReuse(RecycledStorage& logical_storage,
+                                  BoundSelect::RecycledStorage& bound_storage,
+                                  SyntaxTree::RecycledStorage* syntax_storage) && noexcept {
+  if (impl_ == nullptr) {
+    return;
+  }
+  if (impl_->bound_select.has_value()) {
+    bound_storage = std::move(*impl_->bound_select).ReleaseStorageForReuse(syntax_storage);
+  }
+  impl_->ResetForPool();
+  logical_storage.impl_ = std::move(impl_);
+}
 
-const BoundSelect& LogicalPlan::bound_select() const noexcept { return impl_->bound_select; }
+bool LogicalPlan::valid() const noexcept {
+  return impl_ != nullptr && impl_->bound_select.has_value();
+}
+
+const BoundSelect& LogicalPlan::bound_select() const noexcept {
+  assert(impl_ != nullptr && impl_->bound_select.has_value());
+  return *impl_->bound_select;  // NOLINT(bugprone-unchecked-optional-access)
+}
 
 std::span<const LogicalNode> LogicalPlan::nodes() const noexcept {
   return impl_ != nullptr ? std::span<const LogicalNode>{impl_->root_query.nodes}
@@ -1496,7 +1720,8 @@ const LogicalNode& LogicalPlan::node(LogicalNodeId id) const noexcept {
 LogicalNodeId LogicalPlan::root() const noexcept { return impl_->root_query.root; }
 
 const LogicalQueryPlan& LogicalPlan::query_plan(BoundQueryId id) const noexcept {
-  if (impl_ == nullptr || id.value() >= impl_->bound_select.query_count()) {
+  if (impl_ == nullptr || !impl_->bound_select.has_value() ||
+      id.value() >= impl_->bound_select->query_count()) {
     std::terminate();
   }
   return id.value() == 0U ? impl_->root_query : impl_->nested_queries[id.value() - 1U];
@@ -1504,6 +1729,11 @@ const LogicalQueryPlan& LogicalPlan::query_plan(BoundQueryId id) const noexcept 
 
 BuildLogicalPlanResult BuildLogicalPlan(BoundSelect bound_select) {
   return planner_detail::LogicalPlanBuilder::Build(std::move(bound_select));
+}
+
+BuildLogicalPlanResult BuildLogicalPlanReusing(LogicalPlan::RecycledStorage& storage,
+                                               BoundSelect bound_select) {
+  return planner_detail::LogicalPlanBuilder::Build(std::move(bound_select), &storage.impl_);
 }
 
 LogicalMutationPlan::LogicalMutationPlan(std::unique_ptr<Impl> impl) noexcept

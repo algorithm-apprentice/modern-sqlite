@@ -235,12 +235,43 @@ struct LogicalQueryPlan {
 };
 
 class LogicalPlan final {
+ private:
+  struct Impl;
+
  public:
+  // Opaque reusable logical-plan allocation detached from any BoundSelect.
+  class RecycledStorage final {
+   public:
+    RecycledStorage() noexcept;
+    RecycledStorage(const RecycledStorage&) = delete;
+    RecycledStorage& operator=(const RecycledStorage&) = delete;
+    RecycledStorage(RecycledStorage&&) noexcept;
+    RecycledStorage& operator=(RecycledStorage&&) noexcept;
+    ~RecycledStorage();
+
+    [[nodiscard]] bool empty() const noexcept { return impl_ == nullptr; }
+    void Reset() noexcept;
+
+   private:
+    friend class LogicalPlan;
+    friend class planner_detail::LogicalPlanBuilder;
+    friend std::expected<LogicalPlan, LogicalPlanError> BuildLogicalPlanReusing(
+        RecycledStorage& storage, BoundSelect bound_select);
+
+    explicit RecycledStorage(std::unique_ptr<Impl> impl) noexcept;
+
+    std::unique_ptr<Impl> impl_{};
+  };
+
   LogicalPlan(const LogicalPlan&) = delete;
   LogicalPlan& operator=(const LogicalPlan&) = delete;
   LogicalPlan(LogicalPlan&&) noexcept;
   LogicalPlan& operator=(LogicalPlan&&) noexcept;
   ~LogicalPlan();
+
+  void ReleaseForReuse(RecycledStorage& logical_storage,
+                       BoundSelect::RecycledStorage& bound_storage,
+                       SyntaxTree::RecycledStorage* syntax_storage = nullptr) && noexcept;
 
   [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] const BoundSelect& bound_select() const noexcept;
@@ -251,8 +282,6 @@ class LogicalPlan final {
 
  private:
   friend class planner_detail::LogicalPlanBuilder;
-
-  struct Impl;
 
   explicit LogicalPlan(std::unique_ptr<Impl> impl) noexcept;
 
@@ -313,6 +342,9 @@ class LogicalQueryView final {
 using BuildLogicalPlanResult = std::expected<LogicalPlan, LogicalPlanError>;
 
 [[nodiscard]] BuildLogicalPlanResult BuildLogicalPlan(BoundSelect bound_select);
+
+[[nodiscard]] BuildLogicalPlanResult BuildLogicalPlanReusing(LogicalPlan::RecycledStorage& storage,
+                                                             BoundSelect bound_select);
 
 struct LogicalInsertMutation {};
 

@@ -519,12 +519,44 @@ struct PhysicalQueryPlan {
 };
 
 class PhysicalPlan final {
+ private:
+  struct Impl;
+
  public:
+  // Opaque reusable physical-plan allocation detached from any LogicalPlan or OptimizerOptions.
+  class RecycledStorage final {
+   public:
+    RecycledStorage() noexcept;
+    RecycledStorage(const RecycledStorage&) = delete;
+    RecycledStorage& operator=(const RecycledStorage&) = delete;
+    RecycledStorage(RecycledStorage&&) noexcept;
+    RecycledStorage& operator=(RecycledStorage&&) noexcept;
+    ~RecycledStorage();
+
+    [[nodiscard]] bool empty() const noexcept { return impl_ == nullptr; }
+    void Reset() noexcept;
+
+   private:
+    friend class PhysicalPlan;
+    friend class optimizer_detail::PhysicalPlanBuilder;
+    friend std::expected<PhysicalPlan, OptimizerError> OptimizeLogicalPlanReusing(
+        RecycledStorage& storage, LogicalPlan logical_plan, OptimizerOptions options);
+
+    explicit RecycledStorage(std::unique_ptr<Impl> impl) noexcept;
+
+    std::unique_ptr<Impl> impl_{};
+  };
+
   PhysicalPlan(const PhysicalPlan&) = delete;
   PhysicalPlan& operator=(const PhysicalPlan&) = delete;
   PhysicalPlan(PhysicalPlan&&) noexcept;
   PhysicalPlan& operator=(PhysicalPlan&&) noexcept;
   ~PhysicalPlan();
+
+  void ReleaseForReuse(RecycledStorage& physical_storage,
+                       LogicalPlan::RecycledStorage& logical_storage,
+                       BoundSelect::RecycledStorage& bound_storage,
+                       SyntaxTree::RecycledStorage* syntax_storage = nullptr) && noexcept;
 
   [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] const LogicalPlan& logical_plan() const noexcept;
@@ -541,8 +573,6 @@ class PhysicalPlan final {
 
  private:
   friend class optimizer_detail::PhysicalPlanBuilder;
-
-  struct Impl;
 
   explicit PhysicalPlan(std::unique_ptr<Impl> impl) noexcept;
 
@@ -652,6 +682,10 @@ using OptimizeLogicalPlanResult = std::expected<PhysicalPlan, OptimizerError>;
 
 [[nodiscard]] OptimizeLogicalPlanResult OptimizeLogicalPlan(LogicalPlan logical_plan,
                                                             OptimizerOptions options = {});
+
+[[nodiscard]] OptimizeLogicalPlanResult OptimizeLogicalPlanReusing(
+    PhysicalPlan::RecycledStorage& storage, LogicalPlan logical_plan,
+    OptimizerOptions options = {});
 struct ExplainQueryPlanRow {
   std::int64_t id = 0;
   std::int64_t parent = 0;

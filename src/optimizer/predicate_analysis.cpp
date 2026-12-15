@@ -521,7 +521,7 @@ void MarkRequiredSourceValues(
 
 [[nodiscard]] LogEst EstimateIndexOutputLogEst(const BoundQueryView& bound_select,
                                                const CatalogIndex& index,
-                                               const PhysicalIndexScanNode& node,
+                                               const IndexCandidateNode& node,
                                                std::uint64_t index_rows) noexcept {
   const std::span<const std::uint64_t> prefixes =
       index.statistics.has_stat1 ? std::span<const std::uint64_t>{index.statistics.rows_per_prefix}
@@ -546,7 +546,7 @@ void MarkRequiredSourceValues(
 }
 
 [[nodiscard]] bool IsUniqueLookupShortcut(const BoundQueryView& bound_select,
-                                          const PhysicalIndexScanNode& node) noexcept {
+                                          const IndexCandidateNode& node) noexcept {
   return bound_select.catalog()->index(node.index).key_term_count <= kShortcutIndexTermLimit &&
          IsOneRowIndexLookup(bound_select, node);
 }
@@ -1881,7 +1881,7 @@ AccessPathCost RowIdCost(std::uint64_t rows, bool shortcut) noexcept {
 }
 
 bool IsOneRowIndexLookup(const BoundQueryView& bound_select,
-                         const PhysicalIndexScanNode& node) noexcept {
+                         const IndexCandidateNode& node) noexcept {
   if (IndexHasInSource(node)) {
     return false;
   }

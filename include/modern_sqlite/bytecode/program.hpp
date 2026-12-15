@@ -1862,7 +1862,7 @@ class BytecodeProgram final {
 
  private:
   friend class ProgramBuilder;
-
+  friend class RecycledProgramStorage;
   struct ConstructTag final {
     explicit ConstructTag() = default;
   };
@@ -2128,6 +2128,7 @@ class ProgramBuilder final {
       std::vector<ResultColumnMetadata> result_columns) &&;
 
  private:
+  friend class RecycledProgramStorage;
   [[nodiscard]] ProgramResult<void> PrepareForBuild(
       std::vector<ResultColumnMetadata> result_columns);
   struct PendingSubroutine {
@@ -2155,12 +2156,12 @@ class ProgramBuilder final {
 
   [[nodiscard]] ProgramResult<void> CheckLabel(Label label) const noexcept;
   [[nodiscard]] ProgramResult<void> CheckUsable() const noexcept;
-  [[nodiscard]] ProgramResult<InstructionAddress> AppendInstruction(Instruction instruction);
-  [[nodiscard]] ProgramResult<InstructionAddress> AppendPatched(Instruction instruction,
+  [[nodiscard]] ProgramResult<InstructionAddress> AppendInstruction(const Instruction& instruction);
+  [[nodiscard]] ProgramResult<InstructionAddress> AppendPatched(const Instruction& instruction,
                                                                 Label target);
-  [[nodiscard]] ProgramResult<InstructionAddress> AppendPatched2(Instruction instruction,
+  [[nodiscard]] ProgramResult<InstructionAddress> AppendPatched2(const Instruction& instruction,
                                                                  Label target0, Label target1);
-  [[nodiscard]] ProgramResult<InstructionAddress> AppendPatched3(Instruction instruction,
+  [[nodiscard]] ProgramResult<InstructionAddress> AppendPatched3(const Instruction& instruction,
                                                                  Label target0, Label target1,
                                                                  Label target2);
   [[nodiscard]] ProgramResult<void> ReserveOwnedBytes(std::size_t bytes) noexcept;

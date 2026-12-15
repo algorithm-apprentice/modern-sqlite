@@ -1189,6 +1189,88 @@ class Parser;
 
 class SyntaxTree final {
  public:
+  // Opaque reusable buffer pool for SyntaxTree arenas detached from any parsed statement.
+  class RecycledStorage final {
+   public:
+    RecycledStorage() noexcept = default;
+    RecycledStorage(const RecycledStorage&) = delete;
+    RecycledStorage& operator=(const RecycledStorage&) = delete;
+    RecycledStorage(RecycledStorage&& other) noexcept
+        : source_(std::move(other.source_)),
+          expressions_(std::move(other.expressions_)),
+          select_queries_(std::move(other.select_queries_)),
+          result_columns_(std::move(other.result_columns_)),
+          result_columns_count_(std::exchange(other.result_columns_count_, 0U)),
+          from_(std::move(other.from_)),
+          from_count_(std::exchange(other.from_count_, 0U)),
+          order_by_(std::move(other.order_by_)),
+          ctes_(std::move(other.ctes_)),
+          expr_lists_(std::move(other.expr_lists_)),
+          expr_lists_count_(std::exchange(other.expr_lists_count_, 0U)) {}
+    RecycledStorage& operator=(RecycledStorage&& other) noexcept {
+      if (this != &other) {
+        source_ = std::move(other.source_);
+        expressions_ = std::move(other.expressions_);
+        select_queries_ = std::move(other.select_queries_);
+        result_columns_ = std::move(other.result_columns_);
+        result_columns_count_ = std::exchange(other.result_columns_count_, 0U);
+        from_ = std::move(other.from_);
+        from_count_ = std::exchange(other.from_count_, 0U);
+        order_by_ = std::move(other.order_by_);
+        ctes_ = std::move(other.ctes_);
+        expr_lists_ = std::move(other.expr_lists_);
+        expr_lists_count_ = std::exchange(other.expr_lists_count_, 0U);
+      }
+      return *this;
+    }
+    ~RecycledStorage() = default;
+
+    [[nodiscard]] bool empty() const noexcept {
+      return source_.capacity() <= std::string{}.capacity() && expressions_.capacity() == 0U &&
+             select_queries_.capacity() == 0U && result_columns_count_ == 0U && from_count_ == 0U &&
+             order_by_.capacity() == 0U && ctes_.capacity() == 0U && expr_lists_count_ == 0U;
+    }
+
+    void Reset() noexcept {
+      std::string{}.swap(source_);
+      std::vector<Expression>{}.swap(expressions_);
+      std::vector<SelectStatement>{}.swap(select_queries_);
+      for (auto& buf : result_columns_) {
+        std::vector<ResultColumn>{}.swap(buf);
+      }
+      result_columns_count_ = 0U;
+      for (auto& buf : from_) {
+        std::vector<TableSource>{}.swap(buf);
+      }
+      from_count_ = 0U;
+      std::vector<OrderingTerm>{}.swap(order_by_);
+      std::vector<CommonTableExpression>{}.swap(ctes_);
+      for (auto& buf : expr_lists_) {
+        std::vector<ExpressionId>{}.swap(buf);
+      }
+      expr_lists_count_ = 0U;
+    }
+
+   private:
+    friend class SyntaxTree;
+    friend class syntax_detail::Parser;
+
+    static constexpr std::size_t kCoreSlots = 2U;
+    static constexpr std::size_t kExprListSlots = 4U;
+
+    std::string source_{};
+    std::vector<Expression> expressions_{};
+    std::vector<SelectStatement> select_queries_{};
+    std::array<std::vector<ResultColumn>, kCoreSlots> result_columns_{};
+    std::size_t result_columns_count_ = 0U;
+    std::array<std::vector<TableSource>, kCoreSlots> from_{};
+    std::size_t from_count_ = 0U;
+    std::vector<OrderingTerm> order_by_{};
+    std::vector<CommonTableExpression> ctes_{};
+    std::array<std::vector<ExpressionId>, kExprListSlots> expr_lists_{};
+    std::size_t expr_lists_count_ = 0U;
+  };
+
   [[nodiscard]] static Result<SyntaxTree> Create(std::string source,
                                                  std::vector<Expression> expressions,
                                                  Statement statement,
@@ -1201,6 +1283,8 @@ class SyntaxTree final {
   SyntaxTree(SyntaxTree&&) noexcept = default;
   SyntaxTree& operator=(SyntaxTree&&) noexcept = default;
   ~SyntaxTree() = default;
+
+  void ReleaseStorageForReuse(RecycledStorage& storage) && noexcept;
 
   [[nodiscard]] Utf8View source() const noexcept { return Utf8View{source_}; }
   [[nodiscard]] ExplainMode explain_mode() const noexcept { return explain_mode_; }

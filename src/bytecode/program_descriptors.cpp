@@ -1,3 +1,4 @@
+#include "modern_sqlite/bytecode/program_pool.hpp"
 #include "program_internal.hpp"
 
 namespace modern_sqlite::bytecode_detail {
@@ -204,18 +205,19 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
   const std::size_t max_bytes = limits.maximum_owned_bytes;
   // Fast zero-overflow-branch path for typical small/medium queries with default or large limits.
   if (max_bytes >= (std::size_t{1} << 20U) && input.write_cursors.capacity() == 0U &&
-      input.sorters.capacity() == 0U && input.hash_groups.capacity() == 0U &&
-      input.hash_joins.capacity() == 0U && input.relations.capacity() == 0U &&
-      input.record_comparisons.capacity() == 0U && input.windows.capacity() == 0U &&
-      input.conflict_deletes.capacity() == 0U && input.subroutines.capacity() == 0U &&
-      input.coroutines.capacity() == 0U && input.instructions.capacity() <= 4096U &&
-      input.constants.capacity() <= 4096U && input.symbols.capacity() <= 4096U &&
-      input.cursors.capacity() <= 256U && input.top_ns.capacity() <= 64U &&
+      input.sorters.capacity() == 0U && input.hash_joins.capacity() == 0U &&
+      input.relations.capacity() == 0U && input.record_comparisons.capacity() == 0U &&
+      input.windows.capacity() == 0U && input.conflict_deletes.capacity() == 0U &&
+      input.subroutines.capacity() == 0U && input.coroutines.capacity() == 0U &&
+      input.instructions.capacity() <= 4096U && input.constants.capacity() <= 4096U &&
+      input.symbols.capacity() <= 4096U && input.cursors.capacity() <= 256U &&
+      input.top_ns.capacity() <= 64U && input.hash_groups.capacity() <= 64U &&
       input.result_columns.capacity() <= 256U && input.aggregates.capacity() <= 256U) [[likely]] {
     std::size_t lb = (input.constants.size() * sizeof(SqlValue)) +
                      (input.symbols.size() * sizeof(std::string)) +
                      (input.cursors.size() * sizeof(ReadCursorDescriptor)) +
                      (input.top_ns.size() * sizeof(OrderingRecordDescriptor)) +
+                     (input.hash_groups.size() * sizeof(HashGroupDescriptor)) +
                      (input.result_columns.size() * sizeof(ResultColumnMetadata)) +
                      (input.instructions.size() * sizeof(Instruction)) +
                      (input.aggregates.size() * sizeof(AggregateDescriptor));
@@ -223,6 +225,7 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
                      (input.symbols.capacity() * sizeof(std::string)) +
                      (input.cursors.capacity() * sizeof(ReadCursorDescriptor)) +
                      (input.top_ns.capacity() * sizeof(OrderingRecordDescriptor)) +
+                     (input.hash_groups.capacity() * sizeof(HashGroupDescriptor)) +
                      (input.result_columns.capacity() * sizeof(ResultColumnMetadata)) +
                      (input.instructions.capacity() * sizeof(Instruction)) +
                      (input.aggregates.capacity() * sizeof(AggregateDescriptor));
@@ -270,6 +273,21 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
         }
         lb += top_n.key_columns.size() * sizeof(OrderingColumnMetadata);
         rb += top_n.key_columns.capacity() * sizeof(OrderingColumnMetadata);
+      }
+    }
+    if (simple_ok) {
+      for (const auto& hg : input.hash_groups) {
+        if (hg.key_columns.capacity() > 1024U || hg.aggregates.capacity() > 1024U ||
+            hg.aggregate_has_filter.capacity() > 1024U) {
+          simple_ok = false;
+          break;
+        }
+        lb += (hg.key_columns.size() * sizeof(OrderingColumnMetadata)) +
+              (hg.aggregates.size() * sizeof(AggregateDescriptor)) +
+              (hg.aggregate_has_filter.size() * sizeof(std::uint8_t));
+        rb += (hg.key_columns.capacity() * sizeof(OrderingColumnMetadata)) +
+              (hg.aggregates.capacity() * sizeof(AggregateDescriptor)) +
+              (hg.aggregate_has_filter.capacity() * sizeof(std::uint8_t));
       }
     }
     if (simple_ok) {
@@ -1298,3 +1316,142 @@ ProgramResult<void> CheckTextAndMetadata(const ProgramInput& input) {
 }
 
 }  // namespace modern_sqlite::bytecode_detail
+
+namespace modern_sqlite {
+
+void RecycledProgramStorage::Reset() noexcept {
+  slot_.reset();
+  std::vector<ResultColumnMetadata>{}.swap(result_columns_);
+  for (auto& buf : cursor_fields_) {
+    std::vector<CursorFieldSource>{}.swap(buf);
+  }
+  cursor_fields_count_ = 0U;
+  for (auto& buf : index_columns_) {
+    std::vector<IndexColumnMetadata>{}.swap(buf);
+  }
+  index_columns_count_ = 0U;
+}
+
+void RecycledProgramStorage::TryRecycle(std::shared_ptr<BytecodeProgram>& program) noexcept {
+  if (slot_ != nullptr || program == nullptr || program.use_count() != 1L) {
+    return;
+  }
+  const auto trim = [](auto& vec, std::size_t max_cap) noexcept {
+    if (!vec.empty()) {
+      vec.clear();
+    }
+    if (vec.capacity() > max_cap) {
+      std::remove_reference_t<decltype(vec)>{}.swap(vec);
+    }
+  };
+  ProgramInput& input = program->input_;
+  for (ReadCursorDescriptor& cur : input.cursors) {
+    if (cursor_fields_count_ < kMaxRecycledCursors && cur.fields.capacity() > 0U &&
+        cur.fields.capacity() <= 64U) {
+      cur.fields.clear();
+      cursor_fields_[cursor_fields_count_++] = std::move(cur.fields);
+    }
+    if (index_columns_count_ < kMaxRecycledCursors && cur.index_columns.capacity() > 0U &&
+        cur.index_columns.capacity() <= 16U) {
+      cur.index_columns.clear();
+      index_columns_[index_columns_count_++] = std::move(cur.index_columns);
+    }
+  }
+  if (result_columns_.capacity() == 0U && input.result_columns.capacity() > 0U &&
+      input.result_columns.capacity() <= 32U) {
+    input.result_columns.clear();
+    result_columns_ = std::move(input.result_columns);
+  }
+  input.schema_version = {};
+  input.statement_kind = ProgramStatementKind::Select;
+  input.transaction_access = ProgramTransactionAccess::Read;
+  input.rollback_mode = ProgramRollbackMode::TransactionScope;
+  input.write_effects = {};
+  input.mutation_result = {};
+  input.register_count = 0U;
+  input.parameter_count = 0U;
+  input.once_site_count = 0U;
+  input.requires_database_snapshot = false;
+  trim(input.constants, 64U);
+  trim(input.symbols, 32U);
+  trim(input.cursors, 16U);
+  trim(input.write_cursors, 16U);
+  trim(input.sorters, 8U);
+  trim(input.top_ns, 8U);
+  trim(input.hash_groups, 8U);
+  trim(input.hash_joins, 8U);
+  trim(input.relations, 8U);
+  trim(input.record_comparisons, 16U);
+  trim(input.result_columns, 32U);
+  trim(input.instructions, 256U);
+  trim(input.aggregates, 16U);
+  trim(input.windows, 8U);
+  trim(input.conflict_deletes, 8U);
+  trim(input.subroutines, 8U);
+  trim(input.coroutines, 8U);
+  program->metrics_ = {};
+  trim(program->relation_borrowers_, 8U);
+  trim(program->coroutine_ownership_, 16U);
+  slot_ = std::move(program);
+}
+
+std::vector<ResultColumnMetadata> RecycledProgramStorage::TakeResultColumnsBuffer() noexcept {
+  std::vector<ResultColumnMetadata> out = std::move(result_columns_);
+  out.clear();
+  return out;
+}
+
+std::vector<CursorFieldSource> RecycledProgramStorage::TakeCursorFieldsBuffer(
+    std::size_t min_capacity) noexcept {
+  if (cursor_fields_count_ == 0U) {
+    return {};
+  }
+  std::size_t chosen = cursor_fields_count_ - 1U;
+  if (min_capacity > 0U && cursor_fields_count_ > 1U) {
+    std::size_t best_fit = cursor_fields_count_;
+    std::size_t largest = 0U;
+    for (std::size_t i = 0U; i < cursor_fields_count_; ++i) {
+      const std::size_t cap = cursor_fields_[i].capacity();
+      if (cap >= min_capacity &&
+          (best_fit == cursor_fields_count_ || cap < cursor_fields_[best_fit].capacity())) {
+        best_fit = i;
+      }
+      if (cap > cursor_fields_[largest].capacity()) {
+        largest = i;
+      }
+    }
+    chosen = best_fit != cursor_fields_count_ ? best_fit : largest;
+  }
+  std::vector<CursorFieldSource> out = std::move(cursor_fields_[chosen]);
+  --cursor_fields_count_;
+  if (chosen != cursor_fields_count_) {
+    cursor_fields_[chosen] = std::move(cursor_fields_[cursor_fields_count_]);
+  }
+  out.clear();
+  return out;
+}
+
+std::vector<IndexColumnMetadata> RecycledProgramStorage::TakeIndexColumnsBuffer(
+    std::size_t min_capacity) noexcept {
+  if (index_columns_count_ == 0U) {
+    return {};
+  }
+  std::size_t chosen = index_columns_count_ - 1U;
+  if (min_capacity > 0U && index_columns_count_ > 1U) {
+    for (std::size_t i = 0U; i < index_columns_count_; ++i) {
+      if (index_columns_[i].capacity() >= min_capacity) {
+        chosen = i;
+        break;
+      }
+    }
+  }
+  std::vector<IndexColumnMetadata> out = std::move(index_columns_[chosen]);
+  --index_columns_count_;
+  if (chosen != index_columns_count_) {
+    index_columns_[chosen] = std::move(index_columns_[index_columns_count_]);
+  }
+  out.clear();
+  return out;
+}
+
+}  // namespace modern_sqlite

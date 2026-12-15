@@ -78,27 +78,43 @@ bool StatementBinder::NeedsConstructionNormalization() const {
   });
 }
 
-BindExpected<void> StatementBinder::AssignParameters() {
+BindExpected<void> StatementBinder::AssignParameters(std::span<ParameterOccurrence> precollected,
+                                                     bool already_sorted) {
   if (NeedsConstructionNormalization()) {
     return NormalizeConstruction();
   }
   if (!has_parameters_) {
     return {};
   }
-  std::vector<ParameterOccurrence> occurrences;
-  for (std::size_t index = 0; index < tree_.expressions().size(); ++index) {
-    const Expression& expression = tree_.expressions()[index];
-    const auto* variable = std::get_if<VariableExpression>(&expression.payload);
-    if (variable != nullptr) {
-      occurrences.push_back(ParameterOccurrence{
-          .expression = ExpressionId{index},
-          .span = variable->token,
-      });
+  compiler_detail::SmallVector<ParameterOccurrence, 8U> owned_occurrences;
+  std::span<ParameterOccurrence> occurrences = precollected;
+  if (occurrences.empty()) {
+    bool sorted = true;
+    std::size_t last_begin = 0U;
+    for (std::size_t index = 0; index < tree_.expressions().size(); ++index) {
+      const Expression& expression = tree_.expressions()[index];
+      const auto* variable = std::get_if<VariableExpression>(&expression.payload);
+      if (variable != nullptr) {
+        const std::size_t begin = variable->token.begin().value();
+        if (!owned_occurrences.empty() && begin < last_begin) {
+          sorted = false;
+        }
+        last_begin = begin;
+        owned_occurrences.push_back(ParameterOccurrence{
+            .expression = ExpressionId{index},
+            .span = variable->token,
+        });
+      }
     }
+    occurrences =
+        std::span<ParameterOccurrence>{owned_occurrences.data(), owned_occurrences.size()};
+    already_sorted = sorted;
   }
-  std::ranges::sort(occurrences, {}, [](const ParameterOccurrence& occurrence) {
-    return occurrence.span.begin().value();
-  });
+  if (!already_sorted) {
+    std::ranges::sort(occurrences, {}, [](const ParameterOccurrence& occurrence) {
+      return occurrence.span.begin().value();
+    });
+  }
 
   ParameterAssignmentState assignment;
   for (const ParameterOccurrence& occurrence : occurrences) {

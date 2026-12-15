@@ -1068,7 +1068,14 @@ Status WriteStatement::Impl::Finalize(std::shared_ptr<WriteSession::State>* rele
     if (state != nullptr && state->recycled_vm.empty()) {
       state->recycled_vm = std::move(execution->vm).ReleaseStorageForReuse();
     }
+    std::shared_ptr<BytecodeProgram> program_to_recycle;
+    if (state != nullptr && state->recycled_program.empty()) {
+      program_to_recycle = std::move(execution->program);
+    }
     execution.reset();
+    if (program_to_recycle != nullptr) {
+      state->recycled_program.TryRecycle(program_to_recycle);
+    }
     parameter_names.clear();
     sql.clear();
     lifecycle = StatementState::Finalized;
@@ -1122,8 +1129,16 @@ Status WriteStatement::Impl::Finalize(std::shared_ptr<WriteSession::State>* rele
       state->recycled_vm.empty()) {
     state->recycled_vm = std::move(execution->vm).ReleaseStorageForReuse();
   }
+  std::shared_ptr<BytecodeProgram> program_to_recycle;
+  if (!error.has_value() && execution != nullptr && state != nullptr &&
+      cache_slot == session_detail::PreparedReadCache::kNoSlot && state->recycled_program.empty()) {
+    program_to_recycle = std::move(execution->program);
+  }
   cache_slot = session_detail::PreparedReadCache::kNoSlot;
   execution.reset();
+  if (program_to_recycle != nullptr) {
+    state->recycled_program.TryRecycle(program_to_recycle);
+  }
   cold.reset();
   extra_statements.Discard();
   parameter_names.clear();
@@ -1223,8 +1238,16 @@ void WriteStatement::Impl::FinalizeNoThrow(
   if (execution != nullptr && state != nullptr && state->recycled_vm.empty()) {
     state->recycled_vm = std::move(execution->vm).ReleaseStorageForReuse();
   }
+  std::shared_ptr<BytecodeProgram> program_to_recycle;
+  if (execution != nullptr && state != nullptr &&
+      cache_slot == session_detail::PreparedReadCache::kNoSlot && state->recycled_program.empty()) {
+    program_to_recycle = std::move(execution->program);
+  }
   cache_slot = session_detail::PreparedReadCache::kNoSlot;
   execution.reset();
+  if (program_to_recycle != nullptr) {
+    state->recycled_program.TryRecycle(program_to_recycle);
+  }
   cold.reset();
   extra_statements.Discard();
   parameter_names.clear();

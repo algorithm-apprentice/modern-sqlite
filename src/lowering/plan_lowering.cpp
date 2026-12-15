@@ -483,16 +483,18 @@ LoweringResult<void> PlanLowerer::PrepareMutationQueries() {
 }
 
 LoweringResult<void> PlanLowerer::CreateStatementBuilder(CatalogVersion version) {
-  auto created = ProgramBuilder::EmplaceInto(builder_,
-                                             SchemaVersionRequirement{
-                                                 .schema_cookie = version.schema_cookie,
-                                                 .generation = version.generation,
-                                             },
-                                             ProgramResourceCounts{
-                                                 .registers = 0,
-                                                 .parameters = parameter_count_,
-                                             },
-                                             limits_);
+  const SchemaVersionRequirement schema_req{
+      .schema_cookie = version.schema_cookie,
+      .generation = version.generation,
+  };
+  const ProgramResourceCounts resource_counts{
+      .registers = 0,
+      .parameters = parameter_count_,
+  };
+  auto created =
+      statement_.program_pool != nullptr
+          ? statement_.program_pool->EmplaceBuilder(builder_, schema_req, resource_counts, limits_)
+          : ProgramBuilder::EmplaceInto(builder_, schema_req, resource_counts, limits_);
   if (!created.has_value()) {
     return std::unexpected(ProgramFailure(created.error(), "unable to create bytecode builder"));
   }
@@ -611,7 +613,9 @@ LoweringResult<std::vector<ResultColumnMetadata>> PlanLowerer::EmitReadToBuilder
     return std::unexpected(std::move(caches.error()));
   }
 
-  std::vector<ResultColumnMetadata> result_columns;
+  std::vector<ResultColumnMetadata> result_columns =
+      statement_.program_pool != nullptr ? statement_.program_pool->TakeResultColumnsBuffer()
+                                         : std::vector<ResultColumnMetadata>{};
   result_columns.reserve(bound_select_->result_columns().size());
   for (const BoundResultColumn& column : bound_select_->result_columns()) {
     result_columns.push_back(ResultColumnMetadata{
@@ -644,8 +648,11 @@ LowerPlanSharedResult PlanLowerer::RunReadShared() {
   if (!cols.has_value()) {
     return std::unexpected(std::move(cols.error()));
   }
-  auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).BuildShared(std::move(*cols)),
-                                    "lowered bytecode failed verification");
+  auto built = ConvertProgramResult(
+      statement_.program_pool != nullptr
+          ? statement_.program_pool->BuildShared(std::move(AssumeValue(builder_)), std::move(*cols))
+          : std::move(AssumeValue(builder_)).BuildShared(std::move(*cols)),
+      "lowered bytecode failed verification");
   if (!built.has_value()) {
     return std::unexpected(std::move(built.error()));
   }
@@ -2167,6 +2174,19 @@ LowerPlanSharedResult LowerPlanShared(const PhysicalPlan& plan, ProgramLimits li
     });
   }
   lowering_detail::StatementLoweringState state;
+  return lowering_detail::PlanLowerer(plan, limits, state).RunReadShared();
+}
+
+LowerPlanSharedResult LowerPlanSharedReusing(RecycledProgramStorage& pool, const PhysicalPlan& plan,
+                                             ProgramLimits limits) {
+  if (!plan.valid()) {
+    return std::unexpected(PlanLoweringError{
+        .code = PlanLoweringErrorCode::InvalidInput,
+        .detail = "physical plan is invalid",
+    });
+  }
+  lowering_detail::StatementLoweringState state;
+  state.program_pool = &pool;
   return lowering_detail::PlanLowerer(plan, limits, state).RunReadShared();
 }
 

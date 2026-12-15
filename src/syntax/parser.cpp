@@ -3,14 +3,16 @@
 namespace modern_sqlite::syntax_detail {
 
 Parser::Parser(Utf8View source, ByteOffset base_offset, ParseOptions options,
-               ExplainMode explain_mode) noexcept
+               ExplainMode explain_mode, SyntaxTree::RecycledStorage* recycled) noexcept
     : source_(source),
       base_offset_(base_offset),
       lexer_(source),
       options_(options),
-      explain_mode_(explain_mode) {}
+      explain_mode_(explain_mode),
+      recycled_(recycled) {}
 Parser::Parser(Utf8View source, ByteOffset base_offset, ParseOptions options,
-               ExplainMode explain_mode, Token first_token, ByteOffset lexer_offset) noexcept
+               ExplainMode explain_mode, Token first_token, ByteOffset lexer_offset,
+               SyntaxTree::RecycledStorage* recycled) noexcept
     : source_(source),
       base_offset_(base_offset),
       lexer_(source, lexer_offset),
@@ -18,14 +20,36 @@ Parser::Parser(Utf8View source, ByteOffset base_offset, ParseOptions options,
       lookahead_count_(1U),
       last_read_kind_(first_token.kind),
       options_(options),
-      explain_mode_(explain_mode) {}
+      explain_mode_(explain_mode),
+      recycled_(recycled) {}
 ParseResult Parser::Parse() {
+  if (recycled_ != nullptr) {
+    expressions_ = std::move(recycled_->expressions_);
+    expressions_.clear();
+    select_queries_ = std::move(recycled_->select_queries_);
+    select_queries_.clear();
+  }
+  const auto return_on_error = [&]() noexcept {
+    if (recycled_ != nullptr) {
+      expressions_.clear();
+      if (expressions_.capacity() <= 256U) {
+        recycled_->expressions_ = std::move(expressions_);
+      }
+      select_queries_.clear();
+      if (select_queries_.capacity() <= 8U) {
+        recycled_->select_queries_ = std::move(select_queries_);
+      }
+    }
+  };
   const std::size_t estimated_expressions =
       std::clamp<std::size_t>(source_.size_bytes() / 7U, 8U, 256U);
-  expressions_.reserve(estimated_expressions);
+  if (expressions_.capacity() < estimated_expressions) {
+    expressions_.reserve(estimated_expressions);
+  }
   expression_depths_.reserve(estimated_expressions);
   StatementResult statement = ParseStatement();
   if (!statement.has_value()) {
+    return_on_error();
     return std::unexpected(statement.error());
   }
 
@@ -42,14 +66,18 @@ ParseResult Parser::Parse() {
     source_end = StatementSpan(*statement).end().value();
     next_offset = AbsoluteOffset(terminator.span.begin());
   } else if (terminator.kind == TokenKind::Illegal) {
+    return_on_error();
     return std::unexpected(IllegalToken(terminator));
   } else {
+    return_on_error();
     return std::unexpected(Unexpected(terminator, ParseExpectation::EndOfStatement));
   }
 
-  std::string owned_source{
-      source_.bytes().substr(0, source_end),
-  };
+  std::string owned_source;
+  if (recycled_ != nullptr && recycled_->source_.capacity() != 0U) {
+    owned_source = std::move(recycled_->source_);
+  }
+  owned_source.assign(source_.bytes().substr(0, source_end));
 #ifdef NDEBUG
   (void)invariant_token;
   ParseOutput output{
@@ -343,6 +371,10 @@ std::expected<ParsedFunctionOpening, ParseError> Parser::ParseFunctionOpening() 
 std::expected<ParsedFunctionArguments, ParseError> Parser::ParseFunctionArguments(
     bool quantified, std::size_t recursion_depth) {
   ParsedFunctionArguments parsed;
+  if (recycled_ != nullptr && recycled_->expr_lists_count_ > 0U) {
+    parsed.values = std::move(recycled_->expr_lists_[--recycled_->expr_lists_count_]);
+    parsed.values.clear();
+  }
   if (Peek().kind == TokenKind::Asterisk && !quantified) {
     ExpressionResult wildcard =
         ParseAtomicPrefix(Peek(), ExpressionOptions{.allow_wildcard = true});
@@ -1696,7 +1728,8 @@ namespace {
 
 }  // namespace
 
-ParseResult ParseOne(Utf8View source, ParseOptions options) {
+[[nodiscard]] ParseResult ParseOneImpl(Utf8View source, ParseOptions options,
+                                       SyntaxTree::RecycledStorage* recycled) {
   if (source.size_bytes() > options.maximum_source_bytes) {
     const SourceSpan span = syntax_detail::MakeSpan(ByteOffset{0}, ByteOffset{source.size_bytes()});
     return std::unexpected(ParseError{
@@ -1780,13 +1813,23 @@ ParseResult ParseOne(Utf8View source, ParseOptions options) {
       const ByteOffset local_lexer_offset{lexer.position().value() - statement_begin};
       return syntax_detail::Parser{statement_source, first_stmt_token.span.begin(),
                                    options,          explain_mode,
-                                   local_first,      local_lexer_offset}
+                                   local_first,      local_lexer_offset,
+                                   recycled}
           .Parse();
     }
     return syntax_detail::Parser{statement_source, first_stmt_token.span.begin(), options,
-                                 explain_mode}
+                                 explain_mode, recycled}
         .Parse();
   }
+}
+
+ParseResult ParseOne(Utf8View source, ParseOptions options) {
+  return ParseOneImpl(source, options, nullptr);
+}
+
+ParseResult ParseOneReusing(SyntaxTree::RecycledStorage& storage, Utf8View source,
+                            ParseOptions options) {
+  return ParseOneImpl(source, options, &storage);
 }
 
 }  // namespace modern_sqlite

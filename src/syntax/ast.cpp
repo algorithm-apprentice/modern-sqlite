@@ -1292,4 +1292,57 @@ Result<SyntaxTree> SyntaxTree::CreateFromParser(std::string source,
                     std::move(select_queries), explain_mode,           source_offset};
 }
 
+void SyntaxTree::ReleaseStorageForReuse(RecycledStorage& storage) && noexcept {
+  const auto retain_vec = [](auto& dst, auto& src, std::size_t max_cap) noexcept {
+    if (!src.empty()) {
+      src.clear();
+    }
+    if (src.capacity() > 0U && src.capacity() <= max_cap) {
+      dst = std::move(src);
+    } else if (dst.capacity() > max_cap) {
+      std::remove_reference_t<decltype(dst)>{}.swap(dst);
+    }
+  };
+  const auto push_slot = [](auto& slots, std::size_t& count, auto& src,
+                            std::size_t max_cap) noexcept {
+    if (count < slots.size() && src.capacity() > 0U && src.capacity() <= max_cap) {
+      src.clear();
+      slots[count++] = std::move(src);
+    }
+  };
+  const auto harvest_select = [&](SelectStatement& select) noexcept {
+    if (select.with_clause.has_value()) {
+      retain_vec(storage.ctes_, select.with_clause->expressions, 8U);
+    }
+    if (auto* core = std::get_if<SelectCore>(&select.first); core != nullptr) {
+      push_slot(storage.result_columns_, storage.result_columns_count_, core->result_columns, 32U);
+      push_slot(storage.from_, storage.from_count_, core->from, 16U);
+      push_slot(storage.expr_lists_, storage.expr_lists_count_, core->group_by, 16U);
+    }
+    retain_vec(storage.order_by_, select.order_by, 16U);
+  };
+  source_.clear();
+  if (source_.capacity() > 0U && source_.capacity() <= 2048U) {
+    storage.source_ = std::move(source_);
+  } else if (storage.source_.capacity() > 2048U) {
+    std::string{}.swap(storage.source_);
+  }
+  for (Expression& expr : expressions_) {
+    if (storage.expr_lists_count_ >= RecycledStorage::kExprListSlots) {
+      break;
+    }
+    if (auto* fn = std::get_if<FunctionCallExpression>(&expr.payload); fn != nullptr) {
+      push_slot(storage.expr_lists_, storage.expr_lists_count_, fn->arguments, 16U);
+    }
+  }
+  retain_vec(storage.expressions_, expressions_, 256U);
+  if (auto* select = std::get_if<SelectStatement>(&statement_); select != nullptr) {
+    harvest_select(*select);
+  }
+  for (SelectStatement& nested : select_queries_) {
+    harvest_select(nested);
+  }
+  retain_vec(storage.select_queries_, select_queries_, 8U);
+}
+
 }  // namespace modern_sqlite

@@ -8,14 +8,24 @@ namespace modern_sqlite::binder_detail {
 class StatementBinder final {
  public:
   StatementBinder(SyntaxTree tree, CatalogSnapshotPtr catalog, BindEnvironment environment,
-                  BindOptions options, const TriggerBindContext* trigger_context = nullptr)
-      : owned_impl_(std::make_unique<BoundSelect::Impl>(std::move(tree))),
+                  BindOptions options, const TriggerBindContext* trigger_context = nullptr,
+                  std::unique_ptr<BoundSelect::Impl> recycled_impl = nullptr)
+      : owned_impl_(recycled_impl != nullptr
+                        ? (recycled_impl->Reinitialize(std::move(tree)), std::move(recycled_impl))
+                        : std::make_unique<BoundSelect::Impl>(std::move(tree))),
         impl_(owned_impl_.get()),
-        tree_(impl_->syntax),
+        tree_(*impl_->syntax),
         catalog_(std::move(catalog)),
         environment_(environment),
         options_(options),
         trigger_context_(trigger_context) {}
+
+  [[nodiscard]] std::unique_ptr<BoundSelect::Impl> TakeOwnedImplForPool() noexcept {
+    if (owned_impl_ != nullptr) {
+      owned_impl_->ResetForPool();
+    }
+    return std::move(owned_impl_);
+  }
 
   [[nodiscard]] bool requires_schema_check() const noexcept { return schema_check_requested_; }
 
@@ -628,7 +638,8 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<void> AssignParameter(const ParameterOccurrence& occurrence,
                                                    ParameterAssignmentState& assignment);
 
-  [[nodiscard]] BindExpected<void> AssignParameters();
+  [[nodiscard]] BindExpected<void> AssignParameters(
+      std::span<ParameterOccurrence> precollected = {}, bool already_sorted = false);
 
   [[nodiscard]] bool ConstructionHasSubquery(ExpressionId id) const noexcept;
 
@@ -1038,32 +1049,32 @@ class StatementBinder final {
 
   [[nodiscard]] static std::span<const std::string> SourceColumnQualifiers(
       const SourceState& source) noexcept {
-    return source.column_qualifiers;
+    return source.column_qualifiers();
   }
 
   [[nodiscard]] static std::span<const std::string> SourceColumnQualifiers(
       const PreparedTableSource& source) noexcept {
-    return source.definition.subquery_column_qualifiers;
+    return source.definition.subquery_column_qualifiers();
   }
 
   [[nodiscard]] static std::span<const std::string> SourceColumnSchemas(
       const SourceState& source) noexcept {
-    return source.column_schemas;
+    return source.column_schemas();
   }
 
   [[nodiscard]] static std::span<const std::string> SourceColumnSchemas(
       const PreparedTableSource& source) noexcept {
-    return source.definition.subquery_column_schemas;
+    return source.definition.subquery_column_schemas();
   }
 
   [[nodiscard]] static std::span<const ParenthesizedColumnVisibility> SourceColumnVisibility(
       const SourceState& source) noexcept {
-    return source.column_visibility;
+    return source.column_visibility();
   }
 
   [[nodiscard]] static std::span<const ParenthesizedColumnVisibility> SourceColumnVisibility(
       const PreparedTableSource& source) noexcept {
-    return source.definition.subquery_column_visibility;
+    return source.definition.subquery_column_visibility();
   }
 
   [[nodiscard]] bool ColumnQualifierMatches(std::string_view column_qualifier,
@@ -1698,7 +1709,7 @@ class StatementBinder final {
   std::vector<DiscardedOrderBinding> discarded_order_bindings_;
   bool replaying_discarded_aggregate_ = false;
   compiler_detail::SmallVector<CoreBindingMetadata, 2U> core_metadata_;
-  std::vector<std::optional<BoundParameterId>> parameter_bindings_;
+  compiler_detail::SmallVector<std::optional<BoundParameterId>, 16U> parameter_bindings_;
   compiler_detail::SmallVector<SyntaxNormalization, 32U> syntax_normalization_;
   std::vector<NativeValuesConstruction> values_constructions_;
   std::uint32_t owned_next_values_producer_id_ = 0;

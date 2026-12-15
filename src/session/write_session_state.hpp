@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "modern_sqlite/binder/bound_statement.hpp"
+#include "modern_sqlite/bytecode/program_pool.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/pager/pager.hpp"
 #include "modern_sqlite/platform/vfs.hpp"
@@ -298,6 +299,11 @@ struct WriteSession::State final : public session_detail::PragmaVtabSessionHost 
   std::uint64_t touched_main_roots_mask = 0U;
   Vm::RecycledStorage recycled_vm{};
   std::unique_ptr<WriteStatement::Impl> recycled_statement{};
+  SyntaxTree::RecycledStorage recycled_syntax_tree{};
+  BoundSelect::RecycledStorage recycled_bound_select{};
+  LogicalPlan::RecycledStorage recycled_logical_plan{};
+  PhysicalPlan::RecycledStorage recycled_physical_plan{};
+  RecycledProgramStorage recycled_program{};
 
   void NoteTouchedTable(std::string_view table_name) noexcept {
     if (table_name.empty() || touched_tables.size() >= 512U) {
