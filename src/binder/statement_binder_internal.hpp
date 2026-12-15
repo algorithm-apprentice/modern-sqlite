@@ -1221,6 +1221,10 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<BoundExpressionId> BindExecutableLeaf(ExpressionId id, BindScope scope,
                                                                    std::size_t root_height);
 
+  [[nodiscard]] BindExpected<BoundExpressionId> BindExecutableBinaryLeaves(
+      ExpressionId id, const BinaryExpression& bin, SourceSpan span, BindScope scope,
+      std::size_t root_height);
+
   [[nodiscard]] BindingRootMethod SelectBindingRoot(ExpressionId id) const;
 
   [[nodiscard]] std::size_t BindingRootHeight(ExpressionId id, std::size_t requested_height) const;

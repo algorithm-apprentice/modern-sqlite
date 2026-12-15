@@ -300,6 +300,23 @@ std::optional<SourceSpan> StatementBinder::FirstConstructionCollation(
 BindExpected<void> StatementBinder::NormalizeExpressionConstruction(ExpressionId id) {
   const std::size_t index = id.value;
   const auto& expression = tree_.expressions()[index];
+  auto& normalized = syntax_normalization_[index];
+  if (const auto* ident = std::get_if<IdentifierExpression>(&expression.payload);
+      ident != nullptr) {
+    const std::size_t height = ident->name.parts.size();
+    if (auto admitted = ValidateResolutionHeight(height, expression.span); !admitted.has_value()) {
+      return admitted;
+    }
+    normalized.construction_height = static_cast<std::uint16_t>(height);
+    return {};
+  }
+  if (std::holds_alternative<VariableExpression>(expression.payload)) {
+    if (auto admitted = ValidateResolutionHeight(1U, expression.span); !admitted.has_value()) {
+      return admitted;
+    }
+    normalized.construction_height = 1U;
+    return {};
+  }
   if (const auto* literal = std::get_if<LiteralExpression>(&expression.payload);
       literal != nullptr) {
     if (auto validated = ValidateLiteralToken(
@@ -307,62 +324,75 @@ BindExpected<void> StatementBinder::NormalizeExpressionConstruction(ExpressionId
         !validated.has_value()) {
       return validated;
     }
+    normalized.has_local_function = literal->kind == LiteralKind::CurrentDate ||
+                                    literal->kind == LiteralKind::CurrentTime ||
+                                    literal->kind == LiteralKind::CurrentTimestamp;
+    if (literal->kind == LiteralKind::Integer &&
+        IntegerLiteralTruthHint(SpanText(literal->token)) == BoundTruthHint::AlwaysFalse) {
+      normalized.constant = ParserConstant::FalseInteger;
+    }
+    if (auto admitted = ValidateResolutionHeight(1U, expression.span); !admitted.has_value()) {
+      return admitted;
+    }
+    normalized.construction_height = 1U;
+    return {};
   }
-  auto& normalized = syntax_normalization_[index];
-  normalized.has_subquery = std::visit(
-      [this](const auto& payload) -> bool {
-        using Payload = std::decay_t<decltype(payload)>;
-        const auto child_has_subquery = [this](ExpressionId child) {
-          return ConstructionHasSubquery(child);
-        };
-        if constexpr (std::is_same_v<Payload, SubqueryExpression>) {
-          return true;
-        } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
-                             std::is_same_v<Payload, CastExpression> ||
-                             std::is_same_v<Payload, NullTestExpression>) {
-          return child_has_subquery(payload.operand);
-        } else if constexpr (std::is_same_v<Payload, BetweenExpression>) {
-          return child_has_subquery(payload.operand) || child_has_subquery(payload.low) ||
-                 child_has_subquery(payload.high);
-        } else if constexpr (std::is_same_v<Payload, CaseExpression>) {
-          if (payload.base.has_value() && child_has_subquery(*payload.base)) {
+  if (has_subquery_expressions_) {
+    normalized.has_subquery = std::visit(
+        [this](const auto& payload) -> bool {
+          using Payload = std::decay_t<decltype(payload)>;
+          const auto child_has_subquery = [this](ExpressionId child) {
+            return ConstructionHasSubquery(child);
+          };
+          if constexpr (std::is_same_v<Payload, SubqueryExpression>) {
             return true;
-          }
-          for (const CaseWhenClause& branch : payload.branches) {
-            if (child_has_subquery(branch.when) || child_has_subquery(branch.then)) {
+          } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
+                               std::is_same_v<Payload, CastExpression> ||
+                               std::is_same_v<Payload, NullTestExpression>) {
+            return child_has_subquery(payload.operand);
+          } else if constexpr (std::is_same_v<Payload, BetweenExpression>) {
+            return child_has_subquery(payload.operand) || child_has_subquery(payload.low) ||
+                   child_has_subquery(payload.high);
+          } else if constexpr (std::is_same_v<Payload, CaseExpression>) {
+            if (payload.base.has_value() && child_has_subquery(*payload.base)) {
               return true;
             }
-          }
-          return payload.else_expression.has_value() &&
-                 child_has_subquery(*payload.else_expression);
-        } else if constexpr (std::is_same_v<Payload, ParenthesizedExpression>) {
-          return child_has_subquery(payload.inner);
-        } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
-          return child_has_subquery(payload.left) || child_has_subquery(payload.right) ||
-                 (payload.escape.has_value() && child_has_subquery(*payload.escape));
-        } else if constexpr (std::is_same_v<Payload, FunctionCallExpression>) {
-          if (std::ranges::any_of(payload.arguments, child_has_subquery)) {
-            return true;
-          }
-          if (payload.over.has_value()) {
-            if (std::ranges::any_of(payload.over->partition_by, child_has_subquery) ||
-                std::ranges::any_of(payload.over->order_by, [&](const OrderingTerm& term) {
-                  return child_has_subquery(term.expression);
-                })) {
+            for (const CaseWhenClause& branch : payload.branches) {
+              if (child_has_subquery(branch.when) || child_has_subquery(branch.then)) {
+                return true;
+              }
+            }
+            return payload.else_expression.has_value() &&
+                   child_has_subquery(*payload.else_expression);
+          } else if constexpr (std::is_same_v<Payload, ParenthesizedExpression>) {
+            return child_has_subquery(payload.inner);
+          } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
+            return child_has_subquery(payload.left) || child_has_subquery(payload.right) ||
+                   (payload.escape.has_value() && child_has_subquery(*payload.escape));
+          } else if constexpr (std::is_same_v<Payload, FunctionCallExpression>) {
+            if (std::ranges::any_of(payload.arguments, child_has_subquery)) {
               return true;
             }
+            if (payload.over.has_value()) {
+              if (std::ranges::any_of(payload.over->partition_by, child_has_subquery) ||
+                  std::ranges::any_of(payload.over->order_by, [&](const OrderingTerm& term) {
+                    return child_has_subquery(term.expression);
+                  })) {
+                return true;
+              }
+            }
+            return false;
+          } else if constexpr (std::is_same_v<Payload, InExpression>) {
+            return child_has_subquery(payload.operand) ||
+                   std::ranges::any_of(payload.values, child_has_subquery);
+          } else if constexpr (std::is_same_v<Payload, RaiseExpression>) {
+            return payload.message.has_value() && child_has_subquery(*payload.message);
+          } else {
+            return false;
           }
-          return false;
-        } else if constexpr (std::is_same_v<Payload, InExpression>) {
-          return child_has_subquery(payload.operand) ||
-                 std::ranges::any_of(payload.values, child_has_subquery);
-        } else if constexpr (std::is_same_v<Payload, RaiseExpression>) {
-          return payload.message.has_value() && child_has_subquery(*payload.message);
-        } else {
-          return false;
-        }
-      },
-      expression.payload);
+        },
+        expression.payload);
+  }
   normalized.has_local_function = ExpressionHasLocalFunction(
       expression,
       [this](ExpressionId child) { return syntax_normalization_[child.value].has_local_function; });
@@ -394,10 +424,6 @@ BindExpected<void> StatementBinder::NormalizeExpressionConstruction(ExpressionId
                IsParserTimeConstant(membership->values.front())) {
       normalized.membership = InSyntaxForm::SingletonEquality;
     }
-  } else if (const auto* literal = std::get_if<LiteralExpression>(&expression.payload);
-             literal != nullptr && literal->kind == LiteralKind::Integer &&
-             IntegerLiteralTruthHint(SpanText(literal->token)) == BoundTruthHint::AlwaysFalse) {
-    normalized.constant = ParserConstant::FalseInteger;
   } else if (const auto* unary = std::get_if<UnaryExpression>(&expression.payload);
              unary != nullptr) {
     normalized.unary_positive = unary->op == UnaryOperator::Positive;

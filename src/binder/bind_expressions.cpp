@@ -101,12 +101,34 @@ BindExpected<StatementBinder::BindingOutput<purpose>> StatementBinder::BindExpre
     }
   }
   if constexpr (purpose == BindingPurpose::Executable) {
-    if (ordinary_names_ == nullptr && syntax_normalization_.empty()) {
-      const auto& payload = tree_.expression(id).payload;
+    if (ordinary_names_ == nullptr &&
+        (syntax_normalization_.empty() ||
+         syntax_normalization_[id.value].constant == ParserConstant::None)) {
+      const Expression& expression = tree_.expression(id);
+      const auto& payload = expression.payload;
       if (std::holds_alternative<LiteralExpression>(payload) ||
           std::holds_alternative<IdentifierExpression>(payload) ||
           std::holds_alternative<VariableExpression>(payload)) {
         return BindExecutableLeaf(id, scope, root_height);
+      }
+      if (const auto* bin = std::get_if<BinaryExpression>(&payload);
+          bin != nullptr && !bin->escape.has_value() && bin->op != BinaryOperator::Regexp &&
+          bin->op != BinaryOperator::NotRegexp) {
+        const auto is_simple_leaf = [&](ExpressionId child_id) noexcept -> bool {
+          if (!syntax_normalization_.empty()) {
+            const auto& norm = syntax_normalization_[child_id.value];
+            if (norm.construction_binding.has_value() || norm.constant != ParserConstant::None) {
+              return false;
+            }
+          }
+          const auto& cp = tree_.expression(child_id).payload;
+          return std::holds_alternative<LiteralExpression>(cp) ||
+                 std::holds_alternative<IdentifierExpression>(cp) ||
+                 std::holds_alternative<VariableExpression>(cp);
+        };
+        if (is_simple_leaf(bin->left) && is_simple_leaf(bin->right)) [[likely]] {
+          return BindExecutableBinaryLeaves(id, *bin, expression.span, scope, root_height);
+        }
       }
     }
   }
@@ -224,6 +246,111 @@ BindExpected<BoundExpressionId> StatementBinder::BindExecutableLeaf(ExpressionId
     return *bound;
   }
   return RecordExpressionOrigin(*bound, id);
+}
+
+BindExpected<BoundExpressionId> StatementBinder::BindExecutableBinaryLeaves(
+    ExpressionId id, const BinaryExpression& bin, SourceSpan span, BindScope scope,
+    std::size_t root_height) {
+  const Expression& left_expr = tree_.expression(bin.left);
+  const Expression& right_expr = tree_.expression(bin.right);
+  const auto leaf_height = [](const Expression& e) noexcept -> std::size_t {
+    if (const auto* ident = std::get_if<IdentifierExpression>(&e.payload); ident != nullptr) {
+      return ident->name.parts.size();
+    }
+    return 1U;
+  };
+  const auto leaf_is_current_time = [](const Expression& e) noexcept -> bool {
+    const auto* lit = std::get_if<LiteralExpression>(&e.payload);
+    return lit != nullptr &&
+           (lit->kind == LiteralKind::CurrentDate || lit->kind == LiteralKind::CurrentTime ||
+            lit->kind == LiteralKind::CurrentTimestamp);
+  };
+  const std::size_t expr_height =
+      std::min(std::max(leaf_height(left_expr), leaf_height(right_expr)) + 1U,
+               kMaximumExpressionConstructionDepth + 1U);
+  const std::size_t height = (binding_validated_template_ || expression_owner_ == active_query_)
+                                 ? 0U
+                                 : (root_height != 0U ? root_height : expr_height);
+  if (!ResolutionHeightAllowed(height)) {
+    return std::unexpected(ResolutionHeightError(span));
+  }
+  const bool left_fn = leaf_is_current_time(left_expr);
+  const bool right_fn = leaf_is_current_time(right_expr);
+  const bool fn_flag = IsPatternOperation(bin.op) || left_fn || right_fn;
+  struct RestoreFastBinaryState {
+    StatementBinder& binder;
+    std::optional<BoundQueryId> previous_owner;
+    bool previous_value;
+    bool previous_subquery;
+    bool previous_function;
+    std::optional<BoundOnOrigin> previous_on_origin;
+    std::size_t height;
+    ~RestoreFastBinaryState() {
+      binder.resolution_height_ -= height;
+      binder.expression_owner_ = previous_owner;
+      binder.active_value_required_ = previous_value;
+      binder.active_syntax_query_flag_ = previous_subquery;
+      binder.active_syntax_function_flag_ = previous_function;
+      binder.active_on_origin_ = previous_on_origin;
+    }
+  };
+  const RestoreFastBinaryState restore{
+      .binder = *this,
+      .previous_owner = std::exchange(expression_owner_, active_query_),
+      .previous_value =
+          std::exchange(active_value_required_, scope.requires_value && !binding_only_),
+      .previous_subquery = std::exchange(active_syntax_query_flag_, false),
+      .previous_function = std::exchange(active_syntax_function_flag_, left_fn),
+      .previous_on_origin = std::exchange(active_on_origin_, scope.on_origin),
+      .height = height,
+  };
+  resolution_height_ += height;
+  const auto bind_leaf_child = [&](ExpressionId cid,
+                                   const Expression& cexpr) -> BindExpected<BoundExpressionId> {
+    BindExpected<BoundExpressionId> res =
+        std::unexpected(BinderError(BindErrorCode::InternalInvariant, cexpr.span, "invalid leaf"));
+    if (const auto* ident = std::get_if<IdentifierExpression>(&cexpr.payload); ident != nullptr) {
+      res = BindIdentifier(*ident, scope);
+    } else if (const auto* lit = std::get_if<LiteralExpression>(&cexpr.payload); lit != nullptr) {
+      res = BindLiteral(*lit, cexpr.span, scope);
+    } else {
+      res = BindVariable(cid, std::get<VariableExpression>(cexpr.payload), cexpr.span);
+    }
+    if (!res.has_value()) {
+      return res;
+    }
+    if (res->value() < impl_->expression_origins.size() && cid.value < tree_.expressions().size()) {
+      auto& origin = impl_->expression_origins[res->value()];
+      if (!origin.has_value()) {
+        origin = cid;
+      }
+      return *res;
+    }
+    return RecordExpressionOrigin(*res, cid);
+  };
+  auto bound_left = bind_leaf_child(bin.left, left_expr);
+  if (!bound_left.has_value()) {
+    return std::unexpected(std::move(bound_left.error()));
+  }
+  active_syntax_function_flag_ = right_fn;
+  auto bound_right = bind_leaf_child(bin.right, right_expr);
+  if (!bound_right.has_value()) {
+    return std::unexpected(std::move(bound_right.error()));
+  }
+  active_syntax_function_flag_ = fn_flag;
+  auto bound_bin = FinishBinaryBinding(bin, span, *bound_left, *bound_right);
+  if (!bound_bin.has_value()) {
+    return std::unexpected(std::move(bound_bin.error()));
+  }
+  if (bound_bin->value() < impl_->expression_origins.size() &&
+      id.value < tree_.expressions().size()) {
+    auto& origin = impl_->expression_origins[bound_bin->value()];
+    if (!origin.has_value()) {
+      origin = id;
+    }
+    return *bound_bin;
+  }
+  return RecordExpressionOrigin(*bound_bin, id);
 }
 
 BindExpected<BoundExpressionId> StatementBinder::RecordExpressionOrigin(BoundExpressionId bound,
@@ -1570,6 +1697,12 @@ BindExpected<void> StatementBinder::ValidateFunctionArgumentCount(std::size_t co
 }
 
 BindExpected<DecodedNamePart> StatementBinder::FunctionNamePart(const QualifiedName& name) const {
+  if (name.parts.size() == 1U) [[likely]] {
+    const std::string_view raw = SpanText(name.parts.front());
+    if (!IsQuotedToken(raw)) [[likely]] {
+      return DecodedNamePart{.borrowed = raw, .owned = std::nullopt};
+    }
+  }
   auto parts = NameParts(name);
   if (!parts.has_value()) {
     return std::unexpected(std::move(parts.error()));

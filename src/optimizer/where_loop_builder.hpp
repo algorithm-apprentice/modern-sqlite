@@ -125,6 +125,16 @@ class WhereLoopBuilder final {
   std::size_t budget_ = kPlannerSearchLimit;
   WhereLoopPlan plan_{};
   std::optional<OptimizerError> error_{};
+  bool has_comparison_terms_ = false;
+  bool has_both_col_comparisons_ = false;
+  bool has_between_terms_ = false;
+  bool has_like_prefix_terms_ = false;
+  bool has_in_list_terms_ = false;
+  bool has_base_required_ = false;
+  compiler_detail::SmallBuffer<SourceInfo, 8U> source_infos_{};
+  compiler_detail::SmallVector<RequiredSourceValues, 8U> base_required_{};
+  compiler_detail::SmallBuffer<std::uint32_t, 4U> order_expr_ids_{};
+  compiler_detail::SmallBuffer<std::optional<LoopColumnReference>, 4U> order_columns_{};
 };
 
 }  // namespace modern_sqlite::optimizer_detail

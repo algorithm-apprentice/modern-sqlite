@@ -438,8 +438,26 @@ enum class BoundSourceDependency : std::uint8_t {
   Value,
 };
 
-[[nodiscard]] std::optional<BoundSourceLeafIdentity> BoundSourceLeafIdentityOf(
-    const BoundExpression& expression, std::span<const BoundSourceColumn> source_columns) noexcept;
+[[nodiscard]] inline std::optional<BoundSourceLeafIdentity> BoundSourceLeafIdentityOf(
+    const BoundExpression& expression, std::span<const BoundSourceColumn> source_columns) noexcept {
+  if (const auto* column = std::get_if<BoundColumnExpression>(&expression.payload);
+      column != nullptr) {
+    if (column->column.value() >= source_columns.size()) {
+      std::terminate();
+    }
+    const BoundSourceColumn& source = source_columns[column->column.value()];
+    return BoundSourceLeafIdentity{
+        .source = source.source,
+        .column =
+            source.rowid_alias ? std::nullopt : std::optional<BoundSourceColumnId>{column->column},
+    };
+  }
+  if (const auto* rowid = std::get_if<BoundRowIdExpression>(&expression.payload);
+      rowid != nullptr) {
+    return BoundSourceLeafIdentity{.source = rowid->source};
+  }
+  return std::nullopt;
+}
 
 [[nodiscard]] std::optional<std::int32_t> BoundExpressionIntegerLiteralValue(
     std::span<const BoundExpression> expressions, BoundExpressionId id) noexcept;
@@ -1086,7 +1104,7 @@ class BoundSelect final {
   BoundSelect& operator=(BoundSelect&&) noexcept;
   ~BoundSelect();
 
-  [[nodiscard]] bool valid() const noexcept;
+  [[nodiscard]] bool valid() const noexcept { return impl_ != nullptr; }
   [[nodiscard]] Utf8View source() const noexcept;
   [[nodiscard]] const CatalogSnapshot* catalog() const noexcept;
   [[nodiscard]] std::uint64_t registration_generation() const noexcept;
@@ -1137,20 +1155,27 @@ class BoundSelect final {
 [[nodiscard]] std::expected<bool, BindError> NativeBoundExpressionMatchesInteger(
     const BoundSelect& owner, BoundExpressionId id, std::int32_t value);
 
+class LogicalQueryView;
+
 class BoundQueryView final {
  public:
   explicit BoundQueryView(const BoundSelect& owner, BoundQueryId id = BoundQueryId{0}) noexcept
-      : owner_(&owner), id_(id) {}
+      : owner_(&owner),
+        query_(owner.valid() && id.value() < owner.query_count() ? &owner.query(id) : nullptr) {}
 
-  [[nodiscard]] bool valid() const noexcept {
-    return owner_->valid() && id_.value() < owner_->query_count();
-  }
+  [[nodiscard]] bool valid() const noexcept { return query_ != nullptr && owner_->valid(); }
   [[nodiscard]] const BoundSelect& owner() const noexcept { return *owner_; }
-  [[nodiscard]] const BoundQuery& query() const noexcept { return owner_->query(id_); }
+  [[nodiscard]] const BoundQuery& query() const noexcept {
+    if (query_ == nullptr || !owner_->valid()) {
+      std::terminate();
+    }
+    return *query_;
+  }
   [[nodiscard]] Utf8View source() const noexcept { return owner_->source(); }
   [[nodiscard]] const CatalogSnapshot* catalog() const noexcept { return owner_->catalog(); }
   [[nodiscard]] std::span<const BoundQueryCore> query_cores() const noexcept {
-    return owner_->query_cores().subspan(query().core_begin, query().core_count);
+    const BoundQuery& q = query();
+    return owner_->query_cores().subspan(q.core_begin, q.core_count);
   }
   [[nodiscard]] std::span<const BoundTableSource> table_sources() const noexcept {
     const auto cores = query_cores();
@@ -1203,12 +1228,18 @@ class BoundQueryView final {
     return query().order_by;
   }
   [[nodiscard]] const BoundLimit* limit() const noexcept {
-    return query().limit.has_value() ? &*query().limit : nullptr;
+    const BoundQuery& q = query();
+    return q.limit.has_value() ? &*q.limit : nullptr;
   }
 
  private:
+  friend class LogicalQueryView;
+
+  BoundQueryView(const BoundSelect& owner, const BoundQuery* query) noexcept
+      : owner_(&owner), query_(query) {}
+
   const BoundSelect* owner_;
-  BoundQueryId id_;
+  const BoundQuery* query_;
 };
 
 using BindSelectResult = std::expected<BoundSelect, BindError>;

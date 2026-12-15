@@ -4,6 +4,63 @@ namespace modern_sqlite::binder_detail {
 
 BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
     const IdentifierExpression& identifier, BindScope scope) {
+  const std::size_t part_count = identifier.name.parts.size();
+  if (part_count == 1U) {
+    const std::string_view raw_token = SpanText(identifier.name.parts.front());
+    if (!IsQuotedToken(raw_token)) [[likely]] {
+      BindExpected<std::optional<BoundExpressionId>> resolved =
+          ResolveSingleName(raw_token, identifier.name.span, scope);
+      if (!resolved.has_value()) {
+        return std::unexpected(std::move(resolved.error()));
+      }
+      if (resolved->has_value()) {
+        return **resolved;
+      }
+      const bool is_true = NamesEqual(raw_token, "true");
+      if (is_true || NamesEqual(raw_token, "false")) {
+        return AppendExpression(
+            identifier.name.span,
+            BoundLiteralExpression{
+                .value = SqlValue::Integer(is_true ? 1 : 0),
+                .boolean_keyword = true,
+            },
+            ExpressionProperties{
+                .affinity = TypeAffinity::None,
+                .collation = std::nullopt,
+                .explicit_collation = false,
+                .truth_hint = is_true ? BoundTruthHint::AlwaysTrue : BoundTruthHint::AlwaysFalse,
+            },
+            ExpressionFlagSource::Syntax);
+      }
+      return NoSuchColumn(identifier.name.span);
+    }
+  } else if (part_count == 2U && trigger_context_ == nullptr) {
+    const std::string_view p0 = SpanText(identifier.name.parts[0]);
+    const std::string_view p1 = SpanText(identifier.name.parts[1]);
+    if (!IsQuotedToken(p0) && !IsQuotedToken(p1)) [[likely]] {
+      if (scope.source_columns) {
+        const SourceQualification qualification{.schema = std::nullopt, .name = p0};
+        const NameScopeView current = CurrentNameScope(scope);
+        auto resolved =
+            ResolveNameInScope(p1, identifier.name.span, qualification, current, scope.aggregates);
+        if (!resolved.has_value()) {
+          return std::unexpected(std::move(resolved.error()));
+        }
+        if (resolved->has_value()) {
+          return **resolved;
+        }
+        auto outer = ResolveOuterSourceName(p1, identifier.name.span, qualification,
+                                            VisibleOuterNames(current), scope.aggregates);
+        if (!outer.has_value()) {
+          return std::unexpected(std::move(outer.error()));
+        }
+        if (outer->has_value()) {
+          return **outer;
+        }
+      }
+      return NoSuchColumn(identifier.name.span);
+    }
+  }
   BindExpected<DecodedNameParts> parts = NameParts(identifier.name);
   if (!parts.has_value()) {
     return std::unexpected(std::move(parts.error()));

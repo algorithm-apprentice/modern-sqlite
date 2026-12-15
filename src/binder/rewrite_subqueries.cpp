@@ -244,6 +244,19 @@ struct SubqueryRewriter final {
   // Iterative depth check so deep valid SQL expressions cleanly decline rewrite rather than
   // failing.
   [[nodiscard]] bool ExpressionExceedsDepth(BoundExpressionId root, std::size_t max_depth) const {
+    if (root.value() >= impl->expressions.size()) {
+      return true;
+    }
+    const auto& root_payload = impl->expressions[root.value()].payload;
+    if (std::holds_alternative<BoundColumnExpression>(root_payload) ||
+        std::holds_alternative<BoundLiteralExpression>(root_payload) ||
+        std::holds_alternative<BoundLiteralTokenExpression>(root_payload) ||
+        std::holds_alternative<BoundParameterExpression>(root_payload) ||
+        std::holds_alternative<BoundRowIdExpression>(root_payload) ||
+        std::holds_alternative<BoundCurrentTimeExpression>(root_payload) ||
+        std::holds_alternative<BoundAggregateCallExpression>(root_payload)) {
+      return false;
+    }
     struct Frame {
       BoundExpressionId id;
       std::size_t depth = 0U;
@@ -273,6 +286,17 @@ struct SubqueryRewriter final {
 
   [[nodiscard]] bool IsDeterministicNoSubquery(BoundExpressionId root, bool allow_aggregates,
                                                bool allow_rowid) const {
+    if (root.value() >= impl->expressions.size()) {
+      return false;
+    }
+    const BoundExpression& root_expr = impl->expressions[root.value()];
+    if (!root_expr.properties.contains_window &&
+        (std::holds_alternative<BoundColumnExpression>(root_expr.payload) ||
+         std::holds_alternative<BoundLiteralExpression>(root_expr.payload) ||
+         std::holds_alternative<BoundLiteralTokenExpression>(root_expr.payload) ||
+         std::holds_alternative<BoundParameterExpression>(root_expr.payload))) {
+      return true;
+    }
     struct Frame {
       BoundExpressionId id;
       std::size_t next_child = 0U;
@@ -367,6 +391,33 @@ struct SubqueryRewriter final {
 
   void ScanSourceRefs(BoundExpressionId root, const BoundTableSource& target,
                       std::span<std::size_t> local_col_counts, SourceRefScan* scan) const {
+    if (root.value() >= impl->expressions.size()) {
+      return;
+    }
+    const auto& root_payload = impl->expressions[root.value()].payload;
+    if (const auto* col = std::get_if<BoundColumnExpression>(&root_payload); col != nullptr) {
+      if (col->column.value() < impl->source_columns.size()) {
+        const BoundSourceColumn& sc = impl->source_columns[col->column.value()];
+        if (sc.source == target.id) {
+          if (!local_col_counts.empty() && col->column.value() >= target.source_column_begin) {
+            const std::size_t local = col->column.value() - target.source_column_begin;
+            if (local < local_col_counts.size()) {
+              ++local_col_counts[local];
+            }
+          }
+        } else if (scan != nullptr) {
+          scan->saw_other_source = true;
+        }
+      }
+      return;
+    }
+    if (std::holds_alternative<BoundLiteralExpression>(root_payload) ||
+        std::holds_alternative<BoundLiteralTokenExpression>(root_payload) ||
+        std::holds_alternative<BoundParameterExpression>(root_payload) ||
+        std::holds_alternative<BoundCurrentTimeExpression>(root_payload) ||
+        std::holds_alternative<BoundAggregateCallExpression>(root_payload)) {
+      return;
+    }
     struct Frame {
       BoundExpressionId id;
       std::size_t next_child = 0U;
@@ -510,6 +561,18 @@ struct SubqueryRewriter final {
       }
       cache.Insert(id.value(), rep);
       return rep;
+    }
+    if (opts.on_origin_mode == OnOriginMode::Keep) {
+      const auto& payload = impl->expressions[id.value()].payload;
+      if (std::holds_alternative<BoundColumnExpression>(payload) ||
+          std::holds_alternative<BoundLiteralExpression>(payload) ||
+          std::holds_alternative<BoundLiteralTokenExpression>(payload) ||
+          std::holds_alternative<BoundParameterExpression>(payload) ||
+          std::holds_alternative<BoundRowIdExpression>(payload) ||
+          std::holds_alternative<BoundCurrentTimeExpression>(payload) ||
+          std::holds_alternative<BoundAggregateCallExpression>(payload)) {
+        return id;
+      }
     }
 
     std::optional<BoundExpressionPayload> cloned_payload;
@@ -1892,16 +1955,20 @@ struct SubqueryRewriter final {
       }
     }
 
-    for (std::size_t qi = 0; qi < qcount; ++qi) {
-      const BoundQueryId qid{static_cast<std::uint32_t>(qi)};
-      const BoundQuery& q = Query(qid);
-      if (q.elided || q.recursive != nullptr || q.window != nullptr || q.core_count == 0U ||
-          q.core_begin + q.core_count > impl->query_cores.size()) {
-        continue;
-      }
-      for (std::size_t ci = 0; ci < q.core_count; ++ci) {
-        if (auto pushed = PushPredicatesFromCore(q.core_begin + ci); !pushed.has_value()) {
-          return pushed;
+    const bool any_non_elided_nested = std::ranges::any_of(
+        impl->nested_queries, [](const BoundQuery& q) noexcept { return !q.elided; });
+    if (any_non_elided_nested) {
+      for (std::size_t qi = 0; qi < qcount; ++qi) {
+        const BoundQueryId qid{static_cast<std::uint32_t>(qi)};
+        const BoundQuery& q = Query(qid);
+        if (q.elided || q.recursive != nullptr || q.window != nullptr || q.core_count == 0U ||
+            q.core_begin + q.core_count > impl->query_cores.size()) {
+          continue;
+        }
+        for (std::size_t ci = 0; ci < q.core_count; ++ci) {
+          if (auto pushed = PushPredicatesFromCore(q.core_begin + ci); !pushed.has_value()) {
+            return pushed;
+          }
         }
       }
     }
@@ -1931,6 +1998,11 @@ std::expected<void, BindError> BoundSelect::RewriteSubqueries() {
   binder_detail::SubqueryRewriter rewriter{.impl = impl_.get()};
   if (auto rewritten = rewriter.Run(); !rewritten.has_value()) {
     return rewritten;
+  }
+  const bool any_non_elided_nested = std::ranges::any_of(
+      impl_->nested_queries, [](const BoundQuery& q) noexcept { return !q.elided; });
+  if (!any_non_elided_nested) {
+    return {};
   }
   return binder_detail::RunSubqueryDecorrelation(*this);
 }

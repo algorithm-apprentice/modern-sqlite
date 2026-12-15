@@ -558,17 +558,20 @@ class PhysicalQueryView final {
       options_ = owner.options();
       if (logical_.valid()) {
         query_ = &owner.query_plan(query);
+        query_matches_ = query_ != nullptr && logical_.bound_select().query().id == query_->query;
       }
     }
   }
 
   PhysicalQueryView(LogicalQueryView logical, const PhysicalQueryPlan& query,
                     OptimizerOptions options) noexcept
-      : logical_(logical), query_(&query), options_(options) {}
+      : logical_(logical),
+        query_(&query),
+        options_(options),
+        query_matches_(logical_.valid() && logical_.bound_select().query().id == query.query) {}
 
   [[nodiscard]] bool valid() const noexcept {
-    return logical_.valid() && query_ != nullptr &&
-           logical_.bound_select().query().id == query_->query;
+    return query_matches_ && query_ != nullptr && logical_.valid();
   }
   [[nodiscard]] LogicalQueryView logical_plan() const noexcept {
     RequireValid();
@@ -642,6 +645,7 @@ class PhysicalQueryView final {
   LogicalQueryView logical_;
   const PhysicalQueryPlan* query_ = nullptr;
   OptimizerOptions options_{};
+  bool query_matches_ = false;
 };
 
 using OptimizeLogicalPlanResult = std::expected<PhysicalPlan, OptimizerError>;
