@@ -91,8 +91,19 @@ int main() try {
   }
 
   constexpr std::size_t kMaximumPrepareAllocations = 19U;
+  auto published_prepared = session.Prepare(Utf8View{"CREATE TABLE IF NOT EXISTS Items(a UNIQUE)"});
+  if (!published_prepared.has_value() || !published_prepared->statement.has_value()) {
+    return 1;
+  }
+  WriteStatement published = std::move(*published_prepared->statement);
+  // Warm the single-slot statement recycle pool before verifying steady-state determinism.
+  {
+    auto warmup = session.Prepare(Utf8View{"CREATE TABLE IF NOT EXISTS Items(a UNIQUE)"});
+    if (!warmup.has_value() || !warmup->statement.has_value()) {
+      return 1;
+    }
+  }
   std::size_t baseline_allocations = 0U;
-  std::optional<WriteStatement> published;
   for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
     allocation_count.store(0, std::memory_order_relaxed);
     count_allocations = true;
@@ -111,18 +122,12 @@ int main() try {
       return 1;
     }
     baseline_allocations = allocations;
-    if (!published.has_value()) {
-      published.emplace(std::move(*prepared->statement));
-    }
-  }
-  if (!published.has_value()) {
-    return 1;
   }
 
   fail_allocations = true;
-  const std::size_t parameters = published->parameter_count();
-  const std::size_t columns = published->result_columns().size();
-  const bool valid = published->valid();
+  const std::size_t parameters = published.parameter_count();
+  const std::size_t columns = published.result_columns().size();
+  const bool valid = published.valid();
   fail_allocations = false;
   return parameters == 0U && columns == 0U && valid ? 0 : 1;
 } catch (...) {
