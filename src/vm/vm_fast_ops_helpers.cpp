@@ -1087,7 +1087,7 @@ bool Vm::Impl::FailFastStep(std::uint32_t orig_pc, Error&& error,
 }
 
 bool Vm::Impl::FailStepCode(std::uint32_t next_pc, ErrorCode code, std::uint64_t step_count,
-                            const char* message) noexcept {
+                            const char* message) {
   program_counter_ = next_pc;
   if (step_count != 0U) {
     constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();

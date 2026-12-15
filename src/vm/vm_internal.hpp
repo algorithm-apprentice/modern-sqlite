@@ -1569,7 +1569,7 @@ struct Vm::Impl {
   [[nodiscard]] bool FailFastStep(std::uint32_t orig_pc, Error&& error,
                                   std::uint64_t step_count) noexcept;
   [[nodiscard]] bool FailStepCode(std::uint32_t next_pc, ErrorCode code, std::uint64_t step_count,
-                                  const char* message) noexcept;
+                                  const char* message);
   [[nodiscard]] FastHandledOutcome ExecStepOpenRead(const OpenReadCursorInstruction& op,
                                                     std::uint32_t next_pc,
                                                     std::uint64_t step_count);

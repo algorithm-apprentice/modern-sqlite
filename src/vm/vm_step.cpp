@@ -257,7 +257,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
     return FailFastStep(static_cast<std::uint32_t>(pc - instructions) - 1U, std::move(error),
                         step_instruction_count);
   };
-  const auto fail_code = [&](ErrorCode code, const char* message) noexcept -> bool {
+  const auto fail_code = [&](ErrorCode code, const char* message) -> bool {
     return FailStepCode(static_cast<std::uint32_t>(pc - instructions), code, step_instruction_count,
                         message);
   };

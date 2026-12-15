@@ -218,7 +218,8 @@ class OptionalBox final {
 
   void reset() noexcept { ptr_.reset(); }
 
-  [[nodiscard]] bool operator==(const OptionalBox& other) const noexcept
+  [[nodiscard]] bool operator==(const OptionalBox& other) const
+      noexcept(noexcept(*ptr_ == *other.ptr_))
     requires std::equality_comparable<T>
   {
     if (ptr_ == nullptr && other.ptr_ == nullptr) {
@@ -230,7 +231,8 @@ class OptionalBox final {
     return *ptr_ == *other.ptr_;
   }
 
-  [[nodiscard]] auto operator<=>(const OptionalBox& other) const noexcept
+  [[nodiscard]] auto operator<=>(const OptionalBox& other) const
+      noexcept(noexcept(*ptr_ <=> *other.ptr_))
     requires std::three_way_comparable<T>
   {
     using Order = std::compare_three_way_result_t<T>;
