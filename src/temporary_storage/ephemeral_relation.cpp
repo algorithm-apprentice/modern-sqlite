@@ -678,7 +678,7 @@ Status EphemeralRelation::Impl::SpillMemoryToBtree() {
         const ClearScratch clear{.scratch = append_scratch};
         append_scratch.resize(cols + 1U);
         for (std::size_t row = 0U; row < count; ++row) {
-          append_scratch[0] = SqlValue::Integer(static_cast<std::int64_t>(row + 1U));
+          append_scratch[0] = SqlValue::Integer(static_cast<std::int64_t>(row) + 1);
           const SqlValue* const row_data = mem.flat_rows.data() + (row * cols);
           for (std::size_t c = 0U; c < cols; ++c) {
             SqlValueAccess::BorrowStable(append_scratch[c + 1U], row_data[c]);

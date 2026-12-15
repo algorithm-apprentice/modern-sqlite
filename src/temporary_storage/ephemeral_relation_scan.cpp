@@ -67,7 +67,7 @@ Result<RecordView> EphemeralRelation::Impl::EncodeFlatRowView(const MemoryBacken
     }
     std::vector<SqlValue> row_values;
     row_values.reserve(cols + 1U);
-    row_values.push_back(SqlValue::Integer(static_cast<std::int64_t>(row_index + 1U)));
+    row_values.push_back(SqlValue::Integer(static_cast<std::int64_t>(row_index) + 1));
     const SqlValue* const row_data = mem.flat_rows.data() + (row_index * cols);
     for (std::size_t c = 0U; c < cols; ++c) {
       SqlValue& slot = row_values.emplace_back();
