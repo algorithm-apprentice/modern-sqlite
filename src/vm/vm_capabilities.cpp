@@ -1351,7 +1351,8 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
     RuntimeCursor& cursor = cursors_[index];
     if (std::holds_alternative<std::monostate>(cursor.storage) &&
         cursor.row_state == RuntimeCursor::RowState::Ordinary && !cursor.has_fast_local_row &&
-        !cursor.has_fast_rowid && !cursor.column_cache.bytes && !cursor.peek_single_row_active) {
+        !cursor.has_fast_rowid && cursor.fast_flat_row == nullptr && !cursor.column_cache.bytes &&
+        !cursor.peek_single_row_active) {
       continue;
     }
     cursor.ClearRecordCache();
@@ -1443,7 +1444,8 @@ void Vm::Impl::ClearExecution() noexcept {
     for (const RuntimeCursor& cursor : cursors_) {
       if (!std::holds_alternative<std::monostate>(cursor.storage) ||
           cursor.row_state != RuntimeCursor::RowState::Ordinary || cursor.has_fast_local_row ||
-          cursor.has_fast_rowid || cursor.column_cache.bytes || cursor.peek_single_row_active) {
+          cursor.has_fast_rowid || cursor.fast_flat_row != nullptr || cursor.column_cache.bytes ||
+          cursor.peek_single_row_active) {
         need_close_caps = true;
         break;
       }

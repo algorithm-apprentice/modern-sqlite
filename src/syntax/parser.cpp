@@ -16,12 +16,15 @@ Parser::Parser(Utf8View source, ByteOffset base_offset, ParseOptions options,
     : source_(source),
       base_offset_(base_offset),
       lexer_(source, lexer_offset),
-      lookahead_{first_token, Token{}, Token{}, Token{}},
-      lookahead_count_(1U),
-      last_read_kind_(first_token.kind),
+      token_count_(1U),
+      raw_count_(1U),
+      last_ctx_kind_(first_token.kind),
+      saw_create_(first_token.kind == TokenKind::Create),
       options_(options),
       explain_mode_(explain_mode),
-      recycled_(recycled) {}
+      recycled_(recycled) {
+  tokens_[0] = first_token;
+}
 ParseResult Parser::Parse() {
   if (recycled_ != nullptr) {
     expressions_ = std::move(recycled_->expressions_);
@@ -47,6 +50,7 @@ ParseResult Parser::Parse() {
     expressions_.reserve(estimated_expressions);
   }
   expression_depths_.reserve(estimated_expressions);
+  static_cast<void>(RefillTokens(1U));
   StatementResult statement = ParseStatement();
   if (!statement.has_value()) {
     return_on_error();
@@ -187,46 +191,97 @@ ParseError Parser::ParserDepth(Token token) const noexcept {
       .next_offset = AbsoluteOffset(token.span.begin()),
   };
 }
-Token Parser::Contextualize(Token token) const noexcept {
-  if (token.kind == TokenKind::Window) {
-    Lexer probe = lexer_;
-    const Token name = ReadRawSignificant(probe);
-    if (!IsContextLookaheadIdentifier(name.kind)) {
-      token.kind = TokenKind::Identifier;
-      return token;
-    }
-    if (ReadRawSignificant(probe).kind != TokenKind::As) {
-      token.kind = TokenKind::Identifier;
-    }
-    return token;
+Token Parser::RefillTokens(std::size_t index) noexcept {
+  assert(index < 4U);
+  if (token_pos_ + index < token_count_) {
+    return tokens_[token_pos_ + index];
   }
-  if (token.kind == TokenKind::Over) {
-    Lexer probe = lexer_;
-    const Token next = ReadRawSignificant(probe);
-    if (!last_read_kind_.has_value() || *last_read_kind_ != TokenKind::RightParenthesis ||
-        (next.kind != TokenKind::LeftParenthesis && !IsContextLookaheadIdentifier(next.kind))) {
-      token.kind = TokenKind::Identifier;
-    }
-    return token;
-  }
-  if (token.kind == TokenKind::Filter) {
-    Lexer probe = lexer_;
-    const Token next = ReadRawSignificant(probe);
-    if (!last_read_kind_.has_value() || *last_read_kind_ != TokenKind::RightParenthesis ||
-        next.kind != TokenKind::LeftParenthesis) {
-      token.kind = TokenKind::Identifier;
+  const std::size_t already_ctx = (token_count_ > token_pos_) ? (token_count_ - token_pos_) : 0U;
+  const std::size_t remaining_raw = (raw_count_ > token_pos_) ? (raw_count_ - token_pos_) : 0U;
+  if (token_pos_ != 0U && remaining_raw != 0U) {
+    for (std::size_t i = 0U; i < remaining_raw; ++i) {
+      tokens_[i] = tokens_[token_pos_ + i];
     }
   }
-  return token;
-}
-Token Parser::ReadSignificant() noexcept {
-  Token token = ReadRawSignificant(lexer_);
-  if (token.kind == TokenKind::Window || token.kind == TokenKind::Over ||
-      token.kind == TokenKind::Filter) [[unlikely]] {
-    token = Contextualize(token);
+  raw_count_ = remaining_raw;
+  token_count_ = already_ctx;
+  token_pos_ = 0U;
+
+  while (token_count_ <= index) {
+    if (!eof_reached_) {
+      const bool ends_with_semi =
+          raw_count_ > 0U && tokens_[raw_count_ - 1U].kind == TokenKind::Semicolon;
+      const bool allow_semi_stop = !saw_create_ && !ends_with_semi;
+      const auto batch = lexer_.NextSignificantBatch(
+          std::span<Token>{tokens_.data() + raw_count_, kTokenBatchLimit - raw_count_},
+          allow_semi_stop);
+      raw_count_ += batch.count;
+      eof_reached_ = batch.hit_eof;
+      if (batch.has_contextual_keyword) [[unlikely]] {
+        unctx_has_contextual_ = true;
+      }
+      if (raw_count_ > 0U && tokens_[0].kind == TokenKind::Create) {
+        saw_create_ = true;
+      }
+    }
+
+    std::size_t ready_end = token_count_;
+    if (eof_reached_) {
+      const Token eof = tokens_[raw_count_ - 1U];
+      tokens_[raw_count_] = eof;
+      tokens_[raw_count_ + 1U] = eof;
+      tokens_[raw_count_ + 2U] = eof;
+      ready_end = raw_count_;
+    } else if (raw_count_ > 0U && tokens_[raw_count_ - 1U].kind == TokenKind::Semicolon) {
+      ready_end = raw_count_;
+    } else if (raw_count_ > 2U) {
+      ready_end = raw_count_ - 2U;
+    }
+
+    if (ready_end > token_count_) {
+      if (!unctx_has_contextual_) [[likely]] {
+        last_ctx_kind_ = tokens_[ready_end - 1U].kind;
+      } else {
+        for (std::size_t i = token_count_; i < ready_end; ++i) {
+          const TokenKind k = tokens_[i].kind;
+          if (k == TokenKind::Window) {
+            const TokenKind k1 =
+                (i + 1U < raw_count_) ? tokens_[i + 1U].kind : TokenKind::EndOfInput;
+            const TokenKind k2 =
+                (i + 2U < raw_count_) ? tokens_[i + 2U].kind : TokenKind::EndOfInput;
+            if (!IsContextLookaheadIdentifier(k1) || k2 != TokenKind::As) {
+              tokens_[i].kind = TokenKind::Identifier;
+            }
+          } else if (k == TokenKind::Over) {
+            const TokenKind k1 =
+                (i + 1U < raw_count_) ? tokens_[i + 1U].kind : TokenKind::EndOfInput;
+            if (!last_ctx_kind_.has_value() || *last_ctx_kind_ != TokenKind::RightParenthesis ||
+                (k1 != TokenKind::LeftParenthesis && !IsContextLookaheadIdentifier(k1))) {
+              tokens_[i].kind = TokenKind::Identifier;
+            }
+          } else if (k == TokenKind::Filter) {
+            const TokenKind k1 =
+                (i + 1U < raw_count_) ? tokens_[i + 1U].kind : TokenKind::EndOfInput;
+            if (!last_ctx_kind_.has_value() || *last_ctx_kind_ != TokenKind::RightParenthesis ||
+                k1 != TokenKind::LeftParenthesis) {
+              tokens_[i].kind = TokenKind::Identifier;
+            }
+          }
+          last_ctx_kind_ = tokens_[i].kind;
+        }
+        unctx_has_contextual_ = false;
+        for (std::size_t j = ready_end; j < raw_count_; ++j) {
+          const TokenKind tk = tokens_[j].kind;
+          if (tk == TokenKind::Window || tk == TokenKind::Over || tk == TokenKind::Filter) {
+            unctx_has_contextual_ = true;
+            break;
+          }
+        }
+      }
+      token_count_ = eof_reached_ ? (raw_count_ + 3U) : ready_end;
+    }
   }
-  last_read_kind_ = token.kind;
-  return token;
+  return tokens_[index];
 }
 TokenResult Parser::Expect(TokenKind kind, ParseExpectation expectation) {
   const Token token = Peek();

@@ -2120,5 +2120,57 @@ TEST(ParserTest, LookaheadRingBufferQualifiedNamesAndExpressionFlags) {
   EXPECT_FALSE(illegal_tail.has_value());
 }
 
+TEST(ParserTest, BatchRefillPreservesContextualKeywordsAcrossSixtyFourTokenBoundary) {
+  // Position FILTER / OVER / WINDOW across token indices 61..68 so they straddle RefillTokens.
+  for (int pad = 28; pad <= 34; ++pad) {
+    std::string sql = "SELECT ";
+    for (int i = 0; i < pad; ++i) {
+      sql += "c" + std::to_string(i) + ", ";
+    }
+    sql +=
+        "COUNT(*) FILTER (WHERE x > 0) OVER (PARTITION BY p ORDER BY o "
+        "GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) FROM t "
+        "WINDOW w AS (ORDER BY o); SELECT 1;";
+    auto parsed = ParseOne(Utf8View{sql});
+    ASSERT_TRUE(parsed.has_value()) << "pad=" << pad;
+    ASSERT_TRUE(parsed->tree.has_value()) << "pad=" << pad;
+    const auto& select = std::get<SelectStatement>(parsed->tree->statement());
+    const auto& core = std::get<SelectCore>(select.first);
+    EXPECT_EQ(static_cast<std::size_t>(pad) + 1U, core.result_columns.size());
+    EXPECT_EQ(1U, core.windows.size());
+    ASSERT_LT(parsed->next_offset.value(), sql.size());
+    auto second = ParseOne(Utf8View{std::string_view{sql}.substr(parsed->next_offset.value())});
+    ASSERT_TRUE(second.has_value());
+    ASSERT_TRUE(second->tree.has_value());
+  }
+
+  // Contextual keywords immediately before ';' and EOF remain valid unquoted identifiers.
+  for (const std::string_view kw_sql :
+       {"SELECT window;", "SELECT over;", "SELECT filter;", "SELECT window", "SELECT over"}) {
+    auto res = ParseOne(Utf8View{kw_sql});
+    ASSERT_TRUE(res.has_value()) << kw_sql;
+    ASSERT_TRUE(res->tree.has_value()) << kw_sql;
+  }
+
+  // CREATE TRIGGER > 64 tokens with internal semicolons and contextual keywords straddling batch
+  // refill boundaries must parse cleanly as a single statement.
+  std::string trig_sql = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN ";
+  for (int i = 0; i < 16; ++i) {
+    trig_sql += "INSERT INTO log VALUES (new.a, new.b, " + std::to_string(i) + "); ";
+  }
+  trig_sql +=
+      "INSERT INTO log SELECT COUNT(*) FILTER (WHERE x > 0) OVER (ORDER BY x), 0, 0 "
+      "FROM t WINDOW w AS (ORDER BY x); END; SELECT 1;";
+  auto trig = ParseOne(Utf8View{trig_sql});
+  ASSERT_TRUE(trig.has_value());
+  ASSERT_TRUE(trig->tree.has_value());
+  ASSERT_TRUE(std::holds_alternative<CreateTriggerStatement>(trig->tree->statement()));
+  ASSERT_LT(trig->next_offset.value(), trig_sql.size());
+  auto after_trig =
+      ParseOne(Utf8View{std::string_view{trig_sql}.substr(trig->next_offset.value())});
+  ASSERT_TRUE(after_trig.has_value());
+  ASSERT_TRUE(after_trig->tree.has_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

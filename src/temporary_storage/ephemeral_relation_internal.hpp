@@ -396,6 +396,11 @@ struct EphemeralMemoryBackend {
   std::size_t scan_pos = 0;
   std::size_t queue_head = 0;
   std::size_t accounted_bytes = 0;
+  std::vector<SqlValue> flat_rows;
+  std::size_t flat_row_cols = 0;
+  std::size_t flat_payload_bytes = 0;
+  bool use_flat_rows = false;
+  mutable ByteBuffer flat_record_scratch{};
 };
 
 [[nodiscard]] inline Result<void> PopulateMemoryLookupBuckets(
@@ -604,7 +609,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
     return {};
   }
 
-  void MarkStatementFailed() noexcept {
+  void MarkStatementFailed() const noexcept {
     temporary_storage_detail::StatementStorageAccess::MarkFailed(*statement_state);
   }
 
@@ -636,6 +641,10 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
   [[nodiscard]] Result<EphemeralInsertResult> InsertMemory(ByteView record, const RecordView& view,
                                                            EphemeralInsertMode mode);
   [[nodiscard]] Status LoadMemoryCurrent(ByteView bytes);
+  [[nodiscard]] Result<bool> TryAppendFlatRow(std::span<const SqlValue> values);
+  [[nodiscard]] Status LoadFlatRowCurrent(const MemoryBackend& mem, std::size_t row_index);
+  [[nodiscard]] Result<RecordView> EncodeFlatRowView(const MemoryBackend& mem,
+                                                     std::size_t row_index) const;
   [[nodiscard]] Status EnsureBtree();
   void ClearBtreeCurrent() noexcept;
   void ClearPosition() noexcept;
@@ -659,7 +668,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
   std::vector<ephemeral_detail::BuiltinHashCollation> hash_collations;
   std::optional<MemoryBackend> memory;
   std::optional<BtreeBackend> btree;
-  std::optional<RecordView> current_view;
+  mutable std::optional<RecordView> current_view;
   std::vector<SqlValue> append_scratch;
   std::size_t count = 0;
   std::int64_t next_sequence = 0;

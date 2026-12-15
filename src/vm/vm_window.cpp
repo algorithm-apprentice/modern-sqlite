@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <compare>
@@ -335,6 +336,116 @@ struct EvaluatedFrameOffsets {
   std::optional<SqlValue> end_range{};
 };
 
+struct WindowTextIntKey {
+  std::string_view p;
+  std::int64_t o;
+  std::size_t idx;
+};
+
+struct WindowIntIntKey {
+  std::uint64_t p;
+  std::uint64_t o;
+  std::size_t idx;
+};
+
+struct WindowIntKey {
+  std::uint64_t o;
+  std::size_t idx;
+};
+
+[[nodiscard]] inline std::uint64_t EncodeSignedOrderKey(std::int64_t value, bool desc) noexcept {
+  const std::uint64_t ordered = static_cast<std::uint64_t>(value) ^ (std::uint64_t{1U} << 63U);
+  return desc ? ~ordered : ordered;
+}
+
+template <typename Key, typename Extract>
+void RadixSortWindowKeys(std::vector<Key>& keys, std::vector<Key>& tmp, std::uint64_t active_bits,
+                         Extract&& extract) noexcept {
+  for (std::uint32_t shift = 0U; shift < 64U; shift += 8U) {
+    if (((active_bits >> shift) & 0xFFU) == 0U) {
+      continue;
+    }
+    std::array<std::size_t, 256U> counts{};
+    for (const Key& item : keys) {
+      ++counts[(extract(item) >> shift) & 0xFFU];
+    }
+    std::size_t running = 0U;
+    for (std::size_t& bucket : counts) {
+      const std::size_t c = bucket;
+      bucket = running;
+      running += c;
+    }
+    for (const Key& item : keys) {
+      tmp[counts[(extract(item) >> shift) & 0xFFU]++] = item;
+    }
+    keys.swap(tmp);
+  }
+}
+
+void SortWindowTextIntKeys(std::vector<WindowTextIntKey>& keys, bool p_desc, bool o_desc) {
+  std::ranges::sort(
+      keys, [p_desc, o_desc](const WindowTextIntKey& a, const WindowTextIntKey& b) noexcept {
+        if (a.p != b.p) {
+          return p_desc ? (a.p > b.p) : (a.p < b.p);
+        }
+        if (a.o != b.o) {
+          return o_desc ? (a.o > b.o) : (a.o < b.o);
+        }
+        return a.idx < b.idx;
+      });
+}
+
+void SortWindowIntIntKeys(std::vector<WindowIntIntKey>& keys) {
+  if (keys.size() < 256U) {
+    std::ranges::sort(keys, [](const WindowIntIntKey& a, const WindowIntIntKey& b) noexcept {
+      if (a.p != b.p) {
+        return a.p < b.p;
+      }
+      if (a.o != b.o) {
+        return a.o < b.o;
+      }
+      return a.idx < b.idx;
+    });
+    return;
+  }
+  const std::uint64_t p0 = keys[0].p;
+  const std::uint64_t o0 = keys[0].o;
+  std::uint64_t p_diff = 0U;
+  std::uint64_t o_diff = 0U;
+  for (const WindowIntIntKey& k : keys) {
+    p_diff |= (k.p ^ p0);
+    o_diff |= (k.o ^ o0);
+  }
+  if ((p_diff | o_diff) == 0U) {
+    return;
+  }
+  std::vector<WindowIntIntKey> tmp(keys.size());
+  RadixSortWindowKeys(keys, tmp, o_diff, [](const WindowIntIntKey& k) noexcept { return k.o; });
+  RadixSortWindowKeys(keys, tmp, p_diff, [](const WindowIntIntKey& k) noexcept { return k.p; });
+}
+
+void SortWindowIntKeys(std::vector<WindowIntKey>& keys) {
+  if (keys.size() < 256U) {
+    std::ranges::sort(keys, [](const WindowIntKey& a, const WindowIntKey& b) noexcept {
+      if (a.o != b.o) {
+        return a.o < b.o;
+      }
+      return a.idx < b.idx;
+    });
+    return;
+  }
+  const std::uint64_t o0 = keys[0].o;
+  std::uint64_t o_diff = 0U;
+  for (const WindowIntKey& k : keys) {
+    o_diff |= (k.o ^ o0);
+  }
+  if (o_diff == 0U) {
+    return;
+  }
+  std::vector<WindowIntKey> tmp(keys.size());
+  RadixSortWindowKeys(keys, tmp, o_diff, [](const WindowIntKey& k) noexcept { return k.o; });
+}
+
 }  // namespace
 
 DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction& operation) {
@@ -350,64 +461,85 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
     // 1. Read all input rows from sealed kMaterialized input relation into flat 1D storage.
     const std::size_t input_cols = win_desc.input_field_count;
     std::vector<SqlValue> flat_rows;
-    const std::size_t estimated_rows = input.record_count();
-    if (estimated_rows > 0U && input_cols > 0U &&
-        estimated_rows <= std::numeric_limits<std::size_t>::max() / input_cols) {
-      flat_rows.reserve(estimated_rows * input_cols);
-    }
-    auto has_row = input.First();
-    if (!has_row.has_value()) {
-      return std::unexpected(std::move(has_row.error()));
-    }
     std::size_t row_count = 0U;
-    std::size_t read_counter = 0U;
-    while (*has_row) {
-      if ((++read_counter & 0xffU) == 0U && interrupt_flag_ != nullptr &&
-          interrupt_flag_->load(std::memory_order_acquire)) {
-        return std::unexpected(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
-      }
-      auto record = input.current_record();
-      if (!record.has_value()) {
-        return std::unexpected(std::move(record.error()));
-      }
-      RecordCursor cursor = record->cursor();
-      // Skip hidden sequence column at field 0.
-      if (!cursor.Next().has_value()) {
-        return std::unexpected(
-            VmError(ErrorCode::Corruption, "window input record is missing sequence field"));
-      }
-      for (std::size_t col = 0U; col < input_cols; ++col) {
-        const std::optional<RecordFieldView> field = cursor.Next();
-        if (!field.has_value()) {
-          return std::unexpected(
-              VmError(ErrorCode::Corruption, "window input record field count is truncated"));
-        }
-        auto value = DecodeRecordFieldValue(*field, limits_.maximum_value_bytes);
-        if (!value.has_value()) {
-          return std::unexpected(std::move(value.error()));
-        }
-        if (operation.input_relation.value() < relation_subtypes_.size()) {
-          const WindowRelationSubtypeState& in_sub =
-              relation_subtypes_[operation.input_relation.value()];
-          if (!in_sub.subtypes.empty() && row_count < in_sub.row_count &&
-              col < in_sub.field_count) {
-            const std::uint8_t st = in_sub.subtypes[(row_count * in_sub.field_count) + col];
-            if (st != 0U) {
-              value->set_subtype(st);
+    if (input.TryTakeMaterializedFlatRows(flat_rows, row_count)) {
+      if (operation.input_relation.value() < relation_subtypes_.size()) {
+        const WindowRelationSubtypeState& in_sub =
+            relation_subtypes_[operation.input_relation.value()];
+        if (!in_sub.subtypes.empty()) {
+          const std::size_t r_lim = std::min(row_count, in_sub.row_count);
+          const std::size_t c_lim =
+              std::min(input_cols, static_cast<std::size_t>(in_sub.field_count));
+          for (std::size_t r = 0U; r < r_lim; ++r) {
+            for (std::size_t c = 0U; c < c_lim; ++c) {
+              const std::uint8_t st = in_sub.subtypes[(r * in_sub.field_count) + c];
+              if (st != 0U) {
+                flat_rows[(r * input_cols) + c].set_subtype(st);
+              }
             }
           }
         }
-        flat_rows.push_back(std::move(*value));
       }
-      ++row_count;
-      has_row = input.Advance();
+      ClearRelationSubtypes(operation.input_relation);
+    } else {
+      const std::size_t estimated_rows = input.record_count();
+      if (estimated_rows > 0U && input_cols > 0U &&
+          estimated_rows <= std::numeric_limits<std::size_t>::max() / input_cols) {
+        flat_rows.reserve(estimated_rows * input_cols);
+      }
+      auto has_row = input.First();
       if (!has_row.has_value()) {
         return std::unexpected(std::move(has_row.error()));
       }
+      std::size_t read_counter = 0U;
+      while (*has_row) {
+        if ((++read_counter & 0xffU) == 0U && interrupt_flag_ != nullptr &&
+            interrupt_flag_->load(std::memory_order_acquire)) {
+          return std::unexpected(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
+        }
+        auto record = input.current_record();
+        if (!record.has_value()) {
+          return std::unexpected(std::move(record.error()));
+        }
+        RecordCursor cursor = record->cursor();
+        // Skip hidden sequence column at field 0.
+        if (!cursor.Next().has_value()) {
+          return std::unexpected(
+              VmError(ErrorCode::Corruption, "window input record is missing sequence field"));
+        }
+        for (std::size_t col = 0U; col < input_cols; ++col) {
+          const std::optional<RecordFieldView> field = cursor.Next();
+          if (!field.has_value()) {
+            return std::unexpected(
+                VmError(ErrorCode::Corruption, "window input record field count is truncated"));
+          }
+          auto value = DecodeRecordFieldValue(*field, limits_.maximum_value_bytes);
+          if (!value.has_value()) {
+            return std::unexpected(std::move(value.error()));
+          }
+          if (operation.input_relation.value() < relation_subtypes_.size()) {
+            const WindowRelationSubtypeState& in_sub =
+                relation_subtypes_[operation.input_relation.value()];
+            if (!in_sub.subtypes.empty() && row_count < in_sub.row_count &&
+                col < in_sub.field_count) {
+              const std::uint8_t st = in_sub.subtypes[(row_count * in_sub.field_count) + col];
+              if (st != 0U) {
+                value->set_subtype(st);
+              }
+            }
+          }
+          flat_rows.push_back(std::move(*value));
+        }
+        ++row_count;
+        has_row = input.Advance();
+        if (!has_row.has_value()) {
+          return std::unexpected(std::move(has_row.error()));
+        }
+      }
+      // Release input relation slabs back to TemporaryMemoryAccount before writing output.
+      ClearRelationSubtypes(operation.input_relation);
+      input.Close();
     }
-    // Release input relation slabs back to TemporaryMemoryAccount before writing output.
-    ClearRelationSubtypes(operation.input_relation);
-    input.Close();
 
     if (row_count == 0U) {
       return std::nullopt;
@@ -580,53 +712,31 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
             }
           }
           if (all_text_int) {
-            struct TextIntKey {
-              std::string_view p;
-              std::int64_t o;
-              std::size_t idx;
-            };
-            std::vector<TextIntKey> keys(row_count);
+            std::vector<WindowTextIntKey> keys(row_count);
             for (std::size_t i = 0U; i < row_count; ++i) {
               const SqlValue* const r = row_ptr(i);
-              keys[i] = TextIntKey{
+              keys[i] = WindowTextIntKey{
                   .p = SqlValueAccess::Text(r[p_col]).bytes(),
                   .o = SqlValueAccess::Integer(r[o_col]),
                   .idx = i,
               };
             }
-            std::ranges::stable_sort(
-                keys, [p_desc, o_desc](const TextIntKey& a, const TextIntKey& b) noexcept {
-                  if (a.p != b.p) {
-                    return p_desc ? (a.p > b.p) : (a.p < b.p);
-                  }
-                  return o_desc ? (a.o > b.o) : (a.o < b.o);
-                });
+            SortWindowTextIntKeys(keys, p_desc, o_desc);
             for (std::size_t i = 0U; i < row_count; ++i) {
               order[i] = keys[i].idx;
             }
             sorted_fast = true;
           } else if (all_int_int) {
-            struct IntIntKey {
-              std::int64_t p;
-              std::int64_t o;
-              std::size_t idx;
-            };
-            std::vector<IntIntKey> keys(row_count);
+            std::vector<WindowIntIntKey> keys(row_count);
             for (std::size_t i = 0U; i < row_count; ++i) {
               const SqlValue* const r = row_ptr(i);
-              keys[i] = IntIntKey{
-                  .p = SqlValueAccess::Integer(r[p_col]),
-                  .o = SqlValueAccess::Integer(r[o_col]),
+              keys[i] = WindowIntIntKey{
+                  .p = EncodeSignedOrderKey(SqlValueAccess::Integer(r[p_col]), p_desc),
+                  .o = EncodeSignedOrderKey(SqlValueAccess::Integer(r[o_col]), o_desc),
                   .idx = i,
               };
             }
-            std::ranges::stable_sort(
-                keys, [p_desc, o_desc](const IntIntKey& a, const IntIntKey& b) noexcept {
-                  if (a.p != b.p) {
-                    return p_desc ? (a.p > b.p) : (a.p < b.p);
-                  }
-                  return o_desc ? (a.o > b.o) : (a.o < b.o);
-                });
+            SortWindowIntIntKeys(keys);
             for (std::size_t i = 0U; i < row_count; ++i) {
               order[i] = keys[i].idx;
             }
@@ -653,17 +763,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
           }
           if (all_int) {
             if (!already_sorted) {
-              struct IntKey {
-                std::int64_t o;
-                std::size_t idx;
-              };
-              std::vector<IntKey> keys(row_count);
+              std::vector<WindowIntKey> keys(row_count);
               for (std::size_t i = 0U; i < row_count; ++i) {
-                keys[i] = IntKey{.o = SqlValueAccess::Integer(row_ptr(i)[o_col]), .idx = i};
+                keys[i] = WindowIntKey{
+                    .o = EncodeSignedOrderKey(SqlValueAccess::Integer(row_ptr(i)[o_col]), o_desc),
+                    .idx = i,
+                };
               }
-              std::ranges::stable_sort(keys, [o_desc](const IntKey& a, const IntKey& b) noexcept {
-                return o_desc ? (a.o > b.o) : (a.o < b.o);
-              });
+              SortWindowIntKeys(keys);
               for (std::size_t i = 0U; i < row_count; ++i) {
                 order[i] = keys[i].idx;
               }
@@ -1519,7 +1626,57 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
     }
 
     // 5. Append [passthrough..., window_results...] to output_relation.
-    std::vector<SqlValue> out_row(win_desc.passthrough_count + inv_count);
+    const std::size_t out_cols = win_desc.passthrough_count + inv_count;
+    if (output.uses_typed_rows()) {
+      if (out_cols != 0U && row_count > std::numeric_limits<std::size_t>::max() / out_cols) {
+        return std::unexpected(Error::OutOfMemory());
+      }
+      std::vector<SqlValue> flat_out(row_count * out_cols);
+      std::size_t out_row_idx = 0U;
+      for (const std::size_t row_idx : output_order) {
+        if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+          return std::unexpected(std::move(ok.error()));
+        }
+        SqlValue* const dst_row = flat_out.data() + (out_row_idx * out_cols);
+        SqlValue* const src_row = mut_row_ptr(row_idx);
+        for (std::uint32_t p = 0; p < win_desc.passthrough_count; ++p) {
+          dst_row[p] = std::move(src_row[p]);
+        }
+        SqlValue* const src_res = flat_results.data() + (row_idx * inv_count);
+        for (std::size_t j = 0; j < inv_count; ++j) {
+          dst_row[win_desc.passthrough_count + j] = std::move(src_res[j]);
+        }
+        if (auto sub_st = RecordRelationRowSubtypes(operation.output_relation,
+                                                    std::span<const SqlValue>{dst_row, out_cols});
+            !sub_st.has_value()) {
+          return std::unexpected(std::move(sub_st.error()));
+        }
+        ++out_row_idx;
+      }
+      flat_rows.clear();
+      flat_rows.shrink_to_fit();
+      flat_results.clear();
+      flat_results.shrink_to_fit();
+      auto assigned = output.TryAssignMaterializedFlatRows(flat_out, row_count);
+      if (!assigned.has_value()) {
+        return std::unexpected(std::move(assigned.error()));
+      }
+      if (*assigned) {
+        return std::nullopt;
+      }
+      for (std::size_t r = 0U; r < row_count; ++r) {
+        if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+          return std::unexpected(std::move(ok.error()));
+        }
+        auto appended =
+            output.AppendRow(std::span<const SqlValue>{flat_out.data() + (r * out_cols), out_cols});
+        if (!appended.has_value()) {
+          return std::unexpected(std::move(appended.error()));
+        }
+      }
+      return std::nullopt;
+    }
+    std::vector<SqlValue> out_row(out_cols);
     for (const std::size_t row_idx : output_order) {
       if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));

@@ -755,8 +755,11 @@ void Vm::Impl::BuildFastOps() {
       case InstructionKind::Next: {
         const auto* nxt = &InstructionGet<NextInstruction>(ins);
         const ReadCursorDescriptor& desc = program_->cursor(nxt->cursor);
-        if (desc.storage == CursorStorageKind::RowIdTable ||
-            desc.storage == CursorStorageKind::Index) {
+        if ((desc.storage == CursorStorageKind::RowIdTable ||
+             desc.storage == CursorStorageKind::Index ||
+             desc.storage == CursorStorageKind::EphemeralTable ||
+             desc.storage == CursorStorageKind::EphemeralIndex) &&
+            nxt->cursor.value() <= kMaxFastId) {
           ++pending_steps;
           fast_ops_.ops.push_back(FastOp{
               .op = FastOpCode::Next,

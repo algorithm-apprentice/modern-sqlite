@@ -1837,6 +1837,17 @@ std::optional<ColumnId> CatalogSnapshot::FindColumn(TableId table_id,
                                                     std::string_view name) const noexcept {
   assert(table_id.value < column_lookups_.size());
   const CatalogTable& catalog_table = table(table_id);
+  const auto& columns = catalog_table.columns;
+  if (columns.size() <= 16U) [[likely]] {
+    const std::size_t target_len = name.size();
+    for (std::size_t idx = 0U; idx < columns.size(); ++idx) {
+      const std::string& col_name = columns[idx].name;
+      if (col_name.size() == target_len && EqualAsciiCaseInsensitive(col_name, name)) {
+        return ColumnId{idx};
+      }
+    }
+    return std::nullopt;
+  }
   const std::vector<ColumnId>& lookup = column_lookups_[table_id.value];
   return FindLookup(std::span<const ColumnId>{lookup}, name,
                     [&catalog_table](ColumnId id) -> std::string_view {

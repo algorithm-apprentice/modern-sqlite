@@ -805,6 +805,22 @@ BindExpected<bool> NativeExpressionComparison::NativeExpressionsEquivalent(
       right_id = right_collate->operand;
     }
   }
+  while (const auto* alias = std::get_if<BoundAliasReferenceExpression>(
+             &view_.expressions[left_id.value()].payload)) {
+    left_id = alias->target;
+  }
+  while (const auto* alias = std::get_if<BoundAliasReferenceExpression>(
+             &view_.expressions[right_id.value()].payload)) {
+    right_id = alias->target;
+  }
+  const std::optional<BoundSourceLeafIdentity> left_identity =
+      BoundSourceLeafIdentityOf(view_.expressions[left_id.value()], view_.source_columns);
+  const std::optional<BoundSourceLeafIdentity> right_identity =
+      BoundSourceLeafIdentityOf(view_.expressions[right_id.value()], view_.source_columns);
+  if (left_identity.has_value() || right_identity.has_value()) {
+    return left_identity.has_value() && right_identity.has_value() &&
+           *left_identity == *right_identity;
+  }
   return CompareBoundExpressions(BoundEquivalenceFrame{.left = left_id, .right = right_id});
 }
 

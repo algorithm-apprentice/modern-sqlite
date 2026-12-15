@@ -563,6 +563,7 @@ EphemeralRelationDescriptor Vm::Impl::RuntimeRelationDescriptor(
                                 descriptor.key_field_count == 1U) ||
                                (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0 &&
                                 descriptor.relation_purpose == RelationPurpose::Lookup),
+      .prefer_typed_rows = materialized,
   };
   runtime.key_columns = RuntimeOrderingColumns(descriptor.key_columns);
   runtime.record_options = record_options_;
@@ -1279,6 +1280,134 @@ Status Vm::Reset() {
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
+}
+
+Vm::Impl::FastHandledOutcome Vm::Impl::ExecStepNullRow(const NullRowInstruction& op,
+                                                       FastStepLoc loc) {
+  vm_detail::RuntimeCursor& rt = cursors_[op.cursor.value()];
+  const bool can_park = !op.enabled && write_cursors_.empty() && pager_ != nullptr &&
+                        pager_->cache_page_count() < pager_->cache_capacity_pages();
+  if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+    rt.ClearRecordCache();
+    if (can_park) {
+      tbl->ParkPosition();
+    } else if (auto cleared = tbl->ClearPosition(); !cleared.has_value()) {
+      static_cast<void>(FailFastStep(loc.orig_pc, std::move(cleared.error()), loc.step_count));
+      return FastHandledOutcome::Failed;
+    }
+    rt.row_state = op.enabled ? vm_detail::RuntimeCursor::RowState::VirtualNull
+                              : vm_detail::RuntimeCursor::RowState::Ordinary;
+    return FastHandledOutcome::Handled;
+  }
+  if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+    rt.ClearRecordCache();
+    if (can_park) {
+      idx->ParkPosition();
+    } else if (auto cleared = idx->ClearPosition(); !cleared.has_value()) {
+      static_cast<void>(FailFastStep(loc.orig_pc, std::move(cleared.error()), loc.step_count));
+      return FastHandledOutcome::Failed;
+    }
+    rt.row_state = op.enabled ? vm_detail::RuntimeCursor::RowState::VirtualNull
+                              : vm_detail::RuntimeCursor::RowState::Ordinary;
+    return FastHandledOutcome::Handled;
+  }
+  return FastHandledOutcome::NeedFallback;
+}
+
+Vm::Impl::FastHandledOutcome Vm::Impl::ExecStepSeekRowIdSlow(const SeekRowIdInstruction& op,
+                                                             std::int64_t key_int, FastStepLoc loc,
+                                                             bool& found_out) {
+  vm_detail::RuntimeCursor& rt = cursors_[op.cursor.value()];
+  if (rt.peek_single_row_active) {
+    if (auto mat = MaterializePeekSingleRowCursor(op.cursor, std::nullopt); !mat.has_value()) {
+      static_cast<void>(FailFastStep(loc.orig_pc, std::move(mat.error()), loc.step_count));
+      return FastHandledOutcome::Failed;
+    }
+  }
+  const auto to_btree_mode = [](RowIdSeekMode m) noexcept -> BtreeSeekMode {
+    switch (m) {
+      case RowIdSeekMode::Equal:
+        return BtreeSeekMode::Equal;
+      case RowIdSeekMode::GreaterOrEqual:
+        return BtreeSeekMode::GreaterOrEqual;
+      case RowIdSeekMode::Greater:
+        return BtreeSeekMode::Greater;
+      case RowIdSeekMode::LessOrEqual:
+        return BtreeSeekMode::LessOrEqual;
+      case RowIdSeekMode::Less:
+        return BtreeSeekMode::Less;
+    }
+    return BtreeSeekMode::Equal;
+  };
+  if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+    rt.ClearRecordCache();
+    auto found = tbl->SeekWithLocal(key_int, to_btree_mode(op.mode));
+    if (!found.has_value()) {
+      static_cast<void>(FailFastStep(loc.orig_pc, std::move(found.error()), loc.step_count));
+      return FastHandledOutcome::Failed;
+    }
+    if (peek_single_row_active_count_ != 0U) {
+      fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    }
+    found_out = found->found;
+    if (found->found && found->has_local) {
+      PrimeFastLocalRow(rt, found->local_payload, found->rowid);
+      if (!write_cursors_.empty() && program_->cursor(op.cursor).database_index == 0U) {
+        RecordTableLeafHint(
+            PageNumber(program_->cursor(op.cursor).root_page.value()),
+            TableLeafHint{.leaf_page = found->leaf_page, .cell_index = found->cell_index},
+            found->rowid);
+      }
+    }
+    return FastHandledOutcome::Handled;
+  }
+  if (auto* mut = std::get_if<TableBtreeMutationCursor>(&rt.storage); mut != nullptr) {
+    rt.ClearRecordCache();
+    auto found = mut->Seek(key_int, to_btree_mode(op.mode));
+    if (!found.has_value()) {
+      static_cast<void>(FailFastStep(loc.orig_pc, std::move(found.error()), loc.step_count));
+      return FastHandledOutcome::Failed;
+    }
+    found_out = *found;
+    if (*found) {
+      ByteView local{};
+      std::int64_t rid = 0;
+      if (mut->TryBorrowLocalPayload(local, &rid)) {
+        PrimeFastLocalRow(rt, local, rid);
+      }
+    }
+    return FastHandledOutcome::Handled;
+  }
+  return FastHandledOutcome::NeedFallback;
+}
+
+bool Vm::Impl::ExecFastCopyFlatValue(const vm_detail::FastOp& op,
+                                     std::uint64_t step_instruction_count, SqlValue& dst,
+                                     const SqlValue& src) {
+  if (src.type() == SqlValueType::Text) {
+    const Utf8View tv = SqlValueAccess::Text(src);
+    if (tv.bytes().size() > limits_.maximum_value_bytes) {
+      return FailFastStep(op.orig_pc,
+                          VmError(ErrorCode::TooLarge, "record field exceeds the VM value limit"),
+                          step_instruction_count);
+    }
+    auto copied = SqlValueAccess::CopyText(dst, tv);
+    if (!copied.has_value()) {
+      return FailFastStep(op.orig_pc, std::move(copied.error()), step_instruction_count);
+    }
+    return true;
+  }
+  const ByteView bv = SqlValueAccess::Blob(src);
+  if (bv.size() > limits_.maximum_value_bytes) {
+    return FailFastStep(op.orig_pc,
+                        VmError(ErrorCode::TooLarge, "record field exceeds the VM value limit"),
+                        step_instruction_count);
+  }
+  auto copied = SqlValueAccess::CopyBlob(dst, bv);
+  if (!copied.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(copied.error()), step_instruction_count);
+  }
+  return true;
 }
 
 }  // namespace modern_sqlite

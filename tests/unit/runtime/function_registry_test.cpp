@@ -1428,6 +1428,63 @@ TEST(CoreFunctionTest, CompiledLikePatternMatchesReferenceAcrossKindsUtf8AndEmbe
   EXPECT_EQ(BuiltinScalarKind::Like, (*fn)->builtin_kind());
 }
 
+TEST(CoreFunctionTest, CompiledLikeSwarContainsCoversAlignmentEmbeddedNulAndCaseBoundaries) {
+  using K = runtime_detail::CompiledLikePattern::Kind;
+  const auto verify = [](std::string_view pat, std::string_view tgt) {
+    const auto compiled = runtime_detail::CompileLikePattern(pat);
+    ASSERT_EQ(K::Contains, compiled.kind);
+    const bool ref = runtime_detail::MatchLikeUtf8(runtime_detail::TruncateAtNulFast(pat),
+                                                   runtime_detail::TruncateAtNulFast(tgt));
+    EXPECT_EQ(ref, runtime_detail::EvalCompiledLike(compiled, pat, tgt))
+        << "pat=" << pat << " tgt_len=" << tgt.size();
+  };
+
+  // Sweep target lengths and match offsets across all 8-byte SWAR lanes and tails.
+  const auto build = [](std::string_view pre, std::string_view mid, std::string_view suf) {
+    std::string out;
+    out.reserve(pre.size() + mid.size() + suf.size());
+    out.append(pre);
+    out.append(mid);
+    out.append(suf);
+    return out;
+  };
+  for (std::size_t prefix_len = 0U; prefix_len <= 24U; ++prefix_len) {
+    for (std::size_t suffix_len = 0U; suffix_len <= 10U; suffix_len += 3U) {
+      const std::string pre(prefix_len, 'x');
+      const std::string suf(suffix_len, 'y');
+      verify("%aBc%", build(pre, "AbC", suf));
+      verify("%aBc%", build(pre, "AbD", suf));
+      verify("%9%", build(pre, "9", suf));
+      verify("%9%", build(pre, "8", suf));
+      verify("%ababc%", build(pre, "abababc", suf));
+      verify("%ababc%", build(pre, "abababd", suf));
+
+      // Embedded NUL before match in every byte lane must terminate the subject.
+      std::string nul_before = build(pre, "AbC", suf);
+      nul_before[prefix_len > 0U ? prefix_len - 1U : 0U] = '\0';
+      verify("%aBc%", nul_before);
+      verify("%9%", build(pre,
+                          std::string_view("\0"
+                                           "9",
+                                           2U),
+                          suf));
+      // Embedded NUL after match must still report match.
+      verify("%aBc%", build(pre, std::string_view("AbC\0", 4U), suf));
+      verify("%9%", build(pre, std::string_view("9\0", 2U), suf));
+    }
+  }
+
+  // ASCII case-folding boundaries: '@' (0x40) vs '`' (0x60), '[' (0x5B) vs '{' (0x7B).
+  verify("%@%", "01234567`89abcdef");
+  verify("%@%", "01234567@89abcdef");
+  verify("%[%", "01234567{89abcdef");
+  verify("%[%", "01234567[89abcdef");
+  verify("%a%", "01234567@89abcdef");
+  verify("%a%", "01234567A89abcdef");
+  verify("%z%", "01234567{89abcdef");
+  verify("%z%", "01234567Z89abcdef");
+}
+
 TEST(FunctionRegistryTest, LookupIndexAndFindScalarAggregatePreservePrecedenceAndBuiltinFlags) {
   const auto custom_cb = [](const ScalarFunctionContext&,
                             std::span<const SqlValue>) -> Result<SqlValue> {

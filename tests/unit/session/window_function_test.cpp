@@ -856,5 +856,79 @@ TEST(WindowFunction, SlidingBuiltinAccumulatorsPreservePrecisionOverflowAndFilte
   EXPECT_FALSE(mid_ov_stmt.statement->Finalize().has_value());
 }
 
+TEST(WindowFunctionTest, RadixSortLargePartitionsSignedExtremesSubtypesAndSpill) {
+  const TempDatabase db{"radix-flat-spill"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+  Exec(session, "CREATE TABLE wt(id INTEGER PRIMARY KEY, p INT, o INT, t TEXT, v INT)");
+
+  // Insert >= 300 rows covering INT64_MIN, -1, 0, 1, INT64_MAX, ties, and multi-byte text keys.
+  Exec(session, "BEGIN");
+  const std::array<std::int64_t, 6> kSpecial{
+      std::numeric_limits<std::int64_t>::min(), -1000000000000LL, -1LL, 0LL, 1LL,
+      std::numeric_limits<std::int64_t>::max(),
+  };
+  for (int i = 1; i <= 300; ++i) {
+    const std::int64_t p = (i <= 24) ? kSpecial[static_cast<std::size_t>(i % 6)]
+                                     : static_cast<std::int64_t>((i * 7) % 13 - 6);
+    const std::int64_t o = (i <= 24) ? kSpecial[static_cast<std::size_t>((i * 5) % 6)]
+                                     : static_cast<std::int64_t>(((i * 37) % 41) - 20);
+    const std::string t = "grp_" + std::to_string(i % 7);
+    Exec(session, "INSERT INTO wt VALUES (" + std::to_string(i) + ", " + std::to_string(p) + ", " +
+                      std::to_string(o) + ", '" + t + "', " + std::to_string(i * 3) + ")");
+  }
+  Exec(session, "COMMIT");
+
+  // 1. WindowIntIntKey (>= 256 rows) with signed extremes & tie stability.
+  const std::string q_int_int =
+      "SELECT id, p, o, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC, id ASC), "
+      "SUM(v) OVER (PARTITION BY p ORDER BY o DESC ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) "
+      "FROM wt ORDER BY id";
+  const auto res_int_int = FormatRows(Query(session, q_int_int));
+  ASSERT_EQ(300U, res_int_int.size());
+
+  // 2. WindowIntKey (>= 256 rows, no PARTITION BY) with signed extremes.
+  const std::string q_int =
+      "SELECT id, RANK() OVER (ORDER BY o ASC), "
+      "ROW_NUMBER() OVER (ORDER BY o DESC) FROM wt ORDER BY id";
+  const auto res_int = FormatRows(Query(session, q_int));
+  ASSERT_EQ(300U, res_int.size());
+
+  // 3. WindowTextIntKey (>= 256 rows) with TEXT partition and INT order.
+  const std::string q_text_int =
+      "SELECT id, ROW_NUMBER() OVER (PARTITION BY t ORDER BY o DESC) FROM wt ORDER BY id";
+  const auto res_text_int = FormatRows(Query(session, q_text_int));
+  ASSERT_EQ(300U, res_text_int.size());
+
+  // 4. Tight memory threshold forcing B-tree spill on window input & output must match bit-for-bit.
+  WriteSessionOptions spill_opts;
+  spill_opts.temporary_storage.mode = TemporaryStoreMode::File;
+  spill_opts.temporary_storage.sorter_memory_threshold = ByteCount{4096U};
+  WriteSession spill_session = Must(WriteSession::Open(db.path().string(), spill_opts));
+  EXPECT_EQ(res_int_int, FormatRows(Query(spill_session, q_int_int)));
+  EXPECT_EQ(res_int, FormatRows(Query(spill_session, q_int)));
+  EXPECT_EQ(res_text_int, FormatRows(Query(spill_session, q_text_int)));
+
+  // 5. JSON subtype ('J') preserved across flat-row window input & output (both in-memory & spill).
+  const std::string q_subtype =
+      "SELECT json_array(json_object('k', id), "
+      "json_group_array(json_object('k', id)) OVER (ORDER BY id)) "
+      "FROM wt WHERE id <= 3 ORDER BY id";
+  const std::vector<std::string> expected_subtype{
+      "T:[{\"k\":1},[{\"k\":1}]]",
+      "T:[{\"k\":2},[{\"k\":1},{\"k\":2}]]",
+      "T:[{\"k\":3},[{\"k\":1},{\"k\":2},{\"k\":3}]]",
+  };
+  EXPECT_EQ(expected_subtype, FormatRows(Query(session, q_subtype)));
+  EXPECT_EQ(expected_subtype, FormatRows(Query(spill_session, q_subtype)));
+
+  // 6. Correlated window subquery resetting & reassigning output flat rows across outer iterations.
+  EXPECT_EQ((std::vector<std::string>{"I:1|I:1", "I:2|I:2", "I:3|I:3", "I:4|I:4"}),
+            FormatRows(Query(
+                session,
+                "SELECT a.id, (SELECT MAX(rn) FROM "
+                "(SELECT ROW_NUMBER() OVER (ORDER BY b.id) AS rn FROM wt b WHERE b.id <= a.id)) "
+                "FROM wt a WHERE a.id <= 4 ORDER BY a.id")));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

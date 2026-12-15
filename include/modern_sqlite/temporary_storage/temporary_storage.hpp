@@ -172,6 +172,7 @@ struct EphemeralRelationDescriptor {
   EphemeralRelationPurpose purpose = EphemeralRelationPurpose::Membership;
   bool track_nulls = false;
   bool prefer_in_memory_hash = false;
+  bool prefer_typed_rows = false;
 };
 
 enum class EphemeralInsertMode : std::uint8_t {
@@ -243,6 +244,17 @@ class EphemeralRelation final {
   [[nodiscard]] bool TryFirstMaterializedInMemory(bool& has_row_out, ByteView& bytes_out) noexcept;
   [[nodiscard]] bool TryAdvanceMaterializedInMemory(bool& has_row_out,
                                                     ByteView& bytes_out) noexcept;
+  [[nodiscard]] bool uses_typed_rows() const noexcept;
+  [[nodiscard]] bool TryFirstMaterializedFlatRow(bool& has_row_out, const SqlValue*& row_out,
+                                                 std::size_t& cols_out) noexcept;
+  [[nodiscard]] bool TryAdvanceMaterializedFlatRow(bool& has_row_out, const SqlValue*& row_out,
+                                                   std::size_t& cols_out) noexcept;
+  [[nodiscard]] bool TryBorrowCurrentFlatRow(const SqlValue*& row_out,
+                                             std::size_t& cols_out) const noexcept;
+  [[nodiscard]] bool TryTakeMaterializedFlatRows(std::vector<SqlValue>& out_rows,
+                                                 std::size_t& out_row_count) noexcept;
+  [[nodiscard]] Result<bool> TryAssignMaterializedFlatRows(std::vector<SqlValue>& rows,
+                                                           std::size_t row_count);
   [[nodiscard]] bool TryBorrowCurrentBytes(ByteView& bytes_out) const noexcept;
   [[nodiscard]] Status ClearPosition();
   [[nodiscard]] Status Rewind();

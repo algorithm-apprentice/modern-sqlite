@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 
 #include "modern_sqlite/base/bytes.hpp"
@@ -200,8 +201,16 @@ class Lexer final {
         position_(start_offset.value() <= source.size_bytes() ? start_offset
                                                               : ByteOffset{source.size_bytes()}) {}
 
+  struct SignificantBatchResult {
+    std::size_t count = 0;
+    bool hit_eof = false;
+    bool has_contextual_keyword = false;
+  };
+
   [[nodiscard]] Token Next() noexcept;
   [[nodiscard]] Token NextSignificant() noexcept;
+  [[nodiscard]] SignificantBatchResult NextSignificantBatch(std::span<Token> out,
+                                                            bool stop_at_semicolon) noexcept;
 
   [[nodiscard]] constexpr ByteOffset position() const noexcept { return position_; }
   [[nodiscard]] constexpr bool finished() const noexcept { return ByteAt(position_.value()) == 0U; }

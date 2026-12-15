@@ -1101,6 +1101,130 @@ bool Vm::Impl::FailStepCode(std::uint32_t next_pc, ErrorCode code, std::uint64_t
   return FailFast(VmError(code, message));
 }
 
+bool Vm::Impl::ExecFastMaterializeDeferredPeek(RuntimeCursor& crt, FastStepLoc loc) {
+  if (!crt.has_deferred_peek_rowid) {
+    return true;
+  }
+  crt.has_deferred_peek_rowid = false;
+  if (auto* tbl = std::get_if<TableBtreeCursor>(&crt.storage); tbl != nullptr) {
+    auto found = tbl->Seek(crt.fast_rowid, BtreeSeekMode::Equal);
+    if (!found.has_value()) {
+      return FailFastStep(loc.orig_pc, std::move(found.error()), loc.step_count);
+    }
+    fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+  }
+  return true;
+}
+
+bool Vm::Impl::ExecFastInvokePureScalar(const vm_detail::ResolvedCall& call,
+                                        PureScalarCallArgs args) {
+  SqlValue* const regs = registers_.data();
+  const std::span<const SqlValue> arg_span =
+      args.arg_count == 0U
+          ? std::span<const SqlValue>{}
+          : std::span<const SqlValue>{regs + args.first_arg.value(), args.arg_count};
+  const ScalarFunctionContext ctx(*call.collation, ByteCount{limits_.maximum_value_bytes});
+  auto value = call.function->Invoke(ctx, arg_span);
+  if (!value.has_value()) {
+    return FailFastStep(args.loc.orig_pc, std::move(value.error()), args.loc.step_count);
+  }
+  auto stored = SetRegister(args.output, std::move(*value));
+  if (!stored.has_value()) {
+    return FailFastStep(args.loc.orig_pc, std::move(stored.error()), args.loc.step_count);
+  }
+  return true;
+}
+
+bool Vm::Impl::ExecFastCopyTextOrBlob(SqlValue& dst, ByteView bytes, bool is_text,
+                                      FastStepLoc loc) {
+  Status copied = is_text
+                      ? SqlValueAccess::CopyText(
+                            dst, Utf8View{std::string_view{
+                                     reinterpret_cast<const char*>(bytes.data()), bytes.size()}})
+                      : SqlValueAccess::CopyBlob(dst, bytes);
+  if (!copied.has_value()) {
+    return FailFastStep(loc.orig_pc, std::move(copied.error()), loc.step_count);
+  }
+  return true;
+}
+
+bool Vm::Impl::ExecFastStepHashGroupSlow(const FastOp& op, std::uint64_t step_count) {
+  vm_detail::RuntimeHashGroup& rt = vm_detail::VerifiedOpen(hash_groups_[op.a]);
+  const std::span<const SqlValue> vals =
+      op.c == 0U ? std::span<const SqlValue>{}
+                 : std::span<const SqlValue>{registers_.data() + op.b, op.c};
+  Status stepped = rt.Step(vals, [this]() { return EnsureStatementTemporaryStorage(); });
+  if (!stepped.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(stepped.error()), step_count);
+  }
+  if (op.flags == 0U) {
+    fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    SyncExternalCursorInvalidation();
+  }
+  return true;
+}
+
+bool Vm::Impl::ExecFastBuildHashJoin(const FastOp& op, std::uint64_t step_count) {
+  vm_detail::RuntimeHashJoin& rt = vm_detail::VerifiedOpen(hash_joins_[op.a]);
+  const std::span<const SqlValue> vals =
+      op.c == 0U ? std::span<const SqlValue>{}
+                 : std::span<const SqlValue>{registers_.data() + op.b, op.c};
+  const bool pure_hj = (op.flags & vm_detail::kFastOpFlagHashJoinPure) != 0U;
+  const bool check_ov = hash_join_configs_[op.a].check_deferred_overflow;
+  const bool row_ov = check_ov && deferred_sum_overflow_;
+  if (check_ov) {
+    deferred_sum_overflow_ = false;
+  }
+  auto built = rt.Build(vals, [this]() { return EnsureStatementTemporaryStorage(); }, row_ov);
+  if (!built.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(built.error()), step_count);
+  }
+  if (!pure_hj) {
+    fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    SyncExternalCursorInvalidation();
+  }
+  return true;
+}
+
+bool Vm::Impl::ExecFastProbeHashJoinSlow(const FastOp& op, std::uint64_t step_count,
+                                         bool& matched_out) {
+  vm_detail::RuntimeHashJoin& rt = vm_detail::VerifiedOpen(hash_joins_[op.a]);
+  const std::span<const SqlValue> keys =
+      op.c == 0U ? std::span<const SqlValue>{}
+                 : std::span<const SqlValue>{registers_.data() + op.b, op.c};
+  const bool pure_hj = (op.flags & vm_detail::kFastOpFlagHashJoinPure) != 0U;
+  auto probed = rt.Probe(keys);
+  if (!probed.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(probed.error()), step_count);
+  }
+  if (!pure_hj) {
+    fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    SyncExternalCursorInvalidation();
+  }
+  if (*probed && rt.current_row_overflowed()) [[unlikely]] {
+    return FailFastStep(op.orig_pc, Error::Create(ErrorCode::Generic, "integer overflow"),
+                        step_count);
+  }
+  matched_out = *probed;
+  return true;
+}
+
+bool Vm::Impl::ExecFastNextHashJoinSlow(const FastOp& op, std::uint64_t step_count,
+                                        bool& matched_out) {
+  vm_detail::RuntimeHashJoin& rt = vm_detail::VerifiedOpen(hash_joins_[op.a]);
+  const bool pure_hj = (op.flags & vm_detail::kFastOpFlagHashJoinPure) != 0U;
+  auto advanced = rt.Next();
+  if (!advanced.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(advanced.error()), step_count);
+  }
+  if (!pure_hj) {
+    fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    SyncExternalCursorInvalidation();
+  }
+  matched_out = *advanced;
+  return true;
+}
+
 Vm::Impl::FastHandledOutcome Vm::Impl::ExecStepOpenRead(const OpenReadCursorInstruction& op,
                                                         std::uint32_t next_pc,
                                                         std::uint64_t step_count) {

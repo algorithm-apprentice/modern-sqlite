@@ -627,9 +627,23 @@ static_assert(static_cast<std::size_t>(TokenKind::Without) <
 }  // namespace
 
 Token Lexer::NextSignificant() noexcept {
+  Token tok{};
+  static_cast<void>(NextSignificantBatch(std::span<Token>{&tok, 1U}, false));
+  return tok;
+}
+
+Lexer::SignificantBatchResult Lexer::NextSignificantBatch(std::span<Token> out,
+                                                          bool stop_at_semicolon) noexcept {
+  SignificantBatchResult result{};
+  const std::size_t limit = out.size();
+  if (limit == 0U) {
+    return result;
+  }
   const char* const data = source_.data();
   const std::size_t size = source_.size_bytes();
-  while (true) {
+  Token* const dst = out.data();
+  std::size_t count = 0U;
+  while (count < limit) {
     std::size_t start = position_.value();
     std::uint8_t first = 0U;
     CharacterClass cls{};
@@ -643,18 +657,33 @@ Token Lexer::NextSignificant() noexcept {
     }
     if (start >= size) {
       position_ = ByteOffset{start};
-      return MakeToken(TokenKind::EndOfInput, start, start);
+      dst[count++] = MakeToken(TokenKind::EndOfInput, start, start);
+      result.hit_eof = true;
+      break;
     }
-    const Token fast = ScanOneToken(source_, position_, start, first, cls);
-    if (fast.kind != TokenKind::Illegal || fast.span.length().value() != 0U) [[likely]] {
-      return fast;
+    Token tok = ScanOneToken(source_, position_, start, first, cls);
+    if (tok.kind == TokenKind::Illegal && tok.span.length().value() == 0U) [[unlikely]] {
+      position_ = ByteOffset{start};
+      tok = Next();
+      if (IsTrivia(tok.kind)) {
+        continue;
+      }
     }
-    position_ = ByteOffset{start};
-    const Token tok = Next();
-    if (!IsTrivia(tok.kind)) [[likely]] {
-      return tok;
+    if (tok.kind == TokenKind::Window || tok.kind == TokenKind::Over ||
+        tok.kind == TokenKind::Filter) [[unlikely]] {
+      result.has_contextual_keyword = true;
+    }
+    dst[count++] = tok;
+    if (tok.kind == TokenKind::EndOfInput) [[unlikely]] {
+      result.hit_eof = true;
+      break;
+    }
+    if (stop_at_semicolon && tok.kind == TokenKind::Semicolon) [[unlikely]] {
+      break;
     }
   }
+  result.count = count;
+  return result;
 }
 
 Token Lexer::Next() noexcept {

@@ -223,63 +223,40 @@ class Parser final {
   [[nodiscard]] ParseError ResourceLimit(Token token) const noexcept;
   [[nodiscard]] ParseError ExpressionDepth(Token trigger) const noexcept;
   [[nodiscard]] ParseError ParserDepth(Token token) const noexcept;
-  [[nodiscard]] Token Contextualize(Token token) const noexcept;
-  [[nodiscard]] Token ReadSignificant() noexcept;
-  [[nodiscard]] Token FillLookahead(std::size_t index) noexcept {
-    assert(index < lookahead_.size());
-    while (lookahead_count_ <= index) {
-      Token token = lexer_.NextSignificant();
-      if (token.kind == TokenKind::Window || token.kind == TokenKind::Over ||
-          token.kind == TokenKind::Filter) [[unlikely]] {
-        token = Contextualize(token);
-      }
-      last_read_kind_ = token.kind;
-      lookahead_[(lookahead_head_ + lookahead_count_) & kLookaheadMask] = token;
-      ++lookahead_count_;
-    }
-    return lookahead_[(lookahead_head_ + index) & kLookaheadMask];
-  }
-  static constexpr std::size_t kLookaheadMask = 3U;
+  static constexpr std::size_t kTokenBatchLimit = 64U;
+  static constexpr std::size_t kTokenBufferSlots = kTokenBatchLimit + 4U;
+
+  [[nodiscard]] Token RefillTokens(std::size_t index) noexcept;
   [[nodiscard]] TokenKind PeekKind() noexcept {
-    if (lookahead_count_ != 0U) [[likely]] {
-      return lookahead_[lookahead_head_].kind;
+    if (token_pos_ < token_count_) [[likely]] {
+      return tokens_[token_pos_].kind;
     }
-    return FillLookahead(0U).kind;
+    return RefillTokens(0U).kind;
   }
   [[nodiscard]] TokenKind PeekKind(std::size_t index) noexcept {
-    assert(index < lookahead_.size());
-    if (lookahead_count_ > index) [[likely]] {
-      return lookahead_[(lookahead_head_ + index) & kLookaheadMask].kind;
+    assert(index < 4U);
+    if (token_pos_ + index < token_count_) [[likely]] {
+      return tokens_[token_pos_ + index].kind;
     }
-    return FillLookahead(index).kind;
+    return RefillTokens(index).kind;
   }
   [[nodiscard]] Token Peek() noexcept {
-    if (lookahead_count_ != 0U) [[likely]] {
-      return lookahead_[lookahead_head_];
+    if (token_pos_ < token_count_) [[likely]] {
+      return tokens_[token_pos_];
     }
-    Token token = lexer_.NextSignificant();
-    if (token.kind == TokenKind::Window || token.kind == TokenKind::Over ||
-        token.kind == TokenKind::Filter) [[unlikely]] {
-      token = Contextualize(token);
-    }
-    last_read_kind_ = token.kind;
-    lookahead_head_ = 0U;
-    lookahead_[0] = token;
-    lookahead_count_ = 1U;
-    return token;
+    return RefillTokens(0U);
   }
   [[nodiscard]] Token Peek(std::size_t index) noexcept {
-    assert(index < lookahead_.size());
-    if (lookahead_count_ > index) [[likely]] {
-      return lookahead_[(lookahead_head_ + index) & kLookaheadMask];
+    assert(index < 4U);
+    if (token_pos_ + index < token_count_) [[likely]] {
+      return tokens_[token_pos_ + index];
     }
-    return FillLookahead(index);
+    return RefillTokens(index);
   }
   [[nodiscard]] Token Consume() noexcept {
     const Token token = Peek();
-    lookahead_head_ = (lookahead_head_ + 1U) & kLookaheadMask;
-    --lookahead_count_;
     if (token.kind != TokenKind::EndOfInput) [[likely]] {
+      ++token_pos_;
       const std::size_t end_val = token.span.end().value();
       if (end_val > last_consumed_end_.value()) {
         last_consumed_end_ = ByteOffset{end_val};
@@ -288,18 +265,23 @@ class Parser final {
     return token;
   }
   void AdvanceLookahead(std::size_t count, ByteOffset end_offset) noexcept {
-    assert(count <= lookahead_count_);
-    lookahead_head_ = (lookahead_head_ + count) & kLookaheadMask;
-    lookahead_count_ -= count;
+    assert(token_pos_ + count <= token_count_);
+    token_pos_ += count;
     if (end_offset.value() > last_consumed_end_.value()) {
       last_consumed_end_ = end_offset;
     }
   }
   [[nodiscard]] bool ConsumeIf(TokenKind kind) noexcept {
-    if (Peek().kind != kind) {
+    if (PeekKind() != kind) [[likely]] {
       return false;
     }
-    static_cast<void>(Consume());
+    if (kind != TokenKind::EndOfInput) [[likely]] {
+      const ByteOffset end = tokens_[token_pos_].span.end();
+      ++token_pos_;
+      if (end.value() > last_consumed_end_.value()) {
+        last_consumed_end_ = end;
+      }
+    }
     return true;
   }
   [[nodiscard]] TokenResult Expect(TokenKind kind, ParseExpectation expectation);
@@ -484,10 +466,14 @@ class Parser final {
   Utf8View source_;
   ByteOffset base_offset_;
   Lexer lexer_;
-  std::array<Token, 4> lookahead_{};
-  std::size_t lookahead_head_ = 0;
-  std::size_t lookahead_count_ = 0;
-  std::optional<TokenKind> last_read_kind_;
+  std::array<Token, kTokenBufferSlots> tokens_{};
+  std::size_t token_pos_ = 0U;
+  std::size_t token_count_ = 0U;
+  std::size_t raw_count_ = 0U;
+  std::optional<TokenKind> last_ctx_kind_;
+  bool eof_reached_ = false;
+  bool unctx_has_contextual_ = false;
+  bool saw_create_ = false;
   ByteOffset last_consumed_end_;
   std::vector<Expression> expressions_;
   compiler_detail::SmallBuffer<std::uint32_t, 64U> expression_depths_;

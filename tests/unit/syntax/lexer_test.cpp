@@ -278,5 +278,72 @@ TEST(Lexer, SupportsStartOffsetAndFastPathTokenClasses) {
   EXPECT_EQ(TokenKind::EndOfInput, nul_lexer.Next().kind);
 }
 
+TEST(LexerTest, NextSignificantBatchMatchesSingleTokenAcrossChunkBoundariesAndEmbeddedNul) {
+  std::string sql = "SELECT /* lead */ ";
+  for (int i = 0; i < 80; ++i) {
+    if (i > 0) {
+      sql += ", ";
+    }
+    sql += "c" + std::to_string(i) + " + " + std::to_string(i);
+  }
+  sql += " -- line comment\n FROM t WHERE x = 'hello''world' AND y = X'0a0b'; SELECT 2;";
+
+  Lexer ref{Utf8View{sql}};
+  std::vector<Token> expected;
+  while (true) {
+    const Token tok = ref.NextSignificant();
+    expected.push_back(tok);
+    if (tok.kind == TokenKind::EndOfInput) {
+      break;
+    }
+  }
+  ASSERT_GT(expected.size(), 200U);
+
+  for (const std::size_t chunk : {std::size_t{1}, std::size_t{7}, std::size_t{64}}) {
+    Lexer batched{Utf8View{sql}};
+    std::vector<Token> actual;
+    std::vector<Token> buf(chunk);
+    while (true) {
+      const Lexer::SignificantBatchResult res = batched.NextSignificantBatch(buf, false);
+      ASSERT_GT(res.count, 0U);
+      ASSERT_LE(res.count, chunk);
+      for (std::size_t i = 0U; i < res.count; ++i) {
+        actual.push_back(buf[i]);
+      }
+      if (res.hit_eof) {
+        break;
+      }
+    }
+    EXPECT_EQ(expected, actual);
+    EXPECT_TRUE(batched.finished());
+  }
+
+  // stop_at_semicolon=true halts right at ';' so multi-statement parsing preserves exact position.
+  Lexer semi{Utf8View{"SELECT 1; SELECT 2;"}};
+  std::array<Token, 16> semi_out{};
+  const Lexer::SignificantBatchResult s1 = semi.NextSignificantBatch(semi_out, true);
+  ASSERT_EQ(3U, s1.count);
+  EXPECT_FALSE(s1.hit_eof);
+  EXPECT_EQ(TokenKind::Select, semi_out[0].kind);
+  EXPECT_EQ(TokenKind::Integer, semi_out[1].kind);
+  EXPECT_EQ(TokenKind::Semicolon, semi_out[2].kind);
+
+  // Embedded NUL mid-batch stops cleanly at EndOfInput with exact position.
+  const std::string with_nul("SELECT a, b   \0FROM t", 21U);
+  Lexer nul_batch{Utf8View{with_nul}};
+  std::array<Token, 16> out{};
+  const Lexer::SignificantBatchResult nul_res = nul_batch.NextSignificantBatch(out, false);
+  ASSERT_EQ(5U, nul_res.count);
+  EXPECT_TRUE(nul_res.hit_eof);
+  EXPECT_EQ(TokenKind::Select, out[0].kind);
+  EXPECT_EQ(TokenKind::Identifier, out[1].kind);
+  EXPECT_EQ(TokenKind::Comma, out[2].kind);
+  EXPECT_EQ(TokenKind::Identifier, out[3].kind);
+  EXPECT_EQ(TokenKind::EndOfInput, out[4].kind);
+  EXPECT_EQ(ByteOffset{14U}, out[4].span.begin());
+  EXPECT_EQ(ByteOffset{14U}, nul_batch.position());
+  EXPECT_TRUE(nul_batch.finished());
+}
+
 }  // namespace
 }  // namespace modern_sqlite
