@@ -22,6 +22,20 @@ ByteBuffer::ByteBuffer(ByteCount size) {
   storage_ = std::move(raw);
 }
 
+ByteBuffer ByteBuffer::AllocateUninitialized(ByteCount size) {
+  const std::size_t count = size.value();
+  if (count == 0U) {
+    return ByteBuffer{};
+  }
+  if (count > std::numeric_limits<std::size_t>::max() - kHeaderBytes) {
+    throw std::length_error("ByteBuffer size overflow");
+  }
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+  auto raw = std::make_unique_for_overwrite<std::byte[]>(kHeaderBytes + count);
+  std::memcpy(raw.get(), &count, sizeof(count));
+  return ByteBuffer{std::move(raw)};
+}
+
 ByteBuffer ByteBuffer::CopyOf(ByteView value) {
   const std::size_t count = value.size();
   if (count == 0U) {

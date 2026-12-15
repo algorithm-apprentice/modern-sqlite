@@ -1528,5 +1528,64 @@ TEST(RecordSorter, ContiguousRadixSortedOffsetArrayPreservesOrderBorrowAndMemory
   EXPECT_EQ(ByteCount{0}, environment.storage().retained_bytes());
 }
 
+TEST(RecordSorter, TryInsertInMemoryFastHandlesEightColumnsAndMultibyteHeaders) {
+  // 1. 1-key 8-field records exercise the wide fast path and TryInsertInMemoryFast.
+  const RecordSorterDescriptor wide_desc{
+      .field_count = 8,
+      .key_field_count = 1,
+      .key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                       IndexNullPlacement::First}},
+  };
+  SorterEnvironment env{ByteCount{4U << 20U}, TemporaryStoreMode::Memory};
+  RecordSorter sorter = TakeValue(env.storage().CreateRecordSorter(wide_desc));
+  for (std::int64_t i = 150; i >= 1; --i) {
+    const std::array<SqlValue, 8> row{
+        SqlValue::Integer(i),
+        SqlValue::Integer(i * 2),
+        SqlValue::Real(static_cast<double>(i) + 0.5),
+        SqlValue::Text("row_" + std::to_string(i)),
+        SqlValue::Blob(ByteBuffer::CopyOf(AsBytes("ab"))),
+        SqlValue{},
+        SqlValue::Integer(0),
+        SqlValue::Integer(1),
+    };
+    if (!sorter.TryInsertInMemoryFast(row)) {
+      ASSERT_TRUE(sorter.Insert(row).has_value());
+    }
+  }
+  ASSERT_TRUE(sorter.Rewind().has_value());
+  for (std::int64_t expected = 1; expected <= 150; ++expected) {
+    const RecordView cur = TakeValue(sorter.current_record());
+    EXPECT_EQ(expected, TakeValue(cur.field(0U)).integer_value());
+    EXPECT_EQ(expected * 2, TakeValue(cur.field(1U)).integer_value());
+    EXPECT_EQ("row_" + std::to_string(expected), TakeValue(cur.field(3U)).text_value()->bytes());
+    EXPECT_EQ(expected < 150, TakeValue(sorter.Next()));
+  }
+
+  // 2. Multi-byte record header (> 127 bytes) exercises BulkView varint decoding in merge
+  // tie-break.
+  const RecordSorterDescriptor wide_hdr_desc{
+      .field_count = 130,
+      .key_field_count = 2,
+      .key_columns = {IndexColumnOrder{BinaryCollation()}, IndexColumnOrder{BinaryCollation()}},
+  };
+  RecordSorter wide_hdr_sorter = TakeValue(env.storage().CreateRecordSorter(wide_hdr_desc));
+  for (std::int64_t tie = 3; tie >= 1; --tie) {
+    std::vector<SqlValue> row(130U);
+    row[0] = SqlValue::Text("same_prefix_exceeding_eight_bytes_key");
+    row[1] = SqlValue::Integer(tie);
+    row[129] = SqlValue::Integer(tie * 10);
+    ASSERT_TRUE(wide_hdr_sorter.Insert(row).has_value());
+  }
+  ASSERT_TRUE(wide_hdr_sorter.Rewind().has_value());
+  for (std::int64_t tie = 1; tie <= 3; ++tie) {
+    const RecordView cur = TakeValue(wide_hdr_sorter.current_record());
+    EXPECT_EQ(130U, cur.field_count());
+    EXPECT_EQ(tie, TakeValue(cur.field(1U)).integer_value());
+    EXPECT_EQ(tie * 10, TakeValue(cur.field(129U)).integer_value());
+    EXPECT_EQ(tie < 3, TakeValue(wide_hdr_sorter.Next()));
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

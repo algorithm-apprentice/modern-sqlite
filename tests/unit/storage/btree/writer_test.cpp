@@ -3807,5 +3807,129 @@ TEST(BtreeWriter, LastIndexLeafHintInvalidatedOnRootReuseDescUnique8KAndSmallOve
   }
 }
 
+TEST(BtreeWriter, FastThreeColumnCompositeIndexInsertAndDeletePreserveOrderAndIntegrity) {
+  test::WritePagerFixedVfs vfs;
+  std::unique_ptr<BtreeDatabase> db = TakeValue(BtreeDatabase::OpenEphemeralMemory(
+      vfs, PagerOptions{.empty_database_page_size = ByteCount{4096}, .cache_capacity_pages = 512}));
+  Pager& pager = db->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*db));
+  RequireStatus(session.InitializeDatabase());
+
+  const std::array<IndexColumnOrder, 3> int3_cols{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+  };
+  const std::array<IndexColumnOrder, 3> text3_cols{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
+  };
+  const IndexComparisonInfo int3_info = TakeValue(IndexComparisonInfo::CopyOf(int3_cols));
+  const IndexComparisonInfo text3_info = TakeValue(IndexComparisonInfo::CopyOf(text3_cols));
+  IndexBtreeWriter int3_idx = TakeValue(session.CreateIndexBtree(int3_info));
+  IndexBtreeWriter text3_idx = TakeValue(session.CreateIndexBtree(text3_info));
+
+  struct IntRow {
+    std::int64_t a;
+    std::int64_t b;
+    std::int64_t c;
+  };
+  struct TextRow {
+    std::string a;
+    std::int64_t b;
+    std::int64_t c;
+  };
+  std::vector<IntRow> int_rows;
+  std::vector<TextRow> text_rows;
+  for (std::int64_t id = 1; id <= 700; ++id) {
+    const IntRow ir{.a = (id * 37) % 100, .b = (id * 13) % 25, .c = id};
+    const TextRow tr{.a = "k_" + std::to_string(id % 40), .b = (id * 7) % 15, .c = id};
+    const std::array ivals{SqlValue::Integer(ir.a), SqlValue::Integer(ir.b),
+                           SqlValue::Integer(ir.c)};
+    const std::array tvals{SqlValue::Text(tr.a), SqlValue::Integer(tr.b), SqlValue::Integer(tr.c)};
+    if (session.TryInsertIndexFast(int3_idx.root_page(), ivals, int3_info, std::nullopt) ==
+        IndexFastMutationStatus::Fallback) {
+      RequireStatus(int3_idx.Insert(ivals));
+    }
+    if (session.TryInsertIndexFast(text3_idx.root_page(), tvals, text3_info, std::nullopt) ==
+        IndexFastMutationStatus::Fallback) {
+      RequireStatus(text3_idx.Insert(tvals));
+    }
+    int_rows.push_back(ir);
+    text_rows.push_back(tr);
+  }
+  // Delete every 3rd row through the fast delete path (falling back on structural rebalance).
+  std::vector<IntRow> kept_int;
+  std::vector<TextRow> kept_text;
+  for (std::size_t i = 0U; i < int_rows.size(); ++i) {
+    if (i % 3U == 0U) {
+      const std::array ivals{SqlValue::Integer(int_rows[i].a), SqlValue::Integer(int_rows[i].b),
+                             SqlValue::Integer(int_rows[i].c)};
+      const std::array tvals{SqlValue::Text(text_rows[i].a), SqlValue::Integer(text_rows[i].b),
+                             SqlValue::Integer(text_rows[i].c)};
+      if (session.TryDeleteIndexFast(int3_idx.root_page(), ivals, int3_info) ==
+          IndexFastMutationStatus::Fallback) {
+        ASSERT_TRUE(TakeValue(int3_idx.Delete(ivals)));
+      }
+      if (session.TryDeleteIndexFast(text3_idx.root_page(), tvals, text3_info) ==
+          IndexFastMutationStatus::Fallback) {
+        ASSERT_TRUE(TakeValue(text3_idx.Delete(tvals)));
+      }
+    } else {
+      kept_int.push_back(int_rows[i]);
+      kept_text.push_back(text_rows[i]);
+    }
+  }
+  std::ranges::sort(kept_int, [](const IntRow& l, const IntRow& r) {
+    if (l.a != r.a) {
+      return l.a < r.a;
+    }
+    if (l.b != r.b) {
+      return l.b > r.b;
+    }
+    return l.c < r.c;
+  });
+  std::ranges::sort(kept_text, [](const TextRow& l, const TextRow& r) {
+    if (l.a != r.a) {
+      return l.a < r.a;
+    }
+    if (l.b != r.b) {
+      return l.b < r.b;
+    }
+    return l.c > r.c;
+  });
+
+  {
+    IndexBtreeCursor cur = TakeValue(IndexBtreeCursor::Open(*db, int3_idx.root_page(), int3_info));
+    std::size_t idx = 0U;
+    for (bool ok = TakeValue(cur.First()); ok; ok = TakeValue(cur.Next()), ++idx) {
+      ASSERT_LT(idx, kept_int.size());
+      const ByteBuffer payload = TakeValue(cur.CopyPayload());
+      const RecordView rec = TakeValue(RecordView::Parse(payload.view()));
+      EXPECT_EQ(kept_int[idx].a, TakeValue(rec.field(0U)).integer_value());
+      EXPECT_EQ(kept_int[idx].b, TakeValue(rec.field(1U)).integer_value());
+      EXPECT_EQ(kept_int[idx].c, TakeValue(rec.field(2U)).integer_value());
+    }
+    EXPECT_EQ(kept_int.size(), idx);
+  }
+  {
+    IndexBtreeCursor cur =
+        TakeValue(IndexBtreeCursor::Open(*db, text3_idx.root_page(), text3_info));
+    std::size_t idx = 0U;
+    for (bool ok = TakeValue(cur.First()); ok; ok = TakeValue(cur.Next()), ++idx) {
+      ASSERT_LT(idx, kept_text.size());
+      const ByteBuffer payload = TakeValue(cur.CopyPayload());
+      const RecordView rec = TakeValue(RecordView::Parse(payload.view()));
+      EXPECT_EQ(kept_text[idx].a, TakeValue(rec.field(0U)).text_value()->bytes());
+      EXPECT_EQ(kept_text[idx].b, TakeValue(rec.field(1U)).integer_value());
+      EXPECT_EQ(kept_text[idx].c, TakeValue(rec.field(2U)).integer_value());
+    }
+    EXPECT_EQ(kept_text.size(), idx);
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

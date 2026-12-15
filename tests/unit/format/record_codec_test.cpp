@@ -1871,5 +1871,77 @@ TEST(RecordCodec, IndexComparisonInfoInlineAndHeapCopyMovePreserveMetadata) {
   EXPECT_EQ(IndexSortDirection::Descending, target.columns()[0].direction());
 }
 
+TEST(RecordCodec, FastLocalFieldLookupHandlesAllStorageClassesFormatOnePartialResumeAndBoundaries) {
+  const std::array<SqlValue, 6> values{
+      SqlValue{},
+      SqlValue::Integer(0),
+      SqlValue::Integer(-500000),
+      SqlValue::Real(3.25),
+      SqlValue::Text("hello"),
+      SqlValue::Blob(Bytes({0xde, 0xad, 0xbe, 0xef})),
+  };
+  const auto encoded = EncodeRecord(values);
+  ASSERT_TRUE(encoded.has_value());
+  const ByteView bytes = encoded->view();
+
+  RecordColumnLayout layout;
+  ASSERT_TRUE(layout.Prepare(values.size()).has_value());
+  for (std::size_t i = 0U; i < values.size(); ++i) {
+    const std::uint64_t packed =
+        layout.TryLookupLocalField(bytes.data(), bytes.size(), i, i > 0U, true);
+    ASSERT_NE(kFastLocalFieldFallback, packed) << "i=" << i;
+    const std::uint64_t inl = TryLookupInlineRecordField(bytes.data(), bytes.size(), i, true);
+    EXPECT_EQ(packed, inl) << "i=" << i;
+  }
+  // Format 1 rejects serial type 8 (integer constant 0) and falls back cleanly.
+  EXPECT_EQ(kFastLocalFieldFallback,
+            layout.TryLookupLocalField(bytes.data(), bytes.size(), 1U, false, false));
+  EXPECT_EQ(kFastLocalFieldFallback,
+            TryLookupInlineRecordField(bytes.data(), bytes.size(), 1U, false));
+  // Missing / truncated / length-mismatched records return kFastLocalFieldFallback.
+  EXPECT_EQ(kFastLocalFieldFallback,
+            layout.TryLookupLocalField(bytes.data(), bytes.size(), 6U, false, true));
+  EXPECT_EQ(kFastLocalFieldFallback,
+            layout.TryLookupLocalField(bytes.data(), bytes.size() - 1U, 0U, false, true));
+  EXPECT_EQ(kFastLocalFieldFallback, TryLookupInlineRecordField(bytes.data(), 1U, 0U, true));
+
+  // Partial prefix followed by a multi-byte varint (> 57 byte TEXT) parses prefix and falls back
+  // cleanly on the trailing multi-byte column.
+  const std::array<SqlValue, 3> wide_text{
+      SqlValue::Integer(42),
+      SqlValue::Text("short"),
+      SqlValue::Text(std::string(80U, 'z')),
+  };
+  const auto wide_enc = EncodeRecord(wide_text);
+  ASSERT_TRUE(wide_enc.has_value());
+  RecordColumnLayout wide_layout;
+  ASSERT_TRUE(wide_layout.Prepare(3U).has_value());
+  const std::uint64_t p0 =
+      wide_layout.TryLookupLocalField(wide_enc->data(), wide_enc->size().value(), 0U, false, true);
+  ASSERT_NE(kFastLocalFieldFallback, p0);
+  const std::uint64_t p1 =
+      wide_layout.TryLookupLocalField(wide_enc->data(), wide_enc->size().value(), 1U, true, true);
+  ASSERT_NE(kFastLocalFieldFallback, p1);
+  EXPECT_EQ(
+      kFastLocalFieldFallback,
+      wide_layout.TryLookupLocalField(wide_enc->data(), wide_enc->size().value(), 2U, true, true));
+
+  // Overflow field capacity (> 16 columns) exercises overflow_fields_.
+  std::vector<SqlValue> many(20U);
+  for (std::size_t i = 0U; i < many.size(); ++i) {
+    many[i] = SqlValue::Integer(static_cast<std::int64_t>(i * 13U));
+  }
+  const auto many_enc = EncodeRecord(many);
+  ASSERT_TRUE(many_enc.has_value());
+  RecordColumnLayout many_layout;
+  ASSERT_TRUE(many_layout.Prepare(many.size()).has_value());
+  const std::uint64_t p19 =
+      many_layout.TryLookupLocalField(many_enc->data(), many_enc->size().value(), 19U, false, true);
+  ASSERT_NE(kFastLocalFieldFallback, p19);
+  const auto st19 = static_cast<std::uint8_t>(p19 & 0xFFU);
+  const auto off19 = static_cast<std::size_t>(p19 >> 32U);
+  EXPECT_EQ(19 * 13, DecodeRecordSignedIntFast(many_enc->view().subspan(off19), st19));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

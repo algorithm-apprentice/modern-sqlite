@@ -1484,5 +1484,551 @@ TEST(BtreePage, TableLeafBoundsAndInteriorPivotsMatchFullRowidSearch) {
   }
 }
 
+TEST(BtreePageView, SearchesThreeColumnInt64AndTextCompositeIndexCells) {
+  const BtreePageGeometry geometry = Geometry(4096, 4096);
+  const auto push_int = [](std::vector<std::byte>& hdr, std::vector<std::byte>& body,
+                           std::int64_t v) {
+    if (v == 0) {
+      hdr.push_back(std::byte{8});
+      return;
+    }
+    if (v == 1) {
+      hdr.push_back(std::byte{9});
+      return;
+    }
+    if (v >= -128 && v <= 127) {
+      hdr.push_back(std::byte{1});
+      body.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(v)));
+      return;
+    }
+    if (v >= -32768 && v <= 32767) {
+      hdr.push_back(std::byte{2});
+      const auto u = static_cast<unsigned>(static_cast<std::uint16_t>(v));
+      body.push_back(static_cast<std::byte>((u >> 8U) & 0xFFU));
+      body.push_back(static_cast<std::byte>(u & 0xFFU));
+      return;
+    }
+    hdr.push_back(std::byte{4});
+    const auto u = static_cast<std::uint32_t>(static_cast<std::int32_t>(v));
+    for (int s = 24; s >= 0; s -= 8) {
+      body.push_back(static_cast<std::byte>((u >> static_cast<unsigned>(s)) & 0xFFU));
+    }
+  };
+  const auto make_three_int_cell = [&](std::int64_t a, std::int64_t b, std::int64_t c) {
+    std::vector<std::byte> hdr{std::byte{4}};
+    std::vector<std::byte> body;
+    push_int(hdr, body, a);
+    push_int(hdr, body, b);
+    push_int(hdr, body, c);
+    std::vector<std::byte> cell;
+    cell.push_back(static_cast<std::byte>(hdr.size() + body.size()));
+    cell.insert(cell.end(), hdr.begin(), hdr.end());
+    cell.insert(cell.end(), body.begin(), body.end());
+    while (cell.size() < 4U) {
+      cell.push_back(std::byte{0});
+    }
+    return cell;
+  };
+  const auto make_text_two_int_cell = [&](std::string_view text, std::int64_t b, std::int64_t c) {
+    std::vector<std::byte> hdr;
+    std::vector<std::byte> body;
+    const std::size_t st = 13U + (text.size() * 2U);
+    if (st < 0x80U) {
+      hdr.push_back(static_cast<std::byte>(st));
+    } else {
+      hdr.push_back(static_cast<std::byte>(0x80U | ((st >> 7U) & 0x7FU)));
+      hdr.push_back(static_cast<std::byte>(st & 0x7FU));
+    }
+    for (const char ch : text) {
+      body.push_back(static_cast<std::byte>(ch));
+    }
+    push_int(hdr, body, b);
+    push_int(hdr, body, c);
+    const std::size_t hdr_size = 1U + hdr.size();
+    std::vector<std::byte> cell;
+    cell.push_back(static_cast<std::byte>(hdr_size + body.size()));
+    cell.push_back(static_cast<std::byte>(hdr_size));
+    cell.insert(cell.end(), hdr.begin(), hdr.end());
+    cell.insert(cell.end(), body.begin(), body.end());
+    while (cell.size() < 4U) {
+      cell.push_back(std::byte{0});
+    }
+    return cell;
+  };
+
+  // 1. 3-column (INT64, INT64, INT64) across ASC/DESC on all 3 columns + guess search + bias.
+  for (const bool desc0 : {false, true}) {
+    for (const bool desc2 : {false, true}) {
+      struct Triple {
+        std::int64_t a;
+        std::int64_t b;
+        std::int64_t c;
+      };
+      std::vector<Triple> keys;
+      for (std::int64_t a : {0, 1, 7, 500}) {
+        for (std::int64_t b : {0, 10, 100}) {
+          for (std::int64_t c : {1, 5, 50000}) {
+            keys.push_back(Triple{.a = a, .b = b, .c = c});
+          }
+        }
+      }
+      std::ranges::sort(keys, [&](const Triple& l, const Triple& r) {
+        if (l.a != r.a) {
+          return desc0 ? (l.a > r.a) : (l.a < r.a);
+        }
+        if (l.b != r.b) {
+          return l.b < r.b;
+        }
+        return desc2 ? (l.c > r.c) : (l.c < r.c);
+      });
+      std::vector<std::vector<std::byte>> cells;
+      cells.reserve(keys.size());
+      for (const Triple& k : keys) {
+        cells.push_back(make_three_int_cell(k.a, k.b, k.c));
+      }
+      const std::vector<std::byte> page_bytes =
+          MakeBtreePage(geometry, PageNumber{6}, BtreePageType::LeafIndex, cells);
+      const auto page = BtreePageView::Parse(page_bytes, PageNumber{6}, geometry);
+      ASSERT_TRUE(page.has_value());
+      for (std::size_t i = 0U; i < keys.size(); ++i) {
+        const IndexTwoInt64ProbeOptions opts{
+            .target0 = keys[i].a,
+            .target1 = keys[i].b,
+            .prefix_bias = 0,
+            .descending0 = desc0,
+            .descending1 = false,
+            .allow_const_ints = true,
+            .has_third_int64 = true,
+            .target2 = keys[i].c,
+            .descending2 = desc2,
+        };
+        BtreePageSearchResult exact{};
+        ASSERT_TRUE(page->TrySearchIndexTwoInt64(opts, exact));
+        EXPECT_EQ(0, exact.comparison);
+        EXPECT_EQ(i, exact.cell_index);
+        BtreePageSearchResult guessed{};
+        ASSERT_TRUE(page->TrySearchIndexTwoInt64WithGuess(
+            opts, static_cast<std::uint32_t>((i + 5U) % keys.size()), guessed));
+        EXPECT_EQ(0, guessed.comparison);
+        EXPECT_EQ(i, guessed.cell_index);
+      }
+      BtreePageSearchResult miss{};
+      ASSERT_TRUE(page->TrySearchIndexTwoInt64(
+          IndexTwoInt64ProbeOptions{
+              .target0 = 7,
+              .target1 = 10,
+              .prefix_bias = 0,
+              .descending0 = desc0,
+              .descending1 = false,
+              .allow_const_ints = true,
+              .has_third_int64 = true,
+              .target2 = 3,
+              .descending2 = desc2,
+          },
+          miss));
+      EXPECT_NE(0, miss.comparison);
+    }
+  }
+
+  // 2. 3-column (TEXT BINARY, INT64, INT64) across short/long text and ASC/DESC on col 2.
+  for (const bool desc_t : {false, true}) {
+    for (const bool desc2 : {false, true}) {
+      struct TextTriple {
+        std::string t;
+        std::int64_t b;
+        std::int64_t c;
+      };
+      std::vector<TextTriple> keys{
+          {"tag_1", 10, 1},
+          {"tag_1", 10, 50},
+          {"tag_1", 20, 1},
+          {"tag_12", 10, 0},
+          {"tag_12", 10, 99999},
+          {"long_composite_text_key_exceeding_16_bytes", 0, 1},
+          {"long_composite_text_key_exceeding_16_bytes", 0, 2},
+      };
+      std::ranges::sort(keys, [&](const TextTriple& l, const TextTriple& r) {
+        if (l.t != r.t) {
+          return desc_t ? (l.t > r.t) : (l.t < r.t);
+        }
+        if (l.b != r.b) {
+          return l.b < r.b;
+        }
+        return desc2 ? (l.c > r.c) : (l.c < r.c);
+      });
+      std::vector<std::vector<std::byte>> cells;
+      cells.reserve(keys.size());
+      for (const TextTriple& k : keys) {
+        cells.push_back(make_text_two_int_cell(k.t, k.b, k.c));
+      }
+      const std::vector<std::byte> page_bytes =
+          MakeBtreePage(geometry, PageNumber{7}, BtreePageType::LeafIndex, cells);
+      const auto page = BtreePageView::Parse(page_bytes, PageNumber{7}, geometry);
+      ASSERT_TRUE(page.has_value());
+      for (std::size_t i = 0U; i < keys.size(); ++i) {
+        BtreePageSearchResult exact{};
+        ASSERT_TRUE(page->TrySearchIndexTextBinary(
+            IndexTextProbeOptions{
+                .target = keys[i].t,
+                .prefix_bias = 0,
+                .descending = desc_t,
+                .allow_const_ints = true,
+                .has_second_int64 = true,
+                .target1 = keys[i].b,
+                .descending1 = false,
+                .has_third_int64 = true,
+                .target2 = keys[i].c,
+                .descending2 = desc2,
+            },
+            exact));
+        EXPECT_EQ(0, exact.comparison);
+        EXPECT_EQ(i, exact.cell_index);
+      }
+      BtreePageSearchResult miss{};
+      ASSERT_TRUE(page->TrySearchIndexTextBinary(
+          IndexTextProbeOptions{
+              .target = "tag_1",
+              .prefix_bias = 0,
+              .descending = desc_t,
+              .allow_const_ints = true,
+              .has_second_int64 = true,
+              .target1 = 10,
+              .descending1 = false,
+              .has_third_int64 = true,
+              .target2 = 25,
+              .descending2 = desc2,
+          },
+          miss));
+      EXPECT_NE(0, miss.comparison);
+    }
+  }
+
+  // 3. 3-column NULL handling (col 1 & col 2), descending1, prefix_bias ±1, allow_const_ints=false,
+  //    invalid option rejection, and direct InteriorIndex 3-column search.
+  {
+    const std::vector<std::vector<std::byte>> single_cell{make_text_two_int_cell("k", 1, 2)};
+    const std::vector<std::byte> single_bytes =
+        MakeBtreePage(geometry, PageNumber{8}, BtreePageType::LeafIndex, single_cell);
+    const auto single_page = BtreePageView::Parse(single_bytes, PageNumber{8}, geometry);
+    ASSERT_TRUE(single_page.has_value());
+    BtreePageSearchResult invalid_res{};
+    EXPECT_FALSE(single_page->TrySearchIndexTextBinary(
+        IndexTextProbeOptions{
+            .target = "k",
+            .prefix_bias = 0,
+            .descending = false,
+            .allow_const_ints = true,
+            .has_second_int64 = false,
+            .target1 = 0,
+            .descending1 = false,
+            .has_third_int64 = true,
+            .target2 = 2,
+            .descending2 = false,
+        },
+        invalid_res));
+
+    const std::vector<std::vector<std::byte>> fmt4_int_cells{make_three_int_cell(7, 0, 1)};
+    const std::vector<std::byte> fmt4_int_bytes =
+        MakeBtreePage(geometry, PageNumber{9}, BtreePageType::LeafIndex, fmt4_int_cells);
+    const auto fmt4_int_page = BtreePageView::Parse(fmt4_int_bytes, PageNumber{9}, geometry);
+    ASSERT_TRUE(fmt4_int_page.has_value());
+    BtreePageSearchResult fmt1_res{};
+    EXPECT_FALSE(fmt4_int_page->TrySearchIndexTwoInt64(
+        IndexTwoInt64ProbeOptions{
+            .target0 = 7,
+            .target1 = 0,
+            .prefix_bias = 0,
+            .descending0 = false,
+            .descending1 = false,
+            .allow_const_ints = false,
+            .has_third_int64 = true,
+            .target2 = 1,
+            .descending2 = false,
+        },
+        fmt1_res));
+    EXPECT_FALSE(single_page->TrySearchIndexTextBinary(
+        IndexTextProbeOptions{
+            .target = "k",
+            .prefix_bias = 0,
+            .descending = false,
+            .allow_const_ints = false,
+            .has_second_int64 = true,
+            .target1 = 1,
+            .descending1 = false,
+            .has_third_int64 = true,
+            .target2 = 2,
+            .descending2 = false,
+        },
+        fmt1_res));
+    // Also exercise allow_const_ints = false specifically on col 2 (st2 = 9).
+    const std::vector<std::vector<std::byte>> fmt4_col2_cells{make_text_two_int_cell("k", 5, 1)};
+    const std::vector<std::byte> fmt4_col2_bytes =
+        MakeBtreePage(geometry, PageNumber{14}, BtreePageType::LeafIndex, fmt4_col2_cells);
+    const auto fmt4_col2_page = BtreePageView::Parse(fmt4_col2_bytes, PageNumber{14}, geometry);
+    ASSERT_TRUE(fmt4_col2_page.has_value());
+    EXPECT_FALSE(fmt4_col2_page->TrySearchIndexTextBinary(
+        IndexTextProbeOptions{
+            .target = "k",
+            .prefix_bias = 0,
+            .descending = false,
+            .allow_const_ints = false,
+            .has_second_int64 = true,
+            .target1 = 5,
+            .descending1 = false,
+            .has_third_int64 = true,
+            .target2 = 1,
+            .descending2 = false,
+        },
+        fmt1_res));
+
+    const auto make_opt_int3_cell = [&](std::int64_t a, std::optional<std::int64_t> b,
+                                        std::optional<std::int64_t> c) {
+      std::vector<std::byte> hdr{std::byte{4}};
+      std::vector<std::byte> body;
+      push_int(hdr, body, a);
+      if (b.has_value()) {
+        push_int(hdr, body, *b);
+      } else {
+        hdr.push_back(std::byte{0});
+      }
+      if (c.has_value()) {
+        push_int(hdr, body, *c);
+      } else {
+        hdr.push_back(std::byte{0});
+      }
+      std::vector<std::byte> cell;
+      cell.push_back(static_cast<std::byte>(hdr.size() + body.size()));
+      cell.insert(cell.end(), hdr.begin(), hdr.end());
+      cell.insert(cell.end(), body.begin(), body.end());
+      while (cell.size() < 4U) {
+        cell.push_back(std::byte{0});
+      }
+      return cell;
+    };
+    const auto make_opt_text3_cell = [&](std::string_view text, std::optional<std::int64_t> b,
+                                         std::optional<std::int64_t> c) {
+      std::vector<std::byte> hdr;
+      std::vector<std::byte> body;
+      hdr.push_back(static_cast<std::byte>(13U + (text.size() * 2U)));
+      for (const char ch : text) {
+        body.push_back(static_cast<std::byte>(ch));
+      }
+      if (b.has_value()) {
+        push_int(hdr, body, *b);
+      } else {
+        hdr.push_back(std::byte{0});
+      }
+      if (c.has_value()) {
+        push_int(hdr, body, *c);
+      } else {
+        hdr.push_back(std::byte{0});
+      }
+      const std::size_t hdr_size = 1U + hdr.size();
+      std::vector<std::byte> cell;
+      cell.push_back(static_cast<std::byte>(hdr_size + body.size()));
+      cell.push_back(static_cast<std::byte>(hdr_size));
+      cell.insert(cell.end(), hdr.begin(), hdr.end());
+      cell.insert(cell.end(), body.begin(), body.end());
+      while (cell.size() < 4U) {
+        cell.push_back(std::byte{0});
+      }
+      return cell;
+    };
+    // TrySearchIndexTwoInt64 cleanly falls back (returns false) on NULL col 1 or col 2 cells.
+    for (const auto& null_cell : std::array<std::vector<std::byte>, 2>{
+             make_opt_int3_cell(5, std::nullopt, 1), make_opt_int3_cell(5, 10, std::nullopt)}) {
+      const auto nbytes = MakeBtreePage(geometry, PageNumber{15}, BtreePageType::LeafIndex,
+                                        std::vector<std::vector<std::byte>>{null_cell});
+      const auto npage = BtreePageView::Parse(nbytes, PageNumber{15}, geometry);
+      ASSERT_TRUE(npage.has_value());
+      BtreePageSearchResult nres{};
+      EXPECT_FALSE(npage->TrySearchIndexTwoInt64(
+          IndexTwoInt64ProbeOptions{
+              .target0 = 5,
+              .target1 = 10,
+              .prefix_bias = 0,
+              .descending0 = false,
+              .descending1 = false,
+              .allow_const_ints = true,
+              .has_third_int64 = true,
+              .target2 = 20,
+              .descending2 = false,
+          },
+          nres));
+    }
+
+    for (const bool desc1 : {false, true}) {
+      for (const bool desc2 : {false, true}) {
+        std::vector<std::vector<std::byte>> icells;
+        std::vector<std::vector<std::byte>> tcells;
+        if (!desc1) {
+          icells.push_back(make_three_int_cell(5, 2, 1));
+          tcells.push_back(make_opt_text3_cell("m", std::nullopt, 1));
+          if (!desc2) {
+            icells.push_back(make_three_int_cell(5, 10, 5));
+            icells.push_back(make_three_int_cell(5, 10, 20));
+            tcells.push_back(make_opt_text3_cell("m", 10, std::nullopt));
+            tcells.push_back(make_opt_text3_cell("m", 10, 20));
+          } else {
+            icells.push_back(make_three_int_cell(5, 10, 20));
+            icells.push_back(make_three_int_cell(5, 10, 5));
+            tcells.push_back(make_opt_text3_cell("m", 10, 20));
+            tcells.push_back(make_opt_text3_cell("m", 10, std::nullopt));
+          }
+        } else {
+          if (!desc2) {
+            icells.push_back(make_three_int_cell(5, 10, 5));
+            icells.push_back(make_three_int_cell(5, 10, 20));
+            tcells.push_back(make_opt_text3_cell("m", 10, std::nullopt));
+            tcells.push_back(make_opt_text3_cell("m", 10, 20));
+          } else {
+            icells.push_back(make_three_int_cell(5, 10, 20));
+            icells.push_back(make_three_int_cell(5, 10, 5));
+            tcells.push_back(make_opt_text3_cell("m", 10, 20));
+            tcells.push_back(make_opt_text3_cell("m", 10, std::nullopt));
+          }
+          icells.push_back(make_three_int_cell(5, 2, 1));
+          tcells.push_back(make_opt_text3_cell("m", std::nullopt, 1));
+        }
+        const std::size_t expected_pos = (!desc1 ? 1U : 0U) + (!desc2 ? 1U : 0U);
+        const auto ibytes =
+            MakeBtreePage(geometry, PageNumber{10}, BtreePageType::LeafIndex, icells);
+        const auto tbytes =
+            MakeBtreePage(geometry, PageNumber{11}, BtreePageType::LeafIndex, tcells);
+        const auto ipage = BtreePageView::Parse(ibytes, PageNumber{10}, geometry);
+        const auto tpage = BtreePageView::Parse(tbytes, PageNumber{11}, geometry);
+        ASSERT_TRUE(ipage.has_value());
+        ASSERT_TRUE(tpage.has_value());
+
+        BtreePageSearchResult ir{};
+        ASSERT_TRUE(ipage->TrySearchIndexTwoInt64(
+            IndexTwoInt64ProbeOptions{
+                .target0 = 5,
+                .target1 = 10,
+                .prefix_bias = 0,
+                .descending0 = false,
+                .descending1 = desc1,
+                .allow_const_ints = true,
+                .has_third_int64 = true,
+                .target2 = 20,
+                .descending2 = desc2,
+            },
+            ir));
+        EXPECT_EQ(0, ir.comparison);
+        EXPECT_EQ(expected_pos, ir.cell_index);
+
+        BtreePageSearchResult tr{};
+        ASSERT_TRUE(tpage->TrySearchIndexTextBinary(
+            IndexTextProbeOptions{
+                .target = "m",
+                .prefix_bias = 0,
+                .descending = false,
+                .allow_const_ints = true,
+                .has_second_int64 = true,
+                .target1 = 10,
+                .descending1 = desc1,
+                .has_third_int64 = true,
+                .target2 = 20,
+                .descending2 = desc2,
+            },
+            tr));
+        EXPECT_EQ(0, tr.comparison);
+        EXPECT_EQ(expected_pos, tr.cell_index);
+
+        BtreePageSearchResult bias_gt{};
+        ASSERT_TRUE(ipage->TrySearchIndexTwoInt64(
+            IndexTwoInt64ProbeOptions{
+                .target0 = 5,
+                .target1 = 10,
+                .prefix_bias = 1,
+                .descending0 = false,
+                .descending1 = desc1,
+                .allow_const_ints = true,
+                .has_third_int64 = true,
+                .target2 = 20,
+                .descending2 = desc2,
+            },
+            bias_gt));
+        EXPECT_EQ(expected_pos, bias_gt.insertion_index);
+        BtreePageSearchResult bias_lt{};
+        ASSERT_TRUE(tpage->TrySearchIndexTextBinary(
+            IndexTextProbeOptions{
+                .target = "m",
+                .prefix_bias = -1,
+                .descending = false,
+                .allow_const_ints = true,
+                .has_second_int64 = true,
+                .target1 = 10,
+                .descending1 = desc1,
+                .has_third_int64 = true,
+                .target2 = 20,
+                .descending2 = desc2,
+            },
+            bias_lt));
+        EXPECT_EQ(expected_pos + 1U, bias_lt.insertion_index);
+      }
+    }
+
+    const auto prepend_child = [](std::uint32_t child, std::vector<std::byte> leaf_cell) {
+      std::vector<std::byte> out(4U + leaf_cell.size());
+      Write32(out, 0U, child);
+      std::ranges::copy(leaf_cell, out.begin() + 4);
+      return out;
+    };
+    const std::vector<std::vector<std::byte>> int_interior_cells{
+        prepend_child(20U, make_three_int_cell(1, 10, 100)),
+        prepend_child(21U, make_three_int_cell(1, 20, 50)),
+        prepend_child(22U, make_three_int_cell(2, 5, 10)),
+    };
+    const auto int_interior_bytes = MakeBtreePage(
+        geometry, PageNumber{12}, BtreePageType::InteriorIndex, int_interior_cells, PageNumber{23});
+    const auto int_interior = BtreePageView::Parse(int_interior_bytes, PageNumber{12}, geometry);
+    ASSERT_TRUE(int_interior.has_value());
+    BtreePageSearchResult iint_res{};
+    ASSERT_TRUE(int_interior->TrySearchIndexTwoInt64(
+        IndexTwoInt64ProbeOptions{
+            .target0 = 1,
+            .target1 = 20,
+            .prefix_bias = 0,
+            .descending0 = false,
+            .descending1 = false,
+            .allow_const_ints = true,
+            .has_third_int64 = true,
+            .target2 = 50,
+            .descending2 = false,
+        },
+        iint_res));
+    EXPECT_EQ(0, iint_res.comparison);
+    EXPECT_EQ(1U, iint_res.cell_index);
+
+    const std::vector<std::vector<std::byte>> txt_interior_cells{
+        prepend_child(30U, make_text_two_int_cell("aa", 10, 100)),
+        prepend_child(31U, make_text_two_int_cell("aa", 20, 50)),
+        prepend_child(32U, make_text_two_int_cell("bb", 5, 10)),
+    };
+    const auto txt_interior_bytes = MakeBtreePage(
+        geometry, PageNumber{13}, BtreePageType::InteriorIndex, txt_interior_cells, PageNumber{33});
+    const auto txt_interior = BtreePageView::Parse(txt_interior_bytes, PageNumber{13}, geometry);
+    ASSERT_TRUE(txt_interior.has_value());
+    BtreePageSearchResult tint_res{};
+    ASSERT_TRUE(txt_interior->TrySearchIndexTextBinary(
+        IndexTextProbeOptions{
+            .target = "aa",
+            .prefix_bias = 0,
+            .descending = false,
+            .allow_const_ints = true,
+            .has_second_int64 = true,
+            .target1 = 20,
+            .descending1 = false,
+            .has_third_int64 = true,
+            .target2 = 50,
+            .descending2 = false,
+        },
+        tint_res));
+    EXPECT_EQ(0, tint_res.comparison);
+    EXPECT_EQ(1U, tint_res.cell_index);
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

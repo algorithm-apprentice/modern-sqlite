@@ -164,8 +164,7 @@ class SqlValueAccess {
     }
     std::memmove(dst, src, len);
   }
-  [[nodiscard]] static Status CopyText(SqlValue& value, Utf8View source) noexcept {
-    const std::string_view sv = source.bytes();
+  [[nodiscard]] static bool TryCopySmallText(SqlValue& value, std::string_view sv) noexcept {
     if (sv.size() <= SqlValue::kInlineCapacity &&
         (value.storage_kind_ == SqlValue::StorageKind::Inline ||
          value.storage_kind_ == SqlValue::StorageKind::None)) [[likely]] {
@@ -185,11 +184,11 @@ class SqlValueAccess {
       value.type_ = SqlValueType::Text;
       value.flags_ = SqlValue::kFlagNeedsRelease;
       value.subtype_ = 0U;
-      return {};
+      return true;
     }
-    return CopyByteValue(value, AsBytes(sv), SqlValueType::Text);
+    return false;
   }
-  [[nodiscard]] static Status CopyBlob(SqlValue& value, ByteView source) noexcept {
+  [[nodiscard]] static bool TryCopySmallBlob(SqlValue& value, ByteView source) noexcept {
     if (source.size() <= SqlValue::kInlineCapacity &&
         (value.storage_kind_ == SqlValue::StorageKind::Inline ||
          value.storage_kind_ == SqlValue::StorageKind::None)) [[likely]] {
@@ -209,6 +208,19 @@ class SqlValueAccess {
       value.type_ = SqlValueType::Blob;
       value.flags_ = SqlValue::kFlagNeedsRelease;
       value.subtype_ = 0U;
+      return true;
+    }
+    return false;
+  }
+  [[nodiscard]] static Status CopyText(SqlValue& value, Utf8View source) noexcept {
+    const std::string_view sv = source.bytes();
+    if (TryCopySmallText(value, sv)) [[likely]] {
+      return {};
+    }
+    return CopyByteValue(value, AsBytes(sv), SqlValueType::Text);
+  }
+  [[nodiscard]] static Status CopyBlob(SqlValue& value, ByteView source) noexcept {
+    if (TryCopySmallBlob(value, source)) [[likely]] {
       return {};
     }
     return CopyByteValue(value, source, SqlValueType::Blob);

@@ -99,6 +99,7 @@ class ByteBuffer {
   ByteBuffer& operator=(ByteBuffer&&) noexcept = default;
   ~ByteBuffer() = default;
 
+  [[nodiscard]] static ByteBuffer AllocateUninitialized(ByteCount size);
   [[nodiscard]] static ByteBuffer CopyOf(ByteView value);
   [[nodiscard]] ByteBuffer Clone() const;
 
