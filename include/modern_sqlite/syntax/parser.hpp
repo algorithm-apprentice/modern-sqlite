@@ -128,6 +128,8 @@ inline constexpr std::size_t kMaximumParserRecursionDepth = 512;
 }
 
 [[nodiscard]] ParseResult ParseOne(Utf8View source, ParseOptions options = {});
+[[nodiscard]] ParseResult ParseOneReusing(SyntaxTree::RecycledStorage& storage, Utf8View source,
+                                          ParseOptions options = {});
 
 }  // namespace modern_sqlite
 

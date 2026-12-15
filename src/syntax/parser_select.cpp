@@ -463,6 +463,10 @@ std::expected<std::vector<OrderingTerm>, ParseError> Parser::ParseOrderByClause(
     return std::unexpected(by.error());
   }
   std::vector<OrderingTerm> terms;
+  if (recycled_ != nullptr && recycled_->order_by_.capacity() != 0U) {
+    terms = std::move(recycled_->order_by_);
+    terms.clear();
+  }
   do {
     if (terms.size() >= options_.maximum_columns) {
       return std::unexpected(ResourceLimit(Peek()));
@@ -484,7 +488,12 @@ std::expected<std::vector<ExpressionId>, ParseError> Parser::ParseNonemptyExpres
   if (!first.has_value()) {
     return std::unexpected(first.error());
   }
-  std::vector<ExpressionId> expressions{*first};
+  std::vector<ExpressionId> expressions;
+  if (recycled_ != nullptr && recycled_->expr_lists_count_ > 0U) {
+    expressions = std::move(recycled_->expr_lists_[--recycled_->expr_lists_count_]);
+    expressions.clear();
+  }
+  expressions.push_back(*first);
   while (ConsumeIf(TokenKind::Comma)) {
     if (expressions.size() >= options_.maximum_columns) {
       return std::unexpected(ResourceLimit(Peek()));
@@ -534,7 +543,13 @@ QueryCoreResult Parser::ParseSimpleSelectCore() {
   }
 
   std::vector<ResultColumn> columns;
-  columns.reserve(4U);
+  if (recycled_ != nullptr && recycled_->result_columns_count_ > 0U) {
+    columns = std::move(recycled_->result_columns_[--recycled_->result_columns_count_]);
+    columns.clear();
+  }
+  if (columns.capacity() < 4U) {
+    columns.reserve(4U);
+  }
   if (options_.maximum_columns == 0) {
     return std::unexpected(ResourceLimit(Peek()));
   }
@@ -556,6 +571,10 @@ QueryCoreResult Parser::ParseSimpleSelectCore() {
 
   std::vector<TableSource> from;
   if (ConsumeIf(TokenKind::From)) {
+    if (recycled_ != nullptr && recycled_->from_count_ > 0U) {
+      from = std::move(recycled_->from_[--recycled_->from_count_]);
+      from.clear();
+    }
     if (auto parsed_from = ParseFromJoinList(from, 0U); !parsed_from.has_value()) {
       return std::unexpected(parsed_from.error());
     }
@@ -736,6 +755,10 @@ std::expected<WithClause, ParseError> Parser::ParseWithClause() {
   const Token with_keyword = Consume();
   const bool recursive = ConsumeIf(TokenKind::Recursive);
   std::vector<CommonTableExpression> expressions;
+  if (recycled_ != nullptr && recycled_->ctes_.capacity() != 0U) {
+    expressions = std::move(recycled_->ctes_);
+    expressions.clear();
+  }
   while (true) {
     if (expressions.size() >= options_.maximum_columns) {
       return std::unexpected(ResourceLimit(Peek()));

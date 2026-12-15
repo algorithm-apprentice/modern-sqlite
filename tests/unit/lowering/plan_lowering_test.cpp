@@ -21,6 +21,7 @@
 
 #include "modern_sqlite/binder/bound_select.hpp"
 #include "modern_sqlite/binder/bound_statement.hpp"
+#include "modern_sqlite/bytecode/program_pool.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/catalog/catalog_loader.hpp"
 #include "modern_sqlite/format/record_codec.hpp"
@@ -12747,6 +12748,101 @@ TEST(PlanLowering, LowerPlanSharedMatchesLowerPlan) {
     EXPECT_EQ(by_value->result_columns().size(), (*by_shared)->result_columns().size());
     EXPECT_EQ(by_value->verification_metrics(), (*by_shared)->verification_metrics());
   }
+}
+
+TEST(PlanLowering, LowerPlanSharedReusingReusesExclusiveProgramsAndResetsMetadata) {
+  const CatalogSnapshotPtr catalog = TestCatalog();
+  RecycledProgramStorage pool;
+  EXPECT_TRUE(pool.empty());
+
+  const BytecodeProgram* first_addr = nullptr;
+  for (int pass = 0; pass < 2; ++pass) {
+    for (const std::string_view sql : {
+             "SELECT name, score FROM items WHERE id = 2",
+             "SELECT a.id, b.name, c.score FROM items a JOIN items b ON b.id = a.id "
+             "JOIN items c ON c.id = b.id ORDER BY a.id DESC LIMIT 2",
+             "SELECT name, count(*), sum(score) FROM items GROUP BY name HAVING count(*) > 0",
+         }) {
+      SCOPED_TRACE(sql);
+      const PhysicalPlan plan = OptimizeOrThrow(sql, catalog);
+      const auto fresh = LowerPlanShared(plan);
+      ASSERT_TRUE(fresh.has_value()) << fresh.error().detail;
+
+      auto reused = LowerPlanSharedReusing(pool, plan);
+      ASSERT_TRUE(reused.has_value()) << reused.error().detail;
+      ASSERT_NE(nullptr, *reused);
+      if (first_addr == nullptr) {
+        first_addr = reused->get();
+      } else {
+        EXPECT_EQ(first_addr, reused->get());
+      }
+      EXPECT_EQ((*fresh)->instructions().size(), (*reused)->instructions().size());
+      EXPECT_EQ((*fresh)->cursors().size(), (*reused)->cursors().size());
+      EXPECT_EQ((*fresh)->result_columns().size(), (*reused)->result_columns().size());
+      EXPECT_EQ((*fresh)->verification_metrics().analysis_words,
+                (*reused)->verification_metrics().analysis_words);
+      EXPECT_EQ((*fresh)->verification_metrics().processed_edge_words,
+                (*reused)->verification_metrics().processed_edge_words);
+      EXPECT_EQ((*fresh)->verification_metrics().reachable_instruction_count,
+                (*reused)->verification_metrics().reachable_instruction_count);
+      EXPECT_EQ((*fresh)->verification_metrics().maximum_subroutine_depth,
+                (*reused)->verification_metrics().maximum_subroutine_depth);
+      EXPECT_GE((*reused)->verification_metrics().owned_bytes,
+                (*fresh)->verification_metrics().owned_bytes);
+
+      pool.TryRecycle(*reused);
+      EXPECT_EQ(nullptr, *reused);
+      EXPECT_FALSE(pool.empty());
+    }
+  }
+
+  // Shared programs (use_count > 1) must NOT be reclaimed into the pool.
+  const PhysicalPlan plan = OptimizeOrThrow("SELECT name FROM items WHERE id = 1", catalog);
+  auto prog = LowerPlanSharedReusing(pool, plan);
+  ASSERT_TRUE(prog.has_value());
+  EXPECT_TRUE(pool.empty());
+  const std::shared_ptr<BytecodeProgram> alias = *prog;
+  pool.TryRecycle(*prog);
+  EXPECT_TRUE(pool.empty());
+  EXPECT_NE(nullptr, *prog);
+
+  // Once exclusively owned again, recycling succeeds; Reset() clears the slot.
+  std::shared_ptr<BytecodeProgram> exclusive = std::move(*prog);
+  prog->reset();
+  // Drop alias by scoping a fresh copy check: alias still holds 1 ref, so test with a fresh one.
+  auto sole = LowerPlanShared(plan);
+  ASSERT_TRUE(sole.has_value());
+  pool.TryRecycle(*sole);
+  EXPECT_FALSE(pool.empty());
+
+  // Moving RecycledProgramStorage must zero moved-from slot counters and transfer ownership.
+  RecycledProgramStorage moved_pool = std::move(pool);
+  EXPECT_TRUE(pool.empty());
+  EXPECT_FALSE(moved_pool.empty());
+
+  // Tight maximum_owned_bytes after recycling a larger GROUP BY/ORDER BY program must shrink
+  // unused auxiliary vector capacities and succeed identically to fresh LowerPlanShared.
+  const PhysicalPlan big_plan = OptimizeOrThrow(
+      "SELECT name, count(*), sum(score) FROM items GROUP BY name HAVING count(*) > 0", catalog);
+  auto big_prog = LowerPlanSharedReusing(moved_pool, big_plan);
+  ASSERT_TRUE(big_prog.has_value());
+  moved_pool.TryRecycle(*big_prog);
+
+  const PhysicalPlan small_plan = OptimizeOrThrow("SELECT name FROM items WHERE id = 1", catalog);
+  const auto fresh_small = LowerPlanShared(small_plan);
+  ASSERT_TRUE(fresh_small.has_value());
+  ProgramLimits tight{};
+  tight.maximum_owned_bytes = (*fresh_small)->verification_metrics().owned_bytes;
+  const auto tight_fresh = LowerPlanShared(small_plan, tight);
+  ASSERT_TRUE(tight_fresh.has_value());
+  auto tight_reused = LowerPlanSharedReusing(moved_pool, small_plan, tight);
+  ASSERT_TRUE(tight_reused.has_value()) << tight_reused.error().detail;
+  EXPECT_LE((*tight_reused)->verification_metrics().owned_bytes, tight.maximum_owned_bytes);
+
+  moved_pool.Reset();
+  EXPECT_TRUE(moved_pool.empty());
+  (void)alias;
+  (void)exclusive;
 }
 
 }  // namespace

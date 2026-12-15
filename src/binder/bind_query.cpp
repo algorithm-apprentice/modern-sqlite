@@ -1302,10 +1302,23 @@ void StatementBinder::BeginQueryCore() {
   }
   values_type_info_scope_.clause = ValuesTypeInfoClause::Result;
   source_scope_.table_sources.clear();
+  if (source_scope_.table_sources.capacity() == 0U && impl_->recycled_table_sources_count != 0U) {
+    source_scope_.table_sources = impl_->TakeRecycledTableSources();
+  }
   impl_->result_columns.clear();
+  if (impl_->result_columns.capacity() == 0U && impl_->recycled_result_columns_count != 0U) {
+    impl_->result_columns = impl_->TakeRecycledResultColumns();
+  }
   impl_->result_definitions.clear();
+  if (impl_->result_definitions.capacity() == 0U &&
+      impl_->recycled_result_definitions_count != 0U) {
+    impl_->result_definitions = impl_->TakeRecycledResultDefinitions();
+  }
   impl_->where.reset();
   source_scope_.states.clear();
+  if (source_scope_.states.capacity() == 0U && impl_->recycled_source_states_count != 0U) {
+    source_scope_.states = impl_->TakeRecycledSourceStates();
+  }
   source_scope_.column_begin = impl_->source_columns.size();
   source_scope_.column_count = 0;
   source_scope_.condition_height = 0;
@@ -1465,7 +1478,7 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
     if (!from_src.is_table_function || from_src.function_arguments.empty()) {
       continue;
     }
-    const auto& vcols = prepared.sources[index].definition.virtual_columns;
+    const auto vcols = prepared.sources[index].definition.virtual_columns();
     std::vector<std::size_t> hidden_indices;
     for (std::size_t c = 0; c < vcols.size(); ++c) {
       if (vcols[c].hidden) {
@@ -1780,7 +1793,11 @@ void StatementBinder::PublishResultColumns() {
     return;
   }
   const std::span<const BoundResultColumn> leftmost = BoundCoreResultColumns(cores.front());
-  ActiveQuery().output_columns.assign(leftmost.begin(), leftmost.end());
+  auto& out_cols = ActiveQuery().output_columns;
+  if (out_cols.capacity() == 0U && impl_->recycled_result_columns_count != 0U) {
+    out_cols = impl_->TakeRecycledResultColumns();
+  }
+  out_cols.assign(leftmost.begin(), leftmost.end());
   if (cores.size() == 1U) {
     return;
   }

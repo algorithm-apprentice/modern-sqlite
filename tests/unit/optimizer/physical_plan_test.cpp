@@ -4778,5 +4778,82 @@ TEST(PhysicalPlan, BatchRequiredDiscoveryAndTermFlagsPreserveCoveringJoinAndView
   EXPECT_TRUE(has_covering_index);
 }
 
+TEST(PhysicalPlan, EndToEndCompilerPoolsMatchFreshAndRecoverFromErrors) {
+  const CatalogSnapshotPtr catalog = IndexedCatalog();
+  SyntaxTree::RecycledStorage syn_pool;
+  BoundSelect::RecycledStorage bind_pool;
+  LogicalPlan::RecycledStorage log_pool;
+  PhysicalPlan::RecycledStorage phys_pool;
+  EXPECT_TRUE(syn_pool.empty());
+  EXPECT_TRUE(bind_pool.empty());
+  EXPECT_TRUE(log_pool.empty());
+  EXPECT_TRUE(phys_pool.empty());
+
+  const OptimizerOptions opts{.publish_access_candidates = false};
+  for (int pass = 0; pass < 2; ++pass) {
+    for (const std::string_view sql : {
+             "SELECT Category, Score FROM Items WHERE id = 2",
+             "SELECT a.id, b.Category FROM Items a JOIN Items b ON b.Category = a.Category "
+             "WHERE a.Score > 1 ORDER BY a.Category DESC LIMIT 5",
+             "WITH sub AS (SELECT Category, Score FROM Items WHERE Score > 0) "
+             "SELECT Category, sum(Score), count(*) FROM sub GROUP BY Category "
+             "HAVING count(*) > 0",
+         }) {
+      SCOPED_TRACE(sql);
+      const PhysicalPlan fresh = OptimizeOrThrow(sql, catalog, BindEnvironment::Core(), opts);
+
+      auto parsed = ParseOneReusing(syn_pool, Utf8View{sql});
+      ASSERT_TRUE(parsed.has_value());
+      ASSERT_TRUE(parsed->tree.has_value());
+      auto bound = BindSelectStatementReusing(bind_pool, std::move(*parsed->tree), catalog);
+      ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+      auto logical = BuildLogicalPlanReusing(log_pool, std::move(*bound));
+      ASSERT_TRUE(logical.has_value()) << logical.error().detail;
+      auto physical = OptimizeLogicalPlanReusing(phys_pool, std::move(*logical), opts);
+      ASSERT_TRUE(physical.has_value()) << physical.error().detail;
+
+      EXPECT_EQ(ExplainPhysicalPlan(fresh), ExplainPhysicalPlan(*physical));
+      EXPECT_EQ(fresh.nodes().size(), physical->nodes().size());
+
+      std::move(*physical).ReleaseForReuse(phys_pool, log_pool, bind_pool, &syn_pool);
+      EXPECT_FALSE(syn_pool.empty());
+      EXPECT_FALSE(bind_pool.empty());
+      EXPECT_FALSE(log_pool.empty());
+      EXPECT_FALSE(phys_pool.empty());
+    }
+  }
+
+  // Bind error must not corrupt recycled pools.
+  auto bad_parse = ParseOneReusing(syn_pool, Utf8View{"SELECT missing_col FROM Items"});
+  ASSERT_TRUE(bad_parse.has_value());
+  ASSERT_TRUE(bad_parse->tree.has_value());
+  auto bad_bind = BindSelectStatementReusing(bind_pool, std::move(*bad_parse->tree), catalog);
+  EXPECT_FALSE(bad_bind.has_value());
+
+  // Subsequent reused compile after error must still match fresh compilation.
+  auto ok_parse = ParseOneReusing(syn_pool, Utf8View{"SELECT Category FROM Items WHERE id = 1"});
+  ASSERT_TRUE(ok_parse.has_value());
+  ASSERT_TRUE(ok_parse->tree.has_value());
+  auto ok_bound = BindSelectStatementReusing(bind_pool, std::move(*ok_parse->tree), catalog);
+  ASSERT_TRUE(ok_bound.has_value());
+  auto ok_logical = BuildLogicalPlanReusing(log_pool, std::move(*ok_bound));
+  ASSERT_TRUE(ok_logical.has_value());
+  auto ok_physical = OptimizeLogicalPlanReusing(phys_pool, std::move(*ok_logical), opts);
+  ASSERT_TRUE(ok_physical.has_value());
+  EXPECT_EQ(ExplainPhysicalPlan(OptimizeOrThrow("SELECT Category FROM Items WHERE id = 1", catalog,
+                                                BindEnvironment::Core(), opts)),
+            ExplainPhysicalPlan(*ok_physical));
+  std::move(*ok_physical).ReleaseForReuse(phys_pool, log_pool, bind_pool, &syn_pool);
+
+  phys_pool.Reset();
+  log_pool.Reset();
+  bind_pool.Reset();
+  syn_pool.Reset();
+  EXPECT_TRUE(phys_pool.empty());
+  EXPECT_TRUE(log_pool.empty());
+  EXPECT_TRUE(bind_pool.empty());
+  EXPECT_TRUE(syn_pool.empty());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

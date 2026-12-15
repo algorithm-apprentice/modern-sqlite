@@ -806,10 +806,11 @@ std::optional<BoundSourceColumnId> StatementBinder::FindSourceColumn(
     }
     return BoundSourceColumnId{static_cast<std::uint32_t>(index)};
   }
-  if (!source.column_visibility.empty()) {
+  const auto vis_span = source.column_visibility();
+  if (!vis_span.empty()) {
     for (std::size_t col_idx = 0; col_idx < source.source_column_count; ++col_idx) {
-      if (col_idx < source.column_visibility.size() &&
-          source.column_visibility[col_idx] == ParenthesizedColumnVisibility::QualifiedOnly) {
+      if (col_idx < vis_span.size() &&
+          vis_span[col_idx] == ParenthesizedColumnVisibility::QualifiedOnly) {
         continue;
       }
       if (NamesEqual(columns[source.source_column_begin + col_idx].name, name)) {
@@ -896,6 +897,9 @@ BindExpected<void> StatementBinder::ResolveParenthesizedSourceName(
       !catalog_->FindSchemaDatabaseIndex(*qualification->schema).has_value()) {
     return {};
   }
+  const auto qualifiers_span = source.column_qualifiers();
+  const auto schemas_span = source.column_schemas();
+  const auto visibility_span = source.column_visibility();
   if (qualification.has_value()) {
     const std::string_view qual_name = qualification->name;
     const bool wildcard_subquery_alias = qualification->subquery_only &&
@@ -908,18 +912,17 @@ BindExpected<void> StatementBinder::ResolveParenthesizedSourceName(
         if (!NamesEqual(impl_->source_columns[abs_idx].name, name)) {
           continue;
         }
-        const ParenthesizedColumnVisibility vis = col_idx < source.column_visibility.size()
-                                                      ? source.column_visibility[col_idx]
+        const ParenthesizedColumnVisibility vis = col_idx < visibility_span.size()
+                                                      ? visibility_span[col_idx]
                                                       : ParenthesizedColumnVisibility::Both;
         if (vis == ParenthesizedColumnVisibility::UnqualifiedOnly ||
-            col_idx >= source.column_qualifiers.size() ||
-            source.column_qualifiers[col_idx].empty() ||
-            !NamesEqual(source.column_qualifiers[col_idx], qual_name)) {
+            col_idx >= qualifiers_span.size() || qualifiers_span[col_idx].empty() ||
+            !NamesEqual(qualifiers_span[col_idx], qual_name)) {
           continue;
         }
         if (qualification->schema.has_value()) {
-          const std::string_view col_schema = col_idx < source.column_schemas.size()
-                                                  ? std::string_view{source.column_schemas[col_idx]}
+          const std::string_view col_schema = col_idx < schemas_span.size()
+                                                  ? std::string_view{schemas_span[col_idx]}
                                                   : std::string_view{};
           if (col_schema.empty() || !NamesEqual(col_schema, *qualification->schema)) {
             continue;
@@ -942,8 +945,8 @@ BindExpected<void> StatementBinder::ResolveParenthesizedSourceName(
         if (!NamesEqual(impl_->source_columns[abs_idx].name, name)) {
           continue;
         }
-        const ParenthesizedColumnVisibility vis = col_idx < source.column_visibility.size()
-                                                      ? source.column_visibility[col_idx]
+        const ParenthesizedColumnVisibility vis = col_idx < visibility_span.size()
+                                                      ? visibility_span[col_idx]
                                                       : ParenthesizedColumnVisibility::Both;
         if (vis == ParenthesizedColumnVisibility::QualifiedOnly) {
           continue;
@@ -964,8 +967,8 @@ BindExpected<void> StatementBinder::ResolveParenthesizedSourceName(
     if (!NamesEqual(impl_->source_columns[abs_idx].name, name)) {
       continue;
     }
-    const ParenthesizedColumnVisibility vis = col_idx < source.column_visibility.size()
-                                                  ? source.column_visibility[col_idx]
+    const ParenthesizedColumnVisibility vis = col_idx < visibility_span.size()
+                                                  ? visibility_span[col_idx]
                                                   : ParenthesizedColumnVisibility::Both;
     if (vis == ParenthesizedColumnVisibility::QualifiedOnly) {
       continue;
@@ -1004,7 +1007,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceNam
                              "ambiguous column name: " + resolved_name);
   };
   for (const SourceState& source : sources) {
-    if (!source.column_qualifiers.empty()) {
+    if (!source.column_qualifiers().empty()) {
       if (auto ok = ResolveParenthesizedSourceName(source, name, span, qualification, table_sources,
                                                    matched_column, matched_value);
           !ok.has_value()) {
@@ -1060,8 +1063,8 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceNam
 BindExpected<BoundExpressionId> StatementBinder::BindColumn(BoundSourceColumnId id, SourceSpan span,
                                                             ExpressionFlagSource flag_source) {
   const BoundSourceColumn& column = impl_->source_columns[id.value()];
-  if (column.catalog_table.has_value() && column.catalog_column.has_value() &&
-      catalog_ != nullptr) {
+  if (column.is_virtual_column && column.catalog_table.has_value() &&
+      column.catalog_column.has_value() && catalog_ != nullptr) [[unlikely]] {
     const CatalogTable& cat_table = catalog_->table(*column.catalog_table);
     if (column.catalog_column->value < cat_table.columns.size() &&
         cat_table.columns[column.catalog_column->value].is_virtual()) {
@@ -1078,15 +1081,21 @@ BindExpected<BoundExpressionId> StatementBinder::BindColumn(BoundSourceColumnId 
   }
   const std::string_view collation_name =
       column.rowid_alias ? std::string_view{"BINARY"} : column.collation_name;
-  BindExpected<std::optional<BoundCollationId>> collation =
-      InternOptionalCollation(collation_name, span);
-  if (!collation.has_value()) {
-    return std::unexpected(std::move(collation.error()));
+  std::optional<BoundCollationId> collation;
+  if (collation_name == "BINARY" && binary_collation_id_.has_value()) [[likely]] {
+    collation = *binary_collation_id_;
+  } else {
+    BindExpected<std::optional<BoundCollationId>> interned =
+        InternOptionalCollation(collation_name, span);
+    if (!interned.has_value()) {
+      return std::unexpected(std::move(interned.error()));
+    }
+    collation = *interned;
   }
   return AppendExpression(span, BoundColumnExpression{.column = id},
                           ExpressionProperties{
                               .affinity = column.affinity,
-                              .collation = *collation,
+                              .collation = collation,
                               .explicit_collation = false,
                           },
                           flag_source);

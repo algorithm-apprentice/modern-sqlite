@@ -1096,10 +1096,16 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     return std::unexpected(InternalFailure("cursor access has no source identity"));
   }
   const BoundSourceId owner = *source_id;
-  if (std::ranges::any_of(active_columns, [owner](const BoundSourceColumn& column) {
-        return column.source != owner;
-      })) {
-    return std::unexpected(InternalFailure("cursor source ownership does not match bound columns"));
+  if (index_scan_ != nullptr ||
+      (table_scan_ != nullptr && table_scan_->source_kind != BoundSourceKind::CatalogTable) ||
+      (rowid_lookup_ != nullptr && rowid_lookup_->source_kind != BoundSourceKind::CatalogTable) ||
+      (rowid_range_ != nullptr && rowid_range_->source_kind != BoundSourceKind::CatalogTable)) {
+    if (std::ranges::any_of(active_columns, [owner](const BoundSourceColumn& column) {
+          return column.source != owner;
+        })) {
+      return std::unexpected(
+          InternalFailure("cursor source ownership does not match bound columns"));
+    }
   }
 
   if (index_scan_ != nullptr) {
@@ -1127,8 +1133,13 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
         .root_page = RootPageNumber(index.root_page.value),
         .storage = CursorStorageKind::Index,
         .record_field_count = static_cast<std::uint32_t>(index.terms.size()),
-        .fields = {},
-        .index_columns = {},
+        .fields = statement_.program_pool != nullptr
+                      ? statement_.program_pool->TakeCursorFieldsBuffer(
+                            index_scan_->covering ? index.terms.size() : 1U)
+                      : std::vector<CursorFieldSource>{},
+        .index_columns = statement_.program_pool != nullptr
+                             ? statement_.program_pool->TakeIndexColumnsBuffer(index.terms.size())
+                             : std::vector<IndexColumnMetadata>{},
         .index_key_field_count = static_cast<std::uint32_t>(
             (is_wr_pk || index.unique_not_null) ? index.key_term_count : index.terms.size()),
         .database_index = index.database_index,
@@ -1291,7 +1302,9 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       .root_page = RootPageNumber(root_page),
       .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 0,
-      .fields = {},
+      .fields = statement_.program_pool != nullptr
+                    ? statement_.program_pool->TakeCursorFieldsBuffer(active_columns.size())
+                    : std::vector<CursorFieldSource>{},
       .index_columns = {},
       .database_index = (source_kind == BoundSourceKind::CatalogTable && access_table.has_value())
                             ? bound_select_->catalog()->table(*access_table).database_index
@@ -1426,6 +1439,10 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       for (std::size_t index = 0; index < col_count; ++index) {
         const std::size_t source_index = active_source_column_begin_ + index;
         const BoundSourceColumn& source_column = active_columns[index];
+        if (source_column.source != owner) [[unlikely]] {
+          return std::unexpected(
+              InternalFailure("cursor source ownership does not match bound columns"));
+        }
         if (!source_column.catalog_column.has_value() ||
             source_column.catalog_column->value >= table_col_count) [[unlikely]] {
           return std::unexpected(InternalFailure("bound source column is not a table column"));
@@ -1494,6 +1511,10 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       for (std::size_t index = 0; index < active_columns.size(); ++index) {
         const std::size_t source_index = active_source_column_begin_ + index;
         const BoundSourceColumn& source_column = active_columns[index];
+        if (source_column.source != owner) [[unlikely]] {
+          return std::unexpected(
+              InternalFailure("cursor source ownership does not match bound columns"));
+        }
         if (!source_column.catalog_column.has_value() ||
             source_column.catalog_column->value >= table.columns.size()) {
           return std::unexpected(

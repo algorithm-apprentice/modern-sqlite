@@ -116,6 +116,11 @@ WriteSession::State::~State() {
 void WriteSession::State::ClearRecycledPools() noexcept {
   recycled_statement.reset();
   recycled_vm.Reset();
+  recycled_program.Reset();
+  recycled_physical_plan.Reset();
+  recycled_logical_plan.Reset();
+  recycled_bound_select.Reset();
+  recycled_syntax_tree.Reset();
 }
 
 Status WriteSession::State::EnsureTempDatabase() {
@@ -265,8 +270,8 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree& tree, bool* s
       return std::unexpected(std::move(synced.error()));
     }
     auto reg_snap = registrations.snapshot();
-    auto bound_select = BindSelectStatement(
-        std::move(tree), catalog,
+    auto bound_select = BindSelectStatementReusing(
+        recycled_bound_select, std::move(tree), catalog,
         reg_snap->bind_environment().WithAllowVirtualTables(compile_allow_virtual_tables));
     if (!bound_select.has_value()) {
       if (schema_check != nullptr) {
@@ -275,28 +280,33 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree& tree, bool* s
       return std::unexpected(BindFailure(bound_select.error(), source_offset));
     }
     if (auto lim = session_detail::ValidateSelectLimits(limits, *bound_select); !lim.has_value()) {
+      recycled_bound_select =
+          std::move(*bound_select).ReleaseStorageForReuse(&recycled_syntax_tree);
       return std::unexpected(std::move(lim.error()));
     }
     std::vector<std::optional<std::string>> select_params;
     if (!bound_select->parameters().empty()) {
       session_detail::CopyParameterNames(*bound_select, select_params);
     }
-    auto logical = BuildLogicalPlan(std::move(*bound_select));
+    auto logical = BuildLogicalPlanReusing(recycled_logical_plan, std::move(*bound_select));
     if (!logical.has_value()) {
       return std::unexpected(LogicalFailure(logical.error()));
     }
-    auto physical = OptimizeLogicalPlan(std::move(*logical),
-                                        OptimizerOptions{
-                                            .allow_file_backed_automatic_indexes =
-                                                temporary_storage.file_spill_enabled() || in_memory,
-                                            .reverse_unordered_selects = reverse_unordered_selects,
-                                            .virtual_tables = reg_snap->virtual_table_registry(),
-                                            .publish_access_candidates = false,
-                                        });
+    auto physical =
+        OptimizeLogicalPlanReusing(recycled_physical_plan, std::move(*logical),
+                                   OptimizerOptions{
+                                       .allow_file_backed_automatic_indexes =
+                                           temporary_storage.file_spill_enabled() || in_memory,
+                                       .reverse_unordered_selects = reverse_unordered_selects,
+                                       .virtual_tables = reg_snap->virtual_table_registry(),
+                                       .publish_access_candidates = false,
+                                   });
     if (!physical.has_value()) {
       return std::unexpected(OptimizerFailure(physical.error()));
     }
-    auto lowered = LowerPlanShared(*physical);
+    auto lowered = LowerPlanSharedReusing(recycled_program, *physical);
+    std::move(*physical).ReleaseForReuse(recycled_physical_plan, recycled_logical_plan,
+                                         recycled_bound_select, &recycled_syntax_tree);
     if (!lowered.has_value()) {
       return std::unexpected(LoweringFailure(lowered.error()));
     }
@@ -900,7 +910,7 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
       }
     }
 #endif
-    ParseResult parsed = ParseOne(source);
+    ParseResult parsed = ParseOneReusing(state_->recycled_syntax_tree, source);
     if (!parsed.has_value()) {
       return std::unexpected(ParseFailure(parsed.error()));
     }

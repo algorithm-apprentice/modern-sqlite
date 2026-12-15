@@ -265,19 +265,38 @@ BindExpected<void> StatementBinder::AnalyzeAggregateLeaves(BoundAggregateProgram
   SmallLeafList source_leaves;
   SmallLeafList representative_leaves;
   bool valid = true;
+  const auto record_leaf = [&](const BoundSourceLeafIdentity& identity,
+                               std::optional<BoundExpressionId> value, SmallLeafList& leaves) {
+    if (!OwnsActiveSource(identity.source)) {
+      return;
+    }
+    const auto span = leaves.Span();
+    const auto existing = std::ranges::find(span, identity, &BoundSourceCapture::identity);
+    if (existing == span.end()) {
+      leaves.PushBack(BoundSourceCapture{.identity = identity, .value = value});
+    } else if (!existing->value.has_value()) {
+      existing->value = value;
+    }
+  };
   const auto collect = [&](BoundExpressionId id, SmallLeafList& leaves) {
+    if (id.value() < impl_->expressions.size()) {
+      const BoundExpression& expr = impl_->expressions[id.value()];
+      if (const auto identity = BoundSourceLeafIdentityOf(expr, impl_->source_columns);
+          identity.has_value()) {
+        record_leaf(*identity, id, leaves);
+        return;
+      }
+      const auto& payload = expr.payload;
+      if (std::holds_alternative<BoundAggregateCallExpression>(payload) ||
+          std::holds_alternative<BoundLiteralExpression>(payload) ||
+          std::holds_alternative<BoundLiteralTokenExpression>(payload) ||
+          std::holds_alternative<BoundParameterExpression>(payload)) {
+        return;
+      }
+    }
     auto visitor = [&](const BoundSourceLeafIdentity& identity,
                        std::optional<BoundExpressionId> value) {
-      if (!OwnsActiveSource(identity.source)) {
-        return true;
-      }
-      const auto span = leaves.Span();
-      const auto existing = std::ranges::find(span, identity, &BoundSourceCapture::identity);
-      if (existing == span.end()) {
-        leaves.PushBack(BoundSourceCapture{.identity = identity, .value = value});
-      } else if (!existing->value.has_value()) {
-        existing->value = value;
-      }
+      record_leaf(identity, value, leaves);
       return true;
     };
     valid = valid && VisitSourceLeaves(impl_->expressions, impl_->source_columns, id,
@@ -1112,9 +1131,28 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
     }
 
     if (!result_column.has_value()) {
+      const auto* group_col =
+          std::get_if<BoundColumnExpression>(&impl_->expressions[expression->value()].payload);
+      const bool group_has_explicit_collation =
+          impl_->expressions[expression->value()].properties.has_explicit_collation;
       for (std::size_t index = impl_->result_columns.size(); index > 0U; --index) {
-        auto equivalent =
-            NativeExpressionsEquivalent(*expression, impl_->result_columns[index - 1U].expression);
+        const BoundExpressionId res_expr_id = impl_->result_columns[index - 1U].expression;
+        if (group_col != nullptr && !group_has_explicit_collation) {
+          const BoundExpression& res_expr = impl_->expressions[res_expr_id.value()];
+          if (const auto* res_col = std::get_if<BoundColumnExpression>(&res_expr.payload);
+              res_col != nullptr && !res_expr.properties.has_explicit_collation) {
+            if (res_col->column == group_col->column) {
+              result_column = index - 1U;
+              break;
+            }
+            continue;
+          }
+          if (std::holds_alternative<BoundAggregateCallExpression>(res_expr.payload) ||
+              std::holds_alternative<BoundLiteralExpression>(res_expr.payload)) {
+            continue;
+          }
+        }
+        auto equivalent = NativeExpressionsEquivalent(*expression, res_expr_id);
         if (!equivalent.has_value()) {
           return std::unexpected(std::move(equivalent.error()));
         }
@@ -1572,50 +1610,68 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
     }
   }
   compiler_detail::SmallBuffer<BoundSourceId, 8U> source_dependencies;
-  std::vector<BoundQueryContextCapture> alias_dependencies;
-  std::vector<BoundAggregateContextCapture> aggregate_dependencies;
-  auto dependency = [&](const BoundQueryCapture& capture) {
-    if (const auto* source = std::get_if<BoundSourceCapture>(&capture); source != nullptr) {
-      if (!std::ranges::contains(source_dependencies.span(), source->identity.source)) {
-        source_dependencies.push_back(source->identity.source);
-      }
-    } else if (const auto* context = std::get_if<BoundQueryContextCapture>(&capture);
-               context != nullptr) {
-      if (!std::ranges::contains(alias_dependencies, context->query,
-                                 &BoundQueryContextCapture::query)) {
-        alias_dependencies.push_back(*context);
-      }
-    } else {
-      const auto aggregate = std::get<BoundAggregateContextCapture>(capture);
-      if (!std::ranges::contains(aggregate_dependencies, aggregate.expression,
-                                 &BoundAggregateContextCapture::expression)) {
-        aggregate_dependencies.push_back(aggregate);
-      }
-    }
-    return true;
-  };
+  compiler_detail::SmallVector<BoundQueryContextCapture, 4U> alias_dependencies;
+  compiler_detail::SmallVector<BoundAggregateContextCapture, 4U> aggregate_dependencies;
   bool references_outer_trigger_row = false;
-  const auto check_outer_trigger = [&](BoundExpressionId, const BoundExpression& expr) {
-    const auto* sub = std::get_if<BoundSubqueryExpression>(&expr.payload);
-    const auto* in_expr = std::get_if<BoundInExpression>(&expr.payload);
-    const bool sub_has_outer = sub != nullptr && Query(sub->query).references_outer_trigger_row;
-    const bool in_has_outer = in_expr != nullptr && in_expr->query.has_value() &&
-                              Query(*in_expr->query).references_outer_trigger_row;
-    if (expr.properties.outer_trigger_row_ref || sub_has_outer || in_has_outer) {
-      references_outer_trigger_row = true;
+  bool valid_ownership = true;
+  if (order_by.empty() && !filter.has_value() && arguments.empty()) {
+    // COUNT(*) and 0-arg aggregates have no source, alias, aggregate, or trigger-row dependencies.
+  } else if (order_by.empty() && !filter.has_value() && arguments.size() == 1U &&
+             arguments[0].value() < impl_->expressions.size() &&
+             std::holds_alternative<BoundColumnExpression>(
+                 impl_->expressions[arguments[0].value()].payload)) {
+    const BoundExpression& arg_expr = impl_->expressions[arguments[0].value()];
+    const auto& col = std::get<BoundColumnExpression>(arg_expr.payload);
+    if (col.column.value() >= impl_->source_columns.size()) {
+      valid_ownership = false;
+    } else {
+      source_dependencies.push_back(impl_->source_columns[col.column.value()].source);
+      references_outer_trigger_row = arg_expr.properties.outer_trigger_row_ref;
     }
-    return ExpressionWalkControl::Continue;
-  };
-  const auto inspect = [&](BoundExpressionId id) {
-    return VisitQueryDependencies(impl_->expressions, impl_->source_columns, id, CaptureLookup(),
-                                  BoundSourceDependency::Binding, dependency, check_outer_trigger);
-  };
-  bool valid_ownership = std::ranges::all_of(arguments, inspect);
-  for (const BoundOrderingTerm& term : order_by) {
-    valid_ownership = valid_ownership && inspect(term.expression);
-  }
-  if (filter.has_value()) {
-    valid_ownership = valid_ownership && inspect(*filter);
+  } else {
+    auto dependency = [&](const BoundQueryCapture& capture) {
+      if (const auto* source = std::get_if<BoundSourceCapture>(&capture); source != nullptr) {
+        if (!std::ranges::contains(source_dependencies.span(), source->identity.source)) {
+          source_dependencies.push_back(source->identity.source);
+        }
+      } else if (const auto* context = std::get_if<BoundQueryContextCapture>(&capture);
+                 context != nullptr) {
+        if (!std::ranges::contains(alias_dependencies, context->query,
+                                   &BoundQueryContextCapture::query)) {
+          alias_dependencies.push_back(*context);
+        }
+      } else {
+        const auto aggregate = std::get<BoundAggregateContextCapture>(capture);
+        if (!std::ranges::contains(aggregate_dependencies, aggregate.expression,
+                                   &BoundAggregateContextCapture::expression)) {
+          aggregate_dependencies.push_back(aggregate);
+        }
+      }
+      return true;
+    };
+    const auto check_outer_trigger = [&](BoundExpressionId, const BoundExpression& expr) {
+      const auto* sub = std::get_if<BoundSubqueryExpression>(&expr.payload);
+      const auto* in_expr = std::get_if<BoundInExpression>(&expr.payload);
+      const bool sub_has_outer = sub != nullptr && Query(sub->query).references_outer_trigger_row;
+      const bool in_has_outer = in_expr != nullptr && in_expr->query.has_value() &&
+                                Query(*in_expr->query).references_outer_trigger_row;
+      if (expr.properties.outer_trigger_row_ref || sub_has_outer || in_has_outer) {
+        references_outer_trigger_row = true;
+      }
+      return ExpressionWalkControl::Continue;
+    };
+    const auto inspect = [&](BoundExpressionId id) {
+      return VisitQueryDependencies(impl_->expressions, impl_->source_columns, id, CaptureLookup(),
+                                    BoundSourceDependency::Binding, dependency,
+                                    check_outer_trigger);
+    };
+    valid_ownership = std::ranges::all_of(arguments, inspect);
+    for (const BoundOrderingTerm& term : order_by) {
+      valid_ownership = valid_ownership && inspect(term.expression);
+    }
+    if (filter.has_value()) {
+      valid_ownership = valid_ownership && inspect(*filter);
+    }
   }
   if (!valid_ownership) {
     return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,

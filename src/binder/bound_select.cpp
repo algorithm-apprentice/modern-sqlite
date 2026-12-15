@@ -457,6 +457,20 @@ BindEnvironment BindEnvironment::Core() noexcept {
   return BindEnvironment{CoreFunctionRegistry(), collations, 0, nullptr};
 }
 
+BoundSelect::RecycledStorage::RecycledStorage() noexcept = default;
+
+BoundSelect::RecycledStorage::RecycledStorage(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+BoundSelect::RecycledStorage::RecycledStorage(RecycledStorage&&) noexcept = default;
+
+BoundSelect::RecycledStorage& BoundSelect::RecycledStorage::operator=(RecycledStorage&&) noexcept =
+    default;
+
+BoundSelect::RecycledStorage::~RecycledStorage() = default;
+
+void BoundSelect::RecycledStorage::Reset() noexcept { impl_.reset(); }
+
 BoundSelect::BoundSelect(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 BoundSelect::BoundSelect(BoundSelect&&) noexcept = default;
@@ -465,8 +479,16 @@ BoundSelect& BoundSelect::operator=(BoundSelect&&) noexcept = default;
 
 BoundSelect::~BoundSelect() = default;
 
+BoundSelect::RecycledStorage BoundSelect::ReleaseStorageForReuse(
+    SyntaxTree::RecycledStorage* syntax_storage) && noexcept {
+  if (impl_ != nullptr) {
+    impl_->ResetForPool(syntax_storage);
+  }
+  return RecycledStorage{std::move(impl_)};
+}
+
 Utf8View BoundSelect::source() const noexcept {
-  return impl_ != nullptr ? impl_->syntax.source() : Utf8View{};
+  return impl_ != nullptr && impl_->syntax.has_value() ? impl_->syntax->source() : Utf8View{};
 }
 
 std::expected<bool, BindError> NativeBoundExpressionsEquivalent(const BoundSelect& owner,
@@ -637,6 +659,20 @@ BindSelectResult BindSelectStatement(SyntaxTree tree, CatalogSnapshotPtr catalog
   BindSelectResult result = binder.RunSelect();
   if (!result.has_value()) {
     result.error().requires_schema_check = binder.requires_schema_check();
+  }
+  return result;
+}
+
+BindSelectResult BindSelectStatementReusing(BoundSelect::RecycledStorage& storage, SyntaxTree tree,
+                                            CatalogSnapshotPtr catalog, BindEnvironment environment,
+                                            BindOptions options) {
+  std::unique_ptr<BoundSelect::Impl> recycled = std::move(storage.impl_);
+  binder_detail::StatementBinder binder(std::move(tree), std::move(catalog), environment, options,
+                                        nullptr, std::move(recycled));
+  BindSelectResult result = binder.RunSelect();
+  if (!result.has_value()) {
+    result.error().requires_schema_check = binder.requires_schema_check();
+    storage.impl_ = binder.TakeOwnedImplForPool();
   }
   return result;
 }

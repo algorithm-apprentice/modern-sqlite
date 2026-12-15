@@ -957,7 +957,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
                   return value != nullptr &&
                          MatchesIndexScan(*value, index_plan->node, node.core_index,
                                           aggregate.direction, index_plan->node.equalities,
-                                          index_plan->node.covering_expressions);
+                                          index_plan->node.covering_expressions_span());
                 }
               }
               const auto* value = std::get_if<PhysicalTableScanNode>(&physical);
@@ -1194,7 +1194,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
 
 std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
     const BoundQueryView& bound_select, std::size_t core_index, OptimizerOptions options,
-    LogEst outer_loops, std::optional<CoreOrderRequest> order) {
+    LogEst outer_loops, std::optional<CoreOrderRequest> order,
+    ReadAccessCandidateList* recycled_loops) {
   const auto& core = std::get<BoundSelectCore>(bound_select.query_cores()[core_index]);
   const BoundAggregateProgram& aggregate = AssumePresent(core.aggregate);
   AggregateCorePlan plan;
@@ -1209,7 +1210,8 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
     ConfigureAggregateOrder(bound_select, aggregate, core_index, order, &plan);
     return plan;
   }
-  auto analyzed = AnalyzeNonjoinedCoreAccess(bound_select, core_index, options, outer_loops, order);
+  auto analyzed = AnalyzeNonjoinedCoreAccess(bound_select, core_index, options, outer_loops, order,
+                                             recycled_loops);
   if (!analyzed.has_value()) {
     return std::unexpected(std::move(analyzed.error()));
   }
@@ -1219,7 +1221,7 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
   const std::size_t normal_access = access.selected_access;
   plan.output_log_est = access.output_log_est;
   plan.search_limited = access.search_limited;
-  plan.access_candidates = access.access_candidates.ReleaseAsVector();
+  plan.access_candidates = std::move(access.access_candidates);
   if (plan.source.single_row) {
     plan.strategy = aggregate.group_by.empty() ? PhysicalAggregateStrategy::Global
                                                : PhysicalAggregateStrategy::OrderedGroup;
@@ -1511,11 +1513,25 @@ std::expected<PhysicalSortNode, OptimizerError> BuildPhysicalSortNode(
 
 std::expected<LogicalCoreOrderLayout, OptimizerError> BuildPhysicalOrderLayout(
     const BoundQueryView& bound, const LogicalCoreOrderLayout& logical,
-    std::uint32_t ordered_prefix, std::span<const BoundOrderingTerm> terms) {
+    std::uint32_t ordered_prefix, std::span<const BoundOrderingTerm> terms,
+    PhysicalPlanPool* pool) {
   if (ordered_prefix > logical.key_values.size()) {
     return std::unexpected(InvariantFailure("ordered prefix exceeds the core key layout"));
   }
   if (ordered_prefix == 0U || ordered_prefix == logical.key_values.size()) {
+    if (pool != nullptr) {
+      LogicalCoreOrderLayout layout{
+          .core_index = logical.core_index,
+          .key_values = std::move(pool->order_key_values),
+          .payload_values = std::move(pool->order_payload_values),
+          .output_fields = std::move(pool->order_output_fields),
+          .schedule = logical.schedule,
+      };
+      layout.key_values.assign(logical.key_values.begin(), logical.key_values.end());
+      layout.payload_values.assign(logical.payload_values.begin(), logical.payload_values.end());
+      layout.output_fields.assign(logical.output_fields.begin(), logical.output_fields.end());
+      return layout;
+    }
     return logical;
   }
   const auto* core = std::get_if<BoundSelectCore>(&bound.query_cores()[logical.core_index]);

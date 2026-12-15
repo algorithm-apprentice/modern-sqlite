@@ -141,6 +141,17 @@ class SmallVector final {
     }
   }
 
+  void clear_and_trim(std::size_t max_retained_capacity) noexcept {
+    if (size_ == 0U && !on_heap_) {
+      return;
+    }
+    clear();
+    if (on_heap_ && heap_.capacity() > max_retained_capacity) {
+      std::vector<T>{}.swap(heap_);
+      on_heap_ = false;
+    }
+  }
+
   template <typename InputIt>
   void assign(InputIt first, InputIt last)
     requires std::copy_constructible<T>
@@ -222,46 +233,31 @@ class SmallVector final {
   void push_back(const T& value)
     requires std::copy_constructible<T>
   {
-    if (!on_heap_ && size_ < InlineCap) {
+    if (!on_heap_ && size_ < InlineCap) [[likely]] {
       std::construct_at(InlineData() + size_, value);
       ++size_;
       return;
     }
-    if (!on_heap_) {
-      static_cast<void>(SpillAndEmplace(value));
-      return;
-    }
-    heap_.push_back(value);
-    size_ = heap_.size();
+    PushBackSlow(value);
   }
 
   void push_back(T&& value) {
-    if (!on_heap_ && size_ < InlineCap) {
+    if (!on_heap_ && size_ < InlineCap) [[likely]] {
       std::construct_at(InlineData() + size_, std::move(value));
       ++size_;
       return;
     }
-    if (!on_heap_) {
-      static_cast<void>(SpillAndEmplace(std::move(value)));
-      return;
-    }
-    heap_.push_back(std::move(value));
-    size_ = heap_.size();
+    PushBackSlow(std::move(value));
   }
 
   template <typename... Args>
   T& emplace_back(Args&&... args) {
-    if (!on_heap_ && size_ < InlineCap) {
+    if (!on_heap_ && size_ < InlineCap) [[likely]] {
       T* const ptr = std::construct_at(InlineData() + size_, std::forward<Args>(args)...);
       ++size_;
       return *ptr;
     }
-    if (!on_heap_) {
-      return SpillAndEmplace(std::forward<Args>(args)...);
-    }
-    T& ref = heap_.emplace_back(std::forward<Args>(args)...);
-    size_ = heap_.size();
-    return ref;
+    return EmplaceBackSlow(std::forward<Args>(args)...);
   }
 
   void pop_back() noexcept {
@@ -344,6 +340,36 @@ class SmallVector final {
 
   [[nodiscard]] const T* InlineData() const noexcept {
     return *std::launder(static_cast<const RawArray*>(static_cast<const void*>(raw_.data())));
+  }
+
+  void PushBackSlow(const T& value)
+    requires std::copy_constructible<T>
+  {
+    if (!on_heap_) {
+      static_cast<void>(SpillAndEmplace(value));
+      return;
+    }
+    heap_.push_back(value);
+    size_ = heap_.size();
+  }
+
+  void PushBackSlow(T&& value) {
+    if (!on_heap_) {
+      static_cast<void>(SpillAndEmplace(std::move(value)));
+      return;
+    }
+    heap_.push_back(std::move(value));
+    size_ = heap_.size();
+  }
+
+  template <typename... Args>
+  T& EmplaceBackSlow(Args&&... args) {
+    if (!on_heap_) {
+      return SpillAndEmplace(std::forward<Args>(args)...);
+    }
+    T& ref = heap_.emplace_back(std::forward<Args>(args)...);
+    size_ = heap_.size();
+    return ref;
   }
 
   void DestroyInline() noexcept {

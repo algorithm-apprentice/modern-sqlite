@@ -2204,6 +2204,9 @@ const ScalarFunction* FunctionRegistry::FindScalar(std::string_view name,
     const std::size_t bucket = HashFunctionName(name) & (heads.size() - 1U);
     for (std::uint16_t idx = heads[bucket]; idx != FunctionLookupIndex::kEmpty; idx = next[idx]) {
       consider(functions_[idx]);
+      if (best != nullptr && best->arity().is_exact()) {
+        break;
+      }
     }
   } else {
     const FunctionRegistry& core = CoreFunctionRegistry();
@@ -2213,10 +2216,16 @@ const ScalarFunction* FunctionRegistry::FindScalar(std::string_view name,
       const std::size_t bucket = HashFunctionName(name) & (kCoreScalarBuckets - 1U);
       for (std::uint16_t idx = kIndex.heads[bucket]; idx != kNoFuncEntry; idx = kIndex.next[idx]) {
         consider(functions_[idx]);
+        if (best != nullptr && best->arity().is_exact()) {
+          break;
+        }
       }
     } else {
       for (const ScalarFunction& function : functions_) {
         consider(function);
+        if (best != nullptr && best->arity().is_exact()) {
+          break;
+        }
       }
     }
   }
@@ -2266,6 +2275,9 @@ const AggregateFunction* FunctionRegistry::FindAggregate(std::string_view name,
     for (std::uint16_t idx = heads[bucket]; idx != FunctionLookupIndex::kEmpty; idx = next[idx]) {
       if (const AggregateFunction* fn = aggregate_pointers_[idx]; fn != nullptr) {
         consider(*fn);
+        if (best != nullptr && best->arity().is_exact()) {
+          break;
+        }
       }
     }
   } else {
@@ -2278,14 +2290,23 @@ const AggregateFunction* FunctionRegistry::FindAggregate(std::string_view name,
       for (std::uint16_t idx = kAggIndex.heads[bucket]; idx != kNoFuncEntry;
            idx = kAggIndex.next[idx]) {
         consider(aggregate_functions_[idx]);
+        if (best != nullptr && best->arity().is_exact()) {
+          break;
+        }
       }
     } else {
       for (const AggregateFunction& function : aggregate_functions_) {
         consider(function);
+        if (best != nullptr && best->arity().is_exact()) {
+          break;
+        }
       }
       for (const AggregateFunction* function : aggregate_pointers_) {
         if (function != nullptr) {
           consider(*function);
+          if (best != nullptr && best->arity().is_exact()) {
+            break;
+          }
         }
       }
     }

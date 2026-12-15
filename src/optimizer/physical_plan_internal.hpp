@@ -357,13 +357,90 @@ struct RowIdRangeCandidatePlan {
   SmallBitset selected_terms{};
 };
 
+struct IndexCandidateNode {
+  std::size_t core_index = 0;
+  BoundSourceId source{0};
+  TableId table{};
+  RootPageId table_root_page{};
+  IndexId index{};
+  RootPageId index_root_page{};
+  compiler_detail::SmallVector<PhysicalIndexEquality, 1U> equalities{};
+  OptionalBox<PhysicalIndexRange> range{};
+  bool covering = false;
+  OptionalBox<std::vector<PhysicalCoveringIndexExpression>> covering_expressions{};
+  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
+  bool two_pass_null_order = false;
+  bool like_blob_fallback = false;
+
+  [[nodiscard]] std::span<const PhysicalCoveringIndexExpression> covering_expressions_span()
+      const noexcept {
+    return covering_expressions.has_value()
+               ? std::span<const PhysicalCoveringIndexExpression>{*covering_expressions}
+               : std::span<const PhysicalCoveringIndexExpression>{};
+  }
+
+  [[nodiscard]] PhysicalIndexScanNode ToPhysicalNode() const {
+    return PhysicalIndexScanNode{
+        .core_index = core_index,
+        .source = source,
+        .table = table,
+        .table_root_page = table_root_page,
+        .index = index,
+        .index_root_page = index_root_page,
+        .equalities = {equalities.begin(), equalities.end()},
+        .range = range.has_value() ? std::optional<PhysicalIndexRange>{*range} : std::nullopt,
+        .covering = covering,
+        .covering_expressions = covering_expressions.has_value()
+                                    ? *covering_expressions
+                                    : std::vector<PhysicalCoveringIndexExpression>{},
+        .direction = direction,
+        .two_pass_null_order = two_pass_null_order,
+        .like_blob_fallback = like_blob_fallback,
+    };
+  }
+
+  [[nodiscard]] PhysicalIndexScanNode TakePhysicalNode(
+      std::vector<PhysicalIndexEquality>* recycled_equalities = nullptr) {
+    std::vector<PhysicalIndexEquality> eq_vec;
+    if (recycled_equalities != nullptr && recycled_equalities->capacity() != 0U) {
+      eq_vec = std::move(*recycled_equalities);
+      eq_vec.clear();
+      eq_vec.reserve(equalities.size());
+      for (PhysicalIndexEquality& item : equalities) {
+        eq_vec.push_back(std::move(item));
+      }
+      equalities.clear();
+    } else {
+      eq_vec = equalities.ReleaseAsVector();
+    }
+    return PhysicalIndexScanNode{
+        .core_index = core_index,
+        .source = source,
+        .table = table,
+        .table_root_page = table_root_page,
+        .index = index,
+        .index_root_page = index_root_page,
+        .equalities = std::move(eq_vec),
+        .range =
+            range.has_value() ? std::optional<PhysicalIndexRange>{std::move(*range)} : std::nullopt,
+        .covering = covering,
+        .covering_expressions = covering_expressions.has_value()
+                                    ? std::move(*covering_expressions)
+                                    : std::vector<PhysicalCoveringIndexExpression>{},
+        .direction = direction,
+        .two_pass_null_order = two_pass_null_order,
+        .like_blob_fallback = like_blob_fallback,
+    };
+  }
+};
+
 struct IndexCandidatePlan {
-  PhysicalIndexScanNode node{};
+  IndexCandidateNode node{};
   SmallBitset selected_terms{};
 };
 
 struct AutomaticCandidatePlan {
-  PhysicalAutomaticIndexNode node{};
+  OptionalBox<PhysicalAutomaticIndexNode> node{};
   SmallBitset selected_terms{};
 };
 
@@ -1132,9 +1209,9 @@ struct IndexConstraintMatch {
   std::size_t conjunct_position = 0;
   bool inclusive = false;
   bool reject_null = true;
-  std::string lower_text{};
-  std::string upper_text{};
-  std::optional<PhysicalInKeySource> in_source{};
+  std::string_view lower_text{};
+  std::string_view upper_text{};
+  OptionalBox<PhysicalInKeySource> in_source{};
 };
 
 [[nodiscard]] std::uint64_t EstimateSubqueryRows(const BoundQueryView& bound_select,
@@ -1143,7 +1220,7 @@ struct IndexConstraintMatch {
 [[nodiscard]] LogEst EstimateInKeyCountLogEst(const BoundQueryView& bound_select,
                                               const PhysicalInKeySource& in_source) noexcept;
 
-[[nodiscard]] inline bool IndexHasInSource(const PhysicalIndexScanNode& node) noexcept {
+[[nodiscard]] inline bool IndexHasInSource(const IndexCandidateNode& node) noexcept {
   return std::ranges::any_of(node.equalities, [](const PhysicalIndexEquality& equality) noexcept {
     return equality.in_source.has_value();
   });
@@ -1204,7 +1281,7 @@ struct LoopConstraintMatch {
 [[nodiscard]] AccessPathCost RowIdCost(std::uint64_t rows, bool shortcut = false) noexcept;
 
 [[nodiscard]] bool IsOneRowIndexLookup(const BoundQueryView& bound_select,
-                                       const PhysicalIndexScanNode& node) noexcept;
+                                       const IndexCandidateNode& node) noexcept;
 
 [[nodiscard]] AccessPathCandidate PublishIndexCandidate(
     const BoundQueryView& bound_select, const SourceInfo& source, const IndexCandidatePlan& plan,
@@ -1307,7 +1384,8 @@ struct NonjoinedCoreAccessAnalysis {
 
 [[nodiscard]] std::expected<NonjoinedCoreAccessAnalysis, OptimizerError> AnalyzeNonjoinedCoreAccess(
     const BoundQueryView& bound_select, std::size_t core_index, OptimizerOptions options = {},
-    LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt);
+    LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt,
+    ReadAccessCandidateList* recycled_loops = nullptr);
 
 [[nodiscard]] PhysicalCoreAccessPlan PublishCoreAccessPlan(
     const NonjoinedCoreAccessAnalysis& analysis, bool publish_candidates = true);
@@ -1323,22 +1401,135 @@ struct JoinedCoreAccessAnalysis {
 
 [[nodiscard]] std::expected<JoinedCoreAccessAnalysis, OptimizerError> AnalyzeJoinedCoreAccess(
     const BoundQueryView& bound, std::size_t core_index, OptimizerOptions options,
-    LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt);
+    LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt,
+    ReadAccessCandidateList* recycled_loops = nullptr);
+
+struct PhysicalPlanPool {
+  std::vector<PhysicalIndexEquality> index_equalities{};
+  std::array<std::vector<PhysicalJoinPredicatePlacement>, 4U> join_predicates{};
+  std::size_t join_predicates_count = 0U;
+  std::vector<BoundExpressionId> filter_predicates{};
+  std::vector<BoundSourceId> filter_sources{};
+  std::vector<LogicalOrderValue> order_key_values{};
+  std::vector<LogicalOrderValue> order_payload_values{};
+  std::vector<SortOutputField> order_output_fields{};
+  std::array<std::vector<BoundOrderingTerm>, 2U> order_terms{};
+  std::size_t order_terms_count = 0U;
+  std::vector<BoundSourceId> source_order{};
+
+  void HarvestQuery(PhysicalQueryPlan& query) noexcept {
+    for (PhysicalNode& node : query.nodes) {
+      if (auto* idx = std::get_if<PhysicalIndexScanNode>(&node.payload); idx != nullptr) {
+        if (index_equalities.capacity() == 0U && idx->equalities.capacity() > 0U &&
+            idx->equalities.capacity() <= 8U) {
+          idx->equalities.clear();
+          index_equalities = std::move(idx->equalities);
+        }
+      } else if (auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&node.payload);
+                 join != nullptr) {
+        if (join_predicates_count < join_predicates.size() && join->predicates.capacity() > 0U &&
+            join->predicates.capacity() <= 16U) {
+          join->predicates.clear();
+          join_predicates[join_predicates_count++] = std::move(join->predicates);
+        }
+      } else if (auto* filt = std::get_if<PhysicalFilterNode>(&node.payload); filt != nullptr) {
+        if (filter_predicates.capacity() == 0U && filt->predicates.capacity() > 0U &&
+            filt->predicates.capacity() <= 16U) {
+          filt->predicates.clear();
+          filter_predicates = std::move(filt->predicates);
+        }
+        if (filter_sources.capacity() == 0U && filt->predicate_sources.capacity() > 0U &&
+            filt->predicate_sources.capacity() <= 16U) {
+          filt->predicate_sources.clear();
+          filter_sources = std::move(filt->predicate_sources);
+        }
+      } else if (auto* adv = std::get_if<PhysicalAdvancedOrderNode>(&node.payload);
+                 adv != nullptr) {
+        if (order_terms_count < order_terms.size() && adv->terms.capacity() > 0U &&
+            adv->terms.capacity() <= 16U) {
+          adv->terms.clear();
+          order_terms[order_terms_count++] = std::move(adv->terms);
+        }
+      }
+    }
+    if (!query.core_orders.empty()) {
+      PhysicalCoreOrderPlan& first = query.core_orders.front();
+      if (order_key_values.capacity() == 0U && first.layout.key_values.capacity() > 0U &&
+          first.layout.key_values.capacity() <= 16U) {
+        first.layout.key_values.clear();
+        order_key_values = std::move(first.layout.key_values);
+      }
+      if (order_payload_values.capacity() == 0U && first.layout.payload_values.capacity() > 0U &&
+          first.layout.payload_values.capacity() <= 32U) {
+        first.layout.payload_values.clear();
+        order_payload_values = std::move(first.layout.payload_values);
+      }
+      if (order_output_fields.capacity() == 0U && first.layout.output_fields.capacity() > 0U &&
+          first.layout.output_fields.capacity() <= 32U) {
+        first.layout.output_fields.clear();
+        order_output_fields = std::move(first.layout.output_fields);
+      }
+      if (order_terms_count < order_terms.size() && first.terms.capacity() > 0U &&
+          first.terms.capacity() <= 16U) {
+        first.terms.clear();
+        order_terms[order_terms_count++] = std::move(first.terms);
+      }
+    }
+    if (query.root_core_access.has_value()) {
+      auto& first_src = query.root_core_access->source_order;
+      if (source_order.capacity() == 0U && first_src.capacity() > 0U &&
+          first_src.capacity() <= 16U) {
+        first_src.clear();
+        source_order = std::move(first_src);
+      }
+    } else if (!query.core_accesses.empty()) {
+      auto& first_src = query.core_accesses.front().source_order;
+      if (source_order.capacity() == 0U && first_src.capacity() > 0U &&
+          first_src.capacity() <= 16U) {
+        first_src.clear();
+        source_order = std::move(first_src);
+      }
+    }
+  }
+
+  [[nodiscard]] std::vector<PhysicalJoinPredicatePlacement> TakeJoinPredicates() noexcept {
+    if (join_predicates_count == 0U) {
+      return {};
+    }
+    std::vector<PhysicalJoinPredicatePlacement> out =
+        std::move(join_predicates[--join_predicates_count]);
+    out.clear();
+    return out;
+  }
+
+  [[nodiscard]] std::vector<BoundOrderingTerm> TakeOrderTerms() noexcept {
+    if (order_terms_count == 0U) {
+      return {};
+    }
+    std::vector<BoundOrderingTerm> out = std::move(order_terms[--order_terms_count]);
+    out.clear();
+    return out;
+  }
+};
 
 [[nodiscard]] PhysicalCoreAccessPlan PublishJoinedCoreAccessPlan(
-    const JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound);
+    const JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound,
+    PhysicalPlanPool* pool = nullptr);
 
 [[nodiscard]] std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
     const JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, BoundSourceId source_id);
 
 [[nodiscard]] std::expected<PhysicalNodePayload, OptimizerError> TakeJoinedAccessLeaf(
-    JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, BoundSourceId source_id);
+    JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, BoundSourceId source_id,
+    PhysicalPlanPool* pool = nullptr);
 
 [[nodiscard]] std::vector<PhysicalJoinPredicatePlacement> PublishJoinedPredicates(
-    const JoinedCoreAccessAnalysis& analysis, BoundSourceId owner);
+    const JoinedCoreAccessAnalysis& analysis, BoundSourceId owner,
+    PhysicalPlanPool* pool = nullptr);
 
 [[nodiscard]] std::expected<PhysicalFilterNode, OptimizerError> PublishJoinedFilter(
-    const JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, PhysicalNodeId input);
+    const JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, PhysicalNodeId input,
+    PhysicalPlanPool* pool = nullptr);
 
 [[nodiscard]] bool MatchesJoinedAccess(const PhysicalNode& actual,
                                        const PhysicalNodePayload& expected);
@@ -1347,16 +1538,15 @@ struct JoinedCoreAccessAnalysis {
                                           const PhysicalNodePayload& expected);
 
 [[nodiscard]] bool MatchesIndexScan(
-    const PhysicalIndexScanNode& actual, const PhysicalIndexScanNode& expected,
-    std::size_t core_index, PhysicalScanDirection direction,
-    std::span<const PhysicalIndexEquality> equalities,
+    const PhysicalIndexScanNode& actual, const IndexCandidateNode& expected, std::size_t core_index,
+    PhysicalScanDirection direction, std::span<const PhysicalIndexEquality> equalities,
     std::span<const PhysicalCoveringIndexExpression> covering_expressions) noexcept;
 
 struct AggregateCorePlan {
   bool joined = false;
   SourceInfo source{};
   ReadPredicateAnalysis predicates{};
-  std::vector<ReadAccessCandidate> access_candidates{};
+  ReadAccessCandidateList access_candidates{};
   std::optional<std::size_t> selected_access{};
   std::vector<BoundExpressionId> residuals{};
   PhysicalAggregateStrategy strategy = PhysicalAggregateStrategy::Global;
@@ -1371,7 +1561,8 @@ struct AggregateCorePlan {
 
 [[nodiscard]] std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
     const BoundQueryView& bound_select, std::size_t core_index, OptimizerOptions options = {},
-    LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt);
+    LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt,
+    ReadAccessCandidateList* recycled_loops = nullptr);
 
 [[nodiscard]] std::uint32_t InputOrderedPrefix(
     const BoundQueryView& bound, std::span<const std::optional<AggregateCorePlan>> aggregate_plans,
@@ -1388,7 +1579,8 @@ struct AggregateCorePlan {
 
 [[nodiscard]] std::expected<LogicalCoreOrderLayout, OptimizerError> BuildPhysicalOrderLayout(
     const BoundQueryView& bound, const LogicalCoreOrderLayout& logical,
-    std::uint32_t ordered_prefix, std::span<const BoundOrderingTerm> terms);
+    std::uint32_t ordered_prefix, std::span<const BoundOrderingTerm> terms,
+    PhysicalPlanPool* pool = nullptr);
 
 struct NativeCompoundPlan {
   std::size_t first_compound = 0;

@@ -28,6 +28,7 @@
 #include "grouped_aggregate_lowering.hpp"
 #include "modern_sqlite/base/compiler_continuation.hpp"
 #include "modern_sqlite/base/small_vector.hpp"
+#include "modern_sqlite/bytecode/program_pool.hpp"
 #include "modern_sqlite/lowering/plan_lowering.hpp"
 #include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/text/text.hpp"
@@ -158,6 +159,7 @@ struct StatementLoweringState {
   std::optional<std::map<BoundExpressionId, OriginalValuesOnceDefinition>> original_values_once;
   // Borrows the active logical definition's stack-local traversal.
   OnceGenerationTraversal* once_generation = nullptr;
+  RecycledProgramStorage* program_pool = nullptr;
 };
 
 struct RestoreExpressionRegisterOwner {

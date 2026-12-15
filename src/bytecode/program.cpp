@@ -1,3 +1,4 @@
+#include "modern_sqlite/bytecode/program_pool.hpp"
 #include "program_internal.hpp"
 
 namespace modern_sqlite {
@@ -654,7 +655,23 @@ namespace {
     shrink_vec(input.constants);
     shrink_vec(input.symbols);
     shrink_vec(input.cursors);
+    for (ReadCursorDescriptor& cur : input.cursors) {
+      shrink_vec(cur.fields);
+      shrink_vec(cur.index_columns);
+    }
     shrink_vec(input.write_cursors);
+    shrink_vec(input.sorters);
+    shrink_vec(input.top_ns);
+    shrink_vec(input.hash_groups);
+    shrink_vec(input.hash_joins);
+    shrink_vec(input.relations);
+    shrink_vec(input.record_comparisons);
+    shrink_vec(input.result_columns);
+    shrink_vec(input.aggregates);
+    shrink_vec(input.windows);
+    shrink_vec(input.conflict_deletes);
+    shrink_vec(input.subroutines);
+    shrink_vec(input.coroutines);
     owned = ComputeOwnedBytesSummary(input, limits);
   }
   // ProgramBuilder::AddSymbol already validated every symbol via IsValidText.
@@ -1659,7 +1676,8 @@ ProgramResult<void> ProgramBuilder::BindLabel(Label label) {
   return {};
 }
 
-ProgramResult<InstructionAddress> ProgramBuilder::AppendInstruction(Instruction instruction) {
+ProgramResult<InstructionAddress> ProgramBuilder::AppendInstruction(
+    const Instruction& instruction) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
@@ -1681,7 +1699,7 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendInstruction(Instruction 
   return address;
 }
 
-ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched(Instruction instruction,
+ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched(const Instruction& instruction,
                                                                 Label target) {
   if (owner_ != 0U && target.owner_ == owner_ && target.index_ < label_address_count_ &&
       !label_patches_on_heap_ && label_patch_count_ < kInlineLabelPatches &&
@@ -1723,7 +1741,7 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched(Instruction inst
   return addr;
 }
 
-ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched2(Instruction instruction,
+ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched2(const Instruction& instruction,
                                                                  Label target0, Label target1) {
   if (auto checked = CheckLabel(target0); !checked) {
     return std::unexpected(checked.error());
@@ -1751,7 +1769,7 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched2(Instruction ins
   return addr;
 }
 
-ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched3(Instruction instruction,
+ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched3(const Instruction& instruction,
                                                                  Label target0, Label target1,
                                                                  Label target2) {
   for (const Label target : {target0, target1, target2}) {
@@ -2411,6 +2429,45 @@ ProgramResult<std::shared_ptr<BytecodeProgram>> ProgramBuilder::BuildShared(
   }
   return BytecodeProgram::CreateSharedFromBuilder(std::move(input_), limits_,
                                                   reserved_instruction_capacity_);
+}
+
+ProgramResult<void> RecycledProgramStorage::EmplaceBuilder(std::optional<ProgramBuilder>& target,
+                                                           SchemaVersionRequirement schema_version,
+                                                           ProgramResourceCounts resources,
+                                                           ProgramLimits limits) {
+  if (auto created = ProgramBuilder::EmplaceInto(target, schema_version, resources, limits);
+      !created) {
+    return created;
+  }
+  if (target.has_value() && slot_ != nullptr && slot_.use_count() == 1L) {
+    ProgramInput& src = slot_->input_;
+    src.schema_version = schema_version;
+    src.register_count = resources.registers;
+    src.parameter_count = resources.parameters;
+    target->input_ = std::move(src);
+  }
+  return {};
+}
+
+ProgramResult<std::shared_ptr<BytecodeProgram>> RecycledProgramStorage::BuildShared(
+    ProgramBuilder&& builder, std::vector<ResultColumnMetadata> result_columns) {
+  if (auto ready = builder.PrepareForBuild(std::move(result_columns)); !ready) {
+    return std::unexpected(ready.error());
+  }
+  auto verified = VerifyBuilderInput(builder.input_, builder.limits_);
+  if (!verified) {
+    return std::unexpected(verified.error());
+  }
+  if (slot_ != nullptr && slot_.use_count() == 1L) {
+    slot_->input_ = std::move(builder.input_);
+    slot_->metrics_ = verified->metrics;
+    slot_->relation_borrowers_ = std::move(verified->relation_borrowers);
+    slot_->coroutine_ownership_ = std::move(verified->coroutine_ownership);
+    return std::move(slot_);
+  }
+  return std::make_shared<BytecodeProgram>(
+      BytecodeProgram::ConstructTag{}, std::move(builder.input_), verified->metrics,
+      std::move(verified->relation_borrowers), std::move(verified->coroutine_ownership));
 }
 
 }  // namespace modern_sqlite

@@ -14,6 +14,8 @@
 
 namespace modern_sqlite {
 
+class RecycledProgramStorage;
+
 struct BindError;
 
 enum class PlanLoweringErrorCode : std::uint8_t {
@@ -48,6 +50,9 @@ using LowerPlanSharedResult = std::expected<std::shared_ptr<BytecodeProgram>, Pl
 [[nodiscard]] LowerPlanResult LowerPlan(const PhysicalPlan& plan, ProgramLimits limits = {});
 [[nodiscard]] LowerPlanSharedResult LowerPlanShared(const PhysicalPlan& plan,
                                                     ProgramLimits limits = {});
+[[nodiscard]] LowerPlanSharedResult LowerPlanSharedReusing(RecycledProgramStorage& pool,
+                                                           const PhysicalPlan& plan,
+                                                           ProgramLimits limits = {});
 [[nodiscard]] LowerPlanResult LowerPlan(const PhysicalMutationPlan& plan,
                                         ProgramLimits limits = {});
 

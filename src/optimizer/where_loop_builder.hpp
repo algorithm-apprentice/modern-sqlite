@@ -26,7 +26,8 @@ class WhereLoopBuilder final {
  public:
   WhereLoopBuilder(const BoundQueryView& bound, std::size_t core_index,
                    std::span<ReadPredicateTerm> terms, OptimizerOptions options,
-                   LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt);
+                   LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt,
+                   ReadAccessCandidateList* recycled_loops = nullptr);
 
   [[nodiscard]] std::expected<WhereLoopPlan, OptimizerError> Run();
 
@@ -74,6 +75,8 @@ class WhereLoopBuilder final {
   [[nodiscard]] bool OrderTermFixed(const BoundOrderingTerm& order, const ReadAccessCandidate& loop,
                                     SourceMask ready);
 
+  void PrecomputeOrderTermFixedPrereqs(std::size_t term_idx);
+
   [[nodiscard]] bool IsOneRowLoop(const ReadAccessCandidate& loop) const;
 
   [[nodiscard]] WherePathOrder PathSatisfiesOrder(std::span<const std::size_t> prefix,
@@ -112,7 +115,18 @@ class WhereLoopBuilder final {
   [[nodiscard]] std::expected<void, OptimizerError> CompleteAutomatic(ReadAccessCandidate& loop,
                                                                       SourceMask ready);
 
+  struct OrderTermFixedInfo {
+    compiler_detail::SmallVector<SourceMask, 2U> prereqs{};
+  };
+  struct ComparisonEntry {
+    std::uint16_t term_index = 0U;
+    std::uint8_t source_position = 0U;
+    bool commuted = false;
+  };
+
   const BoundQueryView& bound_;
+  const CatalogSnapshot* catalog_;
+  std::span<const BoundCollation> collations_;
   const BoundSelectCore& core_;
   std::size_t core_index_;
   std::span<ReadPredicateTerm> terms_;
@@ -131,10 +145,15 @@ class WhereLoopBuilder final {
   bool has_like_prefix_terms_ = false;
   bool has_in_list_terms_ = false;
   bool has_base_required_ = false;
+  std::span<const SourceJoinKind> joins_{};
+  compiler_detail::SmallVector<ComparisonEntry, 16U> comparison_entries_{};
   compiler_detail::SmallBuffer<SourceInfo, 8U> source_infos_{};
   compiler_detail::SmallVector<RequiredSourceValues, 8U> base_required_{};
   compiler_detail::SmallBuffer<std::uint32_t, 4U> order_expr_ids_{};
   compiler_detail::SmallBuffer<std::optional<LoopColumnReference>, 4U> order_columns_{};
+  compiler_detail::SmallVector<OrderTermFixedInfo, 4U> order_fixed_{};
+  compiler_detail::SmallBuffer<std::optional<SourceMask>, 4U> order_dep_masks_{};
+  SourceMask order_const_mask_ = 0U;
 };
 
 }  // namespace modern_sqlite::optimizer_detail

@@ -152,6 +152,25 @@ BindSelectResult StatementBinder::RunSelect() {
     return std::unexpected(std::move(bound.error()));
   }
   std::vector<BoundTableSource>{}.swap(source_scope_.table_sources);
+  for (CoreBindingMetadata& meta : core_metadata_) {
+    if (impl_->recycled_source_states_count < impl_->recycled_source_states.size() &&
+        meta.source_states.capacity() > 0U && meta.source_states.capacity() <= 16U) {
+      meta.source_states.clear();
+      impl_->recycled_source_states[impl_->recycled_source_states_count++] =
+          std::move(meta.source_states);
+    }
+    if (impl_->recycled_result_definitions_count < impl_->recycled_result_definitions.size() &&
+        meta.result_definitions.capacity() > 0U && meta.result_definitions.capacity() <= 32U) {
+      meta.result_definitions.clear();
+      impl_->recycled_result_definitions[impl_->recycled_result_definitions_count++] =
+          std::move(meta.result_definitions);
+    }
+  }
+  if (impl_->recycled_query_source_preparations.capacity() == 0U &&
+      query_source_preparations_.capacity() > 0U && query_source_preparations_.capacity() <= 4U) {
+    query_source_preparations_.clear();
+    impl_->recycled_query_source_preparations = std::move(query_source_preparations_);
+  }
   return BoundSelect(std::move(owned_impl_));
 }
 
@@ -1050,12 +1069,16 @@ BindExpected<void> StatementBinder::ValidateEnvironment() const {
     return std::unexpected(
         BinderError(BindErrorCode::InvalidInput, {}, "binder limit exceeds bound ID range"));
   }
+  const auto colls = environment_.collations();
+  if (colls.size() == 3U && colls[0] == &BinaryCollation() && colls[1] == &NoCaseCollation() &&
+      colls[2] == &RTrimCollation()) [[likely]] {
+    return {};
+  }
   if (FindRegisteredCollation("BINARY") == nullptr) {
     return std::unexpected(
         BinderError(BindErrorCode::InvalidInput, {}, "BINARY collation is not registered"));
   }
-  if (std::ranges::any_of(environment_.collations(),
-                          [](const Collation* collation) { return collation == nullptr; })) {
+  if (std::ranges::any_of(colls, [](const Collation* collation) { return collation == nullptr; })) {
     return std::unexpected(BinderError(BindErrorCode::InvalidInput, {},
                                        "collation registry contains a null descriptor"));
   }
@@ -1067,7 +1090,11 @@ BindExpected<void> StatementBinder::ValidateWithClauseDuplicates(const WithClaus
     return {};
   }
   if (with.expressions.size() == 1U) {
-    auto name = Dequote(with.expressions.front().name);
+    const SourceSpan name_span = with.expressions.front().name;
+    if (!IsQuotedToken(SpanText(name_span))) [[likely]] {
+      return {};
+    }
+    auto name = Dequote(name_span);
     if (!name.has_value()) {
       return std::unexpected(std::move(name.error()));
     }
@@ -1132,24 +1159,45 @@ BindExpected<void> StatementBinder::InitializeCommon() {
   }
   impl_->catalog = catalog_;
   impl_->registration_generation = environment_.registration_generation();
-  bool has_params = false;
+  compiler_detail::SmallVector<ParameterOccurrence, 8U> precollected_params;
+  bool params_sorted = true;
+  std::size_t last_param_begin = 0U;
   bool has_subquery_expr = false;
-  for (const Expression& expression : tree_.expressions()) {
-    if (std::holds_alternative<VariableExpression>(expression.payload)) {
-      has_params = true;
+  const auto exprs = tree_.expressions();
+  for (std::size_t index = 0; index < exprs.size(); ++index) {
+    const Expression& expression = exprs[index];
+    if (const auto* variable = std::get_if<VariableExpression>(&expression.payload);
+        variable != nullptr) {
+      const std::size_t begin = variable->token.begin().value();
+      if (!precollected_params.empty() && begin < last_param_begin) {
+        params_sorted = false;
+      }
+      last_param_begin = begin;
+      precollected_params.push_back(ParameterOccurrence{
+          .expression = ExpressionId{index},
+          .span = variable->token,
+      });
     } else if (std::holds_alternative<SubqueryExpression>(expression.payload)) {
       has_subquery_expr = true;
     }
   }
+  const bool has_params = !precollected_params.empty();
   has_parameters_ = has_params;
   has_subquery_expressions_ = has_subquery_expr;
   if (has_params) {
-    parameter_bindings_.resize(tree_.expressions().size());
+    parameter_bindings_.resize(exprs.size());
+  }
+  if (impl_->recycled_query_source_preparations.capacity() != 0U) {
+    query_source_preparations_ = std::move(impl_->recycled_query_source_preparations);
+    query_source_preparations_.clear();
   }
   query_source_preparations_.resize(tree_.select_queries().size());
   const bool native_values = HasMultirowValues();
   if (!native_values) {
-    if (auto parameters = AssignParameters(); !parameters.has_value()) {
+    if (auto parameters = AssignParameters(
+            std::span<ParameterOccurrence>{precollected_params.data(), precollected_params.size()},
+            params_sorted);
+        !parameters.has_value()) {
       return parameters;
     }
   }
@@ -1408,16 +1456,18 @@ BindExpected<void> StatementBinder::PublishMutationSource(const BoundMutationTar
   });
   impl_->source_columns.reserve(col_begin + target.columns.size());
   for (const BoundMutationColumn& column : target.columns) {
+    const CatalogColumn& cat_col = catalog_->column(target.table, column.column);
     impl_->source_columns.push_back(BoundSourceColumn{
         .source = *id,
         .rowid_alias = target.rowid_alias == column.column,
         .name = column.name,
         .declared_type = column.declared_type,
         .affinity = column.affinity,
-        .collation_name = catalog_->column(target.table, column.column).collation_name,
+        .collation_name = cat_col.collation_name,
         .catalog_column = column.column,
         .catalog_table = target.table,
         .source_column_begin = col_begin,
+        .is_virtual_column = cat_col.is_virtual(),
     });
   }
   return {};

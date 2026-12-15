@@ -2032,5 +2032,51 @@ TEST(Parser, ParsesDropTableIndexAndCreateTableAsSelect) {
   }
 }
 
+TEST(Parser, ParseOneReusingRecyclesMultiCoreAndRecoversFromErrors) {
+  SyntaxTree::RecycledStorage storage;
+  EXPECT_TRUE(storage.empty());
+
+  for (const std::string_view sql : {
+           "SELECT a, b FROM t WHERE id = 1",
+           "SELECT t.id, a.name FROM txns t JOIN accounts a ON a.id = t.acct_id "
+           "WHERE t.acct_id = 5 ORDER BY t.ts DESC LIMIT 5",
+           "WITH sub AS (SELECT acct_id, amount FROM txns WHERE acct_id = 7) "
+           "SELECT acct_id, sum(amount), count(*) FROM sub GROUP BY acct_id HAVING count(*) > 0",
+       }) {
+    SCOPED_TRACE(sql);
+    auto fresh = ParseOne(Utf8View{sql});
+    ASSERT_TRUE(fresh.has_value());
+    ASSERT_TRUE(fresh->tree.has_value());
+
+    auto reused = ParseOneReusing(storage, Utf8View{sql});
+    ASSERT_TRUE(reused.has_value());
+    ASSERT_TRUE(reused->tree.has_value());
+    EXPECT_EQ(fresh->next_offset, reused->next_offset);
+    EXPECT_EQ(fresh->tree->source(), reused->tree->source());
+    EXPECT_EQ(fresh->tree->expressions().size(), reused->tree->expressions().size());
+    EXPECT_EQ(fresh->tree->select_queries().size(), reused->tree->select_queries().size());
+
+    std::move(*reused->tree).ReleaseStorageForReuse(storage);
+    EXPECT_FALSE(storage.empty());
+  }
+
+  // Parse errors must leave recycled storage usable for subsequent valid queries.
+  EXPECT_FALSE(ParseOneReusing(storage, Utf8View{"SELECT FROM WHERE"}).has_value());
+  EXPECT_FALSE(ParseOneReusing(storage, Utf8View{"SELECT a FROM t a b"}).has_value());
+
+  auto after_err = ParseOneReusing(storage, Utf8View{"SELECT 1 + 2"});
+  ASSERT_TRUE(after_err.has_value());
+  ASSERT_TRUE(after_err->tree.has_value());
+  EXPECT_EQ("SELECT 1 + 2", after_err->tree->source().bytes());
+  std::move(*after_err->tree).ReleaseStorageForReuse(storage);
+
+  // Moving RecycledStorage must leave moved-from storage empty (slot counts zeroed).
+  SyntaxTree::RecycledStorage moved_storage = std::move(storage);
+  EXPECT_TRUE(storage.empty());
+  EXPECT_FALSE(moved_storage.empty());
+  moved_storage.Reset();
+  EXPECT_TRUE(moved_storage.empty());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

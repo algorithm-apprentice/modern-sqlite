@@ -209,6 +209,18 @@ enum class ParenthesizedColumnVisibility : std::uint8_t {
   QualifiedOnly = 2,
 };
 
+struct SourceStateParenthesizedColumns {
+  std::vector<std::string> qualifiers{};
+  std::vector<std::string> schemas{};
+  std::vector<ParenthesizedColumnVisibility> visibility{};
+};
+
+struct TableSourceColdMetadata {
+  std::string virtual_module_name{};
+  std::vector<VirtualTableColumnSpec> virtual_columns{};
+  OptionalBox<SourceStateParenthesizedColumns> paren_columns{};
+};
+
 struct TableSourceDefinition {
   BoundSourceKind kind;
   std::optional<TableId> table;
@@ -219,16 +231,36 @@ struct TableSourceDefinition {
   std::uint32_t cte_group_id = 0U;
   std::optional<std::uint16_t> schema_table_db_index{};
   std::optional<VirtualTableId> virtual_table{};
-  std::string virtual_module_name{};
   bool virtual_eponymous = false;
   bool virtual_without_rowid = false;
-  std::vector<VirtualTableColumnSpec> virtual_columns{};
   std::string_view name;
   std::optional<std::string> alias;
   std::vector<std::string> subquery_columns{};
-  std::vector<std::string> subquery_column_qualifiers{};
-  std::vector<std::string> subquery_column_schemas{};
-  std::vector<ParenthesizedColumnVisibility> subquery_column_visibility{};
+  OptionalBox<TableSourceColdMetadata> cold{};
+
+  [[nodiscard]] std::string_view virtual_module_name() const noexcept {
+    return cold.has_value() ? std::string_view{cold->virtual_module_name} : std::string_view{};
+  }
+  [[nodiscard]] std::span<const VirtualTableColumnSpec> virtual_columns() const noexcept {
+    return cold.has_value() ? std::span<const VirtualTableColumnSpec>{cold->virtual_columns}
+                            : std::span<const VirtualTableColumnSpec>{};
+  }
+  [[nodiscard]] std::span<const std::string> subquery_column_qualifiers() const noexcept {
+    return (cold.has_value() && cold->paren_columns.has_value())
+               ? std::span<const std::string>{cold->paren_columns->qualifiers}
+               : std::span<const std::string>{};
+  }
+  [[nodiscard]] std::span<const std::string> subquery_column_schemas() const noexcept {
+    return (cold.has_value() && cold->paren_columns.has_value())
+               ? std::span<const std::string>{cold->paren_columns->schemas}
+               : std::span<const std::string>{};
+  }
+  [[nodiscard]] std::span<const ParenthesizedColumnVisibility> subquery_column_visibility()
+      const noexcept {
+    return (cold.has_value() && cold->paren_columns.has_value())
+               ? std::span<const ParenthesizedColumnVisibility>{cold->paren_columns->visibility}
+               : std::span<const ParenthesizedColumnVisibility>{};
+  }
 };
 
 struct SourceState {
@@ -244,9 +276,21 @@ struct SourceState {
   bool upsert_excluded = false;
   std::size_t source_column_begin = 0;
   std::size_t source_column_count = 0;
-  std::vector<std::string> column_qualifiers{};
-  std::vector<std::string> column_schemas{};
-  std::vector<ParenthesizedColumnVisibility> column_visibility{};
+  OptionalBox<SourceStateParenthesizedColumns> paren_columns{};
+
+  [[nodiscard]] std::span<const std::string> column_qualifiers() const noexcept {
+    return paren_columns.has_value() ? std::span<const std::string>{paren_columns->qualifiers}
+                                     : std::span<const std::string>{};
+  }
+  [[nodiscard]] std::span<const std::string> column_schemas() const noexcept {
+    return paren_columns.has_value() ? std::span<const std::string>{paren_columns->schemas}
+                                     : std::span<const std::string>{};
+  }
+  [[nodiscard]] std::span<const ParenthesizedColumnVisibility> column_visibility() const noexcept {
+    return paren_columns.has_value()
+               ? std::span<const ParenthesizedColumnVisibility>{paren_columns->visibility}
+               : std::span<const ParenthesizedColumnVisibility>{};
+  }
 };
 
 using SourceStateList = std::vector<SourceState>;
@@ -785,7 +829,130 @@ struct BoundSelect::Impl final {
   Impl& operator=(Impl&&) = delete;
   ~Impl() = default;
 
-  SyntaxTree syntax;
+  void ResetForPool(SyntaxTree::RecycledStorage* syntax_storage = nullptr) noexcept {
+    const auto trim_vec = [](auto& vec, std::size_t max_cap) noexcept {
+      if (!vec.empty()) {
+        vec.clear();
+      }
+      if (vec.capacity() > max_cap) {
+        std::remove_reference_t<decltype(vec)>{}.swap(vec);
+      }
+    };
+    const auto push_slot = [](auto& slots, std::size_t& count, auto& src,
+                              std::size_t max_cap) noexcept -> bool {
+      if (count < slots.size() && src.capacity() > 0U && src.capacity() <= max_cap) {
+        src.clear();
+        slots[count++] = std::move(src);
+        return true;
+      }
+      return false;
+    };
+    if (syntax.has_value() && syntax_storage != nullptr) {
+      std::move(*syntax).ReleaseStorageForReuse(*syntax_storage);
+    }
+    syntax.reset();
+    catalog.reset();
+    registration_generation = 0U;
+    inline_source_strings_used_ = 0U;
+    if (!owned_source_strings.empty()) {
+      owned_source_strings.clear();
+    }
+    source_columns.clear_and_trim(64U);
+    collations.clear_and_trim(16U);
+    trim_vec(functions, 32U);
+    trim_vec(parameters, 32U);
+    expressions.clear_and_trim(128U);
+    expression_origins.clear_and_trim(128U);
+    trim_vec(native_values_generation_roots, 16U);
+    trim_vec(registered_collations, 16U);
+    core_registered_collations = {};
+    aggregate_functions.clear_and_trim(16U);
+    aggregate_invocations.clear_and_trim(32U);
+    for (BoundQueryCore& core : query_cores) {
+      if (auto* sel = std::get_if<BoundSelectCore>(&core); sel != nullptr) {
+        push_slot(recycled_result_columns, recycled_result_columns_count, sel->result_columns, 32U);
+        push_slot(recycled_table_sources, recycled_table_sources_count, sel->table_sources, 16U);
+      }
+    }
+    query_cores.clear_and_trim(16U);
+    root_query.id = BoundQueryId{0};
+    root_query.parent.reset();
+    root_query.destination = BoundQueryDestination::Client;
+    trim_vec(root_query.captures, 16U);
+    root_query.core_begin = 0U;
+    root_query.core_count = 0U;
+    trim_vec(root_query.compound_operators, 8U);
+    trim_vec(root_query.compound_collations, 8U);
+    trim_vec(root_query.output_columns, 32U);
+    trim_vec(root_query.order_by, 16U);
+    root_query.limit.reset();
+    root_query.recursive.reset();
+    root_query.window.reset();
+    root_query.references_outer_trigger_row = false;
+    root_query.elided = false;
+    root_query.decorrelation_helper = false;
+    root_query.decorrelated.reset();
+    for (BoundQuery& nested : nested_queries) {
+      push_slot(recycled_result_columns, recycled_result_columns_count, nested.output_columns, 32U);
+    }
+    nested_queries.clear_and_trim(8U);
+    if (!push_slot(recycled_result_columns, recycled_result_columns_count, result_columns, 32U)) {
+      trim_vec(result_columns, 32U);
+    }
+    if (!push_slot(recycled_result_definitions, recycled_result_definitions_count,
+                   result_definitions, 32U)) {
+      trim_vec(result_definitions, 32U);
+    }
+    trim_vec(recycled_query_source_preparations, 4U);
+    where.reset();
+  }
+
+  void Reinitialize(SyntaxTree tree) noexcept {
+    ResetForPool();
+    syntax.emplace(std::move(tree));
+  }
+
+  [[nodiscard]] std::vector<BoundTableSource> TakeRecycledTableSources() noexcept {
+    if (recycled_table_sources_count == 0U) {
+      return {};
+    }
+    std::vector<BoundTableSource> out =
+        std::move(recycled_table_sources[--recycled_table_sources_count]);
+    out.clear();
+    return out;
+  }
+
+  [[nodiscard]] binder_detail::SourceStateList TakeRecycledSourceStates() noexcept {
+    if (recycled_source_states_count == 0U) {
+      return {};
+    }
+    binder_detail::SourceStateList out =
+        std::move(recycled_source_states[--recycled_source_states_count]);
+    out.clear();
+    return out;
+  }
+
+  [[nodiscard]] std::vector<BoundResultColumn> TakeRecycledResultColumns() noexcept {
+    if (recycled_result_columns_count == 0U) {
+      return {};
+    }
+    std::vector<BoundResultColumn> out =
+        std::move(recycled_result_columns[--recycled_result_columns_count]);
+    out.clear();
+    return out;
+  }
+
+  [[nodiscard]] binder_detail::ResultDefinitionList TakeRecycledResultDefinitions() noexcept {
+    if (recycled_result_definitions_count == 0U) {
+      return {};
+    }
+    binder_detail::ResultDefinitionList out =
+        std::move(recycled_result_definitions[--recycled_result_definitions_count]);
+    out.clear();
+    return out;
+  }
+
+  std::optional<SyntaxTree> syntax;
   CatalogSnapshotPtr catalog;
   std::uint64_t registration_generation = 0;
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
@@ -807,6 +974,15 @@ struct BoundSelect::Impl final {
   BoundQuery root_query;
   compiler_detail::SmallVector<BoundQuery, 1U> nested_queries;
   std::vector<BoundResultColumn> result_columns;
+  std::array<std::vector<BoundTableSource>, 2U> recycled_table_sources{};
+  std::size_t recycled_table_sources_count = 0U;
+  std::array<binder_detail::SourceStateList, 2U> recycled_source_states{};
+  std::size_t recycled_source_states_count = 0U;
+  std::array<std::vector<BoundResultColumn>, 3U> recycled_result_columns{};
+  std::size_t recycled_result_columns_count = 0U;
+  std::array<binder_detail::ResultDefinitionList, 2U> recycled_result_definitions{};
+  std::size_t recycled_result_definitions_count = 0U;
+  std::vector<binder_detail::PreparedQuerySources> recycled_query_source_preparations;
   binder_detail::ResultDefinitionList result_definitions;
   std::optional<BoundExpressionId> where;
 
@@ -826,8 +1002,9 @@ struct BoundSelect::Impl final {
 
   [[nodiscard]] binder_detail::NativeExpressionComparison NativeComparison(
       std::span<const binder_detail::PendingAggregateInvocation> pending = {}) const noexcept {
+    assert(syntax.has_value());
     return binder_detail::NativeExpressionComparison{binder_detail::NativeExpressionComparisonView{
-        .syntax = syntax,
+        .syntax = *syntax,
         .expressions = expressions,
         .origins = expression_origins,
         .source_columns = source_columns,

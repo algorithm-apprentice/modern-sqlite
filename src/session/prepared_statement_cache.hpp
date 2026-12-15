@@ -62,8 +62,7 @@ inline void CopyParameterNames(const Statement& statement,
 
 struct PreparedStatementExecution {
   PreparedStatementExecution(std::shared_ptr<const SessionRegistrationSnapshot> owned_registrations,
-                             std::shared_ptr<const BytecodeProgram> owned_program,
-                             Vm owned_vm) noexcept
+                             std::shared_ptr<BytecodeProgram> owned_program, Vm owned_vm) noexcept
       : registrations(std::move(owned_registrations)),
         program(std::move(owned_program)),
         vm(std::move(owned_vm)),
@@ -83,7 +82,7 @@ struct PreparedStatementExecution {
 
   // registrations and program are declared before vm so VM states release before either drops.
   std::shared_ptr<const SessionRegistrationSnapshot> registrations;
-  std::shared_ptr<const BytecodeProgram> program;
+  std::shared_ptr<BytecodeProgram> program;
   Vm vm;
   bool uses_virtual_tables = false;
 };
@@ -287,7 +286,7 @@ class PreparedReadCache final {
   [[nodiscard]] std::size_t TryInsert(
       const LookupKey& key, std::size_t consumed_offset,
       std::shared_ptr<const SessionRegistrationSnapshot> registrations,
-      std::shared_ptr<const BytecodeProgram> program,
+      std::shared_ptr<BytecodeProgram> program,
       const std::vector<std::optional<std::string>>& parameter_names,
       std::optional<std::uint64_t> precomputed_hash = std::nullopt) noexcept {
     if (key.source_sql.empty() || key.source_sql.size() > kMaxCachedSqlBytes ||
@@ -380,7 +379,7 @@ class PreparedReadCache final {
     bool allow_auto_index = false;
     bool reverse_unordered_selects = false;
     std::shared_ptr<const SessionRegistrationSnapshot> registrations;
-    std::shared_ptr<const BytecodeProgram> program;
+    std::shared_ptr<BytecodeProgram> program;
     std::vector<std::optional<std::string>> parameter_names;
     // Declared AFTER registrations & program so recycled VM destroys first.
     PreparedStatementExecutionHandle recycled_execution;

@@ -202,9 +202,11 @@ using CompoundOperatorResult = std::expected<ParsedCompoundOperator, ParseError>
 class Parser final {
  public:
   Parser(Utf8View source, ByteOffset base_offset, ParseOptions options,
-         ExplainMode explain_mode = ExplainMode::None) noexcept;
+         ExplainMode explain_mode = ExplainMode::None,
+         SyntaxTree::RecycledStorage* recycled = nullptr) noexcept;
   Parser(Utf8View source, ByteOffset base_offset, ParseOptions options, ExplainMode explain_mode,
-         Token first_token, ByteOffset lexer_offset) noexcept;
+         Token first_token, ByteOffset lexer_offset,
+         SyntaxTree::RecycledStorage* recycled = nullptr) noexcept;
   [[nodiscard]] ParseResult Parse();
 
  private:
@@ -452,6 +454,7 @@ class Parser final {
   std::size_t query_recursion_depth_ = 0;
   ParseOptions options_;
   ExplainMode explain_mode_ = ExplainMode::None;
+  SyntaxTree::RecycledStorage* recycled_ = nullptr;
 };
 
 }  // namespace modern_sqlite::syntax_detail
