@@ -1468,5 +1468,65 @@ TEST(RecordSorter, ContiguousRadixHandlesExactRealsNonExactRealsAndTightBudgetFa
   }
 }
 
+TEST(RecordSorter, ContiguousRadixSortedOffsetArrayPreservesOrderBorrowAndMemoryAccounting) {
+  const RecordSorterDescriptor desc{
+      .field_count = 3,
+      .key_field_count = 2,
+      .key_columns =
+          {
+              IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                               IndexNullPlacement::Last},
+              IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                               IndexNullPlacement::First},
+          },
+  };
+  SorterEnvironment environment{ByteCount{std::size_t{4U} * 1024U * 1024U},
+                                TemporaryStoreMode::Memory};
+  RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(desc));
+
+  struct ExpectedRow {
+    std::int64_t amount;
+    std::int64_t id;
+    std::string note;
+  };
+  std::vector<ExpectedRow> expected;
+  expected.reserve(400U);
+  for (std::int64_t i = 1; i <= 400; ++i) {
+    const std::int64_t amount = ((i * 7919) % 200) - 50;
+    const std::string note(static_cast<std::size_t>(i % 20), static_cast<char>('a' + (i % 26)));
+    expected.push_back(ExpectedRow{.amount = amount, .id = i, .note = note});
+    const std::array<SqlValue, 3> row{SqlValue::Integer(amount), SqlValue::Integer(i),
+                                      SqlValue::Text(note)};
+    ASSERT_TRUE(sorter.Insert(row).has_value());
+  }
+  ASSERT_TRUE(sorter.Rewind().has_value());
+  EXPECT_EQ(sorter.memory_usage(), environment.storage().retained_bytes());
+  std::ranges::stable_sort(expected, [](const ExpectedRow& a, const ExpectedRow& b) {
+    if (a.amount != b.amount) {
+      return a.amount > b.amount;
+    }
+    return a.id < b.id;
+  });
+
+  ByteView borrowed{};
+  ASSERT_TRUE(sorter.TryBorrowCurrentBytes(borrowed));
+  for (std::size_t idx = 0U; idx < expected.size(); ++idx) {
+    const RecordView cur = TakeValue(sorter.current_record());
+    EXPECT_EQ(expected[idx].amount, TakeValue(cur.field(0U)).integer_value());
+    EXPECT_EQ(expected[idx].id, TakeValue(cur.field(1U)).integer_value());
+    EXPECT_EQ(expected[idx].note, TakeValue(cur.field(2U)).text_value()->bytes());
+    const FastRecordScalar fast_id = TryReadInlineRecordField(borrowed, 1U, true);
+    ASSERT_EQ(FastRecordScalarKind::Integer, fast_id.kind);
+    EXPECT_EQ(expected[idx].id, fast_id.integer_value);
+
+    bool advanced = false;
+    ASSERT_TRUE(sorter.TryNextInMemoryBytes(advanced, borrowed));
+    EXPECT_EQ(idx + 1U < expected.size(), advanced);
+  }
+  ASSERT_TRUE(sorter.Reset().has_value());
+  EXPECT_EQ(ByteCount{0}, sorter.memory_usage());
+  EXPECT_EQ(ByteCount{0}, environment.storage().retained_bytes());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

@@ -60,6 +60,14 @@ enum class SortClass : std::uint8_t {
   return FinalizeSortablePrefix(SortClass::Numeric, ord >> 2U, order);
 }
 
+[[nodiscard]] inline std::uint64_t SortablePrefixInt64(std::int64_t v,
+                                                       const IndexColumnOrder& order) noexcept {
+  const auto bits = std::bit_cast<std::uint64_t>(static_cast<double>(v));
+  const std::uint64_t ord =
+      (bits & (std::uint64_t{1} << 63U)) != 0U ? ~bits : (bits ^ (std::uint64_t{1} << 63U));
+  return FinalizeSortablePrefix(SortClass::Numeric, ord >> 2U, order);
+}
+
 [[nodiscard]] inline std::uint64_t ComputeSortablePrefix64(const SqlValue& value,
                                                            const IndexColumnOrder& order,
                                                            bool is_binary_collation) noexcept {

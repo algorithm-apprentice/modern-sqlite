@@ -232,6 +232,14 @@ struct InteriorRowidRange {
   std::size_t hi = 0;
 };
 
+struct RawInteriorTablePage {
+  ByteView page{};
+  std::size_t cell_pointer_array_offset = 0U;
+  std::size_t cell_content_offset = 0U;
+  std::size_t usable_size = 0U;
+  std::uint32_t locking_page = 0U;
+};
+
 struct BtreeCellSpan {
   ByteCount offset;
   ByteCount encoded_size;
@@ -303,6 +311,42 @@ class BtreePageView final {
   [[nodiscard]] Result<ByteCount> cell_offset(std::size_t index) const;
   [[nodiscard]] Result<BtreeCellSpan> cell_span(std::size_t index) const;
   [[nodiscard]] Result<BtreeCellView> cell(std::size_t index) const;
+  [[nodiscard]] bool TryDecodeTableLeafLocalCellFast(std::size_t index, ByteView& local_payload_out,
+                                                     std::int64_t& rowid_out) const noexcept {
+    if (type_ != BtreePageType::LeafTable || index >= cell_count_) [[unlikely]] {
+      return false;
+    }
+    if (TryDecodeRawTableLeafLocalCell(page_, cell_pointer_array_offset_, cell_content_offset_,
+                                       geometry_.usable_size().value(), index, local_payload_out,
+                                       rowid_out)) [[likely]] {
+      return true;
+    }
+    return TryDecodeLeafLocalCellSlow(index, local_payload_out, &rowid_out);
+  }
+  [[nodiscard]] bool TryDecodeIndexLeafLocalCellFast(std::size_t index,
+                                                     ByteView& local_payload_out) const noexcept {
+    if (type_ != BtreePageType::LeafIndex || index >= cell_count_) [[unlikely]] {
+      return false;
+    }
+    const std::size_t usable_size = geometry_.usable_size().value();
+    std::uint16_t raw_off = 0U;
+    std::memcpy(&raw_off, page_.data() + cell_pointer_array_offset_ + (index * 2U),
+                sizeof(raw_off));
+    const std::size_t offset =
+        std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
+    if (offset < cell_content_offset_ || offset > usable_size - 4U) [[unlikely]] {
+      return false;
+    }
+    const std::byte* const ptr = page_.data() + offset;
+    const std::size_t avail = usable_size - offset;
+    const auto payload_size = std::to_integer<std::uint8_t>(ptr[0]);
+    if (payload_size < 0x80U && payload_size <= geometry_.maximum_index_local_payload().value() &&
+        1U + payload_size <= avail) [[likely]] {
+      local_payload_out = ByteView{ptr + 1U, payload_size};
+      return true;
+    }
+    return TryDecodeLeafLocalCellSlow(index, local_payload_out, nullptr);
+  }
   [[nodiscard]] bool TryDecodeLeafLocalCell(std::size_t index, ByteView& local_payload_out,
                                             std::int64_t* rowid_out = nullptr) const noexcept {
     if (!is_leaf() || index >= cell_count_) {
@@ -447,6 +491,63 @@ class BtreePageView final {
   }
 
  private:
+  friend class BtreeDatabase;
+
+  [[nodiscard]] static bool TryDecodeRawTableLeafLocalCell(
+      ByteView page, std::size_t cell_pointer_array_offset, std::size_t cell_content_offset,
+      std::size_t usable_size, std::size_t index, ByteView& local_payload_out,
+      std::int64_t& rowid_out) noexcept {
+    if (usable_size < 480U || page.size() < usable_size ||
+        cell_pointer_array_offset > usable_size ||
+        index >= (usable_size - cell_pointer_array_offset) / 2U) [[unlikely]] {
+      return false;
+    }
+    std::uint16_t raw_off = 0U;
+    std::memcpy(&raw_off, page.data() + cell_pointer_array_offset + (index * 2U), sizeof(raw_off));
+    const std::size_t offset =
+        std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
+    if (offset < cell_content_offset || offset > usable_size - 4U) [[unlikely]] {
+      return false;
+    }
+    const std::byte* const ptr = page.data() + offset;
+    const std::size_t avail = usable_size - offset;
+    const auto payload_size = std::to_integer<std::uint8_t>(ptr[0]);
+    if (payload_size >= 0x80U) [[unlikely]] {
+      return false;
+    }
+    const auto r0 = std::to_integer<std::uint8_t>(ptr[1]);
+    std::size_t cursor = 2U;
+    std::uint64_t rid = r0;
+    if (r0 >= 0x80U) {
+      const auto r1 = std::to_integer<std::uint8_t>(ptr[2]);
+      if (r1 < 0x80U) {
+        rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) | r1;
+        cursor = 3U;
+      } else if (avail >= 4U && std::to_integer<std::uint8_t>(ptr[3]) < 0x80U) {
+        rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
+              (static_cast<std::uint64_t>(r1 & 0x7FU) << 7U) |
+              std::to_integer<std::uint8_t>(ptr[3]);
+        cursor = 4U;
+      } else if (avail >= 5U && std::to_integer<std::uint8_t>(ptr[4]) < 0x80U) {
+        rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 21U) |
+              (static_cast<std::uint64_t>(r1 & 0x7FU) << 14U) |
+              (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(ptr[3]) & 0x7FU) << 7U) |
+              std::to_integer<std::uint8_t>(ptr[4]);
+        cursor = 5U;
+      } else {
+        return false;
+      }
+    }
+    if (cursor + payload_size > avail) [[unlikely]] {
+      return false;
+    }
+    rowid_out = static_cast<std::int64_t>(rid);
+    local_payload_out = ByteView{ptr + cursor, payload_size};
+    return true;
+  }
+  [[nodiscard]] static bool TrySearchRawInteriorRowidRange(
+      const RawInteriorTablePage& page, std::int64_t rowid, InteriorRowidRange range,
+      std::size_t& insertion_index_out) noexcept;
   [[nodiscard]] bool TryDecodeLeafLocalCellSlow(std::size_t index, ByteView& local_payload_out,
                                                 std::int64_t* rowid_out) const noexcept;
 

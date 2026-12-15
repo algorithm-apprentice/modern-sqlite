@@ -153,13 +153,15 @@ inline void HashRawBytes(std::uint64_t& seed, const void* raw_data, std::size_t 
   const auto* data = static_cast<const unsigned char*>(raw_data);
   std::uint64_t h =
       0x517cc1b727220a95ULL ^ (static_cast<std::uint64_t>(len) * 0x9e3779b185ebca87ULL);
-  while (len >= 8U) {
-    std::uint64_t w = 0U;
-    std::memcpy(&w, data, 8U);
-    h = (h ^ w) * 0x9e3779b185ebca87ULL;
-    h ^= h >> 32U;
-    data += 8U;
-    len -= 8U;
+  if (len >= 8U) {
+    do {
+      std::uint64_t w = 0U;
+      std::memcpy(&w, data, 8U);
+      h = (h ^ w) * 0x9e3779b185ebca87ULL;
+      h ^= h >> 32U;
+      data += 8U;
+      len -= 8U;
+    } while (len >= 8U);
   }
   if (len != 0U) {
     std::uint64_t tail = 0U;
@@ -329,6 +331,42 @@ inline void HashSqlValueField(std::uint64_t& seed, const SqlValue& value,
   std::uint64_t seed = 0x517cc1b727220a95ULL;
   for (std::size_t i = 0U; i < key.size() && i < collations.size(); ++i) {
     HashSqlValueField(seed, key[i], collations[i]);
+  }
+  return seed;
+}
+
+[[nodiscard]] inline std::uint64_t HashBinaryValueKeyPrefix(
+    std::span<const SqlValue> key) noexcept {
+  std::uint64_t seed = 0x517cc1b727220a95ULL;
+  for (const SqlValue& value : key) {
+    switch (value.type()) {
+      case SqlValueType::Null:
+        HashCombine(seed, 1ULL);
+        break;
+      case SqlValueType::Integer:
+        if (const auto iv = value.integer_value(); iv.has_value()) {
+          HashCombine(seed, 2ULL);
+          HashCombine(seed, std::bit_cast<std::uint64_t>(*iv));
+        }
+        break;
+      case SqlValueType::Real:
+        if (const auto rv = value.real_value(); rv.has_value()) {
+          HashRealCanonical(seed, *rv);
+        }
+        break;
+      case SqlValueType::Text:
+        if (const auto tv = value.text_value(); tv.has_value()) {
+          HashCombine(seed, 4ULL);
+          HashRawBytes(seed, tv->bytes().data(), tv->bytes().size());
+        }
+        break;
+      case SqlValueType::Blob:
+        if (const auto bv = value.blob_value(); bv.has_value()) {
+          HashCombine(seed, 5ULL);
+          HashRawBytes(seed, bv->data(), bv->size());
+        }
+        break;
+    }
   }
   return seed;
 }
@@ -592,8 +630,9 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
   [[nodiscard]] Result<ProbeResult> ProbeMemoryValues(const MemoryBackend& mem,
                                                       std::span<const SqlValue> key,
                                                       std::uint64_t hash) const;
-  [[nodiscard]] Result<EphemeralInsertResult> InsertMemoryValues(std::span<const SqlValue> values,
-                                                                 EphemeralInsertMode mode);
+  [[nodiscard]] Result<EphemeralInsertResult> InsertMemoryValues(
+      std::span<const SqlValue> values, EphemeralInsertMode mode,
+      std::optional<std::uint64_t> precomputed_hash = std::nullopt);
   [[nodiscard]] Result<EphemeralInsertResult> InsertMemory(ByteView record, const RecordView& view,
                                                            EphemeralInsertMode mode);
   [[nodiscard]] Status LoadMemoryCurrent(ByteView bytes);

@@ -31,6 +31,7 @@ using temporary_storage_detail::ComputeSortablePrefix64;
 using temporary_storage_detail::Internal;
 using temporary_storage_detail::IsExactSortableKey;
 using temporary_storage_detail::Misuse;
+using temporary_storage_detail::SortablePrefixInt64;
 using temporary_storage_detail::TooLarge;
 using temporary_storage_detail::ValidateRecordSorterDescriptor;
 
@@ -572,30 +573,63 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
       const std::uint8_t st = serial_types[i];
       const SqlValue& src = values[i];
       if (st <= 6U) {
-        const auto bits = std::bit_cast<std::uint64_t>(src.integer_value().value_or(0));
-        for (std::size_t b = 0U; b < sz; ++b) {
-          dst[pos + b] = static_cast<std::byte>((bits >> ((sz - 1U - b) * 8U)) & 0xFFU);
-        }
+        EncodeRecordSignedInt(dst + pos, src.integer_value().value_or(0), sz);
       } else if (st == 7U) {
         const auto bits = std::bit_cast<std::uint64_t>(src.real_value().value_or(0.0));
-        for (std::size_t b = 0U; b < 8U; ++b) {
-          dst[pos + b] = static_cast<std::byte>((bits >> ((7U - b) * 8U)) & 0xFFU);
-        }
+        const std::uint64_t be =
+            std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
+        std::memcpy(dst + pos, &be, sizeof(be));
       } else {
-        std::memcpy(dst + pos, byte_ptrs[i], sz);
+        const auto* src_bytes = static_cast<const std::byte*>(byte_ptrs[i]);
+        std::byte* const out_bytes = dst + pos;
+        if (sz <= 3U) {
+          out_bytes[0] = src_bytes[0];
+          out_bytes[sz >> 1U] = src_bytes[sz >> 1U];
+          out_bytes[sz - 1U] = src_bytes[sz - 1U];
+        } else if (sz <= 8U) {
+          std::uint32_t lo = 0U;
+          std::uint32_t hi = 0U;
+          std::memcpy(&lo, src_bytes, 4U);
+          std::memcpy(&hi, src_bytes + (sz - 4U), 4U);
+          std::memcpy(out_bytes, &lo, 4U);
+          std::memcpy(out_bytes + (sz - 4U), &hi, 4U);
+        } else if (sz <= 16U) {
+          std::uint64_t lo = 0U;
+          std::uint64_t hi = 0U;
+          std::memcpy(&lo, src_bytes, 8U);
+          std::memcpy(&hi, src_bytes + (sz - 8U), 8U);
+          std::memcpy(out_bytes, &lo, 8U);
+          std::memcpy(out_bytes + (sz - 8U), &hi, 8U);
+        } else {
+          std::memcpy(out_bytes, src_bytes, sz);
+        }
       }
       pos += sz;
     }
 
-    const std::uint64_t key0 =
-        ComputeSortablePrefix64(values[0], descriptor.key_columns[0], key0_is_binary);
-    const bool exact0 = IsExactSortableKey(values[0]);
+    constexpr auto kExactIntLimit = static_cast<std::int64_t>(std::uint64_t{1} << 50U);
+    std::uint64_t key0 = 0U;
+    bool exact0 = false;
+    if (values[0].type() == SqlValueType::Integer) [[likely]] {
+      const std::int64_t v0 = values[0].integer_value().value_or(0);
+      key0 = SortablePrefixInt64(v0, descriptor.key_columns[0]);
+      exact0 = v0 > -kExactIntLimit && v0 < kExactIntLimit;
+    } else {
+      key0 = ComputeSortablePrefix64(values[0], descriptor.key_columns[0], key0_is_binary);
+      exact0 = IsExactSortableKey(values[0]);
+    }
     const std::uint64_t exact_flag = exact0 ? 0x10U : 0U;
     std::uint64_t key1 = 0U;
     bool exact1 = false;
     if (descriptor.key_field_count >= 2U) {
-      key1 = ComputeSortablePrefix64(values[1], descriptor.key_columns[1], key1_is_binary);
-      exact1 = IsExactSortableKey(values[1]);
+      if (values[1].type() == SqlValueType::Integer) [[likely]] {
+        const std::int64_t v1 = values[1].integer_value().value_or(0);
+        key1 = SortablePrefixInt64(v1, descriptor.key_columns[1]);
+        exact1 = v1 > -kExactIntLimit && v1 < kExactIntLimit;
+      } else {
+        key1 = ComputeSortablePrefix64(values[1], descriptor.key_columns[1], key1_is_binary);
+        exact1 = IsExactSortableKey(values[1]);
+      }
     }
     RecordBulkSortKey(key0, exact0, key1, exact1);
     StoreBulkField(arena, offset, BulkHeaderField::Next, kNoBulkOffset);
@@ -787,6 +821,9 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
       bulk_head = kNoBulkOffset;
       bulk_tail = kNoBulkOffset;
       bulk_current = kNoBulkOffset;
+      bulk_sorted_offsets.reset();
+      bulk_sorted_count = 0U;
+      bulk_sorted_pos = 0U;
       ResetBulkSortMeta();
       entry_memory_bytes = 0;
       return;
@@ -1013,18 +1050,26 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     return sorted;
   }
 
-  [[nodiscard]] bool TryContiguousRadixSortBulk(std::uint64_t diff0) noexcept {
+  [[nodiscard]] bool TryContiguousRadixSortBulk(std::uint64_t diff0,
+                                                bool emit_sorted_array = false) noexcept {
     const std::size_t n = bulk_record_count;
     if (n < 256U || diff0 == 0U ||
         n > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) ||
         n > std::numeric_limits<std::size_t>::max() / (2U * sizeof(std::uint64_t) * 2U)) {
       return false;
     }
+    const bool use_offset_array =
+        emit_sorted_array && bulk_used <= std::numeric_limits<std::uint32_t>::max();
     struct BulkRadixItem {
       std::uint64_t key;
       std::uint64_t offset;
     };
     const std::size_t alloc_bytes = n * 2U * sizeof(BulkRadixItem);
+    const std::size_t sorted_bytes = use_offset_array ? (n * sizeof(std::uint32_t)) : 0U;
+    if (sorted_bytes > std::numeric_limits<std::size_t>::max() - alloc_bytes) {
+      return false;
+    }
+    const std::size_t reserve_bytes = alloc_bytes + sorted_bytes;
     // Only use optional scratch when free headroom exists so sorting never force-spills sibling
     // temporary structures or poisons statement storage inside noexcept SortBulk().
     if (statement_state == nullptr ||
@@ -1035,10 +1080,10 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
         temporary_storage_detail::SorterStorageAccess::Retained(*statement_state);
     const std::size_t budget =
         temporary_storage_detail::SorterStorageAccess::Budget(*statement_state);
-    if (retained > budget || alloc_bytes > budget - retained) {
+    if (retained > budget || reserve_bytes > budget - retained) {
       return false;
     }
-    const auto reserved = Account().ReserveExcludingSelf(ByteCount{alloc_bytes});
+    const auto reserved = Account().ReserveExcludingSelf(ByteCount{reserve_bytes});
     if (!reserved.has_value()) {
       return false;
     }
@@ -1088,26 +1133,45 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
       }
       if (idx == 0U) {
         bulk_head = kNoBulkOffset;
-      } else {
-        bulk_head = src[0].offset;
-        for (std::size_t i = 0U; i + 1U < idx; ++i) {
-          std::memcpy(base + static_cast<std::size_t>(src[i].offset), &src[i + 1U].offset,
-                      sizeof(std::uint64_t));
+        bulk_tail = kNoBulkOffset;
+        raw.reset();
+        [[maybe_unused]] const auto rel = Account().Release(ByteCount{reserve_bytes});
+        return true;
+      }
+      if (use_offset_array) {
+        // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+        auto offsets = std::make_unique_for_overwrite<std::uint32_t[]>(idx);
+        for (std::size_t i = 0U; i < idx; ++i) {
+          offsets[i] = static_cast<std::uint32_t>(src[i].offset);
         }
-        std::memcpy(base + static_cast<std::size_t>(src[idx - 1U].offset), &kNoBulkOffset,
+        bulk_head = offsets[0];
+        bulk_tail = kNoBulkOffset;
+        bulk_sorted_offsets = std::move(offsets);
+        bulk_sorted_count = idx;
+        bulk_sorted_pos = 0U;
+        entry_memory_bytes += sorted_bytes;
+        raw.reset();
+        [[maybe_unused]] const auto rel = Account().Release(ByteCount{alloc_bytes});
+        return true;
+      }
+      bulk_head = src[0].offset;
+      for (std::size_t i = 0U; i + 1U < idx; ++i) {
+        std::memcpy(base + static_cast<std::size_t>(src[i].offset), &src[i + 1U].offset,
                     sizeof(std::uint64_t));
       }
+      std::memcpy(base + static_cast<std::size_t>(src[idx - 1U].offset), &kNoBulkOffset,
+                  sizeof(std::uint64_t));
       bulk_tail = kNoBulkOffset;
       raw.reset();
-      [[maybe_unused]] const auto rel = Account().Release(ByteCount{alloc_bytes});
+      [[maybe_unused]] const auto rel = Account().Release(ByteCount{reserve_bytes});
       return true;
     } catch (...) {
-      [[maybe_unused]] const auto rel = Account().Release(ByteCount{alloc_bytes});
+      [[maybe_unused]] const auto rel = Account().Release(ByteCount{reserve_bytes});
       return false;
     }
   }
 
-  void SortBulk() noexcept {
+  void SortBulk(bool produce_sorted_array = false) noexcept {
     const std::uint64_t diff0 = bulk_key0_or ^ bulk_key0_and;
     const bool radix_eligible = bulk_record_count >= 64U && bulk_all_exact_key0 &&
                                 (descriptor.key_field_count == 1U ||
@@ -1121,7 +1185,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
           }
         }
       }
-      if (TryContiguousRadixSortBulk(diff0)) {
+      if (TryContiguousRadixSortBulk(diff0, produce_sorted_array)) {
         return;
       }
       for (unsigned shift = 0U; shift < 64U; shift += 8U) {
@@ -1184,9 +1248,9 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     bulk_tail = kNoBulkOffset;
   }
 
-  void Sort() noexcept {
+  void Sort(bool produce_sorted_array = false) noexcept {
     if (UsesBulkArena()) {
-      SortBulk();
+      SortBulk(produce_sorted_array);
       return;
     }
     std::array<Run, kMergeRunCount> sort_runs;
@@ -1539,6 +1603,10 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
   std::uint64_t bulk_head = kNoBulkOffset;
   std::uint64_t bulk_tail = kNoBulkOffset;
   std::uint64_t bulk_current = kNoBulkOffset;
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+  std::unique_ptr<std::uint32_t[]> bulk_sorted_offsets;
+  std::size_t bulk_sorted_count = 0U;
+  std::size_t bulk_sorted_pos = 0U;
   std::size_t bulk_record_count = 0U;
   std::uint64_t bulk_last_key1 = 0U;
   std::uint64_t bulk_key0_or = 0U;
@@ -1838,7 +1906,7 @@ Status RecordSorter::Rewind() {
     return std::unexpected(std::move(error));
   }
   if (impl_->runs == nullptr) {
-    impl_->Sort();
+    impl_->Sort(/*produce_sorted_array=*/true);
     if (impl_->UsesBulkArena()) {
       impl_->bulk_current = impl_->bulk_head;
       impl_->state = impl_->bulk_current == Impl::kNoBulkOffset ? RecordSorterState::Exhausted
@@ -1953,6 +2021,19 @@ bool RecordSorter::TryNextInMemoryBytes(bool& advanced_out, ByteView& current_by
     if (!impl_->UsesBulkArena() || impl_->bulk_current == Impl::kNoBulkOffset) {
       return false;
     }
+    if (impl_->bulk_sorted_offsets != nullptr) [[likely]] {
+      if (++impl_->bulk_sorted_pos >= impl_->bulk_sorted_count) {
+        impl_->bulk_current = Impl::kNoBulkOffset;
+        impl_->state = RecordSorterState::Exhausted;
+        advanced_out = false;
+        current_bytes_out = {};
+        return true;
+      }
+      impl_->bulk_current = impl_->bulk_sorted_offsets[impl_->bulk_sorted_pos];
+      advanced_out = true;
+      current_bytes_out = impl_->BulkRecord(impl_->bulk_current);
+      return true;
+    }
     impl_->bulk_current = impl_->BulkNext(impl_->bulk_current);
     if (impl_->bulk_current == Impl::kNoBulkOffset) {
       impl_->state = RecordSorterState::Exhausted;
@@ -2001,6 +2082,15 @@ Result<bool> RecordSorter::Next() {
   if (impl_->current == nullptr) {
     if (!impl_->UsesBulkArena() || impl_->bulk_current == Impl::kNoBulkOffset) {
       return std::unexpected(Misuse("sorter next requires a current record"));
+    }
+    if (impl_->bulk_sorted_offsets != nullptr) {
+      if (++impl_->bulk_sorted_pos >= impl_->bulk_sorted_count) {
+        impl_->bulk_current = Impl::kNoBulkOffset;
+        impl_->state = RecordSorterState::Exhausted;
+        return false;
+      }
+      impl_->bulk_current = impl_->bulk_sorted_offsets[impl_->bulk_sorted_pos];
+      return true;
     }
     impl_->bulk_current = impl_->BulkNext(impl_->bulk_current);
     if (impl_->bulk_current == Impl::kNoBulkOffset) {

@@ -745,7 +745,8 @@ bool BtreePageView::TryPeekLeafRowidWithBounds(std::int64_t rowid, TableLeafRowi
     const auto exact = static_cast<std::size_t>(static_cast<std::uint64_t>(rowid) -
                                                 static_cast<std::uint64_t>(bounds.k_first));
     std::int64_t ekey = 0;
-    if (TryDecodeLeafLocalCell(exact, local_payload_out, &ekey) && ekey == rowid) [[likely]] {
+    if (TryDecodeTableLeafLocalCellFast(exact, local_payload_out, ekey) && ekey == rowid)
+        [[likely]] {
       found_out = true;
       return true;
     }
@@ -753,7 +754,7 @@ bool BtreePageView::TryPeekLeafRowidWithBounds(std::int64_t rowid, TableLeafRowi
   }
   if (rowid == bounds.k_first) {
     std::int64_t ekey = 0;
-    if (TryDecodeLeafLocalCell(0U, local_payload_out, &ekey) && ekey == rowid) {
+    if (TryDecodeTableLeafLocalCellFast(0U, local_payload_out, ekey) && ekey == rowid) {
       found_out = true;
       return true;
     }
@@ -761,7 +762,8 @@ bool BtreePageView::TryPeekLeafRowidWithBounds(std::int64_t rowid, TableLeafRowi
   }
   if (rowid == bounds.k_last) {
     std::int64_t ekey = 0;
-    if (TryDecodeLeafLocalCell(cell_count_ - 1U, local_payload_out, &ekey) && ekey == rowid) {
+    if (TryDecodeTableLeafLocalCellFast(cell_count_ - 1U, local_payload_out, ekey) &&
+        ekey == rowid) {
       found_out = true;
       return true;
     }
@@ -904,19 +906,21 @@ bool BtreePageView::TryBuildTableInteriorPivots(
   return true;
 }
 
-bool BtreePageView::TrySearchInteriorRowidRange(std::int64_t rowid, InteriorRowidRange range,
-                                                std::size_t& insertion_index_out) const noexcept {
-  if (type_ != BtreePageType::InteriorTable || range.lo > range.hi || range.hi > cell_count_) {
+bool BtreePageView::TrySearchRawInteriorRowidRange(const RawInteriorTablePage& page,
+                                                   std::int64_t rowid, InteriorRowidRange range,
+                                                   std::size_t& insertion_index_out) noexcept {
+  if (range.lo > range.hi || page.usable_size < 5U || page.page.size() < page.usable_size ||
+      page.cell_pointer_array_offset > page.usable_size ||
+      range.hi > (page.usable_size - page.cell_pointer_array_offset) / 2U) {
     return false;
   }
-  const std::size_t usable_size = geometry_.usable_size().value();
   const RowidCellDecodeParams dp{
-      .page_data = page_.data(),
-      .ptr_base = page_.data() + cell_pointer_array_offset_,
-      .cell_content_offset = cell_content_offset_,
-      .usable_size = usable_size,
-      .max_offset = usable_size - 5U,
-      .locking_page = geometry_.locking_page().value(),
+      .page_data = page.page.data(),
+      .ptr_base = page.page.data() + page.cell_pointer_array_offset,
+      .cell_content_offset = page.cell_content_offset,
+      .usable_size = page.usable_size,
+      .max_offset = page.usable_size - 5U,
+      .locking_page = page.locking_page,
   };
   std::size_t base = range.lo;
   std::size_t len = range.hi - range.lo;
@@ -933,6 +937,22 @@ bool BtreePageView::TrySearchInteriorRowidRange(std::int64_t rowid, InteriorRowi
   }
   insertion_index_out = base;
   return true;
+}
+
+bool BtreePageView::TrySearchInteriorRowidRange(std::int64_t rowid, InteriorRowidRange range,
+                                                std::size_t& insertion_index_out) const noexcept {
+  if (type_ != BtreePageType::InteriorTable || range.lo > range.hi || range.hi > cell_count_) {
+    return false;
+  }
+  return TrySearchRawInteriorRowidRange(
+      RawInteriorTablePage{
+          .page = page_,
+          .cell_pointer_array_offset = cell_pointer_array_offset_,
+          .cell_content_offset = cell_content_offset_,
+          .usable_size = geometry_.usable_size().value(),
+          .locking_page = geometry_.locking_page().value(),
+      },
+      rowid, range, insertion_index_out);
 }
 
 bool BtreePageView::TryDecodeLeafLocalCellSlow(std::size_t index, ByteView& local_payload_out,

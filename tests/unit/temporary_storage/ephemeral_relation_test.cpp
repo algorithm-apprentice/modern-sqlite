@@ -1868,5 +1868,50 @@ TEST(EphemeralRelation, OrderedLookupEraseValuesAndInMemoryScanPreserveSpillPari
   }
 }
 
+TEST(EphemeralRelation, BinaryHashAndShortByteCompareCoverAllBoundaryLengths) {
+  RelationEnvironment env{TemporaryStoreMode::Memory};
+  const EphemeralRelationDescriptor desc{
+      .field_count = 2,
+      .key_field_count = 2,
+      .key_columns =
+          {
+              IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending},
+              IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending},
+          },
+      .purpose = EphemeralRelationPurpose::Membership,
+      .prefer_in_memory_hash = true,
+  };
+  EphemeralRelation rel = TakeValue(env.storage().CreateEphemeralRelation(desc));
+  constexpr std::array<std::size_t, 13> kLengths{0U, 1U, 2U,  3U,  4U,  5U, 7U,
+                                                 8U, 9U, 15U, 16U, 17U, 32U};
+  for (const std::size_t len : kLengths) {
+    const std::string base(len, 'a');
+    const std::array<SqlValue, 2> row{SqlValue::Text(base), SqlValue::Text("tag_" + base)};
+    EXPECT_EQ(EphemeralInsertResult::Inserted,
+              TakeValue(rel.InsertValues(row, EphemeralInsertMode::KeepExisting)));
+    EXPECT_EQ(EphemeralInsertResult::Duplicate,
+              TakeValue(rel.InsertValues(row, EphemeralInsertMode::KeepExisting)));
+    if (len > 0U) {
+      std::string diff_first = base;
+      diff_first.front() = 'b';
+      const std::array<SqlValue, 2> r_first{SqlValue::Text(diff_first),
+                                            SqlValue::Text("tag_" + base)};
+      EXPECT_EQ(EphemeralInsertResult::Inserted,
+                TakeValue(rel.InsertValues(r_first, EphemeralInsertMode::KeepExisting)));
+      EXPECT_TRUE(TakeValue(rel.EraseValues(r_first)));
+      EXPECT_FALSE(TakeValue(rel.EraseValues(r_first)));
+
+      std::string diff_last = base;
+      diff_last.back() = 'z';
+      const std::array<SqlValue, 2> r_last{SqlValue::Text(diff_last),
+                                           SqlValue::Text("tag_" + base)};
+      EXPECT_EQ(EphemeralInsertResult::Inserted,
+                TakeValue(rel.InsertValues(r_last, EphemeralInsertMode::KeepExisting)));
+      EXPECT_TRUE(TakeValue(rel.EraseValues(r_last)));
+    }
+  }
+  EXPECT_EQ(kLengths.size(), rel.record_count());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

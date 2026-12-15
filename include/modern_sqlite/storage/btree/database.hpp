@@ -23,6 +23,26 @@ enum class BtreeCursorTripMode : std::uint8_t {
   All,
 };
 
+struct TablePeekLeafCache {
+  std::uint64_t data_version = 0U;
+  std::uint64_t write_generation = 0U;
+  std::uint64_t invalidation_epoch = 0U;
+  std::uint64_t leaf_hint_key = 0U;
+  std::int64_t k_first = 0;
+  std::int64_t k_last = 0;
+  PageNumber root_page{};
+  PageNumber leaf_page{};
+  std::uint32_t page_count = 0U;
+  std::uint32_t usable_size = 0U;
+  std::uint32_t cell_content_offset = 0U;
+  std::uint16_t cell_ptr_offset = 0U;
+  std::uint16_t leaf_cell_count = 0U;
+  bool dense = false;
+  bool valid = false;
+
+  void Reset() noexcept { valid = false; }
+};
+
 // Externally serialized. The VFS outlives the database; cursors and pins close first.
 class BtreeDatabase final {
  private:
@@ -60,7 +80,8 @@ class BtreeDatabase final {
   [[nodiscard]] Status TripCursors(BtreeCursorTripMode mode);
   [[nodiscard]] Status PrepareRollbackCursors(std::optional<BtreeCursorTripMode> trip_mode);
   [[nodiscard]] bool TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid, bool& found_out,
-                                         ByteView& local_payload_out) const noexcept;
+                                         ByteView& local_payload_out,
+                                         TablePeekLeafCache* leaf_cache = nullptr) const noexcept;
 
  private:
   friend class BtreeDatabaseTestPeer;
