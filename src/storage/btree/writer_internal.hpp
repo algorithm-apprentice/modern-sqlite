@@ -139,8 +139,44 @@ class TemporaryOwnedPage final {
 inline constexpr std::uint64_t kLeafFreeBytesValidBit = std::uint64_t{1} << 17U;
 inline constexpr std::uint64_t kLeafFreeBytesMask = 0x1FFFFULL;
 
+// Overlap-safe for len <= 16 (stages bytes in registers before storing); requires disjoint
+// buffers for len > 16.
+inline void CopySmallCellBytes(std::byte* dst, const std::byte* src, std::size_t len) noexcept {
+  if (len == 0U) {
+    return;
+  }
+  if (len <= 3U) {
+    const std::byte b0 = src[0];
+    const std::byte b1 = src[len >> 1U];
+    const std::byte b2 = src[len - 1U];
+    dst[0] = b0;
+    dst[len >> 1U] = b1;
+    dst[len - 1U] = b2;
+    return;
+  }
+  if (len <= 8U) {
+    std::uint32_t lo = 0U;
+    std::uint32_t hi = 0U;
+    std::memcpy(&lo, src, 4U);
+    std::memcpy(&hi, src + (len - 4U), 4U);
+    std::memcpy(dst, &lo, 4U);
+    std::memcpy(dst + (len - 4U), &hi, 4U);
+    return;
+  }
+  if (len <= 16U) {
+    std::uint64_t lo = 0U;
+    std::uint64_t hi = 0U;
+    std::memcpy(&lo, src, 8U);
+    std::memcpy(&hi, src + (len - 8U), 8U);
+    std::memcpy(dst, &lo, 8U);
+    std::memcpy(dst + (len - 8U), &hi, 8U);
+    return;
+  }
+  std::memcpy(dst, src, len);
+}
+
 [[nodiscard]] inline std::optional<std::size_t> TryGetCachedLeafFreeBytes(
-    const PageFrame& frame, PageNumber page_number, BtreePageGeometry geom) noexcept {
+    const PageFrame& frame, PageNumber page_number, const BtreePageGeometry& geom) noexcept {
   const PageFrame::HeaderHint& hint = frame.header_hint();
   if (hint.key == BtreePageView::HeaderHintKey(page_number, geom) &&
       ((hint.word1 >> 32U) & 1U) == 0U && (hint.word1 & kLeafFreeBytesValidBit) != 0U) {
@@ -174,9 +210,9 @@ inline void UpdateLeafHeaderHintWithKey(
 }
 
 inline void UpdateLeafHeaderHint(
-    const PageFrame& frame, PageNumber page_number, BtreePageGeometry geom, BtreePageType type,
-    std::size_t header_offset, std::size_t cell_count, std::size_t content_offset,
-    std::size_t first_freeblock, std::size_t fragmented_bytes,
+    const PageFrame& frame, PageNumber page_number, const BtreePageGeometry& geom,
+    BtreePageType type, std::size_t header_offset, std::size_t cell_count,
+    std::size_t content_offset, std::size_t first_freeblock, std::size_t fragmented_bytes,
     std::optional<std::size_t> known_free_bytes = std::nullopt) noexcept {
   UpdateLeafHeaderHintWithKey(frame, BtreePageView::HeaderHintKey(page_number, geom), type,
                               header_offset, cell_count, content_offset, first_freeblock,
@@ -184,7 +220,7 @@ inline void UpdateLeafHeaderHint(
 }
 
 [[nodiscard]] inline bool TryParseFrameHeaderCached(
-    const PageFrame& frame, PageNumber expected_page, BtreePageGeometry geometry,
+    const PageFrame& frame, PageNumber expected_page, const BtreePageGeometry& geometry,
     std::optional<BtreePageView>& out, std::optional<std::size_t>* cached_free_out = nullptr,
     std::uint64_t* hint_key_out = nullptr) noexcept {
   const ByteView bytes = frame.bytes();

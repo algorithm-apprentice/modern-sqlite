@@ -40,6 +40,8 @@ struct LeafFreeSpaceRequest {
   std::optional<std::size_t> known_free_bytes{};
 };
 
+struct PreparedIndexKey;
+
 struct LeafFreeSpacePlan {
   std::size_t start = 0;
   std::size_t end = 0;
@@ -96,6 +98,27 @@ struct LeafFreeSpacePlan {
     if (cell_count < 2U || known_new_free * 3U > usable * 2U) {
       return false;
     }
+  }
+  if (first_fb == 0U && has_known_free) [[likely]] {
+    const std::size_t start = req.cell_offset;
+    const std::size_t end = req.cell_offset + req.cell_size;
+    const bool merges = (start == content_offset);
+    out = LeafFreeSpacePlan{
+        .start = start,
+        .end = end,
+        .prev_link = hdr + 1U,
+        .next_link = 0U,
+        .new_fragments = recorded_frags,
+        .new_free_bytes = known_new_free,
+        .content_offset = content_offset,
+        .updated_content_offset = merges ? end : content_offset,
+        .updated_first_freeblock = merges ? 0U : start,
+        .cell_count = cell_count,
+        .coalesced_with_prev = false,
+        .merges_into_content = merges,
+        .empties_root = false,
+    };
+    return true;
   }
 
   std::size_t prev_link = hdr + 1U;
@@ -529,7 +552,7 @@ class BtreeWriterCore final {
   [[nodiscard]] Result<bool> TryFastRightmostTableInsert(PageNumber root_page, std::int64_t rowid,
                                                          ByteView payload);
   [[nodiscard]] static inline bool TryParseCachedPage(
-      const PageFrame& frame, PageNumber expected_page, BtreePageGeometry geometry,
+      const PageFrame& frame, PageNumber expected_page, const BtreePageGeometry& geometry,
       std::optional<BtreePageView>& out, std::optional<std::size_t>* cached_free_out = nullptr,
       std::uint64_t* hint_key_out = nullptr) noexcept {
     const ByteView bytes = frame.bytes();
@@ -589,11 +612,17 @@ class BtreeWriterCore final {
     PageNumber rightmost_leaf{};
     std::int64_t rightmost_max_rowid = 0;
     std::uint64_t rightmost_write_generation = 0;
+    mutable PageNumber last_index_leaf{};
+    mutable std::int64_t last_index_k_first = 0;
+    mutable std::int64_t last_index_k_last = 0;
+    mutable std::uint64_t last_index_write_generation = 0;
     mutable PageNumber last_lookup_leaf{};
     mutable std::uint64_t last_lookup_generation = 0;
     bool verified = false;
     bool is_table = false;
     bool rightmost_leaf_valid = false;
+    mutable bool last_index_desc0 = false;
+    mutable bool last_index_leaf_valid = false;
   };
 
   [[nodiscard]] Pager* LivePager() const noexcept {
@@ -648,6 +677,14 @@ class BtreeWriterCore final {
   [[nodiscard]] Result<std::uint64_t> TrackRoot(PageNumber root_page, bool recreate, bool verified,
                                                 bool is_table);
   [[nodiscard]] Result<bool> RootOnFreelist(PageNumber root_page, BtreePageGeometry geometry) const;
+  [[nodiscard]] static inline bool TrySearchCachedIndexPageRaw(
+      const RawIndexPageView& raw_page, const PreparedIndexKey& pk, const PageFrame& frame,
+      std::uint64_t hint_key, BtreePageSearchResult& result_out) noexcept;
+  [[nodiscard]] inline bool TryMatchLastIndexLeaf(
+      PageNumber root_page, const BtreePageGeometry& geom, const PreparedIndexKey& pk,
+      const PageCache* fast_cache, std::uint32_t page_count, PageNumber& leaf_out) const noexcept;
+  inline void RecordLastIndexLeaf(PageNumber root_page, PageNumber leaf_page, std::int64_t k_first,
+                                  std::int64_t k_last, bool desc0) const noexcept;
 
   BtreeDatabase* database_;
   Pager* pager_;

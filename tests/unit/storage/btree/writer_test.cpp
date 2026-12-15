@@ -7,6 +7,7 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
@@ -3448,6 +3449,362 @@ TEST(BtreeWriter, TableLookupLeafCacheAndPayloadHintSurviveInPlaceReplaceAndInva
 
   RequireStatus(pager.Commit());
   RequireStatus(pager.EndRead());
+}
+
+TEST(BtreeWriter, RawIndexFastPathLastLeafHintAndDefragmentPreserveMultiLeafParity) {
+  test::WritePagerMemoryVfs<test::kWritePagerFileCapacity> vfs{false};
+  auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 256U);
+  ASSERT_NE(nullptr, database);
+  Pager& pager = database->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+  RequireStatus(session.InitializeDatabase());
+
+  // 1. Multi-leaf TwoInt64 index with duplicate col0 keys across leaf boundaries.
+  const std::array int_cols{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+  };
+  const IndexComparisonInfo int_info = TakeValue(IndexComparisonInfo::CopyOf(int_cols));
+  IndexBtreeWriter int_idx = TakeValue(session.CreateIndexBtree(int_info));
+  std::set<std::pair<std::int64_t, std::int64_t>> expected_int;
+
+  for (std::int64_t id = 1; id <= 1200; ++id) {
+    const std::int64_t k = (id * 37) % 400;  // 3 duplicates per key across ~4 leaves
+    const std::array vals{SqlValue::Integer(k), SqlValue::Integer(id)};
+    const auto st = session.TryInsertIndexFast(int_idx.root_page(), vals, int_info, std::nullopt);
+    if (st == IndexFastMutationStatus::Fallback) {
+      RequireStatus(int_idx.Insert(vals));
+    } else {
+      EXPECT_EQ(IndexFastMutationStatus::Done, st);
+    }
+    expected_int.emplace(k, id);
+  }
+
+  // Adjacent delete+insert (k -> k + 1) exercises strict-interior last_index_leaf hits,
+  // boundary key safety (k == k_first / k == k_last), and freeblock allocate/free reuse.
+  for (std::int64_t id = 1; id <= 600; ++id) {
+    const std::int64_t old_k = (id * 37) % 400;
+    const std::int64_t new_k = old_k + 1;
+    const std::array old_vals{SqlValue::Integer(old_k), SqlValue::Integer(id)};
+    const auto dst = session.TryDeleteIndexFast(int_idx.root_page(), old_vals, int_info);
+    if (dst == IndexFastMutationStatus::Fallback) {
+      EXPECT_TRUE(TakeValue(int_idx.Delete(old_vals)));
+    } else {
+      EXPECT_EQ(IndexFastMutationStatus::Done, dst);
+    }
+    expected_int.erase({old_k, id});
+
+    const std::array new_vals{SqlValue::Integer(new_k), SqlValue::Integer(id)};
+    const auto ist =
+        session.TryInsertIndexFast(int_idx.root_page(), new_vals, int_info, std::nullopt);
+    if (ist == IndexFastMutationStatus::Fallback) {
+      RequireStatus(int_idx.Insert(new_vals));
+    } else {
+      EXPECT_EQ(IndexFastMutationStatus::Done, ist);
+    }
+    expected_int.emplace(new_k, id);
+  }
+
+  // 2. Multi-leaf TextBinary index exercising short 1..16B cells, splits, and RebuildFromSnapshot.
+  const IndexComparisonInfo text_info = TakeValue(IndexComparisonInfo::CopyOf(int_cols));
+  IndexBtreeWriter text_idx = TakeValue(session.CreateIndexBtree(text_info));
+  std::set<std::pair<std::string, std::int64_t>> expected_text;
+  for (std::int64_t id = 1; id <= 800; ++id) {
+    const std::string key = (id % 5 == 0) ? std::string(static_cast<std::size_t>(1 + (id % 15)),
+                                                        static_cast<char>('a' + (id % 26)))
+                                          : ("tag_" + std::to_string((id * 19) % 200));
+    const std::array vals{SqlValue::Text(key), SqlValue::Integer(id)};
+    const auto ist =
+        session.TryInsertIndexFast(text_idx.root_page(), vals, text_info, std::nullopt);
+    if (ist == IndexFastMutationStatus::Fallback) {
+      RequireStatus(text_idx.Insert(vals));
+    } else {
+      EXPECT_EQ(IndexFastMutationStatus::Done, ist);
+    }
+    expected_text.emplace(key, id);
+  }
+
+  // 3. Same-size table in-place replace with TableLeafHint for lengths 1..24.
+  TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+  for (std::int64_t id = 1; id <= 24; ++id) {
+    const std::string init(static_cast<std::size_t>(id), 'x');
+    RequireStatus(table.Insert(id, AsBytes(init)));
+    bool found = false;
+    TableLeafHint hint{};
+    ASSERT_TRUE(session.TryContainsTableRowIdFast(table.root_page(), id, found, &hint));
+    ASSERT_TRUE(found);
+    const std::string repl(static_cast<std::size_t>(id), 'y');
+    ASSERT_TRUE(session.TryUpdateTableInPlaceFast(table.root_page(), id, AsBytes(repl), hint));
+    ByteView peeked{};
+    ASSERT_TRUE(session.TryPeekTableRowFast(table.root_page(), id, hint, found, peeked));
+    ASSERT_TRUE(found);
+    EXPECT_EQ(repl, AsStringView(peeked));
+  }
+
+  RequireStatus(pager.Commit());
+
+  // Full cursor scan verification against exact std::set oracles.
+  {
+    IndexBtreeCursor cur =
+        TakeValue(IndexBtreeCursor::Open(*database, int_idx.root_page(), int_info));
+    std::vector<std::pair<std::int64_t, std::int64_t>> actual;
+    for (bool ok = TakeValue(cur.First()); ok; ok = TakeValue(cur.Next())) {
+      const ByteBuffer payload = TakeValue(cur.CopyPayload());
+      const RecordView rec = TakeValue(RecordView::Parse(payload.view()));
+      actual.emplace_back(TakeValue(rec.field(0U)).integer_value().value(),
+                          TakeValue(rec.field(1U)).integer_value().value());
+    }
+    EXPECT_EQ(expected_int.size(), actual.size());
+    std::size_t idx = 0U;
+    for (const auto& exp : expected_int) {
+      ASSERT_LT(idx, actual.size());
+      EXPECT_EQ(exp, actual[idx++]);
+    }
+  }
+  {
+    IndexBtreeCursor cur =
+        TakeValue(IndexBtreeCursor::Open(*database, text_idx.root_page(), text_info));
+    std::vector<std::pair<std::string, std::int64_t>> actual;
+    for (bool ok = TakeValue(cur.First()); ok; ok = TakeValue(cur.Next())) {
+      const ByteBuffer payload = TakeValue(cur.CopyPayload());
+      const RecordView rec = TakeValue(RecordView::Parse(payload.view()));
+      actual.emplace_back(std::string{TakeValue(rec.field(0U)).text_value()->bytes()},
+                          TakeValue(rec.field(1U)).integer_value().value());
+    }
+    EXPECT_EQ(expected_text.size(), actual.size());
+    std::size_t idx = 0U;
+    for (const auto& exp : expected_text) {
+      ASSERT_LT(idx, actual.size());
+      EXPECT_EQ(exp, actual[idx++]);
+    }
+  }
+
+  RequireStatus(pager.EndRead());
+}
+
+TEST(BtreeWriter, LastIndexLeafHintInvalidatedOnRootReuseDescUnique8KAndSmallOverlapCopy) {
+  // 1. CopySmallCellBytes overlap safety for all lengths 0..16 (forward & backward shifts).
+  for (std::size_t len = 0U; len <= 16U; ++len) {
+    for (int shift : {-2, -1, 0, 1, 2}) {
+      std::array<std::byte, 32> actual{};
+      std::array<std::byte, 32> expected{};
+      for (std::size_t i = 0U; i < actual.size(); ++i) {
+        actual[i] = static_cast<std::byte>(0x20U + i);
+        expected[i] = actual[i];
+      }
+      const std::size_t src_off = 4U;
+      const std::size_t dst_off = static_cast<std::size_t>(static_cast<int>(src_off) + shift);
+      btree_internal::CopySmallCellBytes(actual.data() + dst_off, actual.data() + src_off, len);
+      if (len > 0U) {
+        std::memmove(expected.data() + dst_off, expected.data() + src_off, len);
+      }
+      EXPECT_EQ(expected, actual) << "len=" << len << " shift=" << shift;
+    }
+  }
+
+  // 2. Ephemeral mode (MarkPageDontWrite is a no-op, matching WAL): DROP INDEX + CREATE INDEX
+  //    root reuse in the same transaction must never route into stale freelist leaves, plus
+  //    DESC + UNIQUE last_index_leaf and overlapping 2..3-byte TryUpdateTableInPlaceFast.
+  test::WritePagerMemoryVfs<test::kWritePagerFileCapacity> vfs{false};
+  std::unique_ptr<BtreeDatabase> database = TakeValue(BtreeDatabase::OpenEphemeralMemory(
+      vfs, PagerOptions{.empty_database_page_size = ByteCount{4096}, .cache_capacity_pages = 512}));
+  Pager& db_pager = database->pager();
+  RequireStatus(db_pager.BeginRead());
+  RequireStatus(db_pager.BeginWrite());
+
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+  RequireStatus(session.InitializeDatabase());
+
+  const std::array asc_cols{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+  };
+  const IndexComparisonInfo asc_info = TakeValue(IndexComparisonInfo::CopyOf(asc_cols));
+  TableBtreeWriter trunk_seed = TakeValue(session.CreateTableBtree());
+  IndexBtreeWriter idx_a = TakeValue(session.CreateIndexBtree(asc_info));
+  const PageNumber reused_root = idx_a.root_page();
+
+  // Populate multi-leaf index A and trigger last_index_leaf caching on strict interior keys.
+  for (std::int64_t id = 1; id <= 1200; ++id) {
+    const std::array vals{SqlValue::Integer(id * 10), SqlValue::Integer(id)};
+    const auto st = session.TryInsertIndexFast(reused_root, vals, asc_info, std::nullopt);
+    if (st == IndexFastMutationStatus::Fallback) {
+      RequireStatus(idx_a.Insert(vals));
+    } else {
+      EXPECT_EQ(IndexFastMutationStatus::Done, st);
+    }
+  }
+  {
+    const std::array probe{SqlValue::Integer(6005), SqlValue::Integer(1201)};
+    const auto st = session.TryInsertIndexFast(reused_root, probe, asc_info, std::nullopt);
+    if (st == IndexFastMutationStatus::Fallback) {
+      RequireStatus(idx_a.Insert(probe));
+    } else {
+      EXPECT_EQ(IndexFastMutationStatus::Done, st);
+    }
+  }
+
+  // Drop trunk_seed first so page 2 becomes the freelist trunk, then drop index A so its leaves
+  // are pushed onto trunk 2 with reused_root last. Popping one filler swaps reused_root into slot
+  // 0, so idx_b immediately reuses reused_root while idx_a's cached middle leaf remains untouched
+  // on the freelist.
+  RequireStatus(trunk_seed.Drop());
+  RequireStatus(idx_a.Drop());
+  [[maybe_unused]] TableBtreeWriter filler = TakeValue(session.CreateTableBtree());
+  IndexBtreeWriter idx_b = TakeValue(session.CreateIndexBtree(asc_info));
+  EXPECT_EQ(reused_root, idx_b.root_page());
+
+  // Inserting a key strictly inside A's stale last_index_leaf must succeed on B's own root (not
+  // hit stale Duplicate or silently write into freelist leaf L).
+  const std::array b_key{SqlValue::Integer(6005), SqlValue::Integer(42)};
+  const auto b_st = session.TryInsertIndexFast(idx_b.root_page(), b_key, asc_info, 1U);
+  if (b_st == IndexFastMutationStatus::Fallback) {
+    RequireStatus(idx_b.Insert(b_key));
+  } else {
+    EXPECT_EQ(IndexFastMutationStatus::Done, b_st);
+  }
+  {
+    IndexBtreeCursor cur =
+        TakeValue(IndexBtreeCursor::Open(*database, idx_b.root_page(), asc_info));
+    ASSERT_TRUE(TakeValue(cur.First()));
+    const ByteBuffer payload = TakeValue(cur.CopyPayload());
+    const RecordView rec = TakeValue(RecordView::Parse(payload.view()));
+    EXPECT_EQ(6005, TakeValue(rec.field(0U)).integer_value().value());
+    EXPECT_EQ(42, TakeValue(rec.field(1U)).integer_value().value());
+    EXPECT_FALSE(TakeValue(cur.Next()));
+  }
+
+  // 3. DESC + UNIQUE index exercising strict-interior last_index_leaf and duplicate rejection.
+  const std::array desc_cols{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+  };
+  const IndexComparisonInfo desc_info = TakeValue(IndexComparisonInfo::CopyOf(desc_cols));
+  IndexBtreeWriter desc_idx = TakeValue(session.CreateIndexBtree(desc_info));
+  std::set<std::pair<std::int64_t, std::int64_t>> expected_desc;
+  for (std::int64_t id = 1; id <= 900; ++id) {
+    const std::int64_t k = id * 10;
+    const std::array vals{SqlValue::Integer(k), SqlValue::Integer(id)};
+    const auto st = session.TryInsertIndexFast(desc_idx.root_page(), vals, desc_info, 1U);
+    if (st == IndexFastMutationStatus::Fallback) {
+      RequireStatus(desc_idx.Insert(vals));
+    } else {
+      EXPECT_EQ(IndexFastMutationStatus::Done, st);
+    }
+    expected_desc.emplace(-k, id);
+  }
+  // Duplicate unique col0 inside cached last_index_leaf must be rejected.
+  {
+    const std::array dup{SqlValue::Integer(4500), SqlValue::Integer(9999)};
+    const auto dup_st = session.TryInsertIndexFast(desc_idx.root_page(), dup, desc_info, 1U);
+    EXPECT_EQ(IndexFastMutationStatus::Duplicate, dup_st);
+  }
+  // Distinct key inside cached last_index_leaf must insert and then delete cleanly.
+  {
+    const std::array mid{SqlValue::Integer(4505), SqlValue::Integer(901)};
+    const auto ist = session.TryInsertIndexFast(desc_idx.root_page(), mid, desc_info, 1U);
+    EXPECT_EQ(IndexFastMutationStatus::Done, ist);
+    const auto dst = session.TryDeleteIndexFast(desc_idx.root_page(), mid, desc_info);
+    EXPECT_EQ(IndexFastMutationStatus::Done, dst);
+  }
+  {
+    IndexBtreeCursor cur =
+        TakeValue(IndexBtreeCursor::Open(*database, desc_idx.root_page(), desc_info));
+    std::size_t count = 0U;
+    std::int64_t prev_k = std::numeric_limits<std::int64_t>::max();
+    for (bool ok = TakeValue(cur.First()); ok; ok = TakeValue(cur.Next())) {
+      const ByteBuffer payload = TakeValue(cur.CopyPayload());
+      const RecordView rec = TakeValue(RecordView::Parse(payload.view()));
+      const std::int64_t k = TakeValue(rec.field(0U)).integer_value().value();
+      EXPECT_LT(k, prev_k);
+      prev_k = k;
+      ++count;
+    }
+    EXPECT_EQ(expected_desc.size(), count);
+  }
+
+  // 4. Overlapping 2-byte and 3-byte TryUpdateTableInPlaceFast where payload aliases the frame.
+  TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+  for (const std::string& init : {std::string{"AB"}, std::string{"XYZ"}}) {
+    const std::int64_t rowid = static_cast<std::int64_t>(init.size());
+    RequireStatus(table.Insert(rowid, AsBytes(init)));
+    bool found = false;
+    TableLeafHint hint{};
+    ASSERT_TRUE(session.TryContainsTableRowIdFast(table.root_page(), rowid, found, &hint));
+    ASSERT_TRUE(found);
+    ByteView aliased{};
+    ASSERT_TRUE(session.TryPeekTableRowFast(table.root_page(), rowid, hint, found, aliased));
+    ASSERT_TRUE(found);
+    ASSERT_EQ(init.size(), aliased.size());
+    ASSERT_TRUE(session.TryUpdateTableInPlaceFast(table.root_page(), rowid, aliased, hint));
+    ByteView after{};
+    ASSERT_TRUE(session.TryPeekTableRowFast(table.root_page(), rowid, hint, found, after));
+    ASSERT_TRUE(found);
+    EXPECT_EQ(init, AsStringView(after));
+  }
+
+  // 5. 16 KB page size with > 1,300 cells on a single leaf and delta ~ 4,000,000 (genuinely
+  //    exercises the 32-bit overflow guard where delta * (n - 1) ≈ 5.2e9 > UINT32_MAX).
+  std::unique_ptr<BtreeDatabase> db16k = TakeValue(BtreeDatabase::OpenEphemeralMemory(
+      vfs,
+      PagerOptions{.empty_database_page_size = ByteCount{16384}, .cache_capacity_pages = 512}));
+  Pager& p16 = db16k->pager();
+  RequireStatus(p16.BeginRead());
+  RequireStatus(p16.BeginWrite());
+  BtreeWriteSession sess16 = TakeValue(BtreeWriteSession::Open(*db16k));
+  RequireStatus(sess16.InitializeDatabase());
+  IndexBtreeWriter idx16 = TakeValue(sess16.CreateIndexBtree(asc_info));
+  std::set<std::pair<std::int64_t, std::int64_t>> expected16;
+  // Insert 1,300 keys spanning 3,800..4,940,000 (11 bytes/cell incl. pointer -> fits on 1 leaf).
+  for (std::int64_t id = 1; id <= 1300; ++id) {
+    const std::int64_t k = id * 3800;
+    const std::array vals{SqlValue::Integer(k), SqlValue::Integer(id)};
+    const auto st = sess16.TryInsertIndexFast(idx16.root_page(), vals, asc_info, std::nullopt);
+    if (st == IndexFastMutationStatus::Fallback) {
+      RequireStatus(idx16.Insert(vals));
+    } else {
+      EXPECT_EQ(IndexFastMutationStatus::Done, st);
+    }
+    expected16.emplace(k, id);
+  }
+  {
+    const auto geom16 = TakeValue(BtreePageGeometry::Create(ByteCount{16384}, ByteCount{16384}));
+    const auto pin = TakeValue(p16.ReadPage(idx16.root_page()));
+    const auto root_view =
+        TakeValue(BtreePageView::Parse(pin.frame().bytes(), idx16.root_page(), geom16));
+    ASSERT_TRUE(root_view.is_leaf());
+    ASSERT_GE(root_view.cell_count(), 1300U);
+  }
+  // Probe/insert keys around delta ~ 4,000,000 where delta * (n - 1) > UINT32_MAX.
+  for (std::int64_t id = 1301; id <= 1320; ++id) {
+    const std::int64_t k = 4'000'000 + (id - 1300) * 100;
+    const std::array vals{SqlValue::Integer(k), SqlValue::Integer(id)};
+    const auto st = sess16.TryInsertIndexFast(idx16.root_page(), vals, asc_info, std::nullopt);
+    if (st == IndexFastMutationStatus::Fallback) {
+      RequireStatus(idx16.Insert(vals));
+    } else {
+      EXPECT_EQ(IndexFastMutationStatus::Done, st);
+    }
+    expected16.emplace(k, id);
+  }
+  {
+    IndexBtreeCursor cur = TakeValue(IndexBtreeCursor::Open(*db16k, idx16.root_page(), asc_info));
+    std::vector<std::pair<std::int64_t, std::int64_t>> actual16;
+    for (bool ok = TakeValue(cur.First()); ok; ok = TakeValue(cur.Next())) {
+      const ByteBuffer payload = TakeValue(cur.CopyPayload());
+      const RecordView rec = TakeValue(RecordView::Parse(payload.view()));
+      actual16.emplace_back(TakeValue(rec.field(0U)).integer_value().value(),
+                            TakeValue(rec.field(1U)).integer_value().value());
+    }
+    ASSERT_EQ(expected16.size(), actual16.size());
+    std::size_t idx = 0U;
+    for (const auto& exp : expected16) {
+      EXPECT_EQ(exp, actual16[idx++]);
+    }
+  }
 }
 
 }  // namespace

@@ -240,6 +240,21 @@ struct RawInteriorTablePage {
   std::uint32_t locking_page = 0U;
 };
 
+struct RawIndexPageView {
+  ByteView page{};
+  std::size_t cell_pointer_array_offset = 0U;
+  std::size_t cell_count = 0U;
+  std::size_t cell_content_offset = 0U;
+  std::size_t usable_size = 0U;
+  std::size_t max_local = 0U;
+  std::uint32_t locking_page = 0U;
+  bool is_leaf = false;
+};
+
+namespace btree_internal {
+class BtreeWriterCore;
+}  // namespace btree_internal
+
 struct BtreeCellSpan {
   ByteCount offset;
   ByteCount encoded_size;
@@ -249,15 +264,15 @@ class BtreePageView final {
  public:
   [[nodiscard]] static Result<BtreePageView> Parse(ByteView page, PageNumber page_number,
                                                    BtreePageGeometry geometry);
-  [[nodiscard]] static constexpr std::uint64_t HeaderHintKey(PageNumber page_number,
-                                                             BtreePageGeometry geometry) noexcept {
+  [[nodiscard]] static constexpr std::uint64_t HeaderHintKey(
+      PageNumber page_number, const BtreePageGeometry& geometry) noexcept {
     return (static_cast<std::uint64_t>(page_number.value()) << 32U) |
            (static_cast<std::uint64_t>(geometry.usable_size().value() - 1U) << 16U) |
            static_cast<std::uint64_t>(geometry.page_size().value() - 1U);
   }
   [[nodiscard]] static constexpr BtreePageView FromCachedHeader(ByteView page,
                                                                 PageNumber page_number,
-                                                                BtreePageGeometry geometry,
+                                                                const BtreePageGeometry& geometry,
                                                                 std::uint64_t word0,
                                                                 std::uint64_t word1) noexcept {
     const auto type = static_cast<BtreePageType>(static_cast<std::uint8_t>(word0 & 0xFFU));
@@ -492,6 +507,18 @@ class BtreePageView final {
 
  private:
   friend class BtreeDatabase;
+  friend class btree_internal::BtreeWriterCore;
+
+  [[nodiscard]] static bool TrySearchRawIndexTwoInt64WithGuess(
+      const RawIndexPageView& page, IndexTwoInt64ProbeOptions options, std::uint32_t guess,
+      BtreePageSearchResult& result) noexcept;
+  [[nodiscard]] static bool TrySearchRawIndexTwoInt64Range(const RawIndexPageView& page,
+                                                           IndexTwoInt64ProbeOptions options,
+                                                           std::uint32_t lo, std::uint32_t hi,
+                                                           BtreePageSearchResult& result) noexcept;
+  [[nodiscard]] static bool TrySearchRawIndexTextBinaryRange(
+      const RawIndexPageView& page, IndexTextProbeOptions options, std::uint32_t lo,
+      std::uint32_t hi, BtreePageSearchResult& result) noexcept;
 
   [[nodiscard]] static bool TryDecodeRawTableLeafLocalCell(
       ByteView page, std::size_t cell_pointer_array_offset, std::size_t cell_content_offset,

@@ -370,6 +370,7 @@ Status BtreeWriterCore::OnSavepointRollback() {
   for (auto& [page, entry] : root_incarnations_) {
     entry.verified = false;
     entry.rightmost_leaf_valid = false;
+    entry.last_index_leaf_valid = false;
     entry.last_lookup_leaf = PageNumber{};
   }
   if (const DatabaseHeader* const header = pager_->header(); header != nullptr) {
@@ -421,6 +422,7 @@ Status BtreeWriterCore::InitializeDatabase(BtreeDatabaseOptions options) {
 void BtreeWriterCore::InvalidateAllRightmostHints() noexcept {
   for (auto& [page, entry] : root_incarnations_) {
     entry.rightmost_leaf_valid = false;
+    entry.last_index_leaf_valid = false;
     entry.last_lookup_leaf = PageNumber{};
   }
 }
@@ -619,6 +621,7 @@ void BtreeWriterCore::InvalidateRoot(PageNumber root_page) noexcept {
     ++found->incarnation;
     found->verified = false;
     found->rightmost_leaf_valid = false;
+    found->last_index_leaf_valid = false;
     found->last_lookup_leaf = PageNumber{};
   }
 }
@@ -626,6 +629,7 @@ void BtreeWriterCore::InvalidateRoot(PageNumber root_page) noexcept {
 void BtreeWriterCore::InvalidateRightmostHint(PageNumber root_page) noexcept {
   if (RootEntry* found = FindRootEntry(root_page); found != nullptr) {
     found->rightmost_leaf_valid = false;
+    found->last_index_leaf_valid = false;
     found->last_lookup_leaf = PageNumber{};
   }
 }
@@ -664,6 +668,9 @@ Result<bool> BtreeWriterCore::TryBulkBuildInt64Index(
   if (!built.has_value()) {
     return std::unexpected(std::move(built.error()));
   }
+  if (*built) {
+    InvalidateRightmostHint(root_page);
+  }
   return *built;
 }
 
@@ -692,6 +699,9 @@ Result<bool> BtreeWriterCore::TryBulkBuildRealIndex(
   if (!built.has_value()) {
     return std::unexpected(std::move(built.error()));
   }
+  if (*built) {
+    InvalidateRightmostHint(root_page);
+  }
   return *built;
 }
 
@@ -707,6 +717,9 @@ Result<WritableCursor> BtreeWriterCore::OpenTableCursor(MutationPageOwner& owner
 Result<WritableCursor> BtreeWriterCore::OpenIndexCursor(MutationPageOwner& owner,
                                                         PageNumber root_page,
                                                         IndexComparisonInfo comparison_info) const {
+  if (const RootEntry* const found = FindRootEntry(root_page); found != nullptr) {
+    found->last_index_leaf_valid = false;
+  }
   auto page_geometry = geometry();
   if (!page_geometry.has_value()) {
     return std::unexpected(std::move(page_geometry.error()));
@@ -725,6 +738,7 @@ Result<std::uint64_t> BtreeWriterCore::TrackRoot(PageNumber root_page, bool recr
       if (recreate) {
         ++entry->second.incarnation;
         entry->second.rightmost_leaf_valid = false;
+        entry->second.last_index_leaf_valid = false;
         entry->second.last_lookup_leaf = PageNumber{};
       }
       entry->second.verified = verified;
@@ -807,8 +821,11 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
   if (!geometry_.has_value() || database_->HasCursors(root_page)) {
     return StatusKind::Fallback;
   }
-  const BtreePageGeometry geom = *geometry_;
-  if (record.size() > geom.maximum_index_local_payload().value()) {
+  const BtreePageGeometry& geom = *geometry_;
+  const std::size_t page_size = geom.page_size().value();
+  const std::size_t usable_size = geom.usable_size().value();
+  const std::size_t max_index_local = geom.maximum_index_local_payload().value();
+  if (record.size() > max_index_local) {
     return StatusKind::Fallback;
   }
   std::array<std::byte, 9> payload_vbuf;  // NOLINT(cppcoreguidelines-pro-type-member-init)
@@ -831,7 +848,11 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
   const std::uint32_t page_count = pager_->page_count();
   const std::uint32_t locking_page = geom.locking_page().value();
   PageNumber cur_page = root_page;
-  for (std::size_t depth = 0U; depth < kMaximumBtreeDepth; ++depth) {
+  std::size_t start_depth = 0U;
+  if (TryMatchLastIndexLeaf(root_page, geom, prepared_key, fast_cache, page_count, cur_page)) {
+    start_depth = 1U;
+  }
+  for (std::size_t depth = start_depth; depth < kMaximumBtreeDepth; ++depth) {
     const std::uint32_t pg = cur_page.value();
     if (pg == 0U || pg > page_count || pg == locking_page) {
       return StatusKind::Fallback;
@@ -842,42 +863,122 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
     if (peek == nullptr) {
       return StatusKind::Fallback;
     }
+    const ByteView ro = peek->bytes();
+    const std::uint64_t hint_key = BtreePageView::HeaderHintKey(cur_page, geom);
     std::optional<BtreePageView> view;
     std::optional<std::size_t> cached_free;
-    std::uint64_t hint_key = 0U;
-    if (!TryParseCachedPage(*peek, cur_page, geom, view, &cached_free, &hint_key)) {
-      auto parsed = ParseCachedPage(*peek, cur_page, geom);
-      if (!parsed.has_value()) {
+    bool is_leaf = false;
+    std::size_t cell_count = 0U;
+    std::size_t content_offset = 0U;
+    std::size_t first_fb = 0U;
+    std::size_t updated_fragments = 0U;
+    std::size_t ptr_array_off = 0U;
+    bool has_rightmost = false;
+    PageNumber rightmost_child{};
+    BtreePageSearchResult search{};
+    bool searched_raw = false;
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    const PageFrame::HeaderHint& hh = peek->header_hint();
+    if (hh.key == hint_key && peek->page_number() == cur_page && ro.size() == page_size)
+        [[likely]] {
+      const auto ptype = static_cast<BtreePageType>(static_cast<std::uint8_t>(hh.word0 & 0xFFU));
+      if (ptype == BtreePageType::LeafIndex || ptype == BtreePageType::InteriorIndex) [[likely]] {
+        is_leaf = (ptype == BtreePageType::LeafIndex);
+        updated_fragments = static_cast<std::size_t>((hh.word0 >> 8U) & 0xFFU);
+        first_fb = static_cast<std::size_t>((hh.word0 >> 16U) & 0xFFFFU);
+        cell_count = static_cast<std::size_t>((hh.word0 >> 32U) & 0xFFFFU);
+        const auto raw_content = static_cast<std::size_t>((hh.word0 >> 48U) & 0xFFFFU);
+        content_offset = raw_content == 0U ? 65536U : raw_content;
+        ptr_array_off = static_cast<std::size_t>((hh.word1 >> 33U) & 0xFFFFU);
+        has_rightmost = ((hh.word1 >> 32U) & 1U) != 0U;
+        if (has_rightmost) {
+          rightmost_child = PageNumber{static_cast<std::uint32_t>(hh.word1 & 0xFFFFFFFFU)};
+        } else if ((hh.word1 & kLeafFreeBytesValidBit) != 0U) {
+          cached_free = static_cast<std::size_t>(hh.word1 & kLeafFreeBytesMask);
+        }
+        if (cell_count == 0U && (!is_leaf || depth != 0U)) {
+          return StatusKind::Fallback;
+        }
+        const RawIndexPageView raw_page{
+            .page = ro,
+            .cell_pointer_array_offset = ptr_array_off,
+            .cell_count = cell_count,
+            .cell_content_offset = content_offset,
+            .usable_size = usable_size,
+            .max_local = max_index_local,
+            .locking_page = locking_page,
+            .is_leaf = is_leaf,
+        };
+        searched_raw = TrySearchCachedIndexPageRaw(raw_page, prepared_key, *peek, hint_key, search);
+      }
+    }
+#else
+    (void)page_size;
+#endif
+    if (!searched_raw) {
+      cached_free.reset();
+      std::uint64_t parsed_hkey = hint_key;
+      if (!TryParseCachedPage(*peek, cur_page, geom, view, &cached_free, &parsed_hkey)) {
+        auto parsed = ParseCachedPage(*peek, cur_page, geom);
+        if (!parsed.has_value()) {
+          return StatusKind::Fallback;
+        }
+        view.emplace(*parsed);
+      }
+      if (!view.has_value()) {
         return StatusKind::Fallback;
       }
-      hint_key = BtreePageView::HeaderHintKey(cur_page, geom);
-      view.emplace(*parsed);
+      const BtreePageView& page_view = *view;
+      if (page_view.is_table()) {
+        return StatusKind::Fallback;
+      }
+      is_leaf = page_view.is_leaf();
+      cell_count = page_view.cell_count();
+      if (cell_count == 0U && (!is_leaf || depth != 0U)) {
+        return StatusKind::Fallback;
+      }
+      if (!TrySearchIndexPagePrepared(page_view, prepared_key, values, columns, record_options_,
+                                      search, peek, hint_key)) {
+        return StatusKind::Fallback;
+      }
+      content_offset = page_view.cell_content_offset().value();
+      first_fb = page_view.first_freeblock();
+      updated_fragments = page_view.fragmented_free_bytes().value();
+      ptr_array_off = (cur_page == PageNumber{1} ? 100U : 0U) + (is_leaf ? 8U : 12U);
+      if (const auto rm = page_view.rightmost_child(); rm.has_value()) {
+        has_rightmost = true;
+        rightmost_child = *rm;
+      } else {
+        has_rightmost = false;
+      }
     }
-    if (!view.has_value()) {
-      return StatusKind::Fallback;
-    }
-    const BtreePageView& page_view = *view;
-    if (page_view.is_table()) {
-      return StatusKind::Fallback;
-    }
-    const std::size_t cell_count = page_view.cell_count();
-    if (cell_count == 0U && (!page_view.is_leaf() || depth != 0U)) {
-      return StatusKind::Fallback;
-    }
-    BtreePageSearchResult search{};
-    if (!TrySearchIndexPagePrepared(page_view, prepared_key, values, columns, record_options_,
-                                    search, peek, hint_key)) {
-      return StatusKind::Fallback;
-    }
-    if (!page_view.is_leaf()) {
+    if (!is_leaf) {
       if (search.comparison == 0) {
         return StatusKind::Fallback;
       }
-      PageNumber next_page{};
-      if (!page_view.TryReadInteriorChild(search.insertion_index, next_page)) {
+      if (search.insertion_index == cell_count) {
+        if (!has_rightmost) {
+          return StatusKind::Fallback;
+        }
+        cur_page = rightmost_child;
+        continue;
+      }
+      std::uint16_t raw_off = 0U;
+      std::memcpy(&raw_off, ro.data() + ptr_array_off + (search.insertion_index * 2U),
+                  sizeof(raw_off));
+      const std::size_t cell_off =
+          std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
+      if (cell_off < content_offset || cell_off > usable_size - 5U) [[unlikely]] {
         return StatusKind::Fallback;
       }
-      cur_page = next_page;
+      std::uint32_t raw_child = 0U;
+      std::memcpy(&raw_child, ro.data() + cell_off, sizeof(raw_child));
+      const std::uint32_t child =
+          std::endian::native == std::endian::little ? std::byteswap(raw_child) : raw_child;
+      if (child == 0U || child > page_count || child == locking_page) [[unlikely]] {
+        return StatusKind::Fallback;
+      }
+      cur_page = PageNumber{child};
       continue;
     }
     if (search.comparison == 0) {
@@ -893,6 +994,11 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
         if (!is_root && (search.insertion_index == 0U || search.insertion_index == cell_count)) {
           return StatusKind::Fallback;
         }
+        if (!view.has_value()) {
+          const PageFrame::HeaderHint& h = peek->header_hint();
+          view.emplace(BtreePageView::FromCachedHeader(ro, cur_page, geom, h.word0, h.word1));
+        }
+        const BtreePageView& page_view = *view;
         const auto check_neighbor = [&](std::size_t idx) noexcept -> StatusKind {
           ByteView neighbor_local{};
           if (!page_view.TryDecodeIndexLocalCell(idx, neighbor_local)) {
@@ -921,12 +1027,8 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
       }
     }
 
-    const ByteView ro = peek->bytes();
     const std::size_t hdr = cur_page == PageNumber{1} ? 100U : 0U;
-    const std::size_t usable_size = geom.usable_size().value();
     const std::size_t pointer_end = hdr + 8U + (cell_count * 2U);
-    const std::size_t first_fb = page_view.first_freeblock();
-    const std::size_t content_offset = page_view.cell_content_offset().value();
     std::optional<std::size_t> updated_free =
         (cached_free.has_value() && *cached_free >= cell_size + 2U)
             ? std::optional<std::size_t>{*cached_free - (cell_size + 2U)}
@@ -934,7 +1036,6 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
     std::size_t new_offset = 0U;
     std::size_t updated_content_offset = 0U;
     std::size_t updated_first_fb = first_fb;
-    std::size_t updated_fragments = page_view.fragmented_free_bytes().value();
     bool direct_unallocated = false;
     LeafAllocPlan alloc{};
     if (first_fb == 0U && content_offset >= pointer_end &&
@@ -988,11 +1089,9 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
     if (payload_vlen == 1U) [[likely]] {
       dst[new_offset] = payload_vbuf[0];
     } else {
-      std::memcpy(dst + new_offset, payload_vbuf.data(), payload_vlen);
+      CopySmallCellBytes(dst + new_offset, payload_vbuf.data(), payload_vlen);
     }
-    if (!record.empty()) {
-      std::memcpy(dst + new_offset + payload_vlen, record.data(), record.size());
-    }
+    CopySmallCellBytes(dst + new_offset + payload_vlen, record.data(), record.size());
     if (unpadded < cell_size) {
       std::memset(dst + new_offset + unpadded, 0, cell_size - unpadded);
     }
@@ -1017,6 +1116,8 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
         } else if (search.insertion_index == cell_count) {
           leaf_hint.pivots[1] = prepared_key.target0;
         }
+        RecordLastIndexLeaf(root_page, cur_page, leaf_hint.pivots[0], leaf_hint.pivots[1],
+                            prepared_key.desc0);
       }
       leaf_hint.cell_count = static_cast<std::uint16_t>(cell_count + 1U);
     }
@@ -1033,14 +1134,21 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
   if (!geometry_.has_value() || database_->HasCursors(root_page)) {
     return StatusKind::Fallback;
   }
-  const BtreePageGeometry geom = *geometry_;
+  const BtreePageGeometry& geom = *geometry_;
+  const std::size_t page_size = geom.page_size().value();
+  const std::size_t usable_size = geom.usable_size().value();
+  const std::size_t max_index_local = geom.maximum_index_local_payload().value();
   const auto columns = info.columns();
   const PreparedIndexKey prepared_key = PrepareIndexKey(values, columns, record_options_, 0);
   const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
   const std::uint32_t page_count = pager_->page_count();
   const std::uint32_t locking_page = geom.locking_page().value();
   PageNumber cur_page = root_page;
-  for (std::size_t depth = 0U; depth < kMaximumBtreeDepth; ++depth) {
+  std::size_t start_depth = 0U;
+  if (TryMatchLastIndexLeaf(root_page, geom, prepared_key, fast_cache, page_count, cur_page)) {
+    start_depth = 1U;
+  }
+  for (std::size_t depth = start_depth; depth < kMaximumBtreeDepth; ++depth) {
     const std::uint32_t pg = cur_page.value();
     if (pg == 0U || pg > page_count || pg == locking_page) {
       return StatusKind::Fallback;
@@ -1051,52 +1159,128 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
     if (peek == nullptr) {
       return StatusKind::Fallback;
     }
+    const ByteView ro = peek->bytes();
+    const std::uint64_t hint_key = BtreePageView::HeaderHintKey(cur_page, geom);
     std::optional<BtreePageView> view;
     std::optional<std::size_t> cached_free;
-    std::uint64_t hint_key = 0U;
-    if (!TryParseCachedPage(*peek, cur_page, geom, view, &cached_free, &hint_key)) {
-      auto parsed = ParseCachedPage(*peek, cur_page, geom);
-      if (!parsed.has_value()) {
+    bool is_leaf = false;
+    std::size_t cell_count = 0U;
+    std::size_t content_offset = 0U;
+    std::size_t ptr_array_off = 0U;
+    bool has_rightmost = false;
+    PageNumber rightmost_child{};
+    BtreePageSearchResult search{};
+    bool searched_raw = false;
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    const PageFrame::HeaderHint& hh = peek->header_hint();
+    if (hh.key == hint_key && peek->page_number() == cur_page && ro.size() == page_size)
+        [[likely]] {
+      const auto ptype = static_cast<BtreePageType>(static_cast<std::uint8_t>(hh.word0 & 0xFFU));
+      if (ptype == BtreePageType::LeafIndex || ptype == BtreePageType::InteriorIndex) [[likely]] {
+        is_leaf = (ptype == BtreePageType::LeafIndex);
+        cell_count = static_cast<std::size_t>((hh.word0 >> 32U) & 0xFFFFU);
+        const auto raw_content = static_cast<std::size_t>((hh.word0 >> 48U) & 0xFFFFU);
+        content_offset = raw_content == 0U ? 65536U : raw_content;
+        ptr_array_off = static_cast<std::size_t>((hh.word1 >> 33U) & 0xFFFFU);
+        has_rightmost = ((hh.word1 >> 32U) & 1U) != 0U;
+        if (has_rightmost) {
+          rightmost_child = PageNumber{static_cast<std::uint32_t>(hh.word1 & 0xFFFFFFFFU)};
+        } else if ((hh.word1 & kLeafFreeBytesValidBit) != 0U) {
+          cached_free = static_cast<std::size_t>(hh.word1 & kLeafFreeBytesMask);
+        }
+        if (cell_count == 0U) {
+          if (depth == 0U && is_leaf) {
+            return StatusKind::NotFound;
+          }
+          return StatusKind::Fallback;
+        }
+        const RawIndexPageView raw_page{
+            .page = ro,
+            .cell_pointer_array_offset = ptr_array_off,
+            .cell_count = cell_count,
+            .cell_content_offset = content_offset,
+            .usable_size = usable_size,
+            .max_local = max_index_local,
+            .locking_page = locking_page,
+            .is_leaf = is_leaf,
+        };
+        searched_raw = TrySearchCachedIndexPageRaw(raw_page, prepared_key, *peek, hint_key, search);
+      }
+    }
+#else
+    (void)page_size;
+#endif
+    if (!searched_raw) {
+      cached_free.reset();
+      std::uint64_t parsed_hkey = hint_key;
+      if (!TryParseCachedPage(*peek, cur_page, geom, view, &cached_free, &parsed_hkey)) {
+        auto parsed = ParseCachedPage(*peek, cur_page, geom);
+        if (!parsed.has_value()) {
+          return StatusKind::Fallback;
+        }
+        view.emplace(*parsed);
+      }
+      if (!view.has_value()) {
         return StatusKind::Fallback;
       }
-      hint_key = BtreePageView::HeaderHintKey(cur_page, geom);
-      view.emplace(*parsed);
-    }
-    if (!view.has_value()) {
-      return StatusKind::Fallback;
-    }
-    const BtreePageView& page_view = *view;
-    if (page_view.is_table()) {
-      return StatusKind::Fallback;
-    }
-    if (page_view.cell_count() == 0U) {
-      if (depth == 0U && page_view.is_leaf()) {
-        return StatusKind::NotFound;
+      const BtreePageView& page_view = *view;
+      if (page_view.is_table()) {
+        return StatusKind::Fallback;
       }
-      return StatusKind::Fallback;
+      is_leaf = page_view.is_leaf();
+      cell_count = page_view.cell_count();
+      if (cell_count == 0U) {
+        if (depth == 0U && is_leaf) {
+          return StatusKind::NotFound;
+        }
+        return StatusKind::Fallback;
+      }
+      if (!TrySearchIndexPagePrepared(page_view, prepared_key, values, columns, record_options_,
+                                      search, peek, hint_key)) {
+        return StatusKind::Fallback;
+      }
+      content_offset = page_view.cell_content_offset().value();
+      ptr_array_off = (cur_page == PageNumber{1} ? 100U : 0U) + (is_leaf ? 8U : 12U);
+      if (const auto rm = page_view.rightmost_child(); rm.has_value()) {
+        has_rightmost = true;
+        rightmost_child = *rm;
+      } else {
+        has_rightmost = false;
+      }
     }
-    BtreePageSearchResult search{};
-    if (!TrySearchIndexPagePrepared(page_view, prepared_key, values, columns, record_options_,
-                                    search, peek, hint_key)) {
-      return StatusKind::Fallback;
-    }
-    if (!page_view.is_leaf()) {
+    if (!is_leaf) {
       if (search.comparison == 0) {
         return StatusKind::Fallback;
       }
-      PageNumber next_page{};
-      if (!page_view.TryReadInteriorChild(search.insertion_index, next_page)) {
+      if (search.insertion_index == cell_count) {
+        if (!has_rightmost) {
+          return StatusKind::Fallback;
+        }
+        cur_page = rightmost_child;
+        continue;
+      }
+      std::uint16_t raw_off = 0U;
+      std::memcpy(&raw_off, ro.data() + ptr_array_off + (search.insertion_index * 2U),
+                  sizeof(raw_off));
+      const std::size_t cell_off =
+          std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
+      if (cell_off < content_offset || cell_off > usable_size - 5U) [[unlikely]] {
         return StatusKind::Fallback;
       }
-      cur_page = next_page;
+      std::uint32_t raw_child = 0U;
+      std::memcpy(&raw_child, ro.data() + cell_off, sizeof(raw_child));
+      const std::uint32_t child =
+          std::endian::native == std::endian::little ? std::byteswap(raw_child) : raw_child;
+      if (child == 0U || child > page_count || child == locking_page) [[unlikely]] {
+        return StatusKind::Fallback;
+      }
+      cur_page = PageNumber{child};
       continue;
     }
     if (search.comparison != 0) {
       return StatusKind::NotFound;
     }
-    const ByteView ro = peek->bytes();
     const std::size_t hdr = cur_page == PageNumber{1} ? 100U : 0U;
-    const std::size_t usable_size = geom.usable_size().value();
     const std::size_t ptr_off = hdr + 8U + (search.cell_index * 2U);
     if (ptr_off + 2U > ro.size()) {
       return StatusKind::Fallback;
@@ -1105,12 +1289,12 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
         LoadBigEndian<std::uint16_t>(ro.subspan(ptr_off, 2U).first<2U>());
     std::size_t cell_size = 0U;
     bool fast_cell_ok = false;
-    if (values.size() == 2U && cell_offset >= page_view.cell_content_offset().value() &&
-        cell_offset + 4U <= usable_size) [[likely]] {
+    if (values.size() == 2U && cell_offset >= content_offset && cell_offset + 4U <= usable_size)
+        [[likely]] {
       const std::byte* const cp = ro.data() + cell_offset;
       const auto ps = std::to_integer<std::uint8_t>(cp[0]);
-      if (ps < 0x80U && ps >= 3U && ps <= geom.maximum_index_local_payload().value() &&
-          cell_offset + 1U + ps <= usable_size && std::to_integer<std::uint8_t>(cp[1]) == 3U &&
+      if (ps < 0x80U && ps >= 3U && ps <= max_index_local && cell_offset + 1U + ps <= usable_size &&
+          std::to_integer<std::uint8_t>(cp[1]) == 3U &&
           std::to_integer<std::uint8_t>(cp[2]) < 0x80U &&
           std::to_integer<std::uint8_t>(cp[3]) < 0x80U) [[likely]] {
         cell_size = std::max<std::size_t>(4U, 1U + static_cast<std::size_t>(ps));
@@ -1118,8 +1302,12 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
       }
     }
     if (!fast_cell_ok) {
+      if (!view.has_value()) {
+        const PageFrame::HeaderHint& h = peek->header_hint();
+        view.emplace(BtreePageView::FromCachedHeader(ro, cur_page, geom, h.word0, h.word1));
+      }
       ByteView local_payload{};
-      if (!page_view.TryDecodeLeafLocalCell(search.cell_index, local_payload)) {
+      if (!view->TryDecodeLeafLocalCell(search.cell_index, local_payload)) {
         return StatusKind::Fallback;
       }
       std::size_t field_count = 0U;
@@ -1188,6 +1376,12 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
       if (keep_leaf_bounds) [[likely]] {
         leaf_hint.cell_count = static_cast<std::uint16_t>(new_count);
+        RecordLastIndexLeaf(root_page, cur_page, leaf_hint.pivots[0], leaf_hint.pivots[1],
+                            prepared_key.desc0);
+      } else if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
+        if (const RootEntry* const re = FindRootEntry(root_page); re != nullptr) {
+          re->last_index_leaf_valid = false;
+        }
       }
 #endif
     }

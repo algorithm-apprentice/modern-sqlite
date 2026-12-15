@@ -90,7 +90,8 @@ enum class FastBuildRecordStatus : std::uint8_t {
         }
         dst[1U + ci] = static_cast<std::byte>(13U + (sv.size() * 2U));
         if (!sv.empty()) {
-          std::memcpy(dst + pos, sv.data(), sv.size());
+          SqlValueAccess::CopyInlineSmallBytes(reinterpret_cast<char*>(dst + pos), sv.data(),
+                                               sv.size());
           pos += sv.size();
         }
         break;
@@ -102,7 +103,8 @@ enum class FastBuildRecordStatus : std::uint8_t {
         }
         dst[1U + ci] = static_cast<std::byte>(12U + (bv.size() * 2U));
         if (!bv.empty()) {
-          std::memcpy(dst + pos, bv.data(), bv.size());
+          SqlValueAccess::CopyInlineSmallBytes(reinterpret_cast<char*>(dst + pos), bv.data(),
+                                               bv.size());
           pos += bv.size();
         }
         break;
