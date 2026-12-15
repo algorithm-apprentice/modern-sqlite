@@ -713,5 +713,32 @@ TEST(CatalogValidation, PreservesTolerantStatisticsButRejectsInvalidShape) {
                         CatalogObjectKind::Table, 0, CatalogMemberKind::StatisticValue, 0);
 }
 
+TEST(CatalogValidation, FindColumnMatchesCaseInsensitivelyForSmallAndWideTables) {
+  const auto make_table = [](std::size_t col_count) {
+    CatalogInput input = MakeSimpleCatalog("wide_t");
+    input.tables[0].columns.clear();
+    input.tables[0].columns.reserve(col_count);
+    for (std::size_t i = 0U; i < col_count; ++i) {
+      input.tables[0].columns.push_back(CatalogColumnInput{
+          .name = "Col_" + std::to_string(i),
+          .declared_type = "INTEGER",
+      });
+    }
+    return Build(std::move(input));
+  };
+
+  for (const std::size_t width : {std::size_t{4}, std::size_t{16}, std::size_t{20}}) {
+    const CatalogSnapshotPtr snap = make_table(width);
+    for (std::size_t i = 0U; i < width; ++i) {
+      const std::string mixed = (i % 2U == 0U ? "col_" : "COL_") + std::to_string(i);
+      const std::optional<ColumnId> found = snap->FindColumn(TableId{0}, mixed);
+      ASSERT_TRUE(found.has_value()) << "width=" << width << " i=" << i;
+      EXPECT_EQ(i, found->value);
+    }
+    EXPECT_FALSE(snap->FindColumn(TableId{0}, "col_missing").has_value());
+    EXPECT_FALSE(snap->FindColumn(TableId{0}, "").has_value());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

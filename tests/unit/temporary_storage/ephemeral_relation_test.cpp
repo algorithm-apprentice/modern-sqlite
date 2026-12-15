@@ -24,6 +24,7 @@
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/storage/btree/cursor.hpp"
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
+#include "src/runtime/sql_value_access.hpp"
 #include "src/storage/btree/writer_internal.hpp"
 #include "tests/unit/pager/write_pager_test_support.hpp"
 
@@ -1911,6 +1912,210 @@ TEST(EphemeralRelation, BinaryHashAndShortByteCompareCoverAllBoundaryLengths) {
     }
   }
   EXPECT_EQ(kLengths.size(), rel.record_count());
+}
+
+TEST(EphemeralRelation, TypedFlatRowsSupportRoundTripStripSubtypesPointersResetAndSpill) {
+  RelationEnvironment env{TemporaryStoreMode::Memory};
+  const EphemeralRelationDescriptor desc{
+      .field_count = 6,
+      .key_field_count = 1,
+      .key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending}},
+      .purpose = EphemeralRelationPurpose::Materialized,
+      .prefer_in_memory_hash = true,
+      .prefer_typed_rows = true,
+  };
+  EphemeralRelation rel = TakeValue(env.storage().CreateEphemeralRelation(desc));
+  EXPECT_TRUE(rel.uses_typed_rows());
+
+  int dummy = 7;
+  SqlValue tagged_text = SqlValue::Text(std::string(40U, 'z'));
+  tagged_text.set_subtype(static_cast<std::uint8_t>('J'));
+  ByteBuffer big_blob_buf(ByteCount{32U});
+  for (std::size_t i = 0U; i < 32U; ++i) {
+    big_blob_buf.mutable_view()[i] = static_cast<std::byte>(i);
+  }
+  const std::array<SqlValue, 5> row0{
+      SqlValue::Integer(-42),
+      SqlValue::Real(3.5),
+      std::move(tagged_text),
+      SqlValue::Blob(std::move(big_blob_buf)),
+      SqlValue::Pointer(&dummy, "test_ptr", nullptr),
+  };
+  const std::array<SqlValue, 5> row1{
+      SqlValue::Integer(99),        SqlValue{},           SqlValue::Text("tiny"),
+      SqlValue::Blob(ByteBuffer{}), SqlValue::Integer(0),
+  };
+  RequireStatus(rel.AppendRow(row0));
+  RequireStatus(rel.AppendRow(row1));
+  RequireStatus(rel.SealForLookup());
+
+  // Record-byte fast helpers must decline flat-row mode cleanly.
+  bool dummy_has = false;
+  ByteView dummy_bytes{};
+  EXPECT_FALSE(rel.TryFirstMaterializedInMemory(dummy_has, dummy_bytes));
+  EXPECT_FALSE(rel.TryBorrowCurrentBytes(dummy_bytes));
+
+  // Direct flat-row cursor scan must match all 5 columns and strip subtype & pointer.
+  bool has_row = false;
+  const SqlValue* flat = nullptr;
+  std::size_t cols = 0U;
+  ASSERT_TRUE(rel.TryFirstMaterializedFlatRow(has_row, flat, cols));
+  ASSERT_TRUE(has_row);
+  ASSERT_EQ(5U, cols);
+  EXPECT_EQ(-42, flat[0].integer_value());
+  EXPECT_EQ(3.5, flat[1].real_value());
+  EXPECT_EQ(std::string(40U, 'z'), flat[2].text_value()->bytes());
+  EXPECT_EQ(0U, flat[2].subtype());
+  EXPECT_EQ(32U, flat[3].blob_value()->size());
+  EXPECT_EQ(SqlValueType::Null, flat[4].type());
+  EXPECT_FALSE(flat[4].has_pointer());
+
+  const SqlValue* borrowed = nullptr;
+  std::size_t borrowed_cols = 0U;
+  ASSERT_TRUE(rel.TryBorrowCurrentFlatRow(borrowed, borrowed_cols));
+  EXPECT_EQ(flat, borrowed);
+  EXPECT_EQ(5U, borrowed_cols);
+
+  // Repeated current_record() after TryFirstMaterializedFlatRow must return a stable cached view
+  // without reallocating/invalidating prior RecordView pointers (regression for P0-1 UAF).
+  const RecordView cached_r1 = TakeValue(rel.current_record());
+  const RecordView cached_r2 = TakeValue(rel.current_record());
+  EXPECT_EQ(cached_r1.encoded().data(), cached_r2.encoded().data());
+  EXPECT_EQ(cached_r1.encoded().size(), cached_r2.encoded().size());
+  EXPECT_EQ(-42, cached_r1.field(1U)->integer_value());
+  EXPECT_EQ(std::string(40U, 'z'), cached_r1.field(3U)->text_value()->bytes());
+
+  ASSERT_TRUE(rel.TryAdvanceMaterializedFlatRow(has_row, flat, cols));
+  ASSERT_TRUE(has_row);
+  EXPECT_EQ(99, flat[0].integer_value());
+  EXPECT_EQ(SqlValueType::Null, flat[1].type());
+  EXPECT_EQ("tiny", flat[2].text_value()->bytes());
+  const RecordView cached_r3 = TakeValue(rel.current_record());
+  const RecordView cached_r4 = TakeValue(rel.current_record());
+  EXPECT_EQ(cached_r3.encoded().data(), cached_r4.encoded().data());
+  EXPECT_EQ(99, cached_r3.field(1U)->integer_value());
+  ASSERT_TRUE(rel.TryAdvanceMaterializedFlatRow(has_row, flat, cols));
+  EXPECT_FALSE(has_row);
+
+  // Fallback RecordView path (First/Last/Previous/current_record) must also round-trip cleanly.
+  ASSERT_TRUE(TakeValue(rel.Last()));
+  EXPECT_EQ(2, TakeValue(rel.current_record()).field(0U)->integer_value());
+  EXPECT_EQ(99, TakeValue(rel.current_record()).field(1U)->integer_value());
+  ASSERT_TRUE(TakeValue(rel.Previous()));
+  EXPECT_EQ(1, TakeValue(rel.current_record()).field(0U)->integer_value());
+  EXPECT_EQ(-42, TakeValue(rel.current_record()).field(1U)->integer_value());
+
+  // TryTakeMaterializedFlatRows moves out all rows and closes the relation.
+  std::vector<SqlValue> taken;
+  std::size_t taken_rows = 0U;
+  ASSERT_TRUE(rel.TryTakeMaterializedFlatRows(taken, taken_rows));
+  EXPECT_EQ(2U, taken_rows);
+  ASSERT_EQ(10U, taken.size());
+  EXPECT_EQ(-42, taken[0].integer_value());
+  EXPECT_EQ(99, taken[5].integer_value());
+
+  // Repeated Reset() + TryAssignMaterializedFlatRows() must not leak memory budget.
+  RelationEnvironment tight_env{TemporaryStoreMode::File, ByteCount{16384U}};
+  EphemeralRelation assign_rel = TakeValue(tight_env.storage().CreateEphemeralRelation(desc));
+  for (int iter = 0; iter < 40; ++iter) {
+    std::vector<SqlValue> batch;
+    batch.reserve(10U);
+    for (int r = 0; r < 2; ++r) {
+      SqlValue s = SqlValue::Text("row_" + std::to_string(iter));
+      s.set_subtype(static_cast<std::uint8_t>('J'));
+      batch.push_back(SqlValue::Integer(iter * 10 + r));
+      batch.push_back(SqlValue::Real(1.25));
+      batch.push_back(std::move(s));
+      batch.push_back(SqlValue{});
+      batch.push_back(SqlValue::Pointer(&dummy, "test_ptr", nullptr));
+    }
+    ASSERT_TRUE(TakeValue(assign_rel.TryAssignMaterializedFlatRows(batch, 2U)));
+    RequireStatus(assign_rel.SealForLookup());
+    ASSERT_TRUE(assign_rel.TryFirstMaterializedFlatRow(has_row, flat, cols));
+    ASSERT_TRUE(has_row);
+    EXPECT_EQ(iter * 10, flat[0].integer_value());
+    EXPECT_EQ(0U, flat[2].subtype());
+    EXPECT_FALSE(flat[4].has_pointer());
+    RequireStatus(assign_rel.Reset());
+  }
+
+  // Tight memory budget forces mid-stream spill from flat_rows to B-tree with full data fidelity.
+  RelationEnvironment spill_env{TemporaryStoreMode::File, ByteCount{4096U}};
+  EphemeralRelation spill_rel = TakeValue(spill_env.storage().CreateEphemeralRelation(desc));
+  for (int i = 0; i < 120; ++i) {
+    const std::array<SqlValue, 5> r{
+        SqlValue::Integer(i),
+        SqlValue::Real(static_cast<double>(i) * 0.5),
+        SqlValue::Text("payload_" + std::string(24U, static_cast<char>('a' + (i % 26)))),
+        SqlValue{},
+        SqlValue::Integer(-i),
+    };
+    RequireStatus(spill_rel.AppendRow(r));
+  }
+  RequireStatus(spill_rel.SealForLookup());
+  EXPECT_FALSE(spill_rel.uses_typed_rows());
+  ASSERT_TRUE(TakeValue(spill_rel.First()));
+  int seen = 0;
+  do {
+    const RecordView rec = TakeValue(spill_rel.current_record());
+    EXPECT_EQ(seen + 1, rec.field(0U)->integer_value());
+    EXPECT_EQ(seen, rec.field(1U)->integer_value());
+    EXPECT_EQ(-seen, rec.field(5U)->integer_value());
+    ++seen;
+  } while (TakeValue(spill_rel.Advance()));
+  EXPECT_EQ(120, seen);
+
+  // Borrowed text/blob values passed into TryAssignMaterializedFlatRows must be deep-copied so
+  // mutating the source buffer afterward does not corrupt stored flat rows.
+  {
+    std::string mutable_src(40U, 'm');
+    std::vector<std::byte> mutable_blob(40U, std::byte{0x5a});
+    std::vector<SqlValue> borrowed_batch(5U);
+    borrowed_batch[0] = SqlValue::Integer(7);
+    borrowed_batch[1] = SqlValue::Real(2.0);
+    SqlValueAccess::BorrowEphemeralText(borrowed_batch[2], mutable_src);
+    SqlValueAccess::BorrowEphemeralBlob(borrowed_batch[3], ByteView{mutable_blob});
+    borrowed_batch[4] = SqlValue{};
+    EphemeralRelation borrow_rel = TakeValue(env.storage().CreateEphemeralRelation(desc));
+    ASSERT_TRUE(TakeValue(borrow_rel.TryAssignMaterializedFlatRows(borrowed_batch, 1U)));
+    std::ranges::fill(mutable_src, 'X');
+    std::ranges::fill(mutable_blob, std::byte{0x00});
+    RequireStatus(borrow_rel.SealForLookup());
+    ASSERT_TRUE(borrow_rel.TryFirstMaterializedFlatRow(has_row, flat, cols));
+    ASSERT_TRUE(has_row);
+    EXPECT_EQ(std::string(40U, 'm'), flat[2].text_value()->bytes());
+    EXPECT_EQ(std::byte{0x5a}, (*flat[3].blob_value())[0]);
+  }
+
+  // Sibling memory pressure must cleanly spill an active flat-row relation via SpillForPressure().
+  {
+    RelationEnvironment press_env{TemporaryStoreMode::File, ByteCount{8192U}};
+    EphemeralRelation victim = TakeValue(press_env.storage().CreateEphemeralRelation(desc));
+    for (int i = 0; i < 16; ++i) {
+      const std::array<SqlValue, 5> r{SqlValue::Integer(i), SqlValue::Real(0.0),
+                                      SqlValue::Text(std::string(48U, 'v')), SqlValue{},
+                                      SqlValue::Integer(i * 2)};
+      RequireStatus(victim.AppendRow(r));
+    }
+    EXPECT_TRUE(victim.uses_typed_rows());
+    EphemeralRelation sibling = TakeValue(press_env.storage().CreateEphemeralRelation(desc));
+    for (int i = 0; i < 80; ++i) {
+      const std::array<SqlValue, 5> r{SqlValue::Integer(i), SqlValue::Real(0.0),
+                                      SqlValue::Text(std::string(64U, 's')), SqlValue{},
+                                      SqlValue::Integer(i)};
+      RequireStatus(sibling.AppendRow(r));
+    }
+    RequireStatus(victim.SealForLookup());
+    ASSERT_TRUE(TakeValue(victim.First()));
+    int count = 0;
+    do {
+      const RecordView rec = TakeValue(victim.current_record());
+      EXPECT_EQ(count, rec.field(1U)->integer_value());
+      EXPECT_EQ(count * 2, rec.field(5U)->integer_value());
+      ++count;
+    } while (TakeValue(victim.Advance()));
+    EXPECT_EQ(16, count);
+  }
 }
 
 }  // namespace

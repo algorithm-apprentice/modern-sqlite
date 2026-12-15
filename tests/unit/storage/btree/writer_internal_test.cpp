@@ -5491,5 +5491,52 @@ TEST(CellArray, LazyAppendComputesSizesOnDemandAndRejectsOutOfRangePointers) {
   RequireStatus(pager->Rollback());
 }
 
+TEST(BtreeWriterInternal, MutationPageOwnerReleaseAllPreservesRootMruAndResetsForReuse) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<Pager> pager = test::OpenWriteDatabase<Pager>(vfs, 1U);
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+  RequireStatus(test::InitializeEmptyBtreeImage(*pager));
+  RequireStatus(pager->Commit());
+  RequireStatus(pager->BeginWrite());
+  const BtreePageGeometry geometry = TakeValue(
+      BtreePageGeometry::Create(pager->header()->page_size(), pager->header()->usable_size()));
+
+  MutationPageOwner owner{*pager};
+  const AllocatedBtreePage root_alloc = TakeValue(AllocateBtreePage(owner, geometry));
+  const AllocatedBtreePage leaf_alloc = TakeValue(AllocateBtreePage(owner, geometry));
+  static_cast<void>(TakeValue(MutableBtreePage::Initialize(owner, root_alloc.owner_slot, geometry,
+                                                           BtreePageType::LeafTable)));
+  static_cast<void>(TakeValue(MutableBtreePage::Initialize(owner, leaf_alloc.owner_slot, geometry,
+                                                           BtreePageType::LeafTable)));
+  ASSERT_EQ(3U, owner.size());
+  owner.ReleaseAll();
+  EXPECT_EQ(0U, owner.size());
+
+  // Commit so both pages are clean on disk, then re-acquire them via ResetForReuse() and verify
+  // ReleaseAll() unpins in reverse slot order so slot 0 (root_alloc) stays MRU in the 1-page cache.
+  RequireStatus(pager->Commit());
+  RequireStatus(pager->BeginWrite());
+  owner.ResetForReuse(*pager, nullptr);
+  EXPECT_EQ(0U, owner.size());
+  const std::size_t slot0 = TakeValue(owner.AcquireRead(root_alloc.page_number));
+  const std::size_t slot1 = TakeValue(owner.AcquireRead(leaf_alloc.page_number));
+  EXPECT_EQ(0U, slot0);
+  EXPECT_EQ(1U, slot1);
+  EXPECT_EQ(2U, owner.size());
+  owner.ReleaseAll();
+  EXPECT_EQ(0U, owner.size());
+  EXPECT_NE(nullptr, pager->TryPeekCachedFrame(root_alloc.page_number));
+  EXPECT_EQ(nullptr, pager->TryPeekCachedFrame(leaf_alloc.page_number));
+
+  const std::size_t reopened_slot = TakeValue(owner.AcquireWrite(root_alloc.page_number));
+  EXPECT_EQ(1U, owner.size());
+  EXPECT_TRUE(owner.IsWritable(reopened_slot));
+  owner.ReleaseAll();
+  EXPECT_EQ(0U, owner.size());
+  RequireStatus(pager->Rollback());
+}
+
 }  // namespace
 }  // namespace modern_sqlite::btree_internal

@@ -664,6 +664,46 @@ Status EphemeralRelation::Impl::SpillMemoryToBtree() {
   if (memory.has_value()) {
     BtreeBackend& backend = Btree();
     const MemoryBackend& mem = Memory();
+    if (mem.use_flat_rows) {
+      try {
+        const std::size_t cols = mem.flat_row_cols;
+        if (cols >= std::numeric_limits<std::size_t>::max()) {
+          MarkBtreeFailure();
+          return std::unexpected(Error::OutOfMemory());
+        }
+        struct ClearScratch {
+          std::vector<SqlValue>& scratch;
+          ~ClearScratch() { scratch.clear(); }
+        };
+        const ClearScratch clear{.scratch = append_scratch};
+        append_scratch.resize(cols + 1U);
+        for (std::size_t row = 0U; row < count; ++row) {
+          append_scratch[0] = SqlValue::Integer(static_cast<std::int64_t>(row + 1U));
+          const SqlValue* const row_data = mem.flat_rows.data() + (row * cols);
+          for (std::size_t c = 0U; c < cols; ++c) {
+            SqlValueAccess::BorrowStable(append_scratch[c + 1U], row_data[c]);
+          }
+          auto encoded = EncodeRecord(append_scratch, descriptor.record_options);
+          if (!encoded.has_value()) {
+            MarkBtreeFailure();
+            return std::unexpected(std::move(encoded.error()));
+          }
+          auto inserted = backend.root.writer().InsertIfAbsentEncoded(encoded->view());
+          if (!inserted.has_value()) {
+            MarkBtreeFailure();
+            return std::unexpected(std::move(inserted.error()));
+          }
+        }
+        ReleaseMemoryBackend();
+        return {};
+      } catch (const std::bad_alloc&) {
+        MarkBtreeFailure();
+        return std::unexpected(Error::OutOfMemory());
+      } catch (const std::length_error&) {
+        MarkBtreeFailure();
+        return std::unexpected(Error::OutOfMemory());
+      }
+    }
     for (const MemoryEntry& entry : mem.entries) {
       if (!entry.live) {
         continue;
@@ -1374,7 +1414,17 @@ Status EphemeralRelation::AppendRow(std::span<const SqlValue> values) {
     Close();
     return std::unexpected(std::move(error));
   }
-  if (impl_->memory_eligible && !impl_->has_btree()) {
+  if (impl_->memory_eligible && !impl_->has_btree() && impl_->descriptor.prefer_typed_rows) {
+    auto appended = impl_->TryAppendFlatRow(values);
+    if (!appended.has_value()) {
+      Error error = std::move(appended.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    if (*appended) {
+      return {};
+    }
+  } else if (impl_->memory_eligible && !impl_->has_btree()) {
     try {
       struct ClearScratch {
         std::vector<SqlValue>& scratch;
@@ -2340,10 +2390,19 @@ Status EphemeralRelation::Reset() {
   impl_->ClearPosition();
   if (impl_->has_memory()) {
     Impl::MemoryBackend& mem = impl_->Memory();
-    if ((impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
-         impl_->descriptor.purpose == EphemeralRelationPurpose::Queue) &&
-        mem.buckets.empty() && mem.lookup_heads.empty() && mem.slabs.size() == 1U &&
-        mem.slabs[0].bytes.size().value() <= 4096U && mem.entries.capacity() <= 128U) {
+    if (mem.use_flat_rows && mem.flat_rows.capacity() <= 512U) {
+      mem.flat_rows.clear();
+      mem.flat_record_scratch = ByteBuffer{};
+      mem.scan_pos = 0U;
+      if (mem.flat_payload_bytes != 0U) {
+        impl_->ReleaseMemoryDelta(mem, mem.flat_payload_bytes);
+        mem.flat_payload_bytes = 0U;
+      }
+    } else if ((impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
+                impl_->descriptor.purpose == EphemeralRelationPurpose::Queue) &&
+               !mem.use_flat_rows && mem.buckets.empty() && mem.lookup_heads.empty() &&
+               mem.slabs.size() == 1U && mem.slabs[0].bytes.size().value() <= 4096U &&
+               mem.entries.capacity() <= 128U) {
       mem.entries.clear();
       mem.sorted_order.clear();
       mem.slabs[0].used = 0U;

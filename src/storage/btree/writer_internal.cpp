@@ -1,3 +1,5 @@
+#include <bit>
+
 #include "writer_internal_helpers.hpp"
 #include "writer_ptrmap.hpp"
 
@@ -407,10 +409,32 @@ void MutationPageOwner::Release(std::size_t slot) noexcept {
   OwnedPage& page = pages_[slot];
   assert(!std::holds_alternative<std::monostate>(page.pin));
   assert(size_ > 0U);
+  if (page.staged_count != 0U) {
+    page.staged_cells.fill(std::nullopt);
+    page.staged_count = 0U;
+  }
   page.pin = std::monostate{};
   page.page_number = PageNumber{};
   occupied_mask_ &= ~(std::uint32_t{1} << slot);
   --size_;
+}
+
+void MutationPageOwner::ReleaseAll() noexcept {
+  while (occupied_mask_ != 0U) {
+    // Release in reverse slot order (matching ~MutationPageOwner's std::array destruction order)
+    // so shallower/root pages remain MRU in the pager cache.
+    const std::size_t slot = 31U - static_cast<std::size_t>(std::countl_zero(occupied_mask_));
+    Release(slot);
+  }
+}
+
+void MutationPageOwner::ResetForReuse(Pager& pager, BtreeDatabase* database) noexcept {
+  ReleaseAll();
+  pager_ = &pager;
+  database_ = database;
+  generation_ = pager.write_transaction_generation();
+  operation_checkpoint_ = 0U;
+  mutation_sequence_ = 0U;
 }
 
 Result<std::reference_wrapper<const PageFrame>> MutationPageOwner::Frame(std::size_t slot) const {

@@ -734,28 +734,13 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               op.enabled ? RuntimeCursor::RowState::VirtualNull : RuntimeCursor::RowState::Ordinary;
           continue;
         }
-        const bool can_park = !op.enabled && write_cursors_.empty() && pager_ != nullptr &&
-                              pager_->cache_page_count() < pager_->cache_capacity_pages();
-        if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
-          rt.ClearRecordCache();
-          if (can_park) {
-            tbl->ParkPosition();
-          } else if (auto cleared = tbl->ClearPosition(); !cleared.has_value()) {
-            return fail_step(std::move(cleared.error()));
-          }
-          rt.row_state =
-              op.enabled ? RuntimeCursor::RowState::VirtualNull : RuntimeCursor::RowState::Ordinary;
-          continue;
+        const auto outcome =
+            ExecStepNullRow(op, {.orig_pc = static_cast<std::uint32_t>(pc - instructions) - 1U,
+                                 .step_count = step_instruction_count});
+        if (outcome == FastHandledOutcome::Failed) {
+          return false;
         }
-        if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
-          rt.ClearRecordCache();
-          if (can_park) {
-            idx->ParkPosition();
-          } else if (auto cleared = idx->ClearPosition(); !cleared.has_value()) {
-            return fail_step(std::move(cleared.error()));
-          }
-          rt.row_state =
-              op.enabled ? RuntimeCursor::RowState::VirtualNull : RuntimeCursor::RowState::Ordinary;
+        if (outcome == FastHandledOutcome::Handled) {
           continue;
         }
         break;
@@ -764,97 +749,53 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         const auto& op = InstructionGet<SeekRowIdInstruction>(instruction);
         const SqlValue& key = regs[op.key.value()];
         RuntimeCursor& rt = cursors_[op.cursor.value()];
-        if (rt.peek_single_row_active) {
-          if (op.mode == RowIdSeekMode::Equal && key.type() == SqlValueType::Integer) {
-            bool found = false;
-            if (TryPeekSingleRowLookup(op.cursor, SqlValueAccess::Integer(key), found)) {
-              if (!found) {
-                pc = instructions + op.missing_target.value();
-              }
-              continue;
-            }
-          }
-          if (auto mat = MaterializePeekSingleRowCursor(op.cursor, std::nullopt);
-              !mat.has_value()) {
-            return fail_step(std::move(mat.error()));
-          }
-        }
         if (key.type() == SqlValueType::Integer) {
-          if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
-            rt.ClearRecordCache();
-            BtreeSeekLocalResult seek_res{};
-            const std::int64_t key_int = SqlValueAccess::Integer(key);
-            if (op.mode != RowIdSeekMode::Equal || !tbl->TrySeekEqualLocalFast(key_int, seek_res)) {
-              BtreeSeekMode mode = BtreeSeekMode::Equal;
-              switch (op.mode) {
-                case RowIdSeekMode::Equal:
-                  break;
-                case RowIdSeekMode::GreaterOrEqual:
-                  mode = BtreeSeekMode::GreaterOrEqual;
-                  break;
-                case RowIdSeekMode::Greater:
-                  mode = BtreeSeekMode::Greater;
-                  break;
-                case RowIdSeekMode::LessOrEqual:
-                  mode = BtreeSeekMode::LessOrEqual;
-                  break;
-                case RowIdSeekMode::Less:
-                  mode = BtreeSeekMode::Less;
-                  break;
-              }
-              auto found = tbl->SeekWithLocal(key_int, mode);
-              if (!found.has_value()) {
-                return fail_step(std::move(found.error()));
-              }
-              seek_res = *found;
-            }
-            if (peek_single_row_active_count_ != 0U) {
-              fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-            }
-            if (!seek_res.found) {
-              pc = instructions + op.missing_target.value();
-            } else if (seek_res.has_local) {
-              PrimeFastLocalRow(rt, seek_res.local_payload, seek_res.rowid);
-              if (!write_cursors_.empty() && program_->cursor(op.cursor).database_index == 0U) {
-                RecordTableLeafHint(PageNumber(program_->cursor(op.cursor).root_page.value()),
-                                    TableLeafHint{.leaf_page = seek_res.leaf_page,
-                                                  .cell_index = seek_res.cell_index},
-                                    seek_res.rowid);
+          const std::int64_t key_int = SqlValueAccess::Integer(key);
+          if (rt.peek_single_row_active) {
+            if (op.mode == RowIdSeekMode::Equal) {
+              bool found = false;
+              if (TryPeekSingleRowLookup(op.cursor, key_int, found)) {
+                if (!found) {
+                  pc = instructions + op.missing_target.value();
+                }
+                continue;
               }
             }
-            continue;
+          } else if (op.mode == RowIdSeekMode::Equal) {
+            if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+              rt.ClearRecordCache();
+              BtreeSeekLocalResult seek_res{};
+              if (tbl->TrySeekEqualLocalFast(key_int, seek_res)) {
+                if (peek_single_row_active_count_ != 0U) {
+                  fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+                }
+                if (!seek_res.found) {
+                  pc = instructions + op.missing_target.value();
+                } else if (seek_res.has_local) {
+                  PrimeFastLocalRow(rt, seek_res.local_payload, seek_res.rowid);
+                  if (!write_cursors_.empty() && program_->cursor(op.cursor).database_index == 0U) {
+                    RecordTableLeafHint(PageNumber(program_->cursor(op.cursor).root_page.value()),
+                                        TableLeafHint{.leaf_page = seek_res.leaf_page,
+                                                      .cell_index = seek_res.cell_index},
+                                        seek_res.rowid);
+                  }
+                }
+                continue;
+              }
+            }
           }
-          if (auto* mut = std::get_if<TableBtreeMutationCursor>(&rt.storage); mut != nullptr) {
-            rt.ClearRecordCache();
-            BtreeSeekMode mode = BtreeSeekMode::Equal;
-            switch (op.mode) {
-              case RowIdSeekMode::Equal:
-                break;
-              case RowIdSeekMode::GreaterOrEqual:
-                mode = BtreeSeekMode::GreaterOrEqual;
-                break;
-              case RowIdSeekMode::Greater:
-                mode = BtreeSeekMode::Greater;
-                break;
-              case RowIdSeekMode::LessOrEqual:
-                mode = BtreeSeekMode::LessOrEqual;
-                break;
-              case RowIdSeekMode::Less:
-                mode = BtreeSeekMode::Less;
-                break;
-            }
-            auto found = mut->Seek(SqlValueAccess::Integer(key), mode);
-            if (!found.has_value()) {
-              return fail_step(std::move(found.error()));
-            }
-            if (!*found) {
+          bool found = false;
+          const auto outcome =
+              ExecStepSeekRowIdSlow(op, key_int,
+                                    {.orig_pc = static_cast<std::uint32_t>(pc - instructions) - 1U,
+                                     .step_count = step_instruction_count},
+                                    found);
+          if (outcome == FastHandledOutcome::Failed) {
+            return false;
+          }
+          if (outcome == FastHandledOutcome::Handled) {
+            if (!found) {
               pc = instructions + op.missing_target.value();
-            } else {
-              ByteView local{};
-              std::int64_t rid = 0;
-              if (mut->TryBorrowLocalPayload(local, &rid)) {
-                PrimeFastLocalRow(rt, local, rid);
-              }
             }
             continue;
           }
@@ -1231,10 +1172,13 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                           }
                           if (type_name.size() <= limits_.maximum_value_bytes) {
                             SqlValueAccess::SetNull(regs[op.argument.value()]);
-                            auto copied = SqlValueAccess::CopyText(regs[op.output.value()],
-                                                                   Utf8View{type_name});
-                            if (!copied.has_value()) {
-                              return fail_step(std::move(copied.error()));
+                            if (!ExecFastCopyTextOrBlob(
+                                    regs[op.output.value()],
+                                    ByteView{reinterpret_cast<const std::byte*>(type_name.data()),
+                                             type_name.size()},
+                                    true,
+                                    {.orig_pc = addr, .step_count = step_instruction_count})) {
+                              return false;
                             }
                             continue;
                           }
@@ -1405,10 +1349,12 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                         const std::string_view slice =
                             SliceSqliteSubstrPositive(SqlValueAccess::Text(a0).bytes(), start, len);
                         if (slice.size() <= limits_.maximum_value_bytes) {
-                          auto copied =
-                              SqlValueAccess::CopyText(regs[op.output.value()], Utf8View{slice});
-                          if (!copied.has_value()) {
-                            return fail_step(std::move(copied.error()));
+                          if (!ExecFastCopyTextOrBlob(
+                                  regs[op.output.value()],
+                                  ByteView{reinterpret_cast<const std::byte*>(slice.data()),
+                                           slice.size()},
+                                  true, {.orig_pc = addr, .step_count = step_instruction_count})) {
+                            return false;
                           }
                           continue;
                         }
@@ -1437,18 +1383,14 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                 case BuiltinScalarKind::Other:
                   break;
               }
-              const std::span<const SqlValue> args =
-                  arg_count == 0U ? std::span<const SqlValue>{}
-                                  : std::span<const SqlValue>{regs + arg_base, arg_count};
-              const ScalarFunctionContext context(*call.collation,
-                                                  ByteCount{limits_.maximum_value_bytes});
-              auto value = call.function->Invoke(context, args);
-              if (!value.has_value()) {
-                return fail_step(std::move(value.error()));
-              }
-              auto stored = SetRegister(op.output, std::move(*value));
-              if (!stored.has_value()) {
-                return fail_step(std::move(stored.error()));
+              if (!ExecFastInvokePureScalar(
+                      call, PureScalarCallArgs{
+                                .output = op.output,
+                                .first_arg = op.first_argument,
+                                .arg_count = arg_count,
+                                .loc = {.orig_pc = addr, .step_count = step_instruction_count},
+                            })) {
+                return false;
               }
               continue;
             }
@@ -1502,10 +1444,11 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                   rt.fast_columns_ready = true;
                 }
                 if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
-                  const Utf8View text{AsStringView(col.bytes_value)};
-                  auto copied = SqlValueAccess::CopyText(regs[op.output.value()], text);
-                  if (!copied.has_value()) {
-                    return fail_step(std::move(copied.error()));
+                  if (!ExecFastCopyTextOrBlob(
+                          regs[op.output.value()], col.bytes_value, true,
+                          {.orig_pc = static_cast<std::uint32_t>(pc - instructions) - 1U,
+                           .step_count = step_instruction_count})) {
+                    return false;
                   }
                   continue;
                 }
@@ -1515,9 +1458,11 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                   rt.fast_columns_ready = true;
                 }
                 if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
-                  auto copied = SqlValueAccess::CopyBlob(regs[op.output.value()], col.bytes_value);
-                  if (!copied.has_value()) {
-                    return fail_step(std::move(copied.error()));
+                  if (!ExecFastCopyTextOrBlob(
+                          regs[op.output.value()], col.bytes_value, false,
+                          {.orig_pc = static_cast<std::uint32_t>(pc - instructions) - 1U,
+                           .step_count = step_instruction_count})) {
+                    return false;
                   }
                   continue;
                 }

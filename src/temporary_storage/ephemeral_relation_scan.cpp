@@ -55,6 +55,168 @@ Status EphemeralRelation::Impl::LoadMemoryCurrent(ByteView bytes) {
   return {};
 }
 
+Result<RecordView> EphemeralRelation::Impl::EncodeFlatRowView(const MemoryBackend& mem,
+                                                              std::size_t row_index) const {
+  if (!mem.use_flat_rows || row_index >= count) {
+    return std::unexpected(Misuse("ephemeral relation has no current flat row"));
+  }
+  try {
+    const std::size_t cols = mem.flat_row_cols;
+    if (cols >= std::numeric_limits<std::size_t>::max()) {
+      return std::unexpected(Error::OutOfMemory());
+    }
+    std::vector<SqlValue> row_values;
+    row_values.reserve(cols + 1U);
+    row_values.push_back(SqlValue::Integer(static_cast<std::int64_t>(row_index + 1U)));
+    const SqlValue* const row_data = mem.flat_rows.data() + (row_index * cols);
+    for (std::size_t c = 0U; c < cols; ++c) {
+      SqlValue& slot = row_values.emplace_back();
+      SqlValueAccess::BorrowStable(slot, row_data[c]);
+    }
+    auto encoded = EncodeRecord(row_values, descriptor.record_options);
+    if (!encoded.has_value()) {
+      return std::unexpected(std::move(encoded.error()));
+    }
+    mem.flat_record_scratch = std::move(*encoded);
+    auto parsed = RecordView::Parse(mem.flat_record_scratch.view(), descriptor.record_options);
+    if (!parsed.has_value()) {
+      return std::unexpected(std::move(parsed.error()));
+    }
+    if (parsed->field_count() != descriptor.field_count) {
+      return std::unexpected(
+          Corruption("ephemeral relation memory record has an invalid field count"));
+    }
+    return *parsed;
+  } catch (const std::bad_alloc&) {
+    MarkStatementFailed();
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    MarkStatementFailed();
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Status EphemeralRelation::Impl::LoadFlatRowCurrent(const MemoryBackend& mem,
+                                                   std::size_t row_index) {
+  auto parsed = EncodeFlatRowView(mem, row_index);
+  if (!parsed.has_value()) {
+    return std::unexpected(std::move(parsed.error()));
+  }
+  current_view = *parsed;
+  return {};
+}
+
+Result<bool> EphemeralRelation::Impl::TryAppendFlatRow(std::span<const SqlValue> values) {
+  try {
+    if (!memory.has_value()) {
+      memory.emplace();
+    }
+    MemoryBackend& mem = Memory();
+    mem.use_flat_rows = true;
+    const std::size_t cols = values.size();
+    mem.flat_row_cols = cols;
+    std::size_t payload_bytes = 0U;
+    for (const SqlValue& v : values) {
+      if (v.type() == SqlValueType::Text) {
+        payload_bytes += SqlValueAccess::Text(v).bytes().size();
+      } else if (v.type() == SqlValueType::Blob) {
+        payload_bytes += SqlValueAccess::Blob(v).size();
+      }
+    }
+    const std::size_t old_size = mem.flat_rows.size();
+    const std::size_t old_cap = mem.flat_rows.capacity();
+    std::size_t next_cap = old_cap;
+    std::size_t min_cap = old_cap;
+    std::size_t grow_bytes = 0U;
+    if (cols != 0U && old_size + cols > old_cap) {
+      min_cap = old_size + cols;
+      const std::size_t doubled = old_cap <= (std::numeric_limits<std::size_t>::max() >> 1U)
+                                      ? old_cap * 2U
+                                      : std::numeric_limits<std::size_t>::max();
+      const std::size_t initial =
+          cols <= std::numeric_limits<std::size_t>::max() / 32U ? 32U * cols : min_cap;
+      next_cap = old_cap == 0U ? std::max<std::size_t>(min_cap, initial)
+                               : std::max<std::size_t>(min_cap, doubled);
+      if (next_cap - old_cap > std::numeric_limits<std::size_t>::max() / sizeof(SqlValue)) {
+        return std::unexpected(Error::OutOfMemory());
+      }
+      grow_bytes = (next_cap - old_cap) * sizeof(SqlValue);
+    }
+    const std::size_t delta = grow_bytes <= std::numeric_limits<std::size_t>::max() - payload_bytes
+                                  ? grow_bytes + payload_bytes
+                                  : std::numeric_limits<std::size_t>::max();
+    auto reserved = ReserveMemoryDelta(mem, delta);
+    if (!reserved.has_value() && reserved.error().code() == ErrorCode::TooLarge &&
+        next_cap > min_cap) {
+      next_cap = min_cap;
+      if (next_cap - old_cap > std::numeric_limits<std::size_t>::max() / sizeof(SqlValue)) {
+        return std::unexpected(Error::OutOfMemory());
+      }
+      grow_bytes = (next_cap - old_cap) * sizeof(SqlValue);
+      const std::size_t min_delta =
+          grow_bytes <= std::numeric_limits<std::size_t>::max() - payload_bytes
+              ? grow_bytes + payload_bytes
+              : std::numeric_limits<std::size_t>::max();
+      reserved = ReserveMemoryDelta(mem, min_delta);
+    }
+    bool need_spill = false;
+    if (!reserved.has_value()) {
+      if (reserved.error().code() == ErrorCode::TooLarge) {
+        need_spill = true;
+      } else {
+        return std::unexpected(std::move(reserved.error()));
+      }
+    }
+    if (!need_spill) {
+      if (next_cap != old_cap) {
+        mem.flat_rows.reserve(next_cap);
+      }
+      for (const SqlValue& v : values) {
+        SqlValue& dst = mem.flat_rows.emplace_back();
+        switch (v.type()) {
+          case SqlValueType::Null:
+            break;
+          case SqlValueType::Integer:
+            SqlValueAccess::SetInteger(dst, SqlValueAccess::Integer(v));
+            break;
+          case SqlValueType::Real:
+            SqlValueAccess::SetReal(dst, SqlValueAccess::Real(v));
+            break;
+          case SqlValueType::Text: {
+            Status st = SqlValueAccess::CopyText(dst, SqlValueAccess::Text(v));
+            if (!st.has_value()) {
+              return std::unexpected(std::move(st.error()));
+            }
+            break;
+          }
+          case SqlValueType::Blob: {
+            Status st = SqlValueAccess::CopyBlob(dst, SqlValueAccess::Blob(v));
+            if (!st.has_value()) {
+              return std::unexpected(std::move(st.error()));
+            }
+            break;
+          }
+        }
+      }
+      mem.flat_payload_bytes += payload_bytes;
+      ++count;
+      ++next_sequence;
+      return true;
+    }
+    auto spilled = SpillMemoryToBtree();
+    if (!spilled.has_value()) {
+      return std::unexpected(std::move(spilled.error()));
+    }
+    return false;
+  } catch (const std::bad_alloc&) {
+    MarkStatementFailed();
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    MarkStatementFailed();
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
 Result<bool> EphemeralRelation::Impl::EnsureMemoryLookupIndex(MemoryBackend& mem,
                                                               std::size_t prefix_width) {
   if (mem.lookup_prefix_width == prefix_width && !mem.lookup_heads.empty()) {
@@ -629,7 +791,8 @@ Result<bool> EphemeralRelation::First() {
   if (impl_->has_memory()) {
     Impl::MemoryBackend& mem = impl_->Memory();
     mem.scan_pos = 0U;
-    auto loaded = impl_->LoadMemoryCurrent(mem.entries[0U].bytes);
+    Status loaded = mem.use_flat_rows ? impl_->LoadFlatRowCurrent(mem, 0U)
+                                      : impl_->LoadMemoryCurrent(mem.entries[0U].bytes);
     if (!loaded.has_value()) {
       Error error = std::move(loaded.error());
       Close();
@@ -703,8 +866,9 @@ Result<bool> EphemeralRelation::Last() {
   }
   if (impl_->has_memory()) {
     Impl::MemoryBackend& mem = impl_->Memory();
-    mem.scan_pos = mem.entries.size() - 1U;
-    auto loaded = impl_->LoadMemoryCurrent(mem.entries[mem.scan_pos].bytes);
+    mem.scan_pos = (mem.use_flat_rows ? impl_->count : mem.entries.size()) - 1U;
+    Status loaded = mem.use_flat_rows ? impl_->LoadFlatRowCurrent(mem, mem.scan_pos)
+                                      : impl_->LoadMemoryCurrent(mem.entries[mem.scan_pos].bytes);
     if (!loaded.has_value()) {
       Error error = std::move(loaded.error());
       Close();
@@ -773,12 +937,14 @@ Result<bool> EphemeralRelation::Advance() {
   if (impl_->has_memory()) {
     Impl::MemoryBackend& mem = impl_->Memory();
     impl_->current_view.reset();
-    if (mem.scan_pos + 1U >= mem.entries.size()) {
+    const std::size_t row_total = mem.use_flat_rows ? impl_->count : mem.entries.size();
+    if (mem.scan_pos + 1U >= row_total) {
       impl_->state = EphemeralRelationState::LookupReady;
       return false;
     }
     ++mem.scan_pos;
-    auto loaded = impl_->LoadMemoryCurrent(mem.entries[mem.scan_pos].bytes);
+    Status loaded = mem.use_flat_rows ? impl_->LoadFlatRowCurrent(mem, mem.scan_pos)
+                                      : impl_->LoadMemoryCurrent(mem.entries[mem.scan_pos].bytes);
     if (!loaded.has_value()) {
       Error error = std::move(loaded.error());
       Close();
@@ -837,7 +1003,8 @@ Result<bool> EphemeralRelation::Previous() {
       return false;
     }
     --mem.scan_pos;
-    auto loaded = impl_->LoadMemoryCurrent(mem.entries[mem.scan_pos].bytes);
+    Status loaded = mem.use_flat_rows ? impl_->LoadFlatRowCurrent(mem, mem.scan_pos)
+                                      : impl_->LoadMemoryCurrent(mem.entries[mem.scan_pos].bytes);
     if (!loaded.has_value()) {
       Error error = std::move(loaded.error());
       Close();
@@ -896,13 +1063,16 @@ bool EphemeralRelation::TryFirstMaterializedInMemory(bool& has_row_out,
     return false;
   }
   impl_->current_view.reset();
+  Impl::MemoryBackend& mem = impl_->Memory();
+  if (mem.use_flat_rows) {
+    return false;
+  }
   if (impl_->count == 0U) {
     impl_->state = EphemeralRelationState::LookupReady;
     has_row_out = false;
     bytes_out = {};
     return true;
   }
-  Impl::MemoryBackend& mem = impl_->Memory();
   if (mem.entries.empty()) {
     return false;
   }
@@ -923,6 +1093,9 @@ bool EphemeralRelation::TryAdvanceMaterializedInMemory(bool& has_row_out,
   }
   impl_->current_view.reset();
   Impl::MemoryBackend& mem = impl_->Memory();
+  if (mem.use_flat_rows) {
+    return false;
+  }
   if (mem.scan_pos + 1U >= mem.entries.size()) {
     impl_->state = EphemeralRelationState::LookupReady;
     has_row_out = false;
@@ -935,6 +1108,212 @@ bool EphemeralRelation::TryAdvanceMaterializedInMemory(bool& has_row_out,
   return true;
 }
 
+bool EphemeralRelation::uses_typed_rows() const noexcept {
+  return impl_ != nullptr && impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized &&
+         impl_->descriptor.prefer_typed_rows && impl_->memory_eligible && !impl_->has_btree();
+}
+
+bool EphemeralRelation::TryFirstMaterializedFlatRow(bool& has_row_out, const SqlValue*& row_out,
+                                                    std::size_t& cols_out) noexcept {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::Materialized ||
+      (impl_->state != EphemeralRelationState::LookupReady &&
+       impl_->state != EphemeralRelationState::LookupPositioned) ||
+      temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state) ||
+      !impl_->has_memory()) {
+    return false;
+  }
+  Impl::MemoryBackend& mem = impl_->Memory();
+  if (!mem.use_flat_rows) {
+    return false;
+  }
+  impl_->current_view.reset();
+  cols_out = mem.flat_row_cols;
+  if (impl_->count == 0U) {
+    impl_->state = EphemeralRelationState::LookupReady;
+    has_row_out = false;
+    row_out = nullptr;
+    return true;
+  }
+  mem.scan_pos = 0U;
+  impl_->state = EphemeralRelationState::LookupPositioned;
+  has_row_out = true;
+  row_out = mem.flat_rows.data();
+  return true;
+}
+
+bool EphemeralRelation::TryAdvanceMaterializedFlatRow(bool& has_row_out, const SqlValue*& row_out,
+                                                      std::size_t& cols_out) noexcept {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::Materialized ||
+      impl_->state != EphemeralRelationState::LookupPositioned ||
+      temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state) ||
+      !impl_->has_memory()) {
+    return false;
+  }
+  Impl::MemoryBackend& mem = impl_->Memory();
+  if (!mem.use_flat_rows) {
+    return false;
+  }
+  impl_->current_view.reset();
+  cols_out = mem.flat_row_cols;
+  if (mem.scan_pos + 1U >= impl_->count) {
+    impl_->state = EphemeralRelationState::LookupReady;
+    has_row_out = false;
+    row_out = nullptr;
+    return true;
+  }
+  ++mem.scan_pos;
+  has_row_out = true;
+  row_out = mem.flat_rows.data() + (mem.scan_pos * mem.flat_row_cols);
+  return true;
+}
+
+bool EphemeralRelation::TryBorrowCurrentFlatRow(const SqlValue*& row_out,
+                                                std::size_t& cols_out) const noexcept {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::Materialized ||
+      impl_->state != EphemeralRelationState::LookupPositioned ||
+      temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state) ||
+      !impl_->has_memory()) {
+    return false;
+  }
+  const Impl::MemoryBackend& mem = impl_->Memory();
+  if (!mem.use_flat_rows || mem.scan_pos >= impl_->count) {
+    return false;
+  }
+  cols_out = mem.flat_row_cols;
+  row_out = mem.flat_rows.data() + (mem.scan_pos * mem.flat_row_cols);
+  return true;
+}
+
+bool EphemeralRelation::TryTakeMaterializedFlatRows(std::vector<SqlValue>& out_rows,
+                                                    std::size_t& out_row_count) noexcept {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::Materialized ||
+      (impl_->state != EphemeralRelationState::LookupReady &&
+       impl_->state != EphemeralRelationState::LookupPositioned) ||
+      temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
+    return false;
+  }
+  if (impl_->count == 0U) {
+    out_rows.clear();
+    out_row_count = 0U;
+    Close();
+    return true;
+  }
+  if (!impl_->has_memory()) {
+    return false;
+  }
+  Impl::MemoryBackend& mem = impl_->Memory();
+  if (!mem.use_flat_rows || mem.flat_row_cols != impl_->descriptor.field_count - 1U) {
+    return false;
+  }
+  out_rows = std::move(mem.flat_rows);
+  out_row_count = impl_->count;
+  Close();
+  return true;
+}
+
+Result<bool> EphemeralRelation::TryAssignMaterializedFlatRows(std::vector<SqlValue>& rows,
+                                                              std::size_t row_count) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
+      impl_->descriptor.purpose != EphemeralRelationPurpose::Materialized) {
+    return std::unexpected(
+        Misuse("ephemeral materialized assign requires a writing materialized relation"));
+  }
+  auto usable = impl_->CheckStorage();
+  if (!usable.has_value()) {
+    Error error = std::move(usable.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  const std::size_t cols = impl_->descriptor.field_count - 1U;
+  if (!impl_->memory_eligible || impl_->has_btree() || !impl_->descriptor.prefer_typed_rows ||
+      impl_->count != 0U ||
+      row_count > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) ||
+      (cols == 0U ? !rows.empty()
+                  : (row_count > std::numeric_limits<std::size_t>::max() / cols ||
+                     rows.size() != row_count * cols))) {
+    return false;
+  }
+  if (row_count == 0U) {
+    return true;
+  }
+  try {
+    if (impl_->memory.has_value()) {
+      impl_->ReleaseMemoryBackend();
+    }
+    impl_->memory.emplace();
+    Impl::MemoryBackend& mem = impl_->Memory();
+    std::size_t payload_bytes = 0U;
+    for (SqlValue& v : rows) {
+      if (v.has_pointer()) {
+        SqlValueAccess::SetNull(v);
+        continue;
+      }
+      v.set_subtype(0U);
+      if (v.type() == SqlValueType::Text) {
+        const Utf8View tv = SqlValueAccess::Text(v);
+        payload_bytes += tv.bytes().size();
+        if (SqlValueAccess::IsStaticBorrow(v) || SqlValueAccess::IsEphemeralBorrow(v)) {
+          SqlValue owned;
+          auto copied = SqlValueAccess::CopyText(owned, tv);
+          if (!copied.has_value()) {
+            Error error = std::move(copied.error());
+            Close();
+            return std::unexpected(std::move(error));
+          }
+          v = std::move(owned);
+        }
+      } else if (v.type() == SqlValueType::Blob) {
+        const ByteView bv = SqlValueAccess::Blob(v);
+        payload_bytes += bv.size();
+        if (SqlValueAccess::IsStaticBorrow(v) || SqlValueAccess::IsEphemeralBorrow(v)) {
+          SqlValue owned;
+          auto copied = SqlValueAccess::CopyBlob(owned, bv);
+          if (!copied.has_value()) {
+            Error error = std::move(copied.error());
+            Close();
+            return std::unexpected(std::move(error));
+          }
+          v = std::move(owned);
+        }
+      }
+    }
+    if (rows.capacity() > std::numeric_limits<std::size_t>::max() / sizeof(SqlValue)) {
+      impl_->ReleaseMemoryBackend();
+      return false;
+    }
+    const std::size_t vec_bytes = rows.capacity() * sizeof(SqlValue);
+    const std::size_t total_bytes =
+        vec_bytes <= std::numeric_limits<std::size_t>::max() - payload_bytes
+            ? vec_bytes + payload_bytes
+            : std::numeric_limits<std::size_t>::max();
+    auto reserved = impl_->ReserveMemoryDelta(mem, total_bytes);
+    if (!reserved.has_value()) {
+      if (reserved.error().code() == ErrorCode::TooLarge) {
+        impl_->ReleaseMemoryBackend();
+        return false;
+      }
+      Error error = std::move(reserved.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    mem.flat_rows = std::move(rows);
+    mem.flat_row_cols = cols;
+    mem.flat_payload_bytes = payload_bytes;
+    mem.use_flat_rows = true;
+    impl_->count = row_count;
+    impl_->next_sequence = static_cast<std::int64_t>(row_count);
+    return true;
+  } catch (const std::bad_alloc&) {
+    impl_->MarkStatementFailed();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    impl_->MarkStatementFailed();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
 bool EphemeralRelation::TryBorrowCurrentBytes(ByteView& bytes_out) const noexcept {
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::LookupPositioned ||
       temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state) ||
@@ -943,7 +1322,7 @@ bool EphemeralRelation::TryBorrowCurrentBytes(ByteView& bytes_out) const noexcep
   }
   const Impl::MemoryBackend& mem = impl_->Memory();
   if (impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized) {
-    if (mem.scan_pos >= mem.entries.size()) {
+    if (mem.use_flat_rows || mem.scan_pos >= mem.entries.size()) {
       return false;
     }
     bytes_out = mem.entries[mem.scan_pos].bytes;
@@ -1400,6 +1779,15 @@ Result<RecordView> EphemeralRelation::current_record() const {
     return *impl_->current_view;
   }
   if (impl_->state == EphemeralRelationState::LookupPositioned && impl_->has_memory()) {
+    const Impl::MemoryBackend& mem = impl_->Memory();
+    if (mem.use_flat_rows) {
+      auto parsed = impl_->EncodeFlatRowView(mem, mem.scan_pos);
+      if (!parsed.has_value()) {
+        return std::unexpected(std::move(parsed.error()));
+      }
+      impl_->current_view = *parsed;
+      return *impl_->current_view;
+    }
     ByteView borrowed{};
     if (TryBorrowCurrentBytes(borrowed)) {
       auto parsed = RecordView::Parse(borrowed, impl_->descriptor.record_options);

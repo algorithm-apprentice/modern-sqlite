@@ -65,6 +65,8 @@ class MutationPageOwner final {
   [[nodiscard]] Status RequireSolePin(std::size_t slot) const;
   [[nodiscard]] Status PermutePageNumbers(std::span<const MutationPageRekey> pages);
   void Release(std::size_t slot) noexcept;
+  void ReleaseAll() noexcept;
+  void ResetForReuse(Pager& pager, BtreeDatabase* database = nullptr) noexcept;
 
   [[nodiscard]] Result<std::reference_wrapper<const PageFrame>> Frame(std::size_t slot) const;
   [[nodiscard]] Result<MutableByteView> MutableBytes(std::size_t slot);

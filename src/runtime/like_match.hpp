@@ -2,6 +2,7 @@
 #define MODERN_SQLITE_SRC_RUNTIME_LIKE_MATCH_HPP_
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -388,17 +389,24 @@ struct CompiledLikePattern {
       return true;
     }
     case CompiledLikePattern::Kind::Contains: {
-      const std::string_view txt = TruncateAtNulFast(raw_target);
       const std::size_t n = cp.lit_len;
-      if (txt.size() < n) {
+      if (raw_target.size() < n) {
         return false;
       }
-      const std::size_t limit = txt.size() - n;
-      const auto* const data = reinterpret_cast<const std::uint8_t*>(txt.data());
+      const auto* const data = reinterpret_cast<const std::uint8_t*>(raw_target.data());
       const std::uint8_t f0 = cp.lit_lower[0];
+      const auto match_tail = [n, &cp](const std::uint8_t* p) noexcept -> bool {
+        for (std::size_t j = 1U; j < n; ++j) {
+          if (kAsciiLowerTable[p[j]] != cp.lit_lower[j]) {
+            return false;
+          }
+        }
+        return true;
+      };
       if (!cp.first_is_alpha) {
-        const char* cur = txt.data();
-        const char* const stop = txt.data() + limit + 1U;
+        const std::size_t limit = raw_target.size() - n;
+        const char* cur = raw_target.data();
+        const char* const stop = raw_target.data() + limit + 1U;
         while (cur < stop) {
           const void* hit =
               std::memchr(cur, static_cast<int>(f0), static_cast<std::size_t>(stop - cur));
@@ -406,32 +414,55 @@ struct CompiledLikePattern {
             return false;
           }
           const auto* const hp = static_cast<const std::uint8_t*>(hit);
-          bool eq = true;
-          for (std::size_t j = 1U; j < n; ++j) {
-            if (kAsciiLowerTable[hp[j]] != cp.lit_lower[j]) {
-              eq = false;
-              break;
-            }
-          }
-          if (eq) {
-            return true;
+          if (match_tail(hp)) {
+            const auto pos =
+                static_cast<std::size_t>(static_cast<const char*>(hit) - raw_target.data());
+            return pos == 0U || std::memchr(raw_target.data(), 0, pos) == nullptr;
           }
           cur = static_cast<const char*>(hit) + 1;
         }
         return false;
       }
-      for (std::size_t i = 0U; i <= limit; ++i) {
-        if ((data[i] | 0x20U) == f0) {
-          bool eq = true;
-          for (std::size_t j = 1U; j < n; ++j) {
-            if (kAsciiLowerTable[data[i + j]] != cp.lit_lower[j]) {
-              eq = false;
+      std::size_t limit = raw_target.size() - n;
+      std::size_t i = 0U;
+      if constexpr (std::endian::native == std::endian::little) {
+        constexpr std::uint64_t kCaseMask = 0x2020202020202020ULL;
+        constexpr std::uint64_t kOnes = 0x0101010101010101ULL;
+        constexpr std::uint64_t kHigh = 0x8080808080808080ULL;
+        const std::uint64_t f0_mask = static_cast<std::uint64_t>(f0) * kOnes;
+        const std::size_t scan_end = limit + 1U;
+        for (; i + 8U <= scan_end; i += 8U) {
+          std::uint64_t word = 0U;
+          std::memcpy(&word, data + i, 8U);
+          const std::uint64_t has_nul = (word - kOnes) & ~word & kHigh;
+          const std::uint64_t x = (word | kCaseMask) ^ f0_mask;
+          std::uint64_t has_f0 = (x - kOnes) & ~x & kHigh;
+          if ((has_nul | has_f0) != 0U) {
+            if (has_nul != 0U) {
+              const std::string_view txt = TruncateAtNulFast(raw_target);
+              if (txt.size() < n) {
+                return false;
+              }
+              limit = txt.size() - n;
               break;
             }
+            while (has_f0 != 0U) {
+              const std::size_t b = static_cast<std::size_t>(std::countr_zero(has_f0)) >> 3U;
+              has_f0 &= (has_f0 - 1U);
+              if ((data[i + b] | 0x20U) == f0 && match_tail(data + i + b)) {
+                return true;
+              }
+            }
           }
-          if (eq) {
-            return true;
-          }
+        }
+      }
+      for (; i <= limit; ++i) {
+        const std::uint8_t c = data[i];
+        if (c == 0U) {
+          return false;
+        }
+        if ((c | 0x20U) == f0 && match_tail(data + i)) {
+          return true;
         }
       }
       return false;

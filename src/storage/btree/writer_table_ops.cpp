@@ -2038,7 +2038,8 @@ Status TableBtreeWriter::Insert(std::int64_t rowid, ByteView payload, BtreeInser
     return {};
   }
   core_->InvalidateRightmostHint(root_page_);
-  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
+  auto scoped_owner = core_->BorrowMutationPageOwner();
+  btree_internal::MutationPageOwner& owner = scoped_owner.get();
   auto cursor = core_->OpenTableCursor(owner, root_page_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2101,7 +2102,8 @@ Result<bool> TableBtreeWriter::UpdateExisting(std::int64_t rowid, ByteView paylo
     return false;
   }
   core_->InvalidateRightmostHint(root_page_);
-  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
+  auto scoped_owner = core_->BorrowMutationPageOwner();
+  btree_internal::MutationPageOwner& owner = scoped_owner.get();
   auto cursor = core_->OpenTableCursor(owner, root_page_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2142,7 +2144,8 @@ Result<bool> TableBtreeWriter::Delete(std::int64_t rowid) {
     return std::unexpected(std::move(valid.error()));
   }
   core_->InvalidateRightmostHint(root_page_);
-  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
+  auto scoped_owner = core_->BorrowMutationPageOwner();
+  btree_internal::MutationPageOwner& owner = scoped_owner.get();
   auto cursor = core_->OpenTableCursor(owner, root_page_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));

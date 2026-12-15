@@ -431,6 +431,43 @@ class BtreeWriterCore final {
     std::int64_t max_rowid;
   };
 
+  class ScopedMutationPageOwner final {
+   public:
+    explicit ScopedMutationPageOwner(BtreeWriterCore& core) : core_(&core) {
+      if (!core.scratch_owner_in_use_) [[likely]] {
+        core.scratch_owner_in_use_ = true;
+        owner_ = &core.scratch_owner_;
+        owner_->ResetForReuse(core.pager(), &core.database());
+      } else {
+        fallback_ = std::make_unique<MutationPageOwner>(core.pager(), &core.database());
+        owner_ = fallback_.get();
+      }
+    }
+
+    ScopedMutationPageOwner(const ScopedMutationPageOwner&) = delete;
+    ScopedMutationPageOwner& operator=(const ScopedMutationPageOwner&) = delete;
+    ScopedMutationPageOwner(ScopedMutationPageOwner&&) = delete;
+    ScopedMutationPageOwner& operator=(ScopedMutationPageOwner&&) = delete;
+
+    ~ScopedMutationPageOwner() {
+      if (fallback_ == nullptr && owner_ != nullptr) [[likely]] {
+        owner_->ReleaseAll();
+        core_->scratch_owner_in_use_ = false;
+      }
+    }
+
+    [[nodiscard]] MutationPageOwner& get() noexcept { return *owner_; }
+
+   private:
+    BtreeWriterCore* core_ = nullptr;
+    MutationPageOwner* owner_ = nullptr;
+    std::unique_ptr<MutationPageOwner> fallback_;
+  };
+
+  [[nodiscard]] ScopedMutationPageOwner BorrowMutationPageOwner() {
+    return ScopedMutationPageOwner{*this};
+  }
+
   BtreeWriterCore(BtreeDatabase& database, std::uint64_t generation, BtreeWriteWorkspace workspace,
                   std::optional<BtreePageGeometry> geometry, RecordCodecOptions record_options,
                   bool managed)
@@ -442,7 +479,8 @@ class BtreeWriterCore final {
         geometry_(geometry),
         record_options_(record_options),
         managed_(managed),
-        primary_statement_active_(!managed) {}
+        primary_statement_active_(!managed),
+        scratch_owner_(database.pager(), &database) {}
 
   [[nodiscard]] Status CheckTransaction() const;
 
@@ -702,6 +740,8 @@ class BtreeWriterCore final {
   std::uint64_t primary_statement_epoch_ = 0;
   std::vector<std::uint64_t> extra_statement_epochs_;
   std::array<std::byte, 256> fast_index_record_buf_{};
+  MutationPageOwner scratch_owner_;
+  bool scratch_owner_in_use_ = false;
 };
 
 class RetainedMutationCursorState {

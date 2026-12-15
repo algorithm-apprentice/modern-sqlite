@@ -1681,7 +1681,7 @@ class StatementBinder final {
   ComparisonNameState* comparison_names_ = nullptr;
   OrdinaryNameState* ordinary_names_ = nullptr;
   std::size_t query_binding_base_ = 0;
-  compiler_detail::SmallVector<std::optional<BoundQueryId>, 8U> query_bindings_;
+  compiler_detail::SmallVector<std::optional<BoundQueryId>, 4U> query_bindings_;
   PreparedQuerySources root_source_preparation_;
   std::vector<PreparedQuerySources> query_source_preparations_;
   compiler_detail::SmallVector<ActiveCteScope, 1U> cte_scopes_;
@@ -1709,8 +1709,8 @@ class StatementBinder final {
   std::vector<DiscardedOrderBinding> discarded_order_bindings_;
   bool replaying_discarded_aggregate_ = false;
   compiler_detail::SmallVector<CoreBindingMetadata, 2U> core_metadata_;
-  compiler_detail::SmallVector<std::optional<BoundParameterId>, 16U> parameter_bindings_;
-  compiler_detail::SmallVector<SyntaxNormalization, 32U> syntax_normalization_;
+  compiler_detail::SmallVector<std::optional<BoundParameterId>, 4U> parameter_bindings_;
+  compiler_detail::SmallVector<SyntaxNormalization, 16U> syntax_normalization_;
   std::vector<NativeValuesConstruction> values_constructions_;
   std::uint32_t owned_next_values_producer_id_ = 0;
   std::uint32_t* next_values_producer_id_ = &owned_next_values_producer_id_;

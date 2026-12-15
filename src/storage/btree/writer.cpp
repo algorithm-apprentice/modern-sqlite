@@ -438,7 +438,8 @@ Result<std::pair<PageNumber, std::uint64_t>> BtreeWriterCore::CreateRoot(bool ta
       return std::unexpected(std::move(saved.error()));
     }
   }
-  MutationPageOwner owner{*pager_, database_};
+  auto scoped_owner = BorrowMutationPageOwner();
+  MutationPageOwner& owner = scoped_owner.get();
   auto root = CreateBtreeRoot(owner, *page_geometry, table);
   if (!root.has_value()) {
     return std::unexpected(std::move(root.error()));
@@ -517,7 +518,8 @@ Result<std::uint64_t> BtreeWriterCore::ClearRoot(PageNumber root_page, BtreePage
   if (!saved.has_value()) {
     return std::unexpected(std::move(saved.error()));
   }
-  MutationPageOwner owner{*pager_, database_};
+  auto scoped_owner = BorrowMutationPageOwner();
+  MutationPageOwner& owner = scoped_owner.get();
   return ClearBtree(owner, geometry, root_page);
 }
 
@@ -571,7 +573,8 @@ Result<std::optional<BtreeRelocatedRoot>> BtreeWriterCore::DropRootCompact(
       return std::unexpected(std::move(saved.error()));
     }
   }
-  MutationPageOwner owner{*pager_, database_};
+  auto scoped_owner = BorrowMutationPageOwner();
+  MutationPageOwner& owner = scoped_owner.get();
   auto dropped =
       btree_internal::DropBtreeAndCompactRoot(owner, geometry, root_page, allow_relocate_largest);
   if (!dropped.has_value()) {
@@ -2001,7 +2004,8 @@ Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
                                                   std::nullopt) == FastMutationStatus::Done) {
         return {};
       }
-      btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
+      auto scoped_owner = core_->BorrowMutationPageOwner();
+      btree_internal::MutationPageOwner& owner = scoped_owner.get();
       auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
       if (!cursor.has_value()) {
         return std::unexpected(std::move(cursor.error()));
@@ -2022,7 +2026,8 @@ Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
   if (!record.has_value()) {
     return std::unexpected(std::move(record.error()));
   }
-  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
+  auto scoped_owner = core_->BorrowMutationPageOwner();
+  btree_internal::MutationPageOwner& owner = scoped_owner.get();
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2044,7 +2049,8 @@ Status IndexBtreeWriter::InsertSlow(std::span<const SqlValue> values) {
   if (const ByteView rec_view =
           TryEncodeIndexRecordStack(values, allow_const, core_->fast_index_record_buf());
       !rec_view.empty()) {
-    btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
+    auto scoped_owner = core_->BorrowMutationPageOwner();
+    btree_internal::MutationPageOwner& owner = scoped_owner.get();
     auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
     if (!cursor.has_value()) {
       return std::unexpected(std::move(cursor.error()));
@@ -2057,7 +2063,8 @@ Status IndexBtreeWriter::InsertSlow(std::span<const SqlValue> values) {
   if (!record.has_value()) {
     return std::unexpected(std::move(record.error()));
   }
-  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
+  auto scoped_owner = core_->BorrowMutationPageOwner();
+  btree_internal::MutationPageOwner& owner = scoped_owner.get();
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2086,7 +2093,8 @@ Result<bool> IndexBtreeWriter::InsertEncodedRecord(ByteView record,
       !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
-  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
+  auto scoped_owner = core_->BorrowMutationPageOwner();
+  btree_internal::MutationPageOwner& owner = scoped_owner.get();
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2222,7 +2230,8 @@ Result<bool> IndexBtreeWriter::ContainsEncoded(ByteView key) {
     return std::unexpected(
         Misuse("encoded index key has fewer fields than its comparison metadata"));
   }
-  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
+  auto scoped_owner = core_->BorrowMutationPageOwner();
+  btree_internal::MutationPageOwner& owner = scoped_owner.get();
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2247,7 +2256,8 @@ Status IndexBtreeWriter::ReplaceEncoded(ByteView record) {
   if (record_view->field_count() < comparison_info_.columns().size()) {
     return std::unexpected(Misuse("encoded index record has fewer fields than its comparison key"));
   }
-  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
+  auto scoped_owner = core_->BorrowMutationPageOwner();
+  btree_internal::MutationPageOwner& owner = scoped_owner.get();
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2294,7 +2304,8 @@ Result<bool> IndexBtreeWriter::DeleteSlow(std::span<const SqlValue> values) {
   if (values.size() != comparison_info_.columns().size()) {
     return std::unexpected(Misuse("index values do not match comparison metadata"));
   }
-  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
+  auto scoped_owner = core_->BorrowMutationPageOwner();
+  btree_internal::MutationPageOwner& owner = scoped_owner.get();
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2314,7 +2325,8 @@ Result<bool> IndexBtreeWriter::DeleteEncoded(ByteView record) {
       !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
-  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
+  auto scoped_owner = core_->BorrowMutationPageOwner();
+  btree_internal::MutationPageOwner& owner = scoped_owner.get();
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2334,7 +2346,8 @@ Result<bool> IndexBtreeWriter::DeleteLast() {
       !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
-  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
+  auto scoped_owner = core_->BorrowMutationPageOwner();
+  btree_internal::MutationPageOwner& owner = scoped_owner.get();
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));

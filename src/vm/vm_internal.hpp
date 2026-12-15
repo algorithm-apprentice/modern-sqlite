@@ -665,6 +665,8 @@ struct RuntimeCursor {
       columns.Invalidate();
     }
     row_bytes = {};
+    fast_flat_row = nullptr;
+    fast_flat_cols = 0;
     column_cache_status = 0;
     fast_row_counter = 0;
     has_fast_local_row = false;
@@ -706,6 +708,8 @@ struct RuntimeCursor {
   RecordColumnLayout columns;
   RuntimeColumnCache column_cache;
   ByteView row_bytes;
+  const SqlValue* fast_flat_row = nullptr;
+  std::uint32_t fast_flat_cols = 0;
   std::int64_t fast_rowid = 0;
   std::uint32_t column_cache_status = 0;
   std::uint32_t fast_row_counter = 0;
@@ -1566,13 +1570,45 @@ struct Vm::Impl {
     ReloadPc,
   };
 
+  struct FastStepLoc {
+    std::uint32_t orig_pc;
+    std::uint64_t step_count;
+  };
+
+  struct PureScalarCallArgs {
+    RegisterId output;
+    RegisterId first_arg;
+    std::uint32_t arg_count;
+    FastStepLoc loc;
+  };
+
   [[nodiscard]] bool FailFastStep(std::uint32_t orig_pc, Error&& error,
                                   std::uint64_t step_count) noexcept;
   [[nodiscard]] bool FailStepCode(std::uint32_t next_pc, ErrorCode code, std::uint64_t step_count,
                                   const char* message);
+  [[nodiscard]] bool ExecFastMaterializeDeferredPeek(vm_detail::RuntimeCursor& crt,
+                                                     FastStepLoc loc);
+  [[nodiscard]] bool ExecFastInvokePureScalar(const vm_detail::ResolvedCall& call,
+                                              PureScalarCallArgs args);
+  [[nodiscard]] bool ExecFastCopyTextOrBlob(SqlValue& dst, ByteView bytes, bool is_text,
+                                            FastStepLoc loc);
+  [[nodiscard]] bool ExecFastCopyFlatValue(const vm_detail::FastOp& op,
+                                           std::uint64_t step_instruction_count, SqlValue& dst,
+                                           const SqlValue& src);
+  [[nodiscard]] bool ExecFastStepHashGroupSlow(const vm_detail::FastOp& op,
+                                               std::uint64_t step_count);
+  [[nodiscard]] bool ExecFastBuildHashJoin(const vm_detail::FastOp& op, std::uint64_t step_count);
+  [[nodiscard]] bool ExecFastProbeHashJoinSlow(const vm_detail::FastOp& op,
+                                               std::uint64_t step_count, bool& matched_out);
+  [[nodiscard]] bool ExecFastNextHashJoinSlow(const vm_detail::FastOp& op, std::uint64_t step_count,
+                                              bool& matched_out);
   [[nodiscard]] FastHandledOutcome ExecStepOpenRead(const OpenReadCursorInstruction& op,
                                                     std::uint32_t next_pc,
                                                     std::uint64_t step_count);
+  [[nodiscard]] FastHandledOutcome ExecStepNullRow(const NullRowInstruction& op, FastStepLoc loc);
+  [[nodiscard]] FastHandledOutcome ExecStepSeekRowIdSlow(const SeekRowIdInstruction& op,
+                                                         std::int64_t key_int, FastStepLoc loc,
+                                                         bool& found_out);
   [[nodiscard]] bool ExecStepDispatchFallback(std::uint32_t next_pc, std::uint64_t step_count,
                                               const Instruction& instruction, InstructionKind kind,
                                               bool& returned_step_out, VmStep& step_out);
