@@ -24,6 +24,60 @@ namespace {
 constexpr int kAbortRollbackSqliteCode = 516;
 constexpr std::size_t kOverflowPageListGrowthFactor = 2U;
 
+struct RawLeafCellDecodeParams {
+  const std::byte* page_data = nullptr;
+  std::size_t ptr_off = 0U;
+  std::size_t content_off = 0U;
+  std::size_t usable_size = 0U;
+};
+
+[[nodiscard]] inline bool DecodeRawTableLeafLocalCellInline(const RawLeafCellDecodeParams& p,
+                                                            std::size_t index,
+                                                            ByteView& local_payload_out,
+                                                            std::int64_t& rowid_out) noexcept {
+  std::uint16_t raw_off = 0U;
+  std::memcpy(&raw_off, p.page_data + p.ptr_off + (index * 2U), sizeof(raw_off));
+  const std::size_t offset =
+      std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
+  if (offset < p.content_off || offset > p.usable_size - 4U) [[unlikely]] {
+    return false;
+  }
+  const std::byte* const ptr = p.page_data + offset;
+  const std::size_t avail = p.usable_size - offset;
+  const auto payload_size = std::to_integer<std::uint8_t>(ptr[0]);
+  if (payload_size >= 0x80U) [[unlikely]] {
+    return false;
+  }
+  const auto r0 = std::to_integer<std::uint8_t>(ptr[1]);
+  std::size_t cursor = 2U;
+  std::uint64_t rid = r0;
+  if (r0 >= 0x80U) {
+    const auto r1 = std::to_integer<std::uint8_t>(ptr[2]);
+    if (r1 < 0x80U) {
+      rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) | r1;
+      cursor = 3U;
+    } else if (avail >= 4U && std::to_integer<std::uint8_t>(ptr[3]) < 0x80U) {
+      rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
+            (static_cast<std::uint64_t>(r1 & 0x7FU) << 7U) | std::to_integer<std::uint8_t>(ptr[3]);
+      cursor = 4U;
+    } else if (avail >= 5U && std::to_integer<std::uint8_t>(ptr[4]) < 0x80U) {
+      rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 21U) |
+            (static_cast<std::uint64_t>(r1 & 0x7FU) << 14U) |
+            (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(ptr[3]) & 0x7FU) << 7U) |
+            std::to_integer<std::uint8_t>(ptr[4]);
+      cursor = 5U;
+    } else {
+      return false;
+    }
+  }
+  if (cursor + payload_size > avail) [[unlikely]] {
+    return false;
+  }
+  rowid_out = static_cast<std::int64_t>(rid);
+  local_payload_out = ByteView{ptr + cursor, payload_size};
+  return true;
+}
+
 [[nodiscard]] Error CursorMisuse(std::string_view message) noexcept {
   return Error::Misuse(message);
 }
@@ -253,9 +307,13 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
           if (exact < leaf_cache->leaf_cell_count && leaf_bytes.size() >= leaf_cache->usable_size)
               [[likely]] {
             std::int64_t ekey = 0;
-            if (BtreePageView::TryDecodeRawTableLeafLocalCell(
-                    leaf_bytes, leaf_cache->cell_ptr_offset, leaf_cache->cell_content_offset,
-                    leaf_cache->usable_size, exact, local_payload_out, ekey) &&
+            const RawLeafCellDecodeParams ldp{
+                .page_data = leaf_bytes.data(),
+                .ptr_off = leaf_cache->cell_ptr_offset,
+                .content_off = leaf_cache->cell_content_offset,
+                .usable_size = leaf_cache->usable_size,
+            };
+            if (DecodeRawTableLeafLocalCellInline(ldp, exact, local_payload_out, ekey) &&
                 ekey == rowid) [[likely]] {
               found_out = true;
               return true;
@@ -417,9 +475,14 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
           const auto exact = static_cast<std::size_t>(static_cast<std::uint64_t>(rowid) -
                                                       static_cast<std::uint64_t>(k_first));
           std::int64_t ekey = 0;
+          const RawLeafCellDecodeParams ldp{
+              .page_data = raw_bytes.data(),
+              .ptr_off = ptr_off,
+              .content_off = content_off,
+              .usable_size = usable_size,
+          };
           if (exact < n_cells &&
-              BtreePageView::TryDecodeRawTableLeafLocalCell(
-                  raw_bytes, ptr_off, content_off, usable_size, exact, local_payload_out, ekey) &&
+              DecodeRawTableLeafLocalCellInline(ldp, exact, local_payload_out, ekey) &&
               ekey == rowid) [[likely]] {
             found_out = true;
             record_raw_leaf();

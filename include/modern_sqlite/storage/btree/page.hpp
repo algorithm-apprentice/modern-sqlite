@@ -198,6 +198,9 @@ struct IndexTwoInt64ProbeOptions {
   bool descending0 = false;
   bool descending1 = false;
   bool allow_const_ints = true;
+  bool has_third_int64 = false;
+  std::int64_t target2 = 0;
+  bool descending2 = false;
 };
 
 struct IndexTextProbeOptions {
@@ -208,6 +211,9 @@ struct IndexTextProbeOptions {
   bool has_second_int64 = false;
   std::int64_t target1 = 0;
   bool descending1 = false;
+  bool has_third_int64 = false;
+  std::int64_t target2 = 0;
+  bool descending2 = false;
 };
 
 struct IndexTextPivotBuildResult {

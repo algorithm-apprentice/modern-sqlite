@@ -338,7 +338,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     const std::size_t requested_size = old_charge + reserved_bytes;
     ByteBuffer replacement;
     try {
-      replacement = ByteBuffer{ByteCount{requested_size}};
+      replacement = ByteBuffer::AllocateUninitialized(ByteCount{requested_size});
     } catch (const std::bad_alloc&) {
       ReleaseAccountBytes(reserved_bytes);
       return std::unexpected(Error::OutOfMemory());
@@ -464,7 +464,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
   }
 
   [[nodiscard]] bool TryInsertSmallBulk(std::span<const SqlValue> values) noexcept {
-    constexpr std::size_t kMaxFastFields = 4U;
+    constexpr std::size_t kMaxFastFields = 8U;
     const std::size_t n = values.size();
     if (n == 0U || n > kMaxFastFields || bulk_memory.size().value() <= bulk_used) {
       return false;
@@ -482,39 +482,10 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
           field_sizes[i] = 0U;
           break;
         case SqlValueType::Integer: {
-          const std::int64_t v = src.integer_value().value_or(0);
-          if (v == 0 && allow_const) {
-            serial_types[i] = 8U;
-            field_sizes[i] = 0U;
-          } else if (v == 1 && allow_const) {
-            serial_types[i] = 9U;
-            field_sizes[i] = 0U;
-          } else if (v >= -128 && v <= 127) {
-            serial_types[i] = 1U;
-            field_sizes[i] = 1U;
-            body_size += 1U;
-          } else if (v >= -32768 && v <= 32767) {
-            serial_types[i] = 2U;
-            field_sizes[i] = 2U;
-            body_size += 2U;
-          } else if (v >= -8388608 && v <= 8388607) {
-            serial_types[i] = 3U;
-            field_sizes[i] = 3U;
-            body_size += 3U;
-          } else if (v >= std::numeric_limits<std::int32_t>::min() &&
-                     v <= std::numeric_limits<std::int32_t>::max()) {
-            serial_types[i] = 4U;
-            field_sizes[i] = 4U;
-            body_size += 4U;
-          } else if (v >= std::int64_t{-140737488355328} && v <= std::int64_t{140737488355327}) {
-            serial_types[i] = 5U;
-            field_sizes[i] = 6U;
-            body_size += 6U;
-          } else {
-            serial_types[i] = 6U;
-            field_sizes[i] = 8U;
-            body_size += 8U;
-          }
+          const RecordIntSpec spec = SelectRecordIntSpec(SqlValueAccess::Integer(src), allow_const);
+          serial_types[i] = spec.serial_type;
+          field_sizes[i] = spec.byte_len;
+          body_size += spec.byte_len;
           break;
         }
         case SqlValueType::Real:
@@ -523,26 +494,26 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
           body_size += 8U;
           break;
         case SqlValueType::Text: {
-          const auto tv = src.text_value();
-          if (!tv.has_value() || tv->bytes().size() > 57U) {
+          const std::string_view sv = SqlValueAccess::Text(src).bytes();
+          if (sv.size() > 57U) {
             return false;
           }
-          const std::size_t len = tv->bytes().size();
+          const std::size_t len = sv.size();
           serial_types[i] = static_cast<std::uint8_t>(13U + (len * 2U));
           field_sizes[i] = static_cast<std::uint8_t>(len);
-          byte_ptrs[i] = tv->bytes().data();
+          byte_ptrs[i] = sv.data();
           body_size += len;
           break;
         }
         case SqlValueType::Blob: {
-          const auto bv = src.blob_value();
-          if (!bv.has_value() || bv->size() > 57U) {
+          const ByteView bv = SqlValueAccess::Blob(src);
+          if (bv.size() > 57U) {
             return false;
           }
-          const std::size_t len = bv->size();
+          const std::size_t len = bv.size();
           serial_types[i] = static_cast<std::uint8_t>(12U + (len * 2U));
           field_sizes[i] = static_cast<std::uint8_t>(len);
-          byte_ptrs[i] = bv->data();
+          byte_ptrs[i] = bv.data();
           body_size += len;
           break;
         }
@@ -573,9 +544,9 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
       const std::uint8_t st = serial_types[i];
       const SqlValue& src = values[i];
       if (st <= 6U) {
-        EncodeRecordSignedInt(dst + pos, src.integer_value().value_or(0), sz);
+        EncodeRecordSignedInt(dst + pos, SqlValueAccess::Integer(src), sz);
       } else if (st == 7U) {
-        const auto bits = std::bit_cast<std::uint64_t>(src.real_value().value_or(0.0));
+        const auto bits = std::bit_cast<std::uint64_t>(SqlValueAccess::Real(src));
         const std::uint64_t be =
             std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
         std::memcpy(dst + pos, &be, sizeof(be));
@@ -611,7 +582,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     std::uint64_t key0 = 0U;
     bool exact0 = false;
     if (values[0].type() == SqlValueType::Integer) [[likely]] {
-      const std::int64_t v0 = values[0].integer_value().value_or(0);
+      const std::int64_t v0 = SqlValueAccess::Integer(values[0]);
       key0 = SortablePrefixInt64(v0, descriptor.key_columns[0]);
       exact0 = v0 > -kExactIntLimit && v0 < kExactIntLimit;
     } else {
@@ -623,7 +594,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     bool exact1 = false;
     if (descriptor.key_field_count >= 2U) {
       if (values[1].type() == SqlValueType::Integer) [[likely]] {
-        const std::int64_t v1 = values[1].integer_value().value_or(0);
+        const std::int64_t v1 = SqlValueAccess::Integer(values[1]);
         key1 = SortablePrefixInt64(v1, descriptor.key_columns[1]);
         exact1 = v1 > -kExactIntLimit && v1 < kExactIntLimit;
       } else {
@@ -1704,6 +1675,16 @@ std::size_t RecordSorter::spilled_run_count() const noexcept {
 
 std::size_t RecordSorter::merge_level_count() const noexcept {
   return impl_ == nullptr ? 0U : impl_->merge_levels;
+}
+
+bool RecordSorter::TryInsertInMemoryFast(std::span<const SqlValue> values) noexcept {
+  if (impl_ == nullptr || impl_->state != RecordSorterState::Writing ||
+      temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state) ||
+      values.size() != impl_->descriptor.field_count ||
+      impl_->count == std::numeric_limits<std::size_t>::max()) [[unlikely]] {
+    return false;
+  }
+  return impl_->TryInsertSmallBulk(values);
 }
 
 Status RecordSorter::Insert(std::span<const SqlValue> values) {

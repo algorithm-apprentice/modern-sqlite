@@ -27,10 +27,13 @@ struct PreparedIndexKey {
   bool allow_const = false;
   bool desc0 = false;
   bool desc1 = false;
+  bool desc2 = false;
   bool has_second_int64 = false;
+  bool has_third_int64 = false;
   int prefix_bias = 0;
   std::int64_t target0 = 0;
   std::int64_t target1 = 0;
+  std::int64_t target2 = 0;
   std::string_view text{};
 };
 
@@ -43,41 +46,55 @@ struct PreparedIndexKey {
                                         ? IndexNullPlacement::Last
                                         : IndexNullPlacement::First);
   };
+  const auto valid_dir = [](const IndexColumnOrder& col) noexcept {
+    return col.direction() == IndexSortDirection::Ascending ||
+           col.direction() == IndexSortDirection::Descending;
+  };
   const bool allow_const = record_options.schema_format >= DatabaseSchemaFormat::Four;
-  if (key.size() == 2U && key[0].type() == SqlValueType::Integer &&
-      key[1].type() == SqlValueType::Integer && has_default_null_placement(columns[0]) &&
-      has_default_null_placement(columns[1]) &&
-      (columns[0].direction() == IndexSortDirection::Ascending ||
-       columns[0].direction() == IndexSortDirection::Descending) &&
-      (columns[1].direction() == IndexSortDirection::Ascending ||
-       columns[1].direction() == IndexSortDirection::Descending)) [[likely]] {
+  if (key.empty() || columns.size() < key.size()) {
+    return PreparedIndexKey{.kind = PreparedIndexKey::Kind::Generic,
+                            .allow_const = allow_const,
+                            .prefix_bias = prefix_bias};
+  }
+  if ((key.size() == 2U || (key.size() == 3U && key[2].type() == SqlValueType::Integer &&
+                            has_default_null_placement(columns[2]) && valid_dir(columns[2]))) &&
+      key[0].type() == SqlValueType::Integer && key[1].type() == SqlValueType::Integer &&
+      has_default_null_placement(columns[0]) && has_default_null_placement(columns[1]) &&
+      valid_dir(columns[0]) && valid_dir(columns[1])) [[likely]] {
+    const bool has_third = key.size() == 3U;
     return PreparedIndexKey{
         .kind = PreparedIndexKey::Kind::TwoInt64,
         .allow_const = allow_const,
         .desc0 = columns[0].direction() == IndexSortDirection::Descending,
         .desc1 = columns[1].direction() == IndexSortDirection::Descending,
+        .desc2 = has_third && columns[2].direction() == IndexSortDirection::Descending,
+        .has_third_int64 = has_third,
         .prefix_bias = prefix_bias,
         .target0 = key[0].integer_value().value_or(0),
         .target1 = key[1].integer_value().value_or(0),
+        .target2 = has_third ? key[2].integer_value().value_or(0) : 0,
     };
   }
-  if ((key.size() == 1U || (key.size() == 2U && key[1].type() == SqlValueType::Integer &&
-                            has_default_null_placement(columns[1]) &&
-                            (columns[1].direction() == IndexSortDirection::Ascending ||
-                             columns[1].direction() == IndexSortDirection::Descending))) &&
+  const bool second_int_ok = key.size() >= 2U && key[1].type() == SqlValueType::Integer &&
+                             has_default_null_placement(columns[1]) && valid_dir(columns[1]);
+  const bool third_int_ok = key.size() == 3U && key[2].type() == SqlValueType::Integer &&
+                            has_default_null_placement(columns[2]) && valid_dir(columns[2]);
+  if ((key.size() == 1U || (key.size() == 2U && second_int_ok) ||
+       (key.size() == 3U && second_int_ok && third_int_ok)) &&
       key[0].type() == SqlValueType::Text && &columns[0].collation() == &BinaryCollation() &&
-      has_default_null_placement(columns[0]) &&
-      (columns[0].direction() == IndexSortDirection::Ascending ||
-       columns[0].direction() == IndexSortDirection::Descending)) {
+      has_default_null_placement(columns[0]) && valid_dir(columns[0])) {
     if (const auto text_val = key[0].text_value(); text_val.has_value()) {
       return PreparedIndexKey{
           .kind = PreparedIndexKey::Kind::TextBinary,
           .allow_const = allow_const,
           .desc0 = columns[0].direction() == IndexSortDirection::Descending,
-          .desc1 = key.size() == 2U && columns[1].direction() == IndexSortDirection::Descending,
-          .has_second_int64 = key.size() == 2U,
+          .desc1 = key.size() >= 2U && columns[1].direction() == IndexSortDirection::Descending,
+          .desc2 = key.size() == 3U && columns[2].direction() == IndexSortDirection::Descending,
+          .has_second_int64 = key.size() >= 2U,
+          .has_third_int64 = key.size() == 3U,
           .prefix_bias = prefix_bias,
-          .target1 = key.size() == 2U ? key[1].integer_value().value_or(0) : 0,
+          .target1 = key.size() >= 2U ? key[1].integer_value().value_or(0) : 0,
+          .target2 = key.size() == 3U ? key[2].integer_value().value_or(0) : 0,
           .text = text_val->bytes(),
       };
     }
@@ -172,6 +189,9 @@ inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame*
         .descending0 = pk.desc0,
         .descending1 = pk.desc1,
         .allow_const_ints = pk.allow_const,
+        .has_third_int64 = pk.has_third_int64,
+        .target2 = pk.target2,
+        .descending2 = pk.desc2,
     };
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
     if (view.is_leaf() && frame != nullptr && hint_key != 0U && n >= 8U) [[likely]] {
@@ -258,6 +278,9 @@ inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame*
         .has_second_int64 = pk.has_second_int64,
         .target1 = pk.target1,
         .descending1 = pk.desc1,
+        .has_third_int64 = pk.has_third_int64,
+        .target2 = pk.target2,
+        .descending2 = pk.desc2,
     };
     std::uint32_t lo = 0U;
     std::uint32_t hi = n;
@@ -386,6 +409,9 @@ inline bool BtreeWriterCore::TrySearchCachedIndexPageRaw(
         .descending0 = pk.desc0,
         .descending1 = pk.desc1,
         .allow_const_ints = pk.allow_const,
+        .has_third_int64 = pk.has_third_int64,
+        .target2 = pk.target2,
+        .descending2 = pk.desc2,
     };
     if (raw_page.is_leaf) {
       if (n >= 8U) [[likely]] {
@@ -478,6 +504,9 @@ inline bool BtreeWriterCore::TrySearchCachedIndexPageRaw(
         .has_second_int64 = pk.has_second_int64,
         .target1 = pk.target1,
         .descending1 = pk.desc1,
+        .has_third_int64 = pk.has_third_int64,
+        .target2 = pk.target2,
+        .descending2 = pk.desc2,
     };
     std::uint32_t lo = 0U;
     std::uint32_t hi = n;

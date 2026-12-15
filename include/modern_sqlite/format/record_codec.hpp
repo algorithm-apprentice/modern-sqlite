@@ -402,6 +402,8 @@ inline constexpr std::array<std::uint8_t, 256> kFastSerialTypeSizeFmt4 =
 inline constexpr std::array<std::uint8_t, 256> kFastSerialTypeSizeFmt1 =
     MakeFastSerialTypeSizeTable(false);
 
+inline constexpr std::uint64_t kFastLocalFieldFallback = std::numeric_limits<std::uint64_t>::max();
+
 class RecordColumnLayout final {
  public:
   RecordColumnLayout() = default;
@@ -469,6 +471,21 @@ class RecordColumnLayout final {
       return DecodeLocalEntry(local_payload.data(), entries[index], allow_format4_ints);
     }
     return TryReadLocalScalarSlow(local_payload, index, already_reset, allow_format4_ints);
+  }
+  // Zero-struct fast path returning packed (offset << 32) | serial_type or kFastLocalFieldFallback.
+  [[nodiscard]] std::uint64_t TryLookupLocalField(const std::byte* base, std::size_t len,
+                                                  std::size_t index, bool already_reset,
+                                                  bool allow_format4_ints = true) noexcept {
+    if (already_reset && ready_ && index < parsed_fields_ && len == payload_size_) [[likely]] {
+      const Entry e = (prepared_count_ <= kInlineFieldCapacity ? inline_fields_.data()
+                                                               : overflow_fields_.data())[index];
+      return (static_cast<std::uint64_t>(e.offset) << 32U) |
+             static_cast<std::uint64_t>(e.serial_type);
+    }
+    if (!already_reset) [[likely]] {
+      return TryResetAndLookupLocalField(base, len, index, allow_format4_ints);
+    }
+    return TryResumeLookupLocalField(base, len, index, allow_format4_ints);
   }
 
  private:
@@ -575,6 +592,98 @@ class RecordColumnLayout final {
     return DecodeLocalEntry(base, entries[index], allow_format4_ints);
   }
 
+  [[nodiscard]] std::uint64_t TryResetAndLookupLocalField(const std::byte* base, std::size_t len,
+                                                          std::size_t index,
+                                                          bool allow_format4_ints) noexcept {
+    if (len < 2U || len > std::numeric_limits<std::uint32_t>::max() || index >= prepared_count_)
+        [[unlikely]] {
+      Invalidate();
+      return kFastLocalFieldFallback;
+    }
+    const std::uint8_t hdr = std::to_integer<std::uint8_t>(base[0]);
+    if (hdr >= 0x80U || hdr < 2U || hdr > len) [[unlikely]] {
+      Invalidate();
+      return kFastLocalFieldFallback;
+    }
+    Entry* const entries =
+        prepared_count_ <= kInlineFieldCapacity ? inline_fields_.data() : overflow_fields_.data();
+    const auto& size_lut = allow_format4_ints ? kFastSerialTypeSizeFmt4 : kFastSerialTypeSizeFmt1;
+    const auto limit = static_cast<std::uint32_t>(prepared_count_);
+    const std::uint32_t end_pos =
+        (hdr - 1U) <= limit ? static_cast<std::uint32_t>(hdr) : (1U + limit);
+    std::uint32_t pos = 1U;
+    std::uint64_t offset = hdr;
+    while (pos < end_pos) {
+      const std::uint8_t st = std::to_integer<std::uint8_t>(base[pos]);
+      const std::uint8_t sz = size_lut[st];
+      if ((sz & 0x80U) != 0U) [[unlikely]] {
+        break;
+      }
+      entries[pos - 1U] = Entry{.serial_type = st, .offset = static_cast<std::uint32_t>(offset)};
+      offset += sz;
+      ++pos;
+    }
+    const std::uint32_t parsed = pos - 1U;
+    if (offset > len || (pos == hdr && offset != len) || (parsed <= index && pos < hdr))
+        [[unlikely]] {
+      Invalidate();
+      return kFastLocalFieldFallback;
+    }
+    payload_size_ = static_cast<std::uint32_t>(len);
+    header_size_ = hdr;
+    header_offset_ = pos;
+    data_offset_ = static_cast<std::uint32_t>(offset);
+    parsed_fields_ = parsed;
+    ready_ = true;
+    if (parsed <= index) [[unlikely]] {
+      return kFastLocalFieldFallback;
+    }
+    const Entry e = entries[index];
+    return (static_cast<std::uint64_t>(e.offset) << 32U) |
+           static_cast<std::uint64_t>(e.serial_type);
+  }
+
+  [[nodiscard]] std::uint64_t TryResumeLookupLocalField(const std::byte* base, std::size_t len,
+                                                        std::size_t index,
+                                                        bool allow_format4_ints) noexcept {
+    if (!ready_ || len != payload_size_ || index >= prepared_count_) [[unlikely]] {
+      return kFastLocalFieldFallback;
+    }
+    Entry* const entries =
+        prepared_count_ <= kInlineFieldCapacity ? inline_fields_.data() : overflow_fields_.data();
+    std::uint32_t pos = header_offset_;
+    std::uint32_t parsed = parsed_fields_;
+    std::uint64_t offset = data_offset_;
+    if (parsed <= index && pos < header_size_) {
+      const auto& size_lut = allow_format4_ints ? kFastSerialTypeSizeFmt4 : kFastSerialTypeSizeFmt1;
+      const auto limit = static_cast<std::uint32_t>(prepared_count_);
+      while (pos < header_size_ && parsed < limit) {
+        const std::uint8_t st = std::to_integer<std::uint8_t>(base[pos]);
+        const std::uint8_t sz = size_lut[st];
+        if ((sz & 0x80U) != 0U) [[unlikely]] {
+          break;
+        }
+        entries[parsed] = Entry{.serial_type = st, .offset = static_cast<std::uint32_t>(offset)};
+        offset += sz;
+        ++pos;
+        ++parsed;
+      }
+      if (offset > len || (pos == header_size_ && offset != len) ||
+          (parsed <= index && pos < header_size_)) [[unlikely]] {
+        return kFastLocalFieldFallback;
+      }
+      header_offset_ = pos;
+      data_offset_ = static_cast<std::uint32_t>(offset);
+      parsed_fields_ = parsed;
+    }
+    if (parsed <= index) [[unlikely]] {
+      return kFastLocalFieldFallback;
+    }
+    const Entry e = entries[index];
+    return (static_cast<std::uint64_t>(e.offset) << 32U) |
+           static_cast<std::uint64_t>(e.serial_type);
+  }
+
   std::array<Entry, kInlineFieldCapacity> inline_fields_{};
   std::vector<Entry> overflow_fields_;
   std::size_t prepared_count_ = 0;
@@ -600,6 +709,49 @@ class RecordColumnLayout final {
     return {};
   }
   return FastRecordScalar{.kind = FastRecordScalarKind::Missing};
+}
+
+[[nodiscard]] inline std::uint64_t TryLookupInlineRecordField(
+    const std::byte* base, std::size_t len, std::size_t index,
+    bool allow_format4_ints = true) noexcept {
+  if (len < 2U || len > std::numeric_limits<std::uint32_t>::max()) [[unlikely]] {
+    return kFastLocalFieldFallback;
+  }
+  const std::uint8_t hdr = std::to_integer<std::uint8_t>(base[0]);
+  if (hdr >= 0x80U || hdr < 2U || hdr > len || index >= static_cast<std::size_t>(hdr) - 1U)
+      [[unlikely]] {
+    return kFastLocalFieldFallback;
+  }
+  if (hdr == 3U) {
+    const std::uint8_t st0 = std::to_integer<std::uint8_t>(base[1]);
+    const std::uint8_t st1 = std::to_integer<std::uint8_t>(base[2]);
+    if (static_cast<std::uint8_t>(st0 - 1U) <= 5U && static_cast<std::uint8_t>(st1 - 1U) <= 5U) {
+      const std::size_t sz0 = RecordSmallSerialTypeByteSize(st0);
+      const std::size_t sz1 = RecordSmallSerialTypeByteSize(st1);
+      if (3U + sz0 + sz1 != len) {
+        return kFastLocalFieldFallback;
+      }
+      const std::uint32_t st = index == 0U ? st0 : st1;
+      const std::uint32_t off = index == 0U ? 3U : static_cast<std::uint32_t>(3U + sz0);
+      return (static_cast<std::uint64_t>(off) << 32U) | st;
+    }
+  }
+  const auto& size_lut = allow_format4_ints ? kFastSerialTypeSizeFmt4 : kFastSerialTypeSizeFmt1;
+  const std::size_t target_pos = 1U + index;
+  std::size_t offset = hdr;
+  std::uint32_t bad = 0U;
+  for (std::size_t pos = 1U; pos < target_pos; ++pos) {
+    const std::uint8_t sz = size_lut[std::to_integer<std::uint8_t>(base[pos])];
+    bad |= sz;
+    offset += sz;
+  }
+  const std::uint8_t st = std::to_integer<std::uint8_t>(base[target_pos]);
+  const std::uint8_t sz = size_lut[st];
+  if (((bad | sz) & 0x80U) != 0U || offset + sz > len ||
+      (target_pos + 1U == hdr && offset + sz != len)) [[unlikely]] {
+    return kFastLocalFieldFallback;
+  }
+  return (static_cast<std::uint64_t>(offset) << 32U) | st;
 }
 
 [[nodiscard]] inline FastRecordScalar TryReadInlineRecordField(

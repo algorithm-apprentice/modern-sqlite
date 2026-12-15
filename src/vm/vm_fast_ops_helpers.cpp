@@ -17,7 +17,10 @@
 namespace modern_sqlite {
 namespace {
 using vm_detail::CountSqliteUtf8Chars;
+using vm_detail::DispatchResult;
 using vm_detail::FastOp;
+using vm_detail::IsBuiltinCollationPtr;
+using vm_detail::IsPureValueInstruction;
 using vm_detail::kFastOpFlagCallColUseCache;
 using vm_detail::RuntimeCursor;
 using vm_detail::ValueByteSize;
@@ -1066,6 +1069,336 @@ Result<bool> Vm::Impl::ExecFastJumpWriteOp(const FastOp& op, bool& jumped_out) {
     }
   }
   return false;
+}
+
+bool Vm::Impl::FailFastStep(std::uint32_t orig_pc, Error&& error,
+                            std::uint64_t step_count) noexcept {
+  program_counter_ = orig_pc + 1U;
+  if (step_count != 0U) {
+    constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+    if (step_count >= kMaxU64 - executed_instruction_count_) {
+      executed_instruction_count_ = kMaxU64;
+    } else {
+      executed_instruction_count_ += step_count;
+    }
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VmInstructions, step_count);
+  }
+  return FailFast(std::move(error));
+}
+
+bool Vm::Impl::ExecFastOrigDispatch(const FastOp& op, std::uint64_t step_count) {
+  DispatchResult res = Dispatch(op.orig_pc, program_->instructions()[op.orig_pc]);
+  if (!res.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
+  }
+  return true;
+}
+
+bool Vm::Impl::ExecFastPatchedBinary(const FastOp& op, std::uint64_t step_count) {
+  BinaryInstruction patched =
+      InstructionGet<BinaryInstruction>(program_->instructions()[op.orig_pc]);
+  patched.left = RegisterId{op.a};
+  patched.right = RegisterId{op.b};
+  patched.output = RegisterId{op.c};
+  DispatchResult res = Execute(op.orig_pc, patched);
+  if (!res.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
+  }
+  return true;
+}
+
+bool Vm::Impl::ExecFastPatchedUnary(const FastOp& op, std::uint64_t step_count) {
+  UnaryInstruction patched = InstructionGet<UnaryInstruction>(program_->instructions()[op.orig_pc]);
+  patched.input = RegisterId{op.a};
+  patched.output = RegisterId{op.c};
+  DispatchResult res = Execute(op.orig_pc, patched);
+  if (!res.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
+  }
+  return true;
+}
+
+bool Vm::Impl::ExecFastPatchedCompare(const FastOp& op, std::uint64_t step_count) {
+  CompareInstruction patched =
+      InstructionGet<CompareInstruction>(program_->instructions()[op.orig_pc]);
+  patched.left = RegisterId{op.a};
+  patched.right = RegisterId{op.b};
+  patched.output = RegisterId{op.c};
+  DispatchResult res = Execute(op.orig_pc, patched);
+  if (!res.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
+  }
+  if (!IsBuiltinCollationPtr(resolved_collations_[patched.collation.value()])) {
+    fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    SyncExternalCursorInvalidation();
+  }
+  return true;
+}
+
+bool Vm::Impl::ExecFastPatchedCompareJump(const FastOp& op, std::uint64_t step_count,
+                                          bool jump_on_match, bool jump_on_null, bool& taken_out) {
+  taken_out = false;
+  CompareInstruction patched =
+      InstructionGet<CompareInstruction>(program_->instructions()[op.orig_pc]);
+  patched.left = RegisterId{op.a};
+  patched.right = RegisterId{op.b};
+  DispatchResult res = Execute(op.orig_pc, patched);
+  if (!res.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
+  }
+  if (!IsBuiltinCollationPtr(resolved_collations_[patched.collation.value()])) {
+    fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    SyncExternalCursorInvalidation();
+  }
+  const SqlValue& out_val = registers_[patched.output.value()];
+  if (out_val.type() == SqlValueType::Null) {
+    taken_out = jump_on_null;
+  } else {
+    taken_out = ((SqlValueAccess::Integer(out_val) != 0) == jump_on_match);
+  }
+  return true;
+}
+
+bool Vm::Impl::ExecFastPatchedCopyOrRealAffinity(const FastOp& op, std::uint64_t step_count) {
+  if (op.op == vm_detail::FastOpCode::Copy) {
+    const CopyInstruction patched{.input = RegisterId{op.a}, .output = RegisterId{op.c}};
+    DispatchResult res = Execute(op.orig_pc, patched);
+    if (!res.has_value()) {
+      return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
+    }
+    return true;
+  }
+  const RealAffinityInstruction patched{.input = RegisterId{op.a}, .output = RegisterId{op.c}};
+  DispatchResult res = Execute(op.orig_pc, patched);
+  if (!res.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
+  }
+  return true;
+}
+
+bool Vm::Impl::ExecFastReadFieldFallback(const FastOp& op, std::uint64_t step_count,
+                                         bool any_peek_used) {
+  DispatchResult res = Execute(
+      op.orig_pc, InstructionGet<ReadFieldInstruction>(program_->instructions()[op.orig_pc]));
+  if (!res.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
+  }
+  if (any_peek_used) {
+    fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+  }
+  SyncExternalCursorInvalidation();
+  if ((op.flags & vm_detail::kFastOpFlagReadFieldRealAffinity) != 0U) {
+    DispatchResult ra_res =
+        Execute(op.orig_pc + 1U,
+                RealAffinityInstruction{.input = RegisterId{op.c}, .output = RegisterId{op.c}});
+    if (!ra_res.has_value()) {
+      return FailFastStep(op.orig_pc + 1U, std::move(ra_res.error()), step_count);
+    }
+  }
+  return true;
+}
+
+bool Vm::Impl::ExecFastCopyRecordBytes(const FastOp& op, std::uint64_t step_count, SqlValue& dst,
+                                       const std::byte* data, std::size_t size_and_is_text) {
+  const bool is_text = (size_and_is_text & 1U) != 0U;
+  const std::size_t len = size_and_is_text >> 1U;
+  const ByteView bytes{data, len};
+  if (is_text) {
+    if (SqlValueAccess::TryCopySmallText(dst, AsStringView(bytes))) [[likely]] {
+      return true;
+    }
+  } else if (SqlValueAccess::TryCopySmallBlob(dst, bytes)) [[likely]] {
+    return true;
+  }
+  Status copied = is_text ? SqlValueAccess::CopyText(dst, Utf8View{AsStringView(bytes)})
+                          : SqlValueAccess::CopyBlob(dst, bytes);
+  if (!copied.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(copied.error()), step_count);
+  }
+  return true;
+}
+
+bool Vm::Impl::ExecFastInsertSorterSlow(const FastOp& op, std::uint64_t step_count,
+                                        RecordSorter& runtime, std::span<const SqlValue> values) {
+  Status inserted = runtime.Insert(values);
+  if (!inserted.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(inserted.error()), step_count);
+  }
+  return true;
+}
+
+Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool allow_format4_ints,
+                                                          std::uint64_t step_count) {
+  auto res = ExecFastWriteOp(op, allow_format4_ints);
+  if (!res.has_value()) {
+    (void)FailFastStep(op.orig_pc, std::move(res.error()), step_count);
+    return FastHandledOutcome::Failed;
+  }
+  return *res ? FastHandledOutcome::Handled : FastHandledOutcome::NeedFallback;
+}
+
+bool Vm::Impl::ExecFastWriteFallback(const FastOp& op, std::uint64_t step_count) {
+  program_counter_ = op.orig_pc + 1U;
+  DispatchResult fb = Dispatch(op.orig_pc, program_->instructions()[op.orig_pc]);
+  if (!fb.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(fb.error()), step_count);
+  }
+  fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+  SyncExternalCursorInvalidation();
+  return true;
+}
+
+Vm::Impl::FastJumpWriteOutcome Vm::Impl::ExecFastJumpWriteAndFallback(const FastOp& op,
+                                                                      std::uint64_t step_count) {
+  bool jumped = false;
+  auto res = ExecFastJumpWriteOp(op, jumped);
+  if (!res.has_value()) {
+    (void)FailFastStep(op.orig_pc, std::move(res.error()), step_count);
+    return FastJumpWriteOutcome::Failed;
+  }
+  if (*res) [[likely]] {
+    return jumped ? FastJumpWriteOutcome::Jumped : FastJumpWriteOutcome::Continued;
+  }
+  program_counter_ = op.orig_pc + 1U;
+  DispatchResult fb = Dispatch(op.orig_pc, program_->instructions()[op.orig_pc]);
+  if (!fb.has_value()) {
+    (void)FailFastStep(op.orig_pc, std::move(fb.error()), step_count);
+    return FastJumpWriteOutcome::Failed;
+  }
+  fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+  SyncExternalCursorInvalidation();
+  return FastJumpWriteOutcome::ReloadPc;
+}
+
+Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryOpenOrNullRow(const FastOp& op,
+                                                                std::uint64_t step_count) {
+  const bool is_null_row = op.op == vm_detail::FastOpCode::NullRow;
+  auto handled = is_null_row ? ExecFastNullRow(op) : ExecFastOpenRead(op);
+  if (!handled.has_value()) {
+    (void)FailFastStep(op.orig_pc, std::move(handled.error()), step_count);
+    return FastHandledOutcome::Failed;
+  }
+  return *handled ? FastHandledOutcome::Handled : FastHandledOutcome::NeedFallback;
+}
+
+bool Vm::Impl::ExecFastOpenOrNullRowFallback(const FastOp& op, std::uint64_t step_count) {
+  DispatchResult res = Dispatch(op.orig_pc, program_->instructions()[op.orig_pc]);
+  if (!res.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
+  }
+  fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+  SyncExternalCursorInvalidation();
+  return true;
+}
+
+bool Vm::Impl::ExecFastColdRelationOp(const FastOp& op, std::uint64_t step_count,
+                                      bool& jumped_out) {
+  jumped_out = false;
+  SqlValue* const regs = registers_.data();
+  switch (op.op) {
+    case vm_detail::FastOpCode::DeleteRelation: {
+      auto erased = Relation(RelationId{op.a}).EraseValues({regs + op.b, op.c});
+      if (!erased.has_value()) {
+        return FailFastStep(op.orig_pc, std::move(erased.error()), step_count);
+      }
+      if ((op.flags & vm_detail::kFastOpFlagRelPure) == 0U) {
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        SyncExternalCursorInvalidation();
+      }
+      return true;
+    }
+    case vm_detail::FastOpCode::PopRelation: {
+      auto popped = Relation(RelationId{op.a}).PopFirst(std::span<SqlValue>{regs + op.b, op.c});
+      if (!popped.has_value()) {
+        return FailFastStep(op.orig_pc, std::move(popped.error()), step_count);
+      }
+      jumped_out = !*popped;
+      return true;
+    }
+    case vm_detail::FastOpCode::SealRelation: {
+      InvalidateRelationBorrower(RelationId{op.a});
+      auto sealed = Relation(RelationId{op.a}).SealForLookup();
+      if (!sealed.has_value()) {
+        return FailFastStep(op.orig_pc, std::move(sealed.error()), step_count);
+      }
+      return true;
+    }
+    case vm_detail::FastOpCode::ResetRelation: {
+      InvalidateRelationBorrower(RelationId{op.a});
+      auto reset = Relation(RelationId{op.a}).Reset();
+      if (!reset.has_value()) {
+        return FailFastStep(op.orig_pc, std::move(reset.error()), step_count);
+      }
+      ClearRelationSubtypes(RelationId{op.a});
+      return true;
+    }
+    case vm_detail::FastOpCode::ContainsRelation: {
+      auto contained = Relation(RelationId{op.a}).ContainsValues({regs + op.b, op.c});
+      if (!contained.has_value()) {
+        return FailFastStep(op.orig_pc, std::move(contained.error()), step_count);
+      }
+      if ((op.flags & vm_detail::kFastOpFlagRelPure) == 0U) {
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        SyncExternalCursorInvalidation();
+      }
+      jumped_out = *contained;
+      return true;
+    }
+    case vm_detail::FastOpCode::CheckRelationMembership: {
+      DispatchResult res =
+          Execute(op.orig_pc, OpenRelationInstruction{.relation = RelationId{op.a}});
+      if (!res.has_value()) {
+        return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
+      }
+      fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+      SyncExternalCursorInvalidation();
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+bool Vm::Impl::ExecFastFallbackOrig(const FastOp& op, std::uint64_t step_count, bool any_peek_used,
+                                    bool& returned_step_out, VmStep& step_out) {
+  returned_step_out = false;
+  program_counter_ = op.orig_pc + 1U;
+  const Instruction& orig = program_->instructions()[op.orig_pc];
+  DispatchResult res = Dispatch(op.orig_pc, orig);
+  if (!res.has_value()) {
+    return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
+  }
+  const auto orig_kind = static_cast<InstructionKind>(orig.index());
+  if (!IsPureValueInstruction(orig_kind)) {
+    if (any_peek_used ||
+        (orig_kind != InstructionKind::ReadField && orig_kind != InstructionKind::ReadRowId)) {
+      fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    }
+    SyncExternalCursorInvalidation();
+  }
+  const auto flush_steps = [&]() noexcept {
+    if (step_count != 0U) {
+      constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+      if (step_count >= kMaxU64 - executed_instruction_count_) {
+        executed_instruction_count_ = kMaxU64;
+      } else {
+        executed_instruction_count_ += step_count;
+      }
+      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VmInstructions, step_count);
+    }
+  };
+  if (res->has_value()) {
+    flush_steps();
+    step_out = **res;
+    returned_step_out = true;
+    return true;
+  }
+  if (program_counter_ <= op.orig_pc && interrupt_flag_ != nullptr &&
+      interrupt_flag_->load(std::memory_order_relaxed)) [[unlikely]] {
+    flush_steps();
+    return FailFast(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
+  }
+  return true;
 }
 
 namespace vm_detail {

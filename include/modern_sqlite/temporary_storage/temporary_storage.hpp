@@ -291,6 +291,7 @@ class RecordSorter final {
   [[nodiscard]] std::size_t merge_level_count() const noexcept;
 
   [[nodiscard]] Status Insert(std::span<const SqlValue> values);
+  [[nodiscard]] bool TryInsertInMemoryFast(std::span<const SqlValue> values) noexcept;
   [[nodiscard]] Status Insert(ByteBuffer record);
   // Borrows input only until return; retained records own their bytes.
   [[nodiscard]] Status InsertEncoded(ByteView record);

@@ -737,10 +737,8 @@ struct SorterRowCache {
 
   void Invalidate() noexcept {
     row_bytes = {};
-    if (columns_ready) {
-      columns.Invalidate();
-      columns_ready = false;
-    }
+    columns.Invalidate();
+    columns_ready = false;
     has_row = false;
   }
 };
@@ -1547,6 +1545,53 @@ struct Vm::Impl {
                                                       bool allow_format4_ints);
   [[nodiscard]] Result<bool> ExecFastCallScalarCold(const vm_detail::FastOp& op,
                                                     BuiltinScalarKind bkind);
+  enum class FastHandledOutcome : std::uint8_t {
+    Handled,
+    NeedFallback,
+    Failed,
+  };
+
+  enum class FastJumpWriteOutcome : std::uint8_t {
+    Failed,
+    Continued,
+    Jumped,
+    ReloadPc,
+  };
+
+  [[nodiscard]] bool FailFastStep(std::uint32_t orig_pc, Error&& error,
+                                  std::uint64_t step_count) noexcept;
+  [[nodiscard]] bool ExecFastOrigDispatch(const vm_detail::FastOp& op, std::uint64_t step_count);
+  [[nodiscard]] bool ExecFastPatchedBinary(const vm_detail::FastOp& op, std::uint64_t step_count);
+  [[nodiscard]] bool ExecFastPatchedUnary(const vm_detail::FastOp& op, std::uint64_t step_count);
+  [[nodiscard]] bool ExecFastPatchedCompare(const vm_detail::FastOp& op, std::uint64_t step_count);
+  [[nodiscard]] bool ExecFastPatchedCompareJump(const vm_detail::FastOp& op,
+                                                std::uint64_t step_count, bool jump_on_match,
+                                                bool jump_on_null, bool& taken_out);
+  [[nodiscard]] bool ExecFastPatchedCopyOrRealAffinity(const vm_detail::FastOp& op,
+                                                       std::uint64_t step_count);
+  [[nodiscard]] bool ExecFastReadFieldFallback(const vm_detail::FastOp& op,
+                                               std::uint64_t step_count, bool any_peek_used);
+  [[nodiscard]] bool ExecFastCopyRecordBytes(const vm_detail::FastOp& op, std::uint64_t step_count,
+                                             SqlValue& dst, const std::byte* data,
+                                             std::size_t size_and_is_text);
+  [[nodiscard]] bool ExecFastInsertSorterSlow(const vm_detail::FastOp& op, std::uint64_t step_count,
+                                              RecordSorter& runtime,
+                                              std::span<const SqlValue> values);
+  [[nodiscard]] FastHandledOutcome ExecFastTryWriteOp(const vm_detail::FastOp& op,
+                                                      bool allow_format4_ints,
+                                                      std::uint64_t step_count);
+  [[nodiscard]] bool ExecFastWriteFallback(const vm_detail::FastOp& op, std::uint64_t step_count);
+  [[nodiscard]] FastJumpWriteOutcome ExecFastJumpWriteAndFallback(const vm_detail::FastOp& op,
+                                                                  std::uint64_t step_count);
+  [[nodiscard]] FastHandledOutcome ExecFastTryOpenOrNullRow(const vm_detail::FastOp& op,
+                                                            std::uint64_t step_count);
+  [[nodiscard]] bool ExecFastOpenOrNullRowFallback(const vm_detail::FastOp& op,
+                                                   std::uint64_t step_count);
+  [[nodiscard]] bool ExecFastColdRelationOp(const vm_detail::FastOp& op, std::uint64_t step_count,
+                                            bool& jumped_out);
+  [[nodiscard]] bool ExecFastFallbackOrig(const vm_detail::FastOp& op, std::uint64_t step_count,
+                                          bool any_peek_used, bool& returned_step_out,
+                                          VmStep& step_out);
   [[nodiscard]] Result<bool> ExecFastWriteOp(const vm_detail::FastOp& op, bool allow_format4_ints);
   [[nodiscard]] Result<bool> ExecFastJumpWriteOp(const vm_detail::FastOp& op, bool& jumped_out);
   [[nodiscard]] bool TryBuildFastOpsSafe() noexcept;

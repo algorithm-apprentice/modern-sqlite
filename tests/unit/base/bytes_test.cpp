@@ -126,6 +126,24 @@ TEST(ByteBuffer, DefaultConstructionIsEmpty) {
                std::length_error);
 }
 
+TEST(ByteBuffer, AllocateUninitializedHandlesEmptyOverwriteAndOverflow) {
+  const ByteBuffer empty = ByteBuffer::AllocateUninitialized(ByteCount{0});
+  EXPECT_TRUE(empty.empty());
+  EXPECT_EQ(0U, empty.size().value());
+  EXPECT_EQ(nullptr, empty.data());
+
+  ByteBuffer buffer = ByteBuffer::AllocateUninitialized(ByteCount{16});
+  ASSERT_EQ(16U, buffer.size().value());
+  ASSERT_EQ(16U, buffer.capacity().value());
+  const std::string_view payload = "0123456789abcdef";
+  std::memcpy(buffer.mutable_view().data(), payload.data(), payload.size());
+  EXPECT_EQ(payload, AsStringView(buffer.view()));
+
+  EXPECT_THROW(
+      (void)ByteBuffer::AllocateUninitialized(ByteCount{std::numeric_limits<std::size_t>::max()}),
+      std::length_error);
+}
+
 TEST(ByteBuffer, CopyAndCloneAreExplicitAndIndependent) {
   ByteBuffer buffer = ByteBuffer::CopyOf(AsBytes("abc"));
   const ByteBuffer clone = buffer.Clone();
