@@ -2384,7 +2384,10 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
       case FastOpCode::DeleteTable:
       case FastOpCode::InsertIndex:
       case FastOpCode::DeleteIndex: {
-        flush_active_batch();
+        if (op.op != FastOpCode::BuildTableRecord && op.op != FastOpCode::OpenWrite &&
+            op.op != FastOpCode::CheckInsertRowId) {
+          flush_active_batch();
+        }
         auto res = ExecFastWriteOp(op, allow_format4_ints);
         if (!res.has_value()) {
           return fail_step(op.orig_pc, std::move(res.error()));
@@ -2392,6 +2395,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         if (*res) [[likely]] {
           continue;
         }
+        flush_active_batch();
         program_counter_ = op.orig_pc + 1U;
         DispatchResult fb = Dispatch(op.orig_pc, orig_insns[op.orig_pc]);
         if (!fb.has_value()) {

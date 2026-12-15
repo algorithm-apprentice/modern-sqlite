@@ -1907,6 +1907,10 @@ WritableCursor::WritableCursor(BtreeDatabase& database, MutationPageOwner& owner
 
 Result<PageNumber> WritableCursor::ChildAt(const BtreePageView& page,
                                            std::size_t child_index) const {
+  PageNumber fast_child{};
+  if (page.TryReadInteriorChild(child_index, fast_child)) [[likely]] {
+    return fast_child;
+  }
   if (page.is_leaf() || child_index > page.cell_count()) {
     return std::unexpected(Corruption("writable cursor child slot is invalid"));
   }

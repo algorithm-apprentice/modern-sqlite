@@ -1382,20 +1382,44 @@ Status MutableBtreePage::Defragment(std::size_t maximum_fragments, BtreeWriteWor
   }
 
   const std::size_t original_start = source_page->cell_content_offset().value();
-  std::size_t content = geometry_.usable_size().value();
+  const std::size_t max_idx_local = geometry_.maximum_index_local_payload().value();
+  const bool is_leaf_idx = (type_ == BtreePageType::LeafIndex);
+  const std::byte* const src_base = source.data();
+  std::byte* const dst_base = bytes->data();
+  std::size_t content = usable_size;
   owner_->NoteMutation();
   for (std::size_t index = 0; index < cell_count_; ++index) {
-    auto offset = source_page->cell_offset(index);
-    auto cell = source_page->cell(index);
-    if (!offset.has_value()) {
-      return std::unexpected(std::move(offset.error()));
+    std::size_t cell_off = 0U;
+    std::size_t size = 0U;
+    bool fast_ok = false;
+    if (is_leaf_idx) [[likely]] {
+      std::uint16_t raw_off = 0U;
+      std::memcpy(&raw_off, src_base + cell_pointer_offset_ + (index * 2U), sizeof(raw_off));
+      cell_off = std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
+      if (cell_off >= original_start && cell_off <= usable_size - 4U) [[likely]] {
+        const auto b0 = std::to_integer<std::uint8_t>(src_base[cell_off]);
+        if (b0 < 0x80U && b0 <= max_idx_local) [[likely]] {
+          const std::size_t s = b0 < 3U ? 4U : (1U + static_cast<std::size_t>(b0));
+          if (s <= usable_size - cell_off) [[likely]] {
+            size = s;
+            fast_ok = true;
+          }
+        }
+      }
     }
-    if (!cell.has_value()) {
-      return std::unexpected(std::move(cell.error()));
+    if (!fast_ok) {
+      auto offset = source_page->cell_offset(index);
+      auto cell = source_page->cell(index);
+      if (!offset.has_value()) {
+        return std::unexpected(std::move(offset.error()));
+      }
+      if (!cell.has_value()) {
+        return std::unexpected(std::move(cell.error()));
+      }
+      cell_off = offset->value();
+      size = cell->encoded_size().value();
     }
-    const std::size_t size = cell->encoded_size().value();
-    if (size > content || content - size < original_start ||
-        offset->value() > geometry_.usable_size().value() - size) {
+    if (size > content || content - size < original_start || cell_off > usable_size - size) {
       return std::unexpected(Corruption("B-tree cell cannot be defragmented safely"));
     }
     content -= size;
@@ -1403,8 +1427,8 @@ Status MutableBtreePage::Defragment(std::size_t maximum_fragments, BtreeWriteWor
                         .offset = cell_pointer_offset_ + index * 2U,
                         .value = content,
                     });
-    std::memmove(bytes->data() + static_cast<std::ptrdiff_t>(content),
-                 source.data() + static_cast<std::ptrdiff_t>(offset->value()), size);
+    CopySmallCellBytes(dst_base + static_cast<std::ptrdiff_t>(content),
+                       src_base + static_cast<std::ptrdiff_t>(cell_off), size);
   }
   if (content < pointer_end || content - pointer_end != free_bytes_) {
     return std::unexpected(Corruption("B-tree free-space total changed during defragmentation"));
@@ -1964,6 +1988,12 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
       const std::byte* const target_ptr = target.data();
       const std::size_t target_sz = target.size();
       const std::byte* const copy_ptr = target_copy.data();
+      std::array<const std::byte*, kMaximumCellSources> resolved_bases{};
+      for (std::size_t slot = 0U; slot < kMaximumCellSources; ++slot) {
+        const ByteView src = mutable_cells->sources_[slot];
+        resolved_bases[slot] =
+            (src.data() == target_ptr && src.size() == target_sz) ? copy_ptr : src.data();
+      }
       CellLocator* const loc_base = mutable_cells->cells_.data() + first;
       for (std::size_t index = 0U; index < count; ++index) {
         CellLocator& loc = loc_base[index];
@@ -1974,9 +2004,7 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
           src_ptr = staged.data();
           cell_sz = staged.size();
         } else {
-          const ByteView src = mutable_cells->sources_[loc.source_slot];
-          const bool from_target = (src.data() == target_ptr && src.size() == target_sz);
-          const std::byte* const base = from_target ? copy_ptr : src.data();
+          const std::byte* const base = resolved_bases[loc.source_slot];
           std::uint16_t sz = loc.size;
           if (sz == 0U) {
             if (is_leaf_idx && loc.offset < usable_sz) [[likely]] {
@@ -1990,6 +2018,8 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
               }
             }
             if (sz == 0U) [[unlikely]] {
+              const ByteView src = mutable_cells->sources_[loc.source_slot];
+              const bool from_target = (src.data() == target_ptr && src.size() == target_sz);
               auto slow_sz = mutable_cells->ComputeAndCacheCellSizeFromBase(
                   first + index, from_target ? target_copy : src);
               if (!slow_sz.has_value()) {
@@ -2009,7 +2039,7 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
                             .offset = cell_pointer_offset_ + index * 2U,
                             .value = content,
                         });
-        std::memcpy(dst_data + static_cast<std::ptrdiff_t>(content), src_ptr, cell_sz);
+        CopySmallCellBytes(dst_data + static_cast<std::ptrdiff_t>(content), src_ptr, cell_sz);
       }
     } else {
       for (std::size_t index = 0U; index < count; ++index) {

@@ -29,9 +29,9 @@ constexpr std::uint32_t kMaximumPageNumber = 0xfffffffeU;
 }
 
 [[nodiscard]] bool IsValidPageReference(PageNumber page_number,
-                                        BtreePageGeometry geometry) noexcept {
+                                        std::uint32_t locking_page) noexcept {
   return page_number.value() != 0 && page_number.value() <= kMaximumPageNumber &&
-         page_number != geometry.locking_page();
+         page_number.value() != locking_page;
 }
 
 }  // namespace
@@ -40,13 +40,13 @@ namespace {
 
 struct IndexCellDecodeContext {
   ByteView page;
-  BtreePageGeometry geometry;
   std::size_t ptr_array = 0;
   std::size_t cell_count = 0;
   std::size_t cell_content_offset = 0;
   std::size_t max_offset = 0;
   std::size_t usable_size = 0;
   std::size_t max_local = 0;
+  std::uint32_t locking_page = 0;
   bool leaf = false;
   bool allow_const_ints = true;
 };
@@ -70,8 +70,7 @@ struct IndexCellDecodeContext {
         (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cell_ptr[1])) << 16U) |
         (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cell_ptr[2])) << 8U) |
         static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cell_ptr[3]));
-    if (raw_child == 0U || raw_child > kMaximumPageNumber ||
-        raw_child == ctx.geometry.locking_page().value()) {
+    if (raw_child == 0U || raw_child > kMaximumPageNumber || raw_child == ctx.locking_page) {
       return false;
     }
     cursor = 4U;
@@ -141,7 +140,7 @@ struct DecodedTwoInt64 {
   std::size_t cursor = 0U;
   if (!ctx.leaf) {
     const PageNumber child{Load32(ByteView{cell_ptr, avail}, 0U)};
-    if (!IsValidPageReference(child, ctx.geometry)) {
+    if (!IsValidPageReference(child, ctx.locking_page)) {
       return false;
     }
     cursor = 4U;
@@ -284,7 +283,7 @@ template <bool kLeaf, bool kDesc, bool kPositiveBias>
       .max_off = static_cast<std::uint32_t>(ctx.max_offset),
       .usable_size = static_cast<std::uint32_t>(ctx.usable_size),
       .max_local = static_cast<std::uint32_t>(ctx.max_local),
-      .locking_page = ctx.geometry.locking_page().value(),
+      .locking_page = ctx.locking_page,
   };
   const auto n = static_cast<std::uint32_t>(ctx.cell_count);
 
@@ -474,7 +473,7 @@ template <bool kLeaf, bool kDesc0, bool kDesc1, bool kHasGuess = false>
   const auto usable_size = static_cast<std::uint32_t>(ctx.usable_size);
   const auto max_local = static_cast<std::uint32_t>(ctx.max_local);
   const std::uint32_t fast_max_off = usable_size >= 24U ? (usable_size - 24U) : 0U;
-  const std::uint32_t locking_page = ctx.geometry.locking_page().value();
+  const std::uint32_t locking_page = ctx.locking_page;
   const std::uint32_t valid_st_mask = ctx.allow_const_ints ? 0x37EU : 0x07EU;
   const IndexCellFastParams fp{
       .page_data = page_data,
@@ -648,24 +647,29 @@ template <bool kLeaf, bool kDesc0, bool kDesc1, bool kHasGuess = false>
 
 }  // namespace
 
-bool BtreePageView::TrySearchIndexTwoInt64WithGuess(IndexTwoInt64ProbeOptions options,
-                                                    std::uint32_t guess,
-                                                    BtreePageSearchResult& result) const noexcept {
-  if (type_ != BtreePageType::LeafIndex || cell_count_ == 0U || guess >= cell_count_) {
-    return TrySearchIndexTwoInt64Range(options, 0U, static_cast<std::uint32_t>(cell_count_),
-                                       result);
+bool BtreePageView::TrySearchRawIndexTwoInt64WithGuess(const RawIndexPageView& page,
+                                                       IndexTwoInt64ProbeOptions options,
+                                                       std::uint32_t guess,
+                                                       BtreePageSearchResult& result) noexcept {
+  if (!page.is_leaf || page.cell_count == 0U || page.usable_size < 480U ||
+      page.page.size() < page.usable_size || page.cell_pointer_array_offset > page.usable_size ||
+      page.cell_count > (page.usable_size - page.cell_pointer_array_offset) / 2U) {
+    return false;
+  }
+  if (guess >= page.cell_count) {
+    return TrySearchRawIndexTwoInt64Range(page, options, 0U,
+                                          static_cast<std::uint32_t>(page.cell_count), result);
   }
   if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) {
-    const std::size_t usable_size = geometry_.usable_size().value();
     const IndexCellDecodeContext ctx{
-        .page = page_,
-        .geometry = geometry_,
-        .ptr_array = cell_pointer_array_offset_,
-        .cell_count = cell_count_,
-        .cell_content_offset = cell_content_offset_,
-        .max_offset = usable_size - 4U,
-        .usable_size = usable_size,
-        .max_local = geometry_.maximum_index_local_payload().value(),
+        .page = page.page,
+        .ptr_array = page.cell_pointer_array_offset,
+        .cell_count = page.cell_count,
+        .cell_content_offset = page.cell_content_offset,
+        .max_offset = page.usable_size - 4U,
+        .usable_size = page.usable_size,
+        .max_local = page.max_local,
+        .locking_page = page.locking_page,
         .leaf = true,
         .allow_const_ints = options.allow_const_ints,
     };
@@ -674,7 +678,7 @@ bool BtreePageView::TrySearchIndexTwoInt64WithGuess(IndexTwoInt64ProbeOptions op
         .target1 = options.target1,
         .prefix_bias = options.prefix_bias,
     };
-    const IndexSearchRange range{.lo = 0U, .hi = static_cast<std::uint32_t>(cell_count_)};
+    const IndexSearchRange range{.lo = 0U, .hi = static_cast<std::uint32_t>(page.cell_count)};
     if (!options.descending0 && !options.descending1) {
       return TrySearchIndexTwoInt64Fast<true, false, false, true>(ctx, target, range, result,
                                                                   guess);
@@ -687,9 +691,30 @@ bool BtreePageView::TrySearchIndexTwoInt64WithGuess(IndexTwoInt64ProbeOptions op
     }
     return TrySearchIndexTwoInt64Fast<true, true, true, true>(ctx, target, range, result, guess);
   } else {
+    return TrySearchRawIndexTwoInt64Range(page, options, 0U,
+                                          static_cast<std::uint32_t>(page.cell_count), result);
+  }
+}
+
+bool BtreePageView::TrySearchIndexTwoInt64WithGuess(IndexTwoInt64ProbeOptions options,
+                                                    std::uint32_t guess,
+                                                    BtreePageSearchResult& result) const noexcept {
+  if (type_ != BtreePageType::LeafIndex || cell_count_ == 0U || guess >= cell_count_) {
     return TrySearchIndexTwoInt64Range(options, 0U, static_cast<std::uint32_t>(cell_count_),
                                        result);
   }
+  return TrySearchRawIndexTwoInt64WithGuess(
+      RawIndexPageView{
+          .page = page_,
+          .cell_pointer_array_offset = cell_pointer_array_offset_,
+          .cell_count = cell_count_,
+          .cell_content_offset = cell_content_offset_,
+          .usable_size = geometry_.usable_size().value(),
+          .max_local = geometry_.maximum_index_local_payload().value(),
+          .locking_page = geometry_.locking_page().value(),
+          .is_leaf = true,
+      },
+      options, guess, result);
 }
 
 bool BtreePageView::TryBuildIndexInt64LeafBounds(bool allow_const_ints, bool descending,
@@ -700,13 +725,13 @@ bool BtreePageView::TryBuildIndexInt64LeafBounds(bool allow_const_ints, bool des
   const std::size_t usable_size = geometry_.usable_size().value();
   const IndexCellDecodeContext ctx{
       .page = page_,
-      .geometry = geometry_,
       .ptr_array = cell_pointer_array_offset_,
       .cell_count = cell_count_,
       .cell_content_offset = cell_content_offset_,
       .max_offset = usable_size - 4U,
       .usable_size = usable_size,
       .max_local = geometry_.maximum_index_local_payload().value(),
+      .locking_page = geometry_.locking_page().value(),
       .leaf = true,
       .allow_const_ints = allow_const_ints,
   };
@@ -717,7 +742,7 @@ bool BtreePageView::TryBuildIndexInt64LeafBounds(bool allow_const_ints, bool des
       .max_off = static_cast<std::uint32_t>(ctx.max_offset),
       .usable_size = static_cast<std::uint32_t>(ctx.usable_size),
       .max_local = static_cast<std::uint32_t>(ctx.max_local),
-      .locking_page = ctx.geometry.locking_page().value(),
+      .locking_page = ctx.locking_page,
   };
   std::int64_t k_first = 0;
   std::int64_t k_last = 0;
@@ -738,30 +763,32 @@ bool BtreePageView::TrySearchIndexTwoInt64(IndexTwoInt64ProbeOptions options,
   return TrySearchIndexTwoInt64Range(options, 0U, static_cast<std::uint32_t>(cell_count_), result);
 }
 
-bool BtreePageView::TrySearchIndexTwoInt64Range(IndexTwoInt64ProbeOptions options, std::uint32_t lo,
-                                                std::uint32_t hi,
-                                                BtreePageSearchResult& result) const noexcept {
-  if (is_table()) {
+bool BtreePageView::TrySearchRawIndexTwoInt64Range(const RawIndexPageView& page,
+                                                   IndexTwoInt64ProbeOptions options,
+                                                   std::uint32_t lo, std::uint32_t hi,
+                                                   BtreePageSearchResult& result) noexcept {
+  if (page.usable_size < 480U || page.page.size() < page.usable_size ||
+      page.cell_pointer_array_offset > page.usable_size ||
+      page.cell_count > (page.usable_size - page.cell_pointer_array_offset) / 2U) {
     return false;
   }
-  if (cell_count_ == 0U) {
+  if (page.cell_count == 0U) {
     result = BtreePageSearchResult{.cell_index = 0U, .insertion_index = 0U, .comparison = -1};
     return true;
   }
-  if (lo > hi || hi > cell_count_) {
+  if (lo > hi || hi > page.cell_count) {
     return false;
   }
-  const std::size_t usable_size = geometry_.usable_size().value();
-  const bool leaf = type_ == BtreePageType::LeafIndex;
+  const bool leaf = page.is_leaf;
   const IndexCellDecodeContext ctx{
-      .page = page_,
-      .geometry = geometry_,
-      .ptr_array = cell_pointer_array_offset_,
-      .cell_count = cell_count_,
-      .cell_content_offset = cell_content_offset_,
-      .max_offset = usable_size - (leaf ? 4U : 5U),
-      .usable_size = usable_size,
-      .max_local = geometry_.maximum_index_local_payload().value(),
+      .page = page.page,
+      .ptr_array = page.cell_pointer_array_offset,
+      .cell_count = page.cell_count,
+      .cell_content_offset = page.cell_content_offset,
+      .max_offset = page.usable_size - (leaf ? 4U : 5U),
+      .usable_size = page.usable_size,
+      .max_local = page.max_local,
+      .locking_page = page.locking_page,
       .leaf = leaf,
       .allow_const_ints = options.allow_const_ints,
   };
@@ -797,8 +824,8 @@ bool BtreePageView::TrySearchIndexTwoInt64Range(IndexTwoInt64ProbeOptions option
   } else {
     std::size_t lower = lo;
     std::size_t upper = hi;
-    std::size_t index = lo < cell_count_ ? lo : (cell_count_ - 1U);
-    int comparison = lo < cell_count_ ? 1 : -1;
+    std::size_t index = lo < page.cell_count ? lo : (page.cell_count - 1U);
+    int comparison = lo < page.cell_count ? 1 : -1;
     std::uint64_t probes = 0U;
     while (lower < upper) {
       index = lower + (upper - lower - 1U) / 2U;
@@ -844,6 +871,26 @@ bool BtreePageView::TrySearchIndexTwoInt64Range(IndexTwoInt64ProbeOptions option
   }
 }
 
+bool BtreePageView::TrySearchIndexTwoInt64Range(IndexTwoInt64ProbeOptions options, std::uint32_t lo,
+                                                std::uint32_t hi,
+                                                BtreePageSearchResult& result) const noexcept {
+  if (is_table()) {
+    return false;
+  }
+  return TrySearchRawIndexTwoInt64Range(
+      RawIndexPageView{
+          .page = page_,
+          .cell_pointer_array_offset = cell_pointer_array_offset_,
+          .cell_count = cell_count_,
+          .cell_content_offset = cell_content_offset_,
+          .usable_size = geometry_.usable_size().value(),
+          .max_local = geometry_.maximum_index_local_payload().value(),
+          .locking_page = geometry_.locking_page().value(),
+          .is_leaf = (type_ == BtreePageType::LeafIndex),
+      },
+      options, lo, hi, result);
+}
+
 namespace {
 
 struct IndexTextPageParams {
@@ -854,7 +901,7 @@ struct IndexTextPageParams {
   std::size_t max_offset = 0;
   std::size_t usable_size = 0;
   std::size_t max_local = 0;
-  BtreePageGeometry geometry;
+  std::uint32_t locking_page = 0;
   std::uint64_t target_w0 = 0;
   std::uint64_t target_w1 = 0;
 };
@@ -878,7 +925,7 @@ template <bool kLeaf>
     std::memcpy(&raw_child, cell, sizeof(raw_child));
     const PageNumber child{std::endian::native == std::endian::little ? std::byteswap(raw_child)
                                                                       : raw_child};
-    if (!IsValidPageReference(child, p.geometry)) [[unlikely]] {
+    if (!IsValidPageReference(child, p.locking_page)) [[unlikely]] {
       return false;
     }
   }
@@ -1066,7 +1113,9 @@ template <bool kLeaf, bool kDesc0, bool kShortTarget>
   const std::size_t max_off = p.max_offset;
   const std::size_t usable_size = p.usable_size;
   const std::size_t max_local = p.max_local;
-  const std::uint32_t locking_page = p.geometry.locking_page().value();
+  const std::uint32_t locking_page = p.locking_page;
+  const std::size_t fast_text_max_off =
+      usable_size >= (kPrefix + 8U) ? (usable_size - kPrefix - 8U) : 0U;
   const std::size_t target_size = options.target.size();
   const std::uint64_t target_w0 = p.target_w0;
   const bool has_second = options.has_second_int64;
@@ -1107,8 +1156,7 @@ template <bool kLeaf, bool kDesc0, bool kShortTarget>
       if (hdr >= 2U && hdr < 0x80U && hdr <= payload_size && s0 >= 13U && s0 < 0x80U &&
           (s0 & 1U) != 0U) [[likely]] {
         const std::size_t text_len = (s0 - 13U) >> 1U;
-        if (text_len <= payload_size - hdr && offset + kPrefix + hdr + 8U <= usable_size)
-            [[likely]] {
+        if (text_len <= payload_size - hdr && offset + hdr <= fast_text_max_off) [[likely]] {
           std::uint64_t wa0 = 0U;
           std::memcpy(&wa0, rec + hdr, 8U);
           if constexpr (std::endian::native == std::endian::little) {
@@ -1223,24 +1271,27 @@ bool BtreePageView::TrySearchIndexTextBinary(IndexTextProbeOptions options,
                                        result);
 }
 
-bool BtreePageView::TrySearchIndexTextBinaryRange(IndexTextProbeOptions options, std::uint32_t lo,
-                                                  std::uint32_t hi,
-                                                  BtreePageSearchResult& result) const noexcept {
-  if (is_table()) {
+bool BtreePageView::TrySearchRawIndexTextBinaryRange(const RawIndexPageView& page,
+                                                     IndexTextProbeOptions options,
+                                                     std::uint32_t lo, std::uint32_t hi,
+                                                     BtreePageSearchResult& result) noexcept {
+  if (page.usable_size < 480U || page.page.size() < page.usable_size ||
+      page.cell_pointer_array_offset > page.usable_size ||
+      page.cell_count > (page.usable_size - page.cell_pointer_array_offset) / 2U) {
     return false;
   }
-  if (cell_count_ == 0U) {
+  if (page.cell_count == 0U) {
     result = BtreePageSearchResult{.cell_index = 0U, .insertion_index = 0U, .comparison = -1};
     return true;
   }
-  if (lo > hi || hi > cell_count_) {
+  if (lo > hi || hi > page.cell_count) {
     return false;
   }
-  const std::size_t usable_size = geometry_.usable_size().value();
-  const bool leaf = type_ == BtreePageType::LeafIndex;
-  const std::size_t max_local = geometry_.maximum_index_local_payload().value();
-  const std::byte* const base_page = page_.data();
-  const std::byte* const ptr_array = base_page + cell_pointer_array_offset_;
+  const std::size_t usable_size = page.usable_size;
+  const bool leaf = page.is_leaf;
+  const std::size_t max_local = page.max_local;
+  const std::byte* const base_page = page.page.data();
+  const std::byte* const ptr_array = base_page + page.cell_pointer_array_offset;
   const std::string_view target = options.target;
   const std::size_t target_size = target.size();
   std::uint64_t target_w0 = 0U;
@@ -1275,12 +1326,12 @@ bool BtreePageView::TrySearchIndexTextBinaryRange(IndexTextProbeOptions options,
   const IndexTextPageParams params{
       .base_page = base_page,
       .ptr_array = ptr_array,
-      .cell_count = cell_count_,
-      .cell_content_offset = cell_content_offset_,
+      .cell_count = page.cell_count,
+      .cell_content_offset = page.cell_content_offset,
       .max_offset = usable_size - (leaf ? 4U : 5U),
       .usable_size = usable_size,
       .max_local = max_local,
-      .geometry = geometry_,
+      .locking_page = page.locking_page,
       .target_w0 = target_w0,
       .target_w1 = target_w1,
   };
@@ -1311,8 +1362,8 @@ bool BtreePageView::TrySearchIndexTextBinaryRange(IndexTextProbeOptions options,
   } else {
     std::size_t lower = lo;
     std::size_t upper = hi;
-    std::size_t index = lo < cell_count_ ? lo : (cell_count_ - 1U);
-    int comparison = lo < cell_count_ ? 1 : -1;
+    std::size_t index = lo < page.cell_count ? lo : (page.cell_count - 1U);
+    int comparison = lo < page.cell_count ? 1 : -1;
     std::uint64_t probes = 0U;
     while (lower < upper) {
       index = lower + ((upper - lower - 1U) >> 1U);
@@ -1350,6 +1401,26 @@ bool BtreePageView::TrySearchIndexTextBinaryRange(IndexTextProbeOptions options,
   }
 }
 
+bool BtreePageView::TrySearchIndexTextBinaryRange(IndexTextProbeOptions options, std::uint32_t lo,
+                                                  std::uint32_t hi,
+                                                  BtreePageSearchResult& result) const noexcept {
+  if (is_table()) {
+    return false;
+  }
+  return TrySearchRawIndexTextBinaryRange(
+      RawIndexPageView{
+          .page = page_,
+          .cell_pointer_array_offset = cell_pointer_array_offset_,
+          .cell_count = cell_count_,
+          .cell_content_offset = cell_content_offset_,
+          .usable_size = geometry_.usable_size().value(),
+          .max_local = geometry_.maximum_index_local_payload().value(),
+          .locking_page = geometry_.locking_page().value(),
+          .is_leaf = (type_ == BtreePageType::LeafIndex),
+      },
+      options, lo, hi, result);
+}
+
 bool BtreePageView::TryBuildIndexTextPivots(bool allow_const_ints, bool descending,
                                             IndexTextPivotBuildResult& out) const noexcept {
   if (is_table() || cell_count_ < 16U) {
@@ -1378,7 +1449,7 @@ bool BtreePageView::TryBuildIndexTextPivots(bool allow_const_ints, bool descendi
       std::memcpy(&raw_child, cell, sizeof(raw_child));
       const PageNumber child{std::endian::native == std::endian::little ? std::byteswap(raw_child)
                                                                         : raw_child};
-      if (!IsValidPageReference(child, geometry_)) {
+      if (!IsValidPageReference(child, geometry_.locking_page().value())) {
         return false;
       }
     }
@@ -1512,13 +1583,13 @@ bool BtreePageView::TrySearchIndexInt64(IndexInt64ProbeOptions options,
   const bool leaf = type_ == BtreePageType::LeafIndex;
   const IndexCellDecodeContext ctx{
       .page = page_,
-      .geometry = geometry_,
       .ptr_array = cell_pointer_array_offset_,
       .cell_count = cell_count_,
       .cell_content_offset = cell_content_offset_,
       .max_offset = usable_size - (leaf ? 4U : 5U),
       .usable_size = usable_size,
       .max_local = geometry_.maximum_index_local_payload().value(),
+      .locking_page = geometry_.locking_page().value(),
       .leaf = leaf,
       .allow_const_ints = options.allow_const_ints,
   };
@@ -1586,13 +1657,13 @@ bool BtreePageView::TrySearchIndexInt64Range(IndexInt64ProbeOptions options, std
   const bool leaf = type_ == BtreePageType::LeafIndex;
   const IndexCellDecodeContext ctx{
       .page = page_,
-      .geometry = geometry_,
       .ptr_array = cell_pointer_array_offset_,
       .cell_count = cell_count_,
       .cell_content_offset = cell_content_offset_,
       .max_offset = usable_size - (leaf ? 4U : 5U),
       .usable_size = usable_size,
       .max_local = geometry_.maximum_index_local_payload().value(),
+      .locking_page = geometry_.locking_page().value(),
       .leaf = leaf,
       .allow_const_ints = options.allow_const_ints,
   };
@@ -1613,13 +1684,13 @@ bool BtreePageView::TryBuildIndexInt64Pivots(
   const bool leaf = type_ == BtreePageType::LeafIndex;
   const IndexCellDecodeContext ctx{
       .page = page_,
-      .geometry = geometry_,
       .ptr_array = cell_pointer_array_offset_,
       .cell_count = cell_count_,
       .cell_content_offset = cell_content_offset_,
       .max_offset = usable_size - (leaf ? 4U : 5U),
       .usable_size = usable_size,
       .max_local = geometry_.maximum_index_local_payload().value(),
+      .locking_page = geometry_.locking_page().value(),
       .leaf = leaf,
       .allow_const_ints = allow_const_ints,
   };
@@ -1630,7 +1701,7 @@ bool BtreePageView::TryBuildIndexInt64Pivots(
       .max_off = static_cast<std::uint32_t>(ctx.max_offset),
       .usable_size = static_cast<std::uint32_t>(ctx.usable_size),
       .max_local = static_cast<std::uint32_t>(ctx.max_local),
-      .locking_page = ctx.geometry.locking_page().value(),
+      .locking_page = ctx.locking_page,
   };
   const auto n = static_cast<std::uint32_t>(cell_count_);
 
@@ -1665,13 +1736,13 @@ bool BtreePageView::TryCompareIndexCellInt64(std::size_t index, IndexInt64ProbeO
   const bool leaf = type_ == BtreePageType::LeafIndex;
   const IndexCellDecodeContext ctx{
       .page = page_,
-      .geometry = geometry_,
       .ptr_array = cell_pointer_array_offset_,
       .cell_count = cell_count_,
       .cell_content_offset = cell_content_offset_,
       .max_offset = usable_size - (leaf ? 4U : 5U),
       .usable_size = usable_size,
       .max_local = geometry_.maximum_index_local_payload().value(),
+      .locking_page = geometry_.locking_page().value(),
       .leaf = leaf,
       .allow_const_ints = options.allow_const_ints,
   };

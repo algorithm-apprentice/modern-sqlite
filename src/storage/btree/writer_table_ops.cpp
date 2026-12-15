@@ -205,13 +205,15 @@ bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page
   const std::size_t new_offset = alloc.alloc_offset;
   std::byte* const dst = writable.data();
   std::size_t pos = new_offset;
-  std::memcpy(dst + pos, payload_vbuf.data(), payload_vlen);
-  pos += payload_vlen;
-  std::memcpy(dst + pos, rowid_vbuf.data(), rowid_vlen);
-  pos += rowid_vlen;
-  if (!payload.empty()) {
-    std::memcpy(dst + pos, payload.data(), payload.size());
+  if (payload_vlen == 1U) [[likely]] {
+    dst[pos++] = payload_vbuf[0];
+  } else {
+    CopySmallCellBytes(dst + pos, payload_vbuf.data(), payload_vlen);
+    pos += payload_vlen;
   }
+  CopySmallCellBytes(dst + pos, rowid_vbuf.data(), rowid_vlen);
+  pos += rowid_vlen;
+  CopySmallCellBytes(dst + pos, payload.data(), payload.size());
   if (unpadded < cell_size) {
     std::memset(dst + new_offset + unpadded, 0, cell_size - unpadded);
   }
@@ -246,8 +248,47 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
 
   if (hint.has_value() && hint->leaf_page.value() != 0U && hint->leaf_page.value() <= page_count &&
       hint->leaf_page != geom.locking_page()) {
-    if (const PageFrame* const peek = pager_->TryPeekCachedFrame(hint->leaf_page);
+    const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
+    if (const PageFrame* const peek = fast_cache != nullptr
+                                          ? fast_cache->TryPeekCachedFrameFast(hint->leaf_page)
+                                          : pager_->TryPeekCachedFrame(hint->leaf_page);
         peek != nullptr) {
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+      const ByteView raw_bytes = peek->bytes();
+      const std::uint64_t hkey = BtreePageView::HeaderHintKey(hint->leaf_page, geom);
+      const PageFrame::HeaderHint& hh = peek->header_hint();
+      if (hh.key == hkey && peek->page_number() == hint->leaf_page &&
+          raw_bytes.size() == geom.page_size().value()) [[likely]] {
+        const auto ptype = static_cast<BtreePageType>(static_cast<std::uint8_t>(hh.word0 & 0xFFU));
+        const auto n_cells = static_cast<std::size_t>((hh.word0 >> 32U) & 0xFFFFU);
+        const auto raw_content = static_cast<std::size_t>((hh.word0 >> 48U) & 0xFFFFU);
+        const std::size_t content_off = raw_content == 0U ? 65536U : raw_content;
+        const auto ptr_off = static_cast<std::size_t>((hh.word1 >> 33U) & 0xFFFFU);
+        std::int64_t existing_rowid = 0;
+        if (ptype == BtreePageType::LeafTable && hint->cell_index < n_cells &&
+            BtreePageView::TryDecodeRawTableLeafLocalCell(
+                raw_bytes, ptr_off, content_off, geom.usable_size().value(), hint->cell_index,
+                existing_local, existing_rowid) &&
+            existing_rowid == rowid && existing_local.size() == payload.size()) [[likely]] {
+          const auto found_offset =
+              static_cast<std::size_t>(existing_local.data() - raw_bytes.data());
+          const MutableByteView fast_writable = pager_->TryBorrowUnpinnedWritableBytes(
+              hint->leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot);
+          if (fast_writable.empty() || found_offset > fast_writable.size() ||
+              payload.size() > fast_writable.size() - found_offset) {
+            return false;
+          }
+          if (payload.size() <= 16U) {
+            CopySmallCellBytes(fast_writable.data() + static_cast<std::ptrdiff_t>(found_offset),
+                               payload.data(), payload.size());
+          } else {
+            std::memmove(fast_writable.data() + static_cast<std::ptrdiff_t>(found_offset),
+                         payload.data(), payload.size());
+          }
+          return true;
+        }
+      }
+#endif
       std::optional<BtreePageView> view;
       if (!TryParseCachedPage(*peek, hint->leaf_page, geom, view)) {
         auto parsed = ParseCachedPage(*peek, hint->leaf_page, geom);
@@ -258,7 +299,7 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
       std::int64_t existing_rowid = 0;
       if (view.has_value() && view->is_table() && view->is_leaf() &&
           hint->cell_index < view->cell_count() &&
-          view->TryDecodeLeafLocalCell(hint->cell_index, existing_local, &existing_rowid) &&
+          view->TryDecodeTableLeafLocalCellFast(hint->cell_index, existing_local, existing_rowid) &&
           existing_rowid == rowid) {
         leaf_page = hint->leaf_page;
         cell_index = hint->cell_index;
@@ -768,8 +809,8 @@ bool BtreeWriterCore::TryContainsTableRowIdFast(PageNumber root_page, std::int64
                   static_cast<std::uint64_t>(rowid) - static_cast<std::uint64_t>(hint.pivots[0]));
               ByteView local_payload{};
               std::int64_t ekey = 0;
-              if (lview->TryDecodeLeafLocalCell(exact, local_payload, &ekey) && ekey == rowid)
-                  [[likely]] {
+              if (lview->TryDecodeTableLeafLocalCellFast(exact, local_payload, ekey) &&
+                  ekey == rowid) [[likely]] {
                 found_out = true;
                 if (hint_out != nullptr) {
                   const auto payload_off =
