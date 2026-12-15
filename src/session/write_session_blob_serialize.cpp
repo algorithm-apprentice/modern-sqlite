@@ -312,6 +312,7 @@ Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image
     [[maybe_unused]] const Status cleared_vtabs =
         state_->registrations.ClearConnectedVirtualTables();
     state_->catalog.reset();
+    state_->ClearRecycledPools();
     state_->catalog_initialized = false;
     state_->coordinator.SetInterruptFlag(nullptr);
     state_->coordinator = std::move(*new_coord);

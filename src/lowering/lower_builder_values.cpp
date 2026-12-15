@@ -559,12 +559,12 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
   return {};
 }
 
-LoweringResult<Label> PlanLowerer::CreateLabel() {
+LoweringResult<Label> PlanLowerer::CreateLabelSlow() {
   return ConvertProgramResult(AssumeValue(builder_).CreateLabel(),
                               "unable to create a bytecode label");
 }
 
-LoweringResult<void> PlanLowerer::BindLabel(Label label) {
+LoweringResult<void> PlanLowerer::BindLabelSlow(Label label) {
   auto bound = ConvertProgramResult(AssumeValue(builder_).BindLabel(label),
                                     "unable to bind a bytecode label");
   if (!bound.has_value()) {

@@ -401,6 +401,7 @@ class Pager final {
   }
   [[nodiscard]] bool uses_vfs(const Vfs& vfs) const noexcept { return vfs_ == &vfs; }
   [[nodiscard]] std::uint32_t page_count() const noexcept { return current_page_count_; }
+  [[nodiscard]] std::uint64_t id() const noexcept { return id_; }
   [[nodiscard]] std::uint64_t data_version() const noexcept { return data_version_; }
   [[nodiscard]] std::uint64_t write_transaction_generation() const noexcept {
     return write_transaction_generation_;
@@ -612,6 +613,7 @@ class Pager final {
   std::uint32_t transaction_start_page_count_ = 0;
   // Native write-attempt extent estimate; a failed write may overestimate.
   std::uint32_t database_file_page_count_ = 0;
+  std::uint64_t id_ = 0;
   std::uint64_t data_version_ = 0;
   std::uint64_t write_transaction_generation_ = 0;
   PagerState state_ = PagerState::Open;

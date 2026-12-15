@@ -120,6 +120,106 @@ class FixedSmallArray final {
   [[nodiscard]] const T* begin() const noexcept { return data_; }
   [[nodiscard]] const T* end() const noexcept { return data_ + size_; }
 
+  void ResetDefault(std::size_t count) {
+    if (heap_.empty()) {
+      DestroyInline();
+    } else {
+      heap_.clear();
+      data_ = InlineData();
+      size_ = 0U;
+    }
+    if (count > InlineCap) {
+      heap_.resize(count);
+      data_ = heap_.data();
+      size_ = count;
+    } else {
+      data_ = InlineData();
+      try {
+        while (size_ < count) {
+          std::construct_at(data_ + size_);
+          ++size_;
+        }
+      } catch (...) {
+        DestroyInline();
+        throw;
+      }
+    }
+  }
+
+  void ResetValue(std::size_t count, const T& value) {
+    if (count <= InlineCap && heap_.empty()) {
+      if (count <= size_) {
+        std::fill_n(data_, count, value);
+        while (size_ > count) {
+          --size_;
+          std::destroy_at(data_ + size_);
+        }
+      } else {
+        std::fill_n(data_, size_, value);
+        try {
+          while (size_ < count) {
+            std::construct_at(data_ + size_, value);
+            ++size_;
+          }
+        } catch (...) {
+          DestroyInline();
+          throw;
+        }
+      }
+      return;
+    }
+    if (heap_.empty()) {
+      DestroyInline();
+    } else {
+      heap_.clear();
+      data_ = InlineData();
+      size_ = 0U;
+    }
+    if (count > InlineCap) {
+      heap_.assign(count, value);
+      data_ = heap_.data();
+      size_ = count;
+    } else {
+      data_ = InlineData();
+      try {
+        while (size_ < count) {
+          std::construct_at(data_ + size_, value);
+          ++size_;
+        }
+      } catch (...) {
+        DestroyInline();
+        throw;
+      }
+    }
+  }
+
+  // Fast resize when existing elements are already reset to default-constructed state (e.g. Null).
+  void ResetPreservingCleared(std::size_t count) {
+    if (count <= InlineCap && heap_.empty()) {
+      while (size_ > count) {
+        --size_;
+        std::destroy_at(data_ + size_);
+      }
+      try {
+        while (size_ < count) {
+          std::construct_at(data_ + size_);
+          ++size_;
+        }
+      } catch (...) {
+        DestroyInline();
+        throw;
+      }
+      return;
+    }
+    if (count > InlineCap && !heap_.empty()) {
+      heap_.resize(count);
+      data_ = heap_.data();
+      size_ = count;
+      return;
+    }
+    ResetDefault(count);
+  }
+
  private:
   [[nodiscard]] T* InlineData() noexcept {
     return *std::launder(static_cast<RawArray*>(static_cast<void*>(raw_.data())));
@@ -584,6 +684,22 @@ struct RuntimeCursor {
     storage = std::monostate{};
   }
 
+  void ResetForProgramRebind() noexcept {
+    storage = std::monostate{};
+    reusable_table_cursor.reset();
+    reusable_index_cursor.reset();
+    columns.Invalidate();
+    ClearRecordCache();
+    if (column_cache.bytes) {
+      column_cache.bytes.reset();
+    }
+    row_state = RowState::Ordinary;
+    peek_single_row_eligible = false;
+    peek_single_row_active = false;
+    peek_single_row_rowid.reset();
+    peek_leaf_cache.Reset();
+  }
+
   Storage storage;
   std::optional<TableBtreeCursor> reusable_table_cursor{};
   std::optional<IndexBtreeCursor> reusable_index_cursor{};
@@ -773,6 +889,10 @@ struct Vm::Impl {
   Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimits limits);
 
   ~Impl();
+
+  void DetachForPool() noexcept;
+  [[nodiscard]] Status Rebind(const BytecodeProgram& program, VmEnvironment environment,
+                              VmLimits limits);
 
   [[nodiscard]] Status Initialize();
 
@@ -1687,6 +1807,8 @@ struct Vm::Impl {
   BtreePageGeometry cached_geom_ = BtreePageGeometry::Default4096();
   std::optional<Error> pending_fast_error_{};
   std::vector<VmAttachedDatabase> extra_databases_{};
+  std::optional<TableBtreeCursor> recycled_table_cursor_{};
+  std::optional<IndexBtreeCursor> recycled_index_cursor_{};
 };
 
 }  // namespace modern_sqlite

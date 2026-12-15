@@ -30,6 +30,10 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
       return std::unexpected(
           VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
     }
+    if (!runtime.reusable_table_cursor.has_value() && recycled_table_cursor_.has_value()) {
+      runtime.reusable_table_cursor = std::move(*recycled_table_cursor_);
+      recycled_table_cursor_.reset();
+    }
     if (runtime.reusable_table_cursor.has_value()) {
       const PageNumber root_page(descriptor.root_page.value());
       if (!runtime.reusable_table_cursor->TryReopenFast(*db, root_page)) {
@@ -86,6 +90,19 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
       }
       runtime.storage = std::move(*runtime.reusable_index_cursor);
       runtime.reusable_index_cursor.reset();
+    } else if (recycled_index_cursor_.has_value()) {
+      auto info = RuntimeIndexInfo(descriptor.index_columns, descriptor.index_key_field_count);
+      if (!info.has_value()) {
+        return std::unexpected(std::move(info.error()));
+      }
+      if (!recycled_index_cursor_->TryReopenFast(*db, root_page, *info)) {
+        auto reopened = recycled_index_cursor_->Reopen(*db, root_page, std::move(*info));
+        if (!reopened.has_value()) {
+          return std::unexpected(std::move(reopened.error()));
+        }
+      }
+      runtime.storage = std::move(*recycled_index_cursor_);
+      recycled_index_cursor_.reset();
     } else {
       auto info = RuntimeIndexInfo(descriptor.index_columns, descriptor.index_key_field_count);
       if (!info.has_value()) {

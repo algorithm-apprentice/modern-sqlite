@@ -187,14 +187,7 @@ struct SessionTransactionHooks {
 struct WriteSession::State final : public session_detail::PragmaVtabSessionHost {
   State(std::unique_ptr<Vfs> owned_vfs, BtreeDatabase& owned_database,
         TransactionCoordinator owned_coordinator,
-        TemporaryStorageFactory owned_temporary_storage) noexcept
-      : vfs(std::move(owned_vfs)),
-        database(&owned_database),
-        pager(&owned_database.pager()),
-        coordinator(std::move(owned_coordinator)),
-        temporary_storage(std::move(owned_temporary_storage)) {
-    coordinator.SetInterruptFlag(&interrupted);
-  }
+        TemporaryStorageFactory owned_temporary_storage) noexcept;
 
   ~State() override;
 
@@ -298,9 +291,13 @@ struct WriteSession::State final : public session_detail::PragmaVtabSessionHost 
   WriteSession::CollationNeededCallback collation_needed_callback = nullptr;
   void* collation_needed_user_data = nullptr;
   std::optional<Error> pending_deserialized_error{};
+  void ClearRecycledPools() noexcept;
+
   std::vector<std::string> touched_tables{};
   std::uint64_t touched_roots_generation = 0U;
   std::uint64_t touched_main_roots_mask = 0U;
+  Vm::RecycledStorage recycled_vm{};
+  std::unique_ptr<WriteStatement::Impl> recycled_statement{};
 
   void NoteTouchedTable(std::string_view table_name) noexcept {
     if (table_name.empty() || touched_tables.size() >= 512U) {

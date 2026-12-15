@@ -31,6 +31,10 @@ struct WriteStatement::Impl final {
        session_detail::CompiledStatement compiled, bool allow_vtabs = true) noexcept;
   ~Impl();
 
+  void Reinitialize(std::shared_ptr<WriteSession::State> shared_state,
+                    std::string_view retained_sql, session_detail::CompiledStatement compiled,
+                    bool allow_vtabs = true);
+
   void RefreshFastStepEligible() noexcept {
     fast_step_eligible =
         lifecycle != session_detail::StatementState::Finalized && execution != nullptr &&
@@ -75,9 +79,11 @@ struct WriteStatement::Impl final {
   [[nodiscard]] Result<WriteStep> FinishSteppedExecution(Result<VmStep> stepped);
   [[nodiscard]] Status ResetForReexecution(bool report_previous_error);
   [[nodiscard]] Status Reset();
-  [[nodiscard]] Status Finalize();
+  [[nodiscard]] Status Finalize(std::shared_ptr<WriteSession::State>* released_state = nullptr);
   [[nodiscard]] Error FailForOutOfMemory(bool executing_statement) noexcept;
-  void FinalizeNoThrow() noexcept;
+  void FinalizeNoThrow(std::shared_ptr<WriteSession::State>* released_state = nullptr) noexcept;
+  static void TryRecycle(std::shared_ptr<WriteSession::State>& pool_state,
+                         std::unique_ptr<WriteStatement::Impl>& impl) noexcept;
 
   std::shared_ptr<WriteSession::State> state;
   std::string sql;

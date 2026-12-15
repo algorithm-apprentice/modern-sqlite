@@ -756,12 +756,11 @@ class IndexComparisonInfo final {
 
   [[nodiscard]] std::span<const IndexColumnOrder> columns() const noexcept {
     return column_count_ == 0U ? std::span<const IndexColumnOrder>{}
-                               : std::span<const IndexColumnOrder>{columns_.get(), column_count_};
+                               : std::span<const IndexColumnOrder>{data_, column_count_};
   }
   [[nodiscard]] std::span<const IndexColumnOrder> all_columns() const noexcept {
-    return all_field_count_ == 0U
-               ? std::span<const IndexColumnOrder>{}
-               : std::span<const IndexColumnOrder>{columns_.get(), all_field_count_};
+    return all_field_count_ == 0U ? std::span<const IndexColumnOrder>{}
+                                  : std::span<const IndexColumnOrder>{data_, all_field_count_};
   }
   [[nodiscard]] std::size_t key_field_count() const noexcept { return key_field_count_; }
   [[nodiscard]] std::size_t all_field_count() const noexcept { return all_field_count_; }
@@ -769,15 +768,24 @@ class IndexComparisonInfo final {
  private:
   IndexComparisonInfo(std::shared_ptr<const IndexColumnOrder[]> columns, std::size_t column_count,
                       IndexKeyShape shape) noexcept
-      : columns_(std::move(columns)),
+      : data_(columns.get()),
+        columns_(std::move(columns)),
         column_count_(column_count),
         key_field_count_(static_cast<std::uint16_t>(shape.key_field_count)),
         all_field_count_(static_cast<std::uint16_t>(shape.all_field_count)) {}
 
-  std::shared_ptr<const IndexColumnOrder[]> columns_;
-  std::size_t column_count_;
-  std::uint16_t key_field_count_;
-  std::uint16_t all_field_count_;
+  IndexComparisonInfo(const IndexColumnOrder* static_columns, std::size_t column_count,
+                      IndexKeyShape shape) noexcept
+      : data_(static_columns),
+        column_count_(column_count),
+        key_field_count_(static_cast<std::uint16_t>(shape.key_field_count)),
+        all_field_count_(static_cast<std::uint16_t>(shape.all_field_count)) {}
+
+  const IndexColumnOrder* data_ = nullptr;
+  std::shared_ptr<const IndexColumnOrder[]> columns_{};
+  std::size_t column_count_ = 0U;
+  std::uint16_t key_field_count_ = 0U;
+  std::uint16_t all_field_count_ = 0U;
 };
 
 // Field byte views borrow the encoded input until it is changed or destroyed.

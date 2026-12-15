@@ -5,7 +5,6 @@ namespace modern_sqlite::bytecode_detail {
 namespace {
 
 inline constexpr std::size_t kMaxFastInstructions = 256U;
-inline constexpr std::size_t kFastBitsetWords = kMaxFastInstructions / kBitsPerWord;
 
 [[nodiscard]] constexpr std::uint64_t RegRangeMask(std::uint32_t first,
                                                    std::uint32_t count) noexcept {
@@ -15,16 +14,6 @@ inline constexpr std::size_t kFastBitsetWords = kMaxFastInstructions / kBitsPerW
   const std::uint64_t width_mask =
       count == 64U ? std::numeric_limits<std::uint64_t>::max() : ((std::uint64_t{1} << count) - 1U);
   return width_mask << first;
-}
-
-[[nodiscard]] constexpr bool TestBit4(const std::array<std::uint64_t, kFastBitsetWords>& bits,
-                                      std::size_t idx) noexcept {
-  return (bits[idx >> 6U] & (std::uint64_t{1} << (idx & 63U))) != 0ULL;
-}
-
-constexpr void SetBit4(std::array<std::uint64_t, kFastBitsetWords>& bits,
-                       std::size_t idx) noexcept {
-  bits[idx >> 6U] |= (std::uint64_t{1} << (idx & 63U));
 }
 
 [[nodiscard]] constexpr CursorState GetCur2(std::uint64_t curs, std::size_t idx) noexcept {
@@ -67,18 +56,41 @@ struct FastPackedState {
   std::uint64_t caps = 0ULL;
 };
 
+// Single-pass operand validation + 3-register {regs, curs, caps} dataflow analysis.
+// Every reachable instruction is validated before use and executed at most once; any failure,
+// unreachable instruction, or post-execution register-set shrink falls back to the canonical
+// CheckInstructions + AnalyzeProgram path so error diagnostics and processed_edge_words remain
+// bit-for-bit identical.
 template <std::size_t MaxInsns>
-[[nodiscard]] std::optional<ProgramAnalysis> RunSingleScopeDataflowFast(
-    const ProgramInput& input, const ProgramLimits& limits, const FastDataflowConfig& cfg,
-    const std::array<std::uint64_t, kFastBitsetWords>& merge_targets) {
+[[nodiscard]] std::optional<ProgramAnalysis> RunSinglePassVerifyAndDataflowFast(
+    const ProgramInput& input, const ProgramLimits& limits, const FastDataflowConfig& cfg) {
+  const Instruction* const insns = input.instructions.data();
   const std::size_t n = input.instructions.size();
+  const std::uint32_t reg_count = input.register_count;
+  const std::uint32_t param_count = input.parameter_count;
+  const std::size_t const_count = input.constants.size();
+  const std::size_t sym_count = input.symbols.size();
+  const std::size_t read_cursor_count = input.cursors.size();
+  const std::size_t sorter_count = input.sorters.size();
+  const std::size_t top_n_count = input.top_ns.size();
+  const std::size_t hash_group_count = input.hash_groups.size();
+  const std::size_t cmp_count = input.record_comparisons.size();
+  const std::size_t res_col_count = input.result_columns.size();
   const std::size_t top_n_base = cfg.top_n_base;
   const std::size_t hash_group_base = cfg.hash_group_base;
   const std::size_t agg_base = cfg.agg_base;
   const std::size_t agg_count = cfg.agg_count;
+
+  const auto reg_ok = [reg_count](RegisterId r) noexcept -> bool { return r.value() < reg_count; };
+  const auto range_ok = [reg_count](RegisterId first, std::uint32_t count) noexcept -> bool {
+    return first.value() <= reg_count && count <= reg_count - first.value();
+  };
+
   constexpr std::size_t kWords = (MaxInsns + 63U) / 64U;
   std::array<std::uint64_t, kWords> reachable{};
   std::array<std::uint64_t, kWords> queued{};
+  std::array<std::uint64_t, kWords> jump_targets{};
+  std::array<std::uint64_t, kWords> revisited{};
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   std::array<std::uint64_t, MaxInsns> st_regs;
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
@@ -116,6 +128,7 @@ template <std::size_t MaxInsns>
   st_caps[0] = 0ULL;
   set_bit(reachable, 0U);
   set_bit(queued, 0U);
+  set_bit(jump_targets, 0U);
   std::size_t reachable_count = 1U;
   std::size_t worklist_size = 1U;
   worklist[0] = 0U;
@@ -123,9 +136,16 @@ template <std::size_t MaxInsns>
   const std::size_t edge_words = std::max<std::size_t>(cfg.state_words, 1U);
   std::size_t processed_edge_words = 0U;
 
-  const auto merge_edge = [&](std::size_t target, FastPackedState incoming) noexcept -> bool {
-    if (edge_words > limits.maximum_analysis_edge_words - processed_edge_words) {
+  const auto merge_edge_impl = [&](std::size_t target, FastPackedState incoming,
+                                   bool is_jump) noexcept -> bool {
+    if (target >= n || edge_words > limits.maximum_analysis_edge_words - processed_edge_words) {
       return false;
+    }
+    if (is_jump) {
+      if (test_bit(revisited, target)) [[unlikely]] {
+        return false;
+      }
+      set_bit(jump_targets, target);
     }
     processed_edge_words += edge_words;
     if (!test_bit(reachable, target)) {
@@ -134,10 +154,8 @@ template <std::size_t MaxInsns>
       st_regs[target] = incoming.regs;
       st_curs[target] = incoming.curs;
       st_caps[target] = incoming.caps;
-      if (!test_bit(queued, target)) {
-        set_bit(queued, target);
-        worklist[worklist_size++] = static_cast<std::uint16_t>(target);
-      }
+      set_bit(queued, target);
+      worklist[worklist_size++] = static_cast<std::uint16_t>(target);
       return true;
     }
     if (st_curs[target] != incoming.curs || st_caps[target] != incoming.caps) {
@@ -153,6 +171,9 @@ template <std::size_t MaxInsns>
     }
     return true;
   };
+  const auto merge_edge = [&](std::size_t target, FastPackedState incoming) noexcept -> bool {
+    return merge_edge_impl(target, incoming, true);
+  };
 
   while (worklist_size > 0U) {
     std::size_t pc = worklist[--worklist_size];
@@ -162,31 +183,42 @@ template <std::size_t MaxInsns>
     std::uint64_t caps = st_caps[pc];
 
     while (true) {
-      const Instruction& inst = input.instructions[pc];
+      const Instruction& inst = insns[pc];
       bool fallthrough = true;
 
       switch (InstructionKindOf(inst)) {
         case InstructionKind::Halt: {
-          for (std::size_t a = 0U; a < agg_count; ++a) {
-            if (GetCap4(caps, agg_base + a) ==
-                static_cast<std::uint8_t>(AggregateCapabilityState::Accumulating)) {
-              return std::nullopt;
+          if (agg_count != 0U) {
+            for (std::size_t a = 0U; a < agg_count; ++a) {
+              if (GetCap4(caps, agg_base + a) ==
+                  static_cast<std::uint8_t>(AggregateCapabilityState::Accumulating)) {
+                return std::nullopt;
+              }
             }
           }
           fallthrough = false;
           break;
         }
-        case InstructionKind::LoadConstant:
-          regs |=
-              (std::uint64_t{1} << InstructionGet<LoadConstantInstruction>(inst).output.value());
+        case InstructionKind::LoadConstant: {
+          const auto& op = InstructionGet<LoadConstantInstruction>(inst);
+          if (op.constant.value() >= const_count || !reg_ok(op.output)) [[unlikely]] {
+            return std::nullopt;
+          }
+          regs |= (std::uint64_t{1} << op.output.value());
           break;
-        case InstructionKind::LoadParameter:
-          regs |=
-              (std::uint64_t{1} << InstructionGet<LoadParameterInstruction>(inst).output.value());
+        }
+        case InstructionKind::LoadParameter: {
+          const auto& op = InstructionGet<LoadParameterInstruction>(inst);
+          if (op.parameter.value() >= param_count || !reg_ok(op.output)) [[unlikely]] {
+            return std::nullopt;
+          }
+          regs |= (std::uint64_t{1} << op.output.value());
           break;
+        }
         case InstructionKind::Copy: {
           const auto& op = InstructionGet<CopyInstruction>(inst);
-          if ((regs & (std::uint64_t{1} << op.input.value())) == 0ULL) {
+          if (!reg_ok(op.input) || !reg_ok(op.output) ||
+              (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -194,8 +226,14 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::Move: {
           const auto& op = InstructionGet<MoveInstruction>(inst);
+          if (op.count == 0U || !range_ok(op.first_input, op.count) ||
+              !range_ok(op.first_output, op.count) ||
+              (op.first_input.value() < op.first_output.value() + op.count &&
+               op.first_output.value() < op.first_input.value() + op.count)) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::uint64_t in_mask = RegRangeMask(op.first_input.value(), op.count);
-          if ((regs & in_mask) != in_mask) {
+          if ((regs & in_mask) != in_mask) [[unlikely]] {
             return std::nullopt;
           }
           regs |= RegRangeMask(op.first_output.value(), op.count);
@@ -203,7 +241,8 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::Unary: {
           const auto& op = InstructionGet<UnaryInstruction>(inst);
-          if ((regs & (std::uint64_t{1} << op.input.value())) == 0ULL) {
+          if (!IsValid(op.operation) || !reg_ok(op.input) || !reg_ok(op.output) ||
+              (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -211,9 +250,13 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::Binary: {
           const auto& op = InstructionGet<BinaryInstruction>(inst);
+          if (!IsValid(op.operation) || !reg_ok(op.left) || !reg_ok(op.right) || !reg_ok(op.output))
+              [[unlikely]] {
+            return std::nullopt;
+          }
           const std::uint64_t req =
               (std::uint64_t{1} << op.left.value()) | (std::uint64_t{1} << op.right.value());
-          if ((regs & req) != req) {
+          if ((regs & req) != req) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -221,7 +264,8 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::ApplyAffinity: {
           const auto& op = InstructionGet<ApplyAffinityInstruction>(inst);
-          if ((regs & (std::uint64_t{1} << op.input.value())) == 0ULL) {
+          if (!IsValid(op.affinity) || !reg_ok(op.input) || !reg_ok(op.output) ||
+              (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -229,7 +273,8 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::MustBeInteger: {
           const auto& op = InstructionGet<MustBeIntegerInstruction>(inst);
-          if ((regs & (std::uint64_t{1} << op.input.value())) == 0ULL) {
+          if (!reg_ok(op.input) || !reg_ok(op.output) ||
+              (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -237,7 +282,8 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::RealAffinity: {
           const auto& op = InstructionGet<RealAffinityInstruction>(inst);
-          if ((regs & (std::uint64_t{1} << op.input.value())) == 0ULL) {
+          if (!reg_ok(op.input) || !reg_ok(op.output) ||
+              (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -245,7 +291,8 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::RealStorageAffinity: {
           const auto& op = InstructionGet<RealStorageAffinityInstruction>(inst);
-          if ((regs & (std::uint64_t{1} << op.input.value())) == 0ULL) {
+          if (!reg_ok(op.input) || !reg_ok(op.output) ||
+              (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -253,7 +300,8 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::Cast: {
           const auto& op = InstructionGet<CastInstruction>(inst);
-          if ((regs & (std::uint64_t{1} << op.input.value())) == 0ULL) {
+          if (!IsValid(op.target) || !reg_ok(op.input) || !reg_ok(op.output) ||
+              (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -261,9 +309,14 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::Compare: {
           const auto& op = InstructionGet<CompareInstruction>(inst);
+          if (!IsValid(op.comparison) || !IsValid(op.affinity) ||
+              op.collation.value() >= sym_count || !reg_ok(op.left) || !reg_ok(op.right) ||
+              !reg_ok(op.output)) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::uint64_t req =
               (std::uint64_t{1} << op.left.value()) | (std::uint64_t{1} << op.right.value());
-          if ((regs & req) != req) {
+          if ((regs & req) != req) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -271,8 +324,18 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::CompareRecords: {
           const auto& op = InstructionGet<CompareRecordsInstruction>(inst);
-          const auto& keys = input.record_comparisons[op.comparison.value()].key_columns;
-          if (keys.size() > limits.maximum_analysis_edge_words - processed_edge_words) {
+          if (op.comparison.value() >= cmp_count) [[unlikely]] {
+            return std::nullopt;
+          }
+          const RecordComparisonDescriptor& cmp_desc =
+              input.record_comparisons[op.comparison.value()];
+          if (!range_ok(op.left_first, cmp_desc.field_count) ||
+              !range_ok(op.right_first, cmp_desc.field_count) || !reg_ok(op.output)) [[unlikely]] {
+            return std::nullopt;
+          }
+          const auto& keys = cmp_desc.key_columns;
+          if (keys.size() > limits.maximum_analysis_edge_words - processed_edge_words)
+              [[unlikely]] {
             return std::nullopt;
           }
           processed_edge_words += keys.size();
@@ -280,7 +343,7 @@ template <std::size_t MaxInsns>
             const std::uint64_t req =
                 (std::uint64_t{1} << (op.left_first.value() + key.field_index)) |
                 (std::uint64_t{1} << (op.right_first.value() + key.field_index));
-            if ((regs & req) != req) {
+            if ((regs & req) != req) [[unlikely]] {
               return std::nullopt;
             }
           }
@@ -289,8 +352,12 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::CallScalar: {
           const auto& op = InstructionGet<CallScalarInstruction>(inst);
+          if (op.function.value() >= sym_count || op.collation.value() >= sym_count ||
+              !range_ok(op.first_argument, op.argument_count) || !reg_ok(op.output)) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::uint64_t req = RegRangeMask(op.first_argument.value(), op.argument_count);
-          if ((regs & req) != req) {
+          if ((regs & req) != req) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -298,7 +365,10 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::CallColumnScalar: {
           const auto& op = InstructionGet<CallColumnScalarInstruction>(inst);
-          if (GetCur2(curs, op.cursor.value()) != CursorState::Positioned) {
+          if (op.cursor.value() >= read_cursor_count ||
+              op.field.value() >= input.cursors[op.cursor.value()].fields.size() ||
+              op.function.value() >= sym_count || !reg_ok(op.argument) || !reg_ok(op.output) ||
+              GetCur2(curs, op.cursor.value()) != CursorState::Positioned) [[unlikely]] {
             return std::nullopt;
           }
           regs |=
@@ -307,8 +377,14 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::EncodeRecord: {
           const auto& op = InstructionGet<EncodeRecordInstruction>(inst);
+          if (op.value_count == 0U || !range_ok(op.first_value, op.value_count) ||
+              !reg_ok(op.output) ||
+              (op.output.value() >= op.first_value.value() &&
+               op.output.value() - op.first_value.value() < op.value_count)) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::uint64_t req = RegRangeMask(op.first_value.value(), op.value_count);
-          if ((regs & req) != req) {
+          if ((regs & req) != req) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -316,7 +392,7 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::Jump: {
           if (!merge_edge(InstructionGet<JumpInstruction>(inst).target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -324,32 +400,38 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::JumpIf: {
           const auto& op = InstructionGet<JumpIfInstruction>(inst);
-          if ((regs & (std::uint64_t{1} << op.input.value())) == 0ULL ||
+          if (!IsValid(op.condition) || !reg_ok(op.input) ||
+              (regs & (std::uint64_t{1} << op.input.value())) == 0ULL ||
               !merge_edge(op.target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           break;
         }
         case InstructionKind::Once: {
           const auto& op = InstructionGet<OnceInstruction>(inst);
-          if (!merge_edge(op.already_seen_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+          if (op.site.value() >= input.once_site_count ||
+              !merge_edge(op.already_seen_target.value(),
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           break;
         }
         case InstructionKind::ResultRow: {
           const auto& op = InstructionGet<ResultRowInstruction>(inst);
+          if (input.statement_kind != ProgramStatementKind::Select || op.count != res_col_count ||
+              !range_ok(op.first, op.count)) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::uint64_t req = RegRangeMask(op.first.value(), op.count);
-          if ((regs & req) != req) {
+          if ((regs & req) != req) [[unlikely]] {
             return std::nullopt;
           }
           break;
         }
         case InstructionKind::OpenRead: {
           const std::size_t c = InstructionGet<OpenReadCursorInstruction>(inst).cursor.value();
-          if (GetCur2(curs, c) != CursorState::Closed) {
+          if (c >= read_cursor_count || GetCur2(curs, c) != CursorState::Closed) [[unlikely]] {
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
@@ -357,7 +439,7 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::Close: {
           const std::size_t c = InstructionGet<CloseCursorInstruction>(inst).cursor.value();
-          if (GetCur2(curs, c) == CursorState::Closed) {
+          if (c >= read_cursor_count || GetCur2(curs, c) == CursorState::Closed) [[unlikely]] {
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Closed);
@@ -366,7 +448,7 @@ template <std::size_t MaxInsns>
         case InstructionKind::NullRow: {
           const auto& op = InstructionGet<NullRowInstruction>(inst);
           const std::size_t c = op.cursor.value();
-          if (GetCur2(curs, c) == CursorState::Closed) {
+          if (c >= read_cursor_count || GetCur2(curs, c) == CursorState::Closed) [[unlikely]] {
             return std::nullopt;
           }
           SetCur2(curs, c, op.enabled ? CursorState::Positioned : CursorState::Unpositioned);
@@ -375,17 +457,20 @@ template <std::size_t MaxInsns>
         case InstructionKind::Rewind: {
           const auto& op = InstructionGet<RewindInstruction>(inst);
           const std::size_t c = op.cursor.value();
-          if (GetCur2(curs, c) == CursorState::Closed || pc + 1U >= n) {
+          if (c >= read_cursor_count ||
+              input.cursors[c].storage == CursorStorageKind::VirtualTable ||
+              GetCur2(curs, c) == CursorState::Closed || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
           std::uint64_t c_pos = curs;
           SetCur2(c_pos, c, CursorState::Positioned);
-          if (!merge_edge(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps})) {
+          if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps},
+                               false)) [[unlikely]] {
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
           if (!merge_edge(op.empty_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -394,17 +479,20 @@ template <std::size_t MaxInsns>
         case InstructionKind::Last: {
           const auto& op = InstructionGet<LastInstruction>(inst);
           const std::size_t c = op.cursor.value();
-          if (GetCur2(curs, c) == CursorState::Closed || pc + 1U >= n) {
+          if (c >= read_cursor_count ||
+              input.cursors[c].storage == CursorStorageKind::VirtualTable ||
+              GetCur2(curs, c) == CursorState::Closed || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
           std::uint64_t c_pos = curs;
           SetCur2(c_pos, c, CursorState::Positioned);
-          if (!merge_edge(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps})) {
+          if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps},
+                               false)) [[unlikely]] {
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
           if (!merge_edge(op.empty_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -413,9 +501,9 @@ template <std::size_t MaxInsns>
         case InstructionKind::Next: {
           const auto& op = InstructionGet<NextInstruction>(inst);
           const std::size_t c = op.cursor.value();
-          if (GetCur2(curs, c) != CursorState::Positioned ||
+          if (c >= read_cursor_count || GetCur2(curs, c) != CursorState::Positioned ||
               !merge_edge(op.next_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
@@ -424,9 +512,11 @@ template <std::size_t MaxInsns>
         case InstructionKind::Previous: {
           const auto& op = InstructionGet<PreviousInstruction>(inst);
           const std::size_t c = op.cursor.value();
-          if (GetCur2(curs, c) != CursorState::Positioned ||
+          if (c >= read_cursor_count ||
+              input.cursors[c].storage == CursorStorageKind::VirtualTable ||
+              GetCur2(curs, c) != CursorState::Positioned ||
               !merge_edge(op.previous_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
@@ -435,18 +525,21 @@ template <std::size_t MaxInsns>
         case InstructionKind::SeekRowId: {
           const auto& op = InstructionGet<SeekRowIdInstruction>(inst);
           const std::size_t c = op.cursor.value();
-          if (GetCur2(curs, c) == CursorState::Closed ||
-              (regs & (std::uint64_t{1} << op.key.value())) == 0ULL || pc + 1U >= n) {
+          if (c >= read_cursor_count || !IsValid(op.mode) ||
+              input.cursors[c].storage != CursorStorageKind::RowIdTable || !reg_ok(op.key) ||
+              GetCur2(curs, c) == CursorState::Closed ||
+              (regs & (std::uint64_t{1} << op.key.value())) == 0ULL || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
           std::uint64_t c_pos = curs;
           SetCur2(c_pos, c, CursorState::Positioned);
-          if (!merge_edge(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps})) {
+          if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps},
+                               false)) [[unlikely]] {
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
           if (!merge_edge(op.missing_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -455,14 +548,25 @@ template <std::size_t MaxInsns>
         case InstructionKind::SeekTableRowId: {
           const auto& op = InstructionGet<SeekTableRowIdInstruction>(inst);
           const std::size_t c = op.cursor.value();
-          if (GetCur2(curs, c) == CursorState::Closed) {
+          if (c >= read_cursor_count || GetCur2(curs, c) == CursorState::Closed) [[unlikely]] {
             return std::nullopt;
           }
-          const std::uint64_t req = op.without_rowid_pk_count > 0U
-                                        ? RegRangeMask(op.key.value(), op.without_rowid_pk_count)
-                                        : (std::uint64_t{1} << op.key.value());
-          if ((regs & req) != req) {
-            return std::nullopt;
+          const ReadCursorDescriptor& desc = input.cursors[c];
+          if (op.without_rowid_pk_count > 0U) {
+            if (desc.storage != CursorStorageKind::Index ||
+                op.without_rowid_pk_count != desc.index_key_field_count ||
+                !range_ok(op.key, op.without_rowid_pk_count)) [[unlikely]] {
+              return std::nullopt;
+            }
+            const std::uint64_t req = RegRangeMask(op.key.value(), op.without_rowid_pk_count);
+            if ((regs & req) != req) [[unlikely]] {
+              return std::nullopt;
+            }
+          } else {
+            if (desc.storage != CursorStorageKind::RowIdTable || !reg_ok(op.key) ||
+                (regs & (std::uint64_t{1} << op.key.value())) == 0ULL) [[unlikely]] {
+              return std::nullopt;
+            }
           }
           SetCur2(curs, c, CursorState::Positioned);
           break;
@@ -470,18 +574,28 @@ template <std::size_t MaxInsns>
         case InstructionKind::SeekIndex: {
           const auto& op = InstructionGet<SeekIndexInstruction>(inst);
           const std::size_t c = op.cursor.value();
+          if (c >= read_cursor_count || !IsValid(op.mode) || pc + 1U >= n) [[unlikely]] {
+            return std::nullopt;
+          }
+          const ReadCursorDescriptor& desc = input.cursors[c];
+          if (desc.storage != CursorStorageKind::Index || op.key_count == 0U ||
+              op.key_count > desc.index_columns.size() || !range_ok(op.first_key, op.key_count) ||
+              GetCur2(curs, c) == CursorState::Closed) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
-          if (GetCur2(curs, c) == CursorState::Closed || (regs & req) != req || pc + 1U >= n) {
+          if ((regs & req) != req) [[unlikely]] {
             return std::nullopt;
           }
           std::uint64_t c_pos = curs;
           SetCur2(c_pos, c, CursorState::Positioned);
-          if (!merge_edge(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps})) {
+          if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps},
+                               false)) [[unlikely]] {
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
           if (!merge_edge(op.missing_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -490,16 +604,26 @@ template <std::size_t MaxInsns>
         case InstructionKind::CheckIndexRange: {
           const auto& op = InstructionGet<CheckIndexRangeInstruction>(inst);
           const std::size_t c = op.cursor.value();
-          const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
-          if (GetCur2(curs, c) != CursorState::Positioned || (regs & req) != req || pc + 1U >= n) {
+          if (c >= read_cursor_count || !IsValid(op.mode) || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
-          if (!merge_edge(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+          const ReadCursorDescriptor& desc = input.cursors[c];
+          if (desc.storage != CursorStorageKind::Index || op.key_count == 0U ||
+              op.key_count > desc.index_columns.size() || !range_ok(op.first_key, op.key_count) ||
+              GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
+          if ((regs & req) != req) [[unlikely]] {
+            return std::nullopt;
+          }
+          if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = caps},
+                               false)) [[unlikely]] {
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
           if (!merge_edge(op.end_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -507,7 +631,10 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::ReadField: {
           const auto& op = InstructionGet<ReadFieldInstruction>(inst);
-          if (GetCur2(curs, op.cursor.value()) != CursorState::Positioned) {
+          const std::size_t c = op.cursor.value();
+          if (c >= read_cursor_count || op.field.value() >= input.cursors[c].fields.size() ||
+              (op.missing_value_affinity.has_value() && !IsValid(*op.missing_value_affinity)) ||
+              !reg_ok(op.output) || GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -515,7 +642,14 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::ReadRowId: {
           const auto& op = InstructionGet<ReadRowIdInstruction>(inst);
-          if (GetCur2(curs, op.cursor.value()) != CursorState::Positioned) {
+          const std::size_t c = op.cursor.value();
+          if (c >= read_cursor_count || !reg_ok(op.output) ||
+              GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
+            return std::nullopt;
+          }
+          const CursorStorageKind st = input.cursors[c].storage;
+          if (st != CursorStorageKind::RowIdTable && st != CursorStorageKind::VirtualTable)
+              [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -523,7 +657,8 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::OpenSorter: {
           const std::size_t s = InstructionGet<OpenSorterInstruction>(inst).sorter.value();
-          if (GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Closed)) {
+          if (s >= sorter_count ||
+              GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Closed)) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, s, CapabilityState::Writing);
@@ -531,19 +666,25 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::InsertSorter: {
           const auto& op = InstructionGet<InsertSorterInstruction>(inst);
+          const std::size_t s = op.sorter.value();
+          if (s >= sorter_count || op.value_count != input.sorters[s].field_count ||
+              !range_ok(op.first_value, op.value_count) ||
+              GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Writing))
+              [[unlikely]] {
+            return std::nullopt;
+          }
           const std::uint64_t req = RegRangeMask(op.first_value.value(), op.value_count);
-          if (GetCap4(caps, op.sorter.value()) !=
-                  static_cast<std::uint8_t>(CapabilityState::Writing) ||
-              (regs & req) != req) {
+          if ((regs & req) != req) [[unlikely]] {
             return std::nullopt;
           }
           break;
         }
         case InstructionKind::InsertEncodedSorter: {
           const auto& op = InstructionGet<InsertEncodedSorterInstruction>(inst);
-          if (GetCap4(caps, op.sorter.value()) !=
-                  static_cast<std::uint8_t>(CapabilityState::Writing) ||
-              (regs & (std::uint64_t{1} << op.record.value())) == 0ULL) {
+          const std::size_t s = op.sorter.value();
+          if (s >= sorter_count || !reg_ok(op.record) ||
+              GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Writing) ||
+              (regs & (std::uint64_t{1} << op.record.value())) == 0ULL) [[unlikely]] {
             return std::nullopt;
           }
           break;
@@ -551,18 +692,20 @@ template <std::size_t MaxInsns>
         case InstructionKind::RewindSorter: {
           const auto& op = InstructionGet<RewindSorterInstruction>(inst);
           const std::size_t s = op.sorter.value();
-          if (GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Writing) ||
-              pc + 1U >= n) {
+          if (s >= sorter_count || input.sorters[s].index_refill_cursor.has_value() ||
+              GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Writing) ||
+              pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
           std::uint64_t k_pos = caps;
           SetCap4(k_pos, s, CapabilityState::Positioned);
-          if (!merge_edge(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pos})) {
+          if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pos},
+                               false)) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, s, CapabilityState::Exhausted);
           if (!merge_edge(op.empty_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -570,8 +713,10 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::ReadSorterField: {
           const auto& op = InstructionGet<ReadSorterFieldInstruction>(inst);
-          if (GetCap4(caps, op.sorter.value()) !=
-              static_cast<std::uint8_t>(CapabilityState::Positioned)) {
+          const std::size_t s = op.sorter.value();
+          if (s >= sorter_count || op.field >= input.sorters[s].field_count || !reg_ok(op.output) ||
+              GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Positioned))
+              [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -580,9 +725,10 @@ template <std::size_t MaxInsns>
         case InstructionKind::NextSorter: {
           const auto& op = InstructionGet<NextSorterInstruction>(inst);
           const std::size_t s = op.sorter.value();
-          if (GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Positioned) ||
+          if (s >= sorter_count ||
+              GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Positioned) ||
               !merge_edge(op.next_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, s, CapabilityState::Exhausted);
@@ -590,7 +736,8 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::ResetSorter: {
           const std::size_t s = InstructionGet<ResetSorterInstruction>(inst).sorter.value();
-          if (GetCap4(caps, s) == static_cast<std::uint8_t>(CapabilityState::Closed)) {
+          if (s >= sorter_count || input.sorters[s].index_refill_cursor.has_value() ||
+              GetCap4(caps, s) == static_cast<std::uint8_t>(CapabilityState::Closed)) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, s, CapabilityState::Writing);
@@ -598,7 +745,8 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::CloseSorter: {
           const std::size_t s = InstructionGet<CloseSorterInstruction>(inst).sorter.value();
-          if (GetCap4(caps, s) == static_cast<std::uint8_t>(CapabilityState::Closed)) {
+          if (s >= sorter_count ||
+              GetCap4(caps, s) == static_cast<std::uint8_t>(CapabilityState::Closed)) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, s, CapabilityState::Closed);
@@ -606,9 +754,12 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::OpenTopN: {
           const auto& op = InstructionGet<OpenTopNInstruction>(inst);
+          if (op.top_n.value() >= top_n_count || !reg_ok(op.bound)) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::size_t t = top_n_base + op.top_n.value();
           if (GetCap4(caps, t) != static_cast<std::uint8_t>(CapabilityState::Closed) ||
-              (regs & (std::uint64_t{1} << op.bound.value())) == 0ULL) {
+              (regs & (std::uint64_t{1} << op.bound.value())) == 0ULL) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, t, CapabilityState::Writing);
@@ -616,19 +767,25 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::CheckTopN: {
           const auto& op = InstructionGet<CheckTopNInstruction>(inst);
+          if (op.top_n.value() >= top_n_count ||
+              op.key_count != input.top_ns[op.top_n.value()].key_field_count ||
+              !range_ok(op.first_key, op.key_count) || pc + 1U >= n) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::size_t t = top_n_base + op.top_n.value();
           const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
           if (GetCap4(caps, t) != static_cast<std::uint8_t>(CapabilityState::Writing) ||
-              (regs & req) != req || pc + 1U >= n) {
+              (regs & req) != req) [[unlikely]] {
             return std::nullopt;
           }
           std::uint64_t k_pend = caps;
           SetCap4(k_pend, t, CapabilityState::CandidatePending);
-          if (!merge_edge(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pend})) {
+          if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pend},
+                               false)) [[unlikely]] {
             return std::nullopt;
           }
           if (!merge_edge(op.rejected_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -636,10 +793,15 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::InsertTopN: {
           const auto& op = InstructionGet<InsertTopNInstruction>(inst);
+          if (op.top_n.value() >= top_n_count ||
+              op.value_count != input.top_ns[op.top_n.value()].field_count ||
+              !range_ok(op.first_value, op.value_count)) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::size_t t = top_n_base + op.top_n.value();
           const std::uint64_t req = RegRangeMask(op.first_value.value(), op.value_count);
           if (GetCap4(caps, t) != static_cast<std::uint8_t>(CapabilityState::CandidatePending) ||
-              (regs & req) != req) {
+              (regs & req) != req) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, t, CapabilityState::Writing);
@@ -647,9 +809,12 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::InsertEncodedTopN: {
           const auto& op = InstructionGet<InsertEncodedTopNInstruction>(inst);
+          if (op.top_n.value() >= top_n_count || !reg_ok(op.record)) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::size_t t = top_n_base + op.top_n.value();
           if (GetCap4(caps, t) != static_cast<std::uint8_t>(CapabilityState::CandidatePending) ||
-              (regs & (std::uint64_t{1} << op.record.value())) == 0ULL) {
+              (regs & (std::uint64_t{1} << op.record.value())) == 0ULL) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, t, CapabilityState::Writing);
@@ -657,19 +822,23 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::RewindTopN: {
           const auto& op = InstructionGet<RewindTopNInstruction>(inst);
+          if (op.top_n.value() >= top_n_count || pc + 1U >= n) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::size_t t = top_n_base + op.top_n.value();
-          if (GetCap4(caps, t) != static_cast<std::uint8_t>(CapabilityState::Writing) ||
-              pc + 1U >= n) {
+          if (GetCap4(caps, t) != static_cast<std::uint8_t>(CapabilityState::Writing))
+              [[unlikely]] {
             return std::nullopt;
           }
           std::uint64_t k_pos = caps;
           SetCap4(k_pos, t, CapabilityState::Positioned);
-          if (!merge_edge(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pos})) {
+          if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pos},
+                               false)) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, t, CapabilityState::Exhausted);
           if (!merge_edge(op.empty_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -677,8 +846,10 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::ReadTopNField: {
           const auto& op = InstructionGet<ReadTopNFieldInstruction>(inst);
-          if (GetCap4(caps, top_n_base + op.top_n.value()) !=
-              static_cast<std::uint8_t>(CapabilityState::Positioned)) {
+          if (op.top_n.value() >= top_n_count ||
+              op.field >= input.top_ns[op.top_n.value()].field_count || !reg_ok(op.output) ||
+              GetCap4(caps, top_n_base + op.top_n.value()) !=
+                  static_cast<std::uint8_t>(CapabilityState::Positioned)) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -686,10 +857,13 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::NextTopN: {
           const auto& op = InstructionGet<NextTopNInstruction>(inst);
+          if (op.top_n.value() >= top_n_count) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::size_t t = top_n_base + op.top_n.value();
           if (GetCap4(caps, t) != static_cast<std::uint8_t>(CapabilityState::Positioned) ||
               !merge_edge(op.next_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, t, CapabilityState::Exhausted);
@@ -697,28 +871,38 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::ResetTopN: {
           const auto& op = InstructionGet<ResetTopNInstruction>(inst);
+          if (op.top_n.value() >= top_n_count ||
+              (op.residual_bound.has_value() && !reg_ok(*op.residual_bound))) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::size_t t = top_n_base + op.top_n.value();
           if (GetCap4(caps, t) == static_cast<std::uint8_t>(CapabilityState::Closed) ||
               (op.residual_bound.has_value() &&
-               (regs & (std::uint64_t{1} << op.residual_bound->value())) == 0ULL)) {
+               (regs & (std::uint64_t{1} << op.residual_bound->value())) == 0ULL)) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, t, CapabilityState::Writing);
           break;
         }
         case InstructionKind::CloseTopN: {
-          const std::size_t t =
-              top_n_base + InstructionGet<CloseTopNInstruction>(inst).top_n.value();
-          if (GetCap4(caps, t) == static_cast<std::uint8_t>(CapabilityState::Closed)) {
+          const auto& op = InstructionGet<CloseTopNInstruction>(inst);
+          if (op.top_n.value() >= top_n_count) [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::size_t t = top_n_base + op.top_n.value();
+          if (GetCap4(caps, t) == static_cast<std::uint8_t>(CapabilityState::Closed)) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, t, CapabilityState::Closed);
           break;
         }
         case InstructionKind::OpenHashGroup: {
-          const std::size_t h =
-              hash_group_base + InstructionGet<OpenHashGroupInstruction>(inst).hash_group.value();
-          if (GetCap4(caps, h) != static_cast<std::uint8_t>(CapabilityState::Closed)) {
+          const auto& op = InstructionGet<OpenHashGroupInstruction>(inst);
+          if (op.hash_group.value() >= hash_group_count) [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::size_t h = hash_group_base + op.hash_group.value();
+          if (GetCap4(caps, h) != static_cast<std::uint8_t>(CapabilityState::Closed)) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, h, CapabilityState::Writing);
@@ -726,29 +910,38 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::StepHashGroup: {
           const auto& op = InstructionGet<StepHashGroupInstruction>(inst);
+          if (op.hash_group.value() >= hash_group_count ||
+              op.value_count != input.hash_groups[op.hash_group.value()].step_value_count ||
+              !range_ok(op.first_value, op.value_count)) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::size_t h = hash_group_base + op.hash_group.value();
           const std::uint64_t req = RegRangeMask(op.first_value.value(), op.value_count);
           if (GetCap4(caps, h) != static_cast<std::uint8_t>(CapabilityState::Writing) ||
-              (regs & req) != req) {
+              (regs & req) != req) [[unlikely]] {
             return std::nullopt;
           }
           break;
         }
         case InstructionKind::RewindHashGroup: {
           const auto& op = InstructionGet<RewindHashGroupInstruction>(inst);
+          if (op.hash_group.value() >= hash_group_count || pc + 1U >= n) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::size_t h = hash_group_base + op.hash_group.value();
-          if (GetCap4(caps, h) != static_cast<std::uint8_t>(CapabilityState::Writing) ||
-              pc + 1U >= n) {
+          if (GetCap4(caps, h) != static_cast<std::uint8_t>(CapabilityState::Writing))
+              [[unlikely]] {
             return std::nullopt;
           }
           std::uint64_t k_pos = caps;
           SetCap4(k_pos, h, CapabilityState::Positioned);
-          if (!merge_edge(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pos})) {
+          if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pos},
+                               false)) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, h, CapabilityState::Exhausted);
           if (!merge_edge(op.empty_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -756,8 +949,11 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::ReadHashGroupField: {
           const auto& op = InstructionGet<ReadHashGroupFieldInstruction>(inst);
-          if (GetCap4(caps, hash_group_base + op.hash_group.value()) !=
-              static_cast<std::uint8_t>(CapabilityState::Positioned)) {
+          if (op.hash_group.value() >= hash_group_count ||
+              op.field >= input.hash_groups[op.hash_group.value()].output_field_count() ||
+              !reg_ok(op.output) ||
+              GetCap4(caps, hash_group_base + op.hash_group.value()) !=
+                  static_cast<std::uint8_t>(CapabilityState::Positioned)) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -765,28 +961,38 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::NextHashGroup: {
           const auto& op = InstructionGet<NextHashGroupInstruction>(inst);
+          if (op.hash_group.value() >= hash_group_count) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::size_t h = hash_group_base + op.hash_group.value();
           if (GetCap4(caps, h) != static_cast<std::uint8_t>(CapabilityState::Positioned) ||
               !merge_edge(op.next_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, h, CapabilityState::Exhausted);
           break;
         }
         case InstructionKind::CloseHashGroup: {
-          const std::size_t h =
-              hash_group_base + InstructionGet<CloseHashGroupInstruction>(inst).hash_group.value();
-          if (GetCap4(caps, h) == static_cast<std::uint8_t>(CapabilityState::Closed)) {
+          const auto& op = InstructionGet<CloseHashGroupInstruction>(inst);
+          if (op.hash_group.value() >= hash_group_count) [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::size_t h = hash_group_base + op.hash_group.value();
+          if (GetCap4(caps, h) == static_cast<std::uint8_t>(CapabilityState::Closed)) [[unlikely]] {
             return std::nullopt;
           }
           SetCap4(caps, h, CapabilityState::Closed);
           break;
         }
         case InstructionKind::OpenAggregate: {
-          const std::size_t a =
-              agg_base + InstructionGet<OpenAggregateInstruction>(inst).aggregate.value();
-          if (GetCap4(caps, a) != static_cast<std::uint8_t>(AggregateCapabilityState::Closed)) {
+          const auto& op = InstructionGet<OpenAggregateInstruction>(inst);
+          if (op.aggregate.value() >= agg_count) [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::size_t a = agg_base + op.aggregate.value();
+          if (GetCap4(caps, a) != static_cast<std::uint8_t>(AggregateCapabilityState::Closed))
+              [[unlikely]] {
             return std::nullopt;
           }
           SetAggCap4(caps, a, AggregateCapabilityState::Accumulating);
@@ -794,12 +1000,19 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::StepAggregate: {
           const auto& op = InstructionGet<StepAggregateInstruction>(inst);
-          const std::size_t a = agg_base + op.aggregate.value();
+          if (op.aggregate.value() >= agg_count) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::uint32_t arg_cnt = input.aggregates[op.aggregate.value()].argument_count;
+          if (!range_ok(op.first_argument, arg_cnt) ||
+              (op.effect_output.has_value() && !reg_ok(*op.effect_output))) [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::size_t a = agg_base + op.aggregate.value();
           const std::uint64_t req = RegRangeMask(op.first_argument.value(), arg_cnt);
           if (GetCap4(caps, a) !=
                   static_cast<std::uint8_t>(AggregateCapabilityState::Accumulating) ||
-              (regs & req) != req) {
+              (regs & req) != req) [[unlikely]] {
             return std::nullopt;
           }
           if (op.effect_output.has_value()) {
@@ -809,9 +1022,12 @@ template <std::size_t MaxInsns>
         }
         case InstructionKind::FinalizeAggregate: {
           const auto& op = InstructionGet<FinalizeAggregateInstruction>(inst);
+          if (op.aggregate.value() >= agg_count || !reg_ok(op.output)) [[unlikely]] {
+            return std::nullopt;
+          }
           const std::size_t a = agg_base + op.aggregate.value();
-          if (GetCap4(caps, a) !=
-              static_cast<std::uint8_t>(AggregateCapabilityState::Accumulating)) {
+          if (GetCap4(caps, a) != static_cast<std::uint8_t>(AggregateCapabilityState::Accumulating))
+              [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -819,18 +1035,26 @@ template <std::size_t MaxInsns>
           break;
         }
         case InstructionKind::ResetAggregate: {
-          const std::size_t a =
-              agg_base + InstructionGet<ResetAggregateInstruction>(inst).aggregate.value();
-          if (GetCap4(caps, a) != static_cast<std::uint8_t>(AggregateCapabilityState::Finalized)) {
+          const auto& op = InstructionGet<ResetAggregateInstruction>(inst);
+          if (op.aggregate.value() >= agg_count) [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::size_t a = agg_base + op.aggregate.value();
+          if (GetCap4(caps, a) != static_cast<std::uint8_t>(AggregateCapabilityState::Finalized))
+              [[unlikely]] {
             return std::nullopt;
           }
           SetAggCap4(caps, a, AggregateCapabilityState::Accumulating);
           break;
         }
         case InstructionKind::CloseAggregate: {
-          const std::size_t a =
-              agg_base + InstructionGet<CloseAggregateInstruction>(inst).aggregate.value();
-          if (GetCap4(caps, a) != static_cast<std::uint8_t>(AggregateCapabilityState::Finalized)) {
+          const auto& op = InstructionGet<CloseAggregateInstruction>(inst);
+          if (op.aggregate.value() >= agg_count) [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::size_t a = agg_base + op.aggregate.value();
+          if (GetCap4(caps, a) != static_cast<std::uint8_t>(AggregateCapabilityState::Finalized))
+              [[unlikely]] {
             return std::nullopt;
           }
           SetAggCap4(caps, a, AggregateCapabilityState::Closed);
@@ -844,29 +1068,42 @@ template <std::size_t MaxInsns>
         break;
       }
       const std::size_t next_pc = pc + 1U;
-      if (next_pc >= n) {
+      if (next_pc >= n) [[unlikely]] {
         return std::nullopt;
       }
-      if (!TestBit4(merge_targets, next_pc)) {
-        if (edge_words > limits.maximum_analysis_edge_words - processed_edge_words) {
+      if (!test_bit(reachable, next_pc)) [[likely]] {
+        if (edge_words > limits.maximum_analysis_edge_words - processed_edge_words) [[unlikely]] {
           return std::nullopt;
         }
         processed_edge_words += edge_words;
-        if (!test_bit(reachable, next_pc)) {
-          set_bit(reachable, next_pc);
-          ++reachable_count;
-        }
+        set_bit(reachable, next_pc);
+        ++reachable_count;
+        st_regs[next_pc] = regs;
+        st_curs[next_pc] = curs;
+        st_caps[next_pc] = caps;
         pc = next_pc;
         continue;
       }
-      if (!merge_edge(next_pc, FastPackedState{.regs = regs, .curs = curs, .caps = caps})) {
+      if (!test_bit(jump_targets, next_pc)) {
+        if (edge_words > limits.maximum_analysis_edge_words - processed_edge_words ||
+            st_curs[next_pc] != curs || st_caps[next_pc] != caps) [[unlikely]] {
+          return std::nullopt;
+        }
+        processed_edge_words += edge_words;
+        set_bit(revisited, next_pc);
+        st_regs[next_pc] &= regs;
+        pc = next_pc;
+        continue;
+      }
+      if (!merge_edge_impl(next_pc, FastPackedState{.regs = regs, .curs = curs, .caps = caps},
+                           false)) [[unlikely]] {
         return std::nullopt;
       }
       break;
     }
   }
 
-  if (reachable_count != n) {
+  if (reachable_count != n) [[unlikely]] {
     return std::nullopt;
   }
 
@@ -908,554 +1145,32 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
   }
   const std::size_t sorter_count = input.sorters.size();
   const std::size_t top_n_count = input.top_ns.size();
+  const std::size_t relation_count = input.relations.size();
   const std::size_t hash_group_count = input.hash_groups.size();
   const std::size_t hash_join_count = input.hash_joins.size();
-  const std::size_t relation_count = input.relations.size();
   const std::size_t agg_count = input.aggregates.size();
-  const std::size_t top_n_base = sorter_count;
-  const std::size_t hash_group_base = top_n_base + top_n_count;
-  const std::size_t hash_join_base = hash_group_base + hash_group_count;
-  const std::size_t relation_base = hash_join_base + hash_join_count;
-  const std::size_t agg_base = relation_base + relation_count;
-  const std::size_t cap_count = agg_base + agg_count;
-  if (cap_count > 16U || hash_join_count != 0U || relation_count != 0U) {
+  if (relation_count != 0U || hash_join_count != 0U) {
     return std::nullopt;
   }
+  const std::size_t total_caps = sorter_count + top_n_count + hash_group_count + agg_count;
+  if (total_caps > 16U) {
+    return std::nullopt;
+  }
+  const std::size_t top_n_base = sorter_count;
+  const std::size_t hash_group_base = top_n_base + top_n_count;
+  const std::size_t agg_base = hash_group_base + hash_group_count;
 
-  const std::size_t reg_words = input.register_count > 0U ? 1U : 0U;
-  const std::size_t cur_words = storage_cursor_count > 0U ? 1U : 0U;
-  const std::size_t cap_words = cap_count > 0U ? 1U : 0U;
+  const std::size_t reg_words = CeilingDivide(input.register_count, kBitsPerWord);
+  const std::size_t cur_words = CeilingDivide(storage_cursor_count, kCursorsPerWord);
+  const std::size_t cap_words = CeilingDivide(total_caps, kCapabilitiesPerWord);
   const std::size_t state_words = reg_words + cur_words + cap_words;
-  const std::size_t bitset_words = CeilingDivide(n, kBitsPerWord);
+  const std::size_t instruction_words = CeilingDivide(n, kBitsPerWord);
   const std::size_t analysis_words =
-      (n * state_words) + (bitset_words * 3U) + CeilingDivide(n, 2U) + state_words;
+      (n * state_words) + (instruction_words * 3U) + CeilingDivide(n, 2U) + state_words;
   if (analysis_words > limits.maximum_analysis_words) {
     return std::nullopt;
   }
 
-  const std::uint32_t reg_count = input.register_count;
-  const std::size_t const_count = input.constants.size();
-  const std::uint32_t param_count = input.parameter_count;
-  const std::size_t sym_count = input.symbols.size();
-  const std::size_t cmp_count = input.record_comparisons.size();
-  const std::size_t res_col_count = input.result_columns.size();
-
-  const auto reg_ok = [reg_count](RegisterId r) noexcept -> bool { return r.value() < reg_count; };
-  const auto range_ok = [reg_count](RegisterId first, std::uint32_t count) noexcept -> bool {
-    return first.value() <= reg_count && count <= reg_count - first.value();
-  };
-
-  std::array<std::uint64_t, kFastBitsetWords> merge_targets{};
-  SetBit4(merge_targets, 0U);
-  const auto mark_target = [&](InstructionAddress target) noexcept -> bool {
-    const std::size_t t = target.value();
-    if (t >= n) {
-      return false;
-    }
-    SetBit4(merge_targets, t);
-    return true;
-  };
-
-  // Pass 1: validate every instruction's operands/enums/storage kinds and mark branch targets.
-  for (std::size_t idx = 0U; idx < n; ++idx) {
-    const Instruction& inst = input.instructions[idx];
-    switch (InstructionKindOf(inst)) {
-      case InstructionKind::Halt:
-        break;
-      case InstructionKind::LoadConstant: {
-        const auto& op = InstructionGet<LoadConstantInstruction>(inst);
-        if (op.constant.value() >= const_count || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::LoadParameter: {
-        const auto& op = InstructionGet<LoadParameterInstruction>(inst);
-        if (op.parameter.value() >= param_count || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::Copy: {
-        const auto& op = InstructionGet<CopyInstruction>(inst);
-        if (!reg_ok(op.input) || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::Move: {
-        const auto& op = InstructionGet<MoveInstruction>(inst);
-        if (op.count == 0U || !range_ok(op.first_input, op.count) ||
-            !range_ok(op.first_output, op.count)) {
-          return std::nullopt;
-        }
-        if (op.first_input.value() < op.first_output.value() + op.count &&
-            op.first_output.value() < op.first_input.value() + op.count) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::Unary: {
-        const auto& op = InstructionGet<UnaryInstruction>(inst);
-        if (!IsValid(op.operation) || !reg_ok(op.input) || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::Binary: {
-        const auto& op = InstructionGet<BinaryInstruction>(inst);
-        if (!IsValid(op.operation) || !reg_ok(op.left) || !reg_ok(op.right) || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::ApplyAffinity: {
-        const auto& op = InstructionGet<ApplyAffinityInstruction>(inst);
-        if (!IsValid(op.affinity) || !reg_ok(op.input) || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::MustBeInteger: {
-        const auto& op = InstructionGet<MustBeIntegerInstruction>(inst);
-        if (!reg_ok(op.input) || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::RealAffinity: {
-        const auto& op = InstructionGet<RealAffinityInstruction>(inst);
-        if (!reg_ok(op.input) || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::RealStorageAffinity: {
-        const auto& op = InstructionGet<RealStorageAffinityInstruction>(inst);
-        if (!reg_ok(op.input) || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::Cast: {
-        const auto& op = InstructionGet<CastInstruction>(inst);
-        if (!IsValid(op.target) || !reg_ok(op.input) || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::Compare: {
-        const auto& op = InstructionGet<CompareInstruction>(inst);
-        if (!IsValid(op.comparison) || !IsValid(op.affinity) || op.collation.value() >= sym_count ||
-            !reg_ok(op.left) || !reg_ok(op.right) || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::CompareRecords: {
-        const auto& op = InstructionGet<CompareRecordsInstruction>(inst);
-        if (op.comparison.value() >= cmp_count) {
-          return std::nullopt;
-        }
-        const std::uint32_t fc = input.record_comparisons[op.comparison.value()].field_count;
-        if (!range_ok(op.left_first, fc) || !range_ok(op.right_first, fc) || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::CallScalar: {
-        const auto& op = InstructionGet<CallScalarInstruction>(inst);
-        if (op.function.value() >= sym_count || op.collation.value() >= sym_count ||
-            !range_ok(op.first_argument, op.argument_count) || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::CallColumnScalar: {
-        const auto& op = InstructionGet<CallColumnScalarInstruction>(inst);
-        if (op.cursor.value() >= read_cursor_count ||
-            op.field.value() >= input.cursors[op.cursor.value()].fields.size() ||
-            op.function.value() >= sym_count || !reg_ok(op.argument) || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::EncodeRecord: {
-        const auto& op = InstructionGet<EncodeRecordInstruction>(inst);
-        if (op.value_count == 0U || !range_ok(op.first_value, op.value_count) ||
-            !reg_ok(op.output) ||
-            (op.output.value() >= op.first_value.value() &&
-             op.output.value() - op.first_value.value() < op.value_count)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::Jump: {
-        if (!mark_target(InstructionGet<JumpInstruction>(inst).target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::JumpIf: {
-        const auto& op = InstructionGet<JumpIfInstruction>(inst);
-        if (!IsValid(op.condition) || !reg_ok(op.input) || !mark_target(op.target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::Once: {
-        const auto& op = InstructionGet<OnceInstruction>(inst);
-        if (op.site.value() >= input.once_site_count || !mark_target(op.already_seen_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::ResultRow: {
-        const auto& op = InstructionGet<ResultRowInstruction>(inst);
-        if (input.statement_kind != ProgramStatementKind::Select || op.count != res_col_count ||
-            !range_ok(op.first, op.count)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::OpenRead: {
-        if (InstructionGet<OpenReadCursorInstruction>(inst).cursor.value() >= read_cursor_count) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::Close: {
-        if (InstructionGet<CloseCursorInstruction>(inst).cursor.value() >= read_cursor_count) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::NullRow: {
-        if (InstructionGet<NullRowInstruction>(inst).cursor.value() >= read_cursor_count) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::Rewind: {
-        const auto& op = InstructionGet<RewindInstruction>(inst);
-        if (op.cursor.value() >= read_cursor_count ||
-            input.cursors[op.cursor.value()].storage == CursorStorageKind::VirtualTable ||
-            !mark_target(op.empty_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::Next: {
-        const auto& op = InstructionGet<NextInstruction>(inst);
-        if (op.cursor.value() >= read_cursor_count || !mark_target(op.next_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::Last: {
-        const auto& op = InstructionGet<LastInstruction>(inst);
-        if (op.cursor.value() >= read_cursor_count ||
-            input.cursors[op.cursor.value()].storage == CursorStorageKind::VirtualTable ||
-            !mark_target(op.empty_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::Previous: {
-        const auto& op = InstructionGet<PreviousInstruction>(inst);
-        if (op.cursor.value() >= read_cursor_count ||
-            input.cursors[op.cursor.value()].storage == CursorStorageKind::VirtualTable ||
-            !mark_target(op.previous_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::SeekRowId: {
-        const auto& op = InstructionGet<SeekRowIdInstruction>(inst);
-        if (op.cursor.value() >= read_cursor_count || !IsValid(op.mode) ||
-            input.cursors[op.cursor.value()].storage != CursorStorageKind::RowIdTable ||
-            !reg_ok(op.key) || !mark_target(op.missing_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::SeekTableRowId: {
-        const auto& op = InstructionGet<SeekTableRowIdInstruction>(inst);
-        if (op.cursor.value() >= read_cursor_count) {
-          return std::nullopt;
-        }
-        const ReadCursorDescriptor& c = input.cursors[op.cursor.value()];
-        if (op.without_rowid_pk_count > 0U) {
-          if (c.storage != CursorStorageKind::Index ||
-              op.without_rowid_pk_count != c.index_key_field_count ||
-              !range_ok(op.key, op.without_rowid_pk_count)) {
-            return std::nullopt;
-          }
-        } else if (c.storage != CursorStorageKind::RowIdTable || !reg_ok(op.key)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::SeekIndex: {
-        const auto& op = InstructionGet<SeekIndexInstruction>(inst);
-        if (op.cursor.value() >= read_cursor_count || !IsValid(op.mode)) {
-          return std::nullopt;
-        }
-        const ReadCursorDescriptor& c = input.cursors[op.cursor.value()];
-        if (c.storage != CursorStorageKind::Index || op.key_count == 0U ||
-            op.key_count > c.index_columns.size() || !range_ok(op.first_key, op.key_count) ||
-            !mark_target(op.missing_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::CheckIndexRange: {
-        const auto& op = InstructionGet<CheckIndexRangeInstruction>(inst);
-        if (op.cursor.value() >= read_cursor_count || !IsValid(op.mode)) {
-          return std::nullopt;
-        }
-        const ReadCursorDescriptor& c = input.cursors[op.cursor.value()];
-        if (c.storage != CursorStorageKind::Index || op.key_count == 0U ||
-            op.key_count > c.index_columns.size() || !range_ok(op.first_key, op.key_count) ||
-            !mark_target(op.end_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::ReadField: {
-        const auto& op = InstructionGet<ReadFieldInstruction>(inst);
-        if (op.cursor.value() >= read_cursor_count ||
-            op.field.value() >= input.cursors[op.cursor.value()].fields.size() ||
-            (op.missing_value_affinity.has_value() && !IsValid(*op.missing_value_affinity)) ||
-            !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::ReadRowId: {
-        const auto& op = InstructionGet<ReadRowIdInstruction>(inst);
-        if (op.cursor.value() >= read_cursor_count || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        const CursorStorageKind st = input.cursors[op.cursor.value()].storage;
-        if (st != CursorStorageKind::RowIdTable && st != CursorStorageKind::VirtualTable) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::OpenSorter: {
-        if (InstructionGet<OpenSorterInstruction>(inst).sorter.value() >= sorter_count) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::InsertSorter: {
-        const auto& op = InstructionGet<InsertSorterInstruction>(inst);
-        if (op.sorter.value() >= sorter_count ||
-            op.value_count != input.sorters[op.sorter.value()].field_count ||
-            !range_ok(op.first_value, op.value_count)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::InsertEncodedSorter: {
-        const auto& op = InstructionGet<InsertEncodedSorterInstruction>(inst);
-        if (op.sorter.value() >= sorter_count || !reg_ok(op.record)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::RewindSorter: {
-        const auto& op = InstructionGet<RewindSorterInstruction>(inst);
-        if (op.sorter.value() >= sorter_count ||
-            input.sorters[op.sorter.value()].index_refill_cursor.has_value() ||
-            !mark_target(op.empty_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::ReadSorterField: {
-        const auto& op = InstructionGet<ReadSorterFieldInstruction>(inst);
-        if (op.sorter.value() >= sorter_count ||
-            op.field >= input.sorters[op.sorter.value()].field_count || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::NextSorter: {
-        const auto& op = InstructionGet<NextSorterInstruction>(inst);
-        if (op.sorter.value() >= sorter_count || !mark_target(op.next_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::ResetSorter: {
-        const auto& op = InstructionGet<ResetSorterInstruction>(inst);
-        if (op.sorter.value() >= sorter_count ||
-            input.sorters[op.sorter.value()].index_refill_cursor.has_value()) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::CloseSorter: {
-        if (InstructionGet<CloseSorterInstruction>(inst).sorter.value() >= sorter_count) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::OpenTopN: {
-        const auto& op = InstructionGet<OpenTopNInstruction>(inst);
-        if (op.top_n.value() >= top_n_count || !reg_ok(op.bound)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::CheckTopN: {
-        const auto& op = InstructionGet<CheckTopNInstruction>(inst);
-        if (op.top_n.value() >= top_n_count ||
-            op.key_count != input.top_ns[op.top_n.value()].key_field_count ||
-            !range_ok(op.first_key, op.key_count) || !mark_target(op.rejected_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::InsertTopN: {
-        const auto& op = InstructionGet<InsertTopNInstruction>(inst);
-        if (op.top_n.value() >= top_n_count ||
-            op.value_count != input.top_ns[op.top_n.value()].field_count ||
-            !range_ok(op.first_value, op.value_count)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::InsertEncodedTopN: {
-        const auto& op = InstructionGet<InsertEncodedTopNInstruction>(inst);
-        if (op.top_n.value() >= top_n_count || !reg_ok(op.record)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::RewindTopN: {
-        const auto& op = InstructionGet<RewindTopNInstruction>(inst);
-        if (op.top_n.value() >= top_n_count || !mark_target(op.empty_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::ReadTopNField: {
-        const auto& op = InstructionGet<ReadTopNFieldInstruction>(inst);
-        if (op.top_n.value() >= top_n_count ||
-            op.field >= input.top_ns[op.top_n.value()].field_count || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::NextTopN: {
-        const auto& op = InstructionGet<NextTopNInstruction>(inst);
-        if (op.top_n.value() >= top_n_count || !mark_target(op.next_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::ResetTopN: {
-        const auto& op = InstructionGet<ResetTopNInstruction>(inst);
-        if (op.top_n.value() >= top_n_count ||
-            (op.residual_bound.has_value() && !reg_ok(*op.residual_bound))) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::CloseTopN: {
-        if (InstructionGet<CloseTopNInstruction>(inst).top_n.value() >= top_n_count) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::OpenHashGroup: {
-        if (InstructionGet<OpenHashGroupInstruction>(inst).hash_group.value() >= hash_group_count) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::StepHashGroup: {
-        const auto& op = InstructionGet<StepHashGroupInstruction>(inst);
-        if (op.hash_group.value() >= hash_group_count ||
-            op.value_count != input.hash_groups[op.hash_group.value()].step_value_count ||
-            !range_ok(op.first_value, op.value_count)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::RewindHashGroup: {
-        const auto& op = InstructionGet<RewindHashGroupInstruction>(inst);
-        if (op.hash_group.value() >= hash_group_count || !mark_target(op.empty_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::ReadHashGroupField: {
-        const auto& op = InstructionGet<ReadHashGroupFieldInstruction>(inst);
-        if (op.hash_group.value() >= hash_group_count ||
-            op.field >= input.hash_groups[op.hash_group.value()].output_field_count() ||
-            !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::NextHashGroup: {
-        const auto& op = InstructionGet<NextHashGroupInstruction>(inst);
-        if (op.hash_group.value() >= hash_group_count || !mark_target(op.next_target)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::CloseHashGroup: {
-        if (InstructionGet<CloseHashGroupInstruction>(inst).hash_group.value() >=
-            hash_group_count) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::OpenAggregate: {
-        if (InstructionGet<OpenAggregateInstruction>(inst).aggregate.value() >= agg_count) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::StepAggregate: {
-        const auto& op = InstructionGet<StepAggregateInstruction>(inst);
-        if (op.aggregate.value() >= agg_count ||
-            !range_ok(op.first_argument, input.aggregates[op.aggregate.value()].argument_count) ||
-            (op.effect_output.has_value() && !reg_ok(*op.effect_output))) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::FinalizeAggregate: {
-        const auto& op = InstructionGet<FinalizeAggregateInstruction>(inst);
-        if (op.aggregate.value() >= agg_count || !reg_ok(op.output)) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::ResetAggregate: {
-        if (InstructionGet<ResetAggregateInstruction>(inst).aggregate.value() >= agg_count) {
-          return std::nullopt;
-        }
-        break;
-      }
-      case InstructionKind::CloseAggregate: {
-        if (InstructionGet<CloseAggregateInstruction>(inst).aggregate.value() >= agg_count) {
-          return std::nullopt;
-        }
-        break;
-      }
-      default:
-        return std::nullopt;
-    }
-  }
-
-  // Pass 2: 3-register {regs, curs, caps} dataflow worklist with compact stack framing.
   const FastDataflowConfig cfg{
       .owned_bytes = owned_bytes,
       .analysis_words = analysis_words,
@@ -1466,9 +1181,12 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
       .agg_count = agg_count,
   };
   if (n <= 64U) [[likely]] {
-    return RunSingleScopeDataflowFast<64U>(input, limits, cfg, merge_targets);
+    return RunSinglePassVerifyAndDataflowFast<64U>(input, limits, cfg);
   }
-  return RunSingleScopeDataflowFast<kMaxFastInstructions>(input, limits, cfg, merge_targets);
+  if (n <= 128U) {
+    return RunSinglePassVerifyAndDataflowFast<128U>(input, limits, cfg);
+  }
+  return RunSinglePassVerifyAndDataflowFast<kMaxFastInstructions>(input, limits, cfg);
 }
 
 }  // namespace modern_sqlite::bytecode_detail

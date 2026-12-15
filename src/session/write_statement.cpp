@@ -133,6 +133,36 @@ WriteStatement::Impl::Impl(std::shared_ptr<WriteSession::State> shared_state,
 
 WriteStatement::Impl::~Impl() { FinalizeNoThrow(); }
 
+void WriteStatement::Impl::Reinitialize(std::shared_ptr<WriteSession::State> shared_state,
+                                        std::string_view retained_sql, CompiledStatement compiled,
+                                        bool allow_vtabs) {
+  sql.assign(retained_sql);
+  state = std::move(shared_state);
+  parameter_names = std::move(compiled.parameter_names);
+  execution = std::move(compiled.execution);
+  cold = std::move(compiled.cold);
+  active_statement.reset();
+  active_fast_statement.reset();
+  extra_statements.Discard();
+  pending_changes.reset();
+  pending_deferred_fk.reset();
+  pending_deferred_imm_fk.reset();
+  candidate_generation.reset();
+  last_error.reset();
+  compiled_fk_config_generation = state != nullptr ? state->fk_config_generation : 0U;
+  compiled_registration_generation = state != nullptr ? state->registrations.generation() : 0U;
+  metadata_version = 1U;
+  reprepare_count = 0U;
+  cache_slot = compiled.cache_slot;
+  lifecycle = StatementState::Ready;
+  allow_virtual_tables = allow_vtabs;
+  refreshes_catalog = compiled.refreshes_catalog;
+  authorized_noop = compiled.authorized_noop;
+  success_pending = false;
+  deferred_done_after_fast_step = false;
+  RefreshFastStepEligible();
+}
+
 Result<void> WriteStatement::Impl::Recompile() {
   if (state->pending_deserialized_error.has_value()) {
     return std::unexpected(*state->pending_deserialized_error);
@@ -1028,18 +1058,26 @@ Status WriteStatement::Impl::Reset() {
   return ResetForReexecution(true);
 }
 
-Status WriteStatement::Impl::Finalize() {
+Status WriteStatement::Impl::Finalize(std::shared_ptr<WriteSession::State>* released_state) {
   if (lifecycle == StatementState::Finalized) {
     return {};
   }
   if (lifecycle == StatementState::Done && fast_step_eligible && !HasActiveStatement() &&
       !success_pending && execution != nullptr && cold == nullptr &&
       cache_slot == session_detail::PreparedReadCache::kNoSlot && !deferred_done_after_fast_step) {
+    if (state != nullptr && state->recycled_vm.empty()) {
+      state->recycled_vm = std::move(execution->vm).ReleaseStorageForReuse();
+    }
     execution.reset();
     parameter_names.clear();
     sql.clear();
     lifecycle = StatementState::Finalized;
-    state.reset();
+    fast_step_eligible = false;
+    if (released_state != nullptr) {
+      *released_state = std::move(state);
+    } else {
+      state.reset();
+    }
     return {};
   }
   const bool had_active = HasActiveStatement() || lifecycle == StatementState::Row;
@@ -1080,6 +1118,10 @@ Status WriteStatement::Impl::Finalize() {
     state->prepared_cache.TryRecycle(cache_slot, std::move(execution), state->catalog_generation,
                                      state->registrations.generation());
   }
+  if (!error.has_value() && execution != nullptr && state != nullptr &&
+      state->recycled_vm.empty()) {
+    state->recycled_vm = std::move(execution->vm).ReleaseStorageForReuse();
+  }
   cache_slot = session_detail::PreparedReadCache::kNoSlot;
   execution.reset();
   cold.reset();
@@ -1087,7 +1129,12 @@ Status WriteStatement::Impl::Finalize() {
   parameter_names.clear();
   sql.clear();
   lifecycle = StatementState::Finalized;
-  state.reset();
+  fast_step_eligible = false;
+  if (released_state != nullptr && !error.has_value()) {
+    *released_state = std::move(state);
+  } else {
+    state.reset();
+  }
   if (error.has_value()) {
     return std::unexpected(std::move(*error));
   }
@@ -1134,7 +1181,8 @@ Error WriteStatement::Impl::FailForOutOfMemory(bool executing_statement) noexcep
   return error;
 }
 
-void WriteStatement::Impl::FinalizeNoThrow() noexcept {
+void WriteStatement::Impl::FinalizeNoThrow(
+    std::shared_ptr<WriteSession::State>* released_state) noexcept {
   if (lifecycle == StatementState::Finalized) {
     return;
   }
@@ -1172,6 +1220,9 @@ void WriteStatement::Impl::FinalizeNoThrow() noexcept {
     state->prepared_cache.TryRecycle(cache_slot, std::move(execution), state->catalog_generation,
                                      state->registrations.generation());
   }
+  if (execution != nullptr && state != nullptr && state->recycled_vm.empty()) {
+    state->recycled_vm = std::move(execution->vm).ReleaseStorageForReuse();
+  }
   cache_slot = session_detail::PreparedReadCache::kNoSlot;
   execution.reset();
   cold.reset();
@@ -1181,13 +1232,49 @@ void WriteStatement::Impl::FinalizeNoThrow() noexcept {
   last_error.reset();
   lifecycle = StatementState::Finalized;
   fast_step_eligible = false;
-  state.reset();
+  if (released_state != nullptr) {
+    *released_state = std::move(state);
+  } else {
+    state.reset();
+  }
+}
+
+void WriteStatement::Impl::TryRecycle(std::shared_ptr<WriteSession::State>& pool_state,
+                                      std::unique_ptr<WriteStatement::Impl>& impl) noexcept {
+  if (pool_state != nullptr && impl != nullptr && pool_state->recycled_statement == nullptr &&
+      impl->lifecycle == StatementState::Finalized && impl->state == nullptr &&
+      impl->execution == nullptr && impl->cold == nullptr && impl->sql.capacity() <= 4096U &&
+      impl->parameter_names.capacity() <= 64U) {
+    pool_state->recycled_statement = std::move(impl);
+  }
 }
 
 WriteStatement::WriteStatement(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
-WriteStatement::WriteStatement(WriteStatement&&) noexcept = default;
-WriteStatement& WriteStatement::operator=(WriteStatement&&) noexcept = default;
-WriteStatement::~WriteStatement() = default;
+
+WriteStatement::WriteStatement(WriteStatement&& other) noexcept
+    : impl_(std::move(other.impl_)), finalized_(std::exchange(other.finalized_, false)) {}
+
+WriteStatement& WriteStatement::operator=(WriteStatement&& other) noexcept {
+  if (this != &other) {
+    if (impl_ != nullptr) {
+      std::shared_ptr<WriteSession::State> pool_state;
+      impl_->FinalizeNoThrow(&pool_state);
+      Impl::TryRecycle(pool_state, impl_);
+      impl_.reset();
+    }
+    impl_ = std::move(other.impl_);
+    finalized_ = std::exchange(other.finalized_, false);
+  }
+  return *this;
+}
+
+WriteStatement::~WriteStatement() {
+  if (impl_ != nullptr) {
+    std::shared_ptr<WriteSession::State> pool_state;
+    impl_->FinalizeNoThrow(&pool_state);
+    Impl::TryRecycle(pool_state, impl_);
+  }
+}
 
 bool WriteStatement::valid() const noexcept { return impl_ != nullptr && impl_->valid(); }
 
@@ -1534,7 +1621,8 @@ Result<WriteStep> WriteStatement::Step() {
   }
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(Misuse("cannot step a moved-from writable statement"));
+      return std::unexpected(Misuse(finalized_ ? "cannot step a finalized writable statement"
+                                               : "cannot step a moved-from writable statement"));
     }
     if (impl_->execution != nullptr && impl_->execution->vm.has_pending_fast_error()) {
       auto finished = impl_->FinishSteppedExecution(
@@ -1583,7 +1671,8 @@ Status WriteStatement::Reset() {
   }
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(Misuse("cannot reset a moved-from writable statement"));
+      return std::unexpected(Misuse(finalized_ ? "cannot reset a finalized writable statement"
+                                               : "cannot reset a moved-from writable statement"));
     }
     return impl_->Reset();
   } catch (const std::bad_alloc&) {
@@ -1613,7 +1702,13 @@ Status WriteStatement::Finalize() {
     if (impl_ == nullptr) {
       return {};
     }
-    return impl_->Finalize();
+    std::shared_ptr<WriteSession::State> pool_state;
+    Status st = impl_->Finalize(&pool_state);
+    if (st.has_value()) {
+      finalized_ = true;
+      Impl::TryRecycle(pool_state, impl_);
+    }
+    return st;
   } catch (const std::bad_alloc&) {
     impl_->FinalizeNoThrow();
     return std::unexpected(Error::OutOfMemory());

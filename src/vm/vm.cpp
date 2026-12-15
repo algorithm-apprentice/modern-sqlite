@@ -59,6 +59,156 @@ Vm::Impl::Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimi
                               !hash_joins_.empty() || !relations_.empty() || !aggregates_.empty();
 }
 Vm::Impl::~Impl() { ClearExecution(); }
+
+void Vm::Impl::DetachForPool() noexcept {
+  ClearExecution();
+  for (RuntimeCursor& rt : cursors_) {
+    if (!recycled_table_cursor_.has_value() && rt.reusable_table_cursor.has_value()) {
+      rt.reusable_table_cursor->Close();
+      recycled_table_cursor_ = std::move(*rt.reusable_table_cursor);
+    }
+    rt.reusable_table_cursor.reset();
+    if (!recycled_index_cursor_.has_value() && rt.reusable_index_cursor.has_value()) {
+      rt.reusable_index_cursor->Close();
+      recycled_index_cursor_ = std::move(*rt.reusable_index_cursor);
+    }
+    rt.reusable_index_cursor.reset();
+  }
+  for (SqlValue& value : parameters_) {
+    if (value.type() != SqlValueType::Null || value.subtype() != 0U || value.has_pointer()) {
+      SqlValueAccess::ClearForReuse(value);
+    }
+  }
+  program_ = nullptr;
+  database_ = nullptr;
+  pager_ = nullptr;
+  catalog_generation_.reset();
+  writer_ = nullptr;
+  temporary_storage_ = nullptr;
+  interrupt_flag_ = nullptr;
+  progress_handler_ = nullptr;
+  update_hook_ = nullptr;
+  functions_ = nullptr;
+  available_collations_ = {};
+  virtual_tables_ = nullptr;
+  last_validated_pager_ = nullptr;
+  last_validated_temp_ = nullptr;
+  pending_fast_error_.reset();
+  if (!extra_databases_.empty()) {
+    extra_databases_.clear();
+  }
+}
+
+Status Vm::Impl::Rebind(const BytecodeProgram& program, VmEnvironment environment,
+                        VmLimits limits) {
+  DetachForPool();
+  program_ = &program;
+  functions_ = environment.functions_;
+  available_collations_ = environment.collations_;
+  virtual_tables_ = environment.virtual_tables_;
+  limits_ = limits;
+
+  registers_.ResetPreservingCleared(program.register_count());
+  parameters_.ResetPreservingCleared(program.parameter_count());
+
+  const std::size_t new_cursor_count = program.cursors().size();
+  const std::size_t old_cursor_count = cursors_.size();
+  const std::size_t reused_cursors = std::min(old_cursor_count, new_cursor_count);
+  for (std::size_t i = 0U; i < reused_cursors; ++i) {
+    cursors_[i].ResetForProgramRebind();
+  }
+  cursors_.ResetPreservingCleared(new_cursor_count);
+
+  const auto reset_vec = [](auto& vec, std::size_t target) {
+    if (!vec.empty() || target != 0U) {
+      vec.clear();
+      if (target != 0U) {
+        vec.resize(target);
+      }
+    }
+  };
+  reset_vec(write_cursors_, program.write_cursors().size());
+  reset_vec(sorters_, program.sorters().size());
+  reset_vec(sorter_caches_, program.sorters().size());
+  reset_vec(top_ns_, program.top_ns().size());
+  reset_vec(hash_group_configs_, program.hash_groups().size());
+  reset_vec(hash_groups_, program.hash_groups().size());
+  reset_vec(hash_join_configs_, program.hash_joins().size());
+  reset_vec(hash_joins_, program.hash_joins().size());
+  reset_vec(relations_, program.relations().size());
+  reset_vec(relation_subtypes_, program.relations().size());
+  aggregates_.ResetDefault(program.aggregates().size());
+  reset_vec(windows_, program.windows().size());
+  reset_vec(record_comparison_columns_, program.record_comparisons().size());
+  reset_vec(coroutines_, program.coroutines().size());
+  once_epochs_.ResetValue(program.once_site_count(), 0U);
+  resolved_collations_.ResetValue(program.symbols().size(), nullptr);
+  if (!resolved_calls_.empty()) {
+    resolved_calls_.clear();
+  }
+  if (!resolved_call_slots_.empty()) {
+    resolved_call_slots_.clear();
+  }
+  if (!fast_ops_.ops.empty()) {
+    fast_ops_.ops.clear();
+  }
+  if (!fast_ops_.orig_to_fast_pc.empty()) {
+    fast_ops_.orig_to_fast_pc.clear();
+  }
+  if (!fast_ops_.hoisted_constants.empty()) {
+    fast_ops_.hoisted_constants.clear();
+  }
+  if (!rowid_list_.empty()) {
+    rowid_list_.clear();
+  }
+  if (!subroutine_continuations_.empty()) {
+    subroutine_continuations_.clear();
+  }
+  if (!record_build_scratch_.empty()) {
+    record_build_scratch_.clear();
+  }
+
+  progress_op_accum_ = 0U;
+  deferred_sum_overflow_ = false;
+  peek_single_row_active_count_ = 0U;
+  fast_ops_loop_ticks_ = 0U;
+  fast_ops_attempted_ = false;
+  fast_ops_constants_loaded_ = false;
+  record_options_ = {};
+  state_ = VmState::Ready;
+  failure_action_ = VmFailureAction::Abort;
+  schema_expired_ = false;
+  program_counter_ = 0U;
+  invocation_epoch_ = 0U;
+  row_first_ = 0U;
+  row_count_ = 0U;
+  executed_instruction_count_ = 0U;
+  change_count_ = 0U;
+  last_insert_rowid_event_.reset();
+  execution_data_version_.reset();
+  attached_data_version_.reset();
+  column_cache_counter_ = 1U;
+  fast_row_epoch_ = 1U;
+  column_write_counter_ = 0U;
+  cursor_invalidation_epoch_ = 0U;
+  rowid_list_index_ = 0U;
+  rowid_list_positioned_ = false;
+  execution_dirty_ = false;
+  has_last_table_leaf_hint_ = false;
+  last_table_has_payload_ = false;
+
+  if (!program.windows().empty()) [[unlikely]] {
+    InitWindowSubtypeTracking();
+  }
+  has_any_aux_capabilities_ = !sorters_.empty() || !top_ns_.empty() || !hash_groups_.empty() ||
+                              !hash_joins_.empty() || !relations_.empty() || !aggregates_.empty();
+  Status initialized = Initialize();
+  if (!initialized.has_value()) {
+    DetachForPool();
+    return initialized;
+  }
+  return {};
+}
 Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
   if (state_ != VmState::Ready || pager_ != nullptr) {
     return std::unexpected(
@@ -322,9 +472,25 @@ const Collation& Vm::Impl::CollationFor(SymbolId symbol) const noexcept {
 Result<IndexComparisonInfo> Vm::Impl::RuntimeIndexInfo(
     std::span<const IndexColumnMetadata> metadata, std::size_t key_field_count, bool creating) const
     try {
+  const bool legacy = creating && record_options_.schema_format != DatabaseSchemaFormat::Four;
+  const IndexKeyShape shape{.key_field_count = key_field_count, .all_field_count = metadata.size()};
+  constexpr std::size_t kStackColumns = 8U;
+  if (metadata.size() <= kStackColumns) [[likely]] {
+    std::array<IndexColumnOrder, kStackColumns> stack_cols{};
+    for (std::size_t i = 0U; i < metadata.size(); ++i) {
+      const IndexColumnMetadata& column = metadata[i];
+      const bool descending = !legacy && column.order == BytecodeSortOrder::Descending;
+      stack_cols[i] = IndexColumnOrder{
+          CollationFor(column.collation),
+          descending ? IndexSortDirection::Descending : IndexSortDirection::Ascending,
+          descending ? IndexNullPlacement::Last : IndexNullPlacement::First,
+      };
+    }
+    return IndexComparisonInfo::CopyOf(
+        std::span<const IndexColumnOrder>{stack_cols.data(), metadata.size()}, shape);
+  }
   std::vector<IndexColumnOrder> columns;
   columns.reserve(metadata.size());
-  const bool legacy = creating && record_options_.schema_format != DatabaseSchemaFormat::Four;
   for (const IndexColumnMetadata& column : metadata) {
     const bool descending = !legacy && column.order == BytecodeSortOrder::Descending;
     columns.emplace_back(
@@ -332,8 +498,7 @@ Result<IndexComparisonInfo> Vm::Impl::RuntimeIndexInfo(
         descending ? IndexSortDirection::Descending : IndexSortDirection::Ascending,
         descending ? IndexNullPlacement::Last : IndexNullPlacement::First);
   }
-  return IndexComparisonInfo::CopyOf(columns, IndexKeyShape{.key_field_count = key_field_count,
-                                                            .all_field_count = metadata.size()});
+  return IndexComparisonInfo::CopyOf(columns, shape);
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
 } catch (const std::length_error&) {
@@ -986,6 +1151,19 @@ VmEnvironment VmEnvironment::Core() noexcept {
   return {CoreFunctionRegistry(), collations, nullptr};
 }
 
+Vm::RecycledStorage::RecycledStorage() noexcept = default;
+
+Vm::RecycledStorage::RecycledStorage(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+Vm::RecycledStorage::RecycledStorage(RecycledStorage&&) noexcept = default;
+
+Vm::RecycledStorage& Vm::RecycledStorage::operator=(RecycledStorage&&) noexcept = default;
+
+Vm::RecycledStorage::~RecycledStorage() = default;
+
+void Vm::RecycledStorage::Reset() noexcept { impl_.reset(); }
+
 Result<Vm> Vm::Create(const BytecodeProgram& program, VmEnvironment environment, VmLimits limits) {
   try {
     auto impl = std::make_unique<Impl>(program, environment, limits);
@@ -997,6 +1175,32 @@ Result<Vm> Vm::Create(const BytecodeProgram& program, VmEnvironment environment,
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
+}
+
+Result<Vm> Vm::CreateReusing(RecycledStorage& storage, const BytecodeProgram& program,
+                             VmEnvironment environment, VmLimits limits) {
+  if (storage.impl_ == nullptr) {
+    return Create(program, environment, limits);
+  }
+  try {
+    std::unique_ptr<Impl> impl = std::move(storage.impl_);
+    Status rebound = impl->Rebind(program, environment, limits);
+    if (!rebound.has_value()) {
+      return std::unexpected(std::move(rebound.error()));
+    }
+    return Vm(std::move(impl));
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Vm::RecycledStorage Vm::ReleaseStorageForReuse() && noexcept {
+  if (impl_ != nullptr) {
+    impl_->DetachForPool();
+  }
+  return RecycledStorage{std::move(impl_)};
 }
 
 Vm::Vm(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}

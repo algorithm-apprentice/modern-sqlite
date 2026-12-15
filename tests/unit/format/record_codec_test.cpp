@@ -1788,5 +1788,88 @@ TEST(RecordCodec, EagerLocalScalarLayoutHandlesMultiByteTrailingColumnAndLengthM
   EXPECT_EQ(FastRecordScalarKind::Fallback, bad_len.kind);
 }
 
+TEST(RecordCodec, IndexComparisonInfoInlineAndHeapCopyMovePreserveMetadata) {
+  // Inline storage (1..4 columns, including key_field_count < all_field_count).
+  for (std::size_t count = 1U; count <= 6U; ++count) {
+    std::vector<IndexColumnOrder> cols;
+    cols.reserve(count);
+    for (std::size_t i = 0U; i < count; ++i) {
+      const Collation& coll = (i % 3U == 0U)
+                                  ? BinaryCollation()
+                                  : (i % 3U == 1U ? NoCaseCollation() : RTrimCollation());
+      const IndexSortDirection dir =
+          (i % 2U == 0U) ? IndexSortDirection::Ascending : IndexSortDirection::Descending;
+      const IndexNullPlacement np =
+          (i % 2U == 0U) ? IndexNullPlacement::First : IndexNullPlacement::Last;
+      cols.emplace_back(coll, dir, np);
+    }
+    const IndexKeyShape shape{.key_field_count = std::max<std::size_t>(1U, count - 1U),
+                              .all_field_count = count + 1U};
+    auto original = IndexComparisonInfo::CopyOf(cols, shape);
+    ASSERT_TRUE(original.has_value());
+    EXPECT_EQ(count, original->columns().size());
+    EXPECT_EQ(shape.key_field_count, original->key_field_count());
+    EXPECT_EQ(shape.all_field_count, original->all_field_count());
+
+    // Copy construction and move construction/assignment preserve every column, pointer identity,
+    // and zero moved-from.
+    const IndexColumnOrder* const stable_ptr = original->columns().data();
+    IndexComparisonInfo copied(*original);
+    EXPECT_EQ(stable_ptr, copied.columns().data());
+    ASSERT_EQ(count, copied.columns().size());
+    ASSERT_EQ(shape.all_field_count, copied.all_columns().size());
+    EXPECT_EQ(&BinaryCollation(), &copied.all_columns()[count].collation());
+    EXPECT_EQ(IndexSortDirection::Ascending, copied.all_columns()[count].direction());
+    EXPECT_EQ(IndexNullPlacement::First, copied.all_columns()[count].null_placement());
+    for (std::size_t i = 0U; i < count; ++i) {
+      EXPECT_EQ(cols[i].collation().name(), copied.columns()[i].collation().name());
+      EXPECT_EQ(cols[i].direction(), copied.columns()[i].direction());
+      EXPECT_EQ(cols[i].null_placement(), copied.columns()[i].null_placement());
+    }
+    IndexComparisonInfo moved(std::move(copied));
+    EXPECT_TRUE(copied.columns().empty());
+    EXPECT_EQ(0U, copied.all_field_count());
+    ASSERT_EQ(count, moved.columns().size());
+    EXPECT_EQ(shape.all_field_count, moved.all_field_count());
+
+    IndexComparisonInfo assigned = *original;
+    assigned = std::move(moved);
+    EXPECT_TRUE(moved.columns().empty());
+    EXPECT_EQ(stable_ptr, assigned.columns().data());
+    ASSERT_EQ(count, assigned.columns().size());
+    for (std::size_t i = 0U; i < count; ++i) {
+      EXPECT_EQ(cols[i].collation().name(), assigned.columns()[i].collation().name());
+      EXPECT_EQ(cols[i].direction(), assigned.columns()[i].direction());
+      EXPECT_EQ(cols[i].null_placement(), assigned.columns()[i].null_placement());
+    }
+  }
+
+  // Static-binary (<=4 cols) <-> heap-allocated (>4 cols) move assignment transitions.
+  const std::array<IndexColumnOrder, 2> bin_cols{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+  };
+  const std::array<IndexColumnOrder, 5> wide_cols{
+      IndexColumnOrder{BinaryCollation()}, IndexColumnOrder{NoCaseCollation()},
+      IndexColumnOrder{RTrimCollation()},  IndexColumnOrder{BinaryCollation()},
+      IndexColumnOrder{BinaryCollation()},
+  };
+  auto static_info = IndexComparisonInfo::CopyOf(bin_cols);
+  auto heap_info = IndexComparisonInfo::CopyOf(wide_cols);
+  ASSERT_TRUE(static_info.has_value());
+  ASSERT_TRUE(heap_info.has_value());
+  const IndexColumnOrder* const static_ptr = static_info->columns().data();
+  const IndexColumnOrder* const heap_ptr = heap_info->columns().data();
+
+  IndexComparisonInfo target = *static_info;
+  target = std::move(*heap_info);
+  EXPECT_EQ(heap_ptr, target.columns().data());
+  EXPECT_EQ(5U, target.columns().size());
+  target = std::move(*static_info);
+  EXPECT_EQ(static_ptr, target.columns().data());
+  EXPECT_EQ(2U, target.columns().size());
+  EXPECT_EQ(IndexSortDirection::Descending, target.columns()[0].direction());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

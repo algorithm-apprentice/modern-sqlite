@@ -995,26 +995,51 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> Append(Instruction instruction);
   template <typename Op>
     requires(!std::is_same_v<std::decay_t<Op>, Instruction> &&
-             !std::is_same_v<std::decay_t<Op>, OpenReadCursorInstruction> &&
-             !std::is_same_v<std::decay_t<Op>, CloseCursorInstruction> &&
-             !std::is_same_v<std::decay_t<Op>, CallScalarInstruction> &&
-             !std::is_same_v<std::decay_t<Op>, CallColumnScalarInstruction> &&
-             !std::is_same_v<std::decay_t<Op>, CheckInsertRowIdInstruction> &&
-             !std::is_same_v<std::decay_t<Op>, CheckUniqueIndexInstruction> &&
-             !std::is_same_v<std::decay_t<Op>, EvaluateWindowInstruction> &&
              !std::is_same_v<std::decay_t<Op>, ResultRowInstruction> &&
              !std::is_same_v<std::decay_t<Op>, HaltInstruction> &&
              requires(ProgramBuilder& b, Op&& o) { b.TryAppendSimpleFast(std::forward<Op>(o)); })
   [[nodiscard]] LoweringResult<void> Append(Op&& op) {
-    if (builder_.has_value() && builder_->TryAppendSimpleFast(std::forward<Op>(op))) [[likely]] {
+    using Decayed = std::decay_t<Op>;
+    const bool needs_slow = [&]() noexcept -> bool {
+      if constexpr (std::is_same_v<Decayed, OpenReadCursorInstruction> ||
+                    std::is_same_v<Decayed, CloseCursorInstruction>) {
+        return !materialized_cursors_.empty();
+      } else if constexpr (std::is_same_v<Decayed, CallScalarInstruction> ||
+                           std::is_same_v<Decayed, CallColumnScalarInstruction> ||
+                           std::is_same_v<Decayed, CheckInsertRowIdInstruction> ||
+                           std::is_same_v<Decayed, CheckUniqueIndexInstruction> ||
+                           std::is_same_v<Decayed, EvaluateWindowInstruction>) {
+        return statement_.write_statement;
+      } else {
+        return false;
+      }
+    }();
+    if (!needs_slow && builder_.has_value() && builder_->TryAppendSimpleFast(std::forward<Op>(op)))
+        [[likely]] {
       return {};
     }
     return Append(Instruction{std::forward<Op>(op)});
   }
 
-  [[nodiscard]] LoweringResult<Label> CreateLabel();
+  [[nodiscard]] LoweringResult<Label> CreateLabel() {
+    if (builder_.has_value()) [[likely]] {
+      if (auto fast = builder_->TryCreateLabelFast(); fast.has_value()) [[likely]] {
+        return *fast;
+      }
+    }
+    return CreateLabelSlow();
+  }
 
-  [[nodiscard]] LoweringResult<void> BindLabel(Label label);
+  [[nodiscard]] LoweringResult<void> BindLabel(Label label) {
+    if (builder_.has_value() && builder_->TryBindLabelFast(label)) [[likely]] {
+      return {};
+    }
+    return BindLabelSlow(label);
+  }
+
+  [[nodiscard]] LoweringResult<Label> CreateLabelSlow();
+
+  [[nodiscard]] LoweringResult<void> BindLabelSlow(Label label);
 
   [[nodiscard]] LoweringResult<void> EmitJump(Label target);
 
