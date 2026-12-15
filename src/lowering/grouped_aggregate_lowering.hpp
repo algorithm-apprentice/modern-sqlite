@@ -78,6 +78,7 @@ struct GroupedAggregateInput {
   ConstantId one_constant{0};
   bool may_stop_early = false;
   bool stops_after_output = false;
+  bool at_most_one_group = false;
 };
 
 [[nodiscard]] LoweringResult<void> EmitGroupedAggregateInitialization(

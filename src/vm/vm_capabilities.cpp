@@ -1894,17 +1894,31 @@ Status Vm::Impl::Initialize() {
   if (functions_ == nullptr) {
     return std::unexpected(VmError(ErrorCode::Misuse, "VM environment is incomplete"));
   }
-  subroutine_continuations_.reserve(program_->verification_metrics().maximum_subroutine_depth);
+  if (const std::size_t max_sub = program_->verification_metrics().maximum_subroutine_depth;
+      max_sub != 0U) [[unlikely]] {
+    subroutine_continuations_.reserve(max_sub);
+  }
   for (const Collation* collation : available_collations_) {
-    if (collation == nullptr) {
+    if (collation == nullptr) [[unlikely]] {
       return std::unexpected(
           VmError(ErrorCode::Misuse, "VM environment contains a null collation"));
     }
   }
-  for (const SqlValue& constant : program_->constants()) {
-    if (ValueByteSize(constant) > limits_.maximum_value_bytes) {
-      return std::unexpected(
-          VmError(ErrorCode::TooLarge, "bytecode constant exceeds the VM value limit"));
+  if (limits_.maximum_value_bytes < 8U) [[unlikely]] {
+    for (const SqlValue& constant : program_->constants()) {
+      if (ValueByteSize(constant) > limits_.maximum_value_bytes) {
+        return std::unexpected(
+            VmError(ErrorCode::TooLarge, "bytecode constant exceeds the VM value limit"));
+      }
+    }
+  } else {
+    for (const SqlValue& constant : program_->constants()) {
+      const SqlValueType type = constant.type();
+      if ((type == SqlValueType::Text || type == SqlValueType::Blob) &&
+          ValueByteSize(constant) > limits_.maximum_value_bytes) [[unlikely]] {
+        return std::unexpected(
+            VmError(ErrorCode::TooLarge, "bytecode constant exceeds the VM value limit"));
+      }
     }
   }
 
@@ -1913,7 +1927,7 @@ Status Vm::Impl::Initialize() {
       continue;
     }
     for (const IndexColumnMetadata& column : descriptor.index_columns) {
-      auto collation = ResolveCollation(column.collation);
+      auto collation = ResolveCollationFast(column.collation);
       if (!collation.has_value()) {
         return std::unexpected(std::move(collation.error()));
       }
@@ -1924,7 +1938,7 @@ Status Vm::Impl::Initialize() {
       continue;
     }
     for (const IndexColumnMetadata& column : descriptor.index_columns) {
-      auto collation = ResolveCollation(column.collation);
+      auto collation = ResolveCollationFast(column.collation);
       if (!collation.has_value()) {
         return std::unexpected(std::move(collation.error()));
       }
@@ -1933,7 +1947,7 @@ Status Vm::Impl::Initialize() {
   const auto resolve_ordering_collations = [&](const auto& descriptors) -> Status {
     for (const auto& descriptor : descriptors) {
       for (const OrderingColumnMetadata& column : descriptor.key_columns) {
-        auto collation = ResolveCollation(column.collation);
+        auto collation = ResolveCollationFast(column.collation);
         if (!collation.has_value()) {
           return std::unexpected(std::move(collation.error()));
         }
@@ -1955,7 +1969,7 @@ Status Vm::Impl::Initialize() {
     auto& columns = record_comparison_columns_[index];
     columns.reserve(metadata.size());
     for (const RecordComparisonColumnMetadata& key : metadata) {
-      if (auto resolved = ResolveCollation(key.ordering.collation); !resolved.has_value()) {
+      if (auto resolved = ResolveCollationFast(key.ordering.collation); !resolved.has_value()) {
         return std::unexpected(std::move(resolved.error()));
       }
       columns.push_back(RecordValueComparisonKey{.field_index = key.field_index,
@@ -1969,7 +1983,7 @@ Status Vm::Impl::Initialize() {
     if (!function.has_value()) {
       return std::unexpected(std::move(function.error()));
     }
-    auto collation = ResolveCollation(descriptor.collation);
+    auto collation = ResolveCollationFast(descriptor.collation);
     if (!collation.has_value()) {
       return std::unexpected(std::move(collation.error()));
     }
@@ -2156,7 +2170,7 @@ Status Vm::Impl::Initialize() {
     switch (InstructionKindOf(instruction)) {
       case InstructionKind::Compare: {
         auto collation =
-            ResolveCollation(InstructionGet<CompareInstruction>(instruction).collation);
+            ResolveCollationFast(InstructionGet<CompareInstruction>(instruction).collation);
         if (!collation.has_value()) {
           return std::unexpected(std::move(collation.error()));
         }
@@ -2175,8 +2189,9 @@ Status Vm::Impl::Initialize() {
           return std::unexpected(std::move(function.error()));
         }
         auto collation =
-            is_call ? ResolveCollation(InstructionGet<CallScalarInstruction>(instruction).collation)
-                    : RegisteredCollation(BinaryCollation().name());
+            is_call
+                ? ResolveCollationFast(InstructionGet<CallScalarInstruction>(instruction).collation)
+                : RegisteredCollation(BinaryCollation().name());
         if (!collation.has_value()) {
           return std::unexpected(std::move(collation.error()));
         }

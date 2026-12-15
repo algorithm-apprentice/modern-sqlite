@@ -2167,6 +2167,8 @@ lowering_internal::GroupedAggregateInput PlanLowerer::MakeGroupedAggregateInput(
               ? !read_registers_->active_aggregate_output->output.is_ordered() && HasLimit()
               : HasLimit() && !HasOrdering(),
       .stops_after_output = false,
+      .at_most_one_group = aggregate_->at_most_one_row &&
+                           aggregate_->strategy == PhysicalAggregateStrategy::OrderedGroup,
   };
 }
 

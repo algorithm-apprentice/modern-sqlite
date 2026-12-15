@@ -2883,5 +2883,146 @@ TEST(CoreExpressionsTest, HashJoinSemanticsDuplicatesLeftJoinSubtypesAndSpill) {
   }
 }
 
+TEST(CoreExpressionsTest, SingleGroupOrderedAggregateAndOrderedJoinFastPaths) {
+  TempDatabase db{"single-group-ordered-agg"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+
+  Exec(session,
+       "CREATE TABLE items(id INTEGER PRIMARY KEY, grp INTEGER, tag TEXT COLLATE NOCASE, "
+       "val INTEGER, label TEXT);");
+  Exec(session, "CREATE INDEX idx_items_grp_val ON items(grp, val);");
+  Exec(session, "CREATE INDEX idx_items_tag ON items(tag COLLATE NOCASE);");
+  Exec(session, "CREATE TABLE groups(id INTEGER PRIMARY KEY, gname TEXT);");
+  Exec(session, "CREATE TABLE owners(id INTEGER PRIMARY KEY, oname TEXT);");
+  Exec(session, "INSERT INTO groups VALUES (1, 'g1'), (2, 'g2');");
+  Exec(session, "INSERT INTO owners VALUES (10, 'o10'), (20, 'o20'), (30, 'o30');");
+  Exec(session,
+       "INSERT INTO items VALUES "
+       "(1, 1, 'Alpha', 10, 'first'), "
+       "(2, 1, 'alpha', 30, 'max_row'), "
+       "(3, 1, 'ALPHA', 20, 'mid'), "
+       "(4, 2, 'Beta',  50, 'solo'), "
+       "(5, NULL, 'NullA', 7, 'n1'), "
+       "(6, NULL, 'NullB', 9, 'n2');");
+
+  // 0 matching rows -> GROUP BY returns 0 rows (not 1 global row).
+  const auto empty_grp =
+      Query(session, "SELECT grp, COUNT(*), SUM(val) FROM items WHERE grp = 999 GROUP BY grp;");
+  EXPECT_TRUE(empty_grp.empty());
+
+  // Multi-row single-group with HAVING true and HAVING false, plus CTE flattening reuse.
+  for (int rep = 0; rep < 3; ++rep) {
+    const auto hit =
+        Query(session,
+              "WITH sub AS (SELECT grp, val FROM items WHERE grp = 1) "
+              "SELECT grp, SUM(val), COUNT(*) FROM sub GROUP BY grp HAVING COUNT(*) > 2;");
+    ASSERT_EQ(1U, hit.size());
+    EXPECT_EQ(1, hit[0][0].integer_value());
+    EXPECT_EQ(60, hit[0][1].integer_value());
+    EXPECT_EQ(3, hit[0][2].integer_value());
+
+    const auto filtered =
+        Query(session,
+              "WITH sub AS (SELECT grp, val FROM items WHERE grp = 1) "
+              "SELECT grp, SUM(val), COUNT(*) FROM sub GROUP BY grp HAVING COUNT(*) > 5;");
+    EXPECT_TRUE(filtered.empty());
+  }
+
+  // Bare-column representative controller (MAX(val) picks label from matching row).
+  const auto rep_max =
+      Query(session, "SELECT grp, MAX(val), label FROM items WHERE grp = 1 GROUP BY grp;");
+  ASSERT_EQ(1U, rep_max.size());
+  EXPECT_EQ(1, rep_max[0][0].integer_value());
+  EXPECT_EQ(30, rep_max[0][1].integer_value());
+  ASSERT_EQ(SqlValueType::Text, rep_max[0][2].type());
+  EXPECT_EQ("max_row", rep_max[0][2].text_value()->bytes());
+
+  // NULL equality group (WHERE grp IS NULL GROUP BY grp).
+  const auto null_grp =
+      Query(session, "SELECT grp, COUNT(*), SUM(val) FROM items WHERE grp IS NULL GROUP BY grp;");
+  ASSERT_EQ(1U, null_grp.size());
+  EXPECT_EQ(SqlValueType::Null, null_grp[0][0].type());
+  EXPECT_EQ(2, null_grp[0][1].integer_value());
+  EXPECT_EQ(16, null_grp[0][2].integer_value());
+
+  // NOCASE indexed equality + NOCASE GROUP BY collapses 'Alpha'/'alpha'/'ALPHA' into one group.
+  const auto nocase_grp = Query(
+      session,
+      "SELECT COUNT(*), SUM(val) FROM items WHERE tag = 'alpha' GROUP BY tag COLLATE NOCASE;");
+  ASSERT_EQ(1U, nocase_grp.size());
+  EXPECT_EQ(3, nocase_grp[0][0].integer_value());
+  EXPECT_EQ(60, nocase_grp[0][1].integer_value());
+
+  // NOCASE equality + BINARY GROUP BY must NOT collapse distinct-case tags into one group.
+  const auto binary_grp = Query(session,
+                                "SELECT tag, COUNT(*) FROM items WHERE tag = 'alpha' "
+                                "GROUP BY tag COLLATE BINARY ORDER BY tag COLLATE BINARY;");
+  ASSERT_EQ(3U, binary_grp.size());
+  EXPECT_EQ("ALPHA", binary_grp[0][0].text_value()->bytes());
+  EXPECT_EQ("Alpha", binary_grp[1][0].text_value()->bytes());
+  EXPECT_EQ("alpha", binary_grp[2][0].text_value()->bytes());
+
+  // Single-group FILTER on MAX representative and COUNT(DISTINCT val).
+  const auto filter_distinct =
+      Query(session,
+            "SELECT grp, MAX(val) FILTER (WHERE val < 30), label, COUNT(DISTINCT val) "
+            "FROM items WHERE grp = 1 GROUP BY grp;");
+  ASSERT_EQ(1U, filter_distinct.size());
+  EXPECT_EQ(1, filter_distinct[0][0].integer_value());
+  EXPECT_EQ(20, filter_distinct[0][1].integer_value());
+  ASSERT_EQ(SqlValueType::Text, filter_distinct[0][2].type());
+  EXPECT_EQ("mid", filter_distinct[0][2].text_value()->bytes());
+  EXPECT_EQ(3, filter_distinct[0][3].integer_value());
+
+  // 3-way join where Pass-1 winner already satisfies ORDER BY (idx_items_grp_val reversed).
+  const auto joined = Query(session,
+                            "SELECT i.id, g.gname, o.oname, i.val FROM items i "
+                            "JOIN groups g ON g.id = i.grp JOIN owners o ON o.id = i.val "
+                            "WHERE i.grp = 1 ORDER BY i.val DESC LIMIT 2;");
+  ASSERT_EQ(2U, joined.size());
+  EXPECT_EQ(2, joined[0][0].integer_value());
+  EXPECT_EQ(30, joined[0][3].integer_value());
+  EXPECT_EQ(3, joined[1][0].integer_value());
+  EXPECT_EQ(20, joined[1][3].integer_value());
+
+  // Multi-table join with both a covering unordered index and a selective ordered index
+  // (verifies Pass-2 ordered DP is not skipped on non-Pareto intermediate dominance).
+  Exec(session,
+       "CREATE TABLE t_dom_a(id INTEGER PRIMARY KEY, ord_col INTEGER, cov_col INTEGER, "
+       "join_k INTEGER);");
+  Exec(session, "CREATE TABLE t_dom_b(id INTEGER PRIMARY KEY, val TEXT);");
+  Exec(session, "CREATE INDEX idx_dom_a_cov ON t_dom_a(cov_col, join_k, ord_col);");
+  Exec(session, "CREATE INDEX idx_dom_a_ord ON t_dom_a(ord_col, join_k);");
+  Exec(session, "INSERT INTO t_dom_b VALUES (1, 'x'), (2, 'y'), (3, 'z');");
+  Exec(session, "INSERT INTO t_dom_a VALUES (1, 30, 1, 1), (2, 10, 1, 2), (3, 20, 1, 3);");
+  const auto dom_rows = Query(session,
+                              "SELECT a.ord_col, b.val FROM t_dom_a a "
+                              "JOIN t_dom_b b ON b.id = a.join_k "
+                              "WHERE a.cov_col = 1 ORDER BY a.ord_col ASC;");
+  ASSERT_EQ(3U, dom_rows.size());
+  EXPECT_EQ(10, dom_rows[0][0].integer_value());
+  EXPECT_EQ("y", dom_rows[0][1].text_value()->bytes());
+  EXPECT_EQ(20, dom_rows[1][0].integer_value());
+  EXPECT_EQ("z", dom_rows[1][1].text_value()->bytes());
+  EXPECT_EQ(30, dom_rows[2][0].integer_value());
+  EXPECT_EQ("x", dom_rows[2][1].text_value()->bytes());
+
+  // RecycledProgramStorage DML move-reuse with non-SSO table name (> 32 bytes).
+  Exec(
+      session,
+      "CREATE TABLE very_long_table_name_exceeding_sso_buffer_capacity_xyz(id INTEGER PRIMARY KEY, "
+      "v INTEGER);");
+  for (int i = 1; i <= 3; ++i) {
+    Exec(session, "INSERT INTO very_long_table_name_exceeding_sso_buffer_capacity_xyz VALUES (" +
+                      std::to_string(i) + ", " + std::to_string(i * 10) + ");");
+  }
+  const auto long_dml =
+      Query(session,
+            "SELECT COUNT(*), SUM(v) FROM very_long_table_name_exceeding_sso_buffer_capacity_xyz;");
+  ASSERT_EQ(1U, long_dml.size());
+  EXPECT_EQ(3, long_dml[0][0].integer_value());
+  EXPECT_EQ(60, long_dml[0][1].integer_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

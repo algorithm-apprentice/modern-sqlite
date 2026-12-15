@@ -1260,6 +1260,29 @@ bool ExpressionHasLocalFunction(std::span<const Expression> expressions, Express
   });
 }
 
+namespace {
+[[nodiscard]] std::uint8_t ComputeSyntaxExpressionFlags(
+    std::span<const Expression> expressions) noexcept {
+  std::uint8_t flags = 0U;
+  for (const Expression& expression : expressions) {
+    const auto* binary = std::get_if<BinaryExpression>(&expression.payload);
+    if (std::holds_alternative<VariableExpression>(expression.payload)) {
+      flags |= SyntaxTree::kExprFlagHasVariable;
+    } else if (std::holds_alternative<SubqueryExpression>(expression.payload)) {
+      flags |= SyntaxTree::kExprFlagHasSubquery;
+      flags |= SyntaxTree::kExprFlagNeedsNormalization;
+    } else if (std::holds_alternative<FunctionCallExpression>(expression.payload) ||
+               std::holds_alternative<InExpression>(expression.payload) ||
+               (binary != nullptr &&
+                (binary->op == BinaryOperator::And || binary->op == BinaryOperator::Is ||
+                 binary->op == BinaryOperator::IsNot))) {
+      flags |= SyntaxTree::kExprFlagNeedsNormalization;
+    }
+  }
+  return flags;
+}
+}  // namespace
+
 Result<SyntaxTree> SyntaxTree::Create(std::string source, std::vector<Expression> expressions,
                                       Statement statement,
                                       std::vector<SelectStatement> select_queries,
@@ -1270,16 +1293,22 @@ Result<SyntaxTree> SyntaxTree::Create(std::string source, std::vector<Expression
   if (!status.has_value()) {
     return std::unexpected(std::move(status.error()));
   }
-  return SyntaxTree{std::move(source),         std::move(expressions), std::move(statement),
-                    std::move(select_queries), explain_mode,           source_offset};
+  const std::uint8_t expr_flags = ComputeSyntaxExpressionFlags(expressions);
+  return SyntaxTree{std::move(source),
+                    std::move(expressions),
+                    std::move(statement),
+                    std::move(select_queries),
+                    explain_mode,
+                    source_offset,
+                    expr_flags};
 }
 
 Result<SyntaxTree> SyntaxTree::CreateFromParser(std::string source,
                                                 std::vector<Expression> expressions,
                                                 Statement statement,
                                                 std::vector<SelectStatement> select_queries,
-                                                ExplainMode explain_mode,
-                                                ByteOffset source_offset) {
+                                                ExplainMode explain_mode, ByteOffset source_offset,
+                                                std::uint8_t expression_flags) {
 #ifndef NDEBUG
   syntax_detail::AstValidator validator{source.size(), std::span<const Expression>{expressions},
                                         select_queries};
@@ -1289,7 +1318,8 @@ Result<SyntaxTree> SyntaxTree::CreateFromParser(std::string source,
   }
 #endif
   return SyntaxTree{std::move(source),         std::move(expressions), std::move(statement),
-                    std::move(select_queries), explain_mode,           source_offset};
+                    std::move(select_queries), explain_mode,           source_offset,
+                    expression_flags};
 }
 
 void SyntaxTree::ReleaseStorageForReuse(RecycledStorage& storage) && noexcept {

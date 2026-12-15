@@ -439,5 +439,33 @@ TEST(Utf16Conversion, RoundTripsAsciiBmpSurrogatesBomOddLengthsAndMalformedInput
       24U, Utf16BytesForUtf8Prefix(multi, 14U));  // 8 ASCII + 1 emoji(2 units) + 2 ASCII = 12 units
 }
 
+TEST(TextTest, EqualAsciiCaseInsensitiveAndSqliteToLowerBoundaries) {
+  EXPECT_TRUE(EqualAsciiCaseInsensitive("", ""));
+  EXPECT_FALSE(EqualAsciiCaseInsensitive("a", "ab"));
+  EXPECT_TRUE(
+      EqualAsciiCaseInsensitive("AbCdEfGhIjKlMnOpQrStUvWxYz_09", "abcdefghijklmnopqrstuvwxyz_09"));
+  // Adjacent ASCII symbols differing only by bit 0x20 must NOT fold.
+  EXPECT_FALSE(EqualAsciiCaseInsensitive("@", "`"));
+  EXPECT_FALSE(EqualAsciiCaseInsensitive("[", "{"));
+  EXPECT_FALSE(EqualAsciiCaseInsensitive("\\", "|"));
+  EXPECT_FALSE(EqualAsciiCaseInsensitive("]", "}"));
+  EXPECT_FALSE(EqualAsciiCaseInsensitive("^", "~"));
+  EXPECT_FALSE(EqualAsciiCaseInsensitive("_", "\x7F"));
+  EXPECT_FALSE(EqualAsciiCaseInsensitive("0", " "));
+  // Non-ASCII bytes differing by bit 0x20 must NOT fold.
+  EXPECT_FALSE(EqualAsciiCaseInsensitive(ByteString({0xC1}), ByteString({0xE1})));
+  EXPECT_TRUE(EqualAsciiCaseInsensitive(ByteString({0xC1, 'Z'}), ByteString({0xC1, 'z'})));
+
+  // Verify SqliteToLower across all 256 byte values.
+  for (std::size_t v = 0U; v < 256U; ++v) {
+    const auto b = static_cast<std::uint8_t>(v);
+    const std::uint8_t expected =
+        (b >= static_cast<std::uint8_t>('A') && b <= static_cast<std::uint8_t>('Z'))
+            ? static_cast<std::uint8_t>(b + 32U)
+            : b;
+    EXPECT_EQ(expected, SqliteToLower(b));
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

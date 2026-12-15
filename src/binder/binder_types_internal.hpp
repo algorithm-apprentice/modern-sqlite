@@ -683,7 +683,28 @@ static_assert(kMaximumExpressionConstructionDepth <= std::numeric_limits<std::ui
 [[nodiscard]] std::optional<std::int32_t> NonnegativeIntegerLiteralValue(
     std::string_view token) noexcept;
 
-[[nodiscard]] BoundTruthHint IntegerLiteralTruthHint(std::string_view token) noexcept;
+[[nodiscard]] BoundTruthHint IntegerLiteralTruthHintSlow(std::string_view token) noexcept;
+
+[[nodiscard]] inline BoundTruthHint IntegerLiteralTruthHint(std::string_view token) noexcept {
+  const std::size_t n = token.size();
+  if (n >= 1U && n <= 9U) [[likely]] {
+    bool nonzero = false;
+    bool all_digits = true;
+    for (const char ch : token) {
+      if (ch < '0' || ch > '9') [[unlikely]] {
+        all_digits = false;
+        break;
+      }
+      if (ch != '0') {
+        nonzero = true;
+      }
+    }
+    if (all_digits) [[likely]] {
+      return nonzero ? BoundTruthHint::AlwaysTrue : BoundTruthHint::AlwaysFalse;
+    }
+  }
+  return IntegerLiteralTruthHintSlow(token);
+}
 
 [[nodiscard]] bool IsComparisonOperation(BinaryOperator operation) noexcept;
 
@@ -830,6 +851,13 @@ struct BoundSelect::Impl final {
   ~Impl() = default;
 
   void ResetForPool(SyntaxTree::RecycledStorage* syntax_storage = nullptr) noexcept {
+    if (pooled_reset_) {
+      if (syntax.has_value() && syntax_storage != nullptr) {
+        std::move(*syntax).ReleaseStorageForReuse(*syntax_storage);
+      }
+      syntax.reset();
+      return;
+    }
     const auto trim_vec = [](auto& vec, std::size_t max_cap) noexcept {
       if (!vec.empty()) {
         vec.clear();
@@ -867,11 +895,31 @@ struct BoundSelect::Impl final {
     trim_vec(registered_collations, 16U);
     core_registered_collations = {};
     aggregate_functions.clear_and_trim(16U);
+    for (BoundAggregateInvocation& inv : aggregate_invocations) {
+      push_slot(recycled_expr_id_vecs, recycled_expr_id_vecs_count, inv.arguments, 16U);
+    }
     aggregate_invocations.clear_and_trim(32U);
     for (BoundQueryCore& core : query_cores) {
       if (auto* sel = std::get_if<BoundSelectCore>(&core); sel != nullptr) {
         push_slot(recycled_result_columns, recycled_result_columns_count, sel->result_columns, 32U);
         push_slot(recycled_table_sources, recycled_table_sources_count, sel->table_sources, 16U);
+        if (sel->aggregate.has_value()) {
+          if (recycled_group_by.capacity() == 0U && sel->aggregate->group_by.capacity() > 0U &&
+              sel->aggregate->group_by.capacity() <= 16U) {
+            sel->aggregate->group_by.clear();
+            recycled_group_by = std::move(sel->aggregate->group_by);
+          }
+          if (recycled_agg_invocations.capacity() == 0U &&
+              sel->aggregate->invocations.capacity() > 0U &&
+              sel->aggregate->invocations.capacity() <= 16U) {
+            sel->aggregate->invocations.clear();
+            recycled_agg_invocations = std::move(sel->aggregate->invocations);
+          }
+          push_slot(recycled_expr_id_vecs, recycled_expr_id_vecs_count,
+                    sel->aggregate->source_leaves, 16U);
+          push_slot(recycled_expr_id_vecs, recycled_expr_id_vecs_count,
+                    sel->aggregate->representative_leaves, 16U);
+        }
       }
     }
     query_cores.clear_and_trim(16U);
@@ -905,10 +953,14 @@ struct BoundSelect::Impl final {
     }
     trim_vec(recycled_query_source_preparations, 4U);
     where.reset();
+    pooled_reset_ = true;
   }
 
   void Reinitialize(SyntaxTree tree) noexcept {
-    ResetForPool();
+    if (!pooled_reset_) {
+      ResetForPool();
+    }
+    pooled_reset_ = false;
     syntax.emplace(std::move(tree));
   }
 
@@ -952,6 +1004,38 @@ struct BoundSelect::Impl final {
     return out;
   }
 
+  [[nodiscard]] std::vector<BoundGroupingTerm> TakeRecycledGroupBy() noexcept {
+    std::vector<BoundGroupingTerm> out = std::move(recycled_group_by);
+    out.clear();
+    return out;
+  }
+
+  [[nodiscard]] std::vector<BoundAggregateInvocationId> TakeRecycledAggInvocations() noexcept {
+    std::vector<BoundAggregateInvocationId> out = std::move(recycled_agg_invocations);
+    out.clear();
+    return out;
+  }
+
+  [[nodiscard]] std::vector<BoundExpressionId> TakeRecycledExprIds() noexcept {
+    if (recycled_expr_id_vecs_count == 0U) {
+      return {};
+    }
+    std::vector<BoundExpressionId> out =
+        std::move(recycled_expr_id_vecs[--recycled_expr_id_vecs_count]);
+    out.clear();
+    return out;
+  }
+
+  [[nodiscard]] std::vector<std::string> TakeRecycledSubqueryColumns() noexcept {
+    if (recycled_subquery_columns_count == 0U) {
+      return {};
+    }
+    std::vector<std::string> out =
+        std::move(recycled_subquery_columns[--recycled_subquery_columns_count]);
+    out.clear();
+    return out;
+  }
+
   std::optional<SyntaxTree> syntax;
   CatalogSnapshotPtr catalog;
   std::uint64_t registration_generation = 0;
@@ -982,9 +1066,16 @@ struct BoundSelect::Impl final {
   std::size_t recycled_result_columns_count = 0U;
   std::array<binder_detail::ResultDefinitionList, 2U> recycled_result_definitions{};
   std::size_t recycled_result_definitions_count = 0U;
+  std::vector<BoundGroupingTerm> recycled_group_by;
+  std::vector<BoundAggregateInvocationId> recycled_agg_invocations;
+  std::array<std::vector<BoundExpressionId>, 4U> recycled_expr_id_vecs{};
+  std::size_t recycled_expr_id_vecs_count = 0U;
+  std::array<std::vector<std::string>, 2U> recycled_subquery_columns{};
+  std::size_t recycled_subquery_columns_count = 0U;
   std::vector<binder_detail::PreparedQuerySources> recycled_query_source_preparations;
   binder_detail::ResultDefinitionList result_definitions;
   std::optional<BoundExpressionId> where;
+  bool pooled_reset_ = false;
 
   [[nodiscard]] binder_detail::BindExpected<void> ValidateNativeComparisonOperands(
       BoundExpressionId left_id, BoundExpressionId right_id) const {

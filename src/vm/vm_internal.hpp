@@ -957,6 +957,14 @@ struct Vm::Impl {
 
   [[nodiscard]] Result<const Collation*> ResolveCollation(SymbolId symbol);
 
+  [[nodiscard]] Result<const Collation*> ResolveCollationFast(SymbolId symbol) {
+    if (const Collation* cached = resolved_collations_[symbol.value()]; cached != nullptr)
+        [[likely]] {
+      return cached;
+    }
+    return ResolveCollation(symbol);
+  }
+
   [[nodiscard]] const Collation& CollationFor(SymbolId symbol) const noexcept;
 
   [[nodiscard]] Result<IndexComparisonInfo> RuntimeIndexInfo(
@@ -1560,6 +1568,14 @@ struct Vm::Impl {
 
   [[nodiscard]] bool FailFastStep(std::uint32_t orig_pc, Error&& error,
                                   std::uint64_t step_count) noexcept;
+  [[nodiscard]] bool FailStepCode(std::uint32_t next_pc, ErrorCode code, std::uint64_t step_count,
+                                  const char* message) noexcept;
+  [[nodiscard]] FastHandledOutcome ExecStepOpenRead(const OpenReadCursorInstruction& op,
+                                                    std::uint32_t next_pc,
+                                                    std::uint64_t step_count);
+  [[nodiscard]] bool ExecStepDispatchFallback(std::uint32_t next_pc, std::uint64_t step_count,
+                                              const Instruction& instruction, InstructionKind kind,
+                                              bool& returned_step_out, VmStep& step_out);
   [[nodiscard]] bool ExecFastOrigDispatch(const vm_detail::FastOp& op, std::uint64_t step_count);
   [[nodiscard]] bool ExecFastPatchedBinary(const vm_detail::FastOp& op, std::uint64_t step_count);
   [[nodiscard]] bool ExecFastPatchedUnary(const vm_detail::FastOp& op, std::uint64_t step_count);

@@ -5,6 +5,7 @@
 #include <array>
 #include <cassert>
 #include <compare>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -61,6 +62,11 @@ class SmallSpanVector final {
   static constexpr std::size_t kInlineCapacity = 2U;
 
   SmallSpanVector() = default;
+
+  explicit SmallSpanVector(SourceSpan single) noexcept : inline_{single, {}}, inline_size_(1U) {}
+
+  SmallSpanVector(SourceSpan first, SourceSpan second) noexcept
+      : inline_{first, second}, inline_size_(2U) {}
 
   SmallSpanVector(std::initializer_list<SourceSpan> init) {
     for (const SourceSpan span : init) {
@@ -135,21 +141,11 @@ class SmallSpanVector final {
   [[nodiscard]] SourceSpan& operator[](std::size_t idx) noexcept { return data()[idx]; }
 
   void push_back(SourceSpan span) {
-    if (overflow_ != nullptr) {
-      overflow_->push_back(span);
-      return;
-    }
-    if (inline_size_ < kInlineCapacity) {
+    if (overflow_ == nullptr && inline_size_ < kInlineCapacity) [[likely]] {
       inline_[inline_size_++] = span;
       return;
     }
-    auto vec = std::make_unique<std::vector<SourceSpan>>();
-    vec->reserve(kInlineCapacity + 2U);
-    vec->push_back(inline_[0]);
-    vec->push_back(inline_[1]);
-    vec->push_back(span);
-    overflow_ = std::move(vec);
-    inline_size_ = 0U;
+    PushOverflow(span);
   }
 
   void clear() noexcept {
@@ -162,6 +158,20 @@ class SmallSpanVector final {
   }
 
  private:
+  void PushOverflow(SourceSpan span) {
+    if (overflow_ != nullptr) {
+      overflow_->push_back(span);
+      return;
+    }
+    auto vec = std::make_unique<std::vector<SourceSpan>>();
+    vec->reserve(kInlineCapacity + 2U);
+    vec->push_back(inline_[0]);
+    vec->push_back(inline_[1]);
+    vec->push_back(span);
+    overflow_ = std::move(vec);
+    inline_size_ = 0U;
+  }
+
   std::array<SourceSpan, kInlineCapacity> inline_{};
   std::unique_ptr<std::vector<SourceSpan>> overflow_;
   std::uint8_t inline_size_ = 0U;
@@ -187,7 +197,17 @@ class OptionalBox final {
   }
   OptionalBox(OptionalBox&&) noexcept = default;
   OptionalBox& operator=(OptionalBox&&) noexcept = default;
+  OptionalBox& operator=(std::nullopt_t) noexcept {
+    ptr_.reset();
+    return *this;
+  }
   ~OptionalBox() = default;
+
+  template <typename... Args>
+  T& emplace(Args&&... args) {
+    ptr_ = std::make_unique<T>(std::forward<Args>(args)...);
+    return *ptr_;
+  }
 
   [[nodiscard]] bool has_value() const noexcept { return ptr_ != nullptr; }
   [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
@@ -197,6 +217,34 @@ class OptionalBox final {
   [[nodiscard]] T* operator->() noexcept { return ptr_.get(); }
 
   void reset() noexcept { ptr_.reset(); }
+
+  [[nodiscard]] bool operator==(const OptionalBox& other) const noexcept
+    requires std::equality_comparable<T>
+  {
+    if (ptr_ == nullptr && other.ptr_ == nullptr) {
+      return true;
+    }
+    if (ptr_ == nullptr || other.ptr_ == nullptr) {
+      return false;
+    }
+    return *ptr_ == *other.ptr_;
+  }
+
+  [[nodiscard]] auto operator<=>(const OptionalBox& other) const noexcept
+    requires std::three_way_comparable<T>
+  {
+    using Order = std::compare_three_way_result_t<T>;
+    if (ptr_ == nullptr && other.ptr_ == nullptr) {
+      return Order::equivalent;
+    }
+    if (ptr_ == nullptr) {
+      return Order::less;
+    }
+    if (other.ptr_ == nullptr) {
+      return Order::greater;
+    }
+    return *ptr_ <=> *other.ptr_;
+  }
 
  private:
   std::unique_ptr<T> ptr_;
@@ -1305,23 +1353,38 @@ class SyntaxTree final {
     return select_queries_[id.value];
   }
 
+  static constexpr std::uint8_t kExprFlagHasVariable = 1U << 0U;
+  static constexpr std::uint8_t kExprFlagHasSubquery = 1U << 1U;
+  static constexpr std::uint8_t kExprFlagNeedsNormalization = 1U << 2U;
+
+  [[nodiscard]] bool has_variables() const noexcept {
+    return (expression_flags_ & kExprFlagHasVariable) != 0U;
+  }
+  [[nodiscard]] bool has_subquery_expressions() const noexcept {
+    return (expression_flags_ & kExprFlagHasSubquery) != 0U;
+  }
+  [[nodiscard]] bool needs_construction_normalization() const noexcept {
+    return (expression_flags_ & kExprFlagNeedsNormalization) != 0U;
+  }
+
  private:
   friend class syntax_detail::Parser;
 
   [[nodiscard]] static Result<SyntaxTree> CreateFromParser(
       std::string source, std::vector<Expression> expressions, Statement statement,
       std::vector<SelectStatement> select_queries, ExplainMode explain_mode,
-      ByteOffset source_offset);
+      ByteOffset source_offset, std::uint8_t expression_flags);
 
   SyntaxTree(std::string source, std::vector<Expression> expressions, Statement statement,
              std::vector<SelectStatement> select_queries, ExplainMode explain_mode,
-             ByteOffset source_offset) noexcept
+             ByteOffset source_offset, std::uint8_t expression_flags) noexcept
       : source_(std::move(source)),
         expressions_(std::move(expressions)),
         statement_(std::move(statement)),
         select_queries_(std::move(select_queries)),
         explain_mode_(explain_mode),
-        source_offset_(source_offset) {}
+        source_offset_(source_offset),
+        expression_flags_(expression_flags) {}
 
   std::string source_;
   std::vector<Expression> expressions_;
@@ -1329,6 +1392,7 @@ class SyntaxTree final {
   std::vector<SelectStatement> select_queries_;
   ExplainMode explain_mode_ = ExplainMode::None;
   ByteOffset source_offset_{0};
+  std::uint8_t expression_flags_ = 0U;
 };
 
 }  // namespace modern_sqlite

@@ -24,12 +24,12 @@ enum class PathOrderScope : std::uint8_t {
 
 class WhereLoopBuilder final {
  public:
-  WhereLoopBuilder(const BoundQueryView& bound, std::size_t core_index,
+  WhereLoopBuilder(WhereLoopPlan& plan, const BoundQueryView& bound, std::size_t core_index,
                    std::span<ReadPredicateTerm> terms, OptimizerOptions options,
                    LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt,
                    ReadAccessCandidateList* recycled_loops = nullptr);
 
-  [[nodiscard]] std::expected<WhereLoopPlan, OptimizerError> Run();
+  [[nodiscard]] std::expected<void, OptimizerError> Run();
 
  private:
   using Match = LoopConstraintMatch;
@@ -79,7 +79,7 @@ class WhereLoopBuilder final {
 
   [[nodiscard]] bool IsOneRowLoop(const ReadAccessCandidate& loop) const;
 
-  [[nodiscard]] WherePathOrder PathSatisfiesOrder(std::span<const std::size_t> prefix,
+  [[nodiscard]] WherePathOrder PathSatisfiesOrder(std::span<const std::uint16_t> prefix,
                                                   std::size_t last, PathOrderScope scope);
 
   [[nodiscard]] std::optional<LogEst> FixedLimitEstimate() const;
@@ -137,7 +137,7 @@ class WhereLoopBuilder final {
   bool order_candidates_;
   bool adjust_output_;
   std::size_t budget_ = kPlannerSearchLimit;
-  WhereLoopPlan plan_{};
+  WhereLoopPlan& plan_;
   std::optional<OptimizerError> error_{};
   bool has_comparison_terms_ = false;
   bool has_both_col_comparisons_ = false;
@@ -147,8 +147,8 @@ class WhereLoopBuilder final {
   bool has_base_required_ = false;
   std::span<const SourceJoinKind> joins_{};
   compiler_detail::SmallVector<ComparisonEntry, 16U> comparison_entries_{};
-  compiler_detail::SmallBuffer<SourceInfo, 8U> source_infos_{};
-  compiler_detail::SmallVector<RequiredSourceValues, 8U> base_required_{};
+  compiler_detail::SmallBuffer<SourceInfo, 4U> source_infos_{};
+  compiler_detail::SmallVector<RequiredSourceValues, 4U> base_required_{};
   compiler_detail::SmallBuffer<std::uint32_t, 4U> order_expr_ids_{};
   compiler_detail::SmallBuffer<std::optional<LoopColumnReference>, 4U> order_columns_{};
   compiler_detail::SmallVector<OrderTermFixedInfo, 4U> order_fixed_{};

@@ -561,11 +561,29 @@ void MarkRequiredSourceValues(
   return false;
 }
 
+void ComputeSubsetSummary(ReadAccessCandidate& candidate) noexcept {
+  candidate.subset_has_in_source = CandidateUsesInSource(candidate);
+  candidate.subset_term_mask = 0U;
+  candidate.subset_term_count = 0U;
+  candidate.subset_summary_overflow = false;
+  VisitLoopTerms(candidate, [&](std::size_t term) noexcept {
+    ++candidate.subset_term_count;
+    if (term < 64U) {
+      candidate.subset_term_mask |= (std::uint64_t{1} << term);
+    } else {
+      candidate.subset_summary_overflow = true;
+    }
+  });
+  candidate.subset_summary_ready = true;
+}
+
 [[nodiscard]] bool LoopIsCheaperProperSubset(const ReadAccessCandidate& left,
                                              const ReadAccessCandidate& right) {
-  // Never clamp or inflate costs across an IN-list multi-seek loop and a non-IN sibling; adding an
-  // IN constraint multiplies seeks/setup cost and neither is a proper subset of the other.
-  if (CandidateUsesInSource(left) != CandidateUsesInSource(right)) {
+  const bool left_in =
+      left.subset_summary_ready ? left.subset_has_in_source : CandidateUsesInSource(left);
+  const bool right_in =
+      right.subset_summary_ready ? right.subset_has_in_source : CandidateUsesInSource(right);
+  if (left_in != right_in) {
     return false;
   }
   const auto& left_cost = left.published.cost;
@@ -579,8 +597,15 @@ void MarkRequiredSourceValues(
       !(left.published.covering && !right.published.covering)) {
     return true;
   }
-  if (LoopTermCount(left) >= LoopTermCount(right) ||
-      (left.published.covering && !right.published.covering)) {
+  if (left.published.covering && !right.published.covering) {
+    return false;
+  }
+  if (left.subset_summary_ready && right.subset_summary_ready && !left.subset_summary_overflow &&
+      !right.subset_summary_overflow) [[likely]] {
+    return left.subset_term_count < right.subset_term_count &&
+           (left.subset_term_mask & right.subset_term_mask) == left.subset_term_mask;
+  }
+  if (LoopTermCount(left) >= LoopTermCount(right)) {
     return false;
   }
   bool subset = true;
@@ -593,6 +618,7 @@ void AdjustLoopSubsetCost(std::span<const ReadAccessCandidate> loops,
   if (candidate.published.kind != PhysicalAccessKind::IndexScan) {
     return;
   }
+  ComputeSubsetSummary(candidate);
   for (const ReadAccessCandidate& loop : loops) {
     if (loop.source_position != candidate.source_position ||
         loop.published.kind != PhysicalAccessKind::IndexScan) {
@@ -2048,8 +2074,8 @@ std::size_t ComputePathWidth(WhereLoopPlan& plan, const BoundSelectCore& core) {
   if (count == 2U) {
     return 5;
   }
-  if (count < 4U) {
-    return kGeneralPaths;
+  if (count == 3U) {
+    return 6;
   }
   SourceMask self_joins = 0;
   std::size_t start = 0;

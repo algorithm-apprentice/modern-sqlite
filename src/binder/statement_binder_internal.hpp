@@ -1687,8 +1687,8 @@ class StatementBinder final {
   compiler_detail::SmallVector<ActiveCteScope, 1U> cte_scopes_;
   std::uint32_t next_cte_group_id_ = 1U;
   std::optional<std::size_t> active_cte_scope_;
-  std::vector<SelectQueryId> expanding_ctes_;
-  std::vector<PreparedQueryCteState> prep_cte_stack_;
+  compiler_detail::SmallVector<SelectQueryId, 4U> expanding_ctes_;
+  compiler_detail::SmallVector<PreparedQueryCteState, 2U> prep_cte_stack_;
   std::vector<RecursiveWorkingTableState> recursive_tables_;
   std::optional<std::size_t> active_recursive_table_;
   SourceBindingScope source_scope_;

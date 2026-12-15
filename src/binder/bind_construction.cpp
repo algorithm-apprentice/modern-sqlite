@@ -64,18 +64,7 @@ BindExpected<void> StatementBinder::AssignParameter(const ParameterOccurrence& o
 }
 
 bool StatementBinder::NeedsConstructionNormalization() const {
-  if (HasMultirowValues()) {
-    return true;
-  }
-  return std::ranges::any_of(tree_.expressions(), [](const Expression& expression) {
-    const auto* binary = std::get_if<BinaryExpression>(&expression.payload);
-    return std::holds_alternative<FunctionCallExpression>(expression.payload) ||
-           std::holds_alternative<InExpression>(expression.payload) ||
-           std::holds_alternative<SubqueryExpression>(expression.payload) ||
-           (binary != nullptr &&
-            (binary->op == BinaryOperator::And || binary->op == BinaryOperator::Is ||
-             binary->op == BinaryOperator::IsNot));
-  });
+  return HasMultirowValues() || tree_.needs_construction_normalization();
 }
 
 BindExpected<void> StatementBinder::AssignParameters(std::span<ParameterOccurrence> precollected,

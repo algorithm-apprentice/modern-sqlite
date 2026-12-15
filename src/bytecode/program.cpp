@@ -2444,7 +2444,7 @@ ProgramResult<void> RecycledProgramStorage::EmplaceBuilder(std::optional<Program
     src.schema_version = schema_version;
     src.register_count = resources.registers;
     src.parameter_count = resources.parameters;
-    target->input_ = std::move(src);
+    bytecode_detail::MoveProgramInputForReuse(target->input_, src);
   }
   return {};
 }
@@ -2459,10 +2459,14 @@ ProgramResult<std::shared_ptr<BytecodeProgram>> RecycledProgramStorage::BuildSha
     return std::unexpected(verified.error());
   }
   if (slot_ != nullptr && slot_.use_count() == 1L) {
-    slot_->input_ = std::move(builder.input_);
+    bytecode_detail::MoveProgramInputForReuse(slot_->input_, builder.input_);
     slot_->metrics_ = verified->metrics;
-    slot_->relation_borrowers_ = std::move(verified->relation_borrowers);
-    slot_->coroutine_ownership_ = std::move(verified->coroutine_ownership);
+    if (!verified->relation_borrowers.empty() || !slot_->relation_borrowers_.empty()) {
+      slot_->relation_borrowers_ = std::move(verified->relation_borrowers);
+    }
+    if (!verified->coroutine_ownership.empty() || !slot_->coroutine_ownership_.empty()) {
+      slot_->coroutine_ownership_ = std::move(verified->coroutine_ownership);
+    }
     return std::move(slot_);
   }
   return std::make_shared<BytecodeProgram>(

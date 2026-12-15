@@ -265,6 +265,17 @@ TEST(Lexer, SupportsStartOffsetAndFastPathTokenClasses) {
   EXPECT_FALSE(
       IsSqliteKeyword("CURRENT\x7F"
                       "TIMESTAMP"));
+
+  // Whitespace preceding an embedded NUL byte must advance position_ to the NUL offset.
+  const std::string embedded_nul("   \0SELECT 1", 12U);
+  Lexer nul_lexer{Utf8View{embedded_nul}};
+  const Token eof = nul_lexer.NextSignificant();
+  EXPECT_EQ(TokenKind::EndOfInput, eof.kind);
+  EXPECT_EQ(ByteOffset{3U}, eof.span.begin());
+  EXPECT_EQ(ByteOffset{3U}, eof.span.end());
+  EXPECT_EQ(ByteOffset{3U}, nul_lexer.position());
+  EXPECT_TRUE(nul_lexer.finished());
+  EXPECT_EQ(TokenKind::EndOfInput, nul_lexer.Next().kind);
 }
 
 }  // namespace

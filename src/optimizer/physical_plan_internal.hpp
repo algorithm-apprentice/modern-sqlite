@@ -216,7 +216,7 @@ struct RowIdCandidatePlan {
   BoundExpressionId key{0};
   std::size_t selected_term = 0;
   PhysicalAccessPredicate constraint{};
-  std::optional<PhysicalInKeySource> in_source{};
+  OptionalBox<PhysicalInKeySource> in_source{};
 };
 
 class SmallBitset final {
@@ -388,7 +388,7 @@ struct IndexCandidateNode {
         .index = index,
         .index_root_page = index_root_page,
         .equalities = {equalities.begin(), equalities.end()},
-        .range = range.has_value() ? std::optional<PhysicalIndexRange>{*range} : std::nullopt,
+        .range = range,
         .covering = covering,
         .covering_expressions = covering_expressions.has_value()
                                     ? *covering_expressions
@@ -421,8 +421,7 @@ struct IndexCandidateNode {
         .index = index,
         .index_root_page = index_root_page,
         .equalities = std::move(eq_vec),
-        .range =
-            range.has_value() ? std::optional<PhysicalIndexRange>{std::move(*range)} : std::nullopt,
+        .range = std::move(range),
         .covering = covering,
         .covering_expressions = covering_expressions.has_value()
                                     ? std::move(*covering_expressions)
@@ -463,6 +462,11 @@ struct ReadAccessCandidate {
   bool transitive = false;
   PhysicalScanDirection direction = PhysicalScanDirection::Forward;
   OptionalBox<PhysicalVirtualTablePlan> virtual_table{};
+  std::uint64_t subset_term_mask = 0U;
+  std::uint16_t subset_term_count = 0U;
+  bool subset_has_in_source = false;
+  bool subset_summary_overflow = false;
+  bool subset_summary_ready = false;
 };
 
 [[nodiscard]] std::uint64_t DerivedTableRowSize(const CatalogTable& table) noexcept;
@@ -1292,19 +1296,17 @@ struct LoopConstraintMatch {
 
 template <typename Visitor>
 void VisitLoopTerms(const ReadAccessCandidate& loop, Visitor&& visitor) {
-  std::visit(
-      [&](const auto& payload) {
-        using Payload = std::decay_t<decltype(payload)>;
-        if constexpr (std::is_same_v<Payload, RowIdCandidatePlan>) {
-          visitor(payload.selected_term);
-        } else if constexpr (std::is_same_v<Payload, RowIdRangeCandidatePlan> ||
-                             std::is_same_v<Payload, IndexCandidatePlan> ||
-                             std::is_same_v<Payload, AutomaticCandidatePlan> ||
-                             std::is_same_v<Payload, VirtualTableCandidatePlan>) {
-          payload.selected_terms.ForEachSet(visitor);
-        }
-      },
-      loop.payload);
+  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&loop.payload)) {
+    visitor(rowid->selected_term);
+  } else if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&loop.payload)) {
+    range->selected_terms.ForEachSet(visitor);
+  } else if (const auto* index = std::get_if<IndexCandidatePlan>(&loop.payload)) {
+    index->selected_terms.ForEachSet(visitor);
+  } else if (const auto* automatic = std::get_if<AutomaticCandidatePlan>(&loop.payload)) {
+    automatic->selected_terms.ForEachSet(visitor);
+  } else if (const auto* vtab = std::get_if<VirtualTableCandidatePlan>(&loop.payload)) {
+    vtab->selected_terms.ForEachSet(visitor);
+  }
 }
 
 [[nodiscard]] bool LoopUsesTerm(const ReadAccessCandidate& loop, std::size_t term);
@@ -1315,7 +1317,7 @@ using ReadAccessCandidateList = compiler_detail::SmallVector<ReadAccessCandidate
 
 struct WhereLoopPlan {
   ReadAccessCandidateList loops{};
-  std::array<std::size_t, kMaximumSelectSources> selected{};
+  std::array<std::uint16_t, kMaximumSelectSources> selected{};
   std::array<SourceJoinKind, kMaximumSelectSources> effective_joins{};
   std::size_t level_count = 0;
   LogEst output_log_est = 0;
@@ -1382,9 +1384,10 @@ struct NonjoinedCoreAccessAnalysis {
   std::span<const PhysicalCoveringIndexExpression> published_covering_expressions{};
 };
 
-[[nodiscard]] std::expected<NonjoinedCoreAccessAnalysis, OptimizerError> AnalyzeNonjoinedCoreAccess(
-    const BoundQueryView& bound_select, std::size_t core_index, OptimizerOptions options = {},
-    LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt,
+[[nodiscard]] std::expected<void, OptimizerError> AnalyzeNonjoinedCoreAccessInto(
+    NonjoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound_select,
+    std::size_t core_index, OptimizerOptions options = {}, LogEst outer_loops = 0,
+    std::optional<CoreOrderRequest> order = std::nullopt,
     ReadAccessCandidateList* recycled_loops = nullptr);
 
 [[nodiscard]] PhysicalCoreAccessPlan PublishCoreAccessPlan(
@@ -1399,9 +1402,10 @@ struct JoinedCoreAccessAnalysis {
   WhereLoopPlan plan{};
 };
 
-[[nodiscard]] std::expected<JoinedCoreAccessAnalysis, OptimizerError> AnalyzeJoinedCoreAccess(
-    const BoundQueryView& bound, std::size_t core_index, OptimizerOptions options,
-    LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt,
+[[nodiscard]] std::expected<void, OptimizerError> AnalyzeJoinedCoreAccessInto(
+    JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, std::size_t core_index,
+    OptimizerOptions options, LogEst outer_loops = 0,
+    std::optional<CoreOrderRequest> order = std::nullopt,
     ReadAccessCandidateList* recycled_loops = nullptr);
 
 struct PhysicalPlanPool {
@@ -1559,9 +1563,10 @@ struct AggregateCorePlan {
   bool search_limited = false;
 };
 
-[[nodiscard]] std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
-    const BoundQueryView& bound_select, std::size_t core_index, OptimizerOptions options = {},
-    LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt,
+[[nodiscard]] std::expected<void, OptimizerError> BuildAggregateCorePlanInto(
+    AggregateCorePlan& plan, const BoundQueryView& bound_select, std::size_t core_index,
+    OptimizerOptions options = {}, LogEst outer_loops = 0,
+    std::optional<CoreOrderRequest> order = std::nullopt,
     ReadAccessCandidateList* recycled_loops = nullptr);
 
 [[nodiscard]] std::uint32_t InputOrderedPrefix(

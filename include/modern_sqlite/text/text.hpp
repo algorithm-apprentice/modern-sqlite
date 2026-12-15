@@ -229,8 +229,9 @@ inline constexpr auto kSqliteCharacterClasses = BuildSqliteCharacterClasses();
 }
 
 [[nodiscard]] constexpr std::uint8_t SqliteToLower(std::uint8_t value) noexcept {
-  if (value >= static_cast<std::uint8_t>('A') && value <= static_cast<std::uint8_t>('Z')) {
-    return static_cast<std::uint8_t>(value + static_cast<std::uint8_t>('a' - 'A'));
+  if (static_cast<std::uint8_t>(value - static_cast<std::uint8_t>('A')) <=
+      static_cast<std::uint8_t>('Z' - 'A')) {
+    return static_cast<std::uint8_t>(value | static_cast<std::uint8_t>(0x20U));
   }
   return value;
 }
@@ -275,12 +276,21 @@ inline constexpr auto kSqliteCharacterClasses = BuildSqliteCharacterClasses();
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 [[nodiscard]] constexpr bool EqualAsciiCaseInsensitive(std::string_view left,
                                                        std::string_view right) noexcept {
-  if (left.size() != right.size()) {
+  const std::size_t n = left.size();
+  if (n != right.size()) {
     return false;
   }
-  for (std::size_t index = 0U; index < left.size(); ++index) {
-    if (ToLowerAscii(left[index]) != ToLowerAscii(right[index])) {
-      return false;
+  const char* const lp = left.data();
+  const char* const rp = right.data();
+  for (std::size_t index = 0U; index < n; ++index) {
+    const auto a = static_cast<std::uint8_t>(static_cast<unsigned char>(lp[index]));
+    const auto b = static_cast<std::uint8_t>(static_cast<unsigned char>(rp[index]));
+    if (a != b) [[unlikely]] {
+      if (static_cast<std::uint8_t>(a ^ b) != 0x20U ||
+          static_cast<std::uint8_t>((a | 0x20U) - static_cast<std::uint8_t>('a')) >
+              static_cast<std::uint8_t>('z' - 'a')) {
+        return false;
+      }
     }
   }
   return true;

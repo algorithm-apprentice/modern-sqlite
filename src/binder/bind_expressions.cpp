@@ -307,15 +307,15 @@ BindExpected<BoundExpressionId> StatementBinder::BindExecutableBinaryLeaves(
   resolution_height_ += height;
   const auto bind_leaf_child = [&](ExpressionId cid,
                                    const Expression& cexpr) -> BindExpected<BoundExpressionId> {
-    BindExpected<BoundExpressionId> res =
-        std::unexpected(BinderError(BindErrorCode::InternalInvariant, cexpr.span, "invalid leaf"));
-    if (const auto* ident = std::get_if<IdentifierExpression>(&cexpr.payload); ident != nullptr) {
-      res = BindIdentifier(*ident, scope);
-    } else if (const auto* lit = std::get_if<LiteralExpression>(&cexpr.payload); lit != nullptr) {
-      res = BindLiteral(*lit, cexpr.span, scope);
-    } else {
-      res = BindVariable(cid, std::get<VariableExpression>(cexpr.payload), cexpr.span);
-    }
+    BindExpected<BoundExpressionId> res = [&]() {
+      if (const auto* ident = std::get_if<IdentifierExpression>(&cexpr.payload); ident != nullptr) {
+        return BindIdentifier(*ident, scope);
+      }
+      if (const auto* lit = std::get_if<LiteralExpression>(&cexpr.payload); lit != nullptr) {
+        return BindLiteral(*lit, cexpr.span, scope);
+      }
+      return BindVariable(cid, std::get<VariableExpression>(cexpr.payload), cexpr.span);
+    }();
     if (!res.has_value()) {
       return res;
     }
@@ -455,7 +455,7 @@ template <BindingPurpose purpose>
 BindExpected<StatementBinder::BindingOutput<purpose>> StatementBinder::BindExpressionLoop(
     ExpressionId id, BindScope scope) {
   assert(scope.purpose == purpose);
-  compiler_detail::ContinuationStack<BindingFrame, 8U> pending;
+  compiler_detail::ContinuationStack<BindingFrame, 4U> pending;
   BindingFrame current{.syntax = id, .scope = scope};
   std::optional<BindingCompletion> child_result;
   while (true) {
