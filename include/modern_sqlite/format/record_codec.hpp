@@ -755,12 +755,10 @@ class IndexComparisonInfo final {
   ~IndexComparisonInfo() = default;
 
   [[nodiscard]] std::span<const IndexColumnOrder> columns() const noexcept {
-    return column_count_ == 0U ? std::span<const IndexColumnOrder>{}
-                               : std::span<const IndexColumnOrder>{data_, column_count_};
+    return std::span<const IndexColumnOrder>{data_, column_count_};
   }
   [[nodiscard]] std::span<const IndexColumnOrder> all_columns() const noexcept {
-    return all_field_count_ == 0U ? std::span<const IndexColumnOrder>{}
-                                  : std::span<const IndexColumnOrder>{data_, all_field_count_};
+    return std::span<const IndexColumnOrder>{data_, all_field_count_};
   }
   [[nodiscard]] std::size_t key_field_count() const noexcept { return key_field_count_; }
   [[nodiscard]] std::size_t all_field_count() const noexcept { return all_field_count_; }

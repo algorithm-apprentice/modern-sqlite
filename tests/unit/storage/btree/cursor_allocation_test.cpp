@@ -571,6 +571,8 @@ template <typename Operation>
   }
   const std::array columns{IndexColumnOrder{BinaryCollation()},
                            IndexColumnOrder{BinaryCollation()}};
+  const std::array custom_columns{IndexColumnOrder{NoCaseCollation()},
+                                  IndexColumnOrder{BinaryCollation()}};
   const bool table = ExhaustOwnedAllocations(
       "table open", [&] { return TableBtreeCursor::Open(*database, PageNumber{2}); }, 1,
       std::nullopt);
@@ -582,6 +584,15 @@ template <typename Operation>
             modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                          .all_field_count = (columns).size()});
       },
+      1, std::nullopt);
+  const bool custom_index = ExhaustOwnedAllocations(
+      "custom collation index open",
+      [&] {
+        return modern_sqlite::test::OpenIndexCursor(
+            *database, PageNumber{76}, custom_columns,
+            modern_sqlite::IndexKeyShape{.key_field_count = (custom_columns).size(),
+                                         .all_field_count = (custom_columns).size()});
+      },
       2, std::nullopt);
   const auto info = TakeValue(IndexComparisonInfo::CopyOf(columns));
   const bool shared_index = ExhaustOwnedAllocations(
@@ -591,7 +602,7 @@ template <typename Operation>
       "cursor misuse", [&] { return TableBtreeCursor::Open(*database, PageNumber{0}); },
       ErrorCode::Misuse);
   const bool released = pager->EndRead().has_value();
-  return table && index && shared_index && zero_root && released;
+  return table && index && custom_index && shared_index && zero_root && released;
 }
 
 [[nodiscard]] bool CheckTablePeerSaveAndRestoreFailures() {
