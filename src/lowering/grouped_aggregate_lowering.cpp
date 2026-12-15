@@ -75,6 +75,9 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
     if (const auto* sorted = std::get_if<SortedGroupMode>(&input_.mode); sorted != nullptr) {
       return InsertSortedRow(*sorted);
     }
+    if (input_.at_most_one_group) {
+      return ConsumeSingleGroupRow(AggregateExpressionSource::AccessRow);
+    }
     if (auto keys = EmitGroupKeys(AggregateExpressionSource::AccessRow, input_.current_group_first);
         !keys.has_value()) {
       return keys;
@@ -230,6 +233,75 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
       }
     }
     return services_.EmitGroupedEarlyStopCompletion(source_row_active);
+  }
+
+  [[nodiscard]] LoweringResult<void> ConsumeSingleGroupRow(AggregateExpressionSource source) {
+    const bool has_rep_controller =
+        input_.representative_controller.has_value() && input_.representative_controller->active;
+    if (!has_rep_controller) {
+      auto step = CreateLabel();
+      if (!step.has_value()) {
+        return std::unexpected(std::move(step.error()));
+      }
+      if (auto jumped = EmitJumpIf(input_.has_group_register, JumpCondition::IfTrue, *step);
+          !jumped.has_value()) {
+        return jumped;
+      }
+      if (auto keys = EmitGroupKeys(source, input_.previous_group_first); !keys.has_value()) {
+        return keys;
+      }
+      if (!input_.program.representative_leaves.empty()) {
+        if (auto captured = CaptureRepresentative(source); !captured.has_value()) {
+          return captured;
+        }
+      }
+      if (auto loaded = Append(LoadConstantInstruction{
+              .constant = input_.one_constant,
+              .output = input_.has_group_register,
+          });
+          !loaded.has_value()) {
+        return loaded;
+      }
+      if (auto bound = BindLabel(*step); !bound.has_value()) {
+        return bound;
+      }
+      return services_.StepGroupedAggregateInvocations(source, false);
+    }
+    auto first = CreateLabel();
+    auto done = CreateLabel();
+    if (!first.has_value()) {
+      return std::unexpected(std::move(first.error()));
+    }
+    if (!done.has_value()) {
+      return std::unexpected(std::move(done.error()));
+    }
+    if (auto jumped = EmitJumpIf(input_.has_group_register, JumpCondition::IfFalse, *first);
+        !jumped.has_value()) {
+      return jumped;
+    }
+    if (auto stepped = StepAggregates(source, false); !stepped.has_value()) {
+      return stepped;
+    }
+    if (auto jumped = EmitJump(*done); !jumped.has_value()) {
+      return jumped;
+    }
+    if (auto bound = BindLabel(*first); !bound.has_value()) {
+      return bound;
+    }
+    if (auto keys = EmitGroupKeys(source, input_.previous_group_first); !keys.has_value()) {
+      return keys;
+    }
+    if (auto stepped = StepAggregates(source, true); !stepped.has_value()) {
+      return stepped;
+    }
+    if (auto loaded = Append(LoadConstantInstruction{
+            .constant = input_.one_constant,
+            .output = input_.has_group_register,
+        });
+        !loaded.has_value()) {
+      return loaded;
+    }
+    return BindLabel(*done);
   }
 
   [[nodiscard]] LoweringResult<void> ConsumeCurrentRow(AggregateExpressionSource source) {

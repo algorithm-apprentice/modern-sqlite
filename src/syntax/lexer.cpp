@@ -523,109 +523,105 @@ static_assert(kKeywords.size() == 147U);
 static_assert(static_cast<std::size_t>(TokenKind::Without) <
               static_cast<std::size_t>(std::numeric_limits<std::uint8_t>::max()));
 
-[[nodiscard]] inline Token ScanOneToken(Utf8View source, ByteOffset& position,
-                                        std::size_t start) noexcept {
+[[nodiscard]] inline Token ScanOneToken(Utf8View source, ByteOffset& position, std::size_t start,
+                                        std::uint8_t first, CharacterClass cls) noexcept {
   const char* const data = source.data();
   const std::size_t size = source.size_bytes();
   const auto byte_at = [data, size](std::size_t off) noexcept -> std::uint8_t {
     return off < size ? static_cast<std::uint8_t>(static_cast<unsigned char>(data[off]))
                       : std::uint8_t{0U};
   };
-  const std::uint8_t first = byte_at(start);
-  if (first == 0U) {
+  if (first == 0U) [[unlikely]] {
+    position = ByteOffset{start};
     return MakeToken(TokenKind::EndOfInput, start, start);
   }
   const auto emit = [&position, start](TokenKind kind, std::size_t end) noexcept {
     position = ByteOffset{end};
     return MakeToken(kind, start, end);
   };
-  const auto scan_identifier = [data, size, start, &emit]() noexcept {
-    std::size_t end = start + 1U;
-    while (end < size && IsSqliteIdentifierByte(
-                             static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
-      ++end;
+  switch (cls) {
+    case CharacterClass::Keyword: {
+      std::size_t end = start + 1U;
+      while (end < size && IsSqliteIdentifierByte(
+                               static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
+        ++end;
+      }
+      const std::string_view spelling{data + start, end - start};
+      return emit(LookupKeyword(spelling), end);
     }
-    const std::string_view spelling{data + start, end - start};
-    return emit(LookupKeyword(spelling), end);
-  };
-  const CharacterClass cls = kCharacterClasses[first];
-  if (cls == CharacterClass::Keyword) [[likely]] {
-    return scan_identifier();
-  }
-  if (cls == CharacterClass::Identifier) {
-    std::size_t end = start + 1U;
-    while (end < size && IsSqliteIdentifierByte(
-                             static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
-      ++end;
+    case CharacterClass::Identifier: {
+      std::size_t end = start + 1U;
+      while (end < size && IsSqliteIdentifierByte(
+                               static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
+        ++end;
+      }
+      return emit(TokenKind::Identifier, end);
     }
-    return emit(TokenKind::Identifier, end);
-  }
-  if (cls == CharacterClass::Digit) {
-    std::size_t end = start + 1U;
-    while (end < size &&
-           IsSqliteDigit(static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
-      ++end;
+    case CharacterClass::Digit: {
+      std::size_t end = start + 1U;
+      while (end < size &&
+             IsSqliteDigit(static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
+        ++end;
+      }
+      const std::uint8_t next = byte_at(end);
+      if (next != static_cast<std::uint8_t>('.') && next != static_cast<std::uint8_t>('e') &&
+          next != static_cast<std::uint8_t>('E') && next != static_cast<std::uint8_t>('x') &&
+          next != static_cast<std::uint8_t>('X') && !IsSqliteIdentifierByte(next)) [[likely]] {
+        return emit(TokenKind::Integer, end);
+      }
+      return Token{.kind = TokenKind::Illegal, .span = SourceSpan{}};
     }
-    const std::uint8_t next = byte_at(end);
-    if (next != static_cast<std::uint8_t>('.') && next != static_cast<std::uint8_t>('e') &&
-        next != static_cast<std::uint8_t>('E') && next != static_cast<std::uint8_t>('x') &&
-        next != static_cast<std::uint8_t>('X') && !IsSqliteIdentifierByte(next)) [[likely]] {
-      return emit(TokenKind::Integer, end);
+    case CharacterClass::Comma:
+      return emit(TokenKind::Comma, start + 1U);
+    case CharacterClass::Dot:
+      if (!IsSqliteDigit(byte_at(start + 1U))) [[likely]] {
+        return emit(TokenKind::Dot, start + 1U);
+      }
+      return Token{.kind = TokenKind::Illegal, .span = SourceSpan{}};
+    case CharacterClass::Equality:
+      return emit(TokenKind::Equality,
+                  start + (byte_at(start + 1U) == static_cast<std::uint8_t>('=') ? 2U : 1U));
+    case CharacterClass::LeftParenthesis:
+      return emit(TokenKind::LeftParenthesis, start + 1U);
+    case CharacterClass::RightParenthesis:
+      return emit(TokenKind::RightParenthesis, start + 1U);
+    case CharacterClass::Asterisk:
+      return emit(TokenKind::Asterisk, start + 1U);
+    case CharacterClass::Semicolon:
+      return emit(TokenKind::Semicolon, start + 1U);
+    case CharacterClass::Plus:
+      return emit(TokenKind::Plus, start + 1U);
+    case CharacterClass::VariableNumeric:
+      if (!IsSqliteDigit(byte_at(start + 1U))) {
+        return emit(TokenKind::Variable, start + 1U);
+      }
+      return Token{.kind = TokenKind::Illegal, .span = SourceSpan{}};
+    case CharacterClass::GreaterThan: {
+      const std::uint8_t n1 = byte_at(start + 1U);
+      if (n1 == static_cast<std::uint8_t>('=')) {
+        return emit(TokenKind::GreaterThanOrEqual, start + 2U);
+      }
+      if (n1 == static_cast<std::uint8_t>('>')) {
+        return emit(TokenKind::RightShift, start + 2U);
+      }
+      return emit(TokenKind::GreaterThan, start + 1U);
     }
-    return Token{.kind = TokenKind::Illegal, .span = SourceSpan{}};
-  }
-  if (cls == CharacterClass::Comma) {
-    return emit(TokenKind::Comma, start + 1U);
-  }
-  if (cls == CharacterClass::Dot && !IsSqliteDigit(byte_at(start + 1U))) {
-    return emit(TokenKind::Dot, start + 1U);
-  }
-  if (cls == CharacterClass::Equality) {
-    return emit(TokenKind::Equality,
-                start + (byte_at(start + 1U) == static_cast<std::uint8_t>('=') ? 2U : 1U));
-  }
-  if (cls == CharacterClass::LeftParenthesis) {
-    return emit(TokenKind::LeftParenthesis, start + 1U);
-  }
-  if (cls == CharacterClass::RightParenthesis) {
-    return emit(TokenKind::RightParenthesis, start + 1U);
-  }
-  if (cls == CharacterClass::Asterisk) {
-    return emit(TokenKind::Asterisk, start + 1U);
-  }
-  if (cls == CharacterClass::Semicolon) {
-    return emit(TokenKind::Semicolon, start + 1U);
-  }
-  if (cls == CharacterClass::Plus) {
-    return emit(TokenKind::Plus, start + 1U);
-  }
-  if (cls == CharacterClass::VariableNumeric && !IsSqliteDigit(byte_at(start + 1U))) {
-    return emit(TokenKind::Variable, start + 1U);
-  }
-  if (cls == CharacterClass::GreaterThan) {
-    const std::uint8_t n1 = byte_at(start + 1U);
-    if (n1 == static_cast<std::uint8_t>('=')) {
-      return emit(TokenKind::GreaterThanOrEqual, start + 2U);
+    case CharacterClass::LessThan: {
+      const std::uint8_t n1 = byte_at(start + 1U);
+      if (n1 == static_cast<std::uint8_t>('=')) {
+        return emit(TokenKind::LessThanOrEqual, start + 2U);
+      }
+      if (n1 == static_cast<std::uint8_t>('>')) {
+        return emit(TokenKind::NotEqual, start + 2U);
+      }
+      if (n1 == static_cast<std::uint8_t>('<')) {
+        return emit(TokenKind::LeftShift, start + 2U);
+      }
+      return emit(TokenKind::LessThan, start + 1U);
     }
-    if (n1 == static_cast<std::uint8_t>('>')) {
-      return emit(TokenKind::RightShift, start + 2U);
-    }
-    return emit(TokenKind::GreaterThan, start + 1U);
+    default:
+      return Token{.kind = TokenKind::Illegal, .span = SourceSpan{}};
   }
-  if (cls == CharacterClass::LessThan) {
-    const std::uint8_t n1 = byte_at(start + 1U);
-    if (n1 == static_cast<std::uint8_t>('=')) {
-      return emit(TokenKind::LessThanOrEqual, start + 2U);
-    }
-    if (n1 == static_cast<std::uint8_t>('>')) {
-      return emit(TokenKind::NotEqual, start + 2U);
-    }
-    if (n1 == static_cast<std::uint8_t>('<')) {
-      return emit(TokenKind::LeftShift, start + 2U);
-    }
-    return emit(TokenKind::LessThan, start + 1U);
-  }
-  return Token{.kind = TokenKind::Illegal, .span = SourceSpan{}};
 }
 
 }  // namespace
@@ -635,19 +631,25 @@ Token Lexer::NextSignificant() noexcept {
   const std::size_t size = source_.size_bytes();
   while (true) {
     std::size_t start = position_.value();
-    while (start < size &&
-           kCharacterClasses[static_cast<std::uint8_t>(static_cast<unsigned char>(data[start]))] ==
-               CharacterClass::Space) {
+    std::uint8_t first = 0U;
+    CharacterClass cls{};
+    while (start < size) {
+      first = static_cast<std::uint8_t>(static_cast<unsigned char>(data[start]));
+      cls = kCharacterClasses[first];
+      if (cls != CharacterClass::Space) [[likely]] {
+        break;
+      }
       ++start;
     }
-    position_ = ByteOffset{start};
     if (start >= size) {
+      position_ = ByteOffset{start};
       return MakeToken(TokenKind::EndOfInput, start, start);
     }
-    const Token fast = ScanOneToken(source_, position_, start);
+    const Token fast = ScanOneToken(source_, position_, start, first, cls);
     if (fast.kind != TokenKind::Illegal || fast.span.length().value() != 0U) [[likely]] {
       return fast;
     }
+    position_ = ByteOffset{start};
     const Token tok = Next();
     if (!IsTrivia(tok.kind)) [[likely]] {
       return tok;

@@ -179,7 +179,7 @@ std::optional<std::int32_t> NonnegativeIntegerLiteralValue(std::string_view toke
   return static_cast<std::int32_t>(value);
 }
 
-BoundTruthHint IntegerLiteralTruthHint(std::string_view token) noexcept {
+BoundTruthHint IntegerLiteralTruthHintSlow(std::string_view token) noexcept {
   if (token.find('_') != std::string_view::npos) {
     return BoundTruthHint::None;
   }

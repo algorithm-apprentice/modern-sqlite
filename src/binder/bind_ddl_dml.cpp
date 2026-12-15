@@ -166,6 +166,27 @@ BindSelectResult StatementBinder::RunSelect() {
           std::move(meta.result_definitions);
     }
   }
+  const auto salvage_query_prep = [&](PreparedQuerySources& qprep) noexcept {
+    const auto salvage_core = [&](PreparedSelectCore& cprep) noexcept {
+      for (PreparedTableSource& src : cprep.sources) {
+        if (impl_->recycled_subquery_columns_count < impl_->recycled_subquery_columns.size() &&
+            src.definition.subquery_columns.capacity() > 0U &&
+            src.definition.subquery_columns.capacity() <= 16U) {
+          src.definition.subquery_columns.clear();
+          impl_->recycled_subquery_columns[impl_->recycled_subquery_columns_count++] =
+              std::move(src.definition.subquery_columns);
+        }
+      }
+    };
+    salvage_core(qprep.first);
+    for (PreparedSelectCore& comp : qprep.compounds) {
+      salvage_core(comp);
+    }
+  };
+  salvage_query_prep(root_source_preparation_);
+  for (PreparedQuerySources& qprep : query_source_preparations_) {
+    salvage_query_prep(qprep);
+  }
   if (impl_->recycled_query_source_preparations.capacity() == 0U &&
       query_source_preparations_.capacity() > 0U && query_source_preparations_.capacity() <= 4U) {
     query_source_preparations_.clear();
@@ -1161,27 +1182,27 @@ BindExpected<void> StatementBinder::InitializeCommon() {
   impl_->registration_generation = environment_.registration_generation();
   compiler_detail::SmallVector<ParameterOccurrence, 8U> precollected_params;
   bool params_sorted = true;
-  std::size_t last_param_begin = 0U;
-  bool has_subquery_expr = false;
+  const bool has_params = tree_.has_variables();
+  const bool has_subquery_expr = tree_.has_subquery_expressions();
   const auto exprs = tree_.expressions();
-  for (std::size_t index = 0; index < exprs.size(); ++index) {
-    const Expression& expression = exprs[index];
-    if (const auto* variable = std::get_if<VariableExpression>(&expression.payload);
-        variable != nullptr) {
-      const std::size_t begin = variable->token.begin().value();
-      if (!precollected_params.empty() && begin < last_param_begin) {
-        params_sorted = false;
+  if (has_params) {
+    std::size_t last_param_begin = 0U;
+    for (std::size_t index = 0; index < exprs.size(); ++index) {
+      const Expression& expression = exprs[index];
+      if (const auto* variable = std::get_if<VariableExpression>(&expression.payload);
+          variable != nullptr) {
+        const std::size_t begin = variable->token.begin().value();
+        if (!precollected_params.empty() && begin < last_param_begin) {
+          params_sorted = false;
+        }
+        last_param_begin = begin;
+        precollected_params.push_back(ParameterOccurrence{
+            .expression = ExpressionId{index},
+            .span = variable->token,
+        });
       }
-      last_param_begin = begin;
-      precollected_params.push_back(ParameterOccurrence{
-          .expression = ExpressionId{index},
-          .span = variable->token,
-      });
-    } else if (std::holds_alternative<SubqueryExpression>(expression.payload)) {
-      has_subquery_expr = true;
     }
   }
-  const bool has_params = !precollected_params.empty();
   has_parameters_ = has_params;
   has_subquery_expressions_ = has_subquery_expr;
   if (has_params) {
@@ -1193,7 +1214,7 @@ BindExpected<void> StatementBinder::InitializeCommon() {
   }
   query_source_preparations_.resize(tree_.select_queries().size());
   const bool native_values = HasMultirowValues();
-  if (!native_values) {
+  if (!native_values && (has_params || tree_.needs_construction_normalization())) {
     if (auto parameters = AssignParameters(
             std::span<ParameterOccurrence>{precollected_params.data(), precollected_params.size()},
             params_sorted);

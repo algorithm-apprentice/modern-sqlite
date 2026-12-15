@@ -86,12 +86,12 @@ ParseResult Parser::Parse() {
   };
   output.tree.emplace(SyntaxTree{std::move(owned_source), std::move(expressions_),
                                  std::move(*statement), std::move(select_queries_), explain_mode_,
-                                 base_offset_});
+                                 base_offset_, expression_flags_});
   return output;
 #else
   auto tree = SyntaxTree::CreateFromParser(std::move(owned_source), std::move(expressions_),
                                            std::move(*statement), std::move(select_queries_),
-                                           explain_mode_, base_offset_);
+                                           explain_mode_, base_offset_, expression_flags_);
   if (!tree.has_value()) {
     return std::unexpected(ParseError{
         .code = ParseErrorCode::InternalInvariant,
@@ -228,14 +228,6 @@ Token Parser::ReadSignificant() noexcept {
   last_read_kind_ = token.kind;
   return token;
 }
-Token Parser::FillLookahead(std::size_t index) noexcept {
-  assert(index < lookahead_.size());
-  while (lookahead_count_ <= index) {
-    lookahead_[lookahead_count_] = ReadSignificant();
-    ++lookahead_count_;
-  }
-  return lookahead_[index];
-}
 TokenResult Parser::Expect(TokenKind kind, ParseExpectation expectation) {
   const Token token = Peek();
   if (token.kind != kind) {
@@ -251,24 +243,43 @@ TokenResult Parser::ParseNameToken(NameClass name_class) {
   return Consume();
 }
 NameResult Parser::ParseQualifiedName(std::size_t maximum_parts, NameClass name_class) {
-  TokenResult first = ParseNameToken(name_class);
-  if (!first.has_value()) {
-    return std::unexpected(first.error());
+  const Token first = Peek();
+  if (!IsNameToken(first.kind, name_class)) [[unlikely]] {
+    return std::unexpected(Unexpected(first, ParseExpectation::Name));
   }
-  SmallSpanVector parts;
-  parts.push_back(first->span);
-  ByteOffset end = first->span.end();
+  AdvanceLookahead(1U, first.span.end());
+  if (maximum_parts <= 1U || Peek().kind != TokenKind::Dot) [[likely]] {
+    return QualifiedName{
+        .span = first.span,
+        .parts = SmallSpanVector(first.span),
+    };
+  }
+  static_cast<void>(Consume());
+  const Token second = Peek();
+  if (!IsNameToken(second.kind, name_class)) [[unlikely]] {
+    return std::unexpected(Unexpected(second, ParseExpectation::Name));
+  }
+  AdvanceLookahead(1U, second.span.end());
+  if (maximum_parts <= 2U || Peek().kind != TokenKind::Dot) [[likely]] {
+    return QualifiedName{
+        .span = MakeSpan(first.span.begin(), second.span.end()),
+        .parts = SmallSpanVector(first.span, second.span),
+    };
+  }
+  SmallSpanVector parts(first.span, second.span);
+  ByteOffset end = second.span.end();
   while (parts.size() < maximum_parts && Peek().kind == TokenKind::Dot) {
     static_cast<void>(Consume());
-    TokenResult part = ParseNameToken(name_class);
-    if (!part.has_value()) {
-      return std::unexpected(part.error());
+    const Token part = Peek();
+    if (!IsNameToken(part.kind, name_class)) [[unlikely]] {
+      return std::unexpected(Unexpected(part, ParseExpectation::Name));
     }
-    end = part->span.end();
-    parts.push_back(part->span);
+    AdvanceLookahead(1U, part.span.end());
+    end = part.span.end();
+    parts.push_back(part.span);
   }
   return QualifiedName{
-      .span = MakeSpan(first->span.begin(), end),
+      .span = MakeSpan(first.span.begin(), end),
       .parts = std::move(parts),
   };
 }
@@ -761,21 +772,35 @@ ExpressionResult Parser::FinishParenthesized(const Token& left_parenthesis,
 }
 ExpressionResult Parser::ParseQualifiedOrWildcard(ExpressionOptions options) {
   const Token first = Peek();
-  if (options.allow_wildcard && Peek(1).kind == TokenKind::Dot &&
-      Peek(2).kind == TokenKind::Asterisk) {
-    static_cast<void>(Consume());
-    static_cast<void>(Consume());
-    const Token asterisk = Consume();
-    const QualifiedName qualifier{
-        .span = first.span,
-        .parts = {first.span},
-    };
-    return AppendExpression(MakeSpan(first.span.begin(), asterisk.span.end()),
-                            WildcardExpression{
-                                .asterisk = asterisk.span,
-                                .qualifier = qualifier,
-                            },
-                            2U, first);
+  if (Peek(1).kind == TokenKind::Dot) [[likely]] {
+    const Token second = Peek(2);
+    if (options.allow_wildcard && second.kind == TokenKind::Asterisk) {
+      AdvanceLookahead(3U, second.span.end());
+      return AppendExpression(MakeSpan(first.span.begin(), second.span.end()),
+                              WildcardExpression{
+                                  .asterisk = second.span,
+                                  .qualifier =
+                                      QualifiedName{
+                                          .span = first.span,
+                                          .parts = SmallSpanVector(first.span),
+                                      },
+                              },
+                              2U, first);
+    }
+    if (IsNameToken(first.kind, NameClass::Nm) && IsNameToken(second.kind, NameClass::Nm) &&
+        Peek(3).kind != TokenKind::Dot) [[likely]] {
+      AdvanceLookahead(3U, second.span.end());
+      const SourceSpan span = MakeSpan(first.span.begin(), second.span.end());
+      return AppendExpression(span,
+                              IdentifierExpression{
+                                  .name =
+                                      QualifiedName{
+                                          .span = span,
+                                          .parts = SmallSpanVector(first.span, second.span),
+                                      },
+                              },
+                              2U, first);
+    }
   }
 
   NameResult name = ParseQualifiedName(3U, NameClass::Nm);
@@ -794,48 +819,71 @@ ExpressionResult Parser::ParseQualifiedOrWildcard(ExpressionOptions options) {
                           },
                           depth, trigger);
 }
-ExpressionResult Parser::ParsePrefix(ExpressionOptions options, std::size_t recursion_depth) {
-  if (recursion_depth > RemainingParserDepth()) {
-    return ParserDepthFailure(Peek());
+ExpressionResult Parser::ParseIdentifierPrefix(TokenKind next_kind, ExpressionOptions options) {
+  if (next_kind == TokenKind::Dot) {
+    return ParseQualifiedOrWildcard(options);
   }
   const Token token = Peek();
-  if (token.kind == TokenKind::LeftParenthesis) {
-    return ParseParenthesized(recursion_depth);
+  AdvanceLookahead(1U, token.span.end());
+  return AppendExpression(token.span,
+                          IdentifierExpression{
+                              .name =
+                                  QualifiedName{
+                                      .span = token.span,
+                                      .parts = SmallSpanVector(token.span),
+                                  },
+                          },
+                          1U, token);
+}
+ExpressionResult Parser::ParsePrefix(ExpressionOptions options, std::size_t recursion_depth) {
+  if (recursion_depth > RemainingParserDepth()) [[unlikely]] {
+    return ParserDepthFailure(Peek());
   }
-  if (token.kind == TokenKind::Plus || token.kind == TokenKind::Minus ||
-      token.kind == TokenKind::BitwiseNot || token.kind == TokenKind::Not) {
-    return ParseUnaryPrefix(token, recursion_depth);
-  }
-  if (token.kind == TokenKind::Exists) {
-    return ParseSubquery(SubqueryKind::Exists, recursion_depth);
-  }
-  if (token.kind == TokenKind::Cast || token.kind == TokenKind::Case ||
-      token.kind == TokenKind::Raise) {
-    return ParseSpecialPrefix(token, recursion_depth);
-  }
-  const bool reserved = token.kind == TokenKind::Illegal ||
-                        token.kind == TokenKind::CurrentTimeKeyword ||
-                        token.kind == TokenKind::Select || token.kind == TokenKind::Values;
-  if (!reserved && IsNameToken(token.kind, NameClass::Idj) &&
-      Peek(1).kind == TokenKind::LeftParenthesis) {
+  const TokenKind kind = PeekKind();
+  if (kind == TokenKind::Identifier) [[likely]] {
+    const TokenKind next_kind = PeekKind(1U);
+    if (next_kind != TokenKind::LeftParenthesis) [[likely]] {
+      return ParseIdentifierPrefix(next_kind, options);
+    }
     return ParseFunctionCall(recursion_depth);
   }
-  return ParseNonrecursivePrefix(token, options);
+  if (kind == TokenKind::LeftParenthesis) {
+    return ParseParenthesized(recursion_depth);
+  }
+  if (kind == TokenKind::Plus || kind == TokenKind::Minus || kind == TokenKind::BitwiseNot ||
+      kind == TokenKind::Not) {
+    return ParseUnaryPrefix(recursion_depth);
+  }
+  if (kind == TokenKind::Exists) {
+    return ParseSubquery(SubqueryKind::Exists, recursion_depth);
+  }
+  if (kind == TokenKind::Cast || kind == TokenKind::Case || kind == TokenKind::Raise) {
+    return ParseSpecialPrefix(recursion_depth);
+  }
+  const bool reserved = kind == TokenKind::Illegal || kind == TokenKind::CurrentTimeKeyword ||
+                        kind == TokenKind::Select || kind == TokenKind::Values;
+  if (!reserved && IsNameToken(kind, NameClass::Idj) &&
+      PeekKind(1U) == TokenKind::LeftParenthesis) {
+    return ParseFunctionCall(recursion_depth);
+  }
+  return ParseNonrecursivePrefix(options);
 }
-ExpressionResult Parser::ParseSpecialPrefix(Token token, std::size_t recursion_depth) {
+ExpressionResult Parser::ParseSpecialPrefix(std::size_t recursion_depth) {
+  const Token token = Peek();
   if (token.kind == TokenKind::Case) {
     return ParseCaseExpression(recursion_depth);
   }
-  if (token.kind == TokenKind::Cast && Peek(1).kind == TokenKind::LeftParenthesis) {
+  if (token.kind == TokenKind::Cast && PeekKind(1U) == TokenKind::LeftParenthesis) {
     return ParseCastExpression(recursion_depth);
   }
-  if (token.kind == TokenKind::Raise && Peek(1).kind == TokenKind::LeftParenthesis) {
+  if (token.kind == TokenKind::Raise && PeekKind(1U) == TokenKind::LeftParenthesis) {
     return ParseRaiseExpression(recursion_depth);
   }
   static_cast<void>(Consume());
   return std::unexpected(Unexpected(Peek(), ParseExpectation::Expression));
 }
-ExpressionResult Parser::ParseNonrecursivePrefix(Token token, ExpressionOptions options) {
+ExpressionResult Parser::ParseNonrecursivePrefix(ExpressionOptions options) {
+  const Token token = Peek();
   if (token.kind == TokenKind::Illegal) {
     return std::unexpected(IllegalToken(token));
   }
@@ -846,7 +894,7 @@ ExpressionResult Parser::ParseNonrecursivePrefix(Token token, ExpressionOptions 
   if (token.kind == TokenKind::Select || token.kind == TokenKind::Values) {
     return std::unexpected(Unsupported(token));
   }
-  if (IsNameToken(token.kind, NameClass::Nm) && Peek(1).kind == TokenKind::Dot) {
+  if (IsNameToken(token.kind, NameClass::Nm) && PeekKind(1U) == TokenKind::Dot) {
     return ParseQualifiedOrWildcard(options);
   }
 
@@ -992,7 +1040,8 @@ ExpressionResult Parser::ParseRaiseExpression(std::size_t recursion_depth) {
                           RaiseExpression{.action = action, .message = message}, depth,
                           raise_keyword);
 }
-ExpressionResult Parser::ParseUnaryPrefix(Token token, std::size_t recursion_depth) {
+ExpressionResult Parser::ParseUnaryPrefix(std::size_t recursion_depth) {
+  const Token token = Peek();
   if (recursion_depth >= RemainingParserDepth()) {
     return ParserDepthFailure(token);
   }
@@ -1040,13 +1089,13 @@ ExpressionResult Parser::ParseAtomicPrefix(Token token, ExpressionOptions option
   }
   if (IsNameToken(token.kind, NameClass::Idj)) {
     static_cast<void>(Consume());
-    const QualifiedName name{
-        .span = token.span,
-        .parts = {token.span},
-    };
     return AppendExpression(token.span,
                             IdentifierExpression{
-                                .name = name,
+                                .name =
+                                    QualifiedName{
+                                        .span = token.span,
+                                        .parts = SmallSpanVector(token.span),
+                                    },
                             },
                             1U, token);
   }
@@ -1444,6 +1493,9 @@ ExpressionResult Parser::ParseExpressionTail(int minimum_binding, ExpressionResu
   }
   while (true) {
     const Token token = Peek();
+    if (!MayContinueExpression(token.kind)) [[likely]] {
+      break;
+    }
     if (token.kind == TokenKind::Illegal) {
       return std::unexpected(IllegalToken(token));
     }

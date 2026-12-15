@@ -381,60 +381,75 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
       return summary;
     }
   }
-  if (!add_vec(input.write_cursors)) {
-    return summary;
-  }
-  for (const auto& cursor : input.write_cursors) {
-    if (!add_vec(cursor.columns) || !add_vec(cursor.index_columns)) {
+  if (input.write_cursors.capacity() != 0U) {
+    if (!add_vec(input.write_cursors)) {
       return summary;
     }
-  }
-  if (!add_vec(input.sorters)) {
-    return summary;
-  }
-  for (const auto& sorter : input.sorters) {
-    if (!add_vec(sorter.key_columns)) {
-      return summary;
+    for (const auto& cursor : input.write_cursors) {
+      if (!add_vec(cursor.columns) || !add_vec(cursor.index_columns)) {
+        return summary;
+      }
     }
   }
-  if (!add_vec(input.top_ns)) {
-    return summary;
-  }
-  for (const auto& top_n : input.top_ns) {
-    if (!add_vec(top_n.key_columns)) {
+  if (input.sorters.capacity() != 0U) {
+    if (!add_vec(input.sorters)) {
       return summary;
     }
-  }
-  if (!add_vec(input.hash_groups)) {
-    return summary;
-  }
-  for (const auto& hg : input.hash_groups) {
-    if (!add_vec(hg.key_columns) || !add_vec(hg.aggregates) || !add_vec(hg.aggregate_has_filter)) {
-      return summary;
+    for (const auto& sorter : input.sorters) {
+      if (!add_vec(sorter.key_columns)) {
+        return summary;
+      }
     }
   }
-  if (!add_vec(input.hash_joins)) {
-    return summary;
-  }
-  for (const auto& hj : input.hash_joins) {
-    if (!add_vec(hj.key_columns) || !add_vec(hj.key_reject_null)) {
+  if (input.top_ns.capacity() != 0U) {
+    if (!add_vec(input.top_ns)) {
       return summary;
     }
-  }
-  if (!add_vec(input.relations)) {
-    return summary;
-  }
-  for (const auto& relation : input.relations) {
-    if (!add_vec(relation.key_columns)) {
-      return summary;
+    for (const auto& top_n : input.top_ns) {
+      if (!add_vec(top_n.key_columns)) {
+        return summary;
+      }
     }
   }
-  if (!add_vec(input.record_comparisons)) {
-    return summary;
-  }
-  for (const auto& comparison : input.record_comparisons) {
-    if (!add_vec(comparison.key_columns)) {
+  if (input.hash_groups.capacity() != 0U) {
+    if (!add_vec(input.hash_groups)) {
       return summary;
+    }
+    for (const auto& hg : input.hash_groups) {
+      if (!add_vec(hg.key_columns) || !add_vec(hg.aggregates) ||
+          !add_vec(hg.aggregate_has_filter)) {
+        return summary;
+      }
+    }
+  }
+  if (input.hash_joins.capacity() != 0U) {
+    if (!add_vec(input.hash_joins)) {
+      return summary;
+    }
+    for (const auto& hj : input.hash_joins) {
+      if (!add_vec(hj.key_columns) || !add_vec(hj.key_reject_null)) {
+        return summary;
+      }
+    }
+  }
+  if (input.relations.capacity() != 0U) {
+    if (!add_vec(input.relations)) {
+      return summary;
+    }
+    for (const auto& relation : input.relations) {
+      if (!add_vec(relation.key_columns)) {
+        return summary;
+      }
+    }
+  }
+  if (input.record_comparisons.capacity() != 0U) {
+    if (!add_vec(input.record_comparisons)) {
+      return summary;
+    }
+    for (const auto& comparison : input.record_comparisons) {
+      if (!add_vec(comparison.key_columns)) {
+        return summary;
+      }
     }
   }
   if (!add_vec(input.result_columns)) {
@@ -449,36 +464,82 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
       return summary;
     }
   }
-  if (!add_vec(input.instructions) || !add_vec(input.aggregates) || !add_vec(input.windows)) {
+  if (!add_vec(input.instructions)) {
     return summary;
   }
-  for (const WindowDescriptor& win : input.windows) {
-    if (!add_vec(win.invocations)) {
+  if (input.aggregates.capacity() != 0U && !add_vec(input.aggregates)) {
+    return summary;
+  }
+  if (input.windows.capacity() != 0U) {
+    if (!add_vec(input.windows)) {
       return summary;
     }
-    for (const WindowInvocationDescriptor& inv : win.invocations) {
-      if (!add_vec(inv.partition_by) || !add_vec(inv.order_by) || !add_vec(inv.argument_fields)) {
+    for (const WindowDescriptor& win : input.windows) {
+      if (!add_vec(win.invocations)) {
         return summary;
+      }
+      for (const WindowInvocationDescriptor& inv : win.invocations) {
+        if (!add_vec(inv.partition_by) || !add_vec(inv.order_by) || !add_vec(inv.argument_fields)) {
+          return summary;
+        }
       }
     }
   }
-  if (!add_vec(input.conflict_deletes)) {
-    return summary;
-  }
-  for (const ConflictDeleteDescriptor& desc : input.conflict_deletes) {
-    if (!add_vec(desc.missing_column_constants) || !add_vec(desc.indexes)) {
+  if (input.conflict_deletes.capacity() != 0U) {
+    if (!add_vec(input.conflict_deletes)) {
       return summary;
     }
-    for (const ConflictDeleteIndexEntry& entry : desc.indexes) {
-      if (!add_vec(entry.term_columns)) {
+    for (const ConflictDeleteDescriptor& desc : input.conflict_deletes) {
+      if (!add_vec(desc.missing_column_constants) || !add_vec(desc.indexes)) {
         return summary;
+      }
+      for (const ConflictDeleteIndexEntry& entry : desc.indexes) {
+        if (!add_vec(entry.term_columns)) {
+          return summary;
+        }
       }
     }
   }
-  if (!add_vec(input.subroutines) || !add_vec(input.coroutines)) {
+  if ((input.subroutines.capacity() != 0U && !add_vec(input.subroutines)) ||
+      (input.coroutines.capacity() != 0U && !add_vec(input.coroutines))) {
     return summary;
   }
   return summary;
+}
+
+void MoveProgramInputForReuse(ProgramInput& dst, ProgramInput& src) noexcept {
+  dst.schema_version = src.schema_version;
+  dst.statement_kind = src.statement_kind;
+  dst.transaction_access = src.transaction_access;
+  dst.rollback_mode = src.rollback_mode;
+  dst.write_effects = src.write_effects;
+  dst.mutation_result = std::move(src.mutation_result);
+  dst.register_count = src.register_count;
+  dst.parameter_count = src.parameter_count;
+  dst.once_site_count = src.once_site_count;
+  dst.requires_database_snapshot = src.requires_database_snapshot;
+  const auto move_vec = [](auto& to, auto& from) noexcept {
+    if (from.capacity() != 0U || to.capacity() != 0U) {
+      to = std::move(from);
+    }
+  };
+  move_vec(dst.constants, src.constants);
+  move_vec(dst.symbols, src.symbols);
+  move_vec(dst.cursors, src.cursors);
+  move_vec(dst.instructions, src.instructions);
+  move_vec(dst.result_columns, src.result_columns);
+  move_vec(dst.write_cursors, src.write_cursors);
+  move_vec(dst.sorters, src.sorters);
+  move_vec(dst.top_ns, src.top_ns);
+  move_vec(dst.hash_groups, src.hash_groups);
+  move_vec(dst.hash_joins, src.hash_joins);
+  move_vec(dst.relations, src.relations);
+  move_vec(dst.record_comparisons, src.record_comparisons);
+  move_vec(dst.aggregates, src.aggregates);
+  move_vec(dst.windows, src.windows);
+  move_vec(dst.conflict_deletes, src.conflict_deletes);
+  move_vec(dst.subroutines, src.subroutines);
+  move_vec(dst.coroutines, src.coroutines);
 }
 
 void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept {

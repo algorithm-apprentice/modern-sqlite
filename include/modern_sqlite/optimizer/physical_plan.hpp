@@ -130,7 +130,7 @@ struct PhysicalTableScanNode {
   std::optional<BoundQueryId> subquery{};
   RootPageId root_page{};
   PhysicalScanDirection direction = PhysicalScanDirection::Forward;
-  std::optional<PhysicalVirtualTablePlan> virtual_table{};
+  OptionalBox<PhysicalVirtualTablePlan> virtual_table{};
 
   bool operator==(const PhysicalTableScanNode&) const noexcept = default;
 };
@@ -153,7 +153,7 @@ struct PhysicalRowIdLookupNode {
   RootPageId root_page{};
   BoundExpressionId key;
   std::optional<PhysicalAccessPredicate> constraint{};
-  std::optional<PhysicalInKeySource> in_source{};
+  OptionalBox<PhysicalInKeySource> in_source{};
   PhysicalScanDirection direction = PhysicalScanDirection::Forward;
 
   bool operator==(const PhysicalRowIdLookupNode&) const noexcept = default;
@@ -166,7 +166,7 @@ struct PhysicalRangeBound {
   PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::Where;
   bool inclusive = false;
   TypeAffinity probe_affinity = TypeAffinity::None;
-  std::optional<std::string> synthetic_text_key{};
+  OptionalBox<std::string> synthetic_text_key{};
 
   auto operator<=>(const PhysicalRangeBound&) const noexcept = default;
 };
@@ -197,7 +197,7 @@ struct PhysicalIndexEquality {
   bool reject_null = true;
   TypeAffinity probe_affinity = TypeAffinity::None;
   TypeAffinity build_key_affinity = TypeAffinity::None;
-  std::optional<PhysicalInKeySource> in_source{};
+  OptionalBox<PhysicalInKeySource> in_source{};
 
   auto operator<=>(const PhysicalIndexEquality&) const noexcept = default;
 };
@@ -229,7 +229,7 @@ struct PhysicalIndexScanNode {
   IndexId index{};
   RootPageId index_root_page{};
   std::vector<PhysicalIndexEquality> equalities{};
-  std::optional<PhysicalIndexRange> range{};
+  OptionalBox<PhysicalIndexRange> range{};
   bool covering = false;
   std::vector<PhysicalCoveringIndexExpression> covering_expressions{};
   PhysicalScanDirection direction = PhysicalScanDirection::Forward;
@@ -257,7 +257,7 @@ struct PhysicalAutomaticIndexNode {
   RootPageId table_root_page{};
   std::optional<BoundQueryId> subquery{};
   std::vector<PhysicalIndexEquality> equalities{};
-  std::optional<PhysicalAutomaticRange> range{};
+  OptionalBox<PhysicalAutomaticRange> range{};
   std::vector<ColumnId> covering_columns{};
   std::vector<BoundExpressionId> construction_predicates{};
   PhysicalScanDirection direction = PhysicalScanDirection::Forward;

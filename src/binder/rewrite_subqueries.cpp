@@ -247,6 +247,10 @@ struct SubqueryRewriter final {
     if (root.value() >= impl->expressions.size()) {
       return true;
     }
+    // Bound expressions form an acyclic DAG; depth cannot exceed the total arena size.
+    if (impl->expressions.size() <= max_depth) [[likely]] {
+      return false;
+    }
     const auto& root_payload = impl->expressions[root.value()].payload;
     if (std::holds_alternative<BoundColumnExpression>(root_payload) ||
         std::holds_alternative<BoundLiteralExpression>(root_payload) ||

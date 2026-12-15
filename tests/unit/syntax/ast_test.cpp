@@ -2580,5 +2580,55 @@ TEST(SyntaxTree, BuildsAndDestroysVeryDeepTreesWithoutRecursion) {
   EXPECT_EQ(statement_span, result->expression(ExpressionId{kDepth}).span);
 }
 
+TEST(SyntaxAstTest, SmallSpanVectorDirectConstructorsAndOptionalBoxOrdering) {
+  const SourceSpan s0 = Span(0, 2);
+  const SourceSpan s1 = Span(3, 6);
+  const SourceSpan s2 = Span(7, 10);
+
+  SmallSpanVector one(s0);
+  ASSERT_EQ(1U, one.size());
+  EXPECT_EQ(s0, one[0]);
+
+  SmallSpanVector two(s0, s1);
+  ASSERT_EQ(2U, two.size());
+  EXPECT_EQ(s0, two[0]);
+  EXPECT_EQ(s1, two[1]);
+
+  two.push_back(s2);
+  ASSERT_EQ(3U, two.size());
+  EXPECT_EQ(s0, two[0]);
+  EXPECT_EQ(s1, two[1]);
+  EXPECT_EQ(s2, two[2]);
+
+  OptionalBox<int> empty_a;
+  OptionalBox<int> empty_b{std::nullopt};
+  OptionalBox<int> val_10;
+  val_10.emplace(10);
+  OptionalBox<int> val_20{20};
+
+  EXPECT_EQ(empty_a, empty_b);
+  EXPECT_EQ(std::strong_ordering::equal, empty_a <=> empty_b);
+  EXPECT_NE(empty_a, val_10);
+  EXPECT_EQ(std::strong_ordering::less, empty_a <=> val_10);
+  EXPECT_EQ(std::strong_ordering::greater, val_10 <=> empty_a);
+  EXPECT_EQ(std::strong_ordering::less, val_10 <=> val_20);
+  EXPECT_EQ(std::strong_ordering::greater, val_20 <=> val_10);
+  val_10 = std::nullopt;
+  EXPECT_FALSE(val_10.has_value());
+  EXPECT_EQ(empty_a, val_10);
+
+  // Programmatic SyntaxTree::Create computes expression flags accurately.
+  std::string src = "SELECT ?";
+  std::vector<Expression> exprs(1U);
+  exprs[0].span = Span(7, 8);
+  exprs[0].payload.emplace<VariableExpression>(VariableExpression{.token = Span(7, 8)});
+  auto created = SyntaxTree::Create(src, std::move(exprs),
+                                    SingleResultSelect(Span(0, 8), Span(7, 8), ExpressionId{0}));
+  ASSERT_TRUE(created.has_value());
+  EXPECT_TRUE(created->has_variables());
+  EXPECT_FALSE(created->has_subquery_expressions());
+  EXPECT_FALSE(created->needs_construction_normalization());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

@@ -92,11 +92,7 @@ template <std::size_t MaxInsns>
   std::array<std::uint64_t, kWords> jump_targets{};
   std::array<std::uint64_t, kWords> revisited{};
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-  std::array<std::uint64_t, MaxInsns> st_regs;
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-  std::array<std::uint64_t, MaxInsns> st_curs;
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-  std::array<std::uint64_t, MaxInsns> st_caps;
+  std::array<FastPackedState, MaxInsns> states;
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   std::array<std::uint16_t, MaxInsns> worklist;
 
@@ -123,9 +119,7 @@ template <std::size_t MaxInsns>
     }
   };
 
-  st_regs[0] = 0ULL;
-  st_curs[0] = 0ULL;
-  st_caps[0] = 0ULL;
+  states[0] = FastPackedState{};
   set_bit(reachable, 0U);
   set_bit(queued, 0U);
   set_bit(jump_targets, 0U);
@@ -134,11 +128,11 @@ template <std::size_t MaxInsns>
   worklist[0] = 0U;
 
   const std::size_t edge_words = std::max<std::size_t>(cfg.state_words, 1U);
-  std::size_t processed_edge_words = 0U;
+  std::size_t remaining_edge_words = limits.maximum_analysis_edge_words;
 
   const auto merge_edge_impl = [&](std::size_t target, FastPackedState incoming,
                                    bool is_jump) noexcept -> bool {
-    if (target >= n || edge_words > limits.maximum_analysis_edge_words - processed_edge_words) {
+    if (target >= n || edge_words > remaining_edge_words) [[unlikely]] {
       return false;
     }
     if (is_jump) {
@@ -147,23 +141,22 @@ template <std::size_t MaxInsns>
       }
       set_bit(jump_targets, target);
     }
-    processed_edge_words += edge_words;
+    remaining_edge_words -= edge_words;
     if (!test_bit(reachable, target)) {
       set_bit(reachable, target);
       ++reachable_count;
-      st_regs[target] = incoming.regs;
-      st_curs[target] = incoming.curs;
-      st_caps[target] = incoming.caps;
+      states[target] = incoming;
       set_bit(queued, target);
       worklist[worklist_size++] = static_cast<std::uint16_t>(target);
       return true;
     }
-    if (st_curs[target] != incoming.curs || st_caps[target] != incoming.caps) {
+    FastPackedState& existing = states[target];
+    if (existing.curs != incoming.curs || existing.caps != incoming.caps) [[unlikely]] {
       return false;
     }
-    const std::uint64_t merged_regs = st_regs[target] & incoming.regs;
-    if (merged_regs != st_regs[target]) {
-      st_regs[target] = merged_regs;
+    const std::uint64_t merged_regs = existing.regs & incoming.regs;
+    if (merged_regs != existing.regs) {
+      existing.regs = merged_regs;
       if (!test_bit(queued, target)) {
         set_bit(queued, target);
         worklist[worklist_size++] = static_cast<std::uint16_t>(target);
@@ -178,9 +171,9 @@ template <std::size_t MaxInsns>
   while (worklist_size > 0U) {
     std::size_t pc = worklist[--worklist_size];
     clear_bit(queued, pc);
-    std::uint64_t regs = st_regs[pc];
-    std::uint64_t curs = st_curs[pc];
-    std::uint64_t caps = st_caps[pc];
+    std::uint64_t regs = states[pc].regs;
+    std::uint64_t curs = states[pc].curs;
+    std::uint64_t caps = states[pc].caps;
 
     while (true) {
       const Instruction& inst = insns[pc];
@@ -334,11 +327,10 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           const auto& keys = cmp_desc.key_columns;
-          if (keys.size() > limits.maximum_analysis_edge_words - processed_edge_words)
-              [[unlikely]] {
+          if (keys.size() > remaining_edge_words) [[unlikely]] {
             return std::nullopt;
           }
-          processed_edge_words += keys.size();
+          remaining_edge_words -= keys.size();
           for (const RecordComparisonColumnMetadata& key : keys) {
             const std::uint64_t req =
                 (std::uint64_t{1} << (op.left_first.value() + key.field_index)) |
@@ -1072,26 +1064,25 @@ template <std::size_t MaxInsns>
         return std::nullopt;
       }
       if (!test_bit(reachable, next_pc)) [[likely]] {
-        if (edge_words > limits.maximum_analysis_edge_words - processed_edge_words) [[unlikely]] {
+        if (edge_words > remaining_edge_words) [[unlikely]] {
           return std::nullopt;
         }
-        processed_edge_words += edge_words;
+        remaining_edge_words -= edge_words;
         set_bit(reachable, next_pc);
         ++reachable_count;
-        st_regs[next_pc] = regs;
-        st_curs[next_pc] = curs;
-        st_caps[next_pc] = caps;
+        states[next_pc] = FastPackedState{.regs = regs, .curs = curs, .caps = caps};
         pc = next_pc;
         continue;
       }
       if (!test_bit(jump_targets, next_pc)) {
-        if (edge_words > limits.maximum_analysis_edge_words - processed_edge_words ||
-            st_curs[next_pc] != curs || st_caps[next_pc] != caps) [[unlikely]] {
+        FastPackedState& existing = states[next_pc];
+        if (edge_words > remaining_edge_words || existing.curs != curs || existing.caps != caps)
+            [[unlikely]] {
           return std::nullopt;
         }
-        processed_edge_words += edge_words;
+        remaining_edge_words -= edge_words;
         set_bit(revisited, next_pc);
-        st_regs[next_pc] &= regs;
+        existing.regs &= regs;
         pc = next_pc;
         continue;
       }
@@ -1112,7 +1103,7 @@ template <std::size_t MaxInsns>
           ProgramVerificationMetrics{
               .owned_bytes = cfg.owned_bytes,
               .analysis_words = cfg.analysis_words,
-              .processed_edge_words = processed_edge_words,
+              .processed_edge_words = limits.maximum_analysis_edge_words - remaining_edge_words,
               .reachable_instruction_count = reachable_count,
               .maximum_subroutine_depth = 0U,
           },
@@ -1182,6 +1173,9 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
   };
   if (n <= 64U) [[likely]] {
     return RunSinglePassVerifyAndDataflowFast<64U>(input, limits, cfg);
+  }
+  if (n <= 96U) {
+    return RunSinglePassVerifyAndDataflowFast<96U>(input, limits, cfg);
   }
   if (n <= 128U) {
     return RunSinglePassVerifyAndDataflowFast<128U>(input, limits, cfg);

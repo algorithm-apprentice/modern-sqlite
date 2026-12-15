@@ -461,12 +461,13 @@ class PhysicalPlanBuilder final {
                            pool);
     }
 
-    auto analyzed = AnalyzeNonjoinedCoreAccess(logical_plan.bound_select(), 0U, options,
-                                               outer_loops, std::nullopt, recycled_loops);
-    if (!analyzed.has_value()) {
+    NonjoinedCoreAccessAnalysis access{};
+    if (auto analyzed =
+            AnalyzeNonjoinedCoreAccessInto(access, logical_plan.bound_select(), 0U, options,
+                                           outer_loops, std::nullopt, recycled_loops);
+        !analyzed.has_value()) {
       return std::unexpected(std::move(analyzed.error()));
     }
-    NonjoinedCoreAccessAnalysis access = std::move(*analyzed);
     if (auto recorded = RecordCoreLoops(logical_plan.bound_select(), 0U, std::nullopt, outer_loops,
                                         access.output_log_est, invocations);
         !recorded.has_value()) {
@@ -636,39 +637,55 @@ class PhysicalPlanBuilder final {
     };
     const MappedNodes mapped{mapped_raw};
     const std::size_t core_count = cores.size();
-    std::optional<AggregateCorePlan> inline_agg;
+    std::variant<std::monostate, std::optional<AggregateCorePlan>,
+                 std::optional<NonjoinedCoreAccessAnalysis>,
+                 std::optional<JoinedCoreAccessAnalysis>>
+        single_core_slot;
     std::vector<std::optional<AggregateCorePlan>> multi_agg;
+    std::vector<std::optional<NonjoinedCoreAccessAnalysis>> multi_nonjoined;
+    std::vector<std::optional<JoinedCoreAccessAnalysis>> multi_joined;
     std::span<std::optional<AggregateCorePlan>> aggregate_plans;
-    if (core_count == 1U) {
-      aggregate_plans = std::span{&inline_agg, 1U};
+    std::span<std::optional<NonjoinedCoreAccessAnalysis>> nonjoined_plans;
+    std::span<std::optional<JoinedCoreAccessAnalysis>> joined_plans;
+    const auto* single_select =
+        core_count == 1U ? std::get_if<BoundSelectCore>(&cores[0]) : nullptr;
+    if (core_count == 1U && single_select != nullptr &&
+        !(single_select->aggregate.has_value() && single_select->table_sources.size() > 1U)) {
+      if (single_select->aggregate.has_value()) {
+        aggregate_plans =
+            std::span{&single_core_slot.emplace<std::optional<AggregateCorePlan>>(), 1U};
+      } else if (single_select->table_sources.size() > 1U) {
+        joined_plans =
+            std::span{&single_core_slot.emplace<std::optional<JoinedCoreAccessAnalysis>>(), 1U};
+      } else {
+        nonjoined_plans =
+            std::span{&single_core_slot.emplace<std::optional<NonjoinedCoreAccessAnalysis>>(), 1U};
+      }
+    } else if (core_count == 1U && single_select == nullptr) {
+      // Single VALUES core needs no access analysis slot.
     } else {
       multi_agg.resize(core_count);
       aggregate_plans = multi_agg;
-    }
-    std::optional<NonjoinedCoreAccessAnalysis> inline_nonjoined;
-    std::vector<std::optional<NonjoinedCoreAccessAnalysis>> multi_nonjoined;
-    std::span<std::optional<NonjoinedCoreAccessAnalysis>> nonjoined_plans;
-    if (core_count == 1U) {
-      nonjoined_plans = std::span{&inline_nonjoined, 1U};
-    } else {
       multi_nonjoined.resize(core_count);
       nonjoined_plans = multi_nonjoined;
-    }
-    std::optional<JoinedCoreAccessAnalysis> inline_joined;
-    std::vector<std::optional<JoinedCoreAccessAnalysis>> multi_joined;
-    std::span<std::optional<JoinedCoreAccessAnalysis>> joined_plans;
-    if (std::ranges::any_of(cores, [](const auto& core) {
-          const auto* select = std::get_if<BoundSelectCore>(&core);
-          return select != nullptr && select->table_sources.size() > 1U;
-        })) {
-      if (core_count == 1U) {
-        joined_plans = std::span{&inline_joined, 1U};
-      } else {
+      if (std::ranges::any_of(cores, [](const auto& core) {
+            const auto* select = std::get_if<BoundSelectCore>(&core);
+            return select != nullptr && select->table_sources.size() > 1U;
+          })) {
         multi_joined.resize(core_count);
         joined_plans = multi_joined;
       }
     }
-    for (std::size_t core = 0; core < aggregate_plans.size(); ++core) {
+    const auto has_agg = [&](std::size_t idx) noexcept {
+      return idx < aggregate_plans.size() && aggregate_plans[idx].has_value();
+    };
+    const auto has_nonjoined = [&](std::size_t idx) noexcept {
+      return idx < nonjoined_plans.size() && nonjoined_plans[idx].has_value();
+    };
+    const auto has_joined = [&](std::size_t idx) noexcept {
+      return idx < joined_plans.size() && joined_plans[idx].has_value();
+    };
+    for (std::size_t core = 0; core < core_count; ++core) {
       const auto* select =
           std::get_if<BoundSelectCore>(&logical_plan.bound_select().query_cores()[core]);
       std::optional<CoreOrderRequest> order;
@@ -682,41 +699,40 @@ class PhysicalPlanBuilder final {
         };
       }
       if (select != nullptr && select->aggregate.has_value()) {
-        auto aggregate = BuildAggregateCorePlan(logical_plan.bound_select(), core, options,
-                                                outer_loops, order, recycled_loops);
-        if (!aggregate.has_value()) {
+        if (auto aggregate = BuildAggregateCorePlanInto(aggregate_plans[core].emplace(),
+                                                        logical_plan.bound_select(), core, options,
+                                                        outer_loops, order, recycled_loops);
+            !aggregate.has_value()) {
           return std::unexpected(std::move(aggregate.error()));
         }
-        aggregate_plans[core] = std::move(*aggregate);
       } else if (select != nullptr && select->table_sources.size() <= 1U) {
-        auto access = AnalyzeNonjoinedCoreAccess(logical_plan.bound_select(), core, options,
-                                                 outer_loops, order, recycled_loops);
-        if (!access.has_value()) {
+        if (auto access = AnalyzeNonjoinedCoreAccessInto(nonjoined_plans[core].emplace(),
+                                                         logical_plan.bound_select(), core, options,
+                                                         outer_loops, order, recycled_loops);
+            !access.has_value()) {
           return std::unexpected(std::move(access.error()));
         }
-        nonjoined_plans[core] = std::move(*access);
       }
       if (select != nullptr && select->table_sources.size() > 1U) {
-        auto joined = AnalyzeJoinedCoreAccess(logical_plan.bound_select(), core, options,
-                                              outer_loops, order, recycled_loops);
-        if (!joined.has_value()) {
+        if (auto joined = AnalyzeJoinedCoreAccessInto(joined_plans[core].emplace(),
+                                                      logical_plan.bound_select(), core, options,
+                                                      outer_loops, order, recycled_loops);
+            !joined.has_value()) {
           return std::unexpected(std::move(joined.error()));
         }
-        joined_plans[core] = std::move(*joined);
       }
       LogEst output = 0;
-      if (!joined_plans.empty() && joined_plans[core].has_value()) {
+      if (has_joined(core)) {
         output = joined_plans[core]->plan.output_log_est;
-      } else if (aggregate_plans[core].has_value()) {
+      } else if (has_agg(core)) {
         output = aggregate_plans[core]->output_log_est;
-      } else if (nonjoined_plans[core].has_value()) {
+      } else if (has_nonjoined(core)) {
         output = nonjoined_plans[core]->output_log_est;
       }
-      if (auto recorded = RecordCoreLoops(logical_plan.bound_select(), core,
-                                          aggregate_plans[core].has_value()
-                                              ? std::optional{aggregate_plans[core]->strategy}
-                                              : std::nullopt,
-                                          outer_loops, output, invocations);
+      if (auto recorded = RecordCoreLoops(
+              logical_plan.bound_select(), core,
+              has_agg(core) ? std::optional{aggregate_plans[core]->strategy} : std::nullopt,
+              outer_loops, output, invocations);
           !recorded.has_value()) {
         return recorded;
       }
@@ -789,10 +805,9 @@ class PhysicalPlanBuilder final {
       const LogicalNode& logical = logical_plan.nodes()[logical_index];
       std::optional<PhysicalNodePayload> joined_access;
       if (const auto* scan = std::get_if<LogicalScanNode>(&logical.payload);
-          scan != nullptr && !nonjoined_plans[scan->core_index].has_value() &&
-          (!aggregate_plans[scan->core_index].has_value() ||
-           AssumePresent(aggregate_plans[scan->core_index]).joined)) {
-        if (joined_plans.empty() || !joined_plans[scan->core_index].has_value()) {
+          scan != nullptr && !has_nonjoined(scan->core_index) &&
+          (!has_agg(scan->core_index) || AssumePresent(aggregate_plans[scan->core_index]).joined)) {
+        if (!has_joined(scan->core_index)) {
           return std::unexpected(InvariantFailure("joined scan has no core access analysis"));
         }
 #ifdef NDEBUG
@@ -849,13 +864,12 @@ class PhysicalPlanBuilder final {
           [&](const auto& node) -> PhysicalNodePayload {
             using Node = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<Node, LogicalSingleRowNode>) {
-              if (nonjoined_plans[node.core_index].has_value()) {
+              if (has_nonjoined(node.core_index)) {
                 return BuildNonjoinedAccessLeaf(AssumePresent(nonjoined_plans[node.core_index]));
               }
               return PhysicalSingleRowNode{.core_index = node.core_index};
             } else if constexpr (std::is_same_v<Node, LogicalScanNode>) {
-              if (aggregate_plans[node.core_index].has_value() &&
-                  !aggregate_plans[node.core_index]->joined) {
+              if (has_agg(node.core_index) && !aggregate_plans[node.core_index]->joined) {
 #ifdef NDEBUG
                 AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[node.core_index]);
                 if (aggregate.selected_access.has_value()) {
@@ -920,13 +934,9 @@ class PhysicalPlanBuilder final {
                   }
 #endif
                 }
-                std::optional<PhysicalVirtualTablePlan> vtab_plan;
+                OptionalBox<PhysicalVirtualTablePlan> vtab_plan;
                 if (aggregate.selected_access.has_value()) {
-                  const auto& vt =
-                      aggregate.access_candidates[*aggregate.selected_access].virtual_table;
-                  if (vt.has_value()) {
-                    vtab_plan = *vt;
-                  }
+                  vtab_plan = aggregate.access_candidates[*aggregate.selected_access].virtual_table;
                 }
                 return PhysicalTableScanNode{
                     .core_index = node.core_index,
@@ -939,7 +949,7 @@ class PhysicalPlanBuilder final {
                     .virtual_table = std::move(vtab_plan),
                 };
               }
-              if (nonjoined_plans[node.core_index].has_value()) {
+              if (has_nonjoined(node.core_index)) {
                 return BuildNonjoinedAccessLeaf(AssumePresent(nonjoined_plans[node.core_index]));
               }
               if (!joined_access.has_value()) {
@@ -967,7 +977,7 @@ class PhysicalPlanBuilder final {
                          join != nullptr) {
                 core_index = join->core_index;
               }
-              if (core_index.has_value() && aggregate_plans[*core_index].has_value() &&
+              if (core_index.has_value() && has_agg(*core_index) &&
                   !aggregate_plans[*core_index]->joined) {
                 const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[*core_index]);
                 return PhysicalFilterNode{
@@ -976,7 +986,7 @@ class PhysicalPlanBuilder final {
                     .guards = aggregate.predicates.guards,
                 };
               }
-              if (core_index.has_value() && nonjoined_plans[*core_index].has_value()) {
+              if (core_index.has_value() && has_nonjoined(*core_index)) {
                 const NonjoinedCoreAccessAnalysis& access =
                     AssumePresent(nonjoined_plans[*core_index]);
                 return PhysicalFilterNode{
@@ -1084,18 +1094,17 @@ class PhysicalPlanBuilder final {
         return;
       }
       if (multiple_accesses.empty()) {
-        multiple_accesses.reserve(nonjoined_plans.size());
+        multiple_accesses.reserve(core_count);
         multiple_accesses.push_back(std::move(*single_access));
         single_access.reset();
       }
       multiple_accesses.push_back(std::move(access));
     };
-    for (std::size_t core = 0; core < nonjoined_plans.size(); ++core) {
-      if (nonjoined_plans[core].has_value()) {
+    for (std::size_t core = 0; core < core_count; ++core) {
+      if (has_nonjoined(core)) {
         append_access(PublishCoreAccessPlan(AssumePresent(nonjoined_plans[core]),
                                             options.publish_access_candidates));
-      } else if (aggregate_plans[core].has_value() &&
-                 !AssumePresent(aggregate_plans[core]).joined) {
+      } else if (has_agg(core) && !AssumePresent(aggregate_plans[core]).joined) {
         const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[core]);
         PhysicalCoreAccessPlan published{
             .core_index = core,
@@ -1110,7 +1119,7 @@ class PhysicalPlanBuilder final {
           }
         }
         append_access(std::move(published));
-      } else if (!joined_plans.empty() && joined_plans[core].has_value()) {
+      } else if (has_joined(core)) {
         append_access(PublishJoinedCoreAccessPlan(*joined_plans[core], logical_plan.bound_select(),
                                                   core == 0U ? pool : nullptr));
       }

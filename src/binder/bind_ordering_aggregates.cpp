@@ -364,8 +364,8 @@ BindExpected<void> StatementBinder::AnalyzeAggregateLeaves(BoundAggregateProgram
   if (CanOmitCountOrderingRepresentatives(program, view)) {
     representative_leaves.Clear();
   }
-  std::vector<BoundExpressionId> published_source_leaves;
-  std::vector<BoundExpressionId> published_representative_leaves;
+  std::vector<BoundExpressionId> published_source_leaves = impl_->TakeRecycledExprIds();
+  std::vector<BoundExpressionId> published_representative_leaves = impl_->TakeRecycledExprIds();
   if (auto published = PublishAggregateLeaves(source_leaves.ConstSpan(), published_source_leaves);
       !published.has_value()) {
     return published;
@@ -466,6 +466,7 @@ BindExpected<std::optional<BoundAggregateProgram>> StatementBinder::FinalizeAggr
     return aggregate;
   }
   BoundAggregateProgram program;
+  program.invocations = impl_->TakeRecycledAggInvocations();
   program.invocations.reserve(pending_count);
   impl_->aggregate_invocations.reserve(impl_->aggregate_invocations.size() + pending_count);
   if (auto finalized = FinalizeAggregatePhase(program, AggregateOccurrencePhase::Result);
@@ -1057,6 +1058,9 @@ BindExpected<void> StatementBinder::BindCompoundOrderBy(const SelectStatement& s
 
 BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
   values_type_info_scope_.clause = ValuesTypeInfoClause::Group;
+  if (active_group_by_.capacity() == 0U && !core.group_by.empty()) {
+    active_group_by_ = impl_->TakeRecycledGroupBy();
+  }
   active_group_by_.reserve(core.group_by.size());
   for (std::size_t term_index = 0; term_index < core.group_by.size(); ++term_index) {
     const ExpressionId syntax = core.group_by[term_index];
@@ -1069,53 +1073,51 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
       return std::unexpected(std::move(ordinal.error()));
     }
 
-    BindExpected<BoundExpressionId> expression = std::unexpected(
-        BinderError(BindErrorCode::InternalInvariant, span, "GROUP BY expression was not bound"));
-    if (ordinal->has_value()) {
-      if (**ordinal < 1 || std::cmp_greater(**ordinal, impl_->result_columns.size())) {
-        return std::unexpected(
-            BinderError(BindErrorCode::GroupByTermOutOfRange, span,
-                        std::to_string(term_index + 1U) +
-                            " GROUP BY term out of range - should be between 1 and " +
-                            std::to_string(impl_->result_columns.size())));
-      }
-      result_column = static_cast<std::size_t>(**ordinal - 1);
-      const ResultDefinition& definition = impl_->result_definitions[*result_column];
-      ordinal_aggregate_reference =
-          Properties(impl_->result_columns[*result_column].expression).references_aggregate;
-      ordinal_window_reference =
-          Properties(impl_->result_columns[*result_column].expression).contains_window;
-      if (ordinal_window_reference) {
-        return std::unexpected(
-            BinderError(BindErrorCode::AggregateMisuse, span,
-                        "window functions are not allowed in the GROUP BY clause"));
-      }
-      const BindScope copy_scope{
-          .source_columns = true,
-          .result_aliases = false,
-          .aggregates = AggregatePermission::Grouping,
-      };
-      const NameScopeView names = CurrentNameScope(copy_scope);
-      if (definition.has_subqueries) {
-        auto copied = BindResultDefinitionCopy(definition, names, copy_scope, span);
-        if (!copied.has_value()) {
-          return std::unexpected(std::move(copied.error()));
+    BindExpected<BoundExpressionId> expression = [&]() -> BindExpected<BoundExpressionId> {
+      if (ordinal->has_value()) {
+        if (**ordinal < 1 || std::cmp_greater(**ordinal, impl_->result_columns.size())) {
+          return std::unexpected(
+              BinderError(BindErrorCode::GroupByTermOutOfRange, span,
+                          std::to_string(term_index + 1U) +
+                              " GROUP BY term out of range - should be between 1 and " +
+                              std::to_string(impl_->result_columns.size())));
         }
-        expression = BindOrderByResultReference(syntax, *copied);
-      } else {
+        result_column = static_cast<std::size_t>(**ordinal - 1);
+        const ResultDefinition& definition = impl_->result_definitions[*result_column];
+        ordinal_aggregate_reference =
+            Properties(impl_->result_columns[*result_column].expression).references_aggregate;
+        ordinal_window_reference =
+            Properties(impl_->result_columns[*result_column].expression).contains_window;
+        if (ordinal_window_reference) {
+          return std::unexpected(
+              BinderError(BindErrorCode::AggregateMisuse, span,
+                          "window functions are not allowed in the GROUP BY clause"));
+        }
+        const BindScope copy_scope{
+            .source_columns = true,
+            .result_aliases = false,
+            .aggregates = AggregatePermission::Grouping,
+        };
+        const NameScopeView names = CurrentNameScope(copy_scope);
+        if (definition.has_subqueries) {
+          auto copied = BindResultDefinitionCopy(definition, names, copy_scope, span);
+          if (!copied.has_value()) {
+            return std::unexpected(std::move(copied.error()));
+          }
+          return BindOrderByResultReference(syntax, *copied);
+        }
         if (auto validated = ValidateResultDefinition(*result_column, names, span);
             !validated.has_value()) {
           return std::unexpected(std::move(validated.error()));
         }
-        expression = BindOrderByResultReference(syntax, *result_column);
+        return BindOrderByResultReference(syntax, *result_column);
       }
-    } else {
-      expression = BindExpression(syntax, BindScope{
-                                              .source_columns = true,
-                                              .result_aliases = true,
-                                              .aggregates = AggregatePermission::Grouping,
-                                          });
-    }
+      return BindExpression(syntax, BindScope{
+                                        .source_columns = true,
+                                        .result_aliases = true,
+                                        .aggregates = AggregatePermission::Grouping,
+                                    });
+    }();
     if (!expression.has_value()) {
       return std::unexpected(std::move(expression.error()));
     }
@@ -1502,11 +1504,10 @@ StatementBinder::BindingStepResult StatementBinder::BeginAggregateBinding(
       frame.scope.aggregates != AggregatePermission::DiscardedLocalOrder;
   work.argument_scope.aggregates = AggregatePermission::Prohibited;
   frame.phase = BindingPhase::AggregateArguments;
-  if (!has_wildcard) {
+  if (!has_wildcard && !call.arguments.empty()) {
+    frame.arguments = impl_->TakeRecycledExprIds();
     frame.arguments.reserve(call.arguments.size());
-    if (!call.arguments.empty()) {
-      return DescendBinding(call.arguments.front(), work.argument_scope);
-    }
+    return DescendBinding(call.arguments.front(), work.argument_scope);
   }
   return BeginAggregateModifiers(frame, call, span, work);
 }

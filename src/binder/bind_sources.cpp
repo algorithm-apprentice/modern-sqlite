@@ -981,7 +981,7 @@ BindExpected<std::vector<std::string>> StatementBinder::PrepareDerivedTableColum
     SelectQueryId subquery_id) const {
   const SelectStatement& query = tree_.select_query(subquery_id);
   const PreparedQuerySources& sub_prepared = query_source_preparations_[subquery_id.value];
-  std::vector<std::string> names;
+  std::vector<std::string> names = impl_->TakeRecycledSubqueryColumns();
   if (const auto* values = std::get_if<ValuesCore>(&query.first); values != nullptr) {
     const std::size_t count = values->rows.front().size();
     names.reserve(count);

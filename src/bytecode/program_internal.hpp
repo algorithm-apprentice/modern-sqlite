@@ -719,6 +719,7 @@ struct OwnedBytesSummary {
 [[nodiscard]] OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
                                                          const ProgramLimits& limits) noexcept;
 void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept;
+void MoveProgramInputForReuse(ProgramInput& dst, ProgramInput& src) noexcept;
 [[nodiscard]] ProgramInput CloneProgramInput(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckCounts(const ProgramInput& input,
                                               const ProgramLimits& limits);

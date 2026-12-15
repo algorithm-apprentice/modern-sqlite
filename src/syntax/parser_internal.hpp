@@ -22,10 +22,10 @@
 namespace modern_sqlite::syntax_detail {
 
 enum class NameClass : std::uint8_t {
-  Id,
-  Ids,
-  Idj,
-  Nm,
+  Id = 1U << 0U,
+  Ids = 1U << 1U,
+  Idj = 1U << 2U,
+  Nm = 1U << 3U,
 };
 
 struct ExpressionOptions {
@@ -90,109 +90,102 @@ using CompoundOperatorResult = std::expected<ParsedCompoundOperator, ParseError>
   return EqualAsciiCaseInsensitive(left, right);
 }
 
-[[nodiscard]] inline bool IsFallbackToIdentifier(TokenKind kind) noexcept {
-  switch (kind) {
-    case TokenKind::Abort:
-    case TokenKind::Action:
-    case TokenKind::After:
-    case TokenKind::Analyze:
-    case TokenKind::Asc:
-    case TokenKind::Attach:
-    case TokenKind::Before:
-    case TokenKind::Begin:
-    case TokenKind::By:
-    case TokenKind::Cascade:
-    case TokenKind::Cast:
-    case TokenKind::ColumnKeyword:
-    case TokenKind::Conflict:
-    case TokenKind::Database:
-    case TokenKind::Deferred:
-    case TokenKind::Desc:
-    case TokenKind::Detach:
-    case TokenKind::Do:
-    case TokenKind::Each:
-    case TokenKind::End:
-    case TokenKind::Exclusive:
-    case TokenKind::Explain:
-    case TokenKind::Fail:
-    case TokenKind::For:
-    case TokenKind::Ignore:
-    case TokenKind::Immediate:
-    case TokenKind::Initially:
-    case TokenKind::Instead:
-    case TokenKind::LikeKeyword:
-    case TokenKind::Match:
-    case TokenKind::No:
-    case TokenKind::Plan:
-    case TokenKind::Query:
-    case TokenKind::Key:
-    case TokenKind::Of:
-    case TokenKind::Offset:
-    case TokenKind::Pragma:
-    case TokenKind::Raise:
-    case TokenKind::Recursive:
-    case TokenKind::Release:
-    case TokenKind::Replace:
-    case TokenKind::Restrict:
-    case TokenKind::Row:
-    case TokenKind::Rows:
-    case TokenKind::Rollback:
-    case TokenKind::Savepoint:
-    case TokenKind::Temp:
-    case TokenKind::Trigger:
-    case TokenKind::Vacuum:
-    case TokenKind::View:
-    case TokenKind::Virtual:
-    case TokenKind::With:
-    case TokenKind::Without:
-    case TokenKind::Nulls:
-    case TokenKind::First:
-    case TokenKind::Last:
-    case TokenKind::Current:
-    case TokenKind::Following:
-    case TokenKind::Partition:
-    case TokenKind::Preceding:
-    case TokenKind::Range:
-    case TokenKind::Unbounded:
-    case TokenKind::Exclude:
-    case TokenKind::Groups:
-    case TokenKind::Others:
-    case TokenKind::Ties:
-    case TokenKind::Generated:
-    case TokenKind::Always:
-    case TokenKind::Materialized:
-    case TokenKind::Reindex:
-    case TokenKind::Rename:
-    case TokenKind::CurrentTimeKeyword:
-    case TokenKind::If:
-      return true;
-    default:
-      return false;
+inline constexpr std::uint8_t kFallbackToIdentifierFlag = 1U << 4U;
+inline constexpr std::uint8_t kContextLookaheadIdFlag = 1U << 5U;
+inline constexpr std::uint8_t kMayContinueExprFlag = 1U << 6U;
+
+[[nodiscard]] consteval std::array<std::uint8_t, 256U> BuildTokenFlags() noexcept {
+  std::array<std::uint8_t, 256U> flags{};
+  const auto add = [&](TokenKind kind, std::uint8_t bits) noexcept {
+    flags[static_cast<std::uint8_t>(kind)] |= bits;
+  };
+  constexpr std::uint8_t kAllNames =
+      static_cast<std::uint8_t>(NameClass::Id) | static_cast<std::uint8_t>(NameClass::Ids) |
+      static_cast<std::uint8_t>(NameClass::Idj) | static_cast<std::uint8_t>(NameClass::Nm);
+  add(TokenKind::Identifier, static_cast<std::uint8_t>(kAllNames | kContextLookaheadIdFlag));
+  constexpr std::array<TokenKind, 73U> kFallbackTokens{
+      TokenKind::Abort,     TokenKind::Action,      TokenKind::After,
+      TokenKind::Analyze,   TokenKind::Asc,         TokenKind::Attach,
+      TokenKind::Before,    TokenKind::Begin,       TokenKind::By,
+      TokenKind::Cascade,   TokenKind::Cast,        TokenKind::ColumnKeyword,
+      TokenKind::Conflict,  TokenKind::Database,    TokenKind::Deferred,
+      TokenKind::Desc,      TokenKind::Detach,      TokenKind::Do,
+      TokenKind::Each,      TokenKind::End,         TokenKind::Exclusive,
+      TokenKind::Explain,   TokenKind::Fail,        TokenKind::For,
+      TokenKind::Ignore,    TokenKind::Immediate,   TokenKind::Initially,
+      TokenKind::Instead,   TokenKind::LikeKeyword, TokenKind::Match,
+      TokenKind::No,        TokenKind::Plan,        TokenKind::Query,
+      TokenKind::Key,       TokenKind::Of,          TokenKind::Offset,
+      TokenKind::Pragma,    TokenKind::Raise,       TokenKind::Recursive,
+      TokenKind::Release,   TokenKind::Replace,     TokenKind::Restrict,
+      TokenKind::Row,       TokenKind::Rows,        TokenKind::Rollback,
+      TokenKind::Savepoint, TokenKind::Temp,        TokenKind::Trigger,
+      TokenKind::Vacuum,    TokenKind::View,        TokenKind::Virtual,
+      TokenKind::With,      TokenKind::Without,     TokenKind::Nulls,
+      TokenKind::First,     TokenKind::Last,        TokenKind::Current,
+      TokenKind::Following, TokenKind::Partition,   TokenKind::Preceding,
+      TokenKind::Range,     TokenKind::Unbounded,   TokenKind::Exclude,
+      TokenKind::Groups,    TokenKind::Others,      TokenKind::Ties,
+      TokenKind::Generated, TokenKind::Always,      TokenKind::Materialized,
+      TokenKind::Reindex,   TokenKind::Rename,      TokenKind::CurrentTimeKeyword,
+      TokenKind::If,
+  };
+  for (const TokenKind kind : kFallbackTokens) {
+    add(kind,
+        static_cast<std::uint8_t>(kAllNames | kFallbackToIdentifierFlag | kContextLookaheadIdFlag));
   }
+  add(TokenKind::Indexed, static_cast<std::uint8_t>(static_cast<std::uint8_t>(NameClass::Id) |
+                                                    static_cast<std::uint8_t>(NameClass::Idj) |
+                                                    static_cast<std::uint8_t>(NameClass::Nm)));
+  add(TokenKind::String, static_cast<std::uint8_t>(static_cast<std::uint8_t>(NameClass::Ids) |
+                                                   static_cast<std::uint8_t>(NameClass::Nm) |
+                                                   kContextLookaheadIdFlag));
+  add(TokenKind::JoinKeyword, static_cast<std::uint8_t>(static_cast<std::uint8_t>(NameClass::Idj) |
+                                                        static_cast<std::uint8_t>(NameClass::Nm) |
+                                                        kContextLookaheadIdFlag));
+  add(TokenKind::Window, kContextLookaheadIdFlag);
+  add(TokenKind::Over, kContextLookaheadIdFlag);
+
+  constexpr std::array<TokenKind, 29U> kExprTailTokens{
+      TokenKind::Illegal,     TokenKind::Collate,
+      TokenKind::Is,          TokenKind::In,
+      TokenKind::IsNull,      TokenKind::NotNull,
+      TokenKind::Between,     TokenKind::Not,
+      TokenKind::Or,          TokenKind::And,
+      TokenKind::Equality,    TokenKind::NotEqual,
+      TokenKind::LessThan,    TokenKind::LessThanOrEqual,
+      TokenKind::GreaterThan, TokenKind::GreaterThanOrEqual,
+      TokenKind::BitwiseAnd,  TokenKind::BitwiseOr,
+      TokenKind::LeftShift,   TokenKind::RightShift,
+      TokenKind::Plus,        TokenKind::Minus,
+      TokenKind::Asterisk,    TokenKind::Slash,
+      TokenKind::Remainder,   TokenKind::Concatenate,
+      TokenKind::Pointer,     TokenKind::Match,
+      TokenKind::LikeKeyword,
+  };
+  for (const TokenKind kind : kExprTailTokens) {
+    add(kind, kMayContinueExprFlag);
+  }
+  return flags;
+}
+
+inline constexpr auto kTokenFlags = BuildTokenFlags();
+
+[[nodiscard]] inline bool IsFallbackToIdentifier(TokenKind kind) noexcept {
+  return (kTokenFlags[static_cast<std::uint8_t>(kind)] & kFallbackToIdentifierFlag) != 0U;
 }
 
 [[nodiscard]] inline bool IsNameToken(TokenKind kind, NameClass name_class) noexcept {
-  if (kind == TokenKind::Identifier || IsFallbackToIdentifier(kind)) {
-    return true;
-  }
-  switch (name_class) {
-    case NameClass::Id:
-      return kind == TokenKind::Indexed;
-    case NameClass::Ids:
-      return kind == TokenKind::String;
-    case NameClass::Idj:
-      return kind == TokenKind::Indexed || kind == TokenKind::JoinKeyword;
-    case NameClass::Nm:
-      return kind == TokenKind::Indexed || kind == TokenKind::JoinKeyword ||
-             kind == TokenKind::String;
-  }
-  return false;
+  return (kTokenFlags[static_cast<std::uint8_t>(kind)] & static_cast<std::uint8_t>(name_class)) !=
+         0U;
 }
 
 [[nodiscard]] inline bool IsContextLookaheadIdentifier(TokenKind kind) noexcept {
-  return kind == TokenKind::Identifier || kind == TokenKind::String ||
-         kind == TokenKind::JoinKeyword || kind == TokenKind::Window || kind == TokenKind::Over ||
-         IsFallbackToIdentifier(kind);
+  return (kTokenFlags[static_cast<std::uint8_t>(kind)] & kContextLookaheadIdFlag) != 0U;
+}
+
+[[nodiscard]] inline bool MayContinueExpression(TokenKind kind) noexcept {
+  return (kTokenFlags[static_cast<std::uint8_t>(kind)] & kMayContinueExprFlag) != 0U;
 }
 
 [[nodiscard]] inline Token ReadRawSignificant(Lexer& lexer) noexcept {
@@ -232,10 +225,37 @@ class Parser final {
   [[nodiscard]] ParseError ParserDepth(Token token) const noexcept;
   [[nodiscard]] Token Contextualize(Token token) const noexcept;
   [[nodiscard]] Token ReadSignificant() noexcept;
-  [[nodiscard]] Token FillLookahead(std::size_t index) noexcept;
+  [[nodiscard]] Token FillLookahead(std::size_t index) noexcept {
+    assert(index < lookahead_.size());
+    while (lookahead_count_ <= index) {
+      Token token = lexer_.NextSignificant();
+      if (token.kind == TokenKind::Window || token.kind == TokenKind::Over ||
+          token.kind == TokenKind::Filter) [[unlikely]] {
+        token = Contextualize(token);
+      }
+      last_read_kind_ = token.kind;
+      lookahead_[(lookahead_head_ + lookahead_count_) & kLookaheadMask] = token;
+      ++lookahead_count_;
+    }
+    return lookahead_[(lookahead_head_ + index) & kLookaheadMask];
+  }
+  static constexpr std::size_t kLookaheadMask = 3U;
+  [[nodiscard]] TokenKind PeekKind() noexcept {
+    if (lookahead_count_ != 0U) [[likely]] {
+      return lookahead_[lookahead_head_].kind;
+    }
+    return FillLookahead(0U).kind;
+  }
+  [[nodiscard]] TokenKind PeekKind(std::size_t index) noexcept {
+    assert(index < lookahead_.size());
+    if (lookahead_count_ > index) [[likely]] {
+      return lookahead_[(lookahead_head_ + index) & kLookaheadMask].kind;
+    }
+    return FillLookahead(index).kind;
+  }
   [[nodiscard]] Token Peek() noexcept {
     if (lookahead_count_ != 0U) [[likely]] {
-      return lookahead_[0];
+      return lookahead_[lookahead_head_];
     }
     Token token = lexer_.NextSignificant();
     if (token.kind == TokenKind::Window || token.kind == TokenKind::Over ||
@@ -243,6 +263,7 @@ class Parser final {
       token = Contextualize(token);
     }
     last_read_kind_ = token.kind;
+    lookahead_head_ = 0U;
     lookahead_[0] = token;
     lookahead_count_ = 1U;
     return token;
@@ -250,20 +271,14 @@ class Parser final {
   [[nodiscard]] Token Peek(std::size_t index) noexcept {
     assert(index < lookahead_.size());
     if (lookahead_count_ > index) [[likely]] {
-      return lookahead_[index];
+      return lookahead_[(lookahead_head_ + index) & kLookaheadMask];
     }
     return FillLookahead(index);
   }
   [[nodiscard]] Token Consume() noexcept {
     const Token token = Peek();
-    if (lookahead_count_ == 1U) [[likely]] {
-      lookahead_count_ = 0U;
-    } else {
-      for (std::size_t index = 1U; index < lookahead_count_; ++index) {
-        lookahead_[index - 1U] = lookahead_[index];
-      }
-      --lookahead_count_;
-    }
+    lookahead_head_ = (lookahead_head_ + 1U) & kLookaheadMask;
+    --lookahead_count_;
     if (token.kind != TokenKind::EndOfInput) [[likely]] {
       const std::size_t end_val = token.span.end().value();
       if (end_val > last_consumed_end_.value()) {
@@ -271,6 +286,14 @@ class Parser final {
       }
     }
     return token;
+  }
+  void AdvanceLookahead(std::size_t count, ByteOffset end_offset) noexcept {
+    assert(count <= lookahead_count_);
+    lookahead_head_ = (lookahead_head_ + count) & kLookaheadMask;
+    lookahead_count_ -= count;
+    if (end_offset.value() > last_consumed_end_.value()) {
+      last_consumed_end_ = end_offset;
+    }
   }
   [[nodiscard]] bool ConsumeIf(TokenKind kind) noexcept {
     if (Peek().kind != kind) {
@@ -288,10 +311,25 @@ class Parser final {
     if (depth > kMaximumExpressionConstructionDepth) {
       return std::unexpected(ExpressionDepth(trigger));
     }
+    using Decayed = std::remove_cvref_t<Payload>;
+    if constexpr (std::is_same_v<Decayed, VariableExpression>) {
+      expression_flags_ |= SyntaxTree::kExprFlagHasVariable;
+    } else if constexpr (std::is_same_v<Decayed, SubqueryExpression>) {
+      expression_flags_ |= SyntaxTree::kExprFlagHasSubquery;
+      expression_flags_ |= SyntaxTree::kExprFlagNeedsNormalization;
+    } else if constexpr (std::is_same_v<Decayed, FunctionCallExpression> ||
+                         std::is_same_v<Decayed, InExpression>) {
+      expression_flags_ |= SyntaxTree::kExprFlagNeedsNormalization;
+    } else if constexpr (std::is_same_v<Decayed, BinaryExpression>) {
+      if (payload.op == BinaryOperator::And || payload.op == BinaryOperator::Is ||
+          payload.op == BinaryOperator::IsNot) {
+        expression_flags_ |= SyntaxTree::kExprFlagNeedsNormalization;
+      }
+    }
     const ExpressionId id{expressions_.size()};
     expressions_.emplace_back();
     expressions_.back().span = span;
-    expressions_.back().payload.template emplace<std::remove_cvref_t<Payload>>(std::move(payload));
+    expressions_.back().payload.template emplace<Decayed>(std::move(payload));
     expression_depths_.push_back(static_cast<std::uint32_t>(
         std::min<std::size_t>(depth, std::numeric_limits<std::uint32_t>::max())));
     return id;
@@ -334,14 +372,16 @@ class Parser final {
   [[nodiscard]] ExpressionResult FinishParenthesized(const Token& left_parenthesis,
                                                      ExpressionResult inner);
   [[nodiscard]] ExpressionResult ParseQualifiedOrWildcard(ExpressionOptions options);
+  [[nodiscard]] ExpressionResult ParseIdentifierPrefix(TokenKind next_kind,
+                                                       ExpressionOptions options);
   [[nodiscard]] ExpressionResult ParsePrefix(ExpressionOptions options,
                                              std::size_t recursion_depth);
-  [[nodiscard]] ExpressionResult ParseSpecialPrefix(Token token, std::size_t recursion_depth);
-  [[nodiscard]] ExpressionResult ParseNonrecursivePrefix(Token token, ExpressionOptions options);
+  [[nodiscard]] ExpressionResult ParseSpecialPrefix(std::size_t recursion_depth);
+  [[nodiscard]] ExpressionResult ParseNonrecursivePrefix(ExpressionOptions options);
   [[nodiscard]] ExpressionResult ParseCaseExpression(std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult ParseCastExpression(std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult ParseRaiseExpression(std::size_t recursion_depth);
-  [[nodiscard]] ExpressionResult ParseUnaryPrefix(Token token, std::size_t recursion_depth);
+  [[nodiscard]] ExpressionResult ParseUnaryPrefix(std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult FinishUnaryPrefix(Token token, ExpressionResult operand);
   [[nodiscard]] ExpressionResult ParseAtomicPrefix(Token token, ExpressionOptions options);
   [[nodiscard]] std::optional<InfixOperator> FindInfix() noexcept;
@@ -445,6 +485,7 @@ class Parser final {
   ByteOffset base_offset_;
   Lexer lexer_;
   std::array<Token, 4> lookahead_{};
+  std::size_t lookahead_head_ = 0;
   std::size_t lookahead_count_ = 0;
   std::optional<TokenKind> last_read_kind_;
   ByteOffset last_consumed_end_;
@@ -454,6 +495,7 @@ class Parser final {
   std::size_t query_recursion_depth_ = 0;
   ParseOptions options_;
   ExplainMode explain_mode_ = ExplainMode::None;
+  std::uint8_t expression_flags_ = 0U;
   SyntaxTree::RecycledStorage* recycled_ = nullptr;
 };
 

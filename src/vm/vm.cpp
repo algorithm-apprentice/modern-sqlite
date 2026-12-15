@@ -101,7 +101,9 @@ void Vm::Impl::DetachForPool() noexcept {
 
 Status Vm::Impl::Rebind(const BytecodeProgram& program, VmEnvironment environment,
                         VmLimits limits) {
-  DetachForPool();
+  if (program_ != nullptr) {
+    DetachForPool();
+  }
   program_ = &program;
   functions_ = environment.functions_;
   available_collations_ = environment.collations_;

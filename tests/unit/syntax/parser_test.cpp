@@ -2078,5 +2078,47 @@ TEST(Parser, ParseOneReusingRecyclesMultiCoreAndRecoversFromErrors) {
   EXPECT_TRUE(moved_storage.empty());
 }
 
+TEST(ParserTest, LookaheadRingBufferQualifiedNamesAndExpressionFlags) {
+  auto simple =
+      ParseOne(Utf8View{"SELECT t.id, a.name, main.t.bal, t.* FROM t JOIN a ON a.id = t.id"});
+  ASSERT_TRUE(simple.has_value());
+  ASSERT_TRUE(simple->tree.has_value());
+  EXPECT_FALSE(simple->tree->has_variables());
+  EXPECT_FALSE(simple->tree->has_subquery_expressions());
+  EXPECT_FALSE(simple->tree->needs_construction_normalization());
+
+  const auto& select = std::get<SelectStatement>(simple->tree->statement());
+  const auto& core = std::get<SelectCore>(select.first);
+  ASSERT_EQ(4U, core.result_columns.size());
+  const auto& c0 = std::get<IdentifierExpression>(
+      simple->tree->expression(core.result_columns[0].expression).payload);
+  ASSERT_EQ(2U, c0.name.parts.size());
+  const auto& c2 = std::get<IdentifierExpression>(
+      simple->tree->expression(core.result_columns[2].expression).payload);
+  ASSERT_EQ(3U, c2.name.parts.size());
+  const auto& c3 = std::get<WildcardExpression>(
+      simple->tree->expression(core.result_columns[3].expression).payload);
+  ASSERT_TRUE(c3.qualifier.has_value());
+  ASSERT_EQ(1U, c3.qualifier->parts.size());
+
+  auto with_param = ParseOne(Utf8View{"SELECT a FROM t WHERE b = ? AND c NOT BETWEEN 1 AND 5"});
+  ASSERT_TRUE(with_param.has_value());
+  ASSERT_TRUE(with_param->tree.has_value());
+  EXPECT_TRUE(with_param->tree->has_variables());
+  EXPECT_FALSE(with_param->tree->has_subquery_expressions());
+  EXPECT_TRUE(with_param->tree->needs_construction_normalization());
+
+  auto with_subq = ParseOne(Utf8View{"SELECT (SELECT 1) FROM t WHERE a NOT IN (1, 2)"});
+  ASSERT_TRUE(with_subq.has_value());
+  ASSERT_TRUE(with_subq->tree.has_value());
+  EXPECT_FALSE(with_subq->tree->has_variables());
+  EXPECT_TRUE(with_subq->tree->has_subquery_expressions());
+  EXPECT_TRUE(with_subq->tree->needs_construction_normalization());
+
+  // Illegal token directly after an identifier must still fail in ParseExpressionTail.
+  auto illegal_tail = ParseOne(Utf8View{"SELECT a @ b FROM t"});
+  EXPECT_FALSE(illegal_tail.has_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

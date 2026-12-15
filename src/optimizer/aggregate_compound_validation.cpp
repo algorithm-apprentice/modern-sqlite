@@ -833,10 +833,17 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
   const auto cores = logical_plan.bound_select().query_cores();
   const std::size_t core_count = cores.size();
   if (nodes.size() != logical_plan.nodes().size() || root.value() != logical_plan.root().value() ||
-      aggregate_plans.size() != core_count || nonjoined_plans.size() != core_count ||
+      (!aggregate_plans.empty() && aggregate_plans.size() != core_count) ||
+      (!nonjoined_plans.empty() && nonjoined_plans.size() != core_count) ||
       (!joined_plans.empty() && joined_plans.size() != core_count)) {
     return std::unexpected{InvariantFailure("advanced physical plan arena is invalid")};
   }
+  const auto has_agg = [&](std::size_t idx) noexcept {
+    return idx < aggregate_plans.size() && aggregate_plans[idx].has_value();
+  };
+  const auto has_nonjoined = [&](std::size_t idx) noexcept {
+    return idx < nonjoined_plans.size() && nonjoined_plans[idx].has_value();
+  };
   auto native = NativeCompoundPlan::Build(logical_plan);
   if (!native.has_value()) {
     return std::unexpected(std::move(native.error()));
@@ -852,10 +859,10 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     }
   }
   std::vector<PhysicalCoreAccessPlan> expected_core_accesses;
-  for (std::size_t core = 0; core < nonjoined_plans.size(); ++core) {
-    if (nonjoined_plans[core].has_value()) {
+  for (std::size_t core = 0; core < core_count; ++core) {
+    if (has_nonjoined(core)) {
       expected_core_accesses.push_back(PublishCoreAccessPlan(AssumePresent(nonjoined_plans[core])));
-    } else if (aggregate_plans[core].has_value() && !AssumePresent(aggregate_plans[core]).joined) {
+    } else if (has_agg(core) && !AssumePresent(aggregate_plans[core]).joined) {
       const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[core]);
       PhysicalCoreAccessPlan published{
           .core_index = core,
@@ -912,7 +919,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
         [&](const auto& node) {
           using Node = std::decay_t<decltype(node)>;
           if constexpr (std::is_same_v<Node, LogicalSingleRowNode>) {
-            if (nonjoined_plans[node.core_index].has_value()) {
+            if (has_nonjoined(node.core_index)) {
               return MatchesNonjoinedAccess(
                   nodes[index],
                   BuildNonjoinedAccessLeaf(AssumePresent(nonjoined_plans[node.core_index])));
@@ -920,8 +927,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
             const auto* value = std::get_if<PhysicalSingleRowNode>(&physical);
             return value != nullptr && value->core_index == node.core_index;
           } else if constexpr (std::is_same_v<Node, LogicalScanNode>) {
-            if (aggregate_plans[node.core_index].has_value() &&
-                !aggregate_plans[node.core_index]->joined) {
+            if (has_agg(node.core_index) && !aggregate_plans[node.core_index]->joined) {
               const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[node.core_index]);
               if (aggregate.selected_access.has_value()) {
                 const ReadAccessCandidate& selected =
@@ -969,7 +975,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
                      value->root_page == aggregate.source.root_page &&
                      value->direction == aggregate.direction;
             }
-            if (nonjoined_plans[node.core_index].has_value()) {
+            if (has_nonjoined(node.core_index)) {
               return MatchesNonjoinedAccess(
                   nodes[index],
                   BuildNonjoinedAccessLeaf(AssumePresent(nonjoined_plans[node.core_index])));
@@ -1012,14 +1018,14 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
             } else if (const auto* join = std::get_if<LogicalJoinNode>(&source); join != nullptr) {
               core_index = join->core_index;
             }
-            if (core_index.has_value() && aggregate_plans[*core_index].has_value() &&
+            if (core_index.has_value() && has_agg(*core_index) &&
                 !aggregate_plans[*core_index]->joined) {
               const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[*core_index]);
               return value->predicates == aggregate.residuals &&
                      value->guards == aggregate.predicates.guards &&
                      value->predicate_sources.empty();
             }
-            if (core_index.has_value() && nonjoined_plans[*core_index].has_value()) {
+            if (core_index.has_value() && has_nonjoined(*core_index)) {
               const NonjoinedCoreAccessAnalysis& access =
                   AssumePresent(nonjoined_plans[*core_index]);
               return value->predicates == access.residuals &&
@@ -1192,13 +1198,12 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
 
 }  // namespace
 
-std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
-    const BoundQueryView& bound_select, std::size_t core_index, OptimizerOptions options,
-    LogEst outer_loops, std::optional<CoreOrderRequest> order,
+std::expected<void, OptimizerError> BuildAggregateCorePlanInto(
+    AggregateCorePlan& plan, const BoundQueryView& bound_select, std::size_t core_index,
+    OptimizerOptions options, LogEst outer_loops, std::optional<CoreOrderRequest> order,
     ReadAccessCandidateList* recycled_loops) {
   const auto& core = std::get<BoundSelectCore>(bound_select.query_cores()[core_index]);
   const BoundAggregateProgram& aggregate = AssumePresent(core.aggregate);
-  AggregateCorePlan plan;
   if (core.table_sources.size() > 1U) {
     plan.joined = true;
     if (aggregate.group_by.empty()) {
@@ -1208,14 +1213,14 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
     }
     plan.at_most_one_row = aggregate.group_by.empty();
     ConfigureAggregateOrder(bound_select, aggregate, core_index, order, &plan);
-    return plan;
+    return {};
   }
-  auto analyzed = AnalyzeNonjoinedCoreAccess(bound_select, core_index, options, outer_loops, order,
-                                             recycled_loops);
-  if (!analyzed.has_value()) {
+  NonjoinedCoreAccessAnalysis access{};
+  if (auto analyzed = AnalyzeNonjoinedCoreAccessInto(access, bound_select, core_index, options,
+                                                     outer_loops, order, recycled_loops);
+      !analyzed.has_value()) {
     return std::unexpected(std::move(analyzed.error()));
   }
-  NonjoinedCoreAccessAnalysis access = std::move(*analyzed);
   plan.source = access.source;
   plan.predicates = std::move(access.predicates);
   const std::size_t normal_access = access.selected_access;
@@ -1227,7 +1232,7 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
                                                : PhysicalAggregateStrategy::OrderedGroup;
     plan.at_most_one_row = true;
     ConfigureAggregateOrder(bound_select, aggregate, core_index, order, &plan);
-    return plan;
+    return {};
   }
   std::optional<std::size_t> selected_ordered;
   std::optional<AggregateMinMaxChoice> min_max;
@@ -1321,7 +1326,7 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
     }
   }
   ConfigureAggregateOrder(bound_select, aggregate, core_index, order, &plan);
-  return plan;
+  return {};
 }
 
 std::uint32_t InputOrderedPrefix(
@@ -1775,8 +1780,8 @@ std::expected<void, OptimizerError> QualifyNativeCoreOrders(
     std::span<const std::optional<NonjoinedCoreAccessAnalysis>> nonjoined,
     std::span<const std::optional<JoinedCoreAccessAnalysis>> joined) {
   if (native.core_orders.size() != bound.query_cores().size() ||
-      aggregates.size() != native.core_orders.size() ||
-      nonjoined.size() != native.core_orders.size() ||
+      (!aggregates.empty() && aggregates.size() != native.core_orders.size()) ||
+      (!nonjoined.empty() && nonjoined.size() != native.core_orders.size()) ||
       (!joined.empty() && joined.size() != native.core_orders.size())) {
     return std::unexpected(InvariantFailure("native core ordering has invalid access ownership"));
   }
@@ -1785,15 +1790,18 @@ std::expected<void, OptimizerError> QualifyNativeCoreOrders(
     std::uint32_t prefix = 0;
     if (!order.terms.empty()) {
       const auto& bound_core = bound.query_cores()[core];
-      if (const auto& aggregate = aggregates[core]; aggregate.has_value()) {
-        if (aggregate->order_satisfied) {
+      if (!aggregates.empty() && aggregates[core].has_value()) {
+        const auto& aggregate = aggregates[core];
+        if (aggregate.has_value() && aggregate->order_satisfied) {
           prefix = static_cast<std::uint32_t>(order.terms.size());
         }
       } else if (const auto* select = std::get_if<BoundSelectCore>(&bound_core)) {
         if (select->table_sources.empty()) {
           prefix = static_cast<std::uint32_t>(order.terms.size());
-        } else if (const auto& nonjoined_order = nonjoined[core]; nonjoined_order.has_value()) {
-          prefix = nonjoined_order->ordered_prefix;
+        } else if (!nonjoined.empty() && nonjoined[core].has_value()) {
+          if (const auto& nonjoined_order = nonjoined[core]; nonjoined_order.has_value()) {
+            prefix = nonjoined_order->ordered_prefix;
+          }
         } else if (!joined.empty()) {
           if (const auto& joined_order = joined[core]; joined_order.has_value()) {
             prefix = joined_order->plan.ordered_prefix;
