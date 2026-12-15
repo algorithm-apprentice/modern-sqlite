@@ -296,6 +296,29 @@ using ephemeral_detail::ValidateDescriptor;
   return ByteView{buf.data(), total_size};
 }
 
+[[nodiscard]] bool ShortBytesEqual(const std::byte* a, const void* b_void,
+                                   std::size_t len) noexcept {
+  const auto* b = static_cast<const std::byte*>(b_void);
+  if (len == 0U) {
+    return true;
+  }
+  if (len <= 3U) {
+    return a[0] == b[0] && a[len >> 1U] == b[len >> 1U] && a[len - 1U] == b[len - 1U];
+  }
+  if (len <= 8U) {
+    std::uint32_t a0 = 0U;
+    std::uint32_t b0 = 0U;
+    std::uint32_t a1 = 0U;
+    std::uint32_t b1 = 0U;
+    std::memcpy(&a0, a, 4U);
+    std::memcpy(&b0, b, 4U);
+    std::memcpy(&a1, a + (len - 4U), 4U);
+    std::memcpy(&b1, b + (len - 4U), 4U);
+    return ((a0 ^ b0) | (a1 ^ b1)) == 0U;
+  }
+  return std::memcmp(a, b, len) == 0;
+}
+
 // Returns 1 if definitely equal under BINARY collation, 0 if definitely not equal,
 // -1 if fallback to RecordView::Parse + CompareIndexRecord is needed.
 [[nodiscard]] int TryCompareRecordBinaryKeyFast(ByteView rec, std::span<const SqlValue> key,
@@ -369,7 +392,7 @@ using ephemeral_detail::ValidateDescriptor;
           return -1;
         }
         const std::string_view sv = SqlValueAccess::Text(v).bytes();
-        if (sz != sv.size() || (sz != 0U && std::memcmp(rec.data() + body, sv.data(), sz) != 0)) {
+        if (sz != sv.size() || !ShortBytesEqual(rec.data() + body, sv.data(), sz)) {
           return 0;
         }
         body += sz;
@@ -384,7 +407,7 @@ using ephemeral_detail::ValidateDescriptor;
           return -1;
         }
         const ByteView bv = SqlValueAccess::Blob(v);
-        if (sz != bv.size() || (sz != 0U && std::memcmp(rec.data() + body, bv.data(), sz) != 0)) {
+        if (sz != bv.size() || !ShortBytesEqual(rec.data() + body, bv.data(), sz)) {
           return 0;
         }
         body += sz;
@@ -744,7 +767,8 @@ Result<EphemeralRelation::Impl::ProbeResult> EphemeralRelation::Impl::ProbeMemor
 }
 
 Result<EphemeralInsertResult> EphemeralRelation::Impl::InsertMemoryValues(
-    std::span<const SqlValue> values, EphemeralInsertMode mode) {
+    std::span<const SqlValue> values, EphemeralInsertMode mode,
+    std::optional<std::uint64_t> precomputed_hash) {
   if (!memory.has_value()) {
     memory.emplace();
   }
@@ -753,7 +777,11 @@ Result<EphemeralInsertResult> EphemeralRelation::Impl::InsertMemoryValues(
     return std::unexpected(TooLarge("in-memory ephemeral relation capacity exceeded"));
   }
   const std::span<const SqlValue> key = values.first(descriptor.key_field_count);
-  const std::uint64_t hash = HashValueKeyPrefix(key, hash_collations);
+  const std::uint64_t hash =
+      precomputed_hash.has_value()
+          ? *precomputed_hash
+          : (all_binary_key_collations ? ephemeral_detail::HashBinaryValueKeyPrefix(key)
+                                       : HashValueKeyPrefix(key, hash_collations));
   auto probed = ProbeMemoryValues(mem, key, hash);
   if (!probed.has_value()) {
     return std::unexpected(std::move(probed.error()));
@@ -1220,11 +1248,13 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertValues(std::span<const Sq
   }
 
   if (impl_->memory_eligible && !impl_->has_btree()) {
+    std::optional<std::uint64_t> precomputed_hash;
     if (mode == EphemeralInsertMode::KeepExisting && impl_->all_binary_key_collations &&
         impl_->memory.has_value() && !impl_->memory->buckets.empty()) {
       const auto& mem = *impl_->memory;
       const std::span<const SqlValue> key = values.first(impl_->descriptor.key_field_count);
-      const std::uint64_t hash = HashValueKeyPrefix(key, impl_->hash_collations);
+      const std::uint64_t hash = ephemeral_detail::HashBinaryValueKeyPrefix(key);
+      precomputed_hash = hash;
       const std::size_t mask = mem.buckets.size() - 1U;
       std::size_t slot = static_cast<std::size_t>(hash) & mask;
       const bool allow_const =
@@ -1260,7 +1290,7 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertValues(std::span<const Sq
         slot = (slot + 1U) & mask;
       }
     }
-    auto inserted = impl_->InsertMemoryValues(values, mode);
+    auto inserted = impl_->InsertMemoryValues(values, mode, precomputed_hash);
     if (inserted.has_value()) {
       return *inserted;
     }

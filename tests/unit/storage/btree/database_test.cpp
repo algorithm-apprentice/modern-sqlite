@@ -763,5 +763,86 @@ TEST(BtreeDatabase, RegistersEmptySnapshotCursorsWithTheNativeZeroRoot) {
   RequireStatus(database->pager().EndRead());
 }
 
+TEST_F(BtreeCursorOwnership, PeekLeafCacheHandlesDenseNonDenseMultiLeafAndInvalidation) {
+  PageNumber root{};
+  {
+    TableBtreeWriter writer = TakeValue(session_->CreateTableBtree());
+    root = writer.root_page();
+    for (std::int64_t rowid = 1; rowid <= 500; ++rowid) {
+      const std::array<SqlValue, 2> cols{
+          SqlValue::Integer(rowid * 10),
+          SqlValue::Text("row_" + std::to_string(rowid) + "_padding_payload_for_multileaf"),
+      };
+      const ByteBuffer encoded = TakeValue(EncodeRecord(cols));
+      RequireStatus(writer.Insert(rowid, encoded.view()));
+    }
+  }
+  session_.reset();
+  RequireStatus(database_->pager().Commit());
+
+  // Read-only transaction: exercise dense leaf hits, cross-leaf misses, and out-of-range keys.
+  TablePeekLeafCache leaf_cache{};
+  for (const std::int64_t rowid : {1, 2, 3, 250, 251, 500, 499, 10, 400}) {
+    bool found = false;
+    ByteView payload{};
+    ASSERT_TRUE(database_->TryPeekTableRowFast(root, rowid, found, payload, &leaf_cache));
+    ASSERT_TRUE(found) << "rowid=" << rowid;
+    const FastRecordScalar col0 = TryReadInlineRecordField(payload, 0U, true);
+    ASSERT_EQ(FastRecordScalarKind::Integer, col0.kind);
+    EXPECT_EQ(rowid * 10, col0.integer_value);
+  }
+  {
+    bool found = true;
+    ByteView payload{};
+    ASSERT_TRUE(database_->TryPeekTableRowFast(root, 99999, found, payload, &leaf_cache));
+    EXPECT_FALSE(found);
+  }
+
+  // Mutate table: delete a middle row (makes leaf non-dense) and replace row 250.
+  RequireStatus(database_->pager().BeginWrite());
+  session_.emplace(TakeValue(BtreeWriteSession::Open(*database_)));
+  {
+    TableBtreeWriter writer = TakeValue(session_->OpenTableBtree(root));
+    EXPECT_TRUE(TakeValue(writer.Delete(251)));
+    EXPECT_TRUE(TakeValue(writer.Delete(250)));
+    const std::array<SqlValue, 2> updated{SqlValue::Integer(999999), SqlValue::Text("updated")};
+    const ByteBuffer encoded = TakeValue(EncodeRecord(updated));
+    RequireStatus(writer.Insert(250, encoded.view()));
+
+    // Inside the active write transaction (before commit), stale leaf_cache must not serve old row.
+    bool in_tx_found = false;
+    ByteView in_tx_payload{};
+    ASSERT_TRUE(database_->TryPeekTableRowFast(root, 250, in_tx_found, in_tx_payload, &leaf_cache));
+    ASSERT_TRUE(in_tx_found);
+    const FastRecordScalar in_tx_col0 = TryReadInlineRecordField(in_tx_payload, 0U, true);
+    ASSERT_EQ(FastRecordScalarKind::Integer, in_tx_col0.kind);
+    EXPECT_EQ(999999, in_tx_col0.integer_value);
+  }
+  session_.reset();
+  RequireStatus(database_->pager().Commit());
+
+  // Re-probe using the stale leaf_cache from before the write without manual NoteExternalMutation:
+  // write_transaction_generation() must invalidate automatically and return fresh data.
+  {
+    bool found = false;
+    ByteView payload{};
+    ASSERT_TRUE(database_->TryPeekTableRowFast(root, 250, found, payload, &leaf_cache));
+    ASSERT_TRUE(found);
+    const FastRecordScalar col0 = TryReadInlineRecordField(payload, 0U, true);
+    ASSERT_EQ(FastRecordScalarKind::Integer, col0.kind);
+    EXPECT_EQ(999999, col0.integer_value);
+
+    // Non-dense leaf hit on missing key 251 and present neighbor 252.
+    ASSERT_TRUE(database_->TryPeekTableRowFast(root, 251, found, payload, &leaf_cache));
+    EXPECT_FALSE(found);
+    ASSERT_TRUE(database_->TryPeekTableRowFast(root, 252, found, payload, &leaf_cache));
+    ASSERT_TRUE(found);
+    const FastRecordScalar col252 = TryReadInlineRecordField(payload, 0U, true);
+    ASSERT_EQ(FastRecordScalarKind::Integer, col252.kind);
+    EXPECT_EQ(2520, col252.integer_value);
+  }
+  RequireStatus(database_->pager().EndRead());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

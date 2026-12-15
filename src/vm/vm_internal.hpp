@@ -601,6 +601,7 @@ struct RuntimeCursor {
   bool peek_single_row_eligible = false;
   bool peek_single_row_active = false;
   std::optional<std::int64_t> peek_single_row_rowid{};
+  TablePeekLeafCache peek_leaf_cache{};
 };
 
 struct RuntimeIndexRefill {
@@ -1325,6 +1326,7 @@ struct Vm::Impl {
     if (rt.peek_single_row_active) {
       rt.peek_single_row_active = false;
       rt.peek_single_row_rowid.reset();
+      rt.peek_leaf_cache.Reset();
       if (peek_single_row_active_count_ > 0U) {
         --peek_single_row_active_count_;
       }
@@ -1589,6 +1591,7 @@ struct Vm::Impl {
       rt.column_cache_status = 0U;
       rt.row_bytes = {};
       rt.columns.Invalidate();
+      rt.peek_leaf_cache.Reset();
     }
   }
 

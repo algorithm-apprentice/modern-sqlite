@@ -1086,7 +1086,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             if (active_batch.is_table) {
               ByteView local{};
               std::int64_t rid = 0;
-              if (active_batch.batch.page->TryDecodeLeafLocalCell(next_idx, local, &rid)) {
+              if (active_batch.batch.page->TryDecodeTableLeafLocalCellFast(next_idx, local, rid)) {
                 active_batch.batch.current_index = next_idx;
                 active_batch.dirty = true;
                 if (rt.column_cache_status != 0U) {
@@ -1106,7 +1106,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
               }
             } else {
               ByteView local{};
-              if (active_batch.batch.page->TryDecodeLeafLocalCell(next_idx, local, nullptr)) {
+              if (active_batch.batch.page->TryDecodeIndexLeafLocalCellFast(next_idx, local)) {
                 active_batch.batch.current_index = next_idx;
                 active_batch.dirty = true;
                 if (rt.column_cache_status != 0U) {
@@ -1141,7 +1141,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
               if (tbl->TryBorrowLeafBatch(batch)) {
                 const std::size_t next_idx = batch.current_index + 1U;
                 if (next_idx < batch.cell_count &&
-                    batch.page->TryDecodeLeafLocalCell(next_idx, local, &rid)) {
+                    batch.page->TryDecodeTableLeafLocalCellFast(next_idx, local, rid)) {
                   active_batch.cursor_id = op.a;
                   active_batch.batch = BtreeLeafBatch{
                       .page = batch.page,
@@ -1180,7 +1180,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
               if (idx->TryBorrowLeafBatch(batch)) {
                 const std::size_t next_idx = batch.current_index + 1U;
                 if (next_idx < batch.cell_count &&
-                    batch.page->TryDecodeLeafLocalCell(next_idx, local, nullptr)) {
+                    batch.page->TryDecodeIndexLeafLocalCellFast(next_idx, local)) {
                   active_batch.cursor_id = op.a;
                   active_batch.batch = BtreeLeafBatch{
                       .page = batch.page,
@@ -1293,7 +1293,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             if (active_batch.is_table) {
               ByteView local{};
               std::int64_t rid = 0;
-              if (active_batch.batch.page->TryDecodeLeafLocalCell(prev_idx, local, &rid)) {
+              if (active_batch.batch.page->TryDecodeTableLeafLocalCellFast(prev_idx, local, rid)) {
                 active_batch.batch.current_index = prev_idx;
                 active_batch.dirty = true;
                 if (rt.column_cache_status != 0U) {
@@ -1313,7 +1313,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
               }
             } else {
               ByteView local{};
-              if (active_batch.batch.page->TryDecodeLeafLocalCell(prev_idx, local, nullptr)) {
+              if (active_batch.batch.page->TryDecodeIndexLeafLocalCellFast(prev_idx, local)) {
                 active_batch.batch.current_index = prev_idx;
                 active_batch.dirty = true;
                 if (rt.column_cache_status != 0U) {
@@ -1342,7 +1342,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             ByteView local{};
             std::int64_t rid = 0;
             if (tbl->TryBorrowLeafBatch(batch) && batch.current_index > 0U &&
-                batch.page->TryDecodeLeafLocalCell(batch.current_index - 1U, local, &rid)) {
+                batch.page->TryDecodeTableLeafLocalCellFast(batch.current_index - 1U, local, rid)) {
               active_batch.cursor_id = op.a;
               active_batch.batch = BtreeLeafBatch{
                   .page = batch.page,
@@ -1370,7 +1370,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             BtreeLeafBatch batch{};
             ByteView local{};
             if (idx->TryBorrowLeafBatch(batch) && batch.current_index > 0U &&
-                batch.page->TryDecodeLeafLocalCell(batch.current_index - 1U, local, nullptr)) {
+                batch.page->TryDecodeIndexLeafLocalCellFast(batch.current_index - 1U, local)) {
               active_batch.cursor_id = op.a;
               active_batch.batch = BtreeLeafBatch{
                   .page = batch.page,

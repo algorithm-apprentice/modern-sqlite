@@ -1416,5 +1416,43 @@ TEST(SqlComparison, IsAndIsNotCompareNullAsAValue) {
             EvaluateSqlComparison(SqlValue::Integer(1), TextValue("1"), SqlComparison::Is));
 }
 
+TEST(SqlValue, CopyInlineSmallBytesCoversAllLengthsAndOverlappingSelfCopies) {
+  const std::string alphabet = "0123456789abcdefghij";
+  SqlValue reused_text;
+  SqlValue reused_blob;
+  for (std::size_t len = 0U; len <= 20U; ++len) {
+    const std::string_view slice(alphabet.data(), len);
+    SqlValue fresh_text;
+    ASSERT_TRUE(SqlValueAccess::CopyText(fresh_text, Utf8View{slice}).has_value());
+    ExpectText(fresh_text, slice);
+    ASSERT_NE(nullptr, fresh_text.nul_terminated_text_c_str());
+    EXPECT_EQ('\0', fresh_text.nul_terminated_text_c_str()[len]);
+
+    ASSERT_TRUE(SqlValueAccess::CopyText(reused_text, Utf8View{slice}).has_value());
+    ExpectText(reused_text, slice);
+
+    SqlValue fresh_blob;
+    ASSERT_TRUE(SqlValueAccess::CopyBlob(fresh_blob, AsBytes(slice)).has_value());
+    ExpectBlob(fresh_blob, slice);
+
+    ASSERT_TRUE(SqlValueAccess::CopyBlob(reused_blob, AsBytes(slice)).has_value());
+    ExpectBlob(reused_blob, slice);
+  }
+
+  // Overlapping self-copies inside Inline storage (len 1..15).
+  for (std::size_t shift = 1U; shift <= 7U; ++shift) {
+    SqlValue v = TextValue("0123456789abcde");
+    const std::string_view tail = v.text_value()->bytes().substr(shift);
+    ASSERT_TRUE(SqlValueAccess::CopyText(v, Utf8View{tail}).has_value());
+    ExpectText(v, std::string_view("0123456789abcde").substr(shift));
+  }
+  for (std::size_t shift = 1U; shift <= 7U; ++shift) {
+    SqlValue b = BlobValue("0123456789abcde");
+    const ByteView tail = b.blob_value()->subspan(shift);
+    ASSERT_TRUE(SqlValueAccess::CopyBlob(b, tail).has_value());
+    ExpectBlob(b, std::string_view("0123456789abcde").substr(shift));
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

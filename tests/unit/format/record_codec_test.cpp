@@ -1750,5 +1750,43 @@ TEST(RecordCodec, FastScalarDecodersMatchFullSignedIntegerBoundaries) {
             TryReadInlineRecordField(truncated, fields.size() - 1U, true).kind);
 }
 
+TEST(RecordCodec, EagerLocalScalarLayoutHandlesMultiByteTrailingColumnAndLengthMismatch) {
+  const std::string long_text(90U, 'z');  // Serial type 193 (2-byte varint)
+  const std::array<SqlValue, 5> fields{
+      SqlValue::Integer(11),     SqlValue::Integer(22), SqlValue::Text("short"), SqlValue{},
+      SqlValue::Text(long_text),
+  };
+  const auto encoded = EncodeRecord(fields);
+  ASSERT_TRUE(encoded.has_value());
+  const ByteView bytes = encoded->view();
+
+  RecordColumnLayout layout;
+  ASSERT_TRUE(layout.Prepare(fields.size()).has_value());
+
+  // Reading col 0 eagerly parses cols 0..3 and stops cleanly before 2-byte serial type at col 4.
+  const FastRecordScalar c0 = layout.TryReadLocalScalar(bytes, 0U, false, true);
+  ASSERT_EQ(FastRecordScalarKind::Integer, c0.kind);
+  EXPECT_EQ(11, c0.integer_value);
+
+  const FastRecordScalar c1 = layout.TryReadLocalScalar(bytes, 1U, true, true);
+  ASSERT_EQ(FastRecordScalarKind::Integer, c1.kind);
+  EXPECT_EQ(22, c1.integer_value);
+
+  const FastRecordScalar c2 = layout.TryReadLocalScalar(bytes, 2U, true, true);
+  ASSERT_EQ(FastRecordScalarKind::Text, c2.kind);
+  EXPECT_EQ("short", AsStringView(c2.bytes_value));
+
+  const FastRecordScalar c3 = layout.TryReadLocalScalar(bytes, 3U, true, true);
+  EXPECT_EQ(FastRecordScalarKind::Null, c3.kind);
+
+  // Col 4 has a 2-byte serial type so fast path returns Fallback safely.
+  const FastRecordScalar c4 = layout.TryReadLocalScalar(bytes, 4U, true, true);
+  EXPECT_EQ(FastRecordScalarKind::Fallback, c4.kind);
+
+  // Mismatched payload size when already_reset == true must not read past buffer.
+  const FastRecordScalar bad_len = layout.TryReadLocalScalar(bytes.first(4U), 0U, true, true);
+  EXPECT_EQ(FastRecordScalarKind::Fallback, bad_len.kind);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

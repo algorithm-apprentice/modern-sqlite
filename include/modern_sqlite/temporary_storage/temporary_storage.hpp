@@ -381,29 +381,36 @@ class BoundedTopN final {
   [[nodiscard]] std::optional<TopNInt64Threshold> TryGetInt64RejectThreshold() const noexcept;
   [[nodiscard]] std::optional<TopNRealThreshold> TryGetRealRejectThreshold() const noexcept;
   [[nodiscard]] bool TryFastRejectFirstKey(const SqlValue& key0) const noexcept {
-    if (fast_threshold_ == nullptr) {
+    if (fast_threshold_ == nullptr) [[unlikely]] {
       return false;
     }
     const TopNFastThreshold& t = *fast_threshold_;
     if (t.statement_failed != nullptr && *t.statement_failed) [[unlikely]] {
       return false;
     }
-    if (t.kind == TopNFastThresholdKind::RealDesc) {
-      if (const auto rv = key0.real_value(); rv.has_value()) [[likely]] {
-        return *rv < t.real_key || (!t.multi_key && *rv == t.real_key);
-      }
-    } else if (t.kind == TopNFastThresholdKind::RealAsc) {
-      if (const auto rv = key0.real_value(); rv.has_value()) [[likely]] {
-        return *rv > t.real_key || (!t.multi_key && *rv == t.real_key);
-      }
-    } else if (t.kind == TopNFastThresholdKind::Int64Desc) {
-      if (const auto iv = key0.integer_value(); iv.has_value()) [[likely]] {
-        return *iv < t.int_key || (!t.multi_key && *iv == t.int_key);
-      }
-    } else if (t.kind == TopNFastThresholdKind::Int64Asc) {
-      if (const auto iv = key0.integer_value(); iv.has_value()) [[likely]] {
-        return *iv > t.int_key || (!t.multi_key && *iv == t.int_key);
-      }
+    switch (t.kind) {
+      case TopNFastThresholdKind::Int64Desc:
+        if (const auto iv = key0.integer_value(); iv.has_value()) [[likely]] {
+          return *iv < t.int_key || (!t.multi_key && *iv == t.int_key);
+        }
+        return false;
+      case TopNFastThresholdKind::Int64Asc:
+        if (const auto iv = key0.integer_value(); iv.has_value()) [[likely]] {
+          return *iv > t.int_key || (!t.multi_key && *iv == t.int_key);
+        }
+        return false;
+      case TopNFastThresholdKind::RealDesc:
+        if (const auto rv = key0.real_value(); rv.has_value()) [[likely]] {
+          return *rv < t.real_key || (!t.multi_key && *rv == t.real_key);
+        }
+        return false;
+      case TopNFastThresholdKind::RealAsc:
+        if (const auto rv = key0.real_value(); rv.has_value()) [[likely]] {
+          return *rv > t.real_key || (!t.multi_key && *rv == t.real_key);
+        }
+        return false;
+      case TopNFastThresholdKind::None:
+        return false;
     }
     return false;
   }

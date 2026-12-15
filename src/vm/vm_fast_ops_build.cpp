@@ -2410,6 +2410,25 @@ void Vm::Impl::BuildFastOps() {
     for (std::uint32_t fpc = 0U; fpc < nf; ++fpc) {
       FastOp& fop = fast_ops_.ops[fpc];
       if (fop.op == FastOpCode::ReadField) {
+        if ((fop.flags & kFastOpFlagReadFieldRecord) != 0U &&
+            (fop.flags & kFastOpFlagReadFieldUseCache) != 0U) {
+          const std::uint32_t ep = fast_insn[fpc].epoch;
+          bool has_same_epoch_follow = false;
+          for (std::uint32_t q = fpc + 1U; q < nf && fast_insn[q].epoch == ep; ++q) {
+            const FastOp& next_op = fast_ops_.ops[q];
+            if ((next_op.op == FastOpCode::ReadField &&
+                 (next_op.flags & kFastOpFlagReadFieldRecord) != 0U && next_op.a == fop.a) ||
+                (next_op.op == FastOpCode::CallColumnScalar && next_op.a == fop.a)) {
+              has_same_epoch_follow = true;
+              break;
+            }
+          }
+          if (!has_same_epoch_follow) {
+            fop.flags =
+                static_cast<std::uint8_t>(static_cast<unsigned>(fop.flags) &
+                                          ~static_cast<unsigned>(kFastOpFlagReadFieldUseCache));
+          }
+        }
         if ((fop.flags & kFastOpFlagReadFieldRecord) != 0U && can_borrow_reg(fop.c, fpc) &&
             (fop.a >= cursor_peek_eligible.size() || cursor_peek_eligible[fop.a] == 0U) &&
             (fop.a >= cursors_.size() || !cursors_[fop.a].peek_single_row_eligible)) {

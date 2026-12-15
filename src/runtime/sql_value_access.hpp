@@ -130,6 +130,40 @@ class SqlValueAccess {
     }
     value.ReleaseAllStorage();
   }
+  static void CopyInlineSmallBytes(char* dst, const void* src_void, std::size_t len) noexcept {
+    const auto* src = static_cast<const char*>(src_void);
+    if (len == 0U) {
+      return;
+    }
+    if (len <= 3U) {
+      const char b0 = src[0];
+      const char b1 = src[len >> 1U];
+      const char b2 = src[len - 1U];
+      dst[0] = b0;
+      dst[len >> 1U] = b1;
+      dst[len - 1U] = b2;
+      return;
+    }
+    if (len <= 8U) {
+      std::uint32_t lo = 0U;
+      std::uint32_t hi = 0U;
+      std::memcpy(&lo, src, 4U);
+      std::memcpy(&hi, src + (len - 4U), 4U);
+      std::memcpy(dst, &lo, 4U);
+      std::memcpy(dst + (len - 4U), &hi, 4U);
+      return;
+    }
+    if (len <= 16U) {
+      std::uint64_t lo = 0U;
+      std::uint64_t hi = 0U;
+      std::memcpy(&lo, src, 8U);
+      std::memcpy(&hi, src + (len - 8U), 8U);
+      std::memcpy(dst, &lo, 8U);
+      std::memcpy(dst + (len - 8U), &hi, 8U);
+      return;
+    }
+    std::memmove(dst, src, len);
+  }
   [[nodiscard]] static Status CopyText(SqlValue& value, Utf8View source) noexcept {
     const std::string_view sv = source.bytes();
     if (sv.size() <= SqlValue::kInlineCapacity &&
@@ -138,16 +172,12 @@ class SqlValueAccess {
       const char* const ptr = sv.data();
       const std::size_t len = sv.size();
       if (value.storage_kind_ == SqlValue::StorageKind::Inline) {
-        if (len != 0U) {
-          std::memmove(value.storage_.inline_bytes.data(), ptr, len);
-        }
+        CopyInlineSmallBytes(value.storage_.inline_bytes.data(), ptr, len);
         value.storage_.inline_bytes[len] = '\0';
       } else {
         std::destroy_at(&value.storage_.scalar);
         std::construct_at(&value.storage_.inline_bytes);
-        if (len != 0U) {
-          std::memcpy(value.storage_.inline_bytes.data(), ptr, len);
-        }
+        CopyInlineSmallBytes(value.storage_.inline_bytes.data(), ptr, len);
         value.storage_.inline_bytes[len] = '\0';
         value.storage_kind_ = SqlValue::StorageKind::Inline;
       }
@@ -166,16 +196,12 @@ class SqlValueAccess {
       const std::byte* const ptr = source.data();
       const std::size_t len = source.size();
       if (value.storage_kind_ == SqlValue::StorageKind::Inline) {
-        if (len != 0U) {
-          std::memmove(value.storage_.inline_bytes.data(), ptr, len);
-        }
+        CopyInlineSmallBytes(value.storage_.inline_bytes.data(), ptr, len);
         value.storage_.inline_bytes[len] = '\0';
       } else {
         std::destroy_at(&value.storage_.scalar);
         std::construct_at(&value.storage_.inline_bytes);
-        if (len != 0U) {
-          std::memcpy(value.storage_.inline_bytes.data(), ptr, len);
-        }
+        CopyInlineSmallBytes(value.storage_.inline_bytes.data(), ptr, len);
         value.storage_.inline_bytes[len] = '\0';
         value.storage_kind_ = SqlValue::StorageKind::Inline;
       }

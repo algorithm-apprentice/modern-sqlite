@@ -914,6 +914,7 @@ Result<bool> Vm::Impl::TryOpenPeekSingleRowCursor(CursorId cursor_id) {
     ++peek_single_row_active_count_;
   }
   rt.peek_single_row_rowid.reset();
+  rt.peek_leaf_cache.Reset();
   return true;
 }
 
@@ -947,8 +948,8 @@ bool Vm::Impl::TryPeekSingleRowLookup(CursorId cursor_id, std::int64_t key_int, 
     }
     return true;
   }
-  if (database_ == nullptr ||
-      !database_->TryPeekTableRowFast(root_page, key_int, found_out, local_payload)) {
+  if (database_ == nullptr || !database_->TryPeekTableRowFast(root_page, key_int, found_out,
+                                                              local_payload, &rt.peek_leaf_cache)) {
     return false;
   }
   rt.ClearRecordCache();
