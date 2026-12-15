@@ -1242,6 +1242,7 @@ template <typename Statement>
       }
       InvalidateCatalog(*stmt.state);
       stmt.state->prepared_cache.Clear();
+      stmt.state->ClearRecycledPools();
     }
     stmt.lifecycle = decltype(stmt.lifecycle)::Done;
     return WriteStep::Done;

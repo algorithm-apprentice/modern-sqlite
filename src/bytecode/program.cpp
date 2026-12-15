@@ -23,7 +23,6 @@ using bytecode_detail::IsCoroutineRegion;
 using bytecode_detail::IsEphemeralCursor;
 using bytecode_detail::IsValid;
 using bytecode_detail::IsValidText;
-using bytecode_detail::kUnboundLabel;
 using bytecode_detail::MakeProgramError;
 using bytecode_detail::NormalizeRequiresDatabaseSnapshot;
 using bytecode_detail::OwnedByteMeasure;
@@ -1684,6 +1683,22 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendInstruction(Instruction 
 
 ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched(Instruction instruction,
                                                                 Label target) {
+  if (owner_ != 0U && target.owner_ == owner_ && target.index_ < label_address_count_ &&
+      !label_patches_on_heap_ && label_patch_count_ < kInlineLabelPatches &&
+      input_.instructions.size() < input_.instructions.capacity() &&
+      input_.instructions.size() < limits_.maximum_instructions &&
+      input_.instructions.size() < std::numeric_limits<std::uint32_t>::max() &&
+      sizeof(Instruction) <= limits_.maximum_owned_bytes - owned_bytes_) [[likely]] {
+    const auto idx = static_cast<std::uint32_t>(input_.instructions.size());
+    owned_bytes_ += sizeof(Instruction);
+    input_.instructions.push_back(instruction);
+    inline_label_patches_[label_patch_count_++] = LabelPatch{
+        .instruction_index = idx,
+        .label_index = target.index_,
+        .slot = 0U,
+    };
+    return InstructionAddress(idx);
+  }
   if (auto checked = CheckLabel(target); !checked) {
     return std::unexpected(checked.error());
   }

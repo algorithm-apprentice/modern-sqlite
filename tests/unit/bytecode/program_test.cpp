@@ -6900,5 +6900,114 @@ TEST(BytecodeProgramTest, BuilderEmplaceIntoAndBuildSharedMatchesBuild) {
   EXPECT_EQ(canonical_ptr->verification_metrics(), fast_ptr->verification_metrics());
 }
 
+TEST(BytecodeProgramTest, SinglePassFastVerifierMatchesCanonicalAcrossBackEdgeRegShrinkAnd128Tier) {
+  // Construct a loop whose back-edge shrinks the initialized register set at pc=3 (r1 is defined
+  // on entry path before loop, r2 is defined only inside the loop after pc=3, and r3 is defined
+  // only on entry before pc=3 vs not on a conditional branch — forcing worklist re-execution).
+  const auto make_prog = [](std::size_t extra_nops) {
+    ProgramInput input{};
+    input.statement_kind = ProgramStatementKind::Select;
+    input.transaction_access = ProgramTransactionAccess::Read;
+    input.register_count = 4U;
+    input.constants.push_back(SqlValue::Integer(1));
+    input.constants.push_back(SqlValue::Integer(0));
+    ResultColumnMetadata col{};
+    col.name = "v";
+    input.result_columns.push_back(std::move(col));
+    // pc 0: r0 = 1; pc 1: r1 = 0; pc 2: JumpIf(r0, IfFalse, 4)
+    // pc 3: r2 = 1 (defined on fallthrough only)
+    // pc 4 (merge target): JumpIf(r0, IfTrue, 6 + extra_nops)
+    // pc 5..5+extra_nops: copy r0 -> r0; back-edge Jump(4) with r2 NOT set if came from pc 2!
+    input.instructions.reserve(8U + extra_nops);
+    const auto loop_hdr = InstructionAddress{4U};
+    const auto exit_pc = InstructionAddress{static_cast<std::uint32_t>(6U + extra_nops)};
+    input.instructions.push_back(
+        LoadConstantInstruction{.constant = ConstantId{0U}, .output = RegisterId{0U}});
+    input.instructions.push_back(
+        LoadConstantInstruction{.constant = ConstantId{1U}, .output = RegisterId{1U}});
+    input.instructions.push_back(JumpIfInstruction{
+        .condition = JumpCondition::IfFalse, .input = RegisterId{0U}, .target = loop_hdr});
+    input.instructions.push_back(
+        LoadConstantInstruction{.constant = ConstantId{0U}, .output = RegisterId{2U}});
+    // pc 4: loop header
+    input.instructions.push_back(JumpIfInstruction{
+        .condition = JumpCondition::IfTrue, .input = RegisterId{0U}, .target = exit_pc});
+    for (std::size_t i = 0U; i < extra_nops; ++i) {
+      input.instructions.push_back(
+          CopyInstruction{.input = RegisterId{0U}, .output = RegisterId{3U}});
+    }
+    input.instructions.push_back(JumpInstruction{.target = loop_hdr});
+    // exit_pc: emit r1 and halt
+    input.instructions.push_back(ResultRowInstruction{.first = RegisterId{1U}, .count = 1U});
+    input.instructions.push_back(HaltInstruction{});
+    return input;
+  };
+
+  // Exercise <64, 65..128, and 129..256 tiers and confirm bit-for-bit metrics parity.
+  for (const std::size_t extra_nops : {std::size_t{4U}, std::size_t{75U}, std::size_t{140U}}) {
+    const ProgramInput canonical_in = make_prog(extra_nops);
+    const auto canonical = BytecodeProgram::Create(canonical_in);
+    ASSERT_TRUE(canonical.has_value()) << "extra_nops=" << extra_nops;
+    ProgramInput fast_in = make_prog(extra_nops);
+    const auto fast = BytecodeProgram::Create(std::move(fast_in));
+    ASSERT_TRUE(fast.has_value()) << "extra_nops=" << extra_nops;
+    EXPECT_EQ(canonical->verification_metrics(), fast->verification_metrics())
+        << "extra_nops=" << extra_nops;
+  }
+
+  // Exact split-state LIFO edge-order parity test (Rewind explores empty_target BEFORE pc+1 so
+  // st_regs[6] = {r0, r1} first, then pc 3..4 shrinks st_regs[6] -> {r0} and re-explores 6..8,
+  // exercising both revisited straight-line blocks and exact processed_edge_words = 22).
+  const auto make_rewind_shrink = []() {
+    ProgramInput input{};
+    input.statement_kind = ProgramStatementKind::Select;
+    input.transaction_access = ProgramTransactionAccess::Read;
+    input.register_count = 2U;
+    input.constants.push_back(SqlValue::Integer(1));
+    input.cursors.push_back(ReadCursorDescriptor{
+        .root_page = RootPageNumber{2U},
+        .storage = CursorStorageKind::RowIdTable,
+        .record_field_count = 1U,
+        .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0U}},
+        .index_columns = {},
+    });
+    ResultColumnMetadata col{};
+    col.name = "v";
+    input.result_columns.push_back(std::move(col));
+    input.instructions.reserve(9U);
+    input.instructions.push_back(OpenReadCursorInstruction{.cursor = CursorId{0U}});
+    input.instructions.push_back(
+        LoadConstantInstruction{.constant = ConstantId{0U}, .output = RegisterId{0U}});
+    input.instructions.push_back(
+        RewindInstruction{.cursor = CursorId{0U}, .empty_target = InstructionAddress{5U}});
+    input.instructions.push_back(NullRowInstruction{.cursor = CursorId{0U}, .enabled = false});
+    input.instructions.push_back(JumpInstruction{.target = InstructionAddress{6U}});
+    input.instructions.push_back(
+        LoadConstantInstruction{.constant = ConstantId{0U}, .output = RegisterId{1U}});
+    input.instructions.push_back(ResultRowInstruction{.first = RegisterId{0U}, .count = 1U});
+    input.instructions.push_back(CloseCursorInstruction{.cursor = CursorId{0U}});
+    input.instructions.push_back(HaltInstruction{});
+    return input;
+  };
+  {
+    const ProgramInput canonical_in = make_rewind_shrink();
+    const auto canonical = BytecodeProgram::Create(canonical_in);
+    ASSERT_TRUE(canonical.has_value());
+    ProgramInput fast_in = make_rewind_shrink();
+    const auto fast = BytecodeProgram::Create(std::move(fast_in));
+    ASSERT_TRUE(fast.has_value());
+    EXPECT_EQ(canonical->verification_metrics(), fast->verification_metrics());
+    EXPECT_EQ(22U, fast->verification_metrics().processed_edge_words);
+
+    // Tight work budget (20 < 22) must reject on BOTH canonical and fast paths.
+    ProgramLimits tight{};
+    tight.maximum_analysis_edge_words = 20U;
+    const ProgramInput tight_can = make_rewind_shrink();
+    EXPECT_FALSE(BytecodeProgram::Create(tight_can, tight).has_value());
+    ProgramInput tight_fast = make_rewind_shrink();
+    EXPECT_FALSE(BytecodeProgram::Create(std::move(tight_fast), tight).has_value());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

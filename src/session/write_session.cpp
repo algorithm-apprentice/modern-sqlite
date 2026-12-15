@@ -82,7 +82,19 @@ ColdCommandState::ColdCommandState(ColdCommandState&&) noexcept = default;
 ColdCommandState& ColdCommandState::operator=(ColdCommandState&&) noexcept = default;
 }  // namespace session_detail
 
+WriteSession::State::State(std::unique_ptr<Vfs> owned_vfs, BtreeDatabase& owned_database,
+                           TransactionCoordinator owned_coordinator,
+                           TemporaryStorageFactory owned_temporary_storage) noexcept
+    : vfs(std::move(owned_vfs)),
+      database(&owned_database),
+      pager(&owned_database.pager()),
+      coordinator(std::move(owned_coordinator)),
+      temporary_storage(std::move(owned_temporary_storage)) {
+  coordinator.SetInterruptFlag(&interrupted);
+}
+
 WriteSession::State::~State() {
+  ClearRecycledPools();
   prepared_cache.Clear();
   attached_dbs.RollbackAllOnClose();
   if (coordinator.valid()) {
@@ -99,6 +111,11 @@ WriteSession::State::~State() {
       return;
     }
   }
+}
+
+void WriteSession::State::ClearRecycledPools() noexcept {
+  recycled_statement.reset();
+  recycled_vm.Reset();
 }
 
 Status WriteSession::State::EnsureTempDatabase() {
@@ -285,7 +302,8 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree& tree, bool* s
     }
     std::shared_ptr<BytecodeProgram> program = std::move(*lowered);
     RecordProgramTouchedTables(*program);
-    auto vm = Vm::Create(*program, reg_snap->vm_environment(), limits.vm_limits());
+    auto vm =
+        Vm::CreateReusing(recycled_vm, *program, reg_snap->vm_environment(), limits.vm_limits());
     if (!vm.has_value()) {
       return std::unexpected(std::move(vm.error()));
     }
@@ -517,7 +535,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree& tree, bool* s
       }
       std::shared_ptr<BytecodeProgram> program = std::move(*lowered);
       RecordProgramTouchedTables(*program);
-      auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
+      auto vm = Vm::CreateReusing(recycled_vm, *program, reg_snap->vm_environment(), vm_limits);
       if (!vm.has_value()) {
         return std::unexpected(std::move(vm.error()));
       }
@@ -549,7 +567,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree& tree, bool* s
       }
       auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
       RecordProgramTouchedTables(*program);
-      auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
+      auto vm = Vm::CreateReusing(recycled_vm, *program, reg_snap->vm_environment(), vm_limits);
       if (!vm.has_value()) {
         return std::unexpected(std::move(vm.error()));
       }
@@ -867,9 +885,16 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
           cached.cache_slot = (*hit)->slot;
           WritePrepareOutput out{.statement = std::nullopt,
                                  .next_offset = ByteOffset{(*hit)->consumed_offset}};
-          out.statement.emplace(WriteStatement(std::make_unique<WriteStatement::Impl>(
-              state_, std::move((*hit)->retained_sql), std::move(cached),
-              options.allow_virtual_tables)));
+          if (state_->recycled_statement != nullptr) {
+            auto impl = std::move(state_->recycled_statement);
+            impl->Reinitialize(state_, (*hit)->retained_sql, std::move(cached),
+                               options.allow_virtual_tables);
+            out.statement.emplace(WriteStatement(std::move(impl)));
+          } else {
+            out.statement.emplace(WriteStatement(std::make_unique<WriteStatement::Impl>(
+                state_, std::move((*hit)->retained_sql), std::move(cached),
+                options.allow_virtual_tables)));
+          }
           return out;
         }
       }
@@ -889,7 +914,7 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
     if (consumed > source.size_bytes()) {
       return std::unexpected(Internal("parser returned an out-of-range tail offset"));
     }
-    std::string retained_sql{source.bytes().substr(0, consumed)};
+    const std::string_view consumed_sql = source.bytes().substr(0, consumed);
 
     auto cleaned = state_->CleanupPreparation();
     if (!cleaned.has_value()) {
@@ -915,7 +940,7 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
     auto compiled = completes_transaction && pending.has_value() && state_->catalog != nullptr
                         ? state_->Compile(*parsed->tree)
                         : session_detail::CompilePreparedStatement(*state_, *parsed->tree,
-                                                                   Utf8View{retained_sql});
+                                                                   Utf8View{consumed_sql});
     if (!compiled.has_value()) {
       if (compiled.error().code() == ErrorCode::Interrupted &&
           !state_->coordinator.statement_active()) {
@@ -933,8 +958,14 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
           compiled->execution->program, compiled->parameter_names, sql_hash);
     }
 #endif
-    auto impl = std::make_unique<WriteStatement::Impl>(
-        state_, std::move(retained_sql), std::move(*compiled), options.allow_virtual_tables);
+    std::unique_ptr<WriteStatement::Impl> impl;
+    if (state_->recycled_statement != nullptr) {
+      impl = std::move(state_->recycled_statement);
+      impl->Reinitialize(state_, consumed_sql, std::move(*compiled), options.allow_virtual_tables);
+    } else {
+      impl = std::make_unique<WriteStatement::Impl>(
+          state_, std::string{consumed_sql}, std::move(*compiled), options.allow_virtual_tables);
+    }
     WritePrepareOutput output{
         .statement = std::nullopt,
         .next_offset = parsed->next_offset,

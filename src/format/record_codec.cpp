@@ -1069,6 +1069,42 @@ Result<IndexComparisonInfo> IndexComparisonInfo::CopyOf(std::span<const IndexCol
   if (!valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
+  constexpr std::size_t kStaticBinaryMaxColumns = 4U;
+  if (shape.all_field_count <= kStaticBinaryMaxColumns) {
+    bool all_standard_binary = true;
+    std::size_t desc_mask = 0U;
+    const Collation* const binary = &BinaryCollation();
+    for (std::size_t i = 0U; i < columns.size(); ++i) {
+      const bool is_desc = columns[i].direction() == IndexSortDirection::Descending;
+      const IndexNullPlacement expected_null =
+          is_desc ? IndexNullPlacement::Last : IndexNullPlacement::First;
+      if (&columns[i].collation() != binary || columns[i].null_placement() != expected_null) {
+        all_standard_binary = false;
+        break;
+      }
+      if (is_desc) {
+        desc_mask |= (std::size_t{1} << i);
+      }
+    }
+    if (all_standard_binary) [[likely]] {
+      static const std::array<std::array<IndexColumnOrder, kStaticBinaryMaxColumns>, 16U>
+          kStaticBinaryOrders = []() {
+            std::array<std::array<IndexColumnOrder, kStaticBinaryMaxColumns>, 16U> table{};
+            for (std::size_t mask = 0U; mask < 16U; ++mask) {
+              for (std::size_t i = 0U; i < kStaticBinaryMaxColumns; ++i) {
+                const bool desc = (mask & (std::size_t{1} << i)) != 0U;
+                table[mask][i] = IndexColumnOrder{
+                    BinaryCollation(),
+                    desc ? IndexSortDirection::Descending : IndexSortDirection::Ascending,
+                    desc ? IndexNullPlacement::Last : IndexNullPlacement::First,
+                };
+              }
+            }
+            return table;
+          }();
+      return IndexComparisonInfo{kStaticBinaryOrders[desc_mask].data(), columns.size(), shape};
+    }
+  }
   try {
     // NOLINTNEXTLINE(modernize-avoid-c-arrays)
     auto owned = std::make_shared<IndexColumnOrder[]>(shape.all_field_count);
@@ -1082,13 +1118,15 @@ Result<IndexComparisonInfo> IndexComparisonInfo::CopyOf(std::span<const IndexCol
 }
 
 IndexComparisonInfo::IndexComparisonInfo(IndexComparisonInfo&& other) noexcept
-    : columns_(std::move(other.columns_)),
+    : data_(std::exchange(other.data_, nullptr)),
+      columns_(std::move(other.columns_)),
       column_count_(std::exchange(other.column_count_, 0U)),
       key_field_count_(std::exchange(other.key_field_count_, std::uint16_t{0})),
       all_field_count_(std::exchange(other.all_field_count_, std::uint16_t{0})) {}
 
 IndexComparisonInfo& IndexComparisonInfo::operator=(IndexComparisonInfo&& other) noexcept {
   if (this != &other) {
+    data_ = std::exchange(other.data_, nullptr);
     columns_ = std::move(other.columns_);
     column_count_ = std::exchange(other.column_count_, 0U);
     key_field_count_ = std::exchange(other.key_field_count_, std::uint16_t{0});

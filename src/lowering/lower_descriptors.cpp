@@ -1417,10 +1417,13 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
         return std::unexpected(InternalFailure("table record field count is too large"));
       }
       descriptor.record_field_count = table.stored_column_count;
-      descriptor.fields.reserve(active_columns.size());
+      const std::size_t col_count = active_columns.size();
+      descriptor.fields.resize(col_count);
+      CursorFieldSource* const out_fields = descriptor.fields.data();
       const std::optional<ColumnId> rowid_col = table.rowid_alias;
       const std::size_t table_col_count = table.columns.size();
-      for (std::size_t index = 0; index < active_columns.size(); ++index) {
+      const CatalogColumn* const table_cols = table.columns.data();
+      for (std::size_t index = 0; index < col_count; ++index) {
         const std::size_t source_index = active_source_column_begin_ + index;
         const BoundSourceColumn& source_column = active_columns[index];
         if (!source_column.catalog_column.has_value() ||
@@ -1429,28 +1432,27 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
         }
         const ColumnId column_id = *source_column.catalog_column;
         if (rowid_col.has_value() && *rowid_col == column_id) {
-          descriptor.fields.push_back(
-              CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0});
+          out_fields[index] =
+              CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0};
         } else {
-          const CatalogColumn& col = table.columns[column_id.value];
+          const CatalogColumn& col = table_cols[column_id.value];
           if (!col.default_expression.has_value() && !col.is_virtual() &&
               col.storage_index.has_value()) [[likely]] {
-            descriptor.fields.push_back(CursorFieldSource{
+            out_fields[index] = CursorFieldSource{
                 .kind = CursorFieldSourceKind::RecordField,
                 .record_field = *col.storage_index,
-            });
+            };
           } else {
             auto field = CatalogFieldSource(table, column_id);
             if (!field.has_value()) {
               return std::unexpected(std::move(field.error()));
             }
-            descriptor.fields.push_back(*field);
+            out_fields[index] = *field;
           }
         }
         source_field_real_affinity_[source_index] =
             source_column.affinity == TypeAffinity::Real ? std::uint8_t{1U} : std::uint8_t{0U};
-        source_cursor_fields_[source_index] =
-            CursorFieldId{static_cast<std::uint32_t>(descriptor.fields.size() - 1U)};
+        source_cursor_fields_[source_index] = CursorFieldId{static_cast<std::uint32_t>(index)};
       }
     } else {
       descriptor.storage = CursorStorageKind::Index;

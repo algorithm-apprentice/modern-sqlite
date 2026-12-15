@@ -3973,5 +3973,98 @@ TEST(WriteSessionTest, Phase13WriteFastOpsSorterIndexSearchAndColdCommands) {
   EXPECT_EQ("ok", Text(ic[0][0]));
 }
 
+TEST(WriteSession, RecycledVmStatementAndIndexCursorsPreserveIsolationAndDiagnostics) {
+  auto db = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(db, "CREATE TABLE a(id INTEGER PRIMARY KEY, k INT, tag TEXT, v INT)");
+  ExecuteDone(db, "CREATE INDEX idx_a_k_asc ON a(k ASC, id ASC)");
+  ExecuteDone(db, "CREATE INDEX idx_a_k_desc ON a(k DESC, tag COLLATE NOCASE)");
+  ExecuteDone(db, "BEGIN");
+  for (int i = 1; i <= 40; ++i) {
+    ExecuteDone(db, "INSERT INTO a VALUES(" + std::to_string(i) + ", " +
+                        std::to_string((i * 7) % 13) + ", 'Tag_" + std::to_string(i % 5) + "', " +
+                        std::to_string(i * 10) + ")");
+  }
+  ExecuteDone(db, "COMMIT");
+
+  // 1. Sequential statements with distinct shapes & index directions reuse Vm + IndexBtreeCursor
+  //    storage without leaking comparison info, register values, or aggregate state.
+  {
+    const auto r_desc = QueryRows(db, "SELECT id, k FROM a WHERE k = 5 ORDER BY id DESC LIMIT 3");
+    ASSERT_FALSE(r_desc.empty());
+    for (std::size_t i = 1U; i < r_desc.size(); ++i) {
+      EXPECT_GT(r_desc[i - 1U][0].integer_value().value(), r_desc[i][0].integer_value().value());
+    }
+    const auto r_nocase =
+        QueryRows(db, "SELECT COUNT(*), SUM(v) FROM a INDEXED BY idx_a_k_desc WHERE k = 5");
+    ASSERT_EQ(1U, r_nocase.size());
+    EXPECT_GT(r_nocase[0][0].integer_value().value(), 0);
+    // Switch to a different aggregate + parameter + wide register count query.
+    auto p =
+        TakeValue(db.Prepare(Utf8View{"SELECT k, COUNT(*), SUM(v) FROM a WHERE k >= ?1 "
+                                      "GROUP BY k HAVING COUNT(*) > 0 ORDER BY k DESC"}));
+    ASSERT_TRUE(p.statement.has_value());
+    RequireStatus(p.statement->BindInt64(1U, 10));
+    std::int64_t prev_k = 999;
+    std::size_t groups = 0U;
+    while (TakeValue(p.statement->Step()) == WriteStep::Row) {
+      const std::int64_t k = p.statement->row()[0].integer_value().value();
+      EXPECT_LT(k, prev_k);
+      prev_k = k;
+      ++groups;
+    }
+    EXPECT_EQ(3U, groups);
+    RequireStatus(p.statement->Finalize());
+
+    // Finalized vs moved-from error diagnostics must remain distinct after Impl recycling.
+    const auto step_fin = p.statement->Step();
+    ASSERT_FALSE(step_fin.has_value());
+    EXPECT_NE(std::string_view::npos, step_fin.error().message().find("finalized"));
+    const auto reset_fin = p.statement->Reset();
+    ASSERT_FALSE(reset_fin.has_value());
+    EXPECT_NE(std::string_view::npos, reset_fin.error().message().find("finalized"));
+    EXPECT_TRUE(p.statement->Finalize().has_value());
+
+    WriteStatement moved_target = std::move(*p.statement);
+    const auto step_moved = p.statement->Step();
+    ASSERT_FALSE(step_moved.has_value());
+    EXPECT_NE(std::string_view::npos, step_moved.error().message().find("moved-from"));
+    const auto step_target = moved_target.Step();
+    ASSERT_FALSE(step_target.has_value());
+    EXPECT_NE(std::string_view::npos, step_target.error().message().find("finalized"));
+  }
+
+  // 2. Destructor recycling (without explicit Finalize) and lexer numeric/keyword boundaries.
+  {
+    auto p =
+        TakeValue(db.Prepare(Utf8View{"SELECT 0, 12345, 1.5, 1e3, 0x10, id FROM a WHERE id = 7"}));
+    ASSERT_TRUE(p.statement.has_value());
+    ASSERT_EQ(WriteStep::Row, TakeValue(p.statement->Step()));
+    EXPECT_EQ(0, p.statement->row()[0].integer_value());
+    EXPECT_EQ(12345, p.statement->row()[1].integer_value());
+    EXPECT_DOUBLE_EQ(1.5, p.statement->row()[2].real_value().value());
+    EXPECT_DOUBLE_EQ(1000.0, p.statement->row()[3].real_value().value());
+    EXPECT_EQ(16, p.statement->row()[4].integer_value());
+    EXPECT_EQ(7, p.statement->row()[5].integer_value());
+    // Intentionally drop p without calling Finalize() to exercise ~WriteStatement recycling.
+  }
+
+  // 3. Surviving reset statement finalized AFTER DeserializeDatabase (replacing
+  // Pager/BtreeDatabase)
+  //    must never trigger Pager* pointer-ABA on subsequent cursor reopen.
+  auto survivor = TakeValue(db.Prepare(Utf8View{"SELECT id FROM a WHERE k = 5 ORDER BY id DESC"}));
+  ASSERT_TRUE(survivor.statement.has_value());
+  ASSERT_EQ(WriteStep::Row, TakeValue(survivor.statement->Step()));
+  RequireStatus(survivor.statement->Reset());
+
+  const auto img = TakeValue(db.SerializeDatabase("main"));
+  RequireStatus(db.DeserializeDatabase("main", img.bytes.view(), false));
+  // Finalize the surviving pre-deserialize statement into the recycled_vm pool, then run a fresh
+  // indexed query on the new Pager.
+  RequireStatus(survivor.statement->Finalize());
+  const auto after_deser = QueryRows(db, "SELECT COUNT(*) FROM a WHERE k = 5");
+  ASSERT_EQ(1U, after_deser.size());
+  EXPECT_GT(after_deser[0][0].integer_value().value(), 0);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

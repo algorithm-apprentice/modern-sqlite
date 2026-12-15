@@ -77,6 +77,7 @@ class WriteStatement final {
   explicit WriteStatement(std::unique_ptr<Impl> impl) noexcept;
 
   std::unique_ptr<Impl> impl_;
+  bool finalized_ = false;
 };
 
 struct WritePrepareOutput {

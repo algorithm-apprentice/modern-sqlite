@@ -706,6 +706,10 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               continue;
             }
           }
+          if (!rt.reusable_table_cursor.has_value() && recycled_table_cursor_.has_value()) {
+            rt.reusable_table_cursor = std::move(*recycled_table_cursor_);
+            recycled_table_cursor_.reset();
+          }
           if (rt.reusable_table_cursor.has_value()) {
             rt.row_state = RuntimeCursor::RowState::Ordinary;
             rt.row_bytes = {};
@@ -738,7 +742,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           }
         } else if (desc.database_index == 0U && desc.storage == CursorStorageKind::Index) {
           RuntimeCursor& rt = cursors_[op.cursor.value()];
-          if (rt.reusable_index_cursor.has_value()) {
+          if (rt.reusable_index_cursor.has_value() || recycled_index_cursor_.has_value()) {
             rt.row_state = RuntimeCursor::RowState::Ordinary;
             rt.row_bytes = {};
             rt.column_cache_status = 0;
@@ -750,16 +754,31 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
             if (rt.column_cache.bytes) {
               rt.column_cache.bytes.reset();
             }
-            if (!rt.reusable_index_cursor->TryReopenFast(*database_,
-                                                         PageNumber(desc.root_page.value()))) {
-              auto reopened =
-                  rt.reusable_index_cursor->Reopen(*database_, PageNumber(desc.root_page.value()));
-              if (!reopened.has_value()) {
-                return fail_step(std::move(reopened.error()));
+            const PageNumber root_page(desc.root_page.value());
+            if (rt.reusable_index_cursor.has_value()) {
+              if (!rt.reusable_index_cursor->TryReopenFast(*database_, root_page)) {
+                auto reopened = rt.reusable_index_cursor->Reopen(*database_, root_page);
+                if (!reopened.has_value()) {
+                  return fail_step(std::move(reopened.error()));
+                }
               }
+              rt.storage = std::move(*rt.reusable_index_cursor);
+              rt.reusable_index_cursor.reset();
+            } else {
+              auto info = RuntimeIndexInfo(desc.index_columns, desc.index_key_field_count);
+              if (!info.has_value()) {
+                return fail_step(std::move(info.error()));
+              }
+              if (!recycled_index_cursor_->TryReopenFast(*database_, root_page, *info)) {
+                auto reopened =
+                    recycled_index_cursor_->Reopen(*database_, root_page, std::move(*info));
+                if (!reopened.has_value()) {
+                  return fail_step(std::move(reopened.error()));
+                }
+              }
+              rt.storage = std::move(*recycled_index_cursor_);
+              recycled_index_cursor_.reset();
             }
-            rt.storage = std::move(*rt.reusable_index_cursor);
-            rt.reusable_index_cursor.reset();
             if (rt.columns.prepared_field_count() != desc.record_field_count) {
               auto prepared = rt.columns.Prepare(desc.record_field_count);
               if (!prepared.has_value()) {
@@ -988,10 +1007,14 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         rt.ClearRecordCache();
         BtreeSeekLocalResult seek_res{};
         bool fast_done = false;
-        if (op.mode == IndexSeekMode::GreaterOrEqual && op.key_count == 1U) {
+        if (op.key_count == 1U) {
           const SqlValue& k0 = regs[op.first_key.value()];
           if (k0.type() == SqlValueType::Integer) {
-            fast_done = idx.TrySeekInt64GeLocalFast(SqlValueAccess::Integer(k0), seek_res);
+            if (op.mode == IndexSeekMode::GreaterOrEqual) {
+              fast_done = idx.TrySeekInt64GeLocalFast(SqlValueAccess::Integer(k0), seek_res);
+            } else if (op.mode == IndexSeekMode::LessOrEqual) {
+              fast_done = idx.TrySeekInt64LeLocalFast(SqlValueAccess::Integer(k0), seek_res);
+            }
           }
         }
         if (!fast_done) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cassert>
 #include <cstddef>
@@ -274,6 +275,10 @@ Pager::Pager(ConstructionKey, Vfs& vfs, std::string path, std::unique_ptr<File> 
       file_properties_(file_properties),
       rollback_journal_(std::move(rollback_journal)),
       journal_sector_size_(journal_sector_size),
+      id_([]() noexcept {
+        static std::atomic<std::uint64_t> next_id{1U};
+        return next_id.fetch_add(1U, std::memory_order_relaxed);
+      }()),
       rollback_mode_(rollback_journal_ != nullptr
                          ? rollback_journal_->mode()
                          : (storage_mode_ == StorageMode::Ephemeral ? JournalMode::Memory

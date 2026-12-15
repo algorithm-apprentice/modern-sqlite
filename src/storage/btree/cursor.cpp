@@ -114,6 +114,7 @@ Result<bool> CursorCore::Last() {
 void CursorCore::Close() noexcept {
   CloseForReuse();
   index_info_.reset();
+  pager_ = nullptr;
 }
 
 void CursorCore::CloseForReuse() noexcept {
@@ -138,6 +139,7 @@ Status CursorCore::ReopenRootCommon(BtreeDatabase& database, PageNumber root_pag
     return std::unexpected(Misuse("B-tree root page zero is invalid"));
   }
   pager_ = &pager;
+  pager_id_ = pager.id();
   table_ = table;
   data_version_ = pager.data_version();
   record_options_ = options;
@@ -204,7 +206,7 @@ bool CursorCore::TryReopenFastCommon(BtreeDatabase& database, PageNumber root_pa
     return false;
   }
   Pager& pager = database.pager();
-  if (pager_ != &pager || !pager.in_read_transaction() || pager.page_count() == 0U ||
+  if (pager_id_ != pager.id() || !pager.in_read_transaction() || pager.page_count() == 0U ||
       pager.page_size() != geometry_->page_size()) {
     return false;
   }
@@ -444,7 +446,7 @@ Status CursorCore::CheckSnapshot() {
     }
     return std::unexpected(SchemaChanged("B-tree cursor belongs to an obsolete pager snapshot"));
   }
-  if (!pager_->in_read_transaction()) {
+  if (pager_ == nullptr || !pager_->in_read_transaction()) {
     return std::unexpected(Misuse("B-tree cursor requires an active read transaction"));
   }
   if (pager_->data_version() != data_version_) {
@@ -1124,6 +1126,16 @@ Status IndexBtreeCursor::Reopen(BtreeDatabase& database, PageNumber root_page) t
 bool IndexBtreeCursor::TryReopenFast(BtreeDatabase& database, PageNumber root_page) noexcept {
   return impl_ != nullptr && impl_->core.has_index_info() &&
          impl_->core.TryReopenFastCommon(database, root_page, false);
+}
+
+bool IndexBtreeCursor::TryReopenFast(BtreeDatabase& database, PageNumber root_page,
+                                     IndexComparisonInfo& comparison_info) noexcept {
+  if (impl_ == nullptr || comparison_info.columns().empty() ||
+      !impl_->core.TryReopenFastCommon(database, root_page, false)) {
+    return false;
+  }
+  impl_->core.SetIndexInfo(std::move(comparison_info));
+  return true;
 }
 
 Status IndexBtreeCursor::Reopen(BtreeDatabase& database, PageNumber root_page,

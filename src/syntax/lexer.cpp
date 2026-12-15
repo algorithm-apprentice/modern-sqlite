@@ -259,39 +259,55 @@ inline constexpr std::array kKeywords{
     KeywordEntry{.text = "WITHOUT", .kind = TokenKind::Without},
 };
 
-constexpr std::size_t kKeywordHashSize = 256;
+constexpr std::size_t kKeywordHashSize = 512;
+constexpr std::size_t kMaxKeywordLength = 17;
 
 [[nodiscard]] constexpr std::size_t KeywordHash(std::string_view text) noexcept {
   const auto first = static_cast<std::uint32_t>(static_cast<unsigned char>(text.front())) | 0x20U;
   const auto last = static_cast<std::uint32_t>(static_cast<unsigned char>(text.back())) | 0x20U;
-  return (((first * 17U) ^ (last * 5U) ^ (static_cast<std::uint32_t>(text.size()) * 31U)) +
-          (first >> 3U)) &
+  const auto second = static_cast<std::uint32_t>(static_cast<unsigned char>(text[1])) | 0x20U;
+  return (((first * 37U) ^ (second * 13U) ^ (last * 7U) ^
+           (static_cast<std::uint32_t>(text.size()) * 53U)) +
+          (first >> 2U)) &
          (kKeywordHashSize - 1U);
 }
 
-struct KeywordHashTable {
-  std::array<std::uint8_t, kKeywordHashSize> heads{};
-  std::array<std::uint8_t, kKeywords.size()> next{};
+struct KeywordHashSlot {
+  std::uint8_t length = 0U;
+  std::uint8_t index = 0U;
+  TokenKind kind = TokenKind::Identifier;
 };
 
-[[nodiscard]] consteval KeywordHashTable BuildKeywordHashTable() {
-  KeywordHashTable table;
+[[nodiscard]] consteval std::array<KeywordHashSlot, kKeywordHashSize> BuildKeywordHashTable() {
+  std::array<KeywordHashSlot, kKeywordHashSize> table{};
   for (std::size_t index = 0; index < kKeywords.size(); ++index) {
-    const std::size_t bucket = KeywordHash(kKeywords[index].text);
-    table.next[index] = table.heads[bucket];
-    table.heads[bucket] = static_cast<std::uint8_t>(index + 1U);
+    std::size_t slot = KeywordHash(kKeywords[index].text);
+    while (table[slot].length != 0U) {
+      slot = (slot + 1U) & (kKeywordHashSize - 1U);
+    }
+    table[slot] = KeywordHashSlot{
+        .length = static_cast<std::uint8_t>(kKeywords[index].text.size()),
+        .index = static_cast<std::uint8_t>(index),
+        .kind = kKeywords[index].kind,
+    };
   }
   return table;
 }
 
+static_assert([]() consteval {
+  for (const auto& kw : kKeywords) {
+    if (kw.text.size() < 2U || kw.text.size() > kMaxKeywordLength) {
+      return false;
+    }
+  }
+  return true;
+}());
+
 inline constexpr auto kKeywordHashTable = BuildKeywordHashTable();
 
-[[nodiscard]] constexpr bool KeywordEquals(std::string_view source,
-                                           std::string_view keyword) noexcept {
+[[nodiscard]] constexpr bool KeywordEqualsSameLength(std::string_view source,
+                                                     std::string_view keyword) noexcept {
   const std::size_t n = source.size();
-  if (n != keyword.size()) {
-    return false;
-  }
   const char* const s = source.data();
   const char* const k = keyword.data();
   for (std::size_t index = 0; index < n; ++index) {
@@ -305,19 +321,22 @@ inline constexpr auto kKeywordHashTable = BuildKeywordHashTable();
   return true;
 }
 
-[[nodiscard]] TokenKind LookupKeyword(std::string_view source) noexcept {
-  if (source.size() < 2U) {
+[[nodiscard]] inline TokenKind LookupKeyword(std::string_view source) noexcept {
+  const std::size_t len = source.size();
+  if (len < 2U || len > kMaxKeywordLength) {
     return TokenKind::Identifier;
   }
-  std::uint8_t entry = kKeywordHashTable.heads[KeywordHash(source)];
-  while (entry != 0U) {
-    const auto index = static_cast<std::size_t>(entry - 1U);
-    if (KeywordEquals(source, kKeywords[index].text)) {
-      return kKeywords[index].kind;
+  std::size_t slot = KeywordHash(source);
+  while (true) {
+    const KeywordHashSlot entry = kKeywordHashTable[slot];
+    if (entry.length == 0U) [[likely]] {
+      return TokenKind::Identifier;
     }
-    entry = kKeywordHashTable.next[index];
+    if (entry.length == len && KeywordEqualsSameLength(source, kKeywords[entry.index].text)) {
+      return entry.kind;
+    }
+    slot = (slot + 1U) & (kKeywordHashSize - 1U);
   }
-  return TokenKind::Identifier;
 }
 
 [[nodiscard]] Token MakeToken(TokenKind kind, std::size_t begin, std::size_t end) noexcept {
@@ -541,6 +560,20 @@ static_assert(static_cast<std::size_t>(TokenKind::Without) <
     }
     return emit(TokenKind::Identifier, end);
   }
+  if (cls == CharacterClass::Digit) {
+    std::size_t end = start + 1U;
+    while (end < size &&
+           IsSqliteDigit(static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
+      ++end;
+    }
+    const std::uint8_t next = byte_at(end);
+    if (next != static_cast<std::uint8_t>('.') && next != static_cast<std::uint8_t>('e') &&
+        next != static_cast<std::uint8_t>('E') && next != static_cast<std::uint8_t>('x') &&
+        next != static_cast<std::uint8_t>('X') && !IsSqliteIdentifierByte(next)) [[likely]] {
+      return emit(TokenKind::Integer, end);
+    }
+    return Token{.kind = TokenKind::Illegal, .span = SourceSpan{}};
+  }
   if (cls == CharacterClass::Comma) {
     return emit(TokenKind::Comma, start + 1U);
   }
@@ -591,29 +624,6 @@ static_assert(static_cast<std::size_t>(TokenKind::Without) <
       return emit(TokenKind::LeftShift, start + 2U);
     }
     return emit(TokenKind::LessThan, start + 1U);
-  }
-  if (cls == CharacterClass::Digit) {
-    if (first == static_cast<std::uint8_t>('0')) {
-      const std::uint8_t n1 = byte_at(start + 1U);
-      if (!IsSqliteDigit(n1) && n1 != static_cast<std::uint8_t>('.') &&
-          n1 != static_cast<std::uint8_t>('e') && n1 != static_cast<std::uint8_t>('E') &&
-          n1 != static_cast<std::uint8_t>('x') && n1 != static_cast<std::uint8_t>('X') &&
-          n1 != static_cast<std::uint8_t>('_') && !IsSqliteIdentifierByte(n1)) [[likely]] {
-        return emit(TokenKind::Integer, start + 1U);
-      }
-    } else {
-      std::size_t end = start + 1U;
-      while (end < size &&
-             IsSqliteDigit(static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
-        ++end;
-      }
-      const std::uint8_t next_b = byte_at(end);
-      if (next_b != static_cast<std::uint8_t>('.') && next_b != static_cast<std::uint8_t>('e') &&
-          next_b != static_cast<std::uint8_t>('E') && next_b != static_cast<std::uint8_t>('_') &&
-          !IsSqliteIdentifierByte(next_b)) [[likely]] {
-        return emit(TokenKind::Integer, end);
-      }
-    }
   }
   return Token{.kind = TokenKind::Illegal, .span = SourceSpan{}};
 }

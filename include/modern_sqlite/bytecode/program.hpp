@@ -1876,10 +1876,8 @@ class BytecodeProgram final {
   BytecodeProgram(ConstructTag, ProgramInput input, ProgramVerificationMetrics metrics,
                   std::vector<std::optional<CursorId>> relation_borrowers,
                   std::vector<std::optional<std::uint32_t>> coroutine_ownership) noexcept
-      : input_(std::move(input)),
-        metrics_(metrics),
-        relation_borrowers_(std::move(relation_borrowers)),
-        coroutine_ownership_(std::move(coroutine_ownership)) {}
+      : BytecodeProgram(std::move(input), metrics, std::move(relation_borrowers),
+                        std::move(coroutine_ownership)) {}
 
  private:
   BytecodeProgram(ProgramInput input, ProgramVerificationMetrics metrics,
@@ -1977,7 +1975,23 @@ class ProgramBuilder final {
 
   [[nodiscard]] ProgramResult<Label> CreateLabel();
   [[nodiscard]] ProgramResult<void> BindLabel(Label label);
-
+  [[nodiscard]] std::optional<Label> TryCreateLabelFast() noexcept {
+    if (owner_ == 0U || label_addresses_on_heap_ || label_address_count_ >= kInlineLabelAddresses ||
+        label_address_count_ >= limits_.maximum_labels) [[unlikely]] {
+      return std::nullopt;
+    }
+    inline_label_addresses_[label_address_count_] = kUnboundLabel;
+    return Label(owner_, static_cast<std::uint32_t>(label_address_count_++));
+  }
+  [[nodiscard]] bool TryBindLabelFast(Label label) noexcept {
+    if (owner_ == 0U || label_addresses_on_heap_ || label.owner_ != owner_ ||
+        label.index_ >= label_address_count_ ||
+        inline_label_addresses_[label.index_] != kUnboundLabel) [[unlikely]] {
+      return false;
+    }
+    inline_label_addresses_[label.index_] = input_.instructions.size();
+    return true;
+  }
   [[nodiscard]] ProgramResult<InstructionAddress> Append(Instruction instruction);
   template <typename Op>
     requires(!std::is_same_v<std::decay_t<Op>, Instruction> &&
@@ -2157,19 +2171,20 @@ class ProgramBuilder final {
 
   static constexpr std::size_t kInlineLabelPatches = 32U;
   static constexpr std::size_t kInlineLabelAddresses = 32U;
+  static constexpr std::size_t kUnboundLabel = std::numeric_limits<std::size_t>::max();
 
   std::uint64_t owner_;
   ProgramLimits limits_;
   std::size_t owned_bytes_ = 0;
   bool reserved_instruction_capacity_ = false;
   ProgramInput input_;
-  std::array<LabelPatch, kInlineLabelPatches>
-      inline_label_patches_;  // NOLINT(cppcoreguidelines-pro-type-member-init)
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  std::array<LabelPatch, kInlineLabelPatches> inline_label_patches_;
   std::vector<LabelPatch> label_patches_;
   std::size_t label_patch_count_ = 0U;
   bool label_patches_on_heap_ = false;
-  std::array<std::size_t, kInlineLabelAddresses>
-      inline_label_addresses_;  // NOLINT(cppcoreguidelines-pro-type-member-init)
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  std::array<std::size_t, kInlineLabelAddresses> inline_label_addresses_;
   std::vector<std::size_t> label_addresses_;
   std::size_t label_address_count_ = 0U;
   bool label_addresses_on_heap_ = false;

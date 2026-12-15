@@ -149,6 +149,8 @@ class IndexBtreeCursor final {
                               IndexComparisonInfo comparison_info);
   [[nodiscard]] Status Reopen(BtreeDatabase& database, PageNumber root_page);
   [[nodiscard]] bool TryReopenFast(BtreeDatabase& database, PageNumber root_page) noexcept;
+  [[nodiscard]] bool TryReopenFast(BtreeDatabase& database, PageNumber root_page,
+                                   IndexComparisonInfo& comparison_info) noexcept;
   [[nodiscard]] bool HasMoved() const noexcept;
   // Includes a nearby entry awaiting directional movement after deletion.
   [[nodiscard]] bool HasPosition() const noexcept;

@@ -159,9 +159,36 @@ class VmExecutionContext final {
 };
 
 class Vm final {
+ private:
+  struct Impl;
+
  public:
+  // Opaque reusable VM allocation detached from any BytecodeProgram or database snapshot.
+  class RecycledStorage final {
+   public:
+    RecycledStorage() noexcept;
+    RecycledStorage(const RecycledStorage&) = delete;
+    RecycledStorage& operator=(const RecycledStorage&) = delete;
+    RecycledStorage(RecycledStorage&&) noexcept;
+    RecycledStorage& operator=(RecycledStorage&&) noexcept;
+    ~RecycledStorage();
+
+    [[nodiscard]] bool empty() const noexcept { return impl_ == nullptr; }
+    void Reset() noexcept;
+
+   private:
+    friend class Vm;
+
+    explicit RecycledStorage(std::unique_ptr<Impl> impl) noexcept;
+
+    std::unique_ptr<Impl> impl_{};
+  };
+
   [[nodiscard]] static Result<Vm> Create(const BytecodeProgram& program, VmEnvironment environment,
                                          VmLimits limits = {});
+  [[nodiscard]] static Result<Vm> CreateReusing(RecycledStorage& storage,
+                                                const BytecodeProgram& program,
+                                                VmEnvironment environment, VmLimits limits = {});
   static Result<Vm> Create(BytecodeProgram&& program, VmEnvironment environment,
                            VmLimits limits = {}) = delete;
   static Result<Vm> Create(const BytecodeProgram&& program, VmEnvironment environment,
@@ -172,6 +199,9 @@ class Vm final {
   Vm(Vm&&) noexcept;
   Vm& operator=(Vm&&) noexcept;
   ~Vm();
+
+  // Detaches the VM from its current program and transfers its reusable storage.
+  [[nodiscard]] RecycledStorage ReleaseStorageForReuse() && noexcept;
 
   [[nodiscard]] Status Bind(ParameterId parameter, const SqlValue& value);
   [[nodiscard]] Status BindInt64(ParameterId parameter, std::int64_t value);
@@ -203,8 +233,6 @@ class Vm final {
   [[nodiscard]] VmFailureAction failure_action() const noexcept;
 
  private:
-  struct Impl;
-
   explicit Vm(std::unique_ptr<Impl> impl) noexcept;
 
   std::unique_ptr<Impl> impl_;

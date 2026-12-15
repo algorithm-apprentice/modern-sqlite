@@ -58,6 +58,7 @@ class CursorCore final : public CursorState {
              RecordCodecOptions options = {}) noexcept
       : CursorState(database, empty_database ? PageNumber{} : root_page, CursorAccess::Read),
         pager_(&database.pager()),
+        pager_id_(database.pager().id()),
         table_(table),
         data_version_(data_version),
         geometry_(geometry),
@@ -147,6 +148,7 @@ class CursorCore final : public CursorState {
   [[nodiscard]] Result<bool> First();
   [[nodiscard]] Result<bool> Last();
   [[nodiscard]] bool has_index_info() const noexcept { return index_info_.has_value(); }
+  void SetIndexInfo(IndexComparisonInfo info) noexcept { index_info_.emplace(std::move(info)); }
   void Close() noexcept;
   void CloseForReuse() noexcept;
   [[nodiscard]] Status ReopenRootCommon(BtreeDatabase& database, PageNumber root_page, bool table,
@@ -430,6 +432,7 @@ class CursorCore final : public CursorState {
   [[nodiscard]] Result<bool> PreviousImpl();
 
   Pager* pager_;
+  std::uint64_t pager_id_;
   bool table_;
   std::uint64_t data_version_;
   std::optional<BtreePageGeometry> geometry_;
