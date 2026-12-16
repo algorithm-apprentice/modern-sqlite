@@ -208,18 +208,20 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
   };
   // Fast zero-overflow-branch path for typical small/medium queries with default or large limits.
   if (max_bytes >= (std::size_t{1} << 20U) && empty_bounded(input.write_cursors, 64U) &&
-      empty_bounded(input.sorters, 64U) && empty_bounded(input.hash_joins, 64U) &&
-      empty_bounded(input.relations, 64U) && empty_bounded(input.record_comparisons, 64U) &&
+      empty_bounded(input.hash_joins, 64U) && empty_bounded(input.record_comparisons, 64U) &&
       empty_bounded(input.windows, 64U) && empty_bounded(input.conflict_deletes, 64U) &&
       empty_bounded(input.subroutines, 64U) && empty_bounded(input.coroutines, 64U) &&
       input.instructions.capacity() <= 4096U && input.constants.capacity() <= 4096U &&
       input.symbols.capacity() <= 4096U && input.cursors.capacity() <= 256U &&
-      input.top_ns.capacity() <= 64U && input.hash_groups.capacity() <= 64U &&
+      input.sorters.capacity() <= 64U && input.top_ns.capacity() <= 64U &&
+      input.relations.capacity() <= 64U && input.hash_groups.capacity() <= 64U &&
       input.result_columns.capacity() <= 256U && input.aggregates.capacity() <= 256U) [[likely]] {
     std::size_t lb = (input.constants.size() * sizeof(SqlValue)) +
                      (input.symbols.size() * sizeof(std::string)) +
                      (input.cursors.size() * sizeof(ReadCursorDescriptor)) +
+                     (input.sorters.size() * sizeof(OrderingRecordDescriptor)) +
                      (input.top_ns.size() * sizeof(OrderingRecordDescriptor)) +
+                     (input.relations.size() * sizeof(OrderingRecordDescriptor)) +
                      (input.hash_groups.size() * sizeof(HashGroupDescriptor)) +
                      (input.result_columns.size() * sizeof(ResultColumnMetadata)) +
                      (input.instructions.size() * sizeof(Instruction)) +
@@ -284,6 +286,16 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
       }
     }
     if (simple_ok) {
+      for (const auto& sorter : input.sorters) {
+        if (sorter.key_columns.capacity() > 1024U) {
+          simple_ok = false;
+          break;
+        }
+        lb += sorter.key_columns.size() * sizeof(OrderingColumnMetadata);
+        rb += sorter.key_columns.capacity() * sizeof(OrderingColumnMetadata);
+      }
+    }
+    if (simple_ok) {
       for (const auto& top_n : input.top_ns) {
         if (top_n.key_columns.capacity() > 1024U) {
           simple_ok = false;
@@ -291,6 +303,16 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
         }
         lb += top_n.key_columns.size() * sizeof(OrderingColumnMetadata);
         rb += top_n.key_columns.capacity() * sizeof(OrderingColumnMetadata);
+      }
+    }
+    if (simple_ok) {
+      for (const auto& rel : input.relations) {
+        if (rel.key_columns.capacity() > 1024U) {
+          simple_ok = false;
+          break;
+        }
+        lb += rel.key_columns.size() * sizeof(OrderingColumnMetadata);
+        rb += rel.key_columns.capacity() * sizeof(OrderingColumnMetadata);
       }
     }
     if (simple_ok) {

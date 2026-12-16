@@ -3,15 +3,23 @@
 namespace modern_sqlite::binder_detail {
 
 const ActiveCteEntry& StatementBinder::CteEntry(CteRef ref) const noexcept {
-  assert(ref.scope_id < cte_scopes_.size());
-  assert(ref.entry_index < cte_scopes_[ref.scope_id].entries.size());
-  return cte_scopes_[ref.scope_id].entries[ref.entry_index];
+  assert(cte_.has_value());
+  if (!cte_.has_value()) {
+    std::unreachable();
+  }
+  const auto& scopes = cte_->scopes;
+  assert(ref.scope_id < scopes.size());
+  assert(ref.entry_index < scopes[ref.scope_id].entries.size());
+  return scopes[ref.scope_id].entries[ref.entry_index];
 }
 
 std::optional<CteRef> StatementBinder::LookupCte(std::string_view name) const noexcept {
+  if (!cte_.has_value()) {
+    return std::nullopt;
+  }
   std::optional<std::size_t> scope = active_cte_scope_;
   while (scope.has_value()) {
-    const ActiveCteScope& current = cte_scopes_[*scope];
+    const ActiveCteScope& current = cte_->scopes[*scope];
     for (std::size_t index = 0; index < current.entries.size(); ++index) {
       if (NamesEqual(current.entries[index].name, name)) {
         return CteRef{.scope_id = *scope, .entry_index = index};
@@ -23,7 +31,7 @@ std::optional<CteRef> StatementBinder::LookupCte(std::string_view name) const no
 }
 
 bool StatementBinder::IsExpandingCte(SelectQueryId query) const noexcept {
-  return std::ranges::find(expanding_ctes_, query) != expanding_ctes_.end();
+  return cte_.has_value() && std::ranges::find(cte_->expanding, query) != cte_->expanding.end();
 }
 
 BindExpected<StatementBinder::RecursiveCteAnalysis> StatementBinder::AnalyzeRecursiveCteArms(
@@ -74,7 +82,8 @@ BindExpected<StatementBinder::RecursiveCteAnalysis> StatementBinder::AnalyzeRecu
 }
 
 BindExpected<std::size_t> StatementBinder::PushCteScope(const WithClause& with) {
-  const std::size_t scope_id = cte_scopes_.size();
+  auto& scopes = EnsureCte().scopes;
+  const std::size_t scope_id = scopes.size();
   ActiveCteScope scope{.parent = active_cte_scope_};
   scope.entries.reserve(with.expressions.size());
   for (const CommonTableExpression& cte : with.expressions) {
@@ -114,7 +123,7 @@ BindExpected<std::size_t> StatementBinder::PushCteScope(const WithClause& with) 
         .cte_group_id = next_cte_group_id_++,
     });
   }
-  cte_scopes_.push_back(std::move(scope));
+  scopes.push_back(std::move(scope));
   active_cte_scope_ = scope_id;
   return scope_id;
 }
@@ -304,7 +313,7 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
       if (frame.cte.has_value()) {
         const ActiveCteEntry& entry = CteEntry(*frame.cte);
         active_cte_scope_ = entry.scope_id;
-        expanding_ctes_.push_back(entry.query);
+        EnsureCte().expanding.push_back(entry.query);
         state.pushed_expanding = true;
         recursive_arm_count = entry.recursive_arm_count;
         state.recursive_arms_remaining = recursive_arm_count;
@@ -318,7 +327,7 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
         frame.prepared->with_cte_parent = prev_parent;
         frame.prepared->with_cte_scope = *pushed;
       }
-      prep_cte_stack_.push_back(state);
+      EnsureCte().prep_stack.push_back(state);
       frame.has_cte_state = true;
     }
     frame.prepared->compounds.resize(frame.syntax->compounds.size());
@@ -331,8 +340,9 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
     }
     frame.entered = true;
   }
-  const bool recursive_pending = frame.has_cte_state && !prep_cte_stack_.empty() &&
-                                 prep_cte_stack_.back().recursive_arms_remaining > 0U;
+  const bool recursive_pending = frame.has_cte_state && cte_.has_value() &&
+                                 !cte_->prep_stack.empty() &&
+                                 cte_->prep_stack.back().recursive_arms_remaining > 0U;
   if (frame.next_core != 0U) {
     const std::size_t index = --frame.next_core;
     const bool rightmost = !recursive_pending && index == frame.syntax->compounds.size();
@@ -344,7 +354,7 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
     }};
   }
   if (recursive_pending) {
-    PreparedQueryCteState& cte_state = prep_cte_stack_.back();
+    PreparedQueryCteState& cte_state = cte_->prep_stack.back();
     if (!cte_state.recursive_table_pushed) {
       if (pending_error.has_value()) {
         return std::unexpected(std::move(*pending_error));
@@ -371,8 +381,8 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
       } else {
         working_columns = std::move(*base_columns);
       }
-      active_recursive_table_ = recursive_tables_.size();
-      recursive_tables_.push_back(RecursiveWorkingTableState{
+      active_recursive_table_ = cte_->recursive_tables.size();
+      cte_->recursive_tables.push_back(RecursiveWorkingTableState{
           .cte = cte_ref,
           .column_names = std::move(working_columns),
           .direct_from_allowed = false,
@@ -403,12 +413,12 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
       return std::optional<SourcePreparationFrame>{SourceExpressionPreparation{.syntax = *child}};
     }
   }
-  if (frame.has_cte_state) {
-    const PreparedQueryCteState state = prep_cte_stack_.back();
-    prep_cte_stack_.pop_back();
+  if (frame.has_cte_state && cte_.has_value()) {
+    const PreparedQueryCteState state = cte_->prep_stack.back();
+    cte_->prep_stack.pop_back();
     active_recursive_table_ = state.previous_recursive_table;
     if (state.pushed_expanding) {
-      expanding_ctes_.pop_back();
+      cte_->expanding.pop_back();
     }
     active_cte_scope_ = state.previous_cte_scope;
     frame.has_cte_state = false;
@@ -506,9 +516,14 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
   const auto& values = std::get<ValuesCore>(*frame.syntax);
   if (!frame.entered) {
     if (values.rows.size() > 1U) {
+      if (!cold_.has_value() || cold_->values_constructions.empty()) {
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, values.span,
+                                           "VALUES source preparation schedule is missing"));
+      }
+      const auto& constructions = cold_->values_constructions;
       const auto found =
-          std::ranges::find(values_constructions_, &values, &NativeValuesConstruction::syntax);
-      if (found == values_constructions_.end() || found->chunks.empty()) {
+          std::ranges::find(constructions, &values, &NativeValuesConstruction::syntax);
+      if (found == constructions.end() || found->chunks.empty()) {
         return std::unexpected(BinderError(BindErrorCode::InternalInvariant, values.span,
                                            "VALUES source preparation schedule is missing"));
       }
@@ -599,11 +614,13 @@ BindExpected<void> StatementBinder::PrepareSources(SourcePreparationFrame curren
     std::optional<std::size_t> saved_recursive;
     ~RestorePreparationCteState() {
       binder.active_cte_scope_ = saved_scope;
-      while (binder.expanding_ctes_.size() > saved_expanding) {
-        binder.expanding_ctes_.pop_back();
-      }
-      while (binder.prep_cte_stack_.size() > saved_prep_stack) {
-        binder.prep_cte_stack_.pop_back();
+      if (binder.cte_.has_value()) {
+        while (binder.cte_->expanding.size() > saved_expanding) {
+          binder.cte_->expanding.pop_back();
+        }
+        while (binder.cte_->prep_stack.size() > saved_prep_stack) {
+          binder.cte_->prep_stack.pop_back();
+        }
       }
       binder.active_recursive_table_ = saved_recursive;
     }
@@ -611,8 +628,8 @@ BindExpected<void> StatementBinder::PrepareSources(SourcePreparationFrame curren
   const RestorePreparationCteState restore{
       .binder = *this,
       .saved_scope = active_cte_scope_,
-      .saved_expanding = expanding_ctes_.size(),
-      .saved_prep_stack = prep_cte_stack_.size(),
+      .saved_expanding = cte_.has_value() ? cte_->expanding.size() : 0U,
+      .saved_prep_stack = cte_.has_value() ? cte_->prep_stack.size() : 0U,
       .saved_recursive = active_recursive_table_,
   };
   compiler_detail::ContinuationStack<SourcePreparationFrame, 8U> pending;
@@ -739,7 +756,7 @@ BindExpected<BoundQueryId> StatementBinder::BindNonRecursiveCteQuery(CteRef cte_
     return std::unexpected(
         BinderError(BindErrorCode::InternalInvariant, span, "CTE syntax query index is invalid"));
   }
-  if (expanding_ctes_.size() >= kMaximumCteExpansionDepth ||
+  if (EnsureCte().expanding.size() >= kMaximumCteExpansionDepth ||
       impl_->nested_queries.size() >= kMaximumExpandedCteQueries) {
     return std::unexpected(BinderError(BindErrorCode::ExpressionDepthExceeded, span,
                                        "CTE expansion depth limit exceeded"));
@@ -770,7 +787,9 @@ BindExpected<BoundQueryId> StatementBinder::BindNonRecursiveCteQuery(CteRef cte_
       std::size_t binding_base;
       std::size_t binding_size;
       ~RestoreCteBindingScope() {
-        binder.expanding_ctes_.pop_back();
+        if (binder.cte_.has_value()) {
+          binder.cte_->expanding.pop_back();
+        }
         while (binder.query_bindings_.size() > binding_size) {
           binder.query_bindings_.pop_back();
         }
@@ -781,7 +800,7 @@ BindExpected<BoundQueryId> StatementBinder::BindNonRecursiveCteQuery(CteRef cte_
         binder.RestoreQueryScope(std::move(saved));
       }
     };
-    expanding_ctes_.push_back(cte.query);
+    EnsureCte().expanding.push_back(cte.query);
     const RestoreCteBindingScope restore{
         .binder = *this,
         .saved = saved,
@@ -941,7 +960,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
                                          "recursive CTE arms must be SELECT cores"));
     }
   }
-  if (expanding_ctes_.size() >= kMaximumCteExpansionDepth ||
+  if (EnsureCte().expanding.size() >= kMaximumCteExpansionDepth ||
       rec_arm_count > kMaximumExpandedCteQueries - 2U ||
       impl_->nested_queries.size() > kMaximumExpandedCteQueries - 2U - rec_arm_count) {
     return std::unexpected(BinderError(BindErrorCode::ExpressionDepthExceeded, span,
@@ -1003,11 +1022,13 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
       std::size_t binding_base;
       std::size_t binding_size;
       ~RestoreRecursiveScope() {
-        binder.expanding_ctes_.pop_back();
+        if (binder.cte_.has_value()) {
+          binder.cte_->expanding.pop_back();
+        }
         binder.values_type_info_scope_ = values_type_info;
-        if (!retain_values_work) {
-          while (binder.values_type_info_work_.size() > values_work_begin) {
-            binder.values_type_info_work_.pop_back();
+        if (!retain_values_work && binder.cold_.has_value()) {
+          while (binder.cold_->values_type_info_work.size() > values_work_begin) {
+            binder.cold_->values_type_info_work.pop_back();
           }
         }
         while (binder.query_bindings_.size() > binding_size) {
@@ -1020,7 +1041,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
         binder.RestoreQueryScope(std::move(saved));
       }
     };
-    expanding_ctes_.push_back(cte.query);
+    EnsureCte().expanding.push_back(cte.query);
     RestoreRecursiveScope restore{
         .binder = *this,
         .saved = saved,
@@ -1028,7 +1049,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
         .cte_scope = std::exchange(active_cte_scope_, cte.scope_id),
         .recursive_table = std::exchange(active_recursive_table_, std::nullopt),
         .values_type_info = saved_values_type_info,
-        .values_work_begin = values_type_info_work_.size(),
+        .values_work_begin = ValuesTypeInfoWorkSize(),
         .binding_base = saved_binding_base,
         .binding_size = new_binding_base,
     };
@@ -1105,7 +1126,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
     if (auto finalized = FinalizeQueryCaptures(); !finalized.has_value()) {
       return finalized;
     }
-    if (!values_constructions_.empty()) {
+    if (HasValuesConstructions()) {
       FinishValuesTypeInfoCore();
     }
 
@@ -1170,8 +1191,9 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
         active_syntax_query_flag_ = false;
         active_syntax_function_flag_ = false;
         active_on_origin_.reset();
-        active_recursive_table_ = recursive_tables_.size();
-        recursive_tables_.push_back(working_state);
+        auto& rec_tables = EnsureCte().recursive_tables;
+        active_recursive_table_ = rec_tables.size();
+        rec_tables.push_back(working_state);
 
         const std::size_t step_begin = impl_->query_cores.size();
         ActiveQuery().core_begin = step_begin;
@@ -1187,7 +1209,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
           return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, arm_core.span,
                                              "recursive aggregate queries not supported"));
         }
-        if (!active_windows_.empty()) {
+        if (HasActiveWindows()) {
           return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, arm_core.span,
                                              "cannot use window functions in recursive queries"));
         }
@@ -1222,7 +1244,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
         if (auto finalized = FinalizeQueryCaptures(); !finalized.has_value()) {
           return std::unexpected(std::move(finalized.error()));
         }
-        if (!values_constructions_.empty()) {
+        if (HasValuesConstructions()) {
           FinishValuesTypeInfoCore();
         }
         step_begins.push_back(step_begin);
@@ -1233,7 +1255,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
     active_query_ = rec_id;
     const BindingArenaCheckpoint step_checkpoint = SaveBindingArena();
     const ValuesTypeInfoScope step_saved_type_info = values_type_info_scope_;
-    const std::size_t step_values_work_begin = values_type_info_work_.size();
+    const std::size_t step_values_work_begin = ValuesTypeInfoWorkSize();
     auto step_begins = bind_steps_pass(working);
     if (!step_begins.has_value()) {
       return std::unexpected(std::move(step_begins.error()));
@@ -1250,7 +1272,9 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
         active_query_ = rec_id;
         RestoreBindingArena(step_checkpoint);
         values_type_info_scope_ = step_saved_type_info;
-        values_type_info_work_.resize(step_values_work_begin);
+        if (cold_.has_value()) {
+          cold_->values_type_info_work.resize(step_values_work_begin);
+        }
         for (const BoundQueryId sid : step_ids) {
           Query(sid) = BoundQuery{
               .id = sid,
@@ -1348,7 +1372,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
     if (auto finalized = FinalizeQueryCaptures(); !finalized.has_value()) {
       return finalized;
     }
-    if (!values_constructions_.empty()) {
+    if (HasValuesConstructions()) {
       FinishValuesTypeInfoCore();
       AppendValuesTypeInfoRange(
           saved_values_type_info.clauses[static_cast<std::size_t>(saved_values_type_info.clause)],

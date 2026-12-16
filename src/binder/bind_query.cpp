@@ -448,13 +448,13 @@ BindExpected<void> StatementBinder::RecordValuesTypeInfoSource(std::size_t const
   if (!record_values_type_info_) {
     return {};
   }
-  if (values_type_info_work_.size() == values_type_info_work_.max_size()) {
+  auto& work = EnsureCold().values_type_info_work;
+  if (work.size() == work.max_size()) {
     return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "VALUES source type work count overflow"));
   }
-  const std::size_t index = values_type_info_work_.size();
-  values_type_info_work_.push_back(
-      ValuesTypeInfoWork{.construction = construction, .chunk = chunk});
+  const std::size_t index = work.size();
+  work.push_back(ValuesTypeInfoWork{.construction = construction, .chunk = chunk});
   AppendValuesTypeInfoRange(ActiveValuesTypeInfoRange(),
                             ValuesTypeInfoRange{.first = index, .last = index});
   return {};
@@ -463,13 +463,15 @@ BindExpected<void> StatementBinder::RecordValuesTypeInfoSource(std::size_t const
 ValuesTypeInfoRange StatementBinder::ValuesTypeInfoSince(std::size_t previous_tail) const noexcept {
   const ValuesTypeInfoRange& range =
       values_type_info_scope_.clauses[static_cast<std::size_t>(ValuesTypeInfoClause::Result)];
-  if (range.last == previous_tail) {
+  if (range.last == previous_tail || !cold_.has_value()) {
     return {};
   }
-  assert(previous_tail == kNoValuesTypeInfoWork || previous_tail < values_type_info_work_.size());
+  assert(previous_tail == kNoValuesTypeInfoWork ||
+         previous_tail < cold_->values_type_info_work.size());
   return ValuesTypeInfoRange{
-      .first = previous_tail == kNoValuesTypeInfoWork ? range.first
-                                                      : values_type_info_work_[previous_tail].next,
+      .first = previous_tail == kNoValuesTypeInfoWork
+                   ? range.first
+                   : cold_->values_type_info_work[previous_tail].next,
       .last = range.last,
   };
 }
@@ -479,7 +481,11 @@ BindExpected<void> StatementBinder::ReplayValuesTypeInfo(ValuesTypeInfoRange sou
   if (!record_values_type_info_ || source.first == kNoValuesTypeInfoWork) {
     return {};
   }
-  const std::size_t original_size = values_type_info_work_.size();
+  if (!cold_.has_value()) {
+    return std::unexpected(
+        BinderError(BindErrorCode::InternalInvariant, span, "result source type range is invalid"));
+  }
+  const std::size_t original_size = cold_->values_type_info_work.size();
   std::size_t index = source.first;
   if (source.last >= original_size) {
     return std::unexpected(
@@ -489,7 +495,7 @@ BindExpected<void> StatementBinder::ReplayValuesTypeInfo(ValuesTypeInfoRange sou
     if (index >= original_size) {
       break;
     }
-    const ValuesTypeInfoWork work = values_type_info_work_[index];
+    const ValuesTypeInfoWork work = EnsureCold().values_type_info_work[index];
     if (auto recorded = RecordValuesTypeInfoSource(work.construction, work.chunk, span);
         !recorded.has_value()) {
       return recorded;
@@ -509,16 +515,17 @@ BindExpected<void> StatementBinder::RequireValuesSourceTypes(ValuesTypeInfoRange
   std::size_t visited = 0;
   std::size_t last = kNoValuesTypeInfoWork;
   while (index != kNoValuesTypeInfoWork) {
-    if (index >= values_type_info_work_.size() || visited++ >= values_type_info_work_.size()) {
+    if (!cold_.has_value() || index >= cold_->values_type_info_work.size() ||
+        visited++ >= cold_->values_type_info_work.size()) {
       return std::unexpected(
           BinderError(BindErrorCode::InternalInvariant, {}, "VALUES source type work is invalid"));
     }
-    const ValuesTypeInfoWork& work = values_type_info_work_[index];
-    if (work.construction >= values_constructions_.size()) {
+    const ValuesTypeInfoWork& work = cold_->values_type_info_work[index];
+    if (work.construction >= cold_->values_constructions.size()) {
       return std::unexpected(
           BinderError(BindErrorCode::InternalInvariant, {}, "VALUES source type owner is invalid"));
     }
-    const NativeValuesConstruction& construction = values_constructions_[work.construction];
+    const NativeValuesConstruction& construction = cold_->values_constructions[work.construction];
     if (construction.syntax == nullptr || work.chunk >= construction.chunks.size()) {
       return std::unexpected(
           BinderError(BindErrorCode::InternalInvariant, {}, "VALUES source type chunk is invalid"));
@@ -599,7 +606,7 @@ BindExpected<void> StatementBinder::BindQueryWithSourceTypeInfo(
                               : (select.limit.has_value() && !validating_expression_values_
                                      ? &StatementBinder::BindQuery<true>
                                      : &StatementBinder::BindQuery<false>);
-  if (values_constructions_.empty()) {
+  if (!HasValuesConstructions()) {
     return (this->*bind_query)(select, prepared);
   }
   ValuesTypeInfoScope saved = std::exchange(values_type_info_scope_, {});
@@ -610,9 +617,9 @@ BindExpected<void> StatementBinder::BindQueryWithSourceTypeInfo(
     bool retain_work = false;
     ~RestoreValuesTypeInfo() {
       binder.values_type_info_scope_ = saved;
-      if (!retain_work) {
-        while (binder.values_type_info_work_.size() > work_begin) {
-          binder.values_type_info_work_.pop_back();
+      if (!retain_work && binder.cold_.has_value()) {
+        while (binder.cold_->values_type_info_work.size() > work_begin) {
+          binder.cold_->values_type_info_work.pop_back();
         }
       }
     }
@@ -620,7 +627,7 @@ BindExpected<void> StatementBinder::BindQueryWithSourceTypeInfo(
   RestoreValuesTypeInfo restore{
       .binder = *this,
       .saved = saved,
-      .work_begin = values_type_info_work_.size(),
+      .work_begin = ValuesTypeInfoWorkSize(),
   };
   if (auto bound = (this->*bind_query)(select, prepared); !bound.has_value()) {
     return bound;
@@ -826,7 +833,7 @@ BindingArenaCheckpoint StatementBinder::SaveBindingArena() const noexcept {
   return BindingArenaCheckpoint{
       .expressions = impl_->expressions.size(),
       .pending_aggregates = pending_aggregates_.size(),
-      .deferred_aggregates = deferred_aggregate_replays_.size(),
+      .deferred_aggregates = cold_.has_value() ? cold_->deferred_aggregate_replays.size() : 0U,
       .collations = impl_->collations.size(),
       .functions = impl_->functions.size(),
       .aggregate_functions = impl_->aggregate_functions.size(),
@@ -838,7 +845,7 @@ BindingArenaCheckpoint StatementBinder::SaveBindingArena() const noexcept {
       .core_registered_collations = impl_->core_registered_collations,
       .next_source = *next_source_id_,
       .captures = ActiveQuery().captures.size(),
-      .active_windows = active_windows_.size(),
+      .active_windows = cold_.has_value() ? cold_->active_windows.size() : 0U,
   };
 }
 
@@ -850,11 +857,14 @@ void StatementBinder::RestoreBindingArena(const BindingArenaCheckpoint& checkpoi
   while (pending_aggregates_.size() > checkpoint.pending_aggregates) {
     pending_aggregates_.pop_back();
   }
-  if (active_windows_.size() > checkpoint.active_windows) {
-    active_windows_.resize(checkpoint.active_windows);
-  }
-  if (!preserve_deferred_aggregates) {
-    deferred_aggregate_replays_.resize(checkpoint.deferred_aggregates);
+  if (cold_.has_value()) {
+    if (cold_->active_windows.size() > checkpoint.active_windows) {
+      cold_->active_windows.resize(checkpoint.active_windows);
+    }
+    if (!preserve_deferred_aggregates &&
+        cold_->deferred_aggregate_replays.size() > checkpoint.deferred_aggregates) {
+      cold_->deferred_aggregate_replays.resize(checkpoint.deferred_aggregates);
+    }
   }
   impl_->collations.resize(checkpoint.collations);
   if (binary_collation_id_.has_value() && binary_collation_id_->value() >= checkpoint.collations) {
@@ -898,41 +908,43 @@ BindExpected<void> StatementBinder::BindQueryOrdering(const SelectStatement& sel
   const bool source_free_singleton =
       !compound && source_scope_.table_sources.empty() && !active_core_is_aggregate_;
   if (ActiveQuery().destination != BoundQueryDestination::Exists && source_free_singleton) {
-    discarded_order_bindings_.push_back(DiscardedOrderBinding{
+    auto& discarded = EnsureCold().discarded_order_bindings;
+    discarded.push_back(DiscardedOrderBinding{
         .query = active_query_,
         .rolls_back = false,
     });
     auto bound = BindOrderBy(select);
-    discarded_order_bindings_.pop_back();
+    discarded.pop_back();
     return bound;
   }
   if (ActiveQuery().destination != BoundQueryDestination::Exists) {
     return compound ? BindCompoundOrderBy(select) : BindOrderBy(select);
   }
+  auto& cold = EnsureCold();
   const bool owns_deferred_replay =
-      std::ranges::none_of(discarded_order_bindings_, &DiscardedOrderBinding::rolls_back);
-  const std::size_t replay_begin = deferred_aggregate_replays_.size();
+      std::ranges::none_of(cold.discarded_order_bindings, &DiscardedOrderBinding::rolls_back);
+  const std::size_t replay_begin = cold.deferred_aggregate_replays.size();
   const BindingArenaCheckpoint checkpoint = SaveBindingArena();
-  discarded_order_bindings_.push_back(DiscardedOrderBinding{
+  cold.discarded_order_bindings.push_back(DiscardedOrderBinding{
       .query = active_query_,
       .query_prefix = checkpoint.queries,
       .rolls_back = true,
   });
   const AggregateOccurrencePhase phase = active_aggregate_phase_;
-  const std::size_t windows_before = active_windows_.size();
+  const std::size_t windows_before = cold.active_windows.size();
   auto bound = compound ? BindCompoundOrderBy(select) : BindOrderBy(select);
-  if (bound.has_value() && active_windows_.size() > windows_before) {
+  if (bound.has_value() && cold.active_windows.size() > windows_before) {
     active_aggregate_phase_ = phase;
-    discarded_order_bindings_.pop_back();
-    deferred_aggregate_replays_.resize(replay_begin);
+    cold.discarded_order_bindings.pop_back();
+    cold.deferred_aggregate_replays.resize(replay_begin);
     return {};
   }
   ActiveQuery().order_by.clear();
   RestoreBindingArena(checkpoint, true, true);
   active_aggregate_phase_ = phase;
-  discarded_order_bindings_.pop_back();
+  cold.discarded_order_bindings.pop_back();
   if (!bound.has_value()) {
-    deferred_aggregate_replays_.resize(replay_begin);
+    cold.deferred_aggregate_replays.resize(replay_begin);
     return bound;
   }
   if (!owns_deferred_replay) {
@@ -943,8 +955,9 @@ BindExpected<void> StatementBinder::BindQueryOrdering(const SelectStatement& sel
         .mode = record_values_type_info_,
         .previous = std::exchange(record_values_type_info_, false),
     };
-    for (std::size_t index = replay_begin; index < deferred_aggregate_replays_.size(); ++index) {
-      const DeferredAggregateReplay replay = deferred_aggregate_replays_[index];
+    for (std::size_t index = replay_begin; index < cold.deferred_aggregate_replays.size();
+         ++index) {
+      const DeferredAggregateReplay replay = cold.deferred_aggregate_replays[index];
       if (replay.consumer_query != active_query_) {
         return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                            "discarded aggregate consumer is invalid"));
@@ -973,7 +986,7 @@ BindExpected<void> StatementBinder::BindQueryOrdering(const SelectStatement& sel
     }
     return {};
   }();
-  deferred_aggregate_replays_.resize(replay_begin);
+  cold.deferred_aggregate_replays.resize(replay_begin);
   return replayed;
 }
 
@@ -1041,8 +1054,10 @@ QueryBindingScope StatementBinder::SaveQueryScope(BindScope scope) {
       .is_aggregate = active_core_is_aggregate_,
       .group_by = std::move(active_group_by_),
       .having = std::exchange(active_having_, std::nullopt),
-      .named_windows = std::move(active_named_windows_),
-      .windows = std::move(active_windows_),
+      .named_windows = cold_.has_value() ? std::move(cold_->active_named_windows)
+                                         : std::vector<ResolvedNamedWindow>{},
+      .windows = cold_.has_value() ? std::move(cold_->active_windows)
+                                   : std::vector<PendingWindowInvocation>{},
       .has_set_compound = std::exchange(active_query_has_set_compound_, false),
       .discarded_order_saw_aggregate = std::exchange(discarded_order_saw_aggregate_, false),
       .outer = outer_scope_,
@@ -1064,8 +1079,11 @@ void StatementBinder::RestoreQueryScope(QueryBindingScope scope) {
   active_core_is_aggregate_ = scope.is_aggregate;
   active_group_by_ = std::move(scope.group_by);
   active_having_ = scope.having;
-  active_named_windows_ = std::move(scope.named_windows);
-  active_windows_ = std::move(scope.windows);
+  if (!scope.named_windows.empty() || !scope.windows.empty() || cold_.has_value()) {
+    auto& cold = EnsureCold();
+    cold.active_named_windows = std::move(scope.named_windows);
+    cold.active_windows = std::move(scope.windows);
+  }
   active_query_has_set_compound_ = scope.has_set_compound;
   discarded_order_saw_aggregate_ = scope.discarded_order_saw_aggregate;
   outer_scope_ = scope.outer;
@@ -1299,7 +1317,7 @@ std::optional<std::string_view> StatementBinder::ExpressionDeclaredType(
 }
 
 void StatementBinder::BeginQueryCore() {
-  if (!values_constructions_.empty()) {
+  if (HasValuesConstructions()) {
     FinishValuesTypeInfoCore();
   }
   values_type_info_scope_.clause = ValuesTypeInfoClause::Result;
@@ -1328,8 +1346,10 @@ void StatementBinder::BeginQueryCore() {
   active_core_is_aggregate_ = false;
   active_group_by_.clear();
   active_having_.reset();
-  active_named_windows_.clear();
-  active_windows_.clear();
+  if (cold_.has_value()) {
+    cold_->active_named_windows.clear();
+    cold_->active_windows.clear();
+  }
   discarded_order_saw_aggregate_ = false;
 }
 
@@ -1371,7 +1391,7 @@ BindExpected<void> StatementBinder::FinishSelectQueryCore(SelectQuantifier quant
   if (!aggregate.has_value()) {
     return std::unexpected(std::move(aggregate.error()));
   }
-  if (!active_windows_.empty()) {
+  if (HasActiveWindows()) {
     const bool order_has_aggregate =
         ActiveQuery().core_count == 1U &&
         std::ranges::any_of(ActiveQuery().order_by, [this](const BoundOrderingTerm& term) {
@@ -1522,7 +1542,7 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
     }
     source_scope_.table_sources[index].virtual_arguments = std::move(bound_args);
   }
-  if (!core.windows.empty() || !active_named_windows_.empty()) {
+  if (!core.windows.empty() || HasActiveNamedWindows()) {
     if (auto windows = PrepareNamedWindows(core); !windows.has_value()) {
       return windows;
     }
@@ -1627,18 +1647,24 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
   }
   std::optional<std::size_t> construction_index;
   if (core.rows.size() > 1U) {
-    const auto construction = std::ranges::find_if(
-        values_constructions_,
-        [&](const NativeValuesConstruction& value) { return value.syntax == &core; });
-    if (construction == values_constructions_.end() || construction->chunks.empty()) {
+    if (!cold_.has_value() || cold_->values_constructions.empty()) {
       return std::unexpected(BinderError(BindErrorCode::InternalInvariant, core.span,
                                          "VALUES construction schedule is missing"));
     }
-    construction_index = static_cast<std::size_t>(construction - values_constructions_.begin());
+    const auto& constructions = cold_->values_constructions;
+    const auto construction = std::ranges::find_if(
+        constructions,
+        [&](const NativeValuesConstruction& value) { return value.syntax == &core; });
+    if (construction == constructions.end() || construction->chunks.empty()) {
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, core.span,
+                                         "VALUES construction schedule is missing"));
+    }
+    construction_index = static_cast<std::size_t>(construction - constructions.begin());
   }
   const auto construction_chunks =
-      construction_index.has_value()
-          ? std::span<const BoundValuesChunk>{values_constructions_[*construction_index].chunks}
+      (construction_index.has_value() && cold_.has_value())
+          ? std::span<const BoundValuesChunk>{cold_->values_constructions[*construction_index]
+                                                  .chunks}
           : std::span<const BoundValuesChunk>{};
   if (HasOrdinaryNameError()) {
     return BindValuesAfterNameError(core, construction_chunks);
@@ -1690,8 +1716,8 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
             definition.has_subqueries || impl_->nested_queries.size() != first_query;
       }
     }
-    if (construction_index.has_value()) {
-      const auto& construction = values_constructions_[*construction_index];
+    if (construction_index.has_value() && cold_.has_value()) {
+      const auto& construction = cold_->values_constructions[*construction_index];
       if (chunk_index + 1U < construction.chunks.size() &&
           construction.chunks[chunk_index + 1U].row_begin == rows.size()) {
         ++chunk_index;
@@ -1731,8 +1757,8 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
 
   auto schedule = BoundValuesEvaluationSchedule::ConsumerFiltered;
   std::vector<BoundValuesChunk> chunks;
-  if (construction_index.has_value()) {
-    const NativeValuesConstruction& construction = values_constructions_[*construction_index];
+  if (construction_index.has_value() && cold_.has_value()) {
+    const NativeValuesConstruction& construction = cold_->values_constructions[*construction_index];
     schedule = construction.chunks.front().schedule;
     if (construction.chunks.size() > 1U &&
         std::ranges::any_of(construction.chunks, [](const BoundValuesChunk& chunk) {

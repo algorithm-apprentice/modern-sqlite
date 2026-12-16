@@ -66,6 +66,7 @@ Status Pager::AttachWal(ByteCount page_size) {
   }
   wal_ = std::move(*opened);
   InvalidateWalSnapshotCache();
+  InvalidateRollbackSnapshotCache();
   wal_main_db_nonempty_ = false;
   return {};
 }
@@ -1517,6 +1518,7 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
   wal_savepoints_.clear();
   wal_needs_auto_checkpoint_ = false;
   InvalidateWalSnapshotCache();
+  InvalidateRollbackSnapshotCache();
   wal_main_db_nonempty_ = false;
   if (cache_ != nullptr) {
     [[maybe_unused]] const auto cleared = cache_->Clear();

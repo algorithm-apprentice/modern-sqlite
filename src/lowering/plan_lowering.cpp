@@ -49,7 +49,7 @@ PlanLowerer::PlanLowerer(PhysicalQueryView plan, ProgramLimits limits,
 }
 
 PlanLowerer::PlanLowerer(const PhysicalMutationPlan& plan, ProgramLimits limits,
-                         StatementLoweringState& state) noexcept
+                         StatementLoweringState& state, MutationDdlState& mutation_state) noexcept
     : mutation_plan_(&plan),
       limits_(limits),
       statement_(state),
@@ -64,7 +64,8 @@ PlanLowerer::PlanLowerer(const PhysicalMutationPlan& plan, ProgramLimits limits,
       collation_symbols_(state.collation_symbols),
       function_symbols_(state.function_symbols),
       aggregate_function_symbols_(state.aggregate_function_symbols),
-      binary_symbol_(state.binary_symbol) {
+      binary_symbol_(state.binary_symbol),
+      mut_(&mutation_state) {
   statement_.write_statement = true;
   if (const BoundSelect* owner = plan.logical_plan().query_owner(); owner != nullptr) {
     aggregate_functions_ = owner->aggregate_functions();
@@ -617,21 +618,22 @@ LoweringResult<std::vector<ResultColumnMetadata>> PlanLowerer::EmitReadToBuilder
       statement_.program_pool != nullptr ? statement_.program_pool->TakeResultColumnsBuffer()
                                          : std::vector<ResultColumnMetadata>{};
   result_columns.reserve(bound_select_->result_columns().size());
-  const auto to_opt_string = [](std::optional<std::string_view> sv) -> std::optional<std::string> {
-    if (sv.has_value()) {
-      return std::string{*sv};
-    }
-    return std::nullopt;
-  };
   for (const BoundResultColumn& column : bound_select_->result_columns()) {
-    result_columns.push_back(ResultColumnMetadata{
-        .name = std::string{column.name},
-        .declared_type = to_opt_string(column.declared_type),
-        .affinity = column.affinity,
-        .database_name = to_opt_string(column.database_name),
-        .table_name = to_opt_string(column.table_name),
-        .origin_name = to_opt_string(column.origin_name),
-    });
+    ResultColumnMetadata& dst = result_columns.emplace_back();
+    dst.name.assign(column.name);
+    if (column.declared_type.has_value()) {
+      dst.declared_type.emplace(*column.declared_type);
+    }
+    dst.affinity = column.affinity;
+    if (column.database_name.has_value()) {
+      dst.database_name.emplace(*column.database_name);
+    }
+    if (column.table_name.has_value()) {
+      dst.table_name.emplace(*column.table_name);
+    }
+    if (column.origin_name.has_value()) {
+      dst.origin_name.emplace(*column.origin_name);
+    }
   }
   return result_columns;
 }
@@ -2204,7 +2206,8 @@ LowerPlanResult LowerPlan(const PhysicalMutationPlan& plan, ProgramLimits limits
     });
   }
   lowering_detail::StatementLoweringState state;
-  return lowering_detail::PlanLowerer(plan, limits, state).Run();
+  lowering_detail::MutationDdlState mut_state;
+  return lowering_detail::PlanLowerer(plan, limits, state, mut_state).Run();
 }
 
 }  // namespace modern_sqlite

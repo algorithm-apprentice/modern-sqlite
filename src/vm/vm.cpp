@@ -63,16 +63,19 @@ Vm::Impl::~Impl() { ClearExecution(); }
 void Vm::Impl::DetachForPool() noexcept {
   ClearExecution();
   for (RuntimeCursor& rt : cursors_) {
-    if (!recycled_table_cursor_.has_value() && rt.reusable_table_cursor.has_value()) {
-      rt.reusable_table_cursor->Close();
-      recycled_table_cursor_ = std::move(*rt.reusable_table_cursor);
+    if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+      if (!recycled_table_cursor_.has_value()) {
+        tbl->Close();
+        recycled_table_cursor_ = std::move(*tbl);
+      }
+    } else if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+      if (!recycled_index_cursor_.has_value()) {
+        idx->Close();
+        recycled_index_cursor_ = std::move(*idx);
+      }
     }
-    rt.reusable_table_cursor.reset();
-    if (!recycled_index_cursor_.has_value() && rt.reusable_index_cursor.has_value()) {
-      rt.reusable_index_cursor->Close();
-      recycled_index_cursor_ = std::move(*rt.reusable_index_cursor);
-    }
-    rt.reusable_index_cursor.reset();
+    rt.storage = std::monostate{};
+    rt.closed_reusable = false;
   }
   for (SqlValue& value : parameters_) {
     if (value.type() != SqlValueType::Null || value.subtype() != 0U || value.has_pointer()) {

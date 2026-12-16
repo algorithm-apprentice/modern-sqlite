@@ -17,6 +17,7 @@
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/bytecode/program.hpp"
+#include "modern_sqlite/bytecode/program_pool.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
 #include "modern_sqlite/vm/vm.hpp"
 #include "session_registrations.hpp"
@@ -239,7 +240,8 @@ class PreparedReadCache final {
 
   [[nodiscard]] Result<std::optional<Hit>> Lookup(
       const LookupKey& key, VmLimits vm_limits = {},
-      std::optional<std::uint64_t> precomputed_hash = std::nullopt) {
+      std::optional<std::uint64_t> precomputed_hash = std::nullopt,
+      Vm::RecycledStorage* recycled_vm = nullptr) {
     if (size_ == 0U || key.source_sql.empty() || key.source_sql.size() > kMaxCachedSqlBytes) {
       return std::optional<Hit>{};
     }
@@ -262,7 +264,11 @@ class PreparedReadCache final {
         if (entry.recycled_execution != nullptr) {
           exec = std::move(entry.recycled_execution);
         } else {
-          auto vm = Vm::Create(*entry.program, entry.registrations->vm_environment(), vm_limits);
+          auto vm =
+              recycled_vm != nullptr
+                  ? Vm::CreateReusing(*recycled_vm, *entry.program,
+                                      entry.registrations->vm_environment(), vm_limits)
+                  : Vm::Create(*entry.program, entry.registrations->vm_environment(), vm_limits);
           if (!vm.has_value()) {
             return std::unexpected(std::move(vm.error()));
           }
@@ -288,7 +294,9 @@ class PreparedReadCache final {
       std::shared_ptr<const SessionRegistrationSnapshot> registrations,
       std::shared_ptr<BytecodeProgram> program,
       const std::vector<std::optional<std::string>>& parameter_names,
-      std::optional<std::uint64_t> precomputed_hash = std::nullopt) noexcept {
+      std::optional<std::uint64_t> precomputed_hash = std::nullopt,
+      Vm::RecycledStorage* recycled_vm = nullptr,
+      RecycledProgramStorage* recycled_program = nullptr) noexcept {
     if (key.source_sql.empty() || key.source_sql.size() > kMaxCachedSqlBytes ||
         consumed_offset > key.source_sql.size() || registrations == nullptr || program == nullptr ||
         program->register_count() > kMaxCachedRegisters) {
@@ -317,6 +325,17 @@ class PreparedReadCache final {
     try {
       Entry& entry = entries_[slot];
       const bool was_occupied = entry.occupied;
+      if (was_occupied) {
+        if (entry.recycled_execution != nullptr) {
+          if (recycled_vm != nullptr && recycled_vm->empty()) {
+            *recycled_vm = std::move(entry.recycled_execution->vm).ReleaseStorageForReuse();
+          }
+          entry.recycled_execution.reset();
+        }
+        if (recycled_program != nullptr && recycled_program->empty() && entry.program != nullptr) {
+          recycled_program->TryRecycle(entry.program);
+        }
+      }
       entry.Reset();
       if (was_occupied) {
         --size_;

@@ -1376,7 +1376,7 @@ BindExpected<void> StatementBinder::BindOrderBy(const SelectStatement& select) {
                       .aggregates =
                           active_core_is_aggregate_ ||
                                   ActiveQuery().destination == BoundQueryDestination::Exists ||
-                                  !discarded_order_bindings_.empty()
+                                  HasDiscardedOrderBindings()
                               ? AggregatePermission::Allowed
                           : source_scope_.table_sources.empty()
                               ? AggregatePermission::DiscardedLocalOrder
@@ -1493,8 +1493,8 @@ StatementBinder::BindingStepResult StatementBinder::BeginAggregateBinding(
   work.checkpoint = SaveBindingArena();
   work.capture_prefix = ActiveQuery().captures.size();
   work.discarded_local_order =
-      !replaying_discarded_aggregate_ &&
-      std::ranges::any_of(discarded_order_bindings_,
+      !replaying_discarded_aggregate_ && cold_.has_value() &&
+      std::ranges::any_of(cold_->discarded_order_bindings,
                           [](const DiscardedOrderBinding& binding) { return !binding.rolls_back; });
   work.argument_scope = frame.scope;
   work.argument_scope.requires_value =
@@ -1745,12 +1745,14 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
         BinderError(BindErrorCode::AggregateMisuse, span,
                     "misuse of aggregate function " + std::string{function.name()} + "()"));
   }
+  const std::span<const DiscardedOrderBinding> discarded_bindings =
+      cold_.has_value() ? std::span<const DiscardedOrderBinding>{cold_->discarded_order_bindings}
+                        : std::span<const DiscardedOrderBinding>{};
   const auto rollback_binding =
-      std::ranges::find(discarded_order_bindings_, true, &DiscardedOrderBinding::rolls_back);
-  if (!replaying_discarded_aggregate_ && !discarded_order_bindings_.empty() &&
-      rollback_binding == discarded_order_bindings_.end() &&
-      !discarded_order_bindings_.front().rolls_back) {
-    const BoundQueryId discarded_query = discarded_order_bindings_.front().query;
+      std::ranges::find(discarded_bindings, true, &DiscardedOrderBinding::rolls_back);
+  if (!replaying_discarded_aggregate_ && !discarded_bindings.empty() &&
+      rollback_binding == discarded_bindings.end() && !discarded_bindings.front().rolls_back) {
+    const BoundQueryId discarded_query = discarded_bindings.front().query;
     bool retain = false;
     if (IsQueryAncestor(discarded_query, owner_scope.query)) {
       retain = false;
@@ -1814,7 +1816,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
     };
     return BindExpressionTemplateCopy(syntax, definition_scope, replay_scope, span, false);
   }
-  const bool deferred_outer = rollback_binding != discarded_order_bindings_.end() &&
+  const bool deferred_outer = rollback_binding != discarded_bindings.end() &&
                               owner_scope.query != rollback_binding->query &&
                               IsQueryAncestor(owner_scope.query, rollback_binding->query);
   bool retain_deferred = false;
@@ -1950,7 +1952,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
     replay_scope.aggregates = AggregatePermission::Allowed;
     replay_scope.requires_value = true;
     replay_scope.requires_scalar_width = true;
-    deferred_aggregate_replays_.push_back(DeferredAggregateReplay{
+    EnsureCold().deferred_aggregate_replays.push_back(DeferredAggregateReplay{
         .syntax = syntax,
         .definition_scope = *replay_definition,
         .scope = replay_scope,

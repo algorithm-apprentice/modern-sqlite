@@ -68,9 +68,10 @@ LoweringResult<void> PlanLowerer::AllocateAggregateInvocationRegisters() {
   if (aggregate_program_ == nullptr) {
     return std::unexpected(InternalFailure("aggregate program is unavailable"));
   }
-  aggregate_argument_blocks_.resize(aggregate_invocations_.size());
-  aggregate_result_registers_.resize(aggregate_invocations_.size());
-  aggregate_descriptors_.resize(aggregate_invocations_.size());
+  auto& agg = EnsureAgg();
+  agg.argument_blocks.resize(aggregate_invocations_.size());
+  agg.result_registers.resize(aggregate_invocations_.size());
+  agg.descriptors.resize(aggregate_invocations_.size());
   for (const BoundAggregateInvocationId invocation_id : aggregate_program_->invocations) {
     const BoundAggregateInvocation& invocation = aggregate_invocations_[invocation_id.value()];
     auto arguments = AllocateRegisters(invocation.arguments.size());
@@ -81,16 +82,17 @@ LoweringResult<void> PlanLowerer::AllocateAggregateInvocationRegisters() {
     if (!result.has_value()) {
       return std::unexpected(std::move(result.error()));
     }
-    aggregate_argument_blocks_[invocation_id.value()] = *arguments;
-    aggregate_result_registers_[invocation_id.value()] = *result;
+    agg.argument_blocks[invocation_id.value()] = *arguments;
+    agg.result_registers[invocation_id.value()] = *result;
   }
   return {};
 }
 
 LoweringResult<void> PlanLowerer::AllocateQueryAggregateInvocationRegisters() {
-  aggregate_argument_blocks_.resize(aggregate_invocations_.size());
-  aggregate_result_registers_.resize(aggregate_invocations_.size());
-  aggregate_descriptors_.resize(aggregate_invocations_.size());
+  auto& agg = EnsureAgg();
+  agg.argument_blocks.resize(aggregate_invocations_.size());
+  agg.result_registers.resize(aggregate_invocations_.size());
+  agg.descriptors.resize(aggregate_invocations_.size());
   for (const BoundQueryCore& query_core : bound_select_->query_cores()) {
     const auto* core = std::get_if<BoundSelectCore>(&query_core);
     if (core == nullptr || !core->aggregate.has_value()) {
@@ -106,8 +108,8 @@ LoweringResult<void> PlanLowerer::AllocateQueryAggregateInvocationRegisters() {
       if (!result.has_value()) {
         return std::unexpected(std::move(result.error()));
       }
-      aggregate_argument_blocks_[id.value()] = *arguments;
-      aggregate_result_registers_[id.value()] = *result;
+      agg.argument_blocks[id.value()] = *arguments;
+      agg.result_registers[id.value()] = *result;
     }
   }
   return {};
@@ -427,11 +429,11 @@ LoweringResult<void> PlanLowerer::BuildGroupedRetainedLeaves() {
   if (aggregate_program_ == nullptr) {
     return std::unexpected(InternalFailure("grouped aggregate program is unavailable"));
   }
-  grouped_retained_leaves_.assign_range(aggregate_program_->source_leaves);
+  auto& retained = EnsureAgg().grouped_retained_leaves;
+  retained.assign_range(aggregate_program_->source_leaves);
   std::vector<BoundSourceLeafIdentity> identities;
-  identities.reserve(grouped_retained_leaves_.size() +
-                     aggregate_program_->representative_leaves.size());
-  for (const BoundExpressionId leaf : grouped_retained_leaves_) {
+  identities.reserve(retained.size() + aggregate_program_->representative_leaves.size());
+  for (const BoundExpressionId leaf : retained) {
     const std::optional<BoundSourceLeafIdentity> identity = AggregateIdentity(leaf);
     if (!identity.has_value()) {
       return std::unexpected(InternalFailure("grouped source leaf is not a source identity"));
@@ -446,7 +448,7 @@ LoweringResult<void> PlanLowerer::BuildGroupedRetainedLeaves() {
     }
     if (!std::ranges::contains(identities, *identity)) {
       identities.push_back(*identity);
-      grouped_retained_leaves_.push_back(leaf);
+      retained.push_back(leaf);
     }
   }
   return {};
@@ -647,7 +649,8 @@ LoweringResult<void> PlanLowerer::BuildAggregateModifierRegisterLayout() {
   if (aggregate_program_ == nullptr) {
     return std::unexpected(InternalFailure("aggregate modifier program is unavailable"));
   }
-  aggregate_modifier_runtimes_.resize(aggregate_invocations_.size());
+  auto& runtimes = EnsureAgg().modifier_runtimes;
+  runtimes.resize(aggregate_invocations_.size());
   bool has_filtered_controller = false;
   bool has_unfiltered_controller = false;
   const bool uses_representatives =
@@ -718,10 +721,9 @@ LoweringResult<void> PlanLowerer::BuildAggregateModifierRegisterLayout() {
       storage = lowering_internal::DistinctAggregateModifier{};
     }
 
-    aggregate_modifier_runtimes_[invocation_id.value()] =
-        lowering_internal::AggregateModifierRuntime{
-            .storage = storage,
-            .representative_controller = controller,
+    runtimes[invocation_id.value()] = lowering_internal::AggregateModifierRuntime{
+        .storage = storage,
+        .representative_controller = controller,
     };
     if (controller && invocation.filter.has_value()) {
       has_filtered_controller = true;
@@ -991,9 +993,9 @@ LoweringResult<void> PlanLowerer::AllocateGroupedSortedRegisters() {
   if (auto retained = BuildGroupedRetainedLeaves(); !retained.has_value()) {
     return retained;
   }
-  auto retained_registers = AllocateRegisters(grouped_retained_leaves_.size());
-  auto sorter_record =
-      AllocateRegisters(aggregate_program_->group_by.size() + grouped_retained_leaves_.size());
+  const auto& retained = EnsureAgg().grouped_retained_leaves;
+  auto retained_registers = AllocateRegisters(retained.size());
+  auto sorter_record = AllocateRegisters(aggregate_program_->group_by.size() + retained.size());
   if (!retained_registers.has_value()) {
     return std::unexpected(std::move(retained_registers.error()));
   }
@@ -1001,21 +1003,22 @@ LoweringResult<void> PlanLowerer::AllocateGroupedSortedRegisters() {
     return std::unexpected(std::move(sorter_record.error()));
   }
   read_registers_->grouped_sorter_record_first = *sorter_record;
-  if (grouped_retained_leaves_.empty()) {
+  if (retained.empty()) {
     return {};
   }
   auto& rv = read_registers_->EnsureRepVecs();
-  rv.grouped_retained_leaf_registers.reserve(grouped_retained_leaves_.size());
-  for (std::size_t index = 0; index < grouped_retained_leaves_.size(); ++index) {
+  rv.grouped_retained_leaf_registers.reserve(retained.size());
+  for (std::size_t index = 0; index < retained.size(); ++index) {
     rv.grouped_retained_leaf_registers.emplace_back(retained_registers->value() +
                                                     static_cast<std::uint32_t>(index));
   }
-  return MapAggregateLeafRegisters(grouped_retained_leaves_, rv.grouped_retained_leaf_registers,
+  return MapAggregateLeafRegisters(retained, rv.grouped_retained_leaf_registers,
                                    rv.grouped_sorted_register_map);
 }
 
 void PlanLowerer::BuildGroupedKeyRegisterMap() {
-  grouped_key_expression_registers_.assign(expressions_.size(), std::nullopt);
+  auto& key_regs = EnsureAgg().grouped_key_expression_registers;
+  key_regs.assign(expressions_.size(), std::nullopt);
   for (std::size_t term_index = 0; term_index < aggregate_program_->group_by.size(); ++term_index) {
     const BoundGroupingTerm& term = aggregate_program_->group_by[term_index];
     if (!term.result_column.has_value() ||
@@ -1024,11 +1027,10 @@ void PlanLowerer::BuildGroupedKeyRegisterMap() {
     }
     const BoundExpressionId result =
         aggregate_core_->result_columns[*term.result_column].expression;
-    if (grouped_key_expression_registers_[result.value()].has_value() ||
-        ExpressionIsDirectGroupedRepresentative(result)) {
+    if (key_regs[result.value()].has_value() || ExpressionIsDirectGroupedRepresentative(result)) {
       continue;
     }
-    grouped_key_expression_registers_[result.value()] =
+    key_regs[result.value()] =
         RegisterId{AssumeValue(read_registers_->grouped_previous_group_first).value() +
                    static_cast<std::uint32_t>(term_index)};
   }
@@ -1832,7 +1834,7 @@ LoweringResult<void> PlanLowerer::PrepareStreamingAggregateCoreMetadata(Streamin
     if (auto retained = BuildGroupedRetainedLeaves(); !retained.has_value()) {
       return retained;
     }
-    core->grouped_retained_leaves = grouped_retained_leaves_;
+    core->grouped_retained_leaves = EnsureAgg().grouped_retained_leaves;
   }
   if (auto modifiers = BuildAggregateModifierRegisterLayout(); !modifiers.has_value()) {
     return modifiers;
@@ -2007,17 +2009,17 @@ LoweringResult<void> PlanLowerer::BuildInsertRegisterLayout() {
   if (!values.has_value()) {
     return std::unexpected(std::move(values.error()));
   }
-  insert_values_first_ = *values;
+  mut_->insert_values_first = *values;
   auto rowid = AllocateRegisters(1);
   if (!rowid.has_value()) {
     return std::unexpected(std::move(rowid.error()));
   }
-  insert_rowid_register_ = *rowid;
+  mut_->insert_rowid_register = *rowid;
   auto record = AllocateRegisters(1);
   if (!record.has_value()) {
     return std::unexpected(std::move(record.error()));
   }
-  insert_record_register_ = *record;
+  mut_->insert_record_register = *record;
   if (auto index_key = AllocateMutationIndexKeyRegisters(target); !index_key.has_value()) {
     return index_key;
   }
@@ -2032,24 +2034,24 @@ LoweringResult<void> PlanLowerer::BuildInsertRegisterLayout() {
     if (!conflict_reg.has_value()) {
       return std::unexpected(std::move(conflict_reg.error()));
     }
-    mutation_conflict_rowid_register_ = *conflict_reg;
+    mut_->mutation_conflict_rowid_register = *conflict_reg;
   }
   if (has_do_update) {
     auto target_row = AllocateRegisters(target.columns.size());
     if (!target_row.has_value()) {
       return std::unexpected(std::move(target_row.error()));
     }
-    upsert_target_row_first_ = *target_row;
+    mut_->upsert_target_row_first = *target_row;
     auto new_values = AllocateRegisters(target.columns.size());
     if (!new_values.has_value()) {
       return std::unexpected(std::move(new_values.error()));
     }
-    upsert_new_values_first_ = *new_values;
+    mut_->upsert_new_values_first = *new_values;
     auto new_rowid = AllocateRegisters(1);
     if (!new_rowid.has_value()) {
       return std::unexpected(std::move(new_rowid.error()));
     }
-    upsert_new_rowid_register_ = *new_rowid;
+    mut_->upsert_new_rowid_register = *new_rowid;
   }
   if (HasAnyReplaceConflict(target, bound_insert_->conflict_action(), true) &&
       TargetNeedsDynamicConflictDelete(target)) {
@@ -2057,14 +2059,14 @@ LoweringResult<void> PlanLowerer::BuildInsertRegisterLayout() {
     if (!conflict_row.has_value()) {
       return std::unexpected(std::move(conflict_row.error()));
     }
-    conflict_row_first_ = *conflict_row;
+    mut_->conflict_row_first = *conflict_row;
   }
   if (target.autoincrement) {
     auto autoinc_regs = AllocateRegisters(3);
     if (!autoinc_regs.has_value()) {
       return std::unexpected(std::move(autoinc_regs.error()));
     }
-    autoinc_state_first_ = *autoinc_regs;
+    mut_->autoinc_state_first = *autoinc_regs;
   }
   return FinishRegisterLayout();
 }
@@ -2080,8 +2082,8 @@ LoweringResult<void> PlanLowerer::AllocateMutationIndexKeyRegisters(
     if (!index_key.has_value()) {
       return std::unexpected(std::move(index_key.error()));
     }
-    mutation_index_key_first_ = *index_key;
-    mutation_index_key_capacity_ = static_cast<std::uint32_t>(maximum_index_terms);
+    mut_->mutation_index_key_first = *index_key;
+    mut_->mutation_index_key_capacity = static_cast<std::uint32_t>(maximum_index_terms);
   }
   return {};
 }
@@ -2192,28 +2194,28 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
   }
 
   if (can_update_in_place) {
-    update_values_first_ = source_snapshot_registers_.front();
+    mut_->update_values_first = source_snapshot_registers_.front();
   } else {
     auto values = AllocateRegisters(target.columns.size());
     if (!values.has_value()) {
       return std::unexpected(std::move(values.error()));
     }
-    update_values_first_ = *values;
+    mut_->update_values_first = *values;
   }
   if (!rowid_assigned) {
-    update_new_rowid_register_ = source_rowid_register_;
+    mut_->update_new_rowid_register = source_rowid_register_;
   } else {
     auto new_rowid = AllocateRegisters(1);
     if (!new_rowid.has_value()) {
       return std::unexpected(std::move(new_rowid.error()));
     }
-    update_new_rowid_register_ = *new_rowid;
+    mut_->update_new_rowid_register = *new_rowid;
   }
   auto record = AllocateRegisters(1);
   if (!record.has_value()) {
     return std::unexpected(std::move(record.error()));
   }
-  update_record_register_ = *record;
+  mut_->update_record_register = *record;
   if (auto index_key = AllocateMutationIndexKeyRegisters(bound_update_->target());
       !index_key.has_value()) {
     return index_key;
@@ -2224,7 +2226,7 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
     if (!conflict_reg.has_value()) {
       return std::unexpected(std::move(conflict_reg.error()));
     }
-    mutation_conflict_rowid_register_ = *conflict_reg;
+    mut_->mutation_conflict_rowid_register = *conflict_reg;
   }
   if (TargetNeedsDynamicConflictDelete(target)) {
     auto has_replace = HasUpdateReplaceConflict(target, *bound_update_);
@@ -2236,7 +2238,7 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
       if (!conflict_row.has_value()) {
         return std::unexpected(std::move(conflict_row.error()));
       }
-      conflict_row_first_ = *conflict_row;
+      mut_->conflict_row_first = *conflict_row;
     }
   }
   if (update.access.kind == MutationAccessKind::RowIdRange &&

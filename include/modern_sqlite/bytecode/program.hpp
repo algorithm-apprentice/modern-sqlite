@@ -2007,6 +2007,23 @@ class ProgramBuilder final {
     input_->instructions.emplace_back(std::in_place_type<std::decay_t<Op>>, std::forward<Op>(op));
     return true;
   }
+  template <typename Op>
+  [[nodiscard]] bool TryAppendPatchedFast(Op&& op, Label target) noexcept {
+    if (owner_ == 0U || input_ == nullptr || target.owner_ != owner_ ||
+        target.index_ >= label_address_count_ || label_patches_on_heap_ ||
+        label_patch_count_ >= kInlineLabelPatches ||
+        input_->instructions.size() >= input_->instructions.capacity() ||
+        input_->instructions.size() >= limits_.maximum_instructions ||
+        input_->instructions.size() >= std::numeric_limits<std::uint32_t>::max() ||
+        sizeof(Instruction) > limits_.maximum_owned_bytes - owned_bytes_) [[unlikely]] {
+      return false;
+    }
+    const auto idx = static_cast<std::uint32_t>(input_->instructions.size());
+    owned_bytes_ += sizeof(Instruction);
+    input_->instructions.emplace_back(std::in_place_type<std::decay_t<Op>>, std::forward<Op>(op));
+    inline_label_patches_[label_patch_count_++] = {idx, target.index_, 0U};
+    return true;
+  }
   [[nodiscard]] ProgramResult<InstructionAddress> EmitRewind(CursorId cursor, Label empty_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitFilterVirtualCursor(
       CursorId cursor, std::int32_t idx_num, std::optional<SymbolId> idx_str,

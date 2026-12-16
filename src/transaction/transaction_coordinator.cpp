@@ -15,72 +15,21 @@
 
 #include "modern_sqlite/pager/pager.hpp"
 #include "modern_sqlite/storage/btree/database.hpp"
+#include "transaction_coordinator_internal.hpp"
 
 namespace modern_sqlite {
-namespace {
 
-[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
-
-[[nodiscard]] Error Generic(std::string_view message) noexcept { return Error::Generic(message); }
-
-[[nodiscard]] Error Format(std::string_view message) noexcept { return Error::Format(message); }
-
-[[nodiscard]] Error Internal(std::string_view message) noexcept { return Error::Internal(message); }
-
-[[nodiscard]] Error Busy(std::string_view message) noexcept { return Error::Busy(message); }
-
-[[nodiscard]] Error SchemaChanged(std::string_view message) noexcept {
-  return Error::SchemaChanged(message);
-}
-
-[[nodiscard]] Error TooLarge(std::string_view message) noexcept { return Error::TooLarge(message); }
-
-[[nodiscard]] Error CombineErrors(const Error& primary, const Error& cleanup,
-                                  std::string_view context) noexcept {
-  return primary.WithCleanupFailure(cleanup, context);
-}
-
-[[nodiscard]] bool EqualSavepointName(std::string_view left, std::string_view right) noexcept {
-  return EqualAsciiCaseInsensitive(left, right);
-}
-
-}  // namespace
+using transaction_detail::Busy;
+using transaction_detail::CombineErrors;
+using transaction_detail::EqualSavepointName;
+using transaction_detail::Format;
+using transaction_detail::Generic;
+using transaction_detail::Internal;
+using transaction_detail::Misuse;
+using transaction_detail::SchemaChanged;
+using transaction_detail::TooLarge;
 
 namespace transaction_detail {
-
-enum class TerminalPhase : std::uint8_t {
-  None,
-  CommitAttempt,
-  CommitCleanup,
-  RollbackAttempt,
-  RollbackCleanup,
-};
-
-struct ActiveStatement {
-  std::uint64_t token = 0U;
-  TransactionStatementOptions options{};
-  bool implicit = true;
-  bool epoch_ended = false;
-  bool schema_changed = false;
-  std::uint64_t writer_epoch = 0U;
-  std::optional<JournalSavepointId> savepoint;
-};
-
-struct StatementSavepointEntry {
-  std::uint64_t token;
-  JournalSavepointId pager_id;
-  bool released;
-};
-
-struct NamedSavepoint {
-  std::string name;
-  std::optional<JournalSavepointId> pager_id;
-};
-
-struct RollbackAttempt {
-  std::optional<BtreeCursorTripMode> trip_mode;
-  std::optional<Status> cursor_fence;
-};
 
 class CoordinatorState final {
  public:
@@ -223,7 +172,8 @@ class CoordinatorState final {
 
   [[nodiscard]] bool TryBeginFastReadStatement(TransactionStatementOptions options,
                                                std::uint64_t& token_out,
-                                               bool require_reusable_stmt = true) noexcept {
+                                               bool require_reusable_stmt = true,
+                                               std::optional<Error>* error_out = nullptr) noexcept {
     if (terminal_phase_ != TerminalPhase::None || HasAnyActiveStatement() ||
         options.access != StatementAccess::Read ||
         options.rollback != StatementRollbackMode::StatementScope ||
@@ -234,7 +184,34 @@ class CoordinatorState final {
     const bool implicit = transaction_state_ == TransactionState::Autocommit;
     if (pager_->state() == PagerState::Open) {
       if (!pager_->TryBeginExclusiveMemoryRead() && !pager_->TryBeginFastWalRead()) {
-        return false;
+        if (error_out == nullptr || pager_->has_busy_handler()) {
+          return false;
+        }
+        try {
+          auto begun = pager_->BeginRead();
+          if (!begun.has_value()) {
+            *error_out = FailStatementSetup(options, std::move(begun.error()));
+            return false;
+          }
+        } catch (const std::bad_alloc&) {
+          try {
+            *error_out = FailStatementSetup(options, Error::OutOfMemory());
+          } catch (const std::bad_alloc&) {
+            *error_out = Error::OutOfMemory();
+          } catch (const std::length_error&) {
+            *error_out = Error::OutOfMemory();
+          }
+          return false;
+        } catch (const std::length_error&) {
+          try {
+            *error_out = FailStatementSetup(options, Error::OutOfMemory());
+          } catch (const std::bad_alloc&) {
+            *error_out = Error::OutOfMemory();
+          } catch (const std::length_error&) {
+            *error_out = Error::OutOfMemory();
+          }
+          return false;
+        }
       }
       ++counters_.pager_read_begins;
     }
@@ -287,7 +264,8 @@ class CoordinatorState final {
     return true;
   }
 
-  [[nodiscard]] bool TrySucceedFastStatement(std::uint64_t token) noexcept {
+  [[nodiscard]] bool TrySucceedFastStatement(std::uint64_t token,
+                                             std::optional<Error>* error_out = nullptr) noexcept {
     if (!primary_active_.has_value() || !extra_active_.empty() || primary_active_->token != token ||
         terminal_phase_ != TerminalPhase::None) {
       return false;
@@ -299,7 +277,22 @@ class CoordinatorState final {
         return true;
       }
       if (!pager_->TryEndExclusiveMemoryRead() && !pager_->TryEndFastWalRead()) {
-        return false;
+        if (error_out == nullptr) {
+          return false;
+        }
+        try {
+          auto ended = pager_->EndRead();
+          if (!ended.has_value()) {
+            *error_out = std::move(ended.error());
+            return false;
+          }
+        } catch (const std::bad_alloc&) {
+          *error_out = Error::OutOfMemory();
+          return false;
+        } catch (const std::length_error&) {
+          *error_out = Error::OutOfMemory();
+          return false;
+        }
       }
       primary_active_.reset();
       --active_read_count_;
@@ -2404,13 +2397,15 @@ Result<TransactionStatement> TransactionCoordinator::BeginStatement(
 }
 
 bool TransactionCoordinator::TryBeginStatementFast(TransactionStatementOptions options,
-                                                   FastStatementToken& out) noexcept {
+                                                   FastStatementToken& out,
+                                                   std::optional<Error>* error_out) noexcept {
   if (state_ == nullptr) {
     return false;
   }
   std::uint64_t token = 0U;
   if (options.access == StatementAccess::Read) {
-    if (!state_->TryBeginFastReadStatement(options, token, /*require_reusable_stmt=*/false)) {
+    if (!state_->TryBeginFastReadStatement(options, token, /*require_reusable_stmt=*/false,
+                                           error_out)) {
       return false;
     }
     out = FastStatementToken{
@@ -2435,8 +2430,9 @@ bool TransactionCoordinator::TryBeginStatementFast(TransactionStatementOptions o
   return false;
 }
 
-bool TransactionCoordinator::TrySucceedStatementFast(std::uint64_t token) noexcept {
-  return state_ != nullptr && state_->TrySucceedFastStatement(token);
+bool TransactionCoordinator::TrySucceedStatementFast(std::uint64_t token,
+                                                     std::optional<Error>* error_out) noexcept {
+  return state_ != nullptr && state_->TrySucceedFastStatement(token, error_out);
 }
 
 bool TransactionCoordinator::FastStatementValid(std::uint64_t token) const noexcept {

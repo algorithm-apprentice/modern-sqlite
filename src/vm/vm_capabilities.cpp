@@ -1351,10 +1351,9 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
       continue;
     }
     RuntimeCursor& cursor = cursors_[index];
-    if (std::holds_alternative<std::monostate>(cursor.storage) &&
-        cursor.row_state == RuntimeCursor::RowState::Ordinary && !cursor.has_fast_local_row &&
-        !cursor.has_fast_rowid && cursor.fast_flat_row == nullptr && !cursor.column_cache.bytes &&
-        !cursor.peek_single_row_active) {
+    if (cursor.IsClosed() && cursor.row_state == RuntimeCursor::RowState::Ordinary &&
+        !cursor.has_fast_local_row && !cursor.has_fast_rowid && cursor.fast_flat_row == nullptr &&
+        !cursor.column_cache.bytes && !cursor.peek_single_row_active) {
       continue;
     }
     cursor.ClearRecordCache();
@@ -1441,30 +1440,79 @@ void Vm::Impl::ClearExecution() noexcept {
   if (!coroutines_.empty()) {
     std::ranges::fill(coroutines_, CoroutineContinuation{});
   }
-  bool need_close_caps = has_any_aux_capabilities_;
-  if (!need_close_caps && !cursors_.empty()) {
-    for (const RuntimeCursor& cursor : cursors_) {
-      if (!std::holds_alternative<std::monostate>(cursor.storage) ||
-          cursor.row_state != RuntimeCursor::RowState::Ordinary || cursor.has_fast_local_row ||
-          cursor.has_fast_rowid || cursor.fast_flat_row != nullptr || cursor.column_cache.bytes ||
-          cursor.peek_single_row_active) {
-        need_close_caps = true;
+  for (RuntimeCursor& cursor : cursors_) {
+    if (!cursor.IsClosed() || cursor.row_state != RuntimeCursor::RowState::Ordinary ||
+        cursor.has_fast_local_row || cursor.has_fast_rowid || cursor.fast_flat_row != nullptr ||
+        cursor.column_cache.bytes || cursor.peek_single_row_active) {
+      cursor.ClearRecordCache();
+      DeactivatePeekSingleRowCursor(cursor);
+      cursor.column_cache.bytes.reset();
+      cursor.ReleaseStorageToReusePool();
+    }
+  }
+  for (RuntimeWriteCursor& cursor : write_cursors_) {
+    cursor.fast_open = false;
+    if (cursor.index_refill.has_value()) {
+      cursor.index_refill.reset();
+    }
+    if (cursor.table.has_value()) {
+      cursor.table.reset();
+    }
+    if (cursor.index.has_value()) {
+      cursor.index.reset();
+    }
+  }
+  if (has_any_aux_capabilities_) {
+    bool need_close_aux = false;
+    for (const auto& s : sorters_) {
+      if (s.has_value()) {
+        need_close_aux = true;
         break;
       }
     }
-  }
-  if (!need_close_caps && !write_cursors_.empty()) {
-    for (RuntimeWriteCursor& cursor : write_cursors_) {
-      cursor.fast_open = false;
-      if (cursor.index_refill.has_value() || cursor.table.has_value() || cursor.index.has_value())
-          [[unlikely]] {
-        need_close_caps = true;
-        break;
+    if (!need_close_aux) {
+      for (const auto& t : top_ns_) {
+        if (t.has_value()) {
+          need_close_aux = true;
+          break;
+        }
       }
     }
-  }
-  if (need_close_caps) [[unlikely]] {
-    CloseCapabilities(std::nullopt);
+    if (!need_close_aux) {
+      for (const auto& g : hash_groups_) {
+        if (g.has_value()) {
+          need_close_aux = true;
+          break;
+        }
+      }
+    }
+    if (!need_close_aux) {
+      for (const auto& j : hash_joins_) {
+        if (j.has_value()) {
+          need_close_aux = true;
+          break;
+        }
+      }
+    }
+    if (!need_close_aux) {
+      for (const auto& r : relations_) {
+        if (r.has_value()) {
+          need_close_aux = true;
+          break;
+        }
+      }
+    }
+    if (!need_close_aux) {
+      for (const auto& a : aggregates_) {
+        if (a.state.has_value()) {
+          need_close_aux = true;
+          break;
+        }
+      }
+    }
+    if (need_close_aux) [[unlikely]] {
+      CloseCapabilities(std::nullopt);
+    }
   }
   if (statement_temporary_storage_.has_value()) {
     statement_temporary_storage_.reset();
@@ -1833,6 +1881,43 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseAggregateInstruction&
   runtime.state.reset();
   MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Close);
   return std::nullopt;
+}
+
+bool Vm::Impl::ExecFastAggregateControl(const vm_detail::FastOp& op, std::uint64_t step_count) {
+  RuntimeAggregate& rt = aggregates_[op.a];
+  if (op.flags == vm_detail::kFastOpFlagAggOpen) {
+    rt.state.emplace(rt.function->CreateState());
+    MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Open);
+    return true;
+  }
+  if (op.flags == vm_detail::kFastOpFlagAggFinalize) {
+    AggregateState& state = VerifiedOpen(rt.state);
+    bool overflowed = false;
+    auto res = rt.function->Finalize(state, rt.defer_integer_overflow ? &overflowed : nullptr);
+    if (!res.has_value()) [[unlikely]] {
+      static_cast<void>(FailFastStep(op.orig_pc, std::move(res.error()), step_count));
+      return false;
+    }
+    if (overflowed) {
+      deferred_sum_overflow_ = true;
+    }
+    MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Finalize);
+    if (res->type() == SqlValueType::Integer && res->subtype() == 0U) [[likely]] {
+      SqlValueAccess::SetInteger(registers_[op.c], SqlValueAccess::Integer(*res));
+    } else if (auto st = SetRegister(RegisterId{op.c}, std::move(*res)); !st.has_value()) {
+      static_cast<void>(FailFastStep(op.orig_pc, std::move(st.error()), step_count));
+      return false;
+    }
+    return true;
+  }
+  if (op.flags == vm_detail::kFastOpFlagAggReset) {
+    VerifiedOpen(rt.state).Reset();
+    MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Reset);
+    return true;
+  }
+  rt.state.reset();
+  MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Close);
+  return true;
 }
 
 Status Vm::Bind(ParameterId parameter, const SqlValue& value) {

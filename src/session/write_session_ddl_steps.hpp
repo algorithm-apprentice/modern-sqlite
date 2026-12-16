@@ -1583,9 +1583,15 @@ template <typename Statement>
   return std::unexpected(stmt.FailForOutOfMemory(true));
 }
 
+struct FastStepError final {
+  std::optional<Error> begin_error;
+  std::optional<Error> end_error;
+};
+
 template <typename Statement>
 [[nodiscard]] bool TryStepFastImpl(Statement& stmt, WriteStep& out,
-                                   std::span<const SqlValue>* row_out = nullptr) noexcept {
+                                   std::span<const SqlValue>* row_out = nullptr,
+                                   FastStepError* fast_err = nullptr) noexcept {
   using State = decltype(stmt.lifecycle);
   if (!stmt.fast_step_eligible || stmt.deferred_done_after_fast_step ||
       stmt.active_statement.has_value() || stmt.pending_deferred_fk.has_value() ||
@@ -1613,9 +1619,10 @@ template <typename Statement>
       stmt.deferred_done_after_fast_step = true;
       return false;
     }
+    std::optional<Error>* const end_err = fast_err != nullptr ? &fast_err->end_error : nullptr;
     if (!stmt.active_fast_statement.has_value() ||
         (!state.coordinator.pending_completion().has_value() &&
-         state.coordinator.TrySucceedStatementFast(stmt.active_fast_statement->token))) {
+         state.coordinator.TrySucceedStatementFast(stmt.active_fast_statement->token, end_err))) {
       if (program.mutation_result().publishes_changes) {
         const std::uint64_t ch = stmt.execution->vm.change_count();
         state.changes = ch;
@@ -1626,6 +1633,10 @@ template <typename Statement>
       stmt.lifecycle = State::Done;
       out = WriteStep::Done;
       return true;
+    }
+    if (end_err != nullptr && end_err->has_value()) {
+      stmt.success_pending = true;
+      return false;
     }
     stmt.deferred_done_after_fast_step = true;
     return false;
@@ -1667,7 +1678,8 @@ template <typename Statement>
         .uses_statement_journal = program.uses_statement_journal(),
         .read_only = program.read_only(),
     };
-    if (!state.coordinator.TryBeginStatementFast(stmt_options, fast_token)) {
+    std::optional<Error>* const begin_err = fast_err != nullptr ? &fast_err->begin_error : nullptr;
+    if (!state.coordinator.TryBeginStatementFast(stmt_options, fast_token, begin_err)) {
       return false;
     }
     stmt.active_fast_statement = fast_token;
@@ -1714,8 +1726,9 @@ template <typename Statement>
     stmt.deferred_done_after_fast_step = true;
     return false;
   }
+  std::optional<Error>* const end_err = fast_err != nullptr ? &fast_err->end_error : nullptr;
   if (!stmt.active_fast_statement.has_value() ||
-      state.coordinator.TrySucceedStatementFast(stmt.active_fast_statement->token)) {
+      state.coordinator.TrySucceedStatementFast(stmt.active_fast_statement->token, end_err)) {
     if (program.mutation_result().publishes_changes) {
       const std::uint64_t ch = stmt.execution->vm.change_count();
       state.changes = ch;
@@ -1726,6 +1739,10 @@ template <typename Statement>
     stmt.lifecycle = State::Done;
     out = WriteStep::Done;
     return true;
+  }
+  if (end_err != nullptr && end_err->has_value()) {
+    stmt.success_pending = true;
+    return false;
   }
   stmt.deferred_done_after_fast_step = true;
   return false;

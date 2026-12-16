@@ -348,12 +348,12 @@ LoweringResult<void> PlanLowerer::StepGlobalAggregates() {
 
 LoweringResult<void> PlanLowerer::StepIndexedMinMaxAggregate(
     BoundAggregateInvocationId invocation_id, RegisterId argument) {
-  if (invocation_id.value() >= aggregate_invocations_.size() ||
-      invocation_id.value() >= aggregate_descriptors_.size() ||
-      invocation_id.value() >= aggregate_argument_blocks_.size() ||
-      !aggregate_descriptors_[invocation_id.value()].has_value() ||
-      !aggregate_argument_blocks_[invocation_id.value()].has_value() ||
-      AssumeValue(aggregate_argument_blocks_[invocation_id.value()]) != argument) {
+  if (!agg_state_.has_value() || invocation_id.value() >= aggregate_invocations_.size() ||
+      invocation_id.value() >= agg_state_->descriptors.size() ||
+      invocation_id.value() >= agg_state_->argument_blocks.size() ||
+      !agg_state_->descriptors[invocation_id.value()].has_value() ||
+      !agg_state_->argument_blocks[invocation_id.value()].has_value() ||
+      AssumeValue(agg_state_->argument_blocks[invocation_id.value()]) != argument) {
     return std::unexpected(InternalFailure("indexed MIN/MAX step metadata is incomplete"));
   }
   const BoundAggregateInvocation& invocation = aggregate_invocations_[invocation_id.value()];
@@ -363,7 +363,7 @@ LoweringResult<void> PlanLowerer::StepIndexedMinMaxAggregate(
     return std::unexpected(InternalFailure("indexed MIN/MAX step function is invalid"));
   }
   if (auto stepped = Append(StepAggregateInstruction{
-          .aggregate = AssumeValue(aggregate_descriptors_[invocation_id.value()]),
+          .aggregate = AssumeValue(agg_state_->descriptors[invocation_id.value()]),
           .first_argument = argument,
           .effect_output = global_representative_query_
                                ? read_registers_->global_representative_effect_register
@@ -632,7 +632,7 @@ LoweringResult<void> PlanLowerer::EmitCompletedGroupedAggregate(
   if (aggregate_program_ == nullptr || read_registers_ == nullptr) {
     return std::unexpected(InternalFailure("grouped output has no generation owner"));
   }
-  auto& definitions = grouped_output_once_definitions_;
+  auto& definitions = EnsureAgg().grouped_output_once_definitions;
   const auto found = std::ranges::find_if(definitions, [this](const auto& definition) {
     return definition->aggregate == aggregate_program_ &&
            definition->registers == read_registers_ &&

@@ -242,8 +242,10 @@ class TransactionCoordinator final {
   };
   // Lightweight statement lifecycle for callers that already own this coordinator's lifetime.
   [[nodiscard]] bool TryBeginStatementFast(TransactionStatementOptions options,
-                                           FastStatementToken& out) noexcept;
-  [[nodiscard]] bool TrySucceedStatementFast(std::uint64_t token) noexcept;
+                                           FastStatementToken& out,
+                                           std::optional<Error>* error_out = nullptr) noexcept;
+  [[nodiscard]] bool TrySucceedStatementFast(std::uint64_t token,
+                                             std::optional<Error>* error_out = nullptr) noexcept;
   [[nodiscard]] bool FastStatementValid(std::uint64_t token) const noexcept;
   [[nodiscard]] Status SucceedFastStatement(std::uint64_t token);
   [[nodiscard]] Status ReleaseFastStatementSavepoint(std::uint64_t token);

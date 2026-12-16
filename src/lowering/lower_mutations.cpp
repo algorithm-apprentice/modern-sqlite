@@ -86,8 +86,8 @@ LowerPlanResult PlanLowerer::RunInsert(const PhysicalInsertMutation& insert) {
   if (auto symbols = AddBoundSymbols(); !symbols.has_value()) {
     return std::unexpected(std::move(symbols.error()));
   }
-  if (auto cursor =
-          AddMutationWriteCursorDescriptor(bound_insert_->target(), &insert_default_constants_);
+  if (auto cursor = AddMutationWriteCursorDescriptor(bound_insert_->target(),
+                                                     &mut_->insert_default_constants);
       !cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
@@ -478,14 +478,14 @@ LoweringResult<void> PlanLowerer::SnapshotMutationRow(
 }
 
 LoweringResult<void> PlanLowerer::EmitDeletePoint() {
-  if (!write_cursor_.has_value() || !source_rowid_register_.has_value()) {
+  if (!mut_->write_cursor.has_value() || !source_rowid_register_.has_value()) {
     return std::unexpected(InternalFailure("DELETE point mutation resources are incomplete"));
   }
   const BoundMutationTarget& target = bound_delete_->target();
-  if (index_write_cursors_.size() != target.indexes.size()) {
+  if (mut_->index_write_cursors.size() != target.indexes.size()) {
     return std::unexpected(InternalFailure("DELETE index cursor metadata is incomplete"));
   }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+  for (const MutationIndexCursor& index_cursor : mut_->index_write_cursors) {
     if (index_cursor.target_index >= target.indexes.size()) {
       return std::unexpected(InternalFailure("DELETE index cursor metadata is incomplete"));
     }
@@ -501,7 +501,7 @@ LoweringResult<void> PlanLowerer::EmitDeletePoint() {
     }
   }
   return Append(DeleteTableInstruction{
-      .cursor = AssumeValue(write_cursor_),
+      .cursor = AssumeValue(mut_->write_cursor),
       .rowid = AssumeValue(source_rowid_register_),
   });
 }
@@ -516,8 +516,8 @@ std::optional<RegisterId> PlanLowerer::SourceColumnRegister(ColumnId column) con
 }
 
 LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_row) {
-  if (!update_values_first_.has_value() || !update_new_rowid_register_.has_value() ||
-      !update_record_register_.has_value() || !source_rowid_register_.has_value()) {
+  if (!mut_->update_values_first.has_value() || !mut_->update_new_rowid_register.has_value() ||
+      !mut_->update_record_register.has_value() || !source_rowid_register_.has_value()) {
     return std::unexpected(InternalFailure("UPDATE replacement resources are incomplete"));
   }
   const BoundMutationTarget& target = bound_update_->target();
@@ -526,28 +526,28 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
   const auto rowid = EffectiveMutationExpression(
       assignments, BoundMutationField{.column = target.rowid_alias, .rowid = true});
   if (rowid.has_value()) {
-    if (auto emitted = EmitExpression(*rowid, AssumeValue(update_new_rowid_register_));
+    if (auto emitted = EmitExpression(*rowid, AssumeValue(mut_->update_new_rowid_register));
         !emitted.has_value()) {
       return emitted;
     }
     if (auto integer = Append(MustBeIntegerInstruction{
-            .input = AssumeValue(update_new_rowid_register_),
-            .output = AssumeValue(update_new_rowid_register_),
+            .input = AssumeValue(mut_->update_new_rowid_register),
+            .output = AssumeValue(mut_->update_new_rowid_register),
         });
         !integer.has_value()) {
       return integer;
     }
-  } else if (AssumeValue(update_new_rowid_register_) != AssumeValue(source_rowid_register_)) {
+  } else if (AssumeValue(mut_->update_new_rowid_register) != AssumeValue(source_rowid_register_)) {
     if (auto copied = Append(CopyInstruction{
             .input = AssumeValue(source_rowid_register_),
-            .output = AssumeValue(update_new_rowid_register_),
+            .output = AssumeValue(mut_->update_new_rowid_register),
         });
         !copied.has_value()) {
       return copied;
     }
     if (auto integer = Append(MustBeIntegerInstruction{
-            .input = AssumeValue(update_new_rowid_register_),
-            .output = AssumeValue(update_new_rowid_register_),
+            .input = AssumeValue(mut_->update_new_rowid_register),
+            .output = AssumeValue(mut_->update_new_rowid_register),
         });
         !integer.has_value()) {
       return integer;
@@ -555,7 +555,7 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
   }
   for (std::size_t index = 0; index < target.columns.size(); ++index) {
     const BoundMutationColumn& column = target.columns[index];
-    const RegisterId destination{AssumeValue(update_values_first_).value() +
+    const RegisterId destination{AssumeValue(mut_->update_values_first).value() +
                                  static_cast<std::uint32_t>(index)};
     if (column.generated_kind != GeneratedColumnKind::None) {
       auto null_const = EnsureNullConstant();
@@ -592,62 +592,65 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
     }
   }
   if (skip_row.has_value()) {
-    if (auto nn = EmitNotNullChecks(target, conflict, AssumeValue(update_values_first_), true,
+    if (auto nn = EmitNotNullChecks(target, conflict, AssumeValue(mut_->update_values_first), true,
                                     skip_row, false);
         !nn.has_value()) {
       return nn;
     }
   }
   const bool has_generated = !target.generated_columns.empty();
-  const bool preapply_affinity = target.strict || has_generated || !index_write_cursors_.empty() ||
+  const bool preapply_affinity = target.strict || has_generated ||
+                                 !mut_->index_write_cursors.empty() ||
                                  !target.check_constraints.empty();
   const TableRecordAffinityMode affinity_mode = preapply_affinity
                                                     ? TableRecordAffinityMode::AffinityPreapplied
                                                     : TableRecordAffinityMode::ApplyColumnAffinity;
   if (preapply_affinity) {
-    if (auto applied =
-            EmitMutationValueAffinity(target, AssumeValue(update_values_first_), has_generated);
+    if (auto applied = EmitMutationValueAffinity(target, AssumeValue(mut_->update_values_first),
+                                                 has_generated);
         !applied.has_value()) {
       return applied;
     }
   }
-  if (auto strict = EmitStrictTypeChecks(target, AssumeValue(update_values_first_), has_generated);
+  if (auto strict =
+          EmitStrictTypeChecks(target, AssumeValue(mut_->update_values_first), has_generated);
       !strict.has_value()) {
     return strict;
   }
   if (has_generated) {
-    if (auto gen = EmitGeneratedColumns(target, AssumeValue(update_values_first_),
-                                        AssumeValue(update_new_rowid_register_), false);
+    if (auto gen = EmitGeneratedColumns(target, AssumeValue(mut_->update_values_first),
+                                        AssumeValue(mut_->update_new_rowid_register), false);
         !gen.has_value()) {
       return gen;
     }
     if (skip_row.has_value()) {
-      if (auto gen_nn = EmitNotNullChecks(target, conflict, AssumeValue(update_values_first_), true,
-                                          skip_row, true);
+      if (auto gen_nn = EmitNotNullChecks(target, conflict, AssumeValue(mut_->update_values_first),
+                                          true, skip_row, true);
           !gen_nn.has_value()) {
         return gen_nn;
       }
     }
   }
   if (skip_row.has_value()) {
-    if (auto checks = EmitCheckConstraints(target, conflict, AssumeValue(update_values_first_),
-                                           AssumeValue(update_new_rowid_register_), true, skip_row);
+    if (auto checks =
+            EmitCheckConstraints(target, conflict, AssumeValue(mut_->update_values_first),
+                                 AssumeValue(mut_->update_new_rowid_register), true, skip_row);
         !checks.has_value()) {
       return checks;
     }
   }
   return Append(BuildTableRecordInstruction{
-      .cursor = AssumeValue(write_cursor_),
-      .first_value = AssumeValue(update_values_first_),
+      .cursor = AssumeValue(mut_->write_cursor),
+      .first_value = AssumeValue(mut_->update_values_first),
       .value_count = static_cast<std::uint32_t>(target.columns.size()),
-      .output = AssumeValue(update_record_register_),
+      .output = AssumeValue(mut_->update_record_register),
       .affinity_mode = affinity_mode,
   });
 }
 
 LoweringResult<void> PlanLowerer::EmitUpdatePoint(Label skip_row) {
-  if (!write_cursor_.has_value() || !source_rowid_register_.has_value() ||
-      !update_new_rowid_register_.has_value() || !update_record_register_.has_value()) {
+  if (!mut_->write_cursor.has_value() || !source_rowid_register_.has_value() ||
+      !mut_->update_new_rowid_register.has_value() || !mut_->update_record_register.has_value()) {
     return std::unexpected(InternalFailure("UPDATE point mutation resources are incomplete"));
   }
   if (auto prepared = PrepareUpdateRecord(skip_row); !prepared.has_value()) {
@@ -656,13 +659,13 @@ LoweringResult<void> PlanLowerer::EmitUpdatePoint(Label skip_row) {
   const BoundMutationTarget& target = bound_update_->target();
   std::optional<Label> skip_slot = skip_row;
   if (auto unique = EmitUniquenessChecks(target, bound_update_->conflict_action(),
-                                         AssumeValue(update_values_first_),
-                                         AssumeValue(update_new_rowid_register_),
+                                         AssumeValue(mut_->update_values_first),
+                                         AssumeValue(mut_->update_new_rowid_register),
                                          AssumeValue(source_rowid_register_), true, skip_slot);
       !unique.has_value()) {
     return unique;
   }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+  for (const MutationIndexCursor& index_cursor : mut_->index_write_cursors) {
     if (!index_cursor.updated_by_statement) {
       continue;
     }
@@ -677,7 +680,7 @@ LoweringResult<void> PlanLowerer::EmitUpdatePoint(Label skip_row) {
       return mutated;
     }
   }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+  for (const MutationIndexCursor& index_cursor : mut_->index_write_cursors) {
     if (!index_cursor.updated_by_statement) {
       continue;
     }
@@ -685,8 +688,8 @@ LoweringResult<void> PlanLowerer::EmitUpdatePoint(Label skip_row) {
     if (auto mutated =
             EmitGuardedIndexMutation(target, maintenance, index_cursor.cursor,
                                      MutationIndexValueRegisters{
-                                         .first_values = AssumeValue(update_values_first_),
-                                         .rowid = AssumeValue(update_new_rowid_register_),
+                                         .first_values = AssumeValue(mut_->update_values_first),
+                                         .rowid = AssumeValue(mut_->update_new_rowid_register),
                                      },
                                      true);
         !mutated.has_value()) {
@@ -694,10 +697,10 @@ LoweringResult<void> PlanLowerer::EmitUpdatePoint(Label skip_row) {
     }
   }
   return Append(UpdateTableInstruction{
-      .cursor = AssumeValue(write_cursor_),
+      .cursor = AssumeValue(mut_->write_cursor),
       .old_rowid = AssumeValue(source_rowid_register_),
-      .new_rowid = AssumeValue(update_new_rowid_register_),
-      .record = AssumeValue(update_record_register_),
+      .new_rowid = AssumeValue(mut_->update_new_rowid_register),
+      .record = AssumeValue(mut_->update_record_register),
   });
 }
 
@@ -712,21 +715,21 @@ LoweringResult<void> PlanLowerer::EmitPointMutation(PointMutationKind kind, Labe
 }
 
 LoweringResult<void> PlanLowerer::OpenMutationWriteCursors() {
-  if (!write_cursor_.has_value()) {
+  if (!mut_->write_cursor.has_value()) {
     return std::unexpected(InternalFailure("mutation table write cursor is missing"));
   }
-  if (auto opened = Append(OpenWriteCursorInstruction{.cursor = AssumeValue(write_cursor_)});
+  if (auto opened = Append(OpenWriteCursorInstruction{.cursor = AssumeValue(mut_->write_cursor)});
       !opened.has_value()) {
     return opened;
   }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+  for (const MutationIndexCursor& index_cursor : mut_->index_write_cursors) {
     if (auto opened = Append(OpenWriteCursorInstruction{.cursor = index_cursor.cursor});
         !opened.has_value()) {
       return opened;
     }
   }
-  if (conflict_read_cursor_.has_value()) {
-    if (auto opened = Append(OpenReadCursorInstruction{.cursor = *conflict_read_cursor_});
+  if (mut_->conflict_read_cursor.has_value()) {
+    if (auto opened = Append(OpenReadCursorInstruction{.cursor = *mut_->conflict_read_cursor});
         !opened.has_value()) {
       return opened;
     }
@@ -735,28 +738,28 @@ LoweringResult<void> PlanLowerer::OpenMutationWriteCursors() {
 }
 
 LoweringResult<void> PlanLowerer::CloseMutationWriteCursors() {
-  if (conflict_read_cursor_.has_value()) {
-    if (auto closed = Append(CloseCursorInstruction{.cursor = *conflict_read_cursor_});
+  if (mut_->conflict_read_cursor.has_value()) {
+    if (auto closed = Append(CloseCursorInstruction{.cursor = *mut_->conflict_read_cursor});
         !closed.has_value()) {
       return closed;
     }
   }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+  for (const MutationIndexCursor& index_cursor : mut_->index_write_cursors) {
     if (auto closed = Append(CloseWriteCursorInstruction{.cursor = index_cursor.cursor});
         !closed.has_value()) {
       return closed;
     }
   }
-  if (!write_cursor_.has_value()) {
+  if (!mut_->write_cursor.has_value()) {
     return std::unexpected(InternalFailure("mutation table write cursor is missing"));
   }
-  return Append(CloseWriteCursorInstruction{.cursor = AssumeValue(write_cursor_)});
+  return Append(CloseWriteCursorInstruction{.cursor = AssumeValue(mut_->write_cursor)});
 }
 
 LoweringResult<void> PlanLowerer::EmitMutationExact(const PhysicalMutationAccess& access,
                                                     PointMutationKind kind) {
   if (!access.key.has_value() || !read_registers_->cursor.has_value() ||
-      !write_cursor_.has_value()) {
+      !mut_->write_cursor.has_value()) {
     return std::unexpected(InternalFailure("exact mutation access metadata is incomplete"));
   }
 
@@ -850,7 +853,7 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
   }
   const CursorId cursor = AssumeValue(read_registers_->cursor);
   const BoundMutationTarget& target = bound_delete_->target();
-  if (index_write_cursors_.size() != target.indexes.size()) {
+  if (mut_->index_write_cursors.size() != target.indexes.size()) {
     return std::unexpected(InternalFailure("one-pass DELETE index cursor metadata is incomplete"));
   }
 
@@ -867,7 +870,7 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
     }
   }
 
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+  for (const MutationIndexCursor& index_cursor : mut_->index_write_cursors) {
     if (auto opened = Append(OpenWriteCursorInstruction{.cursor = index_cursor.cursor});
         !opened.has_value()) {
       return opened;
@@ -996,7 +999,7 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
       return residuals;
     }
   }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+  for (const MutationIndexCursor& index_cursor : mut_->index_write_cursors) {
     if (index_cursor.target_index >= target.indexes.size()) {
       return std::unexpected(InternalFailure("DELETE index cursor metadata is incomplete"));
     }
@@ -1054,7 +1057,7 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
       return bound;
     }
   }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+  for (const MutationIndexCursor& index_cursor : mut_->index_write_cursors) {
     if (auto closed = Append(CloseWriteCursorInstruction{.cursor = index_cursor.cursor});
         !closed.has_value()) {
       return closed;
@@ -1073,7 +1076,7 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
 }
 
 LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& access) {
-  if (!read_registers_->cursor.has_value() || !write_cursor_.has_value() ||
+  if (!read_registers_->cursor.has_value() || !mut_->write_cursor.has_value() ||
       !source_rowid_register_.has_value()) {
     return std::unexpected(InternalFailure("one-pass UPDATE scan resources are incomplete"));
   }
@@ -1180,13 +1183,13 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
   const BoundMutationTarget& target = bound_update_->target();
   std::optional<Label> skip_slot = *advance;
   if (auto unique = EmitUniquenessChecks(target, bound_update_->conflict_action(),
-                                         AssumeValue(update_values_first_),
-                                         AssumeValue(update_new_rowid_register_),
+                                         AssumeValue(mut_->update_values_first),
+                                         AssumeValue(mut_->update_new_rowid_register),
                                          AssumeValue(source_rowid_register_), true, skip_slot);
       !unique.has_value()) {
     return unique;
   }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+  for (const MutationIndexCursor& index_cursor : mut_->index_write_cursors) {
     if (!index_cursor.updated_by_statement) {
       continue;
     }
@@ -1201,7 +1204,7 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
       return mutated;
     }
   }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+  for (const MutationIndexCursor& index_cursor : mut_->index_write_cursors) {
     if (!index_cursor.updated_by_statement) {
       continue;
     }
@@ -1209,8 +1212,8 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
     if (auto mutated =
             EmitGuardedIndexMutation(target, maintenance, index_cursor.cursor,
                                      MutationIndexValueRegisters{
-                                         .first_values = AssumeValue(update_values_first_),
-                                         .rowid = AssumeValue(update_new_rowid_register_),
+                                         .first_values = AssumeValue(mut_->update_values_first),
+                                         .rowid = AssumeValue(mut_->update_new_rowid_register),
                                      },
                                      true);
         !mutated.has_value()) {
@@ -1219,7 +1222,7 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
   }
   if (auto updated = Append(UpdateCurrentTableInstruction{
           .cursor = cursor,
-          .record = AssumeValue(update_record_register_),
+          .record = AssumeValue(mut_->update_record_register),
       });
       !updated.has_value()) {
     return updated;
@@ -1289,7 +1292,7 @@ LoweringResult<void> PlanLowerer::EmitDelete(const PhysicalDeleteMutation& delet
 
 LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutationAccess& access,
                                                             PointMutationKind kind) {
-  if (!read_registers_->cursor.has_value() || !write_cursor_.has_value() ||
+  if (!read_registers_->cursor.has_value() || !mut_->write_cursor.has_value() ||
       !source_rowid_register_.has_value()) {
     return std::unexpected(InternalFailure("collected mutation scan resources are incomplete"));
   }
@@ -1616,17 +1619,17 @@ LoweringResult<void> PlanLowerer::EmitMutationValueAffinity(const BoundMutationT
 LoweringResult<std::uint32_t> PlanLowerer::EmitMutationIndexKey(
     const BoundMutationTarget& target, const BoundIndexMaintenance& index,
     MutationIndexValueRegisters registers) {
-  if (!mutation_index_key_first_.has_value() || index.terms.empty() ||
-      index.terms.size() > mutation_index_key_capacity_) {
+  if (!mut_->mutation_index_key_first.has_value() || index.terms.empty() ||
+      index.terms.size() > mut_->mutation_index_key_capacity) {
     return std::unexpected(InternalFailure("mutation index key register block is invalid"));
   }
   for (std::size_t term_index = 0; term_index < index.terms.size(); ++term_index) {
     const BoundIndexTerm& term = index.terms[term_index];
-    const RegisterId destination{AssumeValue(mutation_index_key_first_).value() +
+    const RegisterId destination{AssumeValue(mut_->mutation_index_key_first).value() +
                                  static_cast<std::uint32_t>(term_index)};
     if (term.expression.has_value()) {
       const auto saved_binding =
-          std::exchange(check_register_binding_,
+          std::exchange(mut_->check_register_binding,
                         registers.first_values.has_value()
                             ? std::optional<CheckRegisterBinding>{CheckRegisterBinding{
                                   .values_first = *registers.first_values,
@@ -1635,9 +1638,9 @@ LoweringResult<std::uint32_t> PlanLowerer::EmitMutationIndexKey(
                                   .column_count = target.columns.size(),
                                   .rowid_alias = target.rowid_alias,
                               }}
-                            : check_register_binding_);
+                            : mut_->check_register_binding);
       auto emitted = EmitExpression(*term.expression, destination);
-      check_register_binding_ = saved_binding;
+      mut_->check_register_binding = saved_binding;
       if (!emitted.has_value()) {
         return std::unexpected(std::move(emitted.error()));
       }
@@ -1675,13 +1678,13 @@ LoweringResult<std::uint32_t> PlanLowerer::EmitMutationIndexKey(
 }
 
 LoweringResult<void> PlanLowerer::EmitInsert() {
-  if (!write_cursor_.has_value() || !insert_values_first_.has_value() ||
-      !insert_rowid_register_.has_value() || !insert_record_register_.has_value()) {
+  if (!mut_->write_cursor.has_value() || !mut_->insert_values_first.has_value() ||
+      !mut_->insert_rowid_register.has_value() || !mut_->insert_record_register.has_value()) {
     return std::unexpected(InternalFailure("INSERT lowering resources are incomplete"));
   }
   const BoundMutationTarget& target = bound_insert_->target();
-  if (insert_default_constants_.size() != target.columns.size() ||
-      index_write_cursors_.size() != target.indexes.size()) {
+  if (mut_->insert_default_constants.size() != target.columns.size() ||
+      mut_->index_write_cursors.size() != target.indexes.size()) {
     return std::unexpected(InternalFailure("INSERT descriptor metadata is incomplete"));
   }
 
@@ -1689,15 +1692,15 @@ LoweringResult<void> PlanLowerer::EmitInsert() {
     if (auto opened = OpenMutationWriteCursors(); !opened.has_value()) {
       return opened;
     }
-    if (sequence_write_cursor_.has_value()) {
-      if (auto opened = Append(OpenWriteCursorInstruction{.cursor = *sequence_write_cursor_});
+    if (mut_->sequence_write_cursor.has_value()) {
+      if (auto opened = Append(OpenWriteCursorInstruction{.cursor = *mut_->sequence_write_cursor});
           !opened.has_value()) {
         return opened;
       }
       if (auto loaded = Append(LoadAutoIncrementInstruction{
-              .sequence_cursor = *sequence_write_cursor_,
-              .table_name = AssumeValue(autoinc_table_name_constant_),
-              .first_output = AssumeValue(autoinc_state_first_),
+              .sequence_cursor = *mut_->sequence_write_cursor,
+              .table_name = AssumeValue(mut_->autoinc_table_name_constant),
+              .first_output = AssumeValue(mut_->autoinc_state_first),
           });
           !loaded.has_value()) {
         return loaded;
@@ -1707,16 +1710,16 @@ LoweringResult<void> PlanLowerer::EmitInsert() {
   };
 
   const auto close_all_write_cursors = [&]() -> LoweringResult<void> {
-    if (sequence_write_cursor_.has_value()) {
+    if (mut_->sequence_write_cursor.has_value()) {
       if (auto stored = Append(StoreAutoIncrementInstruction{
-              .sequence_cursor = *sequence_write_cursor_,
-              .table_name = AssumeValue(autoinc_table_name_constant_),
-              .first_state = AssumeValue(autoinc_state_first_),
+              .sequence_cursor = *mut_->sequence_write_cursor,
+              .table_name = AssumeValue(mut_->autoinc_table_name_constant),
+              .first_state = AssumeValue(mut_->autoinc_state_first),
           });
           !stored.has_value()) {
         return stored;
       }
-      if (auto closed = Append(CloseWriteCursorInstruction{.cursor = *sequence_write_cursor_});
+      if (auto closed = Append(CloseWriteCursorInstruction{.cursor = *mut_->sequence_write_cursor});
           !closed.has_value()) {
         return closed;
       }
@@ -1725,11 +1728,11 @@ LoweringResult<void> PlanLowerer::EmitInsert() {
   };
 
   if (const auto source_query = bound_insert_->source_query(); source_query.has_value()) {
-    if (!insert_source_relation_.has_value() || !insert_source_cursor_.has_value()) {
+    if (!mut_->insert_source_relation.has_value() || !mut_->insert_source_cursor.has_value()) {
       return std::unexpected(InternalFailure("INSERT SELECT relation descriptors are missing"));
     }
-    const RelationId source_relation = *insert_source_relation_;
-    const CursorId source_cursor = *insert_source_cursor_;
+    const RelationId source_relation = *mut_->insert_source_relation;
+    const CursorId source_cursor = *mut_->insert_source_cursor;
     const BoundQueryId source_id = *source_query;
     if (source_id.value() == 0U || source_id.value() > statement_.query_frames.size()) {
       return std::unexpected(InternalFailure("INSERT SELECT source query frame is out of range"));
@@ -1782,14 +1785,14 @@ LoweringResult<void> PlanLowerer::EmitInsert() {
       if (!fields[idx].effective) {
         continue;
       }
-      RegisterId dest = AssumeValue(insert_rowid_register_);
+      RegisterId dest = AssumeValue(mut_->insert_rowid_register);
       if (!fields[idx].target.rowid) {
         const std::optional<std::uint32_t> col_idx =
             TargetColumnIndex(target, AssumeValue(fields[idx].target.column));
         if (!col_idx.has_value()) {
           return std::unexpected(InternalFailure("INSERT SELECT target column is out of range"));
         }
-        dest = RegisterId{AssumeValue(insert_values_first_).value() + *col_idx};
+        dest = RegisterId{AssumeValue(mut_->insert_values_first).value() + *col_idx};
       }
       if (auto read = Append(ReadFieldInstruction{
               .cursor = source_cursor,

@@ -1411,11 +1411,11 @@ LoweringResult<void> PlanLowerer::EmitExpression(BoundExpressionId id, RegisterI
   if (id.value() >= expressions_.size()) [[unlikely]] {
     return EmitInvalidExpression(id, destination);
   }
-  if (grouped_aggregate_query_ &&
+  if (grouped_aggregate_query_ && agg_state_.has_value() &&
       read_registers_->aggregate_expression_source ==
           lowering_internal::AggregateExpressionSource::Representative &&
-      id.value() < grouped_key_expression_registers_.size() &&
-      grouped_key_expression_registers_[id.value()].has_value()) {
+      id.value() < agg_state_->grouped_key_expression_registers.size() &&
+      agg_state_->grouped_key_expression_registers[id.value()].has_value()) {
     return EmitRepresentativeExpression(id, destination);
   }
   if (id.value() < covering_index_expressions_.size() &&
@@ -1472,11 +1472,11 @@ PlanLowerer::ExpressionEmitter PlanLowerer::SelectExpressionEmitter(BoundExpress
   if (id.value() >= expressions_.size()) {
     return &PlanLowerer::EmitInvalidExpression;
   }
-  if (grouped_aggregate_query_ &&
+  if (grouped_aggregate_query_ && agg_state_.has_value() &&
       read_registers_->aggregate_expression_source ==
           lowering_internal::AggregateExpressionSource::Representative &&
-      id.value() < grouped_key_expression_registers_.size() &&
-      grouped_key_expression_registers_[id.value()].has_value()) {
+      id.value() < agg_state_->grouped_key_expression_registers.size() &&
+      agg_state_->grouped_key_expression_registers[id.value()].has_value()) {
     return &PlanLowerer::EmitRepresentativeExpression;
   }
   if (id.value() < covering_index_expressions_.size() &&
@@ -1530,7 +1530,7 @@ LoweringResult<void> PlanLowerer::EmitUnsupportedExpression(BoundExpressionId, R
 LoweringResult<void> PlanLowerer::EmitRepresentativeExpression(BoundExpressionId id,
                                                                RegisterId destination) {
   return Append(CopyInstruction{
-      .input = AssumeValue(grouped_key_expression_registers_[id.value()]),
+      .input = AssumeValue(AssumeValue(agg_state_).grouped_key_expression_registers[id.value()]),
       .output = destination,
   });
 }

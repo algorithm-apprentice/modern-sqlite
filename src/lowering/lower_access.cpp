@@ -1564,12 +1564,21 @@ LoweringResult<void> PlanLowerer::EmitRowIdLookup(const PhysicalRowIdLookupNode&
   if (!positioned.has_value()) {
     return std::unexpected(std::move(positioned.error()));
   }
-  auto sought =
-      ConvertProgramResult(AssumeValue(builder_).EmitSeekRowId(AssumeValue(read_registers_->cursor),
-                                                               *key, AssumeValue(missing)),
-                           "unable to emit rowid seek");
-  if (!sought.has_value()) {
-    return std::unexpected(std::move(sought.error()));
+  if (!AssumeValue(builder_).TryAppendPatchedFast(
+          SeekRowIdInstruction{
+              .cursor = AssumeValue(read_registers_->cursor),
+              .key = *key,
+              .missing_target = InstructionAddress{0},
+              .mode = RowIdSeekMode::Equal,
+          },
+          AssumeValue(missing))) [[unlikely]] {
+    if (auto sought = ConvertProgramStatus(
+            AssumeValue(builder_).EmitSeekRowId(AssumeValue(read_registers_->cursor), *key,
+                                                AssumeValue(missing)),
+            "unable to emit rowid seek");
+        !sought.has_value()) {
+      return sought;
+    }
   }
   if (auto filters = EmitFilters(*positioned); !filters.has_value()) {
     return filters;
