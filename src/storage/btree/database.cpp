@@ -24,6 +24,7 @@ namespace {
 constexpr int kAbortRollbackSqliteCode = 516;
 constexpr std::size_t kOverflowPageListGrowthFactor = 2U;
 
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
 struct RawLeafCellDecodeParams {
   const std::byte* page_data = nullptr;
   std::size_t ptr_off = 0U;
@@ -77,6 +78,7 @@ struct RawLeafCellDecodeParams {
   local_payload_out = ByteView{ptr + cursor, payload_size};
   return true;
 }
+#endif
 
 [[nodiscard]] Error CursorMisuse(std::string_view message) noexcept {
   return Error::Misuse(message);
@@ -592,8 +594,8 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
       return true;
     }
     std::size_t child_slot = 0U;
-    bool searched = false;
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    bool searched = false;
     if (n >= 16U) [[likely]] {
       PageFrame::IndexPivotHint& hint = peek->index_pivot_hint();
       if (hint.state != 6U || hint.key != hkey || hint.cell_count != n) {
@@ -627,8 +629,8 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
         }
       }
     }
-#endif
     if (!searched) {
+#endif
       BtreePageSearchResult search{};
       if (!page_view.TrySearchRowid(rowid, search)) {
         const auto slow = page_view.SearchRowid(rowid);
@@ -638,7 +640,9 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
         search = *slow;
       }
       child_slot = search.insertion_index;
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
     }
+#endif
     PageNumber next_page{};
     if (!page_view.TryReadInteriorChild(child_slot, next_page)) {
       return false;

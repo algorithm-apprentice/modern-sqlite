@@ -704,8 +704,8 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
     bool has_rightmost = false;
     PageNumber rightmost_child{};
     BtreePageSearchResult search{};
-    bool searched_raw = false;
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    bool searched_raw = false;
     const PageFrame::HeaderHint& hh = peek->header_hint();
     if (hh.key == hint_key && peek->page_number() == cur_page && ro.size() == page_size)
         [[likely]] {
@@ -742,6 +742,7 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
     }
 #else
     (void)page_size;
+    constexpr bool searched_raw = false;
 #endif
     if (!searched_raw) {
       cached_free.reset();
@@ -890,8 +891,8 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
       updated_fragments = alloc.updated_fragments;
     }
 
-    bool keep_leaf_bounds = false;
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    bool keep_leaf_bounds = false;
     PageFrame::IndexPivotHint& leaf_hint = peek->index_pivot_hint();
     if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
       const std::uint64_t pkey =
@@ -911,6 +912,8 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
                                   ((8U - leaf_hint.prefix_len) * 8U)) == leaf_hint.prefix_word));
       }
     }
+#else
+    constexpr bool keep_leaf_bounds = false;
 #endif
     const MutableByteView writable = pager_->TryBorrowUnpinnedWritableSlot(
         cur_slot, cur_page,
@@ -1050,8 +1053,8 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
     bool has_rightmost = false;
     PageNumber rightmost_child{};
     BtreePageSearchResult search{};
-    bool searched_raw = false;
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    bool searched_raw = false;
     const PageFrame::HeaderHint& hh = peek->header_hint();
     if (hh.key == hint_key && peek->page_number() == cur_page && ro.size() == page_size)
         [[likely]] {
@@ -1089,6 +1092,7 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
     }
 #else
     (void)page_size;
+    constexpr bool searched_raw = false;
 #endif
     if (!searched_raw) {
       cached_free.reset();
@@ -1215,8 +1219,8 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
                            plan)) {
       return StatusKind::Fallback;
     }
-    bool keep_leaf_bounds = false;
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    bool keep_leaf_bounds = false;
     PageFrame::IndexPivotHint& leaf_hint = peek->index_pivot_hint();
     if (!plan.empties_root && search.cell_index > 0U && search.cell_index + 1U < plan.cell_count) {
       if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
@@ -1231,6 +1235,8 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
                             leaf_hint.cell_count == plan.cell_count);
       }
     }
+#else
+    constexpr bool keep_leaf_bounds = false;
 #endif
     const MutableByteView writable = pager_->TryBorrowUnpinnedWritableSlot(
         cur_slot, cur_page,
