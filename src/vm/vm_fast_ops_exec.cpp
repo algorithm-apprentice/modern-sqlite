@@ -836,6 +836,19 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         }
         continue;
       }
+      case FastOpCode::MustBeInteger: {
+        const SqlValue& src = regs[op.a];
+        if (src.type() == SqlValueType::Integer) [[likely]] {
+          SqlValueAccess::SetInteger(regs[op.c], SqlValueAccess::Integer(src));
+          continue;
+        }
+        const std::optional<std::int64_t> integer = vm_detail::LosslessRowId(src);
+        if (!integer.has_value()) [[unlikely]] {
+          return fail_step(op.orig_pc, VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
+        }
+        SqlValueAccess::SetInteger(regs[op.c], *integer);
+        continue;
+      }
       case FastOpCode::ApplyAffinity: {
         if (op.a == op.c &&
             vm_detail::IsNoOpInPlaceAffinity(regs[op.a], static_cast<TypeAffinity>(op.flags),
@@ -1576,6 +1589,12 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
                           .arg_count = arg_count,
                           .loc = {.orig_pc = op.orig_pc, .step_count = step_instruction_count},
                       })) {
+          return false;
+        }
+        continue;
+      }
+      case FastOpCode::AggregateControl: {
+        if (!ExecFastAggregateControl(op, step_instruction_count)) {
           return false;
         }
         continue;

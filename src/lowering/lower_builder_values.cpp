@@ -573,23 +573,15 @@ LoweringResult<void> PlanLowerer::BindLabelSlow(Label label) {
   return {};
 }
 
-LoweringResult<void> PlanLowerer::EmitJump(Label target) {
-  auto emitted = ConvertProgramResult(AssumeValue(builder_).EmitJump(target),
-                                      lowering_internal::kEmitJumpFailureDetail);
-  if (!emitted.has_value()) {
-    return std::unexpected(std::move(emitted.error()));
-  }
-  return {};
+LoweringResult<void> PlanLowerer::EmitJumpSlow(Label target) {
+  return ConvertProgramStatus(AssumeValue(builder_).EmitJump(target),
+                              lowering_internal::kEmitJumpFailureDetail);
 }
 
-LoweringResult<void> PlanLowerer::EmitJumpIf(RegisterId input, JumpCondition condition,
-                                             Label target) {
-  auto emitted = ConvertProgramResult(AssumeValue(builder_).EmitJumpIf(input, condition, target),
-                                      lowering_internal::kEmitConditionalJumpFailureDetail);
-  if (!emitted.has_value()) {
-    return std::unexpected(std::move(emitted.error()));
-  }
-  return {};
+LoweringResult<void> PlanLowerer::EmitJumpIfSlow(RegisterId input, JumpCondition condition,
+                                                 Label target) {
+  return ConvertProgramStatus(AssumeValue(builder_).EmitJumpIf(input, condition, target),
+                              lowering_internal::kEmitConditionalJumpFailureDetail);
 }
 
 std::optional<std::size_t> PlanLowerer::ExpressionArgumentCount(
@@ -1398,55 +1390,60 @@ LoweringResult<std::optional<PlanLowerer::DirectColumnSource>> PlanLowerer::Find
 
 LoweringResult<void> PlanLowerer::EmitColumnValue(const BoundColumnExpression& column,
                                                   RegisterId destination) {
-  if (check_register_binding_.has_value()) {
-    const CheckRegisterBinding& binding = *check_register_binding_;
-    if (column.column.value() >= binding.source_column_begin &&
-        column.column.value() < binding.source_column_begin + binding.column_count) {
-      const std::size_t col_index = column.column.value() - binding.source_column_begin;
-      if (binding.rowid_alias.has_value() && binding.rowid_alias->value == col_index) {
-        return Append(CopyInstruction{.input = binding.rowid_register, .output = destination});
+  if (mut_ != nullptr) [[unlikely]] {
+    if (mut_->check_register_binding.has_value()) {
+      const CheckRegisterBinding& binding = *mut_->check_register_binding;
+      if (column.column.value() >= binding.source_column_begin &&
+          column.column.value() < binding.source_column_begin + binding.column_count) {
+        const std::size_t col_index = column.column.value() - binding.source_column_begin;
+        if (binding.rowid_alias.has_value() && binding.rowid_alias->value == col_index) {
+          return Append(CopyInstruction{.input = binding.rowid_register, .output = destination});
+        }
+        return Append(CopyInstruction{
+            .input =
+                RegisterId{binding.values_first.value() + static_cast<std::uint32_t>(col_index)},
+            .output = destination,
+        });
       }
-      return Append(CopyInstruction{
-          .input = RegisterId{binding.values_first.value() + static_cast<std::uint32_t>(col_index)},
-          .output = destination,
-      });
     }
-  }
-  if (bound_insert_ != nullptr && !bound_insert_->upserts().empty()) {
-    const BoundMutationTarget& target = bound_insert_->target();
-    const std::size_t col_count = target.columns.size();
-    const std::size_t target_begin = bound_insert_->target_source_column_begin();
-    if (bound_insert_->target_source_id().has_value() && column.column.value() >= target_begin &&
-        column.column.value() < target_begin + col_count) {
-      if (!upsert_target_row_first_.has_value() || !mutation_conflict_rowid_register_.has_value()) {
-        return std::unexpected(InternalFailure("UPSERT target row registers are unavailable"));
+    if (bound_insert_ != nullptr && !bound_insert_->upserts().empty()) {
+      const BoundMutationTarget& target = bound_insert_->target();
+      const std::size_t col_count = target.columns.size();
+      const std::size_t target_begin = bound_insert_->target_source_column_begin();
+      if (bound_insert_->target_source_id().has_value() && column.column.value() >= target_begin &&
+          column.column.value() < target_begin + col_count) {
+        if (!mut_->upsert_target_row_first.has_value() ||
+            !mut_->mutation_conflict_rowid_register.has_value()) {
+          return std::unexpected(InternalFailure("UPSERT target row registers are unavailable"));
+        }
+        const std::size_t col_index = column.column.value() - target_begin;
+        if (target.rowid_alias.has_value() && target.rowid_alias->value == col_index) {
+          return Append(CopyInstruction{.input = *mut_->mutation_conflict_rowid_register,
+                                        .output = destination});
+        }
+        return Append(CopyInstruction{
+            .input = RegisterId{mut_->upsert_target_row_first->value() +
+                                static_cast<std::uint32_t>(col_index)},
+            .output = destination,
+        });
       }
-      const std::size_t col_index = column.column.value() - target_begin;
-      if (target.rowid_alias.has_value() && target.rowid_alias->value == col_index) {
-        return Append(
-            CopyInstruction{.input = *mutation_conflict_rowid_register_, .output = destination});
+      const std::size_t excl_begin = bound_insert_->excluded_source_column_begin();
+      if (bound_insert_->excluded_source_id().has_value() && column.column.value() >= excl_begin &&
+          column.column.value() < excl_begin + col_count) {
+        if (!mut_->insert_values_first.has_value() || !mut_->insert_rowid_register.has_value()) {
+          return std::unexpected(InternalFailure("UPSERT excluded row registers are unavailable"));
+        }
+        const std::size_t col_index = column.column.value() - excl_begin;
+        if (target.rowid_alias.has_value() && target.rowid_alias->value == col_index) {
+          return Append(
+              CopyInstruction{.input = *mut_->insert_rowid_register, .output = destination});
+        }
+        return Append(CopyInstruction{
+            .input = RegisterId{mut_->insert_values_first->value() +
+                                static_cast<std::uint32_t>(col_index)},
+            .output = destination,
+        });
       }
-      return Append(CopyInstruction{
-          .input =
-              RegisterId{upsert_target_row_first_->value() + static_cast<std::uint32_t>(col_index)},
-          .output = destination,
-      });
-    }
-    const std::size_t excl_begin = bound_insert_->excluded_source_column_begin();
-    if (bound_insert_->excluded_source_id().has_value() && column.column.value() >= excl_begin &&
-        column.column.value() < excl_begin + col_count) {
-      if (!insert_values_first_.has_value() || !insert_rowid_register_.has_value()) {
-        return std::unexpected(InternalFailure("UPSERT excluded row registers are unavailable"));
-      }
-      const std::size_t col_index = column.column.value() - excl_begin;
-      if (target.rowid_alias.has_value() && target.rowid_alias->value == col_index) {
-        return Append(CopyInstruction{.input = *insert_rowid_register_, .output = destination});
-      }
-      return Append(CopyInstruction{
-          .input =
-              RegisterId{insert_values_first_->value() + static_cast<std::uint32_t>(col_index)},
-          .output = destination,
-      });
     }
   }
   if (bound_select_ != nullptr && !bound_select_->query().captures.empty()) [[unlikely]] {
@@ -1567,27 +1564,30 @@ LoweringResult<void> PlanLowerer::EmitCursorRowIdValue(BoundSourceId source,
 
 LoweringResult<void> PlanLowerer::EmitRowIdValue(const BoundRowIdExpression& rowid,
                                                  RegisterId destination) {
-  if (check_register_binding_.has_value()) {
-    return Append(CopyInstruction{
-        .input = check_register_binding_->rowid_register,
-        .output = destination,
-    });
-  }
-  if (bound_insert_ != nullptr && !bound_insert_->upserts().empty()) {
-    if (bound_insert_->excluded_source_id().has_value() &&
-        rowid.source == *bound_insert_->excluded_source_id()) {
-      if (!insert_rowid_register_.has_value()) {
-        return std::unexpected(InternalFailure("UPSERT excluded rowid register is unavailable"));
-      }
-      return Append(CopyInstruction{.input = *insert_rowid_register_, .output = destination});
+  if (mut_ != nullptr) [[unlikely]] {
+    if (mut_->check_register_binding.has_value()) {
+      return Append(CopyInstruction{
+          .input = mut_->check_register_binding->rowid_register,
+          .output = destination,
+      });
     }
-    if (bound_insert_->target_source_id().has_value() &&
-        rowid.source == *bound_insert_->target_source_id()) {
-      if (!mutation_conflict_rowid_register_.has_value()) {
-        return std::unexpected(InternalFailure("UPSERT target rowid register is unavailable"));
+    if (bound_insert_ != nullptr && !bound_insert_->upserts().empty()) {
+      if (bound_insert_->excluded_source_id().has_value() &&
+          rowid.source == *bound_insert_->excluded_source_id()) {
+        if (!mut_->insert_rowid_register.has_value()) {
+          return std::unexpected(InternalFailure("UPSERT excluded rowid register is unavailable"));
+        }
+        return Append(
+            CopyInstruction{.input = *mut_->insert_rowid_register, .output = destination});
       }
-      return Append(
-          CopyInstruction{.input = *mutation_conflict_rowid_register_, .output = destination});
+      if (bound_insert_->target_source_id().has_value() &&
+          rowid.source == *bound_insert_->target_source_id()) {
+        if (!mut_->mutation_conflict_rowid_register.has_value()) {
+          return std::unexpected(InternalFailure("UPSERT target rowid register is unavailable"));
+        }
+        return Append(CopyInstruction{.input = *mut_->mutation_conflict_rowid_register,
+                                      .output = destination});
+      }
     }
   }
   auto owner = SourceFrame(BoundSourceLeafIdentity{.source = rowid.source});
@@ -1659,13 +1659,13 @@ LoweringResult<void> PlanLowerer::EmitAggregateResult(const BoundAggregateCallEx
     }
     return (*owner)->EmitAggregateResult(call, destination);
   }
-  if ((!global_aggregate_query_ && !grouped_aggregate_query_) ||
-      call.invocation.value() >= aggregate_result_registers_.size() ||
-      !aggregate_result_registers_[call.invocation.value()].has_value()) {
+  if ((!global_aggregate_query_ && !grouped_aggregate_query_) || !agg_state_.has_value() ||
+      call.invocation.value() >= agg_state_->result_registers.size() ||
+      !agg_state_->result_registers[call.invocation.value()].has_value()) {
     return std::unexpected(InternalFailure("aggregate call has no finalized register"));
   }
   return Append(CopyInstruction{
-      .input = AssumeValue(aggregate_result_registers_[call.invocation.value()]),
+      .input = AssumeValue(agg_state_->result_registers[call.invocation.value()]),
       .output = destination,
   });
 }

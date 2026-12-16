@@ -7193,5 +7193,145 @@ TEST(BytecodeProgramTest, ExecutionSummaryAndRecycledInPlaceBuilderHandleOverflo
   }
 }
 
+TEST(BytecodeProgramTest, FastVerifierMatchesCanonicalForRelationsAndEphemeralCursors) {
+  const auto check_parity = [](auto make_input) {
+    const ProgramInput copy_in = make_input();
+    const auto canonical = BytecodeProgram::Create(copy_in);
+    ASSERT_TRUE(canonical.has_value());
+    ProgramInput move_in = make_input();
+    const auto fast = BytecodeProgram::Create(std::move(move_in));
+    ASSERT_TRUE(fast.has_value());
+    EXPECT_TRUE(fast->execution_summary().instruction_summary_valid);
+    EXPECT_EQ(canonical->verification_metrics(), fast->verification_metrics());
+  };
+
+  // 1. Materialized relation + EphemeralTable cursor (CTE materialization pattern).
+  const auto make_materialized = []() {
+    ProgramInput input{};
+    input.register_count = 3U;
+    input.constants.push_back(SqlValue::Integer(42));
+    input.symbols.emplace_back("BINARY");
+    input.relations.push_back(OrderingRecordDescriptor{
+        .field_count = 1U,
+        .key_field_count = 1U,
+        .key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}},
+        .relation_purpose = RelationPurpose::Materialized,
+    });
+    input.cursors.push_back(ReadCursorDescriptor{
+        .root_page = RootPageNumber(0),
+        .storage = CursorStorageKind::EphemeralTable,
+        .record_field_count = 2U,
+        .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField,
+                                     .record_field = 1U}},
+        .index_columns = {},
+        .relation = Relation(0),
+    });
+    input.instructions = {
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+        OpenRelationInstruction{.relation = Relation(0)},
+        InsertRelationInstruction{.relation = Relation(0),
+                                  .first_value = Reg(0),
+                                  .value_count = 1U,
+                                  .mode = RelationInsertMode::KeepExisting,
+                                  .duplicate_target = Address(3)},
+        SealRelationInstruction{.relation = Relation(0)},
+        OpenReadCursorInstruction{.cursor = Cursor(0)},
+        RewindInstruction{.cursor = Cursor(0), .empty_target = Address(9)},
+        ReadRowIdInstruction{.cursor = Cursor(0), .output = Reg(1)},
+        ReadFieldInstruction{.cursor = Cursor(0), .field = Field(0), .output = Reg(2)},
+        NextInstruction{.cursor = Cursor(0), .next_target = Address(6)},
+        CloseCursorInstruction{.cursor = Cursor(0)},
+        CloseRelationInstruction{.relation = Relation(0)},
+        HaltInstruction{},
+    };
+    return input;
+  };
+  check_parity(make_materialized);
+
+  // Closing a relation while its borrowing cursor is still open must be rejected identically.
+  {
+    auto close_while_borrowed = make_materialized();
+    close_while_borrowed.instructions[9] = CloseRelationInstruction{.relation = Relation(0)};
+    close_while_borrowed.instructions[10] = CloseCursorInstruction{.cursor = Cursor(0)};
+    const auto can_err = BytecodeProgram::Create(close_while_borrowed);
+    ASSERT_FALSE(can_err.has_value());
+    EXPECT_EQ(ProgramErrorCode::CursorStateConflict, can_err.error().code);
+    const auto fast_err = BytecodeProgram::Create(std::move(close_while_borrowed));
+    ASSERT_FALSE(fast_err.has_value());
+    EXPECT_EQ(ProgramErrorCode::CursorStateConflict, fast_err.error().code);
+  }
+
+  // 2. Lookup relation + EphemeralIndex SeekRelationPrefix / NextRelationPrefix.
+  const auto make_lookup_prefix = []() {
+    ProgramInput input{};
+    input.register_count = 3U;
+    input.constants.push_back(SqlValue::Integer(7));
+    input.constants.push_back(SqlValue::Integer(99));
+    input.symbols.emplace_back("BINARY");
+    input.relations.push_back(LookupRelationDescriptor());
+    input.cursors.push_back(LookupCursorDescriptor());
+    input.instructions = {
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+        LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
+        OpenRelationInstruction{.relation = Relation(0)},
+        InsertRelationInstruction{.relation = Relation(0),
+                                  .first_value = Reg(0),
+                                  .value_count = 2U,
+                                  .mode = RelationInsertMode::KeepExisting,
+                                  .duplicate_target = Address(4)},
+        SealRelationInstruction{.relation = Relation(0)},
+        OpenReadCursorInstruction{.cursor = Cursor(0)},
+        SeekRelationPrefixInstruction{.cursor = Cursor(0),
+                                      .first_key = Reg(0),
+                                      .key_count = 1U,
+                                      .missing_target = Address(9)},
+        ReadFieldInstruction{.cursor = Cursor(0), .field = Field(0), .output = Reg(2)},
+        NextRelationPrefixInstruction{
+            .cursor = Cursor(0), .first_key = Reg(0), .key_count = 1U, .next_target = Address(7)},
+        CloseCursorInstruction{.cursor = Cursor(0)},
+        CloseRelationInstruction{.relation = Relation(0)},
+        HaltInstruction{},
+    };
+    return input;
+  };
+  check_parity(make_lookup_prefix);
+
+  // 3. Membership relation (ContainsRelation / DeleteRelation / RewindRelation /
+  // ReadRelationField).
+  const auto make_membership = []() {
+    ProgramInput input{};
+    input.register_count = 2U;
+    input.constants.push_back(SqlValue::Integer(5));
+    input.symbols.emplace_back("BINARY");
+    input.relations.push_back(OrderingRecordDescriptor{
+        .field_count = 1U,
+        .key_field_count = 1U,
+        .key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}},
+        .relation_purpose = RelationPurpose::Membership,
+    });
+    input.instructions = {
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+        OpenRelationInstruction{.relation = Relation(0)},
+        InsertRelationInstruction{.relation = Relation(0),
+                                  .first_value = Reg(0),
+                                  .value_count = 1U,
+                                  .mode = RelationInsertMode::KeepExisting,
+                                  .duplicate_target = Address(3)},
+        ContainsRelationInstruction{.relation = Relation(0),
+                                    .first_key = Reg(0),
+                                    .key_count = 1U,
+                                    .found_target = Address(5)},
+        DeleteRelationInstruction{.relation = Relation(0), .first_key = Reg(0), .key_count = 1U},
+        RewindRelationInstruction{.relation = Relation(0), .empty_target = Address(8)},
+        ReadRelationFieldInstruction{.relation = Relation(0), .field = 0U, .output = Reg(1)},
+        NextRelationInstruction{.relation = Relation(0), .next_target = Address(6)},
+        CloseRelationInstruction{.relation = Relation(0)},
+        HaltInstruction{},
+    };
+    return input;
+  };
+  check_parity(make_membership);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

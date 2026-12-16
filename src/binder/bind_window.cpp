@@ -157,8 +157,9 @@ bool StatementBinder::BuiltinWindowFunctionAcceptsArity(BoundWindowFunctionKind 
 }
 
 BindExpected<void> StatementBinder::PrepareNamedWindows(const SelectCore& core) {
-  active_named_windows_.clear();
-  active_named_windows_.reserve(core.windows.size());
+  auto& named_windows = EnsureCold().active_named_windows;
+  named_windows.clear();
+  named_windows.reserve(core.windows.size());
   for (const NamedWindowDefinition& def : core.windows) {
     auto name = Dequote(def.name);
     if (!name.has_value()) {
@@ -181,7 +182,7 @@ BindExpected<void> StatementBinder::PrepareNamedWindows(const SelectCore& core) 
       if (!base_name.has_value()) {
         return std::unexpected(std::move(base_name.error()));
       }
-      const ResolvedNamedWindow* base = FindResolvedWindow(active_named_windows_, *base_name);
+      const ResolvedNamedWindow* base = FindResolvedWindow(named_windows, *base_name);
       if (base == nullptr) {
         return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, *spec.base_name,
                                            "no such window: " + *base_name));
@@ -206,7 +207,7 @@ BindExpected<void> StatementBinder::PrepareNamedWindows(const SelectCore& core) 
         resolved.order_by = base->order_by;
       }
     }
-    active_named_windows_.push_back(std::move(resolved));
+    named_windows.push_back(std::move(resolved));
   }
   return {};
 }
@@ -292,7 +293,8 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
     if (!win_name.has_value()) {
       return std::unexpected(std::move(win_name.error()));
     }
-    const ResolvedNamedWindow* found = FindResolvedWindow(active_named_windows_, *win_name);
+    const ResolvedNamedWindow* found =
+        cold_.has_value() ? FindResolvedWindow(cold_->active_named_windows, *win_name) : nullptr;
     if (found == nullptr) {
       return RejectExpression(BindErrorCode::AggregateMisuse, base_span,
                               "no such window: " + *win_name);
@@ -319,7 +321,8 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
       if (!base_name.has_value()) {
         return std::unexpected(std::move(base_name.error()));
       }
-      const ResolvedNamedWindow* base = FindResolvedWindow(active_named_windows_, *base_name);
+      const ResolvedNamedWindow* base =
+          cold_.has_value() ? FindResolvedWindow(cold_->active_named_windows, *base_name) : nullptr;
       if (base == nullptr) {
         return RejectExpression(BindErrorCode::AggregateMisuse, *over.base_name,
                                 "no such window: " + *base_name);
@@ -528,16 +531,17 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
     return std::unexpected(std::move(bound_end_offset.error()));
   }
 
-  if (active_windows_.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  auto& windows = EnsureCold().active_windows;
+  if (windows.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(
         BinderError(BindErrorCode::InternalInvariant, span, "window invocation count overflow"));
   }
-  const auto window_index = static_cast<std::uint32_t>(active_windows_.size());
+  const auto window_index = static_cast<std::uint32_t>(windows.size());
   ExpressionProperties properties = PropagatedExplicitProperties(bound_arguments);
   properties.contains_window = true;
   properties.contains_aggregate = properties.contains_aggregate || contains_aggregate;
   properties.references_aggregate = properties.references_aggregate || references_aggregate;
-  active_windows_.push_back(PendingWindowInvocation{
+  windows.push_back(PendingWindowInvocation{
       .span = span,
       .kind = kind,
       .aggregate_function = bound_aggregate_fn,
@@ -583,9 +587,10 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
   const bool has_single_core_order =
       ActiveQuery().core_count == 1U && !ActiveQuery().order_by.empty();
 
-  const std::vector<PendingWindowInvocation> pending_windows = std::move(active_windows_);
-  active_windows_.clear();
-  active_named_windows_.clear();
+  auto& cold = EnsureCold();
+  const std::vector<PendingWindowInvocation> pending_windows = std::move(cold.active_windows);
+  cold.active_windows.clear();
+  cold.active_named_windows.clear();
 
   if (impl_->nested_queries.size() + 2U >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(

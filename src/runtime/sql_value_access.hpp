@@ -9,6 +9,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <new>
 #include <optional>
 #include <stdexcept>
@@ -108,7 +109,11 @@ class SqlValueAccess {
     }
   }
   static void Release(SqlValue& value) noexcept {
-    if (value.storage_kind_ != SqlValue::StorageKind::None) {
+    if (value.storage_kind_ == SqlValue::StorageKind::Inline) {
+      std::destroy_at(&value.storage_.inline_bytes);
+      std::construct_at(&value.storage_.scalar);
+      value.storage_kind_ = SqlValue::StorageKind::None;
+    } else if (value.storage_kind_ != SqlValue::StorageKind::None) {
       value.ReleaseAllStorage();
     }
     value.size_ = 0U;
@@ -122,6 +127,12 @@ class SqlValueAccess {
     value.flags_ = 0U;
     value.subtype_ = 0U;
     if (value.storage_kind_ == SqlValue::StorageKind::None) [[likely]] {
+      return;
+    }
+    if (value.storage_kind_ == SqlValue::StorageKind::Inline) {
+      std::destroy_at(&value.storage_.inline_bytes);
+      std::construct_at(&value.storage_.scalar);
+      value.storage_kind_ = SqlValue::StorageKind::None;
       return;
     }
     if (value.storage_kind_ == SqlValue::StorageKind::Retained &&

@@ -83,7 +83,7 @@ template <typename Optional>
 template <typename T>
 [[nodiscard]] LoweringResult<T> ConvertProgramResult(ProgramResult<T> result,
                                                      std::string_view detail) {
-  if (!result.has_value()) {
+  if (!result.has_value()) [[unlikely]] {
     return std::unexpected(ProgramFailure(result.error(), std::string{detail}));
   }
   if constexpr (std::is_void_v<T>) {
@@ -91,6 +91,15 @@ template <typename T>
   } else {
     return std::move(*result);
   }
+}
+
+template <typename T>
+[[nodiscard]] LoweringResult<void> ConvertProgramStatus(ProgramResult<T> result,
+                                                        std::string_view detail) {
+  if (!result.has_value()) [[unlikely]] {
+    return std::unexpected(ProgramFailure(result.error(), std::string{detail}));
+  }
+  return {};
 }
 
 [[nodiscard]] inline StrictColumnType ParseStrictColumnType(std::string_view type_name) noexcept {
@@ -134,29 +143,37 @@ class ProgramBuilderEmitter {
   }
 
   [[nodiscard]] LoweringResult<Label> CreateLabel() {
+    if (auto fast = builder_.TryCreateLabelFast(); fast.has_value()) [[likely]] {
+      return *fast;
+    }
     return ConvertProgramResult(builder_.CreateLabel(), "unable to create a bytecode label");
   }
 
   [[nodiscard]] LoweringResult<void> BindLabel(Label label) {
+    if (builder_.TryBindLabelFast(label)) [[likely]] {
+      return {};
+    }
     return ConvertProgramResult(builder_.BindLabel(label), "unable to bind a bytecode label");
   }
 
   [[nodiscard]] LoweringResult<void> EmitJump(Label target) {
-    auto emitted = ConvertProgramResult(builder_.EmitJump(target), kEmitJumpFailureDetail);
-    if (!emitted.has_value()) {
-      return std::unexpected(std::move(emitted.error()));
+    if (builder_.TryAppendPatchedFast(JumpInstruction{.target = InstructionAddress{0}}, target))
+        [[likely]] {
+      return {};
     }
-    return {};
+    return ConvertProgramStatus(builder_.EmitJump(target), kEmitJumpFailureDetail);
   }
 
   [[nodiscard]] LoweringResult<void> EmitJumpIf(RegisterId input, JumpCondition condition,
                                                 Label target) {
-    auto emitted = ConvertProgramResult(builder_.EmitJumpIf(input, condition, target),
-                                        kEmitConditionalJumpFailureDetail);
-    if (!emitted.has_value()) {
-      return std::unexpected(std::move(emitted.error()));
+    if (builder_.TryAppendPatchedFast(
+            JumpIfInstruction{
+                .condition = condition, .input = input, .target = InstructionAddress{0}},
+            target)) [[likely]] {
+      return {};
     }
-    return {};
+    return ConvertProgramStatus(builder_.EmitJumpIf(input, condition, target),
+                                kEmitConditionalJumpFailureDetail);
   }
 
  private:

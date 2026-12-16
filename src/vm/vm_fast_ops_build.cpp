@@ -54,6 +54,8 @@ using vm_detail::MapJumpIfOp;
 using vm_detail::MarkBasicBlockLeaders;
 using vm_detail::RegPass1;
 using vm_detail::ResolvedCall;
+using vm_detail::SmallBuffer;
+using vm_detail::SmallList;
 
 constexpr std::uint32_t kNoPc = std::numeric_limits<std::uint32_t>::max();
 constexpr std::uint16_t kMaxFastId = 65534U;
@@ -63,67 +65,6 @@ struct FieldKey {
   std::uint16_t cursor = 0;
   std::uint32_t field = 0;
   std::uint16_t reg = 0;
-};
-
-template <typename T, std::size_t InlineN>
-class SmallBuffer final {
- public:
-  SmallBuffer(std::size_t count, const T& init) {
-    if (count <= InlineN) {
-      std::fill_n(inline_.data(), count, init);
-      view_ = std::span<T>{inline_.data(), count};
-    } else {
-      heap_.assign(count, init);
-      view_ = std::span<T>{heap_};
-    }
-  }
-  SmallBuffer(const SmallBuffer&) = delete;
-  SmallBuffer& operator=(const SmallBuffer&) = delete;
-  SmallBuffer(SmallBuffer&&) = delete;
-  SmallBuffer& operator=(SmallBuffer&&) = delete;
-  ~SmallBuffer() = default;
-
-  [[nodiscard]] std::span<T> span() noexcept { return view_; }
-  [[nodiscard]] std::size_t size() const noexcept { return view_.size(); }
-  [[nodiscard]] T& operator[](std::size_t idx) noexcept { return view_[idx]; }
-  [[nodiscard]] const T& operator[](std::size_t idx) const noexcept { return view_[idx]; }
-
- private:
-  std::array<T, InlineN> inline_;
-  std::vector<T> heap_;
-  std::span<T> view_;
-};
-
-template <typename T, std::size_t InlineN>
-class SmallList final {
- public:
-  void clear() noexcept {
-    count_ = 0U;
-    heap_.clear();
-  }
-
-  void push_back(const T& item) {
-    if (!heap_.empty()) {
-      heap_.push_back(item);
-      return;
-    }
-    if (count_ < InlineN) {
-      inline_[count_++] = item;
-      return;
-    }
-    heap_.reserve(InlineN * 2U);
-    heap_.assign(inline_.begin(), inline_.begin() + static_cast<std::ptrdiff_t>(count_));
-    heap_.push_back(item);
-  }
-
-  [[nodiscard]] std::span<const T> span() const noexcept {
-    return heap_.empty() ? std::span<const T>{inline_.data(), count_} : std::span<const T>{heap_};
-  }
-
- private:
-  std::array<T, InlineN> inline_;
-  std::size_t count_ = 0U;
-  std::vector<T> heap_;
 };
 
 [[nodiscard]] std::optional<std::uint16_t> LookupFieldCache(std::span<const FieldKey> cache,
@@ -890,6 +831,67 @@ void Vm::Impl::BuildFastOps() {
           }
           ++pending_steps;
           if (pending_steps >= kStepFlushThreshold) {
+            flush_pending_steps(pc);
+          }
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::OpenAggregate:
+      case InstructionKind::FinalizeAggregate:
+      case InstructionKind::ResetAggregate:
+      case InstructionKind::CloseAggregate: {
+        std::uint8_t aflag = vm_detail::kFastOpFlagAggOpen;
+        std::uint32_t agg_id = 0U;
+        std::uint32_t out_reg = 0U;
+        if (kind == InstructionKind::OpenAggregate) {
+          agg_id = InstructionGet<OpenAggregateInstruction>(ins).aggregate.value();
+        } else if (kind == InstructionKind::FinalizeAggregate) {
+          const auto& op = InstructionGet<FinalizeAggregateInstruction>(ins);
+          aflag = vm_detail::kFastOpFlagAggFinalize;
+          agg_id = op.aggregate.value();
+          out_reg = op.output.value();
+        } else if (kind == InstructionKind::ResetAggregate) {
+          aflag = vm_detail::kFastOpFlagAggReset;
+          agg_id = InstructionGet<ResetAggregateInstruction>(ins).aggregate.value();
+        } else {
+          aflag = vm_detail::kFastOpFlagAggClose;
+          agg_id = InstructionGet<CloseAggregateInstruction>(ins).aggregate.value();
+        }
+        if (agg_id <= kMaxFastId && out_reg <= kMaxFastId && agg_id < aggregates_.size() &&
+            aggregates_[agg_id].function != nullptr &&
+            aggregates_[agg_id].function->builtin_kind() != BuiltinAggregateKind::Other) {
+          fast_ops_.ops.push_back(FastOp{
+              .op = FastOpCode::AggregateControl,
+              .flags = aflag,
+              .a = static_cast<std::uint16_t>(agg_id),
+              .b = 0U,
+              .c = static_cast<std::uint16_t>(out_reg),
+              .d = 0U,
+              .orig_pc = pc,
+          });
+          raw_field_cache.clear();
+          real_field_cache.clear();
+          if (++pending_steps >= kStepFlushThreshold) {
+            flush_pending_steps(pc);
+          }
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::MustBeInteger: {
+        const auto& mbi = InstructionGet<MustBeIntegerInstruction>(ins);
+        if (mbi.input.value() <= kMaxFastId && mbi.output.value() <= kMaxFastId) {
+          fast_ops_.ops.push_back(FastOp{
+              .op = FastOpCode::MustBeInteger,
+              .flags = 0U,
+              .a = resolve_reg(mbi.input),
+              .b = 0U,
+              .c = static_cast<std::uint16_t>(mbi.output.value()),
+              .d = 0U,
+              .orig_pc = pc,
+          });
+          if (++pending_steps >= kStepFlushThreshold) {
             flush_pending_steps(pc);
           }
           continue;
@@ -2049,6 +2051,7 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::NextHashJoin:
         case FastOpCode::NullHashJoin:
         case FastOpCode::StepAggregate:
+        case FastOpCode::AggregateControl:
         case FastOpCode::OpenWrite:
         case FastOpCode::CloseWrite:
         case FastOpCode::ResolveInsertRowId:
@@ -2177,6 +2180,7 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::LogicalNot:
         case FastOpCode::Copy:
         case FastOpCode::RealAffinity:
+        case FastOpCode::MustBeInteger:
           note_fast_read(fop.a, fpc);
           note_fast_write(fop.c, fpc);
           break;
@@ -2222,6 +2226,11 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::CallColumnScalar:
           note_fast_write(fop.d, fpc);
           note_fast_write(fop.c, fpc);
+          break;
+        case FastOpCode::AggregateControl:
+          if (fop.flags == vm_detail::kFastOpFlagAggFinalize) {
+            note_fast_write(fop.c, fpc);
+          }
           break;
         case FastOpCode::StepAggregate:
           for (std::uint32_t i = 0U; i < fop.c; ++i) {

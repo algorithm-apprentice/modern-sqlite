@@ -41,13 +41,18 @@ constexpr void SetAggCap4(std::uint64_t& caps, std::size_t idx,
 }
 
 struct FastDataflowConfig {
+  static constexpr std::uint8_t kNoBorrower = 0xFFU;
+
   std::size_t owned_bytes = 0U;
   std::size_t analysis_words = 0U;
   std::size_t state_words = 0U;
   std::size_t top_n_base = 0U;
+  std::size_t relation_base = 0U;
   std::size_t hash_group_base = 0U;
   std::size_t agg_base = 0U;
   std::size_t agg_count = 0U;
+  bool has_relation_borrowers = false;
+  std::array<std::uint8_t, 16U> relation_borrower_cursor{};
 };
 
 struct FastPackedState {
@@ -73,13 +78,33 @@ template <std::size_t MaxInsns>
   const std::size_t read_cursor_count = input.cursors.size();
   const std::size_t sorter_count = input.sorters.size();
   const std::size_t top_n_count = input.top_ns.size();
+  const std::size_t relation_count = input.relations.size();
   const std::size_t hash_group_count = input.hash_groups.size();
   const std::size_t cmp_count = input.record_comparisons.size();
   const std::size_t res_col_count = input.result_columns.size();
   const std::size_t top_n_base = cfg.top_n_base;
+  const std::size_t relation_base = cfg.relation_base;
   const std::size_t hash_group_base = cfg.hash_group_base;
   const std::size_t agg_base = cfg.agg_base;
   const std::size_t agg_count = cfg.agg_count;
+
+  const auto rel_open = [&](std::uint64_t cap_bits, std::size_t r) noexcept -> bool {
+    const std::uint8_t st = GetCap4(cap_bits, relation_base + r);
+    return st != static_cast<std::uint8_t>(CapabilityState::Closed) &&
+           st != static_cast<std::uint8_t>(CapabilityState::MembershipMaybeReady);
+  };
+  const auto rel_borrower_ok = [&](std::size_t r, bool require_closed,
+                                   std::uint64_t cur_bits) noexcept -> bool {
+    if (!cfg.has_relation_borrowers) {
+      return true;
+    }
+    const std::uint8_t b = cfg.relation_borrower_cursor[r];
+    if (b == FastDataflowConfig::kNoBorrower) {
+      return true;
+    }
+    const CursorState actual = GetCur2(cur_bits, b);
+    return require_closed ? actual == CursorState::Closed : actual != CursorState::Positioned;
+  };
 
   const auto reg_ok = [reg_count](RegisterId r) noexcept -> bool { return r.value() < reg_count; };
   const auto range_ok = [reg_count](RegisterId first, std::uint32_t count) noexcept -> bool {
@@ -449,6 +474,11 @@ template <std::size_t MaxInsns>
           if (c >= read_cursor_count || GetCur2(curs, c) != CursorState::Closed) [[unlikely]] {
             return std::nullopt;
           }
+          if (const auto rel = input.cursors[c].relation; rel.has_value()) {
+            if (!rel_open(caps, rel->value())) [[unlikely]] {
+              return std::nullopt;
+            }
+          }
           SetCur2(curs, c, CursorState::Unpositioned);
           break;
         }
@@ -474,8 +504,17 @@ template <std::size_t MaxInsns>
           const std::size_t c = op.cursor.value();
           if (c >= read_cursor_count ||
               input.cursors[c].storage == CursorStorageKind::VirtualTable ||
+              input.cursors[c].storage == CursorStorageKind::EphemeralIndex ||
               GetCur2(curs, c) == CursorState::Closed || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
+          }
+          if (input.cursors[c].storage == CursorStorageKind::EphemeralTable) {
+            if (const auto rel = input.cursors[c].relation;
+                rel.has_value() && GetCap4(caps, relation_base + rel->value()) !=
+                                       static_cast<std::uint8_t>(CapabilityState::LookupReady))
+                [[unlikely]] {
+              return std::nullopt;
+            }
           }
           peek_mask &= ~(std::uint64_t{1} << c);
           std::uint64_t c_pos = curs;
@@ -497,8 +536,17 @@ template <std::size_t MaxInsns>
           const std::size_t c = op.cursor.value();
           if (c >= read_cursor_count ||
               input.cursors[c].storage == CursorStorageKind::VirtualTable ||
+              input.cursors[c].storage == CursorStorageKind::EphemeralIndex ||
               GetCur2(curs, c) == CursorState::Closed || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
+          }
+          if (input.cursors[c].storage == CursorStorageKind::EphemeralTable) {
+            if (const auto rel = input.cursors[c].relation;
+                rel.has_value() && GetCap4(caps, relation_base + rel->value()) !=
+                                       static_cast<std::uint8_t>(CapabilityState::LookupReady))
+                [[unlikely]] {
+              return std::nullopt;
+            }
           }
           peek_mask &= ~(std::uint64_t{1} << c);
           std::uint64_t c_pos = curs;
@@ -518,8 +566,25 @@ template <std::size_t MaxInsns>
         case InstructionKind::Next: {
           const auto& op = InstructionGet<NextInstruction>(inst);
           const std::size_t c = op.cursor.value();
-          if (c >= read_cursor_count || GetCur2(curs, c) != CursorState::Positioned ||
-              !merge_edge(op.next_target.value(),
+          if (c >= read_cursor_count || GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
+            return std::nullopt;
+          }
+          const ReadCursorDescriptor& cdesc = input.cursors[c];
+          if (cdesc.storage == CursorStorageKind::EphemeralIndex) {
+            if (!cdesc.relation.has_value() ||
+                input.relations[cdesc.relation->value()].relation_purpose !=
+                    RelationPurpose::OrderedLookup ||
+                GetCap4(caps, relation_base + cdesc.relation->value()) !=
+                    static_cast<std::uint8_t>(CapabilityState::LookupReady)) [[unlikely]] {
+              return std::nullopt;
+            }
+          } else if (cdesc.storage == CursorStorageKind::EphemeralTable &&
+                     cdesc.relation.has_value() &&
+                     GetCap4(caps, relation_base + cdesc.relation->value()) !=
+                         static_cast<std::uint8_t>(CapabilityState::LookupReady)) [[unlikely]] {
+            return std::nullopt;
+          }
+          if (!merge_edge(op.next_target.value(),
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
@@ -532,8 +597,19 @@ template <std::size_t MaxInsns>
           const std::size_t c = op.cursor.value();
           if (c >= read_cursor_count ||
               input.cursors[c].storage == CursorStorageKind::VirtualTable ||
-              GetCur2(curs, c) != CursorState::Positioned ||
-              !merge_edge(op.previous_target.value(),
+              input.cursors[c].storage == CursorStorageKind::EphemeralIndex ||
+              GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
+            return std::nullopt;
+          }
+          if (input.cursors[c].storage == CursorStorageKind::EphemeralTable) {
+            if (const auto rel = input.cursors[c].relation;
+                rel.has_value() && GetCap4(caps, relation_base + rel->value()) !=
+                                       static_cast<std::uint8_t>(CapabilityState::LookupReady))
+                [[unlikely]] {
+              return std::nullopt;
+            }
+          }
+          if (!merge_edge(op.previous_target.value(),
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
@@ -603,9 +679,20 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           const ReadCursorDescriptor& desc = input.cursors[c];
-          if (desc.storage != CursorStorageKind::Index || op.key_count == 0U ||
-              op.key_count > desc.index_columns.size() || !range_ok(op.first_key, op.key_count) ||
-              GetCur2(curs, c) == CursorState::Closed) [[unlikely]] {
+          const bool ordered_ephemeral = desc.storage == CursorStorageKind::EphemeralIndex &&
+                                         desc.relation.has_value() &&
+                                         input.relations[desc.relation->value()].relation_purpose ==
+                                             RelationPurpose::OrderedLookup;
+          const std::size_t key_limit = ordered_ephemeral ? 1U : desc.index_columns.size();
+          if ((desc.storage != CursorStorageKind::Index && !ordered_ephemeral) ||
+              op.key_count == 0U || op.key_count > key_limit ||
+              !range_ok(op.first_key, op.key_count) || GetCur2(curs, c) == CursorState::Closed)
+              [[unlikely]] {
+            return std::nullopt;
+          }
+          if (ordered_ephemeral && GetCap4(caps, relation_base + desc.relation->value()) !=
+                                       static_cast<std::uint8_t>(CapabilityState::LookupReady))
+              [[unlikely]] {
             return std::nullopt;
           }
           const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
@@ -633,9 +720,20 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           const ReadCursorDescriptor& desc = input.cursors[c];
-          if (desc.storage != CursorStorageKind::Index || op.key_count == 0U ||
-              op.key_count > desc.index_columns.size() || !range_ok(op.first_key, op.key_count) ||
-              GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
+          const bool ordered_ephemeral = desc.storage == CursorStorageKind::EphemeralIndex &&
+                                         desc.relation.has_value() &&
+                                         input.relations[desc.relation->value()].relation_purpose ==
+                                             RelationPurpose::OrderedLookup;
+          const std::size_t key_limit = ordered_ephemeral ? 1U : desc.index_columns.size();
+          if ((desc.storage != CursorStorageKind::Index && !ordered_ephemeral) ||
+              op.key_count == 0U || op.key_count > key_limit ||
+              !range_ok(op.first_key, op.key_count) || GetCur2(curs, c) != CursorState::Positioned)
+              [[unlikely]] {
+            return std::nullopt;
+          }
+          if (ordered_ephemeral && GetCap4(caps, relation_base + desc.relation->value()) !=
+                                       static_cast<std::uint8_t>(CapabilityState::LookupReady))
+              [[unlikely]] {
             return std::nullopt;
           }
           const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
@@ -652,6 +750,73 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           fallthrough = false;
+          break;
+        }
+        case InstructionKind::SeekRelationPrefix: {
+          const auto& op = InstructionGet<SeekRelationPrefixInstruction>(inst);
+          const std::size_t c = op.cursor.value();
+          if (c >= read_cursor_count || pc + 1U >= n) [[unlikely]] {
+            return std::nullopt;
+          }
+          const ReadCursorDescriptor& desc = input.cursors[c];
+          if (desc.storage != CursorStorageKind::EphemeralIndex || !desc.relation.has_value())
+              [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::size_t r = desc.relation->value();
+          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          if (rdesc.relation_purpose == RelationPurpose::OrderedLookup || op.key_count == 0U ||
+              op.key_count > rdesc.key_field_count || !range_ok(op.first_key, op.key_count) ||
+              GetCap4(caps, relation_base + r) !=
+                  static_cast<std::uint8_t>(CapabilityState::LookupReady) ||
+              GetCur2(curs, c) == CursorState::Closed) [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
+          if ((regs & req) != req) [[unlikely]] {
+            return std::nullopt;
+          }
+          std::uint64_t c_pos = curs;
+          SetCur2(c_pos, c, CursorState::Positioned);
+          if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps},
+                               false)) [[unlikely]] {
+            return std::nullopt;
+          }
+          SetCur2(curs, c, CursorState::Unpositioned);
+          if (!merge_edge(op.missing_target.value(),
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+            return std::nullopt;
+          }
+          fallthrough = false;
+          break;
+        }
+        case InstructionKind::NextRelationPrefix: {
+          const auto& op = InstructionGet<NextRelationPrefixInstruction>(inst);
+          const std::size_t c = op.cursor.value();
+          if (c >= read_cursor_count) [[unlikely]] {
+            return std::nullopt;
+          }
+          const ReadCursorDescriptor& desc = input.cursors[c];
+          if (desc.storage != CursorStorageKind::EphemeralIndex || !desc.relation.has_value())
+              [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::size_t r = desc.relation->value();
+          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          if (rdesc.relation_purpose == RelationPurpose::OrderedLookup || op.key_count == 0U ||
+              op.key_count > rdesc.key_field_count || !range_ok(op.first_key, op.key_count) ||
+              GetCap4(caps, relation_base + r) !=
+                  static_cast<std::uint8_t>(CapabilityState::LookupReady) ||
+              GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
+          if ((regs & req) != req ||
+              !merge_edge(op.next_target.value(),
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+            return std::nullopt;
+          }
+          SetCur2(curs, c, CursorState::Unpositioned);
           break;
         }
         case InstructionKind::ReadField: {
@@ -673,8 +838,8 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           const CursorStorageKind st = input.cursors[c].storage;
-          if (st != CursorStorageKind::RowIdTable && st != CursorStorageKind::VirtualTable)
-              [[unlikely]] {
+          if (st != CursorStorageKind::RowIdTable && st != CursorStorageKind::EphemeralTable &&
+              st != CursorStorageKind::VirtualTable) [[unlikely]] {
             return std::nullopt;
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -1010,6 +1175,230 @@ template <std::size_t MaxInsns>
           SetCap4(caps, h, CapabilityState::Closed);
           break;
         }
+        case InstructionKind::OpenRelation: {
+          const std::size_t r = InstructionGet<OpenRelationInstruction>(inst).relation.value();
+          if (r >= relation_count || GetCap4(caps, relation_base + r) !=
+                                         static_cast<std::uint8_t>(CapabilityState::Closed))
+              [[unlikely]] {
+            return std::nullopt;
+          }
+          SetCap4(caps, relation_base + r, CapabilityState::Writing);
+          break;
+        }
+        case InstructionKind::InsertRelation: {
+          const auto& op = InstructionGet<InsertRelationInstruction>(inst);
+          const std::size_t r = op.relation.value();
+          if (r >= relation_count || !IsValid(op.mode) || pc + 1U >= n) [[unlikely]] {
+            return std::nullopt;
+          }
+          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          if (((rdesc.relation_purpose == RelationPurpose::Materialized ||
+                rdesc.relation_purpose == RelationPurpose::Queue ||
+                rdesc.relation_purpose == RelationPurpose::OrderedLookup) &&
+               op.mode != RelationInsertMode::KeepExisting) ||
+              op.value_count != rdesc.field_count || !range_ok(op.first_value, op.value_count) ||
+              GetCap4(caps, relation_base + r) !=
+                  static_cast<std::uint8_t>(CapabilityState::Writing) ||
+              !rel_borrower_ok(r, false, curs)) [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::uint64_t req = RegRangeMask(op.first_value.value(), op.value_count);
+          if ((regs & req) != req ||
+              !merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = caps},
+                               false) ||
+              !merge_edge(op.duplicate_target.value(),
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+            return std::nullopt;
+          }
+          fallthrough = false;
+          break;
+        }
+        case InstructionKind::ContainsRelation: {
+          const auto& op = InstructionGet<ContainsRelationInstruction>(inst);
+          const std::size_t r = op.relation.value();
+          if (r >= relation_count || pc + 1U >= n) [[unlikely]] {
+            return std::nullopt;
+          }
+          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          if (rdesc.relation_purpose == RelationPurpose::Materialized ||
+              rdesc.relation_purpose == RelationPurpose::Queue ||
+              rdesc.relation_purpose == RelationPurpose::OrderedLookup ||
+              op.key_count != rdesc.key_field_count || !range_ok(op.first_key, op.key_count) ||
+              GetCap4(caps, relation_base + r) !=
+                  static_cast<std::uint8_t>(CapabilityState::Writing)) [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
+          if ((regs & req) != req ||
+              !merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = caps},
+                               false) ||
+              !merge_edge(op.found_target.value(),
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+            return std::nullopt;
+          }
+          fallthrough = false;
+          break;
+        }
+        case InstructionKind::DeleteRelation: {
+          const auto& op = InstructionGet<DeleteRelationInstruction>(inst);
+          const std::size_t r = op.relation.value();
+          if (r >= relation_count) [[unlikely]] {
+            return std::nullopt;
+          }
+          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          if (rdesc.relation_purpose == RelationPurpose::Materialized ||
+              rdesc.relation_purpose == RelationPurpose::Queue ||
+              rdesc.relation_purpose == RelationPurpose::OrderedLookup ||
+              op.key_count != rdesc.key_field_count || !range_ok(op.first_key, op.key_count) ||
+              GetCap4(caps, relation_base + r) !=
+                  static_cast<std::uint8_t>(CapabilityState::Writing)) [[unlikely]] {
+            return std::nullopt;
+          }
+          const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
+          if ((regs & req) != req) [[unlikely]] {
+            return std::nullopt;
+          }
+          break;
+        }
+        case InstructionKind::RewindRelation: {
+          const auto& op = InstructionGet<RewindRelationInstruction>(inst);
+          const std::size_t r = op.relation.value();
+          if (r >= relation_count ||
+              input.relations[r].relation_purpose != RelationPurpose::Membership ||
+              GetCap4(caps, relation_base + r) !=
+                  static_cast<std::uint8_t>(CapabilityState::Writing) ||
+              pc + 1U >= n) [[unlikely]] {
+            return std::nullopt;
+          }
+          std::uint64_t k_pos = caps;
+          SetCap4(k_pos, relation_base + r, CapabilityState::Positioned);
+          if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pos},
+                               false)) [[unlikely]] {
+            return std::nullopt;
+          }
+          SetCap4(caps, relation_base + r, CapabilityState::Exhausted);
+          if (!merge_edge(op.empty_target.value(),
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+            return std::nullopt;
+          }
+          fallthrough = false;
+          break;
+        }
+        case InstructionKind::ReadRelationField: {
+          const auto& op = InstructionGet<ReadRelationFieldInstruction>(inst);
+          const std::size_t r = op.relation.value();
+          if (r >= relation_count ||
+              input.relations[r].relation_purpose != RelationPurpose::Membership ||
+              op.field >= input.relations[r].field_count || !reg_ok(op.output) ||
+              GetCap4(caps, relation_base + r) !=
+                  static_cast<std::uint8_t>(CapabilityState::Positioned)) [[unlikely]] {
+            return std::nullopt;
+          }
+          regs |= (std::uint64_t{1} << op.output.value());
+          break;
+        }
+        case InstructionKind::NextRelation: {
+          const auto& op = InstructionGet<NextRelationInstruction>(inst);
+          const std::size_t r = op.relation.value();
+          if (r >= relation_count ||
+              input.relations[r].relation_purpose != RelationPurpose::Membership ||
+              GetCap4(caps, relation_base + r) !=
+                  static_cast<std::uint8_t>(CapabilityState::Positioned) ||
+              !merge_edge(op.next_target.value(),
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+            return std::nullopt;
+          }
+          SetCap4(caps, relation_base + r, CapabilityState::Exhausted);
+          break;
+        }
+        case InstructionKind::PopRelation: {
+          const auto& op = InstructionGet<PopRelationInstruction>(inst);
+          const std::size_t r = op.relation.value();
+          if (r >= relation_count) [[unlikely]] {
+            return std::nullopt;
+          }
+          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          if (rdesc.relation_purpose != RelationPurpose::Queue ||
+              op.output_count != rdesc.field_count + 1U - rdesc.key_field_count ||
+              !range_ok(op.first_output, op.output_count) ||
+              GetCap4(caps, relation_base + r) !=
+                  static_cast<std::uint8_t>(CapabilityState::Writing) ||
+              !merge_edge(op.empty_target.value(),
+                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+            return std::nullopt;
+          }
+          regs |= RegRangeMask(op.first_output.value(), op.output_count);
+          break;
+        }
+        case InstructionKind::SealRelation: {
+          const std::size_t r = InstructionGet<SealRelationInstruction>(inst).relation.value();
+          if (r >= relation_count) [[unlikely]] {
+            return std::nullopt;
+          }
+          const auto purpose = input.relations[r].relation_purpose;
+          if ((purpose != RelationPurpose::Lookup && purpose != RelationPurpose::OrderedLookup &&
+               purpose != RelationPurpose::ReusableMembership &&
+               purpose != RelationPurpose::ScopedMembership &&
+               purpose != RelationPurpose::Materialized) ||
+              GetCap4(caps, relation_base + r) !=
+                  static_cast<std::uint8_t>(CapabilityState::Writing) ||
+              !rel_borrower_ok(r, false, curs)) [[unlikely]] {
+            return std::nullopt;
+          }
+          SetCap4(caps, relation_base + r, CapabilityState::LookupReady);
+          break;
+        }
+        case InstructionKind::ResetRelation: {
+          const std::size_t r = InstructionGet<ResetRelationInstruction>(inst).relation.value();
+          if (r >= relation_count) [[unlikely]] {
+            return std::nullopt;
+          }
+          const auto purpose = input.relations[r].relation_purpose;
+          if ((purpose == RelationPurpose::ReusableMembership ||
+               purpose == RelationPurpose::ScopedMembership) &&
+              GetCap4(caps, relation_base + r) !=
+                  static_cast<std::uint8_t>(CapabilityState::Writing)) [[unlikely]] {
+            return std::nullopt;
+          }
+          if (!rel_open(caps, r) || !rel_borrower_ok(r, true, curs)) [[unlikely]] {
+            return std::nullopt;
+          }
+          SetCap4(caps, relation_base + r, CapabilityState::Writing);
+          break;
+        }
+        case InstructionKind::CloseRelation: {
+          const std::size_t r = InstructionGet<CloseRelationInstruction>(inst).relation.value();
+          if (r >= relation_count || !rel_open(caps, r) || !rel_borrower_ok(r, true, curs))
+              [[unlikely]] {
+            return std::nullopt;
+          }
+          SetCap4(caps, relation_base + r, CapabilityState::Closed);
+          break;
+        }
+        case InstructionKind::ProbeRelationMembership: {
+          const auto& op = InstructionGet<ProbeRelationMembershipInstruction>(inst);
+          const std::size_t r = op.relation.value();
+          if (r >= relation_count) [[unlikely]] {
+            return std::nullopt;
+          }
+          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          if ((rdesc.relation_purpose != RelationPurpose::ReusableMembership &&
+               rdesc.relation_purpose != RelationPurpose::ScopedMembership) ||
+              (!rdesc.track_nulls && op.missing_target != op.null_target) || !reg_ok(op.key) ||
+              GetCap4(caps, relation_base + r) !=
+                  static_cast<std::uint8_t>(CapabilityState::LookupReady) ||
+              (regs & (std::uint64_t{1} << op.key.value())) == 0ULL) [[unlikely]] {
+            return std::nullopt;
+          }
+          const FastPackedState out{.regs = regs, .curs = curs, .caps = caps};
+          if (!merge_edge(op.found_target.value(), out) ||
+              !merge_edge(op.missing_target.value(), out) ||
+              !merge_edge(op.null_target.value(), out)) [[unlikely]] {
+            return std::nullopt;
+          }
+          fallthrough = false;
+          break;
+        }
         case InstructionKind::OpenAggregate: {
           const auto& op = InstructionGet<OpenAggregateInstruction>(inst);
           if (op.aggregate.value() >= agg_count) [[unlikely]] {
@@ -1131,6 +1520,16 @@ template <std::size_t MaxInsns>
     return std::nullopt;
   }
 
+  std::vector<std::optional<CursorId>> relation_borrowers;
+  if (cfg.has_relation_borrowers) {
+    relation_borrowers.resize(relation_count);
+    for (std::size_t r = 0U; r < relation_count; ++r) {
+      if (cfg.relation_borrower_cursor[r] != FastDataflowConfig::kNoBorrower) {
+        relation_borrowers[r] = CursorId{cfg.relation_borrower_cursor[r]};
+      }
+    }
+  }
+
   return ProgramAnalysis{
       .metrics =
           ProgramVerificationMetrics{
@@ -1150,7 +1549,7 @@ template <std::size_t MaxInsns>
               .has_scalar_calls = has_scalar_calls,
               .has_max_constant_bytes = false,
           },
-      .relation_borrowers = {},
+      .relation_borrowers = std::move(relation_borrowers),
       .coroutine_ownership = {},
   };
 }
@@ -1172,26 +1571,42 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
   if (storage_cursor_count > 32U) {
     return std::nullopt;
   }
-  for (const ReadCursorDescriptor& cursor : input.cursors) {
-    if (IsEphemeralCursor(cursor.storage)) {
-      return std::nullopt;
-    }
-  }
   const std::size_t sorter_count = input.sorters.size();
   const std::size_t top_n_count = input.top_ns.size();
   const std::size_t relation_count = input.relations.size();
   const std::size_t hash_group_count = input.hash_groups.size();
   const std::size_t hash_join_count = input.hash_joins.size();
   const std::size_t agg_count = input.aggregates.size();
-  if (relation_count != 0U || hash_join_count != 0U) {
+  if (hash_join_count != 0U) {
     return std::nullopt;
   }
-  const std::size_t total_caps = sorter_count + top_n_count + hash_group_count + agg_count;
+  const std::size_t total_caps =
+      sorter_count + top_n_count + relation_count + hash_group_count + agg_count;
   if (total_caps > 16U) {
     return std::nullopt;
   }
+  bool has_relation_borrowers = false;
+  std::array<std::uint8_t, 16U> relation_borrower_cursor{};
+  relation_borrower_cursor.fill(FastDataflowConfig::kNoBorrower);
+  for (std::size_t i = 0U; i < read_cursor_count; ++i) {
+    const ReadCursorDescriptor& cursor = input.cursors[i];
+    if (IsEphemeralCursor(cursor.storage)) {
+      has_relation_borrowers = true;
+      if (!cursor.relation.has_value() || cursor.relation->value() >= relation_count) {
+        return std::nullopt;
+      }
+      std::uint8_t& slot = relation_borrower_cursor[cursor.relation->value()];
+      if (slot != FastDataflowConfig::kNoBorrower) {
+        return std::nullopt;
+      }
+      slot = static_cast<std::uint8_t>(i);
+    } else if (cursor.relation.has_value()) {
+      return std::nullopt;
+    }
+  }
   const std::size_t top_n_base = sorter_count;
-  const std::size_t hash_group_base = top_n_base + top_n_count;
+  const std::size_t relation_base = top_n_base + top_n_count;
+  const std::size_t hash_group_base = relation_base + relation_count;
   const std::size_t agg_base = hash_group_base + hash_group_count;
 
   const std::size_t reg_words = CeilingDivide(input.register_count, kBitsPerWord);
@@ -1199,8 +1614,11 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
   const std::size_t cap_words = CeilingDivide(total_caps, kCapabilitiesPerWord);
   const std::size_t state_words = reg_words + cur_words + cap_words;
   const std::size_t instruction_words = CeilingDivide(n, kBitsPerWord);
-  const std::size_t analysis_words =
-      (n * state_words) + (instruction_words * 3U) + CeilingDivide(n, 2U) + state_words;
+  const std::size_t borrower_bytes =
+      has_relation_borrowers ? (relation_count * sizeof(std::optional<CursorId>)) : 0U;
+  const std::size_t analysis_words = (n * state_words) + (instruction_words * 3U) +
+                                     CeilingDivide(n, 2U) + state_words +
+                                     CeilingDivide(borrower_bytes, sizeof(std::uint64_t));
   if (analysis_words > limits.maximum_analysis_words) {
     return std::nullopt;
   }
@@ -1210,9 +1628,12 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
       .analysis_words = analysis_words,
       .state_words = state_words,
       .top_n_base = top_n_base,
+      .relation_base = relation_base,
       .hash_group_base = hash_group_base,
       .agg_base = agg_base,
       .agg_count = agg_count,
+      .has_relation_borrowers = has_relation_borrowers,
+      .relation_borrower_cursor = relation_borrower_cursor,
   };
   if (n <= 64U) [[likely]] {
     return RunSinglePassVerifyAndDataflowFast<64U>(input, limits, cfg);

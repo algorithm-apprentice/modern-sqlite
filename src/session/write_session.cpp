@@ -883,8 +883,8 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
       }
       if (state_->catalog_initialized && state_->catalog != nullptr &&
           !state_->coordinator.pending_completion().has_value()) {
-        auto hit =
-            state_->prepared_cache.Lookup(make_cache_key(), state_->limits.vm_limits(), sql_hash);
+        auto hit = state_->prepared_cache.Lookup(make_cache_key(), state_->limits.vm_limits(),
+                                                 sql_hash, &state_->recycled_vm);
         if (!hit.has_value()) {
           return std::unexpected(std::move(hit.error()));
         }
@@ -965,7 +965,8 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
         session_detail::PreparedReadCache::IsCacheableReadProgram(*compiled->execution->program)) {
       compiled->cache_slot = state_->prepared_cache.TryInsert(
           make_cache_key(), consumed, compiled->execution->registrations,
-          compiled->execution->program, compiled->parameter_names, sql_hash);
+          compiled->execution->program, compiled->parameter_names, sql_hash, &state_->recycled_vm,
+          &state_->recycled_program);
     }
 #endif
     std::unique_ptr<WriteStatement::Impl> impl;

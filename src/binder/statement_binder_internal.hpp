@@ -260,15 +260,16 @@ class StatementBinder final {
     if (added.first == kNoValuesTypeInfoWork) {
       return;
     }
-    assert(added.first < values_type_info_work_.size());
-    assert(added.last < values_type_info_work_.size());
+    auto& work = EnsureCold().values_type_info_work;
+    assert(added.first < work.size());
+    assert(added.last < work.size());
     if (target.first == kNoValuesTypeInfoWork) {
       target = added;
       return;
     }
-    assert(target.last < values_type_info_work_.size());
-    assert(values_type_info_work_[target.last].next == kNoValuesTypeInfoWork);
-    values_type_info_work_[target.last].next = added.first;
+    assert(target.last < work.size());
+    assert(work[target.last].next == kNoValuesTypeInfoWork);
+    work[target.last].next = added.first;
     target.last = added.last;
   }
 
@@ -378,13 +379,15 @@ class StatementBinder final {
                                                                    std::size_t index) noexcept;
 
   [[nodiscard]] RecursiveWorkingTableState* ActiveRecursiveTable() noexcept {
-    return active_recursive_table_.has_value() ? &recursive_tables_[*active_recursive_table_]
-                                               : nullptr;
+    return (active_recursive_table_.has_value() && cte_.has_value())
+               ? &cte_->recursive_tables[*active_recursive_table_]
+               : nullptr;
   }
 
   [[nodiscard]] const RecursiveWorkingTableState* ActiveRecursiveTable() const noexcept {
-    return active_recursive_table_.has_value() ? &recursive_tables_[*active_recursive_table_]
-                                               : nullptr;
+    return (active_recursive_table_.has_value() && cte_.has_value())
+               ? &cte_->recursive_tables[*active_recursive_table_]
+               : nullptr;
   }
 
   [[nodiscard]] SourcePreparationStep AdvanceSourcePreparation(
@@ -1691,14 +1694,62 @@ class StatementBinder final {
   OrdinaryNameState* ordinary_names_ = nullptr;
   std::size_t query_binding_base_ = 0;
   compiler_detail::SmallVector<std::optional<BoundQueryId>, 4U> query_bindings_;
+  struct CteBinderState {
+    compiler_detail::SmallVector<ActiveCteScope, 1U> scopes;
+    compiler_detail::SmallVector<SelectQueryId, 4U> expanding;
+    compiler_detail::SmallVector<PreparedQueryCteState, 2U> prep_stack;
+    std::vector<RecursiveWorkingTableState> recursive_tables;
+  };
+
+  struct ColdBinderState {
+    std::vector<ResolvedNamedWindow> active_named_windows;
+    std::vector<PendingWindowInvocation> active_windows;
+    std::vector<DeferredAggregateReplay> deferred_aggregate_replays;
+    std::vector<DiscardedOrderBinding> discarded_order_bindings;
+    std::vector<NativeValuesConstruction> values_constructions;
+    std::vector<ValuesTypeInfoWork> values_type_info_work;
+    std::vector<std::pair<TableId, ColumnId>> active_virtual_columns;
+  };
+
+  [[nodiscard]] CteBinderState& EnsureCte() noexcept {
+    if (!cte_.has_value()) {
+      cte_.emplace();
+    }
+    return *cte_;
+  }
+
+  [[nodiscard]] ColdBinderState& EnsureCold() noexcept {
+    if (!cold_.has_value()) {
+      cold_.emplace();
+    }
+    return *cold_;
+  }
+
+  [[nodiscard]] bool HasValuesConstructions() const noexcept {
+    return cold_.has_value() && !cold_->values_constructions.empty();
+  }
+
+  [[nodiscard]] bool HasActiveWindows() const noexcept {
+    return cold_.has_value() && !cold_->active_windows.empty();
+  }
+
+  [[nodiscard]] bool HasActiveNamedWindows() const noexcept {
+    return cold_.has_value() && !cold_->active_named_windows.empty();
+  }
+
+  [[nodiscard]] bool HasDiscardedOrderBindings() const noexcept {
+    return cold_.has_value() && !cold_->discarded_order_bindings.empty();
+  }
+
+  [[nodiscard]] std::size_t ValuesTypeInfoWorkSize() const noexcept {
+    return cold_.has_value() ? cold_->values_type_info_work.size() : 0U;
+  }
+
   PreparedQuerySources root_source_preparation_;
   std::vector<PreparedQuerySources> query_source_preparations_;
-  compiler_detail::SmallVector<ActiveCteScope, 1U> cte_scopes_;
+  std::optional<CteBinderState> cte_;
   std::uint32_t next_cte_group_id_ = 1U;
   std::optional<std::size_t> active_cte_scope_;
-  compiler_detail::SmallVector<SelectQueryId, 4U> expanding_ctes_;
-  compiler_detail::SmallVector<PreparedQueryCteState, 2U> prep_cte_stack_;
-  std::vector<RecursiveWorkingTableState> recursive_tables_;
   std::optional<std::size_t> active_recursive_table_;
   SourceBindingScope source_scope_;
   std::uint32_t owned_next_source_id_ = 0;
@@ -1709,28 +1760,22 @@ class StatementBinder final {
   bool active_core_is_aggregate_ = false;
   std::vector<BoundGroupingTerm> active_group_by_;
   std::optional<BoundExpressionId> active_having_;
-  std::vector<ResolvedNamedWindow> active_named_windows_;
-  std::vector<PendingWindowInvocation> active_windows_;
   bool active_query_has_set_compound_ = false;
   bool discarded_order_saw_aggregate_ = false;
   compiler_detail::SmallVector<PendingAggregateInvocation, 4U> pending_aggregates_;
-  std::vector<DeferredAggregateReplay> deferred_aggregate_replays_;
-  std::vector<DiscardedOrderBinding> discarded_order_bindings_;
   bool replaying_discarded_aggregate_ = false;
   compiler_detail::SmallVector<CoreBindingMetadata, 2U> core_metadata_;
   compiler_detail::SmallVector<std::optional<BoundParameterId>, 4U> parameter_bindings_;
   compiler_detail::SmallVector<SyntaxNormalization, 16U> syntax_normalization_;
-  std::vector<NativeValuesConstruction> values_constructions_;
   std::uint32_t owned_next_values_producer_id_ = 0;
   std::uint32_t* next_values_producer_id_ = &owned_next_values_producer_id_;
-  std::vector<ValuesTypeInfoWork> values_type_info_work_;
   ValuesTypeInfoScope values_type_info_scope_;
   bool record_values_type_info_ = true;
   bool validating_expression_values_ = false;
   bool has_parameters_ = true;
   bool has_subquery_expressions_ = true;
   std::optional<BoundCollationId> binary_collation_id_{};
-  std::vector<std::pair<TableId, ColumnId>> active_virtual_columns_;
+  std::optional<ColdBinderState> cold_;
   std::size_t virtual_expansion_steps_ = 0U;
 };
 

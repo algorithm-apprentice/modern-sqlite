@@ -2007,9 +2007,9 @@ LoweringResult<void> PlanLowerer::EmitGlobalAggregatePlan() {
           .aggregate_functions = aggregate_functions_,
           .aggregate_invocations = aggregate_invocations_,
           .aggregate_descriptors =
-              std::span<const std::optional<AggregateId>>{aggregate_descriptors_},
+              std::span<const std::optional<AggregateId>>{EnsureAgg().descriptors},
           .aggregate_argument_blocks =
-              std::span<const std::optional<RegisterId>>{aggregate_argument_blocks_},
+              std::span<const std::optional<RegisterId>>{EnsureAgg().argument_blocks},
           .leaf = *leaf_,
           .table_scan = table_scan_,
           .rowid_lookup = rowid_lookup_,
@@ -2031,8 +2031,8 @@ LoweringResult<void> PlanLowerer::EmitGlobalAggregatePlan() {
 }
 
 lowering_internal::AggregateModifierInput PlanLowerer::MakeAggregateModifierInput() noexcept {
-  assert(builder_.has_value() && aggregate_program_ != nullptr &&
-         aggregate_modifier_runtimes_.size() == aggregate_invocations_.size());
+  assert(builder_.has_value() && aggregate_program_ != nullptr && agg_state_.has_value() &&
+         agg_state_->modifier_runtimes.size() == aggregate_invocations_.size());
   const std::optional<RegisterId> representative_effect =
       grouped_aggregate_query_ ? read_registers_->grouped_representative_effect_register
                                : read_registers_->global_representative_effect_register;
@@ -2058,16 +2058,17 @@ lowering_internal::AggregateModifierInput PlanLowerer::MakeAggregateModifierInpu
         .filtered_controller_defaults = read_registers_->global_filtered_controller_defaults,
     };
   }
+  auto& agg = AssumeValue(agg_state_);
   return lowering_internal::AggregateModifierInput{
       .builder = AssumeValue(builder_),
       .program = *aggregate_program_,
       .invocations = aggregate_invocations_,
-      .aggregates = std::span<const std::optional<AggregateId>>{aggregate_descriptors_},
-      .argument_blocks = std::span<const std::optional<RegisterId>>{aggregate_argument_blocks_},
-      .result_registers = std::span<const std::optional<RegisterId>>{aggregate_result_registers_},
+      .aggregates = std::span<const std::optional<AggregateId>>{agg.descriptors},
+      .argument_blocks = std::span<const std::optional<RegisterId>>{agg.argument_blocks},
+      .result_registers = std::span<const std::optional<RegisterId>>{agg.result_registers},
       .runtimes =
           std::span<const std::optional<lowering_internal::AggregateModifierRuntime>>{
-              aggregate_modifier_runtimes_},
+              agg.modifier_runtimes},
       .representative = representative,
       .global_seen_row = global_seen_row,
   };
@@ -2100,7 +2101,7 @@ LoweringResult<void> PlanLowerer::PrepareGroupedAggregateConstants() {
     read_registers_->grouped_hash_agg_outputs.reserve(aggregate_program_->invocations.size());
     for (const BoundAggregateInvocationId inv_id : aggregate_program_->invocations) {
       read_registers_->grouped_hash_agg_outputs.push_back(
-          AssumeValue(aggregate_result_registers_[inv_id.value()]));
+          AssumeValue(EnsureAgg().result_registers[inv_id.value()]));
     }
   }
   return {};
@@ -2159,7 +2160,7 @@ lowering_internal::GroupedAggregateInput PlanLowerer::MakeGroupedAggregateInput(
       .program = *aggregate_program_,
       .mode = mode,
       .collation_symbols = collation_symbols_,
-      .retained_leaves = grouped_retained_leaves_,
+      .retained_leaves = EnsureAgg().grouped_retained_leaves,
       .retained_leaf_registers = retained_leaf_regs,
       .representative_registers = representative_regs,
       .current_group_first = AssumeValue(read_registers_->grouped_current_group_first),

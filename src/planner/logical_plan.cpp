@@ -762,6 +762,11 @@ struct LogicalPlan::Impl {
     root_query.query = BoundQueryId{0};
     root_query.root = LogicalNodeId{0};
     if (!nested_queries.empty()) {
+      for (LogicalQueryPlan& nested : nested_queries) {
+        if (!nested.nodes.empty()) {
+          pool.HarvestNodes(nested.nodes);
+        }
+      }
       nested_queries.clear();
     }
     if (nested_queries.capacity() > 8U) {

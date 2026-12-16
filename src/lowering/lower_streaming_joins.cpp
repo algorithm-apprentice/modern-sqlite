@@ -109,13 +109,14 @@ LoweringResult<void> PlanLowerer::SetStreamingAggregateCoreContext(const Streami
       read_registers_->rep_vecs->grouped_representative_register_map.clear();
     }
 
-    grouped_retained_leaves_ = core.grouped_retained_leaves;
+    auto& agg = EnsureAgg();
+    agg.grouped_retained_leaves = core.grouped_retained_leaves;
     if (need_ret != 0U) {
       auto& rv = read_registers_->EnsureRepVecs();
       rv.grouped_retained_leaf_registers.assign(
           rv.streaming_grouped_retained_registers.begin(),
           rv.streaming_grouped_retained_registers.begin() + static_cast<std::ptrdiff_t>(need_ret));
-      if (auto mapped = MapAggregateLeafRegisters(grouped_retained_leaves_,
+      if (auto mapped = MapAggregateLeafRegisters(agg.grouped_retained_leaves,
                                                   rv.grouped_retained_leaf_registers,
                                                   rv.grouped_sorted_register_map);
           !mapped.has_value()) {
@@ -133,8 +134,10 @@ LoweringResult<void> PlanLowerer::SetStreamingAggregateCoreContext(const Streami
       read_registers_->rep_vecs->grouped_retained_leaf_registers.clear();
       read_registers_->rep_vecs->grouped_sorted_register_map.clear();
     }
-    grouped_retained_leaves_.clear();
-    grouped_key_expression_registers_.assign(expressions_.size(), std::nullopt);
+    if (agg_state_.has_value()) {
+      agg_state_->grouped_retained_leaves.clear();
+      agg_state_->grouped_key_expression_registers.assign(expressions_.size(), std::nullopt);
+    }
   }
   return {};
 }

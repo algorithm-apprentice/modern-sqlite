@@ -1,11 +1,14 @@
 #ifndef MODERN_SQLITE_SRC_VM_VM_FAST_OPS_HPP_
 #define MODERN_SQLITE_SRC_VM_VM_FAST_OPS_HPP_
 
+#include <algorithm>
+#include <array>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -219,6 +222,7 @@ enum class FastOpCode : std::uint8_t {
   Copy,
   RealAffinity,
   ApplyAffinity,
+  MustBeInteger,
   OpenRead,
   Close,
   NullRow,
@@ -247,6 +251,7 @@ enum class FastOpCode : std::uint8_t {
   CallScalar,
   CallColumnScalar,
   StepAggregate,
+  AggregateControl,
   StepHashGroup,
   CheckHashJoin,
   BuildHashJoin,
@@ -303,6 +308,10 @@ inline constexpr std::uint8_t kFastOpFlagReadFieldUseCache = 0x08U;
 inline constexpr std::uint8_t kFastOpFlagReadFieldBorrow = 0x10U;
 inline constexpr std::uint8_t kFastOpFlagCallScalarBorrow = 0x80U;
 inline constexpr std::uint8_t kFastOpFlagCallColUseCache = 0x80U;
+inline constexpr std::uint8_t kFastOpFlagAggOpen = 0U;
+inline constexpr std::uint8_t kFastOpFlagAggFinalize = 1U;
+inline constexpr std::uint8_t kFastOpFlagAggReset = 2U;
+inline constexpr std::uint8_t kFastOpFlagAggClose = 3U;
 static_assert(static_cast<std::uint32_t>(BuiltinScalarKind::Like) < kFastOpFlagCallScalarBorrow);
 static_assert((static_cast<std::uint32_t>(BuiltinScalarKind::Like) << 1U) <
               kFastOpFlagCallColUseCache);
@@ -350,6 +359,67 @@ struct VmFastOpProgram {
   }
   return src.blob_value().value_or(ByteView{}).size() <= max_value_bytes;
 }
+
+template <typename T, std::size_t InlineN>
+class SmallBuffer final {
+ public:
+  SmallBuffer(std::size_t count, const T& init) {
+    if (count <= InlineN) {
+      std::fill_n(inline_.data(), count, init);
+      view_ = std::span<T>{inline_.data(), count};
+    } else {
+      heap_.assign(count, init);
+      view_ = std::span<T>{heap_};
+    }
+  }
+  SmallBuffer(const SmallBuffer&) = delete;
+  SmallBuffer& operator=(const SmallBuffer&) = delete;
+  SmallBuffer(SmallBuffer&&) = delete;
+  SmallBuffer& operator=(SmallBuffer&&) = delete;
+  ~SmallBuffer() = default;
+
+  [[nodiscard]] std::span<T> span() noexcept { return view_; }
+  [[nodiscard]] std::size_t size() const noexcept { return view_.size(); }
+  [[nodiscard]] T& operator[](std::size_t idx) noexcept { return view_[idx]; }
+  [[nodiscard]] const T& operator[](std::size_t idx) const noexcept { return view_[idx]; }
+
+ private:
+  std::array<T, InlineN> inline_;
+  std::vector<T> heap_;
+  std::span<T> view_;
+};
+
+template <typename T, std::size_t InlineN>
+class SmallList final {
+ public:
+  void clear() noexcept {
+    count_ = 0U;
+    heap_.clear();
+  }
+
+  void push_back(const T& item) {
+    if (!heap_.empty()) {
+      heap_.push_back(item);
+      return;
+    }
+    if (count_ < InlineN) {
+      inline_[count_++] = item;
+      return;
+    }
+    heap_.reserve(InlineN * 2U);
+    heap_.assign(inline_.begin(), inline_.begin() + static_cast<std::ptrdiff_t>(count_));
+    heap_.push_back(item);
+  }
+
+  [[nodiscard]] std::span<const T> span() const noexcept {
+    return heap_.empty() ? std::span<const T>{inline_.data(), count_} : std::span<const T>{heap_};
+  }
+
+ private:
+  std::array<T, InlineN> inline_;
+  std::size_t count_ = 0U;
+  std::vector<T> heap_;
+};
 
 }  // namespace modern_sqlite::vm_detail
 

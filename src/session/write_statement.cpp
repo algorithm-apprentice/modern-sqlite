@@ -1636,9 +1636,10 @@ bool WriteStatement::TryStepFast(WriteStep& out, std::span<const SqlValue>* row_
 }
 
 Result<WriteStep> WriteStatement::Step() {
+  session_detail::FastStepError fast_err{};
   if (impl_ != nullptr) {
     WriteStep fast_out = WriteStep::Done;
-    if (session_detail::TryStepFastImpl(*impl_, fast_out)) {
+    if (session_detail::TryStepFastImpl(*impl_, fast_out, nullptr, &fast_err)) {
       return fast_out;
     }
   }
@@ -1646,6 +1647,22 @@ Result<WriteStep> WriteStatement::Step() {
     if (impl_ == nullptr) {
       return std::unexpected(Misuse(finalized_ ? "cannot step a finalized writable statement"
                                                : "cannot step a moved-from writable statement"));
+    }
+    if (fast_err.begin_error.has_value()) {
+      if (fast_err.begin_error->code() == ErrorCode::Interrupted) {
+        if (!impl_->state->coordinator.statement_active() &&
+            !impl_->state->attached_dbs.HasAnyActiveStatement()) {
+          impl_->state->interrupted.store(false, std::memory_order_release);
+        }
+        return impl_->Fail(std::move(*fast_err.begin_error));
+      }
+      if (fast_err.begin_error->code() == ErrorCode::Busy) {
+        return impl_->Fail(std::move(*fast_err.begin_error));
+      }
+      return impl_->FailAndRollback(std::move(*fast_err.begin_error));
+    }
+    if (fast_err.end_error.has_value()) {
+      return impl_->Fail(std::move(*fast_err.end_error));
     }
     if (impl_->execution != nullptr && impl_->execution->vm.has_pending_fast_error()) {
       auto finished = impl_->FinishSteppedExecution(
@@ -1681,6 +1698,11 @@ Result<WriteStep> WriteStatement::Step() {
     }
     return impl_->Step();
   } catch (const std::bad_alloc&) {
+    return std::unexpected(impl_ != nullptr
+                               ? impl_->FailForOutOfMemory(impl_->cold != nullptr &&
+                                                           impl_->cold->transaction.has_value())
+                               : Error::OutOfMemory());
+  } catch (const std::length_error&) {
     return std::unexpected(impl_ != nullptr
                                ? impl_->FailForOutOfMemory(impl_->cold != nullptr &&
                                                            impl_->cold->transaction.has_value())

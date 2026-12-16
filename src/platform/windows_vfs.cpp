@@ -1287,23 +1287,58 @@ Status WindowsVfs::DoDelete(std::string_view path, DirectorySync) {
 
 Result<bool> WindowsVfs::DoAccess(std::string_view path, FileAccessQuery query) {
   try {
-    auto native = ToWide(path);
-    if (!native.has_value()) {
-      return std::unexpected(std::move(native.error()));
-    }
-    if (native->size() >= MAX_PATH) {
-      auto full = ResolveFullPath(*native);
-      if (!full.has_value()) {
-        return std::unexpected(std::move(full.error()));
+    std::array<wchar_t, MAX_PATH> stack_wide{};
+    std::wstring heap_wide;
+    const wchar_t* wide_cstr = nullptr;
+    if (!path.empty() && path.size() < MAX_PATH) {
+      bool all_ascii = true;
+      for (std::size_t i = 0U; i < path.size(); ++i) {
+        const auto ch = static_cast<unsigned char>(path[i]);
+        if (ch >= 0x80U) [[unlikely]] {
+          all_ascii = false;
+          break;
+        }
+        stack_wide[i] = static_cast<wchar_t>(ch);
       }
-      native = ApiPath(*full);
+      if (all_ascii) [[likely]] {
+        stack_wide[path.size()] = L'\0';
+        wide_cstr = stack_wide.data();
+      } else {
+        const int written =
+            ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                                  static_cast<int>(path.size()), stack_wide.data(), MAX_PATH - 1);
+        if (written > 0) {
+          stack_wide[static_cast<std::size_t>(written)] = L'\0';
+          wide_cstr = stack_wide.data();
+        } else {
+          const DWORD error = ::GetLastError();
+          if (error != ERROR_INSUFFICIENT_BUFFER) {
+            return std::unexpected(OsError("MultiByteToWideChar", error, ErrorCode::CannotOpen));
+          }
+        }
+      }
+    }
+    if (wide_cstr == nullptr) {
+      auto native = ToWide(path);
       if (!native.has_value()) {
         return std::unexpected(std::move(native.error()));
       }
+      if (native->size() >= MAX_PATH) {
+        auto full = ResolveFullPath(*native);
+        if (!full.has_value()) {
+          return std::unexpected(std::move(full.error()));
+        }
+        native = ApiPath(*full);
+        if (!native.has_value()) {
+          return std::unexpected(std::move(native.error()));
+        }
+      }
+      heap_wide = std::move(*native);
+      wide_cstr = heap_wide.c_str();
     }
     unsigned retries = 0;
     WIN32_FILE_ATTRIBUTE_DATA attributes{};
-    while (::GetFileAttributesExW(native->c_str(), GetFileExInfoStandard, &attributes) == 0) {
+    while (::GetFileAttributesExW(wide_cstr, GetFileExInfoStandard, &attributes) == 0) {
       const DWORD error = ::GetLastError();
       if (IsMissing(error)) {
         return false;

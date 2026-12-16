@@ -273,6 +273,7 @@ class Pager final {
   [[nodiscard]] Status AcquireExclusiveLock(std::uint32_t initial_busy_attempts = 0);
   [[nodiscard]] Status ClaimWriteCoordinator();
   void SetBusyHandler(BusyHandler handler);
+  [[nodiscard]] bool has_busy_handler() const noexcept { return static_cast<bool>(busy_handler_); }
   void SetBusyTimeout(std::chrono::milliseconds timeout);
   void SetInterruptFlag(const std::atomic<bool>* flag) noexcept;
   [[nodiscard]] bool IsInterrupted() const noexcept;
@@ -506,7 +507,12 @@ class Pager final {
     return page_scratch_.mutable_view();
   }
 
-  [[nodiscard]] Result<Snapshot> ReadSnapshot();
+  [[nodiscard]] Result<Snapshot> ReadSnapshot(
+      std::optional<FileSize> known_database_size = std::nullopt,
+      const std::array<std::byte, 100>* prefetched_header = nullptr,
+      std::size_t prefetched_header_bytes = 0U,
+      std::array<std::byte, 100>* raw_header_out = nullptr,
+      std::uint64_t* database_size_out = nullptr);
   [[nodiscard]] Result<Snapshot> ReadWalSnapshot();
   [[nodiscard]] Status AttachWal(ByteCount page_size);
   [[nodiscard]] Status BeginWalRead(std::uint32_t& busy_attempts);
@@ -540,7 +546,7 @@ class Pager final {
   [[nodiscard]] Status ApplySnapshot(Snapshot snapshot);
   [[nodiscard]] Status FailBegin(Error setup_error);
   [[nodiscard]] Status ReleaseRetainedLock();
-  [[nodiscard]] Status RecoverHotJournalIfNeeded();
+  [[nodiscard]] Result<std::optional<FileSize>> RecoverHotJournalIfNeeded();
   void SyncDatabaseLock() noexcept;
   [[nodiscard]] Status AcquireLockWithBusy(DatabaseLock target,
                                            std::uint32_t initial_busy_attempts = 0);
@@ -578,6 +584,12 @@ class Pager final {
     wal_snapshot_valid_ = false;
     wal_cached_header_.reset();
     wal_cached_page_count_ = 0U;
+  }
+  void InvalidateRollbackSnapshotCache() noexcept {
+    rollback_snapshot_valid_ = false;
+    rollback_cached_header_.reset();
+    rollback_cached_database_size_ = 0U;
+    rollback_cached_page_count_ = 0U;
   }
   [[nodiscard]] Status MaintainCachePressure();
   [[nodiscard]] Status EnsureJournalTransaction();
@@ -632,11 +644,15 @@ class Pager final {
   std::optional<DatabaseHeader> current_header_;
   std::optional<DatabaseHeader> exclusive_cached_header_;
   std::optional<DatabaseHeader> wal_cached_header_;
+  std::optional<DatabaseHeader> rollback_cached_header_;
+  std::array<std::byte, 100> rollback_cached_header_bytes_{};
   std::optional<DatabaseHeader> transaction_start_header_;
   std::optional<std::array<std::byte, 16>> transaction_start_change_token_;
+  std::uint64_t rollback_cached_database_size_ = 0;
   std::uint32_t current_page_count_ = 0;
   std::uint32_t exclusive_cached_page_count_ = 0;
   std::uint32_t wal_cached_page_count_ = 0;
+  std::uint32_t rollback_cached_page_count_ = 0;
   std::uint32_t cached_locking_page_ = 0;
   std::uint32_t transaction_start_page_count_ = 0;
   // Native write-attempt extent estimate; a failed write may overestimate.
@@ -665,6 +681,7 @@ class Pager final {
   bool write_attempt_sealed_ = false;
   bool exclusive_snapshot_valid_ = false;
   bool wal_snapshot_valid_ = false;
+  bool rollback_snapshot_valid_ = false;
   bool wal_main_db_nonempty_ = false;
 };
 

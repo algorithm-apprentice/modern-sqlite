@@ -33,6 +33,7 @@
 #include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/text/text.hpp"
 #include "native_truth.hpp"
+#include "plan_lowerer_mutation_state.hpp"
 #include "plan_lowering_internal.hpp"
 
 namespace modern_sqlite::lowering_detail {
@@ -42,6 +43,7 @@ using LoweringResult = lowering_internal::LoweringResult<T>;
 
 using lowering_internal::AssumeValue;
 using lowering_internal::ConvertProgramResult;
+using lowering_internal::ConvertProgramStatus;
 using lowering_internal::EmitIndexTableLookup;
 using lowering_internal::EmitIndexTraversalEndCheck;
 using lowering_internal::EmitIndexTraversalSeek;
@@ -183,8 +185,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   PlanLowerer(PhysicalQueryView plan, ProgramLimits limits, StatementLoweringState& state) noexcept;
 
-  PlanLowerer(const PhysicalMutationPlan& plan, ProgramLimits limits,
-              StatementLoweringState& state) noexcept;
+  PlanLowerer(const PhysicalMutationPlan& plan, ProgramLimits limits, StatementLoweringState& state,
+              MutationDdlState& mutation_state) noexcept;
 
   [[nodiscard]] LowerPlanResult Run();
   [[nodiscard]] LowerPlanSharedResult RunReadShared();
@@ -667,6 +669,17 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::vector<OnceExpressionSite> sites{};
   };
 
+  struct AggregateLoweringState {
+    compiler_detail::SmallVector<std::optional<RegisterId>, 8U> argument_blocks;
+    compiler_detail::SmallVector<std::optional<RegisterId>, 8U> result_registers;
+    compiler_detail::SmallVector<std::optional<AggregateId>, 8U> descriptors;
+    compiler_detail::SmallVector<std::optional<lowering_internal::AggregateModifierRuntime>, 2U>
+        modifier_runtimes;
+    compiler_detail::SmallVector<BoundExpressionId, 8U> grouped_retained_leaves;
+    compiler_detail::SmallVector<std::optional<RegisterId>, 32U> grouped_key_expression_registers;
+    std::vector<std::unique_ptr<GroupedOutputOnceDefinition>> grouped_output_once_definitions;
+  };
+
   struct NativeProducer {
     PhysicalNodeId root{0};
     std::optional<PhysicalNodeId> merge{};
@@ -1008,8 +1021,6 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> Append(Instruction instruction);
   template <typename Op>
     requires(!std::is_same_v<std::decay_t<Op>, Instruction> &&
-             !std::is_same_v<std::decay_t<Op>, ResultRowInstruction> &&
-             !std::is_same_v<std::decay_t<Op>, HaltInstruction> &&
              requires(ProgramBuilder& b, Op&& o) { b.TryAppendSimpleFast(std::forward<Op>(o)); })
   [[nodiscard]] LoweringResult<void> Append(Op&& op) {
     using Decayed = std::decay_t<Op>;
@@ -1017,6 +1028,15 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       if constexpr (std::is_same_v<Decayed, OpenReadCursorInstruction> ||
                     std::is_same_v<Decayed, CloseCursorInstruction>) {
         return !materialized_cursors_.empty();
+      } else if constexpr (std::is_same_v<Decayed, ResultRowInstruction>) {
+        return read_registers_->row_destination.has_value() ||
+               (bound_select_ != nullptr &&
+                bound_select_->query().destination != BoundQueryDestination::Client);
+      } else if constexpr (std::is_same_v<Decayed, HaltInstruction>) {
+        return read_registers_->row_destination.has_value() ||
+               (bound_select_ != nullptr &&
+                bound_select_->query().destination != BoundQueryDestination::Client) ||
+               !owned_decorrelated_queries_.empty();
       } else if constexpr (std::is_same_v<Decayed, CallScalarInstruction> ||
                            std::is_same_v<Decayed, CallColumnScalarInstruction> ||
                            std::is_same_v<Decayed, CheckInsertRowIdInstruction> ||
@@ -1054,10 +1074,31 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<void> BindLabelSlow(Label label);
 
-  [[nodiscard]] LoweringResult<void> EmitJump(Label target);
+  [[nodiscard]] LoweringResult<void> EmitJump(Label target) {
+    if (builder_.has_value() &&
+        builder_->TryAppendPatchedFast(JumpInstruction{.target = InstructionAddress{0}}, target))
+        [[likely]] {
+      return {};
+    }
+    return EmitJumpSlow(target);
+  }
 
   [[nodiscard]] LoweringResult<void> EmitJumpIf(RegisterId input, JumpCondition condition,
-                                                Label target);
+                                                Label target) {
+    if (builder_.has_value() &&
+        builder_->TryAppendPatchedFast(
+            JumpIfInstruction{
+                .condition = condition, .input = input, .target = InstructionAddress{0}},
+            target)) [[likely]] {
+      return {};
+    }
+    return EmitJumpIfSlow(input, condition, target);
+  }
+
+  [[nodiscard]] LoweringResult<void> EmitJumpSlow(Label target);
+
+  [[nodiscard]] LoweringResult<void> EmitJumpIfSlow(RegisterId input, JumpCondition condition,
+                                                    Label target);
 
   enum class ExpressionRegisterUse : std::uint8_t { Home, Arguments };
 
@@ -1788,11 +1829,15 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     RegisterId rowid;
   };
 
-  struct MutationIndexCursor {
-    std::size_t target_index;
-    WriteCursorId cursor;
-    bool updated_by_statement = true;
-  };
+  using MutationIndexCursor = lowering_detail::MutationIndexCursor;
+  using CheckRegisterBinding = lowering_detail::CheckRegisterBinding;
+
+  [[nodiscard]] AggregateLoweringState& EnsureAgg() noexcept {
+    if (!agg_state_.has_value()) {
+      agg_state_.emplace();
+    }
+    return *agg_state_;
+  }
 
   [[nodiscard]] LoweringResult<void> EmitMutationValueAffinity(const BoundMutationTarget& target,
                                                                RegisterId first_value,
@@ -2109,14 +2154,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::uint32_t register_count_ = 0;
   std::uint32_t parameter_count_ = 0;
   compiler_detail::SmallVector<std::optional<RegisterId>, 32U>& expression_register_blocks_;
-  compiler_detail::SmallVector<std::optional<RegisterId>, 8U> aggregate_argument_blocks_;
-  compiler_detail::SmallVector<std::optional<RegisterId>, 8U> aggregate_result_registers_;
-  compiler_detail::SmallVector<std::optional<AggregateId>, 8U> aggregate_descriptors_;
-  compiler_detail::SmallVector<std::optional<lowering_internal::AggregateModifierRuntime>, 2U>
-      aggregate_modifier_runtimes_;
-  compiler_detail::SmallVector<BoundExpressionId, 8U> grouped_retained_leaves_;
-  compiler_detail::SmallVector<std::optional<RegisterId>, 32U> grouped_key_expression_registers_;
-  std::vector<std::unique_ptr<GroupedOutputOnceDefinition>> grouped_output_once_definitions_;
+  std::optional<AggregateLoweringState> agg_state_;
   std::span<const BoundExpressionId> global_representative_leaves_;
 
   std::optional<ProgramBuilder>& builder_;
@@ -2137,56 +2175,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   compiler_detail::SmallVector<std::uint8_t, 32U> source_field_real_affinity_;
   std::vector<RegisterId> source_snapshot_registers_;
   std::optional<RegisterId> source_rowid_register_;
-  struct CheckRegisterBinding {
-    RegisterId values_first;
-    RegisterId rowid_register;
-    std::size_t source_column_begin = 0;
-    std::size_t column_count = 0;
-    std::optional<ColumnId> rowid_alias{};
-  };
-
-  struct CoveringIndexExpressionBinding {
-    CursorId cursor;
-    CursorFieldId field;
-  };
-
-  std::vector<std::optional<CoveringIndexExpressionBinding>> covering_index_expressions_;
-  std::optional<CheckRegisterBinding> check_register_binding_;
-  std::optional<RegisterId> insert_values_first_;
-  std::optional<RegisterId> insert_rowid_register_;
-  std::optional<RegisterId> insert_record_register_;
-  std::vector<std::optional<ConstantId>> insert_default_constants_;
-  std::optional<RegisterId> mutation_index_key_first_;
-  std::uint32_t mutation_index_key_capacity_ = 0;
-  std::optional<RegisterId> mutation_conflict_rowid_register_;
-  std::optional<ConflictDeleteId> conflict_delete_id_;
-  std::optional<CursorId> conflict_read_cursor_;
-  std::optional<RegisterId> conflict_row_first_;
-  const BoundUpsertClause* active_upsert_clause_ = nullptr;
-  std::optional<CursorId> upsert_read_cursor_;
-  std::optional<RegisterId> upsert_target_row_first_;
-  std::optional<RegisterId> upsert_new_values_first_;
-  std::optional<RegisterId> upsert_new_rowid_register_;
-  std::optional<WriteCursorId> sequence_write_cursor_;
-  std::optional<ConstantId> autoinc_table_name_constant_;
-  std::optional<RegisterId> autoinc_state_first_;
-  std::optional<RelationId> insert_source_relation_;
-  std::optional<CursorId> insert_source_cursor_;
-  std::vector<WriteCursorId> create_table_auto_index_cursors_;
-  std::optional<RegisterId> update_values_first_;
-  std::optional<RegisterId> update_new_rowid_register_;
-  std::optional<RegisterId> update_record_register_;
-  std::optional<WriteCursorId> write_cursor_;
-  std::vector<MutationIndexCursor> index_write_cursors_;
-  std::optional<CursorId> create_index_table_cursor_;
-  std::optional<RegisterId> create_index_row_first_;
-  std::optional<RegisterId> create_index_key_first_;
-  std::optional<WriteCursorId> schema_write_cursor_;
-  std::optional<WriteCursorId> create_index_write_cursor_;
-  std::optional<SorterId> create_index_sorter_;
-  std::optional<WriteCursorId> stat1_write_cursor_;
-  std::vector<CursorId> analyze_index_cursors_;
-  std::vector<CursorId> analyze_table_cursors_;
+  std::vector<std::optional<lowering_detail::CoveringIndexExpressionBinding>>
+      covering_index_expressions_;
+  // Non-owning pointer to stack-local MutationDdlState; null for all read-only SELECT frames.
+  MutationDdlState* mut_ = nullptr;
 };
 
 }  // namespace modern_sqlite::lowering_detail

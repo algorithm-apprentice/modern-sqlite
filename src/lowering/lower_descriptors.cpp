@@ -52,8 +52,8 @@ LoweringResult<void> PlanLowerer::AddBoundSymbols() {
 }
 
 LoweringResult<void> PlanLowerer::AddGlobalAggregateDescriptors() {
-  if (aggregate_program_ == nullptr ||
-      aggregate_descriptors_.size() != aggregate_invocations_.size()) {
+  if (aggregate_program_ == nullptr || !agg_state_.has_value() ||
+      agg_state_->descriptors.size() != aggregate_invocations_.size()) {
     return std::unexpected(InternalFailure("global aggregate descriptors are unavailable"));
   }
   if (CanUseHashGroupMode()) {
@@ -88,7 +88,7 @@ LoweringResult<void> PlanLowerer::AddGlobalAggregateDescriptors() {
     if (!descriptor.has_value()) {
       return std::unexpected(std::move(descriptor.error()));
     }
-    aggregate_descriptors_[invocation_id.value()] = *descriptor;
+    AssumeValue(agg_state_).descriptors[invocation_id.value()] = *descriptor;
   }
   return {};
 }
@@ -144,14 +144,14 @@ LoweringResult<OrderingRecordDescriptor> PlanLowerer::BuildAggregateOrderDescrip
 }
 
 LoweringResult<void> PlanLowerer::AddAggregateModifierDescriptors() {
-  if (aggregate_program_ == nullptr ||
-      aggregate_modifier_runtimes_.size() != aggregate_invocations_.size()) {
+  if (aggregate_program_ == nullptr || !agg_state_.has_value() ||
+      agg_state_->modifier_runtimes.size() != aggregate_invocations_.size()) {
     return std::unexpected(InternalFailure("aggregate modifier descriptors are unavailable"));
   }
   for (const BoundAggregateInvocationId invocation_id : aggregate_program_->invocations) {
     const BoundAggregateInvocation& invocation = aggregate_invocations_[invocation_id.value()];
     lowering_internal::AggregateModifierRuntime& runtime =
-        AssumeValue(aggregate_modifier_runtimes_[invocation_id.value()]);
+        AssumeValue(agg_state_->modifier_runtimes[invocation_id.value()]);
     auto added = std::visit(
         [&](auto& state) -> LoweringResult<void> {
           using T = std::remove_cvref_t<decltype(state)>;
@@ -312,8 +312,9 @@ LoweringResult<void> PlanLowerer::AddGroupedAggregateDescriptors() {
       }
       return {};
     }
-    const std::size_t field_count =
-        aggregate_program_->group_by.size() + grouped_retained_leaves_.size();
+    const std::size_t retained_count =
+        agg_state_.has_value() ? agg_state_->grouped_retained_leaves.size() : 0U;
+    const std::size_t field_count = aggregate_program_->group_by.size() + retained_count;
     if (field_count > std::numeric_limits<std::uint32_t>::max() ||
         aggregate_program_->group_by.size() > std::numeric_limits<std::uint32_t>::max()) {
       return std::unexpected(
@@ -1841,7 +1842,7 @@ LoweringResult<void> PlanLowerer::AddUpsertReadCursorDescriptor(const BoundMutat
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
-  upsert_read_cursor_ = *cursor;
+  mut_->upsert_read_cursor = *cursor;
   return {};
 }
 
@@ -1935,14 +1936,14 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
-  write_cursor_ = *cursor;
+  mut_->write_cursor = *cursor;
   return {};
 }
 
 LoweringResult<void> PlanLowerer::AddMutationIndexWriteCursorDescriptors(
     const BoundMutationTarget& target, const BoundUpdate* update, bool include_all_for_replace) {
-  index_write_cursors_.clear();
-  index_write_cursors_.reserve(target.indexes.size());
+  mut_->index_write_cursors.clear();
+  mut_->index_write_cursors.reserve(target.indexes.size());
   const auto add_index = [&](std::size_t index_position) -> LoweringResult<void> {
     if (index_position >= target.indexes.size()) {
       return std::unexpected(InternalFailure("selected mutation index is invalid"));
@@ -1992,7 +1993,7 @@ LoweringResult<void> PlanLowerer::AddMutationIndexWriteCursorDescriptors(
     if (!cursor.has_value()) {
       return std::unexpected(std::move(cursor.error()));
     }
-    index_write_cursors_.push_back(MutationIndexCursor{
+    mut_->index_write_cursors.push_back(MutationIndexCursor{
         .target_index = index_position,
         .cursor = *cursor,
         .updated_by_statement = updated_by_statement,
@@ -2187,13 +2188,13 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
   if (!read_cursor.has_value()) {
     return std::unexpected(std::move(read_cursor.error()));
   }
-  create_index_table_cursor_ = *read_cursor;
+  mut_->create_index_table_cursor = *read_cursor;
 
   auto schema_cursor = AddSchemaWriteCursorDescriptor(bound_create_index_->database_index());
   if (!schema_cursor.has_value()) {
     return std::unexpected(std::move(schema_cursor.error()));
   }
-  schema_write_cursor_ = *schema_cursor;
+  mut_->schema_write_cursor = *schema_cursor;
 
   WriteCursorDescriptor index_descriptor{
       .root_page = RootPageNumber(0),
@@ -2270,14 +2271,14 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
   if (!index_cursor.has_value()) {
     return std::unexpected(std::move(index_cursor.error()));
   }
-  create_index_write_cursor_ = *index_cursor;
+  mut_->create_index_write_cursor = *index_cursor;
   sorter_descriptor.index_refill_cursor = *index_cursor;
   auto sorter = ConvertProgramResult(AssumeValue(builder_).AddSorter(std::move(sorter_descriptor)),
                                      "unable to add the CREATE INDEX sorter");
   if (!sorter.has_value()) {
     return std::unexpected(std::move(sorter.error()));
   }
-  create_index_sorter_ = *sorter;
+  mut_->create_index_sorter = *sorter;
   return {};
 }
 
@@ -2318,17 +2319,17 @@ LoweringResult<void> PlanLowerer::AddAnalyzeDescriptors(const PhysicalAnalyzeMut
   if (!stat1_cursor.has_value()) {
     return std::unexpected(std::move(stat1_cursor.error()));
   }
-  stat1_write_cursor_ = *stat1_cursor;
+  mut_->stat1_write_cursor = *stat1_cursor;
 
   if (analyze.creates_stat1) {
     auto schema_cursor = AddSchemaWriteCursorDescriptor();
     if (!schema_cursor.has_value()) {
       return std::unexpected(std::move(schema_cursor.error()));
     }
-    schema_write_cursor_ = *schema_cursor;
+    mut_->schema_write_cursor = *schema_cursor;
   }
 
-  analyze_index_cursors_.reserve(bound_analyze_->indexes().size());
+  mut_->analyze_index_cursors.reserve(bound_analyze_->indexes().size());
   for (const BoundAnalyzeIndex& index : bound_analyze_->indexes()) {
     if (index.columns.size() > std::numeric_limits<std::uint32_t>::max() ||
         index.key_term_count == 0U || index.key_term_count > index.columns.size()) {
@@ -2361,10 +2362,10 @@ LoweringResult<void> PlanLowerer::AddAnalyzeDescriptors(const PhysicalAnalyzeMut
     if (!cursor.has_value()) {
       return std::unexpected(std::move(cursor.error()));
     }
-    analyze_index_cursors_.push_back(*cursor);
+    mut_->analyze_index_cursors.push_back(*cursor);
   }
 
-  analyze_table_cursors_.reserve(bound_analyze_->tables().size());
+  mut_->analyze_table_cursors.reserve(bound_analyze_->tables().size());
   for (const BoundAnalyzeTable& table : bound_analyze_->tables()) {
     if (table.record_field_count == 0U) {
       return std::unexpected(InternalFailure("bound ANALYZE table metadata is invalid"));
@@ -2381,7 +2382,7 @@ LoweringResult<void> PlanLowerer::AddAnalyzeDescriptors(const PhysicalAnalyzeMut
     if (!cursor.has_value()) {
       return std::unexpected(std::move(cursor.error()));
     }
-    analyze_table_cursors_.push_back(*cursor);
+    mut_->analyze_table_cursors.push_back(*cursor);
   }
   return {};
 }

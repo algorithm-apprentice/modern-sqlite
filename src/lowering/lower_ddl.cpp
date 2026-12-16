@@ -62,9 +62,9 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
     if (!schema_cursor.has_value()) {
       return std::unexpected(std::move(schema_cursor.error()));
     }
-    schema_write_cursor_ = *schema_cursor;
-    create_table_auto_index_cursors_.clear();
-    create_table_auto_index_cursors_.reserve(bound_create_->auto_indexes().size());
+    mut_->schema_write_cursor = *schema_cursor;
+    mut_->create_table_auto_index_cursors.clear();
+    mut_->create_table_auto_index_cursors.reserve(bound_create_->auto_indexes().size());
     const bool is_without_rowid = bound_create_->without_rowid();
     for (const BoundCreateAutoIndex& auto_index : bound_create_->auto_indexes()) {
       WriteCursorDescriptor index_desc{
@@ -107,7 +107,7 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
       if (!added.has_value()) {
         return std::unexpected(std::move(added.error()));
       }
-      create_table_auto_index_cursors_.push_back(*added);
+      mut_->create_table_auto_index_cursors.push_back(*added);
     }
     if (auto emitted = EmitCreateTable(); !emitted.has_value()) {
       return std::unexpected(std::move(emitted.error()));
@@ -154,18 +154,18 @@ LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& c
       if (!key_block.has_value()) {
         return std::unexpected(std::move(key_block.error()));
       }
-      create_index_key_first_ = *key_block;
+      mut_->create_index_key_first = *key_block;
       auto row_block = AllocateRegisters(virtual_target->columns.size());
       if (!row_block.has_value()) {
         return std::unexpected(std::move(row_block.error()));
       }
-      create_index_row_first_ = *row_block;
+      mut_->create_index_row_first = *row_block;
       if (auto finished = FinishRegisterLayout(); !finished.has_value()) {
         return std::unexpected(std::move(finished.error()));
       }
       register_count = static_cast<std::uint32_t>(next_register_);
     } else {
-      create_index_key_first_ = RegisterId{8};
+      mut_->create_index_key_first = RegisterId{8};
       register_count = static_cast<std::uint32_t>(8U + key_register_count);
     }
   }
@@ -337,7 +337,7 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
     if (!schema_cursor.has_value()) {
       return std::unexpected(std::move(schema_cursor.error()));
     }
-    schema_write_cursor_ = *schema_cursor;
+    mut_->schema_write_cursor = *schema_cursor;
     if (auto initialized = Append(EnsureDatabaseInitializedInstruction{});
         !initialized.has_value()) {
       return std::unexpected(std::move(initialized.error()));
@@ -630,7 +630,7 @@ LoweringResult<void> PlanLowerer::EmitSchemaRecord(std::string_view type_name,
                                                    std::string_view object_name,
                                                    std::string_view table_name,
                                                    std::optional<std::string_view> canonical_sql) {
-  if (!schema_write_cursor_.has_value() || type_name.empty() || object_name.empty() ||
+  if (!mut_->schema_write_cursor.has_value() || type_name.empty() || object_name.empty() ||
       table_name.empty() || (canonical_sql.has_value() && canonical_sql->empty())) {
     return std::unexpected(InternalFailure("schema record metadata is incomplete"));
   }
@@ -667,7 +667,7 @@ LoweringResult<void> PlanLowerer::EmitSchemaRecord(std::string_view type_name,
       return loaded;
     }
   }
-  const WriteCursorId schema_cursor = AssumeValue(schema_write_cursor_);
+  const WriteCursorId schema_cursor = AssumeValue(mut_->schema_write_cursor);
   if (auto opened = Append(OpenWriteCursorInstruction{.cursor = schema_cursor});
       !opened.has_value()) {
     return opened;
@@ -714,7 +714,7 @@ LoweringResult<void> PlanLowerer::EmitCreateTable() {
     return ensured;
   }
   const auto auto_indexes = bound_create_->auto_indexes();
-  if (create_table_auto_index_cursors_.size() != auto_indexes.size()) {
+  if (mut_->create_table_auto_index_cursors.size() != auto_indexes.size()) {
     return std::unexpected(InternalFailure("CREATE TABLE autoindex cursor metadata is incomplete"));
   }
   if (bound_create_->without_rowid()) {
@@ -729,15 +729,15 @@ LoweringResult<void> PlanLowerer::EmitCreateTable() {
       return std::unexpected(InternalFailure("WITHOUT ROWID CREATE TABLE is missing primary key"));
     }
     if (auto root = Append(CreateIndexRootInstruction{
-            .cursor = create_table_auto_index_cursors_[*pk_index],
+            .cursor = mut_->create_table_auto_index_cursors[*pk_index],
             .output = RegisterId{3},
             .database_index = target_db,
         });
         !root.has_value()) {
       return root;
     }
-    if (auto closed = Append(
-            CloseWriteCursorInstruction{.cursor = create_table_auto_index_cursors_[*pk_index]});
+    if (auto closed = Append(CloseWriteCursorInstruction{
+            .cursor = mut_->create_table_auto_index_cursors[*pk_index]});
         !closed.has_value()) {
       return closed;
     }
@@ -751,15 +751,15 @@ LoweringResult<void> PlanLowerer::EmitCreateTable() {
         continue;
       }
       if (auto root = Append(CreateIndexRootInstruction{
-              .cursor = create_table_auto_index_cursors_[idx],
+              .cursor = mut_->create_table_auto_index_cursors[idx],
               .output = RegisterId{3},
               .database_index = target_db,
           });
           !root.has_value()) {
         return root;
       }
-      if (auto closed =
-              Append(CloseWriteCursorInstruction{.cursor = create_table_auto_index_cursors_[idx]});
+      if (auto closed = Append(
+              CloseWriteCursorInstruction{.cursor = mut_->create_table_auto_index_cursors[idx]});
           !closed.has_value()) {
         return closed;
       }
@@ -782,15 +782,15 @@ LoweringResult<void> PlanLowerer::EmitCreateTable() {
     }
     for (std::size_t idx = 0; idx < auto_indexes.size(); ++idx) {
       if (auto root = Append(CreateIndexRootInstruction{
-              .cursor = create_table_auto_index_cursors_[idx],
+              .cursor = mut_->create_table_auto_index_cursors[idx],
               .output = RegisterId{3},
               .database_index = target_db,
           });
           !root.has_value()) {
         return root;
       }
-      if (auto closed =
-              Append(CloseWriteCursorInstruction{.cursor = create_table_auto_index_cursors_[idx]});
+      if (auto closed = Append(
+              CloseWriteCursorInstruction{.cursor = mut_->create_table_auto_index_cursors[idx]});
           !closed.has_value()) {
         return closed;
       }
@@ -822,8 +822,8 @@ LoweringResult<void> PlanLowerer::EmitCreateTable() {
 }
 
 LoweringResult<void> PlanLowerer::EmitCreateIndex() {
-  if (!create_index_table_cursor_.has_value() || !schema_write_cursor_.has_value() ||
-      !create_index_write_cursor_.has_value() || !create_index_sorter_.has_value() ||
+  if (!mut_->create_index_table_cursor.has_value() || !mut_->schema_write_cursor.has_value() ||
+      !mut_->create_index_write_cursor.has_value() || !mut_->create_index_sorter.has_value() ||
       bound_create_index_->index_name().empty() || bound_create_index_->table_name().empty() ||
       bound_create_index_->canonical_sql().empty()) {
     return std::unexpected(InternalFailure("CREATE INDEX lowering resources are incomplete"));
@@ -837,10 +837,10 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
       static_cast<std::uint32_t>(terms.size() + (is_without_rowid ? suffix_terms.size() : 1U));
   constexpr RegisterId kRootPage{3};
   constexpr RegisterId kSchemaCookie{7};
-  const RegisterId kFirstKey = create_index_key_first_.value_or(RegisterId{8});
-  const CursorId table_cursor = AssumeValue(create_index_table_cursor_);
-  const WriteCursorId index_cursor = AssumeValue(create_index_write_cursor_);
-  const SorterId sorter = AssumeValue(create_index_sorter_);
+  const RegisterId kFirstKey = mut_->create_index_key_first.value_or(RegisterId{8});
+  const CursorId table_cursor = AssumeValue(mut_->create_index_table_cursor);
+  const WriteCursorId index_cursor = AssumeValue(mut_->create_index_write_cursor);
+  const SorterId sorter = AssumeValue(mut_->create_index_sorter);
   const BoundMutationTarget* const virtual_target = bound_create_index_->virtual_target();
 
   if (auto root = Append(CreateIndexRootInstruction{
@@ -891,8 +891,8 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
       return read;
     }
   }
-  if (virtual_target != nullptr && create_index_row_first_.has_value()) {
-    const RegisterId row_first = *create_index_row_first_;
+  if (virtual_target != nullptr && mut_->create_index_row_first.has_value()) {
+    const RegisterId row_first = *mut_->create_index_row_first;
     for (std::size_t col_idx = 0; col_idx < virtual_target->columns.size(); ++col_idx) {
       const RegisterId col_reg{row_first.value() + static_cast<std::uint32_t>(col_idx)};
       if (auto field = Append(ReadFieldInstruction{
@@ -932,9 +932,10 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
     }
     for (std::size_t index = 0; index < terms.size(); ++index) {
       const RegisterId output{kFirstKey.value() + static_cast<std::uint32_t>(index)};
-      if (terms[index].expression.has_value()) {
+      if (const std::optional<BoundExpressionId> term_expr = terms[index].expression;
+          term_expr.has_value()) {
         const auto saved_binding =
-            std::exchange(check_register_binding_,
+            std::exchange(mut_->check_register_binding,
                           CheckRegisterBinding{
                               .values_first = row_first,
                               .rowid_register = rowid,
@@ -942,8 +943,8 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
                               .column_count = virtual_target->columns.size(),
                               .rowid_alias = virtual_target->rowid_alias,
                           });
-        auto emitted = EmitExpression(*terms[index].expression, output);
-        check_register_binding_ = saved_binding;
+        auto emitted = EmitExpression(*term_expr, output);
+        mut_->check_register_binding = saved_binding;
         if (!emitted.has_value()) {
           return emitted;
         }
@@ -1074,7 +1075,7 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
 
 LoweringResult<void> PlanLowerer::EmitStat1Record(std::string_view table_name,
                                                   std::optional<std::string_view> index_name) {
-  if (!stat1_write_cursor_.has_value() || table_name.empty()) {
+  if (!mut_->stat1_write_cursor.has_value() || table_name.empty()) {
     return std::unexpected(InternalFailure("sqlite_stat1 record metadata is incomplete"));
   }
   auto table = AddConstant(SqlValue::Text(Utf8View{table_name}));
@@ -1108,7 +1109,7 @@ LoweringResult<void> PlanLowerer::EmitStat1Record(std::string_view table_name,
       return loaded;
     }
   }
-  const WriteCursorId cursor = AssumeValue(stat1_write_cursor_);
+  const WriteCursorId cursor = AssumeValue(mut_->stat1_write_cursor);
   if (auto rowid = Append(ResolveInsertRowIdInstruction{
           .cursor = cursor,
           .input = RegisterId{3},
@@ -1138,14 +1139,14 @@ LoweringResult<void> PlanLowerer::EmitStat1Record(std::string_view table_name,
 }
 
 LoweringResult<void> PlanLowerer::EmitAnalyze(const PhysicalAnalyzeMutation& analyze) {
-  if (!stat1_write_cursor_.has_value() ||
-      analyze_index_cursors_.size() != bound_analyze_->indexes().size() ||
-      analyze_table_cursors_.size() != bound_analyze_->tables().size()) {
+  if (!mut_->stat1_write_cursor.has_value() ||
+      mut_->analyze_index_cursors.size() != bound_analyze_->indexes().size() ||
+      mut_->analyze_table_cursors.size() != bound_analyze_->tables().size()) {
     return std::unexpected(InternalFailure("ANALYZE lowering resources are incomplete"));
   }
-  const WriteCursorId stat1_cursor = AssumeValue(stat1_write_cursor_);
+  const WriteCursorId stat1_cursor = AssumeValue(mut_->stat1_write_cursor);
   if (analyze.creates_stat1) {
-    if (!schema_write_cursor_.has_value()) {
+    if (!mut_->schema_write_cursor.has_value()) {
       return std::unexpected(InternalFailure("ANALYZE schema cursor is missing"));
     }
     if (auto root = Append(CreateTableRootInstruction{
@@ -1202,7 +1203,7 @@ LoweringResult<void> PlanLowerer::EmitAnalyze(const PhysicalAnalyzeMutation& ana
                                     : metadata.unique          ? Stat1IndexPolicy::UniqueNullable
                                                                : Stat1IndexPolicy::Ordinary;
     if (auto computed = Append(ComputeIndexStat1Instruction{
-            .cursor = analyze_index_cursors_[index],
+            .cursor = mut_->analyze_index_cursors[index],
             .key_term_count = metadata.key_term_count,
             .emit_empty = metadata.partial,
             .policy = policy,
@@ -1219,7 +1220,7 @@ LoweringResult<void> PlanLowerer::EmitAnalyze(const PhysicalAnalyzeMutation& ana
   for (std::size_t table = 0; table < bound_analyze_->tables().size(); ++table) {
     const BoundAnalyzeTable& metadata = bound_analyze_->tables()[table];
     if (auto computed = Append(ComputeTableStat1Instruction{
-            .cursor = analyze_table_cursors_[table],
+            .cursor = mut_->analyze_table_cursors[table],
             .output = RegisterId{2},
         });
         !computed.has_value()) {

@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -517,11 +518,40 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
         }
         return FailBegin(std::move(recovered.error()));
       }
-      auto snapshot = ReadSnapshot();
+      const std::optional<FileSize> known_size = *recovered;
+      std::array<std::byte, kDatabaseHeaderBytes> raw_header{};
+      const std::array<std::byte, kDatabaseHeaderBytes>* prefetched_header = nullptr;
+      std::size_t prefetched_header_bytes = 0U;
+      if (known_size.has_value() && known_size->value() >= kDatabaseHeaderBytes &&
+          rollback_snapshot_valid_ && rollback_cached_header_.has_value() && cache_ != nullptr &&
+          known_size->value() == rollback_cached_database_size_) [[likely]] {
+        auto read = file_->ReadAt(raw_header, FileOffset{0});
+        if (!read.has_value()) {
+          return FailBegin(std::move(read.error()));
+        }
+        prefetched_header_bytes = read->bytes_read().value();
+        prefetched_header = &raw_header;
+        if (prefetched_header_bytes == kDatabaseHeaderBytes &&
+            std::memcmp(raw_header.data(), rollback_cached_header_bytes_.data(),
+                        kDatabaseHeaderBytes) == 0) [[likely]] {
+          auto wal = CheckWal();
+          if (!wal.has_value()) {
+            return FailBegin(std::move(wal.error()));
+          }
+          current_header_ = rollback_cached_header_;
+          current_page_count_ = rollback_cached_page_count_;
+          state_ = PagerState::Reader;
+          return {};
+        }
+      }
+      std::uint64_t snapshot_db_size = 0U;
+      auto snapshot = ReadSnapshot(known_size, prefetched_header, prefetched_header_bytes,
+                                   &raw_header, &snapshot_db_size);
       if (!snapshot.has_value()) {
         return FailBegin(std::move(snapshot.error()));
       }
       if (snapshot->attach_wal) {
+        InvalidateRollbackSnapshotCache();
         auto attached = AttachWal(snapshot->page_size);
         if (!attached.has_value()) {
           return FailBegin(std::move(attached.error()));
@@ -539,6 +569,15 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
       auto applied = ApplySnapshot(*snapshot);
       if (!applied.has_value()) {
         return FailBegin(std::move(applied.error()));
+      }
+      if (snapshot->header.has_value() && !options_.exclusive_in_memory) {
+        rollback_cached_header_bytes_ = raw_header;
+        rollback_cached_header_ = snapshot->header;
+        rollback_cached_database_size_ = snapshot_db_size;
+        rollback_cached_page_count_ = snapshot->page_count;
+        rollback_snapshot_valid_ = true;
+      } else {
+        InvalidateRollbackSnapshotCache();
       }
     } catch (const std::bad_alloc&) {
       return FailBegin(Error::OutOfMemory());
@@ -787,10 +826,21 @@ Result<bool> Pager::ReadOverflowDirect(PageNumber page_number,
 
 const DatabaseHeader* Pager::header() const noexcept { return TryHeaderFast(); }
 
-Result<Pager::Snapshot> Pager::ReadSnapshot() {
-  auto database_size = file_->Size();
+Result<Pager::Snapshot> Pager::ReadSnapshot(std::optional<FileSize> known_database_size,
+                                            const std::array<std::byte, 100>* prefetched_header,
+                                            std::size_t prefetched_header_bytes,
+                                            std::array<std::byte, 100>* raw_header_out,
+                                            std::uint64_t* database_size_out) {
+  std::optional<FileSize> database_size = known_database_size;
   if (!database_size.has_value()) {
-    return std::unexpected(std::move(database_size.error()));
+    auto queried = file_->Size();
+    if (!queried.has_value()) {
+      return std::unexpected(std::move(queried.error()));
+    }
+    database_size = *queried;
+  }
+  if (database_size_out != nullptr) {
+    *database_size_out = database_size->value();
   }
 
   if (database_size->value() == 0) {
@@ -845,12 +895,22 @@ Result<Pager::Snapshot> Pager::ReadSnapshot() {
   }
 
   std::array<std::byte, kDatabaseHeaderBytes> header_bytes{};
-  auto read = file_->ReadAt(header_bytes, FileOffset{0});
-  if (!read.has_value()) {
-    return std::unexpected(std::move(read.error()));
+  std::size_t header_bytes_read = 0U;
+  if (prefetched_header != nullptr) {
+    header_bytes = *prefetched_header;
+    header_bytes_read = prefetched_header_bytes;
+  } else {
+    auto read = file_->ReadAt(header_bytes, FileOffset{0});
+    if (!read.has_value()) {
+      return std::unexpected(std::move(read.error()));
+    }
+    header_bytes_read = read->bytes_read().value();
   }
-  if (read->bytes_read().value() < kDatabaseHeaderBytes) {
+  if (header_bytes_read < kDatabaseHeaderBytes) {
     return std::unexpected(NotDatabase("nonempty database has a truncated header"));
+  }
+  if (raw_header_out != nullptr) {
+    *raw_header_out = header_bytes;
   }
 
   auto header = ParseDatabaseHeader(header_bytes);
@@ -970,6 +1030,7 @@ Status Pager::CheckWal() {
 Status Pager::SetPageSize(ByteCount page_size) try {
   exclusive_snapshot_valid_ = false;
   InvalidateWalSnapshotCache();
+  InvalidateRollbackSnapshotCache();
   assert(IsValidPageSize(page_size));
   if (cache_ != nullptr && cache_->page_size() == page_size) {
     return {};

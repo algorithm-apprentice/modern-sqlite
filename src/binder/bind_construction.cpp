@@ -717,13 +717,14 @@ BindExpected<void> StatementBinder::NormalizeConstruction() {
       if (overflow || values == nullptr || values->rows.size() < 2U) {
         return;
       }
+      auto& constructions = EnsureCold().values_constructions;
       if (values->rows.size() > events.max_size() - event_count ||
-          values_constructions_.size() == values_constructions_.max_size()) {
+          constructions.size() == constructions.max_size()) {
         overflow = true;
         return;
       }
       event_count += values->rows.size();
-      values_constructions_.push_back(NativeValuesConstruction{
+      constructions.push_back(NativeValuesConstruction{
           .syntax = values,
           .in_cte_body = span_in_cte(values->span),
       });
@@ -740,19 +741,22 @@ BindExpected<void> StatementBinder::NormalizeConstruction() {
         .expression = ExpressionId{index},
     });
   }
-  for (std::size_t index = 0; index < values_constructions_.size(); ++index) {
-    auto& construction = values_constructions_[index];
-    construction.chunks.reserve(construction.syntax->rows.size());
-    for (std::size_t row = 0; row < construction.syntax->rows.size(); ++row) {
-      std::size_t end = 0;
-      for (const ExpressionId expression : construction.syntax->rows[row]) {
-        end = std::max(end, tree_.expression(expression).span.end().value());
+  if (cold_.has_value() && !cold_->values_constructions.empty()) {
+    auto& constructions = cold_->values_constructions;
+    for (std::size_t index = 0; index < constructions.size(); ++index) {
+      auto& construction = constructions[index];
+      construction.chunks.reserve(construction.syntax->rows.size());
+      for (std::size_t row = 0; row < construction.syntax->rows.size(); ++row) {
+        std::size_t end = 0;
+        for (const ExpressionId expression : construction.syntax->rows[row]) {
+          end = std::max(end, tree_.expression(expression).span.end().value());
+        }
+        events.push_back(NativeConstructionEvent{
+            .source_end = end,
+            .values = index,
+            .row = row,
+        });
       }
-      events.push_back(NativeConstructionEvent{
-          .source_end = end,
-          .values = index,
-          .row = row,
-      });
     }
   }
   std::ranges::sort(
@@ -784,7 +788,8 @@ BindExpected<void> StatementBinder::NormalizeConstruction() {
       if (auto normalized = NormalizeExpressionConstruction(expression); !normalized.has_value()) {
         return normalized;
       }
-    } else if (auto row = ConstructValuesRow(values_constructions_[event.values], event.row);
+    } else if (auto row =
+                   ConstructValuesRow(EnsureCold().values_constructions[event.values], event.row);
                !row.has_value()) {
       return row;
     }

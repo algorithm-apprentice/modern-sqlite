@@ -217,6 +217,7 @@ Result<bool> Vm::Impl::ExecFastOpenRead(const FastOp& op) {
         rt.column_cache.bytes.reset();
       }
       rt.storage = RelationId{op.d};
+      rt.closed_reusable = false;
       return true;
     }
     return false;
@@ -234,30 +235,30 @@ Result<bool> Vm::Impl::ExecFastOpenRead(const FastOp& op) {
         return true;
       }
     }
-    if (auto& tbl = rt.reusable_table_cursor; tbl.has_value()) {
-      TableBtreeCursor& cursor = *tbl;
-      if (cursor.TryReopenFast(*database_, PageNumber(op.d))) {
-        rt.ClearRecordCache();
-        if (rt.column_cache.bytes) {
-          rt.column_cache.bytes.reset();
+    if (rt.closed_reusable) {
+      if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+        if (tbl->TryReopenFast(*database_, PageNumber(op.d))) {
+          rt.ClearRecordCache();
+          if (rt.column_cache.bytes) {
+            rt.column_cache.bytes.reset();
+          }
+          rt.closed_reusable = false;
+          return true;
         }
-        rt.storage = std::move(cursor);
-        tbl.reset();
-        return true;
       }
     }
     return false;
   }
-  if (auto& idx = rt.reusable_index_cursor; idx.has_value()) {
-    IndexBtreeCursor& cursor = *idx;
-    if (cursor.TryReopenFast(*database_, PageNumber(op.d))) {
-      rt.ClearRecordCache();
-      if (rt.column_cache.bytes) {
-        rt.column_cache.bytes.reset();
+  if (rt.closed_reusable) {
+    if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+      if (idx->TryReopenFast(*database_, PageNumber(op.d))) {
+        rt.ClearRecordCache();
+        if (rt.column_cache.bytes) {
+          rt.column_cache.bytes.reset();
+        }
+        rt.closed_reusable = false;
+        return true;
       }
-      rt.storage = std::move(cursor);
-      idx.reset();
-      return true;
     }
   }
   return false;
@@ -1297,45 +1298,9 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecStepOpenRead(const OpenReadCursorInst
         return FastHandledOutcome::Handled;
       }
     }
-    if (!rt.reusable_table_cursor.has_value() && recycled_table_cursor_.has_value()) {
-      rt.reusable_table_cursor = std::move(*recycled_table_cursor_);
-      recycled_table_cursor_.reset();
-    }
-    if (rt.reusable_table_cursor.has_value()) {
-      rt.row_state = RuntimeCursor::RowState::Ordinary;
-      rt.row_bytes = {};
-      rt.column_cache_status = 0;
-      rt.fast_row_counter = 0;
-      rt.has_fast_local_row = false;
-      rt.has_fast_rowid = false;
-      rt.fast_columns_ready = false;
-      rt.has_deferred_peek_rowid = false;
-      if (rt.column_cache.bytes) {
-        rt.column_cache.bytes.reset();
-      }
-      if (!rt.reusable_table_cursor->TryReopenFast(*database_,
-                                                   PageNumber(desc.root_page.value()))) {
-        auto reopened =
-            rt.reusable_table_cursor->Reopen(*database_, PageNumber(desc.root_page.value()));
-        if (!reopened.has_value()) {
-          static_cast<void>(FailFastStep(next_pc - 1U, std::move(reopened.error()), step_count));
-          return FastHandledOutcome::Failed;
-        }
-      }
-      rt.storage = std::move(*rt.reusable_table_cursor);
-      rt.reusable_table_cursor.reset();
-      if (rt.columns.prepared_field_count() != desc.record_field_count) {
-        auto prepared = rt.columns.Prepare(desc.record_field_count);
-        if (!prepared.has_value()) {
-          static_cast<void>(FailFastStep(next_pc - 1U, std::move(prepared.error()), step_count));
-          return FastHandledOutcome::Failed;
-        }
-      }
-      return FastHandledOutcome::Handled;
-    }
-  } else if (desc.database_index == 0U && desc.storage == CursorStorageKind::Index) {
-    RuntimeCursor& rt = cursors_[op.cursor.value()];
-    if (rt.reusable_index_cursor.has_value() || recycled_index_cursor_.has_value()) {
+    const bool has_inline_tbl =
+        rt.closed_reusable && std::holds_alternative<TableBtreeCursor>(rt.storage);
+    if (has_inline_tbl || recycled_table_cursor_.has_value()) {
       rt.row_state = RuntimeCursor::RowState::Ordinary;
       rt.row_bytes = {};
       rt.column_cache_status = 0;
@@ -1348,16 +1313,64 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecStepOpenRead(const OpenReadCursorInst
         rt.column_cache.bytes.reset();
       }
       const PageNumber root_page(desc.root_page.value());
-      if (rt.reusable_index_cursor.has_value()) {
-        if (!rt.reusable_index_cursor->TryReopenFast(*database_, root_page)) {
-          auto reopened = rt.reusable_index_cursor->Reopen(*database_, root_page);
+      if (has_inline_tbl) {
+        auto& tbl = std::get<TableBtreeCursor>(rt.storage);
+        if (!tbl.TryReopenFast(*database_, root_page)) {
+          auto reopened = tbl.Reopen(*database_, root_page);
           if (!reopened.has_value()) {
             static_cast<void>(FailFastStep(next_pc - 1U, std::move(reopened.error()), step_count));
             return FastHandledOutcome::Failed;
           }
         }
-        rt.storage = std::move(*rt.reusable_index_cursor);
-        rt.reusable_index_cursor.reset();
+        rt.closed_reusable = false;
+      } else {
+        if (!recycled_table_cursor_->TryReopenFast(*database_, root_page)) {
+          auto reopened = recycled_table_cursor_->Reopen(*database_, root_page);
+          if (!reopened.has_value()) {
+            static_cast<void>(FailFastStep(next_pc - 1U, std::move(reopened.error()), step_count));
+            return FastHandledOutcome::Failed;
+          }
+        }
+        rt.storage = std::move(*recycled_table_cursor_);
+        recycled_table_cursor_.reset();
+        rt.closed_reusable = false;
+      }
+      if (rt.columns.prepared_field_count() != desc.record_field_count) {
+        auto prepared = rt.columns.Prepare(desc.record_field_count);
+        if (!prepared.has_value()) {
+          static_cast<void>(FailFastStep(next_pc - 1U, std::move(prepared.error()), step_count));
+          return FastHandledOutcome::Failed;
+        }
+      }
+      return FastHandledOutcome::Handled;
+    }
+  } else if (desc.database_index == 0U && desc.storage == CursorStorageKind::Index) {
+    RuntimeCursor& rt = cursors_[op.cursor.value()];
+    const bool has_inline_idx =
+        rt.closed_reusable && std::holds_alternative<IndexBtreeCursor>(rt.storage);
+    if (has_inline_idx || recycled_index_cursor_.has_value()) {
+      rt.row_state = RuntimeCursor::RowState::Ordinary;
+      rt.row_bytes = {};
+      rt.column_cache_status = 0;
+      rt.fast_row_counter = 0;
+      rt.has_fast_local_row = false;
+      rt.has_fast_rowid = false;
+      rt.fast_columns_ready = false;
+      rt.has_deferred_peek_rowid = false;
+      if (rt.column_cache.bytes) {
+        rt.column_cache.bytes.reset();
+      }
+      const PageNumber root_page(desc.root_page.value());
+      if (has_inline_idx) {
+        auto& idx = std::get<IndexBtreeCursor>(rt.storage);
+        if (!idx.TryReopenFast(*database_, root_page)) {
+          auto reopened = idx.Reopen(*database_, root_page);
+          if (!reopened.has_value()) {
+            static_cast<void>(FailFastStep(next_pc - 1U, std::move(reopened.error()), step_count));
+            return FastHandledOutcome::Failed;
+          }
+        }
+        rt.closed_reusable = false;
       } else {
         auto info = RuntimeIndexInfo(desc.index_columns, desc.index_key_field_count);
         if (!info.has_value()) {
@@ -1373,6 +1386,7 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecStepOpenRead(const OpenReadCursorInst
         }
         rt.storage = std::move(*recycled_index_cursor_);
         recycled_index_cursor_.reset();
+        rt.closed_reusable = false;
       }
       if (rt.columns.prepared_field_count() != desc.record_field_count) {
         auto prepared = rt.columns.Prepare(desc.record_field_count);

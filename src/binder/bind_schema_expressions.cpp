@@ -24,18 +24,21 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
     std::optional<BoundSourceColumnId> virtual_source_column{};
   };
 
-  const std::size_t saved_active_virtuals = active_virtual_columns_.size();
+  const std::size_t saved_active_virtuals =
+      cold_.has_value() ? cold_->active_virtual_columns.size() : 0U;
   struct RestoreActiveVirtuals {
-    std::vector<std::pair<TableId, ColumnId>>& stack;
+    StatementBinder& binder;
     std::size_t saved_size;
     ~RestoreActiveVirtuals() {
-      while (stack.size() > saved_size) {
-        stack.pop_back();
+      if (binder.cold_.has_value()) {
+        while (binder.cold_->active_virtual_columns.size() > saved_size) {
+          binder.cold_->active_virtual_columns.pop_back();
+        }
       }
     }
   };
   const RestoreActiveVirtuals active_guard{
-      .stack = active_virtual_columns_,
+      .binder = *this,
       .saved_size = saved_active_virtuals,
   };
 
@@ -78,7 +81,8 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
             return std::unexpected(BinderError(BindErrorCode::InternalInvariant, owner_span,
                                                "virtual column metadata is incomplete"));
           }
-          for (const auto& [active_tid, active_cid] : active_virtual_columns_) {
+          auto& active_virtuals = EnsureCold().active_virtual_columns;
+          for (const auto& [active_tid, active_cid] : active_virtuals) {
             if (active_tid == target->table && active_cid == ColumnId{col_idx}) {
               return std::unexpected(
                   BinderError(BindErrorCode::InvalidInput, owner_span,
@@ -92,7 +96,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                 BinderError(BindErrorCode::ExpressionDepthExceeded, owner_span,
                             "virtual generated column expansion depth exceeded"));
           }
-          active_virtual_columns_.emplace_back(target->table, ColumnId{col_idx});
+          active_virtuals.emplace_back(target->table, ColumnId{col_idx});
           work.push_back(WorkFrame{
               .kind = WorkKind::FinishVirtual,
               .virtual_table = target->table,
@@ -159,8 +163,8 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
     work.pop_back();
 
     if (frame.kind == WorkKind::FinishVirtual) {
-      if (active_virtual_columns_.size() > saved_active_virtuals) {
-        active_virtual_columns_.pop_back();
+      if (cold_.has_value() && cold_->active_virtual_columns.size() > saved_active_virtuals) {
+        cold_->active_virtual_columns.pop_back();
       }
       if (values.empty()) {
         return std::unexpected(BinderError(BindErrorCode::InternalInvariant, owner_span,
@@ -1128,13 +1132,14 @@ BindExpected<BoundExpressionId> StatementBinder::BindVirtualColumn(
     return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "virtual column metadata is incomplete"));
   }
-  for (const auto& [active_tid, active_cid] : active_virtual_columns_) {
+  auto& active_virtuals = EnsureCold().active_virtual_columns;
+  for (const auto& [active_tid, active_cid] : active_virtuals) {
     if (active_tid == table_id && active_cid == col_id) {
       return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
                                          "generated column loop on \"" + col.name + "\""));
     }
   }
-  const bool top_level_virtual = active_virtual_columns_.empty();
+  const bool top_level_virtual = active_virtuals.empty();
   if (top_level_virtual) {
     virtual_expansion_steps_ = 0U;
   }
@@ -1150,9 +1155,9 @@ BindExpected<BoundExpressionId> StatementBinder::BindVirtualColumn(
       }
     }
   };
-  active_virtual_columns_.emplace_back(table_id, col_id);
+  active_virtuals.emplace_back(table_id, col_id);
   const PopActiveVirtual pop_guard{
-      .stack = active_virtual_columns_,
+      .stack = active_virtuals,
       .steps = virtual_expansion_steps_,
       .reset_steps = top_level_virtual,
   };

@@ -239,6 +239,7 @@ Status Pager::BeginWrite() {
 
   exclusive_snapshot_valid_ = false;
   wal_snapshot_valid_ = false;
+  InvalidateRollbackSnapshotCache();
   if (wal_ != nullptr) {
     auto wal_write = wal_->BeginWriteTransaction();
     if (!wal_write.has_value()) {
@@ -315,6 +316,7 @@ Status Pager::BeginConcurrentWrite() {
 
   exclusive_snapshot_valid_ = false;
   wal_snapshot_valid_ = false;
+  InvalidateRollbackSnapshotCache();
   wal_savepoints_.clear();
   concurrent_savepoints_.clear();
   wal_concurrent_write_ = true;
@@ -1566,7 +1568,7 @@ Status Pager::Rollback() {
   return CompleteWriteCleanup(WriteCompletion::Rollback);
 }
 
-Status Pager::RecoverHotJournalIfNeeded() {
+Result<std::optional<FileSize>> Pager::RecoverHotJournalIfNeeded() {
   auto size = file_->Size();
   if (!size.has_value()) {
     return std::unexpected(std::move(size.error()));
@@ -1576,8 +1578,9 @@ Status Pager::RecoverHotJournalIfNeeded() {
     return std::unexpected(std::move(hot.error()));
   }
   if (!*hot) {
-    return {};
+    return std::optional<FileSize>{*size};
   }
+  InvalidateRollbackSnapshotCache();
   if (!writable()) {
     return std::unexpected(
         Protocol("hot rollback journal requires recovery before the database can be read"));
@@ -1639,10 +1642,10 @@ Status Pager::RecoverHotJournalIfNeeded() {
     auto downgraded = file_->Unlock(DatabaseLock::Shared);
     if (!downgraded.has_value()) {
       SyncDatabaseLock();
-      return EnterError(std::move(downgraded.error()));
+      return std::unexpected(EnterError(std::move(downgraded.error())).error());
     }
     database_lock_ = DatabaseLock::Shared;
-    return {};
+    return std::optional<FileSize>{std::nullopt};
   }
 
   RecoveryTarget target{*this, true};
@@ -1654,15 +1657,15 @@ Status Pager::RecoverHotJournalIfNeeded() {
     if (unlocked.has_value()) {
       database_lock_ = DatabaseLock::None;
     }
-    return EnterError(std::move(error));
+    return std::unexpected(EnterError(std::move(error)).error());
   }
   auto downgraded = file_->Unlock(DatabaseLock::Shared);
   if (!downgraded.has_value()) {
     SyncDatabaseLock();
-    return EnterError(std::move(downgraded.error()));
+    return std::unexpected(EnterError(std::move(downgraded.error())).error());
   }
   database_lock_ = DatabaseLock::Shared;
-  return {};
+  return std::optional<FileSize>{std::nullopt};
 }
 
 Status Pager::MaintainCachePressure() {
@@ -2129,6 +2132,7 @@ Status Pager::CompleteWriteCleanup(WriteCompletion completion) {
   } else if (current_header_.has_value()) {
     last_change_token_ = current_header_->change_token_;
   }
+  InvalidateRollbackSnapshotCache();
   ResetWriteState();
   state_ = PagerState::Reader;
   return {};
@@ -2156,6 +2160,7 @@ Status Pager::RefreshCurrentHeader() {
 
 Status Pager::EnterError(Error error) {
   InvalidateWalSnapshotCache();
+  InvalidateRollbackSnapshotCache();
   wal_main_db_nonempty_ = false;
   persistent_error_ = error.code();
   state_ = PagerState::Error;

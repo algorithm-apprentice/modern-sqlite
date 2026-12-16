@@ -675,21 +675,30 @@ struct RuntimeCursor {
     has_deferred_peek_rowid = false;
   }
 
+  [[nodiscard]] bool IsClosed() const noexcept {
+    return closed_reusable || std::holds_alternative<std::monostate>(storage);
+  }
+
   void ReleaseStorageToReusePool() noexcept {
+    if (closed_reusable) {
+      return;
+    }
     if (auto* tbl = std::get_if<TableBtreeCursor>(&storage); tbl != nullptr) {
       tbl->Close();
-      reusable_table_cursor = std::move(*tbl);
-    } else if (auto* idx = std::get_if<IndexBtreeCursor>(&storage); idx != nullptr) {
+      closed_reusable = true;
+      return;
+    }
+    if (auto* idx = std::get_if<IndexBtreeCursor>(&storage); idx != nullptr) {
       idx->CloseForReuse();
-      reusable_index_cursor = std::move(*idx);
+      closed_reusable = true;
+      return;
     }
     storage = std::monostate{};
   }
 
   void ResetForProgramRebind() noexcept {
     storage = std::monostate{};
-    reusable_table_cursor.reset();
-    reusable_index_cursor.reset();
+    closed_reusable = false;
     columns.Invalidate();
     ClearRecordCache();
     if (column_cache.bytes) {
@@ -703,8 +712,6 @@ struct RuntimeCursor {
   }
 
   Storage storage;
-  std::optional<TableBtreeCursor> reusable_table_cursor{};
-  std::optional<IndexBtreeCursor> reusable_index_cursor{};
   RecordColumnLayout columns;
   RuntimeColumnCache column_cache;
   ByteView row_bytes;
@@ -714,6 +721,7 @@ struct RuntimeCursor {
   std::uint32_t column_cache_status = 0;
   std::uint32_t fast_row_counter = 0;
   RowState row_state = RowState::Ordinary;
+  bool closed_reusable = false;
   bool has_fast_local_row = false;
   bool has_fast_rowid = false;
   bool fast_columns_ready = false;
@@ -1640,6 +1648,8 @@ struct Vm::Impl {
                                                             std::uint64_t step_count);
   [[nodiscard]] bool ExecFastOpenOrNullRowFallback(const vm_detail::FastOp& op,
                                                    std::uint64_t step_count);
+  [[nodiscard]] bool ExecFastAggregateControl(const vm_detail::FastOp& op,
+                                              std::uint64_t step_count);
   [[nodiscard]] bool ExecFastColdRelationOp(const vm_detail::FastOp& op, std::uint64_t step_count,
                                             bool& jumped_out);
   [[nodiscard]] bool ExecFastFallbackOrig(const vm_detail::FastOp& op, std::uint64_t step_count,
