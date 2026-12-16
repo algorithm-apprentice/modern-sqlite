@@ -30,6 +30,7 @@ class CoordinatorState;
 
 namespace btree_internal {
 class BtreeWriterCore;
+struct FastRootEntry;
 enum class BtreeInsertMode : std::uint8_t;
 }  // namespace btree_internal
 
@@ -82,6 +83,36 @@ enum class IndexFastMutationStatus : std::uint8_t {
   NotFound,
 };
 
+// Non-owning handle caching a validated root entry for a single live BtreeWriterCore.
+// Safe to retain across statement resets because every lookup verifies core_instance_id_,
+// core_generation_, root_page_, and entry_->incarnation before dereferencing entry_.
+class FastWriteRootHandle final {
+ public:
+  FastWriteRootHandle() noexcept = default;
+
+  [[nodiscard]] bool valid() const noexcept { return entry_ != nullptr; }
+  [[nodiscard]] PageNumber root_page() const noexcept { return root_page_; }
+  void Reset() noexcept {
+    core_instance_id_ = 0U;
+    core_generation_ = 0U;
+    incarnation_ = 0U;
+    entry_ = nullptr;
+    root_page_ = PageNumber{};
+    is_table_ = false;
+  }
+
+ private:
+  friend class BtreeWriteSession;
+  friend class btree_internal::BtreeWriterCore;
+
+  std::uint64_t core_instance_id_ = 0U;
+  std::uint64_t core_generation_ = 0U;
+  std::uint64_t incarnation_ = 0U;
+  btree_internal::FastRootEntry* entry_ = nullptr;
+  PageNumber root_page_{};
+  bool is_table_ = false;
+};
+
 class BtreeWriteSession final {
  public:
   [[nodiscard]] static Result<BtreeWriteSession> Open(BtreeDatabase& database);
@@ -104,6 +135,26 @@ class BtreeWriteSession final {
                                                  ByteView payload) noexcept;
   [[nodiscard]] bool TryValidateTableWriteRootFast(PageNumber root_page) noexcept;
   [[nodiscard]] bool TryOpenWriteRootFast(PageNumber root_page, bool is_table) noexcept;
+  [[nodiscard]] bool TryOpenFastWriteRoot(PageNumber root_page, bool is_table,
+                                          FastWriteRootHandle& handle) noexcept;
+  [[nodiscard]] bool TryContainsTableRowIdFast(const FastWriteRootHandle& handle,
+                                               std::int64_t rowid, bool& found_out,
+                                               TableLeafHint* hint_out = nullptr) noexcept;
+  [[nodiscard]] bool TryInsertTableRightmostFast(const FastWriteRootHandle& handle,
+                                                 std::int64_t rowid, ByteView payload) noexcept;
+  [[nodiscard]] bool TryUpdateTableInPlaceFast(
+      const FastWriteRootHandle& handle, std::int64_t rowid, ByteView payload,
+      std::optional<TableLeafHint> hint = std::nullopt) noexcept;
+  [[nodiscard]] bool TryDeleteTableFast(const FastWriteRootHandle& handle, std::int64_t rowid,
+                                        bool& deleted_out,
+                                        std::optional<TableLeafHint> hint = std::nullopt) noexcept;
+  [[nodiscard]] IndexFastMutationStatus TryInsertIndexFast(
+      const FastWriteRootHandle& handle, std::span<const SqlValue> values,
+      const IndexComparisonInfo& info,
+      std::optional<std::size_t> unique_key_count = std::nullopt) noexcept;
+  [[nodiscard]] IndexFastMutationStatus TryDeleteIndexFast(
+      const FastWriteRootHandle& handle, std::span<const SqlValue> values,
+      const IndexComparisonInfo& info) noexcept;
   [[nodiscard]] bool TryContainsTableRowIdFast(PageNumber root_page, std::int64_t rowid,
                                                bool& found_out,
                                                TableLeafHint* hint_out = nullptr) noexcept;

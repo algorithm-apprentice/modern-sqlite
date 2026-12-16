@@ -1468,9 +1468,7 @@ void Vm::Impl::ClearExecution() noexcept {
     statement_temporary_storage_.reset();
   }
   for (SqlValue& value : registers_) {
-    if (value.type() != SqlValueType::Null || value.subtype() != 0U || value.has_pointer()) {
-      SqlValueAccess::ClearForReuse(value);
-    }
+    SqlValueAccess::ClearForReuse(value);
   }
   ClearRow();
   execution_data_version_.reset();

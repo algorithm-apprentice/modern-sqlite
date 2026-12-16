@@ -79,11 +79,15 @@ void Vm::Impl::DetachForPool() noexcept {
       SqlValueAccess::ClearForReuse(value);
     }
   }
+  for (vm_detail::RuntimeWriteCursor& wrt : write_cursors_) {
+    wrt.fast_root.Reset();
+  }
   program_ = nullptr;
   database_ = nullptr;
   pager_ = nullptr;
   catalog_generation_.reset();
   writer_ = nullptr;
+  active_write_session_ = nullptr;
   temporary_storage_ = nullptr;
   interrupt_flag_ = nullptr;
   progress_handler_ = nullptr;

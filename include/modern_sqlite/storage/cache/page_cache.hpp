@@ -189,6 +189,22 @@ class PageCache final {
   [[nodiscard]] Result<std::optional<Pin>> LookupExclusive(PageNumber page_number);
   [[nodiscard]] std::optional<Pin> TryLookupFast(PageNumber page_number) noexcept;
   [[nodiscard]] std::optional<Pin> TryLookupExclusiveFast(PageNumber page_number) noexcept;
+  class BorrowableSlot final {
+   public:
+    BorrowableSlot() noexcept = default;
+    [[nodiscard]] const PageFrame* frame() const noexcept { return frame_; }
+    [[nodiscard]] bool valid() const noexcept { return frame_ != nullptr && entry_ != nullptr; }
+
+   private:
+    friend class PageCache;
+    friend class Pager;
+
+    BorrowableSlot(const PageFrame* frame, Entry* entry) noexcept : frame_(frame), entry_(entry) {}
+
+    const PageFrame* frame_ = nullptr;
+    Entry* entry_ = nullptr;
+  };
+
   [[nodiscard]] const PageFrame* TryPeekCachedFrameFast(PageNumber page_number) const noexcept {
     const std::uint32_t pg = page_number.value();
     if (pg != 0U && pg < direct_pages_.size()) [[likely]] {
@@ -198,6 +214,9 @@ class PageCache final {
     return TryPeekCachedFrameSlow(page_number);
   }
   [[nodiscard]] const PageFrame* TryPeekCachedFrameSlow(PageNumber page_number) const noexcept;
+  [[nodiscard]] inline BorrowableSlot TryPeekBorrowableSlotFast(
+      PageNumber page_number) const noexcept;
+  [[nodiscard]] BorrowableSlot TryPeekBorrowableSlotSlow(PageNumber page_number) const noexcept;
   struct UnpinnedDirtyBorrowOptions {
     bool preserve_header_hint = false;
     bool preserve_pivot_hint = false;
@@ -206,6 +225,9 @@ class PageCache final {
   };
   [[nodiscard]] MutableByteView TryBorrowUnpinnedDirtyBytes(
       PageNumber page_number, UnpinnedDirtyBorrowOptions options) noexcept;
+  [[nodiscard]] inline MutableByteView TryBorrowUnpinnedAlreadyDirtySlot(
+      BorrowableSlot slot, PageNumber page_number, bool preserve_header_hint,
+      bool preserve_pivot_hint) noexcept;
   [[nodiscard]] bool IsPageDirtyForPager(PageNumber page_number) const noexcept;
   [[nodiscard]] Status Discard(PageNumber page_number);
   [[nodiscard]] Status DiscardAfter(std::uint32_t page_count);
@@ -351,6 +373,35 @@ class PageCache final {
   std::size_t total_pin_count_ = 0;
   std::size_t exclusive_pin_count_ = 0;
 };
+
+inline PageCache::BorrowableSlot PageCache::TryPeekBorrowableSlotFast(
+    PageNumber page_number) const noexcept {
+  const std::uint32_t pg = page_number.value();
+  if (pg != 0U && pg < direct_pages_.size()) [[likely]] {
+    Entry* const entry = direct_pages_[pg];
+    return (entry != nullptr && !entry->exclusively_pinned) ? BorrowableSlot{&entry->frame, entry}
+                                                            : BorrowableSlot{};
+  }
+  return TryPeekBorrowableSlotSlow(page_number);
+}
+
+inline MutableByteView PageCache::TryBorrowUnpinnedAlreadyDirtySlot(
+    BorrowableSlot slot, PageNumber page_number, bool preserve_header_hint,
+    bool preserve_pivot_hint) noexcept {
+  Entry* const entry = slot.entry_;
+  if (entry == nullptr || !entry->active || entry->frame.page_number_ != page_number ||
+      !entry->frame.dirty_ || entry->pin_count != 0U || entry->exclusively_pinned ||
+      entry->dont_write) [[unlikely]] {
+    return {};
+  }
+  if (!preserve_pivot_hint) {
+    entry->frame.ClearPivotHint();
+  }
+  if (!preserve_header_hint) {
+    entry->frame.ClearHeaderHintOnly();
+  }
+  return entry->frame.bytes_.mutable_view();
+}
 
 }  // namespace modern_sqlite
 

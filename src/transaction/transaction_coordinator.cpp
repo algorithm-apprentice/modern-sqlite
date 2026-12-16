@@ -1980,6 +1980,9 @@ bool TransactionWriter::TryValidateTableWriteRootFast(PageNumber root_page) noex
 bool TransactionWriter::TryOpenWriteRootFast(PageNumber root_page, bool is_table) noexcept {
   return state_->TryOpenWriteRootFast(token_, root_page, is_table);
 }
+BtreeWriteSession* TransactionWriter::TryActiveWriteSessionFast() noexcept {
+  return state_->ActiveWriteSessionFast(token_);
+}
 bool TransactionWriter::TryContainsTableRowIdFast(PageNumber root_page, std::int64_t rowid,
                                                   bool& found_out,
                                                   TableLeafHint* hint_out) noexcept {

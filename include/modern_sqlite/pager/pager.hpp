@@ -313,6 +313,34 @@ class Pager final {
   [[nodiscard]] MutableByteView TryBorrowUnpinnedWritableBytes(
       PageNumber page_number,
       UnpinnedWritableHintPolicy hint_policy = UnpinnedWritableHintPolicy::ClearAll) noexcept;
+  // Single-lookup zero-pin writable borrow for a slot already obtained from
+  // TryFastReadCacheForPeek.
+  [[nodiscard]] MutableByteView TryBorrowUnpinnedWritableSlot(
+      PageCache::BorrowableSlot slot, PageNumber page_number,
+      UnpinnedWritableHintPolicy hint_policy = UnpinnedWritableHintPolicy::ClearAll) noexcept {
+    const std::uint32_t pg = page_number.value();
+    if (slot.valid() && (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr) &&
+        (state_ == PagerState::WriterCacheModified ||
+         state_ == PagerState::WriterDatabaseModified) &&
+        !wal_concurrent_write_ && !write_attempt_sealed_ && !final_image_ &&
+        !write_failure_code().has_value() && cache_ != nullptr && pg != 0U &&
+        pg <= current_page_count_ && pg != cached_locking_page_ && cached_locking_page_ != 0U &&
+        journal_sector_size_.value() <= page_size().value()) [[likely]] {
+      const bool preserve_header =
+          hint_policy == UnpinnedWritableHintPolicy::PreserveHeader ||
+          hint_policy == UnpinnedWritableHintPolicy::PreserveHeaderAndPivot;
+      const bool preserve_pivot =
+          hint_policy == UnpinnedWritableHintPolicy::PreserveHeaderAndPivot ||
+          hint_policy == UnpinnedWritableHintPolicy::PreservePivotOnly;
+      if (const MutableByteView fast = cache_->TryBorrowUnpinnedAlreadyDirtySlot(
+              slot, page_number, preserve_header, preserve_pivot);
+          !fast.empty()) [[likely]] {
+        transaction_modified_ = true;
+        return fast;
+      }
+    }
+    return TryBorrowUnpinnedWritableBytes(page_number, hint_policy);
+  }
   [[nodiscard]] Status MarkPageDontWrite(WritePagePin& pin);
   [[nodiscard]] Status MarkPageDontWrite(PageNumber page_number);
   [[nodiscard]] Status PermutePageNumbers(std::span<const PageNumberRekey> pages);

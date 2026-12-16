@@ -53,211 +53,8 @@ namespace {
 
 [[nodiscard]] Error TooLarge(std::string_view message) noexcept { return Error::TooLarge(message); }
 
-[[nodiscard]] ByteView TryEncodeIndexRecordStack(std::span<const SqlValue> values, bool allow_const,
-                                                 std::array<std::byte, 256>& buf) noexcept {
-  const std::size_t n = values.size();
-  if (n == 0U || n > 16U) {
-    return {};
-  }
-  if (n == 2U && values[1].type() == SqlValueType::Integer) [[likely]] {
-    const SqlValue& v0 = values[0];
-    const SqlValueType t0 = v0.type();
-    const std::int64_t i1 = values[1].integer_value().value_or(0);
-    const RecordIntSpec s1 = SelectRecordIntSpec(i1, allow_const);
-    if (t0 == SqlValueType::Integer) {
-      const std::int64_t i0 = v0.integer_value().value_or(0);
-      const RecordIntSpec s0 = SelectRecordIntSpec(i0, allow_const);
-      std::byte* const dst = buf.data();
-      dst[0] = std::byte{3};
-      dst[1] = static_cast<std::byte>(s0.serial_type);
-      dst[2] = static_cast<std::byte>(s1.serial_type);
-      EncodeRecordSignedInt(dst + 3U, i0, s0.byte_len);
-      EncodeRecordSignedInt(dst + 3U + s0.byte_len, i1, s1.byte_len);
-      return ByteView{dst, 3U + s0.byte_len + s1.byte_len};
-    }
-    if (t0 == SqlValueType::Text) {
-      const auto tv = v0.text_value();
-      if (!tv.has_value()) {
-        return {};
-      }
-      const std::string_view sv = tv->bytes();
-      const std::size_t len = sv.size();
-      if (len <= 57U) [[likely]] {
-        std::byte* const dst = buf.data();
-        dst[0] = std::byte{3};
-        dst[1] = static_cast<std::byte>(13U + (2U * len));
-        dst[2] = static_cast<std::byte>(s1.serial_type);
-        if (len != 0U) {
-          std::memcpy(dst + 3U, sv.data(), len);
-        }
-        EncodeRecordSignedInt(dst + 3U + len, i1, s1.byte_len);
-        return ByteView{dst, 3U + len + s1.byte_len};
-      }
-    }
-  }
-  std::array<std::uint64_t, 16> serial_types;  // NOLINT(cppcoreguidelines-pro-type-member-init)
-  std::array<std::uint8_t, 16> st_vlens;       // NOLINT(cppcoreguidelines-pro-type-member-init)
-  std::array<std::uint8_t, 16> int_lens;       // NOLINT(cppcoreguidelines-pro-type-member-init)
-  std::size_t total_st_bytes = 0U;
-  std::size_t total_body_bytes = 0U;
-  for (std::size_t i = 0U; i < n; ++i) {
-    const SqlValue& v = values[i];
-    std::uint64_t st = 0U;
-    std::size_t body = 0U;
-    switch (v.type()) {
-      case SqlValueType::Null:
-        st = 0U;
-        body = 0U;
-        break;
-      case SqlValueType::Integer: {
-        const RecordIntSpec spec = SelectRecordIntSpec(v.integer_value().value_or(0), allow_const);
-        st = spec.serial_type;
-        body = spec.byte_len;
-        int_lens[i] = spec.byte_len;
-        break;
-      }
-      case SqlValueType::Real: {
-        const double d = v.real_value().value_or(0.0);
-        if (std::isnan(d)) {
-          st = 0U;
-          body = 0U;
-        } else {
-          st = 7U;
-          body = 8U;
-        }
-        break;
-      }
-      case SqlValueType::Text: {
-        const auto tv = v.text_value();
-        if (!tv.has_value()) {
-          return {};
-        }
-        const std::size_t len = tv->bytes().size();
-        if (len > 240U) {
-          return {};
-        }
-        st = 13U + (2U * len);
-        body = len;
-        break;
-      }
-      case SqlValueType::Blob: {
-        const auto bv = v.blob_value();
-        if (!bv.has_value()) {
-          return {};
-        }
-        const std::size_t len = bv->size();
-        if (len > 240U) {
-          return {};
-        }
-        st = 12U + (2U * len);
-        body = len;
-        break;
-      }
-    }
-    const std::uint8_t vlen = st < 0x80U ? 1U : (st < 0x4000U ? 2U : 0U);
-    if (vlen == 0U) {
-      return {};
-    }
-    serial_types[i] = st;
-    st_vlens[i] = vlen;
-    total_st_bytes += vlen;
-    total_body_bytes += body;
-  }
-  const std::size_t hdr_vlen = (total_st_bytes + 1U) < 0x80U ? 1U : 2U;
-  const std::size_t hdr_len = hdr_vlen + total_st_bytes;
-  const std::size_t total_size = hdr_len + total_body_bytes;
-  if (total_size > buf.size()) {
-    return {};
-  }
-  std::size_t pos = 0U;
-  if (hdr_vlen == 1U) {
-    buf[pos++] = static_cast<std::byte>(hdr_len);
-  } else {
-    buf[pos++] = static_cast<std::byte>(0x80U | ((hdr_len >> 7U) & 0x7FU));
-    buf[pos++] = static_cast<std::byte>(hdr_len & 0x7FU);
-  }
-  for (std::size_t i = 0U; i < n; ++i) {
-    const std::uint64_t st = serial_types[i];
-    if (st_vlens[i] == 1U) {
-      buf[pos++] = static_cast<std::byte>(st);
-    } else {
-      buf[pos++] = static_cast<std::byte>(0x80U | ((st >> 7U) & 0x7FU));
-      buf[pos++] = static_cast<std::byte>(st & 0x7FU);
-    }
-  }
-  for (std::size_t i = 0U; i < n; ++i) {
-    const SqlValue& v = values[i];
-    switch (v.type()) {
-      case SqlValueType::Null:
-        break;
-      case SqlValueType::Integer:
-        EncodeRecordSignedInt(buf.data() + pos, v.integer_value().value_or(0), int_lens[i]);
-        pos += int_lens[i];
-        break;
-      case SqlValueType::Real: {
-        const double d = v.real_value().value_or(0.0);
-        if (!std::isnan(d)) {
-          StoreBigEndian<std::uint64_t>(MutableByteView{buf}.subspan(pos, 8U).first<8U>(),
-                                        std::bit_cast<std::uint64_t>(d));
-          pos += 8U;
-        }
-        break;
-      }
-      case SqlValueType::Text: {
-        const auto tv = v.text_value();
-        if (!tv.has_value()) {
-          return {};
-        }
-        const std::string_view sv = tv->bytes();
-        if (!sv.empty()) {
-          std::memcpy(buf.data() + pos, sv.data(), sv.size());
-          pos += sv.size();
-        }
-        break;
-      }
-      case SqlValueType::Blob: {
-        const auto bv_opt = v.blob_value();
-        if (!bv_opt.has_value()) {
-          return {};
-        }
-        const ByteView bv = *bv_opt;
-        if (!bv.empty()) {
-          std::memcpy(buf.data() + pos, bv.data(), bv.size());
-          pos += bv.size();
-        }
-        break;
-      }
-    }
-  }
-  return ByteView{buf.data(), total_size};
-}
-
-[[nodiscard]] bool TryCountLocalRecordFields(ByteView payload, std::size_t& count_out) noexcept {
-  if (payload.empty()) {
-    return false;
-  }
-  const auto hdr_b0 = std::to_integer<std::uint8_t>(payload[0]);
-  if (hdr_b0 >= 0x80U || hdr_b0 < 1U || hdr_b0 > payload.size()) {
-    return false;
-  }
-  std::size_t pos = 1U;
-  std::size_t count = 0U;
-  while (pos < hdr_b0) {
-    const auto b = std::to_integer<std::uint8_t>(payload[pos]);
-    if (b < 0x80U) {
-      ++pos;
-    } else {
-      auto decoded = DecodeSqliteVarint(payload.subspan(pos, hdr_b0 - pos));
-      if (!decoded.has_value()) {
-        return false;
-      }
-      pos += decoded->bytes_consumed.value();
-    }
-    ++count;
-  }
-  count_out = count;
-  return true;
-}
+using btree_internal::TryCountLocalRecordFields;
+using btree_internal::TryEncodeIndexRecordStack;
 
 }  // namespace
 
@@ -819,9 +616,11 @@ Result<ReadPagePin> BtreeWriterCore::ReadPage1ForValidation(Pager& pager) {
 
 IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorrowOnly(
     PageNumber root_page, ByteView record, std::span<const SqlValue> values,
-    const IndexComparisonInfo& info, std::optional<std::size_t> unique_key_count) noexcept {
+    const IndexComparisonInfo& info, std::optional<std::size_t> unique_key_count,
+    const FastRootEntry* known_entry) noexcept {
   using StatusKind = IndexBtreeWriter::FastMutationStatus;
-  if (!geometry_.has_value() || database_->HasCursors(root_page)) {
+  if (!geometry_.has_value() || database_->HasCursorsFast(root_page) ||
+      (info.fast_key_flags() & IndexComparisonInfo::kFastAllBuiltinCollations) == 0U) {
     return StatusKind::Fallback;
   }
   const BtreePageGeometry& geom = *geometry_;
@@ -846,23 +645,49 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
   const std::size_t cell_size = unpadded < 4U ? 4U : unpadded;
 
   const auto columns = info.columns();
-  const PreparedIndexKey prepared_key = PrepareIndexKey(values, columns, record_options_, 0);
+  const PreparedIndexKey prepared_key = PrepareIndexKey(values, info, record_options_, 0);
   const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
   const std::uint32_t page_count = pager_->page_count();
   const std::uint32_t locking_page = geom.locking_page().value();
   PageNumber cur_page = root_page;
   std::size_t start_depth = 0U;
-  if (TryMatchLastIndexLeaf(root_page, geom, prepared_key, fast_cache, page_count, cur_page)) {
-    start_depth = 1U;
+  PageCache::BorrowableSlot matched_slot{};
+  if (fast_cache != nullptr) [[likely]] {
+    const FastRootEntry* const hint_entry =
+        known_entry != nullptr ? known_entry : FindRootEntry(root_page);
+    if (hint_entry != nullptr && hint_entry->last_index_leaf_valid &&
+        hint_entry->last_index_desc0 == prepared_key.desc0) {
+      if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
+        const std::int64_t kf = hint_entry->last_index_k_first;
+        const std::int64_t kl = hint_entry->last_index_k_last;
+        if (hint_entry->last_index_kind == 1U &&
+            (!prepared_key.desc0 ? (prepared_key.target0 > kf && prepared_key.target0 < kl)
+                                 : (prepared_key.target0 < kf && prepared_key.target0 > kl)) &&
+            VerifyLastIndexLeafTwoInt64(root_page, geom, prepared_key, fast_cache, page_count,
+                                        *hint_entry, cur_page, &matched_slot)) {
+          start_depth = 1U;
+        }
+      } else if (prepared_key.kind == PreparedIndexKey::Kind::TextBinary &&
+                 hint_entry->last_index_kind == 2U &&
+                 TryMatchLastIndexLeaf(root_page, geom, prepared_key, fast_cache, page_count,
+                                       cur_page, hint_entry, &matched_slot)) {
+        start_depth = 1U;
+      }
+    }
   }
   for (std::size_t depth = start_depth; depth < kMaximumBtreeDepth; ++depth) {
     const std::uint32_t pg = cur_page.value();
     if (pg == 0U || pg > page_count || pg == locking_page) {
       return StatusKind::Fallback;
     }
-    const PageFrame* const peek = fast_cache != nullptr
-                                      ? fast_cache->TryPeekCachedFrameFast(cur_page)
-                                      : pager_->TryPeekCachedFrame(cur_page);
+    const PageCache::BorrowableSlot cur_slot =
+        (depth == start_depth && matched_slot.valid())
+            ? matched_slot
+            : (fast_cache != nullptr ? fast_cache->TryPeekBorrowableSlotFast(cur_page)
+                                     : PageCache::BorrowableSlot{});
+    const PageFrame* const peek =
+        cur_slot.valid() ? cur_slot.frame()
+                         : (fast_cache != nullptr ? nullptr : pager_->TryPeekCachedFrame(cur_page));
     if (peek == nullptr) {
       return StatusKind::Fallback;
     }
@@ -1073,11 +898,24 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
           hint_key ^ (prepared_key.desc0 ? 0x7000000000000001ULL : 0x7000000000000000ULL);
       keep_leaf_bounds =
           (leaf_hint.state == 7U && leaf_hint.key == pkey && leaf_hint.cell_count == cell_count);
+    } else if (prepared_key.kind == PreparedIndexKey::Kind::TextBinary) {
+      const std::uint64_t pkey =
+          hint_key ^ (prepared_key.desc0 ? 0x8000000000000001ULL : 0x8000000000000000ULL);
+      if (leaf_hint.state == 8U && leaf_hint.key == pkey && leaf_hint.cell_count == cell_count) {
+        const bool interior_insert =
+            search.insertion_index > 0U && search.insertion_index < cell_count;
+        keep_leaf_bounds =
+            interior_insert || (prepared_key.text.size() >= leaf_hint.prefix_len &&
+                                (leaf_hint.prefix_len == 0U ||
+                                 (LoadBe8TextWord(prepared_key.text, 0U) >>
+                                  ((8U - leaf_hint.prefix_len) * 8U)) == leaf_hint.prefix_word));
+      }
     }
 #endif
-    const MutableByteView writable = pager_->TryBorrowUnpinnedWritableBytes(
-        cur_page, keep_leaf_bounds ? Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot
-                                   : Pager::UnpinnedWritableHintPolicy::PreserveHeader);
+    const MutableByteView writable = pager_->TryBorrowUnpinnedWritableSlot(
+        cur_slot, cur_page,
+        keep_leaf_bounds ? Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot
+                         : Pager::UnpinnedWritableHintPolicy::PreserveHeader);
     if (writable.empty()) {
       return StatusKind::Fallback;
     }
@@ -1120,7 +958,19 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
           leaf_hint.pivots[1] = prepared_key.target0;
         }
         RecordLastIndexLeaf(root_page, cur_page, leaf_hint.pivots[0], leaf_hint.pivots[1],
-                            prepared_key.desc0);
+                            prepared_key.desc0, known_entry);
+      } else if (leaf_hint.state == 8U) {
+        if (search.insertion_index == 0U) {
+          leaf_hint.pivots[0] =
+              std::bit_cast<std::int64_t>(LoadBe8TextWord(prepared_key.text, leaf_hint.prefix_len));
+        } else if (search.insertion_index == cell_count) {
+          leaf_hint.pivots[1] =
+              std::bit_cast<std::int64_t>(LoadBe8TextWord(prepared_key.text, leaf_hint.prefix_len));
+        }
+        RecordLastIndexLeafText(root_page, cur_page, leaf_hint.prefix_len, leaf_hint.prefix_word,
+                                std::bit_cast<std::uint64_t>(leaf_hint.pivots[0]),
+                                std::bit_cast<std::uint64_t>(leaf_hint.pivots[1]),
+                                prepared_key.desc0, known_entry);
       }
       leaf_hint.cell_count = static_cast<std::uint16_t>(cell_count + 1U);
     }
@@ -1131,10 +981,11 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
 }
 
 IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorrowOnly(
-    PageNumber root_page, std::span<const SqlValue> values,
-    const IndexComparisonInfo& info) noexcept {
+    PageNumber root_page, std::span<const SqlValue> values, const IndexComparisonInfo& info,
+    const FastRootEntry* known_entry) noexcept {
   using StatusKind = IndexBtreeWriter::FastMutationStatus;
-  if (!geometry_.has_value() || database_->HasCursors(root_page)) {
+  if (!geometry_.has_value() || database_->HasCursorsFast(root_page) ||
+      (info.fast_key_flags() & IndexComparisonInfo::kFastAllBuiltinCollations) == 0U) {
     return StatusKind::Fallback;
   }
   const BtreePageGeometry& geom = *geometry_;
@@ -1142,23 +993,49 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
   const std::size_t usable_size = geom.usable_size().value();
   const std::size_t max_index_local = geom.maximum_index_local_payload().value();
   const auto columns = info.columns();
-  const PreparedIndexKey prepared_key = PrepareIndexKey(values, columns, record_options_, 0);
+  const PreparedIndexKey prepared_key = PrepareIndexKey(values, info, record_options_, 0);
   const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
   const std::uint32_t page_count = pager_->page_count();
   const std::uint32_t locking_page = geom.locking_page().value();
   PageNumber cur_page = root_page;
   std::size_t start_depth = 0U;
-  if (TryMatchLastIndexLeaf(root_page, geom, prepared_key, fast_cache, page_count, cur_page)) {
-    start_depth = 1U;
+  PageCache::BorrowableSlot matched_slot{};
+  if (fast_cache != nullptr) [[likely]] {
+    const FastRootEntry* const hint_entry =
+        known_entry != nullptr ? known_entry : FindRootEntry(root_page);
+    if (hint_entry != nullptr && hint_entry->last_index_leaf_valid &&
+        hint_entry->last_index_desc0 == prepared_key.desc0) {
+      if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
+        const std::int64_t kf = hint_entry->last_index_k_first;
+        const std::int64_t kl = hint_entry->last_index_k_last;
+        if (hint_entry->last_index_kind == 1U &&
+            (!prepared_key.desc0 ? (prepared_key.target0 > kf && prepared_key.target0 < kl)
+                                 : (prepared_key.target0 < kf && prepared_key.target0 > kl)) &&
+            VerifyLastIndexLeafTwoInt64(root_page, geom, prepared_key, fast_cache, page_count,
+                                        *hint_entry, cur_page, &matched_slot)) {
+          start_depth = 1U;
+        }
+      } else if (prepared_key.kind == PreparedIndexKey::Kind::TextBinary &&
+                 hint_entry->last_index_kind == 2U &&
+                 TryMatchLastIndexLeaf(root_page, geom, prepared_key, fast_cache, page_count,
+                                       cur_page, hint_entry, &matched_slot)) {
+        start_depth = 1U;
+      }
+    }
   }
   for (std::size_t depth = start_depth; depth < kMaximumBtreeDepth; ++depth) {
     const std::uint32_t pg = cur_page.value();
     if (pg == 0U || pg > page_count || pg == locking_page) {
       return StatusKind::Fallback;
     }
-    const PageFrame* const peek = fast_cache != nullptr
-                                      ? fast_cache->TryPeekCachedFrameFast(cur_page)
-                                      : pager_->TryPeekCachedFrame(cur_page);
+    const PageCache::BorrowableSlot cur_slot =
+        (depth == start_depth && matched_slot.valid())
+            ? matched_slot
+            : (fast_cache != nullptr ? fast_cache->TryPeekBorrowableSlotFast(cur_page)
+                                     : PageCache::BorrowableSlot{});
+    const PageFrame* const peek =
+        cur_slot.valid() ? cur_slot.frame()
+                         : (fast_cache != nullptr ? nullptr : pager_->TryPeekCachedFrame(cur_page));
     if (peek == nullptr) {
       return StatusKind::Fallback;
     }
@@ -1341,17 +1218,24 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
     bool keep_leaf_bounds = false;
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
     PageFrame::IndexPivotHint& leaf_hint = peek->index_pivot_hint();
-    if (!plan.empties_root && search.cell_index > 0U && search.cell_index + 1U < plan.cell_count &&
-        prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
-      const std::uint64_t pkey =
-          hint_key ^ (prepared_key.desc0 ? 0x7000000000000001ULL : 0x7000000000000000ULL);
-      keep_leaf_bounds = (leaf_hint.state == 7U && leaf_hint.key == pkey &&
-                          leaf_hint.cell_count == plan.cell_count);
+    if (!plan.empties_root && search.cell_index > 0U && search.cell_index + 1U < plan.cell_count) {
+      if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
+        const std::uint64_t pkey =
+            hint_key ^ (prepared_key.desc0 ? 0x7000000000000001ULL : 0x7000000000000000ULL);
+        keep_leaf_bounds = (leaf_hint.state == 7U && leaf_hint.key == pkey &&
+                            leaf_hint.cell_count == plan.cell_count);
+      } else if (prepared_key.kind == PreparedIndexKey::Kind::TextBinary) {
+        const std::uint64_t pkey =
+            hint_key ^ (prepared_key.desc0 ? 0x8000000000000001ULL : 0x8000000000000000ULL);
+        keep_leaf_bounds = (leaf_hint.state == 8U && leaf_hint.key == pkey &&
+                            leaf_hint.cell_count == plan.cell_count);
+      }
     }
 #endif
-    const MutableByteView writable = pager_->TryBorrowUnpinnedWritableBytes(
-        cur_page, keep_leaf_bounds ? Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot
-                                   : Pager::UnpinnedWritableHintPolicy::PreserveHeader);
+    const MutableByteView writable = pager_->TryBorrowUnpinnedWritableSlot(
+        cur_slot, cur_page,
+        keep_leaf_bounds ? Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot
+                         : Pager::UnpinnedWritableHintPolicy::PreserveHeader);
     if (writable.empty()) {
       return StatusKind::Fallback;
     }
@@ -1379,10 +1263,20 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
       if (keep_leaf_bounds) [[likely]] {
         leaf_hint.cell_count = static_cast<std::uint16_t>(new_count);
-        RecordLastIndexLeaf(root_page, cur_page, leaf_hint.pivots[0], leaf_hint.pivots[1],
-                            prepared_key.desc0);
-      } else if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
-        if (const RootEntry* const re = FindRootEntry(root_page); re != nullptr) {
+        if (leaf_hint.state == 7U) {
+          RecordLastIndexLeaf(root_page, cur_page, leaf_hint.pivots[0], leaf_hint.pivots[1],
+                              prepared_key.desc0, known_entry);
+        } else if (leaf_hint.state == 8U) {
+          RecordLastIndexLeafText(root_page, cur_page, leaf_hint.prefix_len, leaf_hint.prefix_word,
+                                  std::bit_cast<std::uint64_t>(leaf_hint.pivots[0]),
+                                  std::bit_cast<std::uint64_t>(leaf_hint.pivots[1]),
+                                  prepared_key.desc0, known_entry);
+        }
+      } else if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64 ||
+                 prepared_key.kind == PreparedIndexKey::Kind::TextBinary) {
+        if (const RootEntry* const re =
+                known_entry != nullptr ? known_entry : FindRootEntry(root_page);
+            re != nullptr) {
           re->last_index_leaf_valid = false;
         }
       }
@@ -1405,7 +1299,7 @@ bool BtreeWriterCore::TryFastFindIndexPrefixRowId(
     return false;
   }
   const PreparedIndexKey prepared_key =
-      PrepareIndexKey(key, columns, record_options_, /*prefix_bias=*/1);
+      PrepareIndexKey(key, info, record_options_, /*prefix_bias=*/1);
   PageNumber cur_page = root_page;
   std::optional<BtreePageView> best_interior_view;
   std::size_t best_interior_index = 0U;
@@ -1725,6 +1619,68 @@ bool BtreeWriteSession::TryOpenWriteRootFast(PageNumber root_page, bool is_table
   }
   std::uint64_t incarnation = 0U;
   return core_->TryOpenRootFast(root_page, is_table, incarnation);
+}
+
+bool BtreeWriteSession::TryOpenFastWriteRoot(PageNumber root_page, bool is_table,
+                                             FastWriteRootHandle& handle) noexcept {
+  return core_ != nullptr && core_->TryBindFastWriteRoot(root_page, is_table, handle);
+}
+
+bool BtreeWriteSession::TryContainsTableRowIdFast(const FastWriteRootHandle& handle,
+                                                  std::int64_t rowid, bool& found_out,
+                                                  TableLeafHint* hint_out) noexcept {
+  return core_ != nullptr && core_->TryValidateFastWriteRoot(handle, true) &&
+         core_->TryContainsTableRowIdFast(handle.root_page_, rowid, found_out, hint_out,
+                                          handle.entry_);
+}
+
+bool BtreeWriteSession::TryInsertTableRightmostFast(const FastWriteRootHandle& handle,
+                                                    std::int64_t rowid, ByteView payload) noexcept {
+  return core_ != nullptr && core_->TryValidateFastWriteRoot(handle, true) &&
+         core_->TryFastRightmostTableInsertBorrowOnly(handle.root_page_, rowid, payload,
+                                                      handle.entry_);
+}
+
+bool BtreeWriteSession::TryUpdateTableInPlaceFast(const FastWriteRootHandle& handle,
+                                                  std::int64_t rowid, ByteView payload,
+                                                  std::optional<TableLeafHint> hint) noexcept {
+  return core_ != nullptr && core_->TryValidateFastWriteRoot(handle, true) &&
+         core_->TryFastTableReplaceInPlaceBorrowOnly(handle.root_page_, rowid, payload, hint);
+}
+
+bool BtreeWriteSession::TryDeleteTableFast(const FastWriteRootHandle& handle, std::int64_t rowid,
+                                           bool& deleted_out,
+                                           std::optional<TableLeafHint> hint) noexcept {
+  return core_ != nullptr && core_->TryValidateFastWriteRoot(handle, true) &&
+         core_->TryFastTableLeafDeleteBorrowOnly(handle.root_page_, rowid, deleted_out, hint);
+}
+
+IndexFastMutationStatus BtreeWriteSession::TryInsertIndexFast(
+    const FastWriteRootHandle& handle, std::span<const SqlValue> values,
+    const IndexComparisonInfo& info, std::optional<std::size_t> unique_key_count) noexcept {
+  if (core_ == nullptr || values.size() != info.columns().size() ||
+      (unique_key_count.has_value() && *unique_key_count > values.size()) ||
+      !core_->TryValidateFastWriteRoot(handle, false)) {
+    return IndexFastMutationStatus::Fallback;
+  }
+  const bool allow_const = core_->record_options().schema_format >= DatabaseSchemaFormat::Four;
+  const ByteView rec_view =
+      TryEncodeIndexRecordStack(values, allow_const, core_->fast_index_record_buf());
+  if (rec_view.empty()) {
+    return IndexFastMutationStatus::Fallback;
+  }
+  return core_->TryFastIndexLeafInsertBorrowOnly(handle.root_page_, rec_view, values, info,
+                                                 unique_key_count, handle.entry_);
+}
+
+IndexFastMutationStatus BtreeWriteSession::TryDeleteIndexFast(
+    const FastWriteRootHandle& handle, std::span<const SqlValue> values,
+    const IndexComparisonInfo& info) noexcept {
+  if (core_ == nullptr || values.size() != info.columns().size() ||
+      !core_->TryValidateFastWriteRoot(handle, false)) {
+    return IndexFastMutationStatus::Fallback;
+  }
+  return core_->TryFastIndexLeafDeleteBorrowOnly(handle.root_page_, values, info, handle.entry_);
 }
 
 bool BtreeWriteSession::TryContainsTableRowIdFast(PageNumber root_page, std::int64_t rowid,

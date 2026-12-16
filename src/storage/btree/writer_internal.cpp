@@ -95,9 +95,11 @@ Status MutationPageOwner::CheckActive() const {
 }
 
 Result<std::size_t> MutationPageOwner::AcquireRead(PageNumber page_number) {
-  auto active = CheckActive();
-  if (!active.has_value()) {
-    return std::unexpected(std::move(active.error()));
+  if (!IsActiveFast()) [[unlikely]] {
+    auto active = CheckActive();
+    if (!active.has_value()) {
+      return std::unexpected(std::move(active.error()));
+    }
   }
   if (Find(page_number).has_value()) {
     return std::unexpected(Corruption("mutation operation acquired one page more than once"));
@@ -123,9 +125,11 @@ Result<std::size_t> MutationPageOwner::AcquireRead(PageNumber page_number) {
 }
 
 Result<std::size_t> MutationPageOwner::AcquireWrite(PageNumber page_number) {
-  auto active = CheckActive();
-  if (!active.has_value()) {
-    return std::unexpected(std::move(active.error()));
+  if (!IsActiveFast()) [[unlikely]] {
+    auto active = CheckActive();
+    if (!active.has_value()) {
+      return std::unexpected(std::move(active.error()));
+    }
   }
   if (Find(page_number).has_value()) {
     return std::unexpected(Corruption("mutation operation acquired one page more than once"));
@@ -267,9 +271,11 @@ Result<std::size_t> MutationPageOwner::Borrow(PageNumber page_number) const {
 }
 
 Status MutationPageOwner::Promote(std::size_t slot) {
-  auto active = CheckActive();
-  if (!active.has_value()) {
-    return active;
+  if (!IsActiveFast()) [[unlikely]] {
+    auto active = CheckActive();
+    if (!active.has_value()) {
+      return active;
+    }
   }
   if (slot >= pages_.size()) {
     return std::unexpected(Misuse("mutation page slot is out of range"));
@@ -452,9 +458,11 @@ Result<std::reference_wrapper<const PageFrame>> MutationPageOwner::Frame(std::si
 }
 
 Result<MutableByteView> MutationPageOwner::MutableBytes(std::size_t slot) {
-  auto active = CheckActive();
-  if (!active.has_value()) {
-    return std::unexpected(std::move(active.error()));
+  if (!IsActiveFast()) [[unlikely]] {
+    auto active = CheckActive();
+    if (!active.has_value()) {
+      return std::unexpected(std::move(active.error()));
+    }
   }
   if (slot >= pages_.size()) {
     return std::unexpected(Misuse("mutation page slot is out of range"));
@@ -2077,8 +2085,8 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
                             .offset = cell_pointer_offset_ + index * 2U,
                             .value = content,
                         });
-        std::memcpy(dst_data + static_cast<std::ptrdiff_t>(content), resolved.data(),
-                    resolved.size());
+        CopySmallCellBytes(dst_data + static_cast<std::ptrdiff_t>(content), resolved.data(),
+                           resolved.size());
       }
     }
   } else {

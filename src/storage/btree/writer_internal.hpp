@@ -49,6 +49,12 @@ class MutationPageOwner final {
   MutationPageOwner& operator=(MutationPageOwner&&) = delete;
   ~MutationPageOwner() = default;
 
+  [[nodiscard]] bool IsActiveFast() const noexcept {
+    return pager_ != nullptr && pager_->in_write_transaction() &&
+           pager_->state() != PagerState::WriterFinished &&
+           pager_->write_transaction_generation() == generation_ &&
+           !pager_->write_failure_code().has_value();
+  }
   [[nodiscard]] Status CheckActive() const;
   [[nodiscard]] Result<std::size_t> AcquireRead(PageNumber page_number);
   [[nodiscard]] Result<std::size_t> AcquireWrite(PageNumber page_number);
@@ -219,6 +225,29 @@ inline void UpdateLeafHeaderHint(
   UpdateLeafHeaderHintWithKey(frame, BtreePageView::HeaderHintKey(page_number, geom), type,
                               header_offset, cell_count, content_offset, first_freeblock,
                               fragmented_bytes, known_free_bytes);
+}
+
+inline void UpdateInteriorHeaderHint(const PageFrame& frame, PageNumber page_number,
+                                     const BtreePageGeometry& geom, BtreePageType type,
+                                     std::size_t header_offset, std::size_t cell_count,
+                                     std::size_t content_offset, std::size_t first_freeblock,
+                                     std::size_t fragmented_bytes,
+                                     PageNumber rightmost_child) noexcept {
+  const std::uint64_t raw_content =
+      content_offset == 65536U ? 0U : static_cast<std::uint64_t>(content_offset);
+  const std::uint64_t word0 = static_cast<std::uint64_t>(static_cast<std::uint8_t>(type)) |
+                              (static_cast<std::uint64_t>(fragmented_bytes) << 8U) |
+                              (static_cast<std::uint64_t>(first_freeblock) << 16U) |
+                              (static_cast<std::uint64_t>(cell_count) << 32U) |
+                              (raw_content << 48U);
+  const std::uint64_t word1 = (static_cast<std::uint64_t>(header_offset + 12U) << 33U) |
+                              (std::uint64_t{1} << 32U) |
+                              static_cast<std::uint64_t>(rightmost_child.value());
+  frame.SetHeaderHint(PageFrame::HeaderHint{
+      .key = BtreePageView::HeaderHintKey(page_number, geom),
+      .word0 = word0,
+      .word1 = word1,
+  });
 }
 
 [[nodiscard]] inline bool TryParseFrameHeaderCached(
@@ -521,6 +550,17 @@ class CellArray final {
   }
   [[nodiscard]] Result<ByteView> CellEnsure(std::size_t index);
   [[nodiscard]] Result<std::size_t> PopulateCellSizes(std::size_t first, std::size_t count);
+  struct BalancePackRequest {
+    std::size_t old_page_count = 0;
+    std::size_t maximum_new_pages = 0;
+    std::int64_t signed_usable_space = 0;
+    bool leaf_data = false;
+    bool bulk_load = false;
+  };
+  [[nodiscard]] Status PackBalanceRanges(BalancePackRequest req,
+                                         std::span<std::size_t> new_cell_ends,
+                                         std::span<std::int64_t> new_sizes,
+                                         std::size_t& new_page_count_out);
 
   [[nodiscard]] std::size_t size() const noexcept { return cell_count_; }
   [[nodiscard]] const CellLocator& locator(std::size_t index) const noexcept {

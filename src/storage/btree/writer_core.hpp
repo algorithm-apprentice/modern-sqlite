@@ -2,6 +2,7 @@
 #define MODERN_SQLITE_SRC_STORAGE_BTREE_WRITER_CORE_HPP_
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -71,17 +72,29 @@ struct LeafFreeSpacePlan {
     std::memcpy(&raw, base + off, sizeof(raw));
     return std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
   };
-  const std::size_t first_fb = load16(hdr + 1U);
-  const std::size_t cell_count = load16(hdr + 3U);
-  std::size_t content_offset = load16(hdr + 5U);
+  const auto load32 = [base](std::size_t off) noexcept -> std::uint32_t {
+    std::uint32_t raw = 0U;
+    std::memcpy(&raw, base + off, sizeof(raw));
+    return std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
+  };
+  std::uint64_t hdr_word = 0U;
+  std::memcpy(&hdr_word, base + hdr, sizeof(hdr_word));
+  if constexpr (std::endian::native == std::endian::little) {
+    hdr_word = std::byteswap(hdr_word);
+  }
+  const auto first_fb = static_cast<std::size_t>((hdr_word >> 40U) & 0xFFFFU);
+  const auto cell_count = static_cast<std::size_t>((hdr_word >> 24U) & 0xFFFFU);
+  auto content_offset = static_cast<std::size_t>((hdr_word >> 8U) & 0xFFFFU);
   if (content_offset == 0U && usable == 65536U) {
     content_offset = 65536U;
   }
-  const std::size_t recorded_frags = std::to_integer<std::uint8_t>(ro[hdr + 7U]);
+  const auto recorded_frags = static_cast<std::size_t>(hdr_word & 0xFFU);
+  const std::size_t cell_offset = req.cell_offset;
+  const std::size_t cell_size = req.cell_size;
   const std::size_t pointer_end = hdr + 8U + (cell_count * 2U);
   if (cell_count == 0U || content_offset < pointer_end || content_offset > usable ||
-      req.cell_size < 4U || req.cell_offset < content_offset || req.cell_offset > usable - 4U ||
-      req.cell_size > usable - req.cell_offset) {
+      cell_size < 4U || cell_offset < content_offset || cell_offset > usable - 4U ||
+      cell_size > usable - cell_offset) {
     return false;
   }
   if (req.removing_cell && req.is_root && cell_count == 1U) {
@@ -93,15 +106,15 @@ struct LeafFreeSpacePlan {
   }
   const bool has_known_free = req.known_free_bytes.has_value();
   const std::size_t known_new_free =
-      has_known_free ? (*req.known_free_bytes + req.cell_size + (req.removing_cell ? 2U : 0U)) : 0U;
+      has_known_free ? (*req.known_free_bytes + cell_size + (req.removing_cell ? 2U : 0U)) : 0U;
   if (has_known_free && req.removing_cell && !req.is_root) {
     if (cell_count < 2U || known_new_free * 3U > usable * 2U) {
       return false;
     }
   }
   if (first_fb == 0U && has_known_free) [[likely]] {
-    const std::size_t start = req.cell_offset;
-    const std::size_t end = req.cell_offset + req.cell_size;
+    const std::size_t start = cell_offset;
+    const std::size_t end = cell_offset + cell_size;
     const bool merges = (start == content_offset);
     out = LeafFreeSpacePlan{
         .start = start,
@@ -135,7 +148,7 @@ struct LeafFreeSpacePlan {
       if (cur < content_offset || cur > max_fb) [[unlikely]] {
         return false;
       }
-      while (cur < req.cell_offset) {
+      while (cur < cell_offset) {
         prev_link = cur;
         has_prev = true;
         const std::size_t fb_next = load16(cur);
@@ -156,8 +169,9 @@ struct LeafFreeSpacePlan {
         prev_end = prev_link + prev_size;
       }
       if (cur != 0U) {
-        const std::size_t fb_next = load16(cur);
-        const std::size_t fb_size = load16(cur + 2U);
+        const std::uint32_t fb_hdr = load32(cur);
+        const std::size_t fb_next = fb_hdr >> 16U;
+        const std::size_t fb_size = fb_hdr & 0xFFFFU;
         if (fb_size < 4U || fb_size > usable - cur ||
             (fb_next != 0U && (fb_next < cur + fb_size + 4U || fb_next > max_fb))) [[unlikely]] {
           return false;
@@ -418,6 +432,32 @@ inline void ApplyLeafAllocateSpace(MutableByteView writable, std::size_t header_
   }
 }
 
+struct FastRootEntry {
+  std::uint64_t incarnation = 0;
+  PageNumber rightmost_leaf{};
+  std::int64_t rightmost_max_rowid = 0;
+  std::uint64_t rightmost_write_generation = 0;
+  mutable PageNumber last_index_leaf{};
+  mutable std::int64_t last_index_k_first = 0;
+  mutable std::int64_t last_index_k_last = 0;
+  mutable std::uint64_t last_index_prefix_word = 0;
+  mutable std::uint64_t last_index_write_generation = 0;
+  mutable PageNumber last_lookup_leaf{};
+  mutable std::uint64_t last_lookup_generation = 0;
+  bool verified = false;
+  bool is_table = false;
+  bool rightmost_leaf_valid = false;
+  mutable bool last_index_desc0 = false;
+  mutable bool last_index_leaf_valid = false;
+  mutable std::uint8_t last_index_prefix_len = 0;
+  mutable std::uint8_t last_index_kind = 0;
+};
+
+[[nodiscard]] inline std::uint64_t NextWriterCoreInstanceId() noexcept {
+  static std::atomic<std::uint64_t> counter{0U};
+  return counter.fetch_add(1U, std::memory_order_relaxed) + 1U;
+}
+
 class BtreeWriterCore final {
  public:
   struct RootValidation {
@@ -474,6 +514,7 @@ class BtreeWriterCore final {
       : database_(&database),
         pager_(&database.pager()),
         pager_lifetime_(database.pager().lifetime_token()),
+        instance_id_(NextWriterCoreInstanceId()),
         generation_(generation),
         workspace_(std::move(workspace)),
         geometry_(geometry),
@@ -481,6 +522,44 @@ class BtreeWriterCore final {
         managed_(managed),
         primary_statement_active_(!managed),
         scratch_owner_(database.pager(), &database) {}
+
+  [[nodiscard]] std::uint64_t instance_id() const noexcept { return instance_id_; }
+  [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
+
+  [[nodiscard]] bool TryValidateFastWriteRoot(const FastWriteRootHandle& handle,
+                                              bool expected_table) const noexcept {
+    if (handle.core_instance_id_ != instance_id_ || handle.core_generation_ != generation_ ||
+        handle.entry_ == nullptr || handle.is_table_ != expected_table || !IsActiveFast() ||
+        !geometry_.has_value()) [[unlikely]] {
+      return false;
+    }
+    const FastRootEntry& entry = *handle.entry_;
+    return entry.verified && entry.is_table == expected_table &&
+           entry.incarnation == handle.incarnation_ &&
+           handle.root_page_.value() <= pager_->page_count();
+  }
+
+  [[nodiscard]] bool TryBindFastWriteRoot(PageNumber root_page, bool is_table,
+                                          FastWriteRootHandle& handle) noexcept {
+    if (handle.root_page_ == root_page && TryValidateFastWriteRoot(handle, is_table)) [[likely]] {
+      return true;
+    }
+    if (!IsActiveFast() || !geometry_.has_value() || root_page.value() == 0U ||
+        root_page.value() > pager_->page_count() || root_page == geometry_->locking_page()) {
+      return false;
+    }
+    FastRootEntry* const cached = FindRootEntry(root_page);
+    if (cached == nullptr || !cached->verified || cached->is_table != is_table) {
+      return false;
+    }
+    handle.core_instance_id_ = instance_id_;
+    handle.core_generation_ = generation_;
+    handle.incarnation_ = cached->incarnation;
+    handle.entry_ = cached;
+    handle.root_page_ = root_page;
+    handle.is_table_ = is_table;
+    return true;
+  }
 
   [[nodiscard]] Status CheckTransaction() const;
 
@@ -555,7 +634,7 @@ class BtreeWriterCore final {
   void UpdateRightmostHint(RightmostHintUpdate update) noexcept;
 
   [[nodiscard]] bool HasCursorsOnRoot(PageNumber root_page) const noexcept {
-    return database_ != nullptr && database_->HasCursors(root_page);
+    return database_ != nullptr && database_->HasCursorsFast(root_page);
   }
 
   [[nodiscard]] Result<bool> TryBulkBuildInt64Index(
@@ -563,27 +642,29 @@ class BtreeWriterCore final {
   [[nodiscard]] Result<bool> TryBulkBuildRealIndex(PageNumber root_page,
                                                    std::span<const BulkIndexRealPair> sorted_pairs);
 
-  [[nodiscard]] bool TryFastRightmostTableInsertBorrowOnly(PageNumber root_page, std::int64_t rowid,
-                                                           ByteView payload) noexcept;
+  [[nodiscard]] bool TryFastRightmostTableInsertBorrowOnly(
+      PageNumber root_page, std::int64_t rowid, ByteView payload,
+      FastRootEntry* known_entry = nullptr) noexcept;
   [[nodiscard]] bool TryFastTableReplaceInPlaceBorrowOnly(
       PageNumber root_page, std::int64_t rowid, ByteView payload,
       std::optional<TableLeafHint> hint) noexcept;
   [[nodiscard]] bool TryFastTableLeafDeleteBorrowOnly(
       PageNumber root_page, std::int64_t rowid, bool& deleted_out,
       std::optional<TableLeafHint> hint = std::nullopt) noexcept;
-  [[nodiscard]] bool TryContainsTableRowIdFast(PageNumber root_page, std::int64_t rowid,
-                                               bool& found_out,
-                                               TableLeafHint* hint_out = nullptr) const noexcept;
+  [[nodiscard]] bool TryContainsTableRowIdFast(
+      PageNumber root_page, std::int64_t rowid, bool& found_out, TableLeafHint* hint_out = nullptr,
+      const FastRootEntry* known_entry = nullptr) const noexcept;
   [[nodiscard]] bool TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid,
                                          std::optional<TableLeafHint> hint, bool& found_out,
                                          ByteView& local_payload_out,
                                          TableLeafHint* hint_out = nullptr) const noexcept;
   [[nodiscard]] IndexBtreeWriter::FastMutationStatus TryFastIndexLeafInsertBorrowOnly(
       PageNumber root_page, ByteView record, std::span<const SqlValue> values,
-      const IndexComparisonInfo& info, std::optional<std::size_t> unique_key_count) noexcept;
+      const IndexComparisonInfo& info, std::optional<std::size_t> unique_key_count,
+      const FastRootEntry* known_entry = nullptr) noexcept;
   [[nodiscard]] IndexBtreeWriter::FastMutationStatus TryFastIndexLeafDeleteBorrowOnly(
-      PageNumber root_page, std::span<const SqlValue> values,
-      const IndexComparisonInfo& info) noexcept;
+      PageNumber root_page, std::span<const SqlValue> values, const IndexComparisonInfo& info,
+      const FastRootEntry* known_entry = nullptr) noexcept;
   [[nodiscard]] bool TryFastFindIndexPrefixRowId(
       PageNumber root_page, std::span<const SqlValue> key, const IndexComparisonInfo& info,
       std::optional<std::int64_t>& rowid_out) const noexcept;
@@ -645,23 +726,7 @@ class BtreeWriterCore final {
   [[nodiscard]] static Result<ReadPagePin> ReadPage1ForValidation(Pager& pager);
 
  private:
-  struct RootEntry {
-    std::uint64_t incarnation = 0;
-    PageNumber rightmost_leaf{};
-    std::int64_t rightmost_max_rowid = 0;
-    std::uint64_t rightmost_write_generation = 0;
-    mutable PageNumber last_index_leaf{};
-    mutable std::int64_t last_index_k_first = 0;
-    mutable std::int64_t last_index_k_last = 0;
-    mutable std::uint64_t last_index_write_generation = 0;
-    mutable PageNumber last_lookup_leaf{};
-    mutable std::uint64_t last_lookup_generation = 0;
-    bool verified = false;
-    bool is_table = false;
-    bool rightmost_leaf_valid = false;
-    mutable bool last_index_desc0 = false;
-    mutable bool last_index_leaf_valid = false;
-  };
+  using RootEntry = FastRootEntry;
 
   [[nodiscard]] Pager* LivePager() const noexcept {
     return pager_lifetime_ != nullptr && pager_lifetime_->pager == pager_ ? pager_ : nullptr;
@@ -720,13 +785,30 @@ class BtreeWriterCore final {
       std::uint64_t hint_key, BtreePageSearchResult& result_out) noexcept;
   [[nodiscard]] inline bool TryMatchLastIndexLeaf(
       PageNumber root_page, const BtreePageGeometry& geom, const PreparedIndexKey& pk,
-      const PageCache* fast_cache, std::uint32_t page_count, PageNumber& leaf_out) const noexcept;
+      const PageCache* fast_cache, std::uint32_t page_count, PageNumber& leaf_out,
+      const FastRootEntry* known_entry = nullptr,
+      PageCache::BorrowableSlot* slot_out = nullptr) const noexcept;
+  [[nodiscard]] bool VerifyLastIndexLeafTwoInt64(
+      PageNumber root_page, const BtreePageGeometry& geom, const PreparedIndexKey& pk,
+      const PageCache* fast_cache, std::uint32_t page_count, const FastRootEntry& entry,
+      PageNumber& leaf_out, PageCache::BorrowableSlot* slot_out) const noexcept;
+  [[nodiscard]] bool VerifyLastIndexLeafText(PageNumber root_page, const BtreePageGeometry& geom,
+                                             const PreparedIndexKey& pk,
+                                             const PageCache* fast_cache, std::uint32_t page_count,
+                                             const FastRootEntry& entry, PageNumber& leaf_out,
+                                             PageCache::BorrowableSlot* slot_out) const noexcept;
   inline void RecordLastIndexLeaf(PageNumber root_page, PageNumber leaf_page, std::int64_t k_first,
-                                  std::int64_t k_last, bool desc0) const noexcept;
+                                  std::int64_t k_last, bool desc0,
+                                  const FastRootEntry* known_entry = nullptr) const noexcept;
+  inline void RecordLastIndexLeafText(PageNumber root_page, PageNumber leaf_page,
+                                      std::uint8_t prefix_len, std::uint64_t prefix_word,
+                                      std::uint64_t w_first, std::uint64_t w_last, bool desc0,
+                                      const FastRootEntry* known_entry = nullptr) const noexcept;
 
   BtreeDatabase* database_;
   Pager* pager_;
   std::shared_ptr<pager_internal::PagerLifetime> pager_lifetime_;
+  std::uint64_t instance_id_;
   std::uint64_t generation_;
   BtreeWriteWorkspace workspace_;
   std::optional<BtreePageGeometry> geometry_;

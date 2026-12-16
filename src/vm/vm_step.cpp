@@ -1711,15 +1711,13 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         auto& rt = write_cursors_[op.cursor.value()];
         if (desc.database_index == 0U && writer_ != nullptr && !desc.pending_root) {
           const PageNumber root_page(desc.root_page.value());
-          if (desc.storage == WriteCursorStorageKind::RowIdTable) {
-            if (writer_->TryOpenWriteRootFast(root_page, true)) {
+          const bool is_table = desc.storage == WriteCursorStorageKind::RowIdTable;
+          if (is_table || rt.cached_index_info.has_value()) {
+            if (BtreeWriteSession* const ws = writer_->TryActiveWriteSessionFast();
+                ws != nullptr && ws->TryOpenFastWriteRoot(root_page, is_table, rt.fast_root)) {
               rt.fast_open = true;
               continue;
             }
-          } else if (rt.cached_index_info.has_value() &&
-                     writer_->TryOpenWriteRootFast(root_page, false)) {
-            rt.fast_open = true;
-            continue;
           }
         }
         break;
