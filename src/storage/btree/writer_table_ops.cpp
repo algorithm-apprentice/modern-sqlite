@@ -1014,8 +1014,8 @@ bool BtreeWriterCore::TryContainsTableRowIdFast(PageNumber root_page, std::int64
       return true;
     }
     std::size_t child_slot = 0U;
-    bool searched = false;
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    bool searched = false;
     if (n >= 16U) [[likely]] {
       PageFrame::IndexPivotHint& hint = peek->index_pivot_hint();
       if (hint.state != 6U || hint.key != hkey || hint.cell_count != n) {
@@ -1049,6 +1049,8 @@ bool BtreeWriterCore::TryContainsTableRowIdFast(PageNumber root_page, std::int64
         }
       }
     }
+#else
+    constexpr bool searched = false;
 #endif
     if (!searched) {
       BtreePageSearchResult search{};
