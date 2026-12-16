@@ -1,7 +1,9 @@
 #ifndef MODERN_SQLITE_STORAGE_BTREE_WRITER_INDEX_SEARCH_HPP_
 #define MODERN_SQLITE_STORAGE_BTREE_WRITER_INDEX_SEARCH_HPP_
 
+#include <array>
 #include <bit>
+#include <cmath>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +23,214 @@
 
 namespace modern_sqlite::btree_internal {
 
+[[nodiscard]] inline ByteView TryEncodeIndexRecordStack(std::span<const SqlValue> values,
+                                                        bool allow_const,
+                                                        std::array<std::byte, 256>& buf) noexcept {
+  const std::size_t n = values.size();
+  if (n == 0U || n > 16U) {
+    return {};
+  }
+  if (n == 2U && values[1].type() == SqlValueType::Integer) [[likely]] {
+    const SqlValue& v0 = values[0];
+    const SqlValueType t0 = v0.type();
+    const std::int64_t i1 = values[1].integer_value().value_or(0);
+    const RecordIntSpec s1 = SelectRecordIntSpec(i1, allow_const);
+    if (t0 == SqlValueType::Integer) {
+      const std::int64_t i0 = v0.integer_value().value_or(0);
+      const RecordIntSpec s0 = SelectRecordIntSpec(i0, allow_const);
+      std::byte* const dst = buf.data();
+      dst[0] = std::byte{3};
+      dst[1] = static_cast<std::byte>(s0.serial_type);
+      dst[2] = static_cast<std::byte>(s1.serial_type);
+      EncodeRecordSignedInt(dst + 3U, i0, s0.byte_len);
+      EncodeRecordSignedInt(dst + 3U + s0.byte_len, i1, s1.byte_len);
+      return ByteView{dst, 3U + s0.byte_len + s1.byte_len};
+    }
+    if (t0 == SqlValueType::Text) {
+      const auto tv = v0.text_value();
+      if (!tv.has_value()) {
+        return {};
+      }
+      const std::string_view sv = tv->bytes();
+      const std::size_t len = sv.size();
+      if (len <= 57U) [[likely]] {
+        std::byte* const dst = buf.data();
+        dst[0] = std::byte{3};
+        dst[1] = static_cast<std::byte>(13U + (2U * len));
+        dst[2] = static_cast<std::byte>(s1.serial_type);
+        if (len != 0U) {
+          CopySmallCellBytes(dst + 3U, reinterpret_cast<const std::byte*>(sv.data()), len);
+        }
+        EncodeRecordSignedInt(dst + 3U + len, i1, s1.byte_len);
+        return ByteView{dst, 3U + len + s1.byte_len};
+      }
+    }
+  }
+  std::array<std::uint64_t, 16> serial_types;  // NOLINT(cppcoreguidelines-pro-type-member-init)
+  std::array<std::uint8_t, 16> st_vlens;       // NOLINT(cppcoreguidelines-pro-type-member-init)
+  std::array<std::uint8_t, 16> int_lens;       // NOLINT(cppcoreguidelines-pro-type-member-init)
+  std::size_t total_st_bytes = 0U;
+  std::size_t total_body_bytes = 0U;
+  for (std::size_t i = 0U; i < n; ++i) {
+    const SqlValue& v = values[i];
+    std::uint64_t st = 0U;
+    std::size_t body = 0U;
+    switch (v.type()) {
+      case SqlValueType::Null:
+        st = 0U;
+        body = 0U;
+        break;
+      case SqlValueType::Integer: {
+        const RecordIntSpec spec = SelectRecordIntSpec(v.integer_value().value_or(0), allow_const);
+        st = spec.serial_type;
+        body = spec.byte_len;
+        int_lens[i] = spec.byte_len;
+        break;
+      }
+      case SqlValueType::Real: {
+        const double d = v.real_value().value_or(0.0);
+        if (std::isnan(d)) {
+          st = 0U;
+          body = 0U;
+        } else {
+          st = 7U;
+          body = 8U;
+        }
+        break;
+      }
+      case SqlValueType::Text: {
+        const auto tv = v.text_value();
+        if (!tv.has_value()) {
+          return {};
+        }
+        const std::size_t len = tv->bytes().size();
+        if (len > 240U) {
+          return {};
+        }
+        st = 13U + (2U * len);
+        body = len;
+        break;
+      }
+      case SqlValueType::Blob: {
+        const auto bv = v.blob_value();
+        if (!bv.has_value()) {
+          return {};
+        }
+        const std::size_t len = bv->size();
+        if (len > 240U) {
+          return {};
+        }
+        st = 12U + (2U * len);
+        body = len;
+        break;
+      }
+    }
+    const std::uint8_t vlen = st < 0x80U ? 1U : (st < 0x4000U ? 2U : 0U);
+    if (vlen == 0U) {
+      return {};
+    }
+    serial_types[i] = st;
+    st_vlens[i] = vlen;
+    total_st_bytes += vlen;
+    total_body_bytes += body;
+  }
+  const std::size_t hdr_vlen = (total_st_bytes + 1U) < 0x80U ? 1U : 2U;
+  const std::size_t hdr_len = hdr_vlen + total_st_bytes;
+  const std::size_t total_size = hdr_len + total_body_bytes;
+  if (total_size > buf.size()) {
+    return {};
+  }
+  std::size_t pos = 0U;
+  if (hdr_vlen == 1U) {
+    buf[pos++] = static_cast<std::byte>(hdr_len);
+  } else {
+    buf[pos++] = static_cast<std::byte>(0x80U | ((hdr_len >> 7U) & 0x7FU));
+    buf[pos++] = static_cast<std::byte>(hdr_len & 0x7FU);
+  }
+  for (std::size_t i = 0U; i < n; ++i) {
+    const std::uint64_t st = serial_types[i];
+    if (st_vlens[i] == 1U) {
+      buf[pos++] = static_cast<std::byte>(st);
+    } else {
+      buf[pos++] = static_cast<std::byte>(0x80U | ((st >> 7U) & 0x7FU));
+      buf[pos++] = static_cast<std::byte>(st & 0x7FU);
+    }
+  }
+  for (std::size_t i = 0U; i < n; ++i) {
+    const SqlValue& v = values[i];
+    switch (v.type()) {
+      case SqlValueType::Null:
+        break;
+      case SqlValueType::Integer:
+        EncodeRecordSignedInt(buf.data() + pos, v.integer_value().value_or(0), int_lens[i]);
+        pos += int_lens[i];
+        break;
+      case SqlValueType::Real: {
+        const double d = v.real_value().value_or(0.0);
+        if (!std::isnan(d)) {
+          StoreBigEndian<std::uint64_t>(MutableByteView{buf}.subspan(pos, 8U).first<8U>(),
+                                        std::bit_cast<std::uint64_t>(d));
+          pos += 8U;
+        }
+        break;
+      }
+      case SqlValueType::Text: {
+        const auto tv = v.text_value();
+        if (!tv.has_value()) {
+          return {};
+        }
+        const std::string_view sv = tv->bytes();
+        if (!sv.empty()) {
+          std::memcpy(buf.data() + pos, sv.data(), sv.size());
+          pos += sv.size();
+        }
+        break;
+      }
+      case SqlValueType::Blob: {
+        const auto bv_opt = v.blob_value();
+        if (!bv_opt.has_value()) {
+          return {};
+        }
+        const ByteView bv = *bv_opt;
+        if (!bv.empty()) {
+          std::memcpy(buf.data() + pos, bv.data(), bv.size());
+          pos += bv.size();
+        }
+        break;
+      }
+    }
+  }
+  return ByteView{buf.data(), total_size};
+}
+
+[[nodiscard]] inline bool TryCountLocalRecordFields(ByteView payload,
+                                                    std::size_t& count_out) noexcept {
+  if (payload.empty()) {
+    return false;
+  }
+  const auto hdr_b0 = std::to_integer<std::uint8_t>(payload[0]);
+  if (hdr_b0 >= 0x80U || hdr_b0 < 1U || hdr_b0 > payload.size()) {
+    return false;
+  }
+  std::size_t pos = 1U;
+  std::size_t count = 0U;
+  while (pos < hdr_b0) {
+    const auto b = std::to_integer<std::uint8_t>(payload[pos]);
+    if (b < 0x80U) {
+      ++pos;
+    } else {
+      auto decoded = DecodeSqliteVarint(payload.subspan(pos, hdr_b0 - pos));
+      if (!decoded.has_value()) {
+        return false;
+      }
+      pos += decoded->bytes_consumed.value();
+    }
+    ++count;
+  }
+  count_out = count;
+  return true;
+}
+
 struct PreparedIndexKey {
   enum class Kind : std::uint8_t { Generic, OneInt64, TwoInt64, TextBinary };
   Kind kind = Kind::Generic;
@@ -36,6 +246,81 @@ struct PreparedIndexKey {
   std::int64_t target2 = 0;
   std::string_view text{};
 };
+
+[[nodiscard]] inline PreparedIndexKey PrepareIndexKey(std::span<const SqlValue> key,
+                                                      const IndexComparisonInfo& info,
+                                                      RecordCodecOptions record_options,
+                                                      int prefix_bias) noexcept {
+  const bool allow_const = record_options.schema_format >= DatabaseSchemaFormat::Four;
+  const std::size_t n = key.size();
+  const std::uint16_t flags = info.fast_key_flags();
+  if (n == 0U || info.columns().size() < n) {
+    return PreparedIndexKey{.kind = PreparedIndexKey::Kind::Generic,
+                            .allow_const = allow_const,
+                            .prefix_bias = prefix_bias};
+  }
+  constexpr std::uint16_t kTwoOk =
+      IndexComparisonInfo::kFastCol0Ok | IndexComparisonInfo::kFastCol1Ok;
+  constexpr std::uint16_t kThreeOk = kTwoOk | IndexComparisonInfo::kFastCol2Ok;
+  const SqlValueType t0 = key[0].type();
+  if (t0 == SqlValueType::Integer) {
+    if ((n == 2U && (flags & kTwoOk) == kTwoOk && key[1].type() == SqlValueType::Integer) ||
+        (n == 3U && (flags & kThreeOk) == kThreeOk && key[1].type() == SqlValueType::Integer &&
+         key[2].type() == SqlValueType::Integer)) [[likely]] {
+      const bool has_third = n == 3U;
+      return PreparedIndexKey{
+          .kind = PreparedIndexKey::Kind::TwoInt64,
+          .allow_const = allow_const,
+          .desc0 = (flags & IndexComparisonInfo::kFastCol0Desc) != 0U,
+          .desc1 = (flags & IndexComparisonInfo::kFastCol1Desc) != 0U,
+          .desc2 = has_third && (flags & IndexComparisonInfo::kFastCol2Desc) != 0U,
+          .has_third_int64 = has_third,
+          .prefix_bias = prefix_bias,
+          .target0 = key[0].integer_value().value_or(0),
+          .target1 = key[1].integer_value().value_or(0),
+          .target2 = has_third ? key[2].integer_value().value_or(0) : 0,
+      };
+    }
+    if (n == 1U && (flags & IndexComparisonInfo::kFastCol0Ok) != 0U) {
+      return PreparedIndexKey{
+          .kind = PreparedIndexKey::Kind::OneInt64,
+          .allow_const = allow_const,
+          .desc0 = (flags & IndexComparisonInfo::kFastCol0Desc) != 0U,
+          .prefix_bias = prefix_bias,
+          .target0 = key[0].integer_value().value_or(0),
+      };
+    }
+  } else if (t0 == SqlValueType::Text &&
+             (flags & (IndexComparisonInfo::kFastCol0Ok | IndexComparisonInfo::kFastCol0Binary)) ==
+                 (IndexComparisonInfo::kFastCol0Ok | IndexComparisonInfo::kFastCol0Binary)) {
+    const bool ok =
+        n == 1U ||
+        (n == 2U && (flags & IndexComparisonInfo::kFastCol1Ok) != 0U &&
+         key[1].type() == SqlValueType::Integer) ||
+        (n == 3U && (flags & kThreeOk) == kThreeOk && key[1].type() == SqlValueType::Integer &&
+         key[2].type() == SqlValueType::Integer);
+    if (ok) [[likely]] {
+      if (const auto text_val = key[0].text_value(); text_val.has_value()) {
+        return PreparedIndexKey{
+            .kind = PreparedIndexKey::Kind::TextBinary,
+            .allow_const = allow_const,
+            .desc0 = (flags & IndexComparisonInfo::kFastCol0Desc) != 0U,
+            .desc1 = n >= 2U && (flags & IndexComparisonInfo::kFastCol1Desc) != 0U,
+            .desc2 = n == 3U && (flags & IndexComparisonInfo::kFastCol2Desc) != 0U,
+            .has_second_int64 = n >= 2U,
+            .has_third_int64 = n == 3U,
+            .prefix_bias = prefix_bias,
+            .target1 = n >= 2U ? key[1].integer_value().value_or(0) : 0,
+            .target2 = n == 3U ? key[2].integer_value().value_or(0) : 0,
+            .text = text_val->bytes(),
+        };
+      }
+    }
+  }
+  return PreparedIndexKey{.kind = PreparedIndexKey::Kind::Generic,
+                          .allow_const = allow_const,
+                          .prefix_bias = prefix_bias};
+}
 
 [[nodiscard]] inline PreparedIndexKey PrepareIndexKey(std::span<const SqlValue> key,
                                                       std::span<const IndexColumnOrder> columns,
@@ -121,10 +406,37 @@ struct PreparedIndexKey {
     return 0U;
   }
   const std::size_t rem = s.size() - off;
+  const char* const p = s.data() + off;
+  if (rem >= 8U) {
+    std::uint64_t w = 0U;
+    std::memcpy(&w, p, 8U);
+    if constexpr (std::endian::native == std::endian::little) {
+      w = std::byteswap(w);
+    }
+    return w;
+  }
   std::uint64_t w = 0U;
-  std::memcpy(&w, s.data() + off, rem >= 8U ? 8U : rem);
-  if constexpr (std::endian::native == std::endian::little) {
-    w = std::byteswap(w);
+  std::size_t pos = 0U;
+  if (rem >= 4U) {
+    std::uint32_t v4 = 0U;
+    std::memcpy(&v4, p, 4U);
+    if constexpr (std::endian::native == std::endian::little) {
+      v4 = std::byteswap(v4);
+    }
+    w = static_cast<std::uint64_t>(v4) << 32U;
+    pos = 4U;
+  }
+  if (rem - pos >= 2U) {
+    std::uint16_t v2 = 0U;
+    std::memcpy(&v2, p + pos, 2U);
+    if constexpr (std::endian::native == std::endian::little) {
+      v2 = std::byteswap(v2);
+    }
+    w |= static_cast<std::uint64_t>(v2) << ((6U - pos) * 8U);
+    pos += 2U;
+  }
+  if (pos < rem) {
+    w |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[pos])) << ((7U - pos) * 8U);
   }
   return w;
 }
@@ -285,6 +597,56 @@ inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame*
     std::uint32_t lo = 0U;
     std::uint32_t hi = n;
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    if (view.is_leaf() && frame != nullptr && hint_key != 0U && n >= 8U) [[likely]] {
+      PageFrame::IndexPivotHint& hint = frame->index_pivot_hint();
+      const std::uint64_t pkey =
+          hint_key ^ (pk.desc0 ? 0x8000000000000001ULL : 0x8000000000000000ULL);
+      if (hint.state != 8U || hint.key != pkey || hint.cell_count != n) {
+        if (hint.state != 3U || hint.key != pkey || hint.cell_count != n) {
+          IndexLeafTextBounds bounds{};
+          if (view.TryBuildIndexTextLeafBounds(pk.allow_const, pk.desc0, bounds)) {
+            hint.key = pkey;
+            hint.prefix_word = bounds.prefix_word;
+            hint.pivots[0] = std::bit_cast<std::int64_t>(bounds.w_first);
+            hint.pivots[1] = std::bit_cast<std::int64_t>(bounds.w_last);
+            hint.cell_count = static_cast<std::uint16_t>(n);
+            hint.prefix_len = bounds.prefix_len;
+            hint.state = 8U;
+          } else {
+            hint.key = pkey;
+            hint.cell_count = static_cast<std::uint16_t>(n);
+            hint.state = 3U;
+          }
+        }
+      }
+      if (hint.state == 8U && sv.size() >= hint.prefix_len) [[likely]] {
+        const std::uint64_t tp =
+            hint.prefix_len == 0U ? 0U : (LoadBe8TextWord(sv, 0U) >> ((8U - hint.prefix_len) * 8U));
+        if (tp != hint.prefix_word) {
+          if (!pk.desc0 ? (tp < hint.prefix_word) : (tp > hint.prefix_word)) {
+            result_out =
+                BtreePageSearchResult{.cell_index = 0U, .insertion_index = 0U, .comparison = 1};
+          } else {
+            result_out =
+                BtreePageSearchResult{.cell_index = n - 1U, .insertion_index = n, .comparison = -1};
+          }
+          return true;
+        }
+        const std::uint64_t tw = LoadBe8TextWord(sv, hint.prefix_len);
+        const auto wf = std::bit_cast<std::uint64_t>(hint.pivots[0]);
+        const auto wl = std::bit_cast<std::uint64_t>(hint.pivots[1]);
+        if (!pk.desc0 ? (tw < wf) : (tw > wf)) {
+          result_out =
+              BtreePageSearchResult{.cell_index = 0U, .insertion_index = 0U, .comparison = 1};
+          return true;
+        }
+        if (!pk.desc0 ? (tw > wl) : (tw < wl)) {
+          result_out =
+              BtreePageSearchResult{.cell_index = n - 1U, .insertion_index = n, .comparison = -1};
+          return true;
+        }
+      }
+    }
     if (frame != nullptr && hint_key != 0U && !view.is_leaf() && n >= 16U) {
       PageFrame::IndexPivotHint& hint = frame->index_pivot_hint();
       const std::uint64_t pkey =
@@ -508,9 +870,49 @@ inline bool BtreeWriterCore::TrySearchCachedIndexPageRaw(
         .target2 = pk.target2,
         .descending2 = pk.desc2,
     };
+    if (raw_page.is_leaf) {
+      if (n >= 8U) [[likely]] {
+        const PageFrame::IndexPivotHint& hint = frame.index_pivot_hint();
+        const std::uint64_t pkey =
+            hint_key ^ (pk.desc0 ? 0x8000000000000001ULL : 0x8000000000000000ULL);
+        if (hint.state == 8U && hint.key == pkey && hint.cell_count == n) [[likely]] {
+          if (sv.size() >= hint.prefix_len) [[likely]] {
+            const std::uint64_t tp =
+                hint.prefix_len == 0U ? 0U
+                                      : (LoadBe8TextWord(sv, 0U) >> ((8U - hint.prefix_len) * 8U));
+            if (tp != hint.prefix_word) {
+              if (!pk.desc0 ? (tp < hint.prefix_word) : (tp > hint.prefix_word)) {
+                result_out =
+                    BtreePageSearchResult{.cell_index = 0U, .insertion_index = 0U, .comparison = 1};
+              } else {
+                result_out = BtreePageSearchResult{
+                    .cell_index = n - 1U, .insertion_index = n, .comparison = -1};
+              }
+              return true;
+            }
+            const std::uint64_t tw = LoadBe8TextWord(sv, hint.prefix_len);
+            const auto wf = std::bit_cast<std::uint64_t>(hint.pivots[0]);
+            const auto wl = std::bit_cast<std::uint64_t>(hint.pivots[1]);
+            if (!pk.desc0 ? (tw < wf) : (tw > wf)) {
+              result_out =
+                  BtreePageSearchResult{.cell_index = 0U, .insertion_index = 0U, .comparison = 1};
+              return true;
+            }
+            if (!pk.desc0 ? (tw > wl) : (tw < wl)) {
+              result_out = BtreePageSearchResult{
+                  .cell_index = n - 1U, .insertion_index = n, .comparison = -1};
+              return true;
+            }
+          }
+        } else if (hint.state != 3U || hint.key != pkey || hint.cell_count != n) {
+          return false;
+        }
+      }
+      return BtreePageView::TrySearchRawIndexTextBinaryRange(raw_page, opts, 0U, n, result_out);
+    }
     std::uint32_t lo = 0U;
     std::uint32_t hi = n;
-    if (!raw_page.is_leaf && n >= 16U) {
+    if (n >= 16U) {
       const PageFrame::IndexPivotHint& hint = frame.index_pivot_hint();
       const std::uint64_t pkey =
           hint_key ^ (pk.desc0 ? 0x4000000000000001ULL : 0x4000000000000000ULL);
@@ -554,30 +956,20 @@ inline bool BtreeWriterCore::TrySearchCachedIndexPageRaw(
 #endif
 }
 
-inline bool BtreeWriterCore::TryMatchLastIndexLeaf(
+inline bool BtreeWriterCore::VerifyLastIndexLeafTwoInt64(
     PageNumber root_page, const BtreePageGeometry& geom, const PreparedIndexKey& pk,
-    const PageCache* fast_cache, std::uint32_t page_count, PageNumber& leaf_out) const noexcept {
+    const PageCache* fast_cache, std::uint32_t page_count, const FastRootEntry& entry,
+    PageNumber& leaf_out, PageCache::BorrowableSlot* slot_out) const noexcept {
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-  if (pk.kind != PreparedIndexKey::Kind::TwoInt64 || fast_cache == nullptr) {
+  if (entry.last_index_write_generation != pager_->write_transaction_generation()) {
     return false;
   }
-  const RootEntry* const entry = FindRootEntry(root_page);
-  if (entry == nullptr || !entry->last_index_leaf_valid ||
-      entry->last_index_write_generation != pager_->write_transaction_generation() ||
-      entry->last_index_desc0 != pk.desc0) {
-    return false;
-  }
-  const PageNumber lp = entry->last_index_leaf;
+  const PageNumber lp = entry.last_index_leaf;
   if (lp.value() == 0U || lp == root_page || lp.value() > page_count || lp == geom.locking_page()) {
     return false;
   }
-  const std::int64_t kf = entry->last_index_k_first;
-  const std::int64_t kl = entry->last_index_k_last;
-  // Strictly inside (k_first, k_last) guarantees no sibling leaf or interior divider can own pk.
-  if (!pk.desc0 ? !(pk.target0 > kf && pk.target0 < kl) : !(pk.target0 < kf && pk.target0 > kl)) {
-    return false;
-  }
-  const PageFrame* const peek = fast_cache->TryPeekCachedFrameFast(lp);
+  const PageCache::BorrowableSlot slot = fast_cache->TryPeekBorrowableSlotFast(lp);
+  const PageFrame* const peek = slot.frame();
   if (peek == nullptr || peek->page_number() != lp) {
     return false;
   }
@@ -590,11 +982,14 @@ inline bool BtreeWriterCore::TryMatchLastIndexLeaf(
   const auto n = static_cast<std::uint32_t>((hh.word0 >> 32U) & 0xFFFFU);
   const std::uint64_t pkey = hkey ^ (pk.desc0 ? 0x7000000000000001ULL : 0x7000000000000000ULL);
   const PageFrame::IndexPivotHint& lh = peek->index_pivot_hint();
-  if (lh.state != 7U || lh.key != pkey || lh.cell_count != n || lh.pivots[0] != kf ||
-      lh.pivots[1] != kl) {
+  if (lh.state != 7U || lh.key != pkey || lh.cell_count != n ||
+      lh.pivots[0] != entry.last_index_k_first || lh.pivots[1] != entry.last_index_k_last) {
     return false;
   }
   leaf_out = lp;
+  if (slot_out != nullptr) {
+    *slot_out = slot;
+  }
   return true;
 #else
   (void)root_page;
@@ -602,24 +997,140 @@ inline bool BtreeWriterCore::TryMatchLastIndexLeaf(
   (void)pk;
   (void)fast_cache;
   (void)page_count;
+  (void)entry;
   (void)leaf_out;
+  (void)slot_out;
+  return false;
+#endif
+}
+
+inline bool BtreeWriterCore::VerifyLastIndexLeafText(
+    PageNumber root_page, const BtreePageGeometry& geom, const PreparedIndexKey& pk,
+    const PageCache* fast_cache, std::uint32_t page_count, const FastRootEntry& entry,
+    PageNumber& leaf_out, PageCache::BorrowableSlot* slot_out) const noexcept {
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+  if (entry.last_index_write_generation != pager_->write_transaction_generation()) {
+    return false;
+  }
+  const PageNumber lp = entry.last_index_leaf;
+  if (lp.value() == 0U || lp == root_page || lp.value() > page_count || lp == geom.locking_page()) {
+    return false;
+  }
+  const PageCache::BorrowableSlot slot = fast_cache->TryPeekBorrowableSlotFast(lp);
+  const PageFrame* const peek = slot.frame();
+  if (peek == nullptr || peek->page_number() != lp) {
+    return false;
+  }
+  const std::uint64_t hkey = BtreePageView::HeaderHintKey(lp, geom);
+  const PageFrame::HeaderHint& hh = peek->header_hint();
+  if (hh.key != hkey || static_cast<BtreePageType>(static_cast<std::uint8_t>(hh.word0 & 0xFFU)) !=
+                            BtreePageType::LeafIndex) {
+    return false;
+  }
+  const auto n = static_cast<std::uint32_t>((hh.word0 >> 32U) & 0xFFFFU);
+  const std::uint64_t pkey = hkey ^ (pk.desc0 ? 0x8000000000000001ULL : 0x8000000000000000ULL);
+  const PageFrame::IndexPivotHint& lh = peek->index_pivot_hint();
+  if (lh.state != 8U || lh.key != pkey || lh.cell_count != n ||
+      lh.prefix_len != entry.last_index_prefix_len ||
+      lh.prefix_word != entry.last_index_prefix_word || lh.pivots[0] != entry.last_index_k_first ||
+      lh.pivots[1] != entry.last_index_k_last) {
+    return false;
+  }
+  leaf_out = lp;
+  if (slot_out != nullptr) {
+    *slot_out = slot;
+  }
+  return true;
+#else
+  (void)root_page;
+  (void)geom;
+  (void)pk;
+  (void)fast_cache;
+  (void)page_count;
+  (void)entry;
+  (void)leaf_out;
+  (void)slot_out;
+  return false;
+#endif
+}
+
+inline bool BtreeWriterCore::TryMatchLastIndexLeaf(
+    PageNumber root_page, const BtreePageGeometry& geom, const PreparedIndexKey& pk,
+    const PageCache* fast_cache, std::uint32_t page_count, PageNumber& leaf_out,
+    const FastRootEntry* known_entry, PageCache::BorrowableSlot* slot_out) const noexcept {
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+  if (fast_cache == nullptr) [[unlikely]] {
+    return false;
+  }
+  const RootEntry* const entry = known_entry != nullptr ? known_entry : FindRootEntry(root_page);
+  if (entry == nullptr || !entry->last_index_leaf_valid || entry->last_index_desc0 != pk.desc0) {
+    return false;
+  }
+  if (pk.kind == PreparedIndexKey::Kind::TwoInt64) {
+    if (entry->last_index_kind != 1U) {
+      return false;
+    }
+    const std::int64_t kf = entry->last_index_k_first;
+    const std::int64_t kl = entry->last_index_k_last;
+    if (!pk.desc0 ? !(pk.target0 > kf && pk.target0 < kl) : !(pk.target0 < kf && pk.target0 > kl))
+        [[likely]] {
+      return false;
+    }
+    return VerifyLastIndexLeafTwoInt64(root_page, geom, pk, fast_cache, page_count, *entry,
+                                       leaf_out, slot_out);
+  }
+  if (pk.kind == PreparedIndexKey::Kind::TextBinary) {
+    if (entry->last_index_kind != 2U) {
+      return false;
+    }
+    const std::uint8_t plen = entry->last_index_prefix_len;
+    if (pk.text.size() < plen) {
+      return false;
+    }
+    if (plen != 0U && (LoadBe8TextWord(pk.text, 0U) >> ((8U - plen) * 8U)) !=
+                          entry->last_index_prefix_word) [[likely]] {
+      return false;
+    }
+    const std::uint64_t tw = LoadBe8TextWord(pk.text, plen);
+    const auto wf = std::bit_cast<std::uint64_t>(entry->last_index_k_first);
+    const auto wl = std::bit_cast<std::uint64_t>(entry->last_index_k_last);
+    if (!pk.desc0 ? !(tw > wf && tw < wl) : !(tw < wf && tw > wl)) [[likely]] {
+      return false;
+    }
+    return VerifyLastIndexLeafText(root_page, geom, pk, fast_cache, page_count, *entry, leaf_out,
+                                   slot_out);
+  }
+  return false;
+#else
+  (void)root_page;
+  (void)geom;
+  (void)pk;
+  (void)fast_cache;
+  (void)page_count;
+  (void)leaf_out;
+  (void)known_entry;
+  (void)slot_out;
   return false;
 #endif
 }
 
 inline void BtreeWriterCore::RecordLastIndexLeaf(PageNumber root_page, PageNumber leaf_page,
                                                  std::int64_t k_first, std::int64_t k_last,
-                                                 bool desc0) const noexcept {
+                                                 bool desc0,
+                                                 const FastRootEntry* known_entry) const noexcept {
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
   if (leaf_page == root_page) {
     return;
   }
-  if (const RootEntry* const entry = FindRootEntry(root_page); entry != nullptr) {
+  if (const RootEntry* const entry =
+          known_entry != nullptr ? known_entry : FindRootEntry(root_page);
+      entry != nullptr) {
     entry->last_index_leaf = leaf_page;
     entry->last_index_k_first = k_first;
     entry->last_index_k_last = k_last;
     entry->last_index_write_generation = pager_->write_transaction_generation();
     entry->last_index_desc0 = desc0;
+    entry->last_index_kind = 1U;
     entry->last_index_leaf_valid = true;
   }
 #else
@@ -628,6 +1139,40 @@ inline void BtreeWriterCore::RecordLastIndexLeaf(PageNumber root_page, PageNumbe
   (void)k_first;
   (void)k_last;
   (void)desc0;
+  (void)known_entry;
+#endif
+}
+
+inline void BtreeWriterCore::RecordLastIndexLeafText(
+    PageNumber root_page, PageNumber leaf_page, std::uint8_t prefix_len, std::uint64_t prefix_word,
+    std::uint64_t w_first, std::uint64_t w_last, bool desc0,
+    const FastRootEntry* known_entry) const noexcept {
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+  if (leaf_page == root_page) {
+    return;
+  }
+  if (const RootEntry* const entry =
+          known_entry != nullptr ? known_entry : FindRootEntry(root_page);
+      entry != nullptr) {
+    entry->last_index_leaf = leaf_page;
+    entry->last_index_prefix_len = prefix_len;
+    entry->last_index_prefix_word = prefix_word;
+    entry->last_index_k_first = std::bit_cast<std::int64_t>(w_first);
+    entry->last_index_k_last = std::bit_cast<std::int64_t>(w_last);
+    entry->last_index_write_generation = pager_->write_transaction_generation();
+    entry->last_index_desc0 = desc0;
+    entry->last_index_kind = 2U;
+    entry->last_index_leaf_valid = true;
+  }
+#else
+  (void)root_page;
+  (void)leaf_page;
+  (void)prefix_len;
+  (void)prefix_word;
+  (void)w_first;
+  (void)w_last;
+  (void)desc0;
+  (void)known_entry;
 #endif
 }
 

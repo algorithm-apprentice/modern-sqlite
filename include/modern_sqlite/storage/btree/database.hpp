@@ -98,6 +98,9 @@ class BtreeDatabase final {
   [[nodiscard]] Status SaveCursors(PageNumber root, btree_internal::CursorState* except);
   void TripAllCursors(int sqlite_code) noexcept;
   [[nodiscard]] bool HasCursors(PageNumber root) const noexcept;
+  [[nodiscard]] bool HasCursorsFast(PageNumber root) const noexcept {
+    return cursors_ != nullptr && HasCursors(root);
+  }
 
   std::unique_ptr<Pager> pager_;
   btree_internal::CursorState* cursors_ = nullptr;

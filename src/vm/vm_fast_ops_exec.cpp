@@ -97,9 +97,15 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
   };
   struct ActiveLeafBatchGuard {
     decltype(flush_active_batch)& flush;
-    ~ActiveLeafBatchGuard() noexcept { flush(); }
+    BtreeWriteSession*& active_session;
+    ~ActiveLeafBatchGuard() noexcept {
+      flush();
+      active_session = nullptr;
+    }
   };
-  const ActiveLeafBatchGuard active_batch_guard{flush_active_batch};
+  active_write_session_ = writer_ != nullptr ? writer_->TryActiveWriteSessionFast() : nullptr;
+  const ActiveLeafBatchGuard active_batch_guard{.flush = flush_active_batch,
+                                                .active_session = active_write_session_};
 
   const auto flush_counters = [&]() noexcept {
     if (step_instruction_count != 0U) {
@@ -283,7 +289,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
   };
 
   while (true) {
-    const FastOp op = *pc++;
+    const FastOp& op = *pc++;
     switch (op.op) {
       case FastOpCode::Add: {
         const SqlValue& lhs = regs[op.a];
@@ -1864,6 +1870,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         if (!pure_rel) {
           fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
           SyncExternalCursorInvalidation();
+          RefreshActiveWriteSession();
         }
         if (duplicate && !jump_to(op, op.d)) {
           return false;
@@ -2040,6 +2047,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         if (!pure_srt) {
           fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
           SyncExternalCursorInvalidation();
+          RefreshActiveWriteSession();
         }
         continue;
       }
@@ -2130,6 +2138,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         if (!pure_srt) {
           fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
           SyncExternalCursorInvalidation();
+          RefreshActiveWriteSession();
         }
         if (*advanced) {
           if (!jump_to(op, op.d)) {
@@ -2166,6 +2175,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         if (!pure_rel) {
           fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
           SyncExternalCursorInvalidation();
+          RefreshActiveWriteSession();
         }
         if (*outcome == 1U) {
           if ((op.flags & vm_detail::kFastOpFlagProbeRelFoundBack) != 0U &&
@@ -2252,6 +2262,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         if (!pure_topn) {
           fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
           SyncExternalCursorInvalidation();
+          RefreshActiveWriteSession();
         }
         if (*rejected) {
           if (!jump_to(op, op.d)) {
@@ -2273,6 +2284,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         if (!pure_topn) {
           fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
           SyncExternalCursorInvalidation();
+          RefreshActiveWriteSession();
         }
         continue;
       }

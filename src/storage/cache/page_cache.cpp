@@ -361,6 +361,13 @@ const PageFrame* PageCache::TryPeekCachedFrameSlow(PageNumber page_number) const
   return &entry->frame;
 }
 
+PageCache::BorrowableSlot PageCache::TryPeekBorrowableSlotSlow(
+    PageNumber page_number) const noexcept {
+  Entry* const entry = Find(page_number);
+  return (entry != nullptr && !entry->exclusively_pinned) ? BorrowableSlot{&entry->frame, entry}
+                                                          : BorrowableSlot{};
+}
+
 std::optional<PageCache::Pin> PageCache::TryLookupExclusiveFast(PageNumber page_number) noexcept {
   Entry* const entry = Find(page_number);
   if (entry == nullptr || entry->pin_count != 0U) {

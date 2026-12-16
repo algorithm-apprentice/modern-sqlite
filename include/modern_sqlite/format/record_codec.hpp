@@ -906,6 +906,15 @@ class IndexComparisonInfo final {
   IndexComparisonInfo& operator=(IndexComparisonInfo&& other) noexcept;
   ~IndexComparisonInfo() = default;
 
+  static constexpr std::uint16_t kFastCol0Ok = 1U << 0U;
+  static constexpr std::uint16_t kFastCol0Desc = 1U << 1U;
+  static constexpr std::uint16_t kFastCol0Binary = 1U << 2U;
+  static constexpr std::uint16_t kFastCol1Ok = 1U << 3U;
+  static constexpr std::uint16_t kFastCol1Desc = 1U << 4U;
+  static constexpr std::uint16_t kFastCol2Ok = 1U << 5U;
+  static constexpr std::uint16_t kFastCol2Desc = 1U << 6U;
+  static constexpr std::uint16_t kFastAllBuiltinCollations = 1U << 7U;
+
   [[nodiscard]] std::span<const IndexColumnOrder> columns() const noexcept {
     return std::span<const IndexColumnOrder>{data_, column_count_};
   }
@@ -914,28 +923,77 @@ class IndexComparisonInfo final {
   }
   [[nodiscard]] std::size_t key_field_count() const noexcept { return key_field_count_; }
   [[nodiscard]] std::size_t all_field_count() const noexcept { return all_field_count_; }
+  [[nodiscard]] std::uint16_t fast_key_flags() const noexcept { return fast_key_flags_; }
 
  private:
+  [[nodiscard]] static std::uint16_t ComputeFastKeyFlags(const IndexColumnOrder* cols,
+                                                         std::size_t count) noexcept {
+    if (cols == nullptr || count == 0U) {
+      return 0U;
+    }
+    const auto col_ok = [](const IndexColumnOrder& col) noexcept {
+      const bool asc = col.direction() == IndexSortDirection::Ascending;
+      const bool desc = col.direction() == IndexSortDirection::Descending;
+      return (asc || desc) &&
+             col.null_placement() == (desc ? IndexNullPlacement::Last : IndexNullPlacement::First);
+    };
+    const auto is_builtin_collation = [](const Collation& col) noexcept {
+      return &col == &BinaryCollation() || &col == &NoCaseCollation() || &col == &RTrimCollation();
+    };
+    std::uint16_t flags = kFastAllBuiltinCollations;
+    for (std::size_t i = 0U; i < count; ++i) {
+      if (!is_builtin_collation(cols[i].collation())) {
+        flags = 0U;
+        break;
+      }
+    }
+    if (col_ok(cols[0])) {
+      flags |= kFastCol0Ok;
+      if (cols[0].direction() == IndexSortDirection::Descending) {
+        flags |= kFastCol0Desc;
+      }
+      if (&cols[0].collation() == &BinaryCollation()) {
+        flags |= kFastCol0Binary;
+      }
+    }
+    if (count >= 2U && col_ok(cols[1])) {
+      flags |= kFastCol1Ok;
+      if (cols[1].direction() == IndexSortDirection::Descending) {
+        flags |= kFastCol1Desc;
+      }
+    }
+    if (count >= 3U && col_ok(cols[2])) {
+      flags |= kFastCol2Ok;
+      if (cols[2].direction() == IndexSortDirection::Descending) {
+        flags |= kFastCol2Desc;
+      }
+    }
+    return flags;
+  }
+
   IndexComparisonInfo(std::shared_ptr<const IndexColumnOrder[]> columns, std::size_t column_count,
                       IndexKeyShape shape) noexcept
       : data_(columns.get()),
         columns_(std::move(columns)),
         column_count_(column_count),
         key_field_count_(static_cast<std::uint16_t>(shape.key_field_count)),
-        all_field_count_(static_cast<std::uint16_t>(shape.all_field_count)) {}
+        all_field_count_(static_cast<std::uint16_t>(shape.all_field_count)),
+        fast_key_flags_(ComputeFastKeyFlags(data_, column_count)) {}
 
   IndexComparisonInfo(const IndexColumnOrder* static_columns, std::size_t column_count,
                       IndexKeyShape shape) noexcept
       : data_(static_columns),
         column_count_(column_count),
         key_field_count_(static_cast<std::uint16_t>(shape.key_field_count)),
-        all_field_count_(static_cast<std::uint16_t>(shape.all_field_count)) {}
+        all_field_count_(static_cast<std::uint16_t>(shape.all_field_count)),
+        fast_key_flags_(ComputeFastKeyFlags(data_, column_count)) {}
 
   const IndexColumnOrder* data_ = nullptr;
   std::shared_ptr<const IndexColumnOrder[]> columns_{};
   std::size_t column_count_ = 0U;
   std::uint16_t key_field_count_ = 0U;
   std::uint16_t all_field_count_ = 0U;
+  std::uint16_t fast_key_flags_ = 0U;
 };
 
 // Field byte views borrow the encoded input until it is changed or destroyed.

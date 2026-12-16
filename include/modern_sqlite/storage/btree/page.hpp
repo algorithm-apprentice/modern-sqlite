@@ -227,6 +227,13 @@ struct IndexLeafInt64Bounds {
   std::int64_t k_last = 0;
 };
 
+struct IndexLeafTextBounds {
+  std::uint64_t prefix_word = 0;
+  std::uint64_t w_first = 0;
+  std::uint64_t w_last = 0;
+  std::uint8_t prefix_len = 0;
+};
+
 struct TableLeafRowidBounds {
   std::int64_t k_first = 0;
   std::int64_t k_last = 0;
@@ -491,6 +498,8 @@ class BtreePageView final {
   [[nodiscard]] bool TrySearchIndexTextBinaryRange(IndexTextProbeOptions options, std::uint32_t lo,
                                                    std::uint32_t hi,
                                                    BtreePageSearchResult& result) const noexcept;
+  [[nodiscard]] bool TryBuildIndexTextLeafBounds(bool allow_const_ints, bool descending,
+                                                 IndexLeafTextBounds& out) const noexcept;
   [[nodiscard]] bool TryBuildIndexTextPivots(bool allow_const_ints, bool descending,
                                              IndexTextPivotBuildResult& out) const noexcept;
   [[nodiscard]] bool TryCompareIndexCellInt64(std::size_t index, IndexInt64ProbeOptions options,

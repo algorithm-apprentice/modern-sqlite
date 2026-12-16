@@ -3931,5 +3931,259 @@ TEST(BtreeWriter, FastThreeColumnCompositeIndexInsertAndDeletePreserveOrderAndIn
   }
 }
 
+TEST(BtreeWriter, FastWriteRootHandleValidatesLifecycleDropRollbackAndCrossTxnAba) {
+  test::WritePagerMemoryVfs<test::kWritePagerFileCapacity> vfs{false};
+  std::unique_ptr<BtreeDatabase> db = TakeValue(BtreeDatabase::OpenWritable(
+      vfs, test::kWritePagerInputPath,
+      WritablePagerOptions{
+          .pager = PagerOptions{.empty_database_page_size = ByteCount{4096},
+                                .cache_capacity_pages = 128},
+          .journal = RollbackJournalOptions{.legacy_page_size = ByteCount{4096}}}));
+  Pager& pager = db->pager();
+  PageNumber table_root{};
+  PageNumber index_root{};
+  const IndexComparisonInfo idx_info =
+      TakeValue(IndexComparisonInfo::CopyOf(std::array{IndexColumnOrder{}, IndexColumnOrder{}}));
+
+  FastWriteRootHandle stale_table_handle{};
+  FastWriteRootHandle stale_index_handle{};
+  {
+    RequireStatus(pager.BeginRead());
+    RequireStatus(pager.BeginWrite());
+    BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*db));
+    RequireStatus(session.InitializeDatabase());
+    TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+    IndexBtreeWriter index = TakeValue(session.CreateIndexBtree(idx_info));
+    table_root = table.root_page();
+    index_root = index.root_page();
+
+    ASSERT_TRUE(session.TryOpenFastWriteRoot(table_root, true, stale_table_handle));
+    ASSERT_TRUE(session.TryOpenFastWriteRoot(index_root, false, stale_index_handle));
+    ASSERT_TRUE(stale_table_handle.valid());
+    ASSERT_TRUE(stale_index_handle.valid());
+
+    // Wrong-kind calls must cleanly reject the bound handle.
+    bool found = false;
+    EXPECT_FALSE(session.TryContainsTableRowIdFast(stale_index_handle, 1, found));
+    const std::array key1{SqlValue::Integer(10), SqlValue::Integer(1)};
+    EXPECT_EQ(IndexFastMutationStatus::Fallback,
+              session.TryInsertIndexFast(stale_table_handle, key1, idx_info));
+
+    // Seed row 1 via regular insert, then exercise bound fast table & index ops.
+    const ByteBuffer rec1 = TakeValue(EncodeRecord(std::array{SqlValue::Integer(10)}));
+    const ByteBuffer rec2 = TakeValue(EncodeRecord(std::array{SqlValue::Integer(20)}));
+    const ByteBuffer rec2_upd = TakeValue(EncodeRecord(std::array{SqlValue::Integer(25)}));
+    RequireStatus(table.Insert(1, rec1.view()));
+    EXPECT_TRUE(session.TryContainsTableRowIdFast(stale_table_handle, 1, found));
+    EXPECT_TRUE(found);
+    EXPECT_TRUE(session.TryInsertTableRightmostFast(stale_table_handle, 2, rec2.view()));
+    EXPECT_TRUE(session.TryUpdateTableInPlaceFast(stale_table_handle, 2, rec2_upd.view()));
+    EXPECT_EQ(IndexFastMutationStatus::Done,
+              session.TryInsertIndexFast(stale_index_handle, key1, idx_info));
+    EXPECT_EQ(IndexFastMutationStatus::Done,
+              session.TryDeleteIndexFast(stale_index_handle, key1, idx_info));
+
+    // Dropping a root must immediately invalidate its bound handle.
+    const TableBtreeWriter doomed = TakeValue(session.CreateTableBtree());
+    FastWriteRootHandle doomed_handle{};
+    ASSERT_TRUE(session.TryOpenFastWriteRoot(doomed.root_page(), true, doomed_handle));
+    RequireStatus(session.DropBtree(doomed.root_page()));
+    EXPECT_FALSE(session.TryContainsTableRowIdFast(doomed_handle, 1, found));
+    EXPECT_FALSE(session.TryOpenFastWriteRoot(doomed.root_page(), true, doomed_handle));
+
+    // Savepoint rollback must invalidate bound handles via write_transaction_generation mismatch.
+    const JournalSavepointId sp = TakeValue(pager.CreateSavepoint());
+    const std::array key2{SqlValue::Integer(20), SqlValue::Integer(2)};
+    EXPECT_EQ(IndexFastMutationStatus::Fallback,
+              session.TryInsertIndexFast(stale_index_handle, key2, idx_info));
+    RequireStatus(index.Insert(key2));
+    RequireStatus(db->RollbackToSavepoint(sp));
+    EXPECT_FALSE(session.TryContainsTableRowIdFast(stale_table_handle, 2, found));
+    EXPECT_EQ(IndexFastMutationStatus::Fallback,
+              session.TryDeleteIndexFast(stale_index_handle, key2, idx_info));
+
+    RequireStatus(pager.Commit());
+    RequireStatus(pager.EndRead());
+  }
+
+  // Second write transaction creates a brand-new BtreeWriterCore (new instance_id).
+  // Old handles from transaction 1 must be rejected without dereferencing stale pointers,
+  // and TryOpenFastWriteRoot must re-bind cleanly once the roots are verified.
+  {
+    RequireStatus(pager.BeginRead());
+    RequireStatus(pager.BeginWrite());
+    BtreeWriteSession session2 = TakeValue(BtreeWriteSession::Open(*db));
+    bool found = false;
+    EXPECT_FALSE(session2.TryContainsTableRowIdFast(stale_table_handle, 1, found));
+    const std::array key3{SqlValue::Integer(30), SqlValue::Integer(3)};
+    EXPECT_EQ(IndexFastMutationStatus::Fallback,
+              session2.TryInsertIndexFast(stale_index_handle, key3, idx_info));
+
+    TableBtreeWriter tbl2 = TakeValue(session2.OpenTableBtree(table_root));
+    IndexBtreeWriter idx2 = TakeValue(session2.OpenIndexBtree(index_root, idx_info));
+    (void)tbl2;
+    (void)idx2;
+    ASSERT_TRUE(session2.TryOpenFastWriteRoot(table_root, true, stale_table_handle));
+    ASSERT_TRUE(session2.TryOpenFastWriteRoot(index_root, false, stale_index_handle));
+    EXPECT_TRUE(session2.TryContainsTableRowIdFast(stale_table_handle, 2, found));
+    EXPECT_TRUE(found);
+    // Clean-to-dirty transition in DELETE rollback mode must cleanly fall back to slow path.
+    bool deleted = false;
+    EXPECT_FALSE(session2.TryDeleteTableFast(stale_table_handle, 2, deleted));
+    EXPECT_TRUE(TakeValue(tbl2.Delete(2)));
+    // Once dirtied & captured in rollback journal, subsequent bound fast op succeeds.
+    EXPECT_EQ(IndexFastMutationStatus::Fallback,
+              session2.TryInsertIndexFast(stale_index_handle, key3, idx_info));
+    RequireStatus(idx2.Insert(key3));
+    const std::array key4{SqlValue::Integer(40), SqlValue::Integer(4)};
+    EXPECT_EQ(IndexFastMutationStatus::Done,
+              session2.TryInsertIndexFast(stale_index_handle, key4, idx_info));
+
+    // Custom collations must always return Fallback from unpinned borrow-only index fast paths
+    // so arbitrary re-entrant collation callbacks cannot invalidate borrowed PageCache slots.
+    class CustomCollation final : public Collation {
+     public:
+      [[nodiscard]] std::string_view name() const noexcept override { return "custom_test"; }
+      [[nodiscard]] std::weak_ordering Compare(Utf8View left,
+                                               Utf8View right) const noexcept override {
+        return BinaryCollation().Compare(left, right);
+      }
+    };
+    const CustomCollation custom_collation{};
+    const IndexComparisonInfo custom_info = TakeValue(IndexComparisonInfo::CopyOf(std::array{
+        IndexColumnOrder{custom_collation},
+        IndexColumnOrder{},
+    }));
+    EXPECT_EQ(0U, custom_info.fast_key_flags() & IndexComparisonInfo::kFastAllBuiltinCollations);
+    IndexBtreeWriter custom_idx = TakeValue(session2.CreateIndexBtree(custom_info));
+    FastWriteRootHandle custom_handle{};
+    ASSERT_TRUE(session2.TryOpenFastWriteRoot(custom_idx.root_page(), false, custom_handle));
+    const std::array custom_key{SqlValue::Text("alpha"), SqlValue::Integer(1)};
+    EXPECT_EQ(IndexFastMutationStatus::Fallback,
+              session2.TryInsertIndexFast(custom_handle, custom_key, custom_info));
+    RequireStatus(custom_idx.Insert(custom_key));
+    EXPECT_EQ(IndexFastMutationStatus::Fallback,
+              session2.TryDeleteIndexFast(custom_handle, custom_key, custom_info));
+    EXPECT_TRUE(TakeValue(custom_idx.Delete(custom_key)));
+
+    RequireStatus(pager.Commit());
+    RequireStatus(pager.EndRead());
+  }
+}
+
+TEST(BtreeWriter, TextBinaryLeafBoundsHandlesEmbeddedNulsPrefixShiftsAndDescOrder) {
+  test::WritePagerFixedVfs vfs;
+  std::unique_ptr<BtreeDatabase> db = TakeValue(BtreeDatabase::OpenEphemeralMemory(
+      vfs, PagerOptions{.empty_database_page_size = ByteCount{512}, .cache_capacity_pages = 512}));
+  Pager& pager = db->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*db));
+  RequireStatus(session.InitializeDatabase());
+
+  const IndexComparisonInfo asc_info =
+      TakeValue(IndexComparisonInfo::CopyOf(std::array{IndexColumnOrder{}, IndexColumnOrder{}}));
+  const IndexComparisonInfo desc_info = TakeValue(IndexComparisonInfo::CopyOf(std::array{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+  }));
+  IndexBtreeWriter asc_idx = TakeValue(session.CreateIndexBtree(asc_info));
+  IndexBtreeWriter desc_idx = TakeValue(session.CreateIndexBtree(desc_info));
+  FastWriteRootHandle asc_handle{};
+  FastWriteRootHandle desc_handle{};
+  ASSERT_TRUE(session.TryOpenFastWriteRoot(asc_idx.root_page(), false, asc_handle));
+  ASSERT_TRUE(session.TryOpenFastWriteRoot(desc_idx.root_page(), false, desc_handle));
+
+  std::vector<std::pair<std::string, std::int64_t>> rows;
+  rows.reserve(256U);
+  // Seed shared-prefix keys to populate state==8 leaf bounds + trigger multi-leaf BalanceNonroot.
+  for (int i = 0; i < 240; ++i) {
+    rows.emplace_back("tag_" + std::to_string(100 + ((i * 29) % 80)), static_cast<std::int64_t>(i));
+  }
+  // Add edge-case keys: empty string, embedded NULs, 1..8 byte lengths, prefix-breaking extremes,
+  // and >60 byte long strings.
+  rows.emplace_back(std::string(""), 1000);
+  rows.emplace_back(std::string("a"), 1001);
+  rows.emplace_back(std::string("a\0", 2U), 1002);
+  rows.emplace_back(std::string("a\0a", 3U), 1003);
+  rows.emplace_back(std::string("a\0b", 3U), 1004);
+  rows.emplace_back(std::string("ab"), 1005);
+  rows.emplace_back(std::string("tag_099"), 1006);   // prefix-matching new minimum
+  rows.emplace_back(std::string("tag_999"), 1007);   // prefix-matching new maximum
+  rows.emplace_back(std::string("000_min"), 1008);   // prefix-breaking new minimum
+  rows.emplace_back(std::string("zzz_max"), 1009);   // prefix-breaking new maximum
+  rows.emplace_back(std::string("12345678"), 1010);  // exact 8-byte key
+  rows.emplace_back(std::string(64U, 'm'), 1011);    // >57-byte key
+
+  for (const auto& [text, id] : rows) {
+    const std::array vals{SqlValue::Text(text), SqlValue::Integer(id)};
+    if (session.TryInsertIndexFast(asc_handle, vals, asc_info) ==
+        IndexFastMutationStatus::Fallback) {
+      RequireStatus(asc_idx.Insert(vals));
+    }
+    if (session.TryInsertIndexFast(desc_handle, vals, desc_info) ==
+        IndexFastMutationStatus::Fallback) {
+      RequireStatus(desc_idx.Insert(vals));
+    }
+  }
+
+  // Delete a mix of boundary, interior, embedded-NUL, and long keys.
+  std::vector<std::pair<std::string, std::int64_t>> kept;
+  for (std::size_t i = 0U; i < rows.size(); ++i) {
+    const bool erase = (i % 4U == 0U) || rows[i].second == 1002 || rows[i].second == 1008;
+    if (erase) {
+      const std::array vals{SqlValue::Text(rows[i].first), SqlValue::Integer(rows[i].second)};
+      if (session.TryDeleteIndexFast(asc_handle, vals, asc_info) ==
+          IndexFastMutationStatus::Fallback) {
+        ASSERT_TRUE(TakeValue(asc_idx.Delete(vals)));
+      }
+      if (session.TryDeleteIndexFast(desc_handle, vals, desc_info) ==
+          IndexFastMutationStatus::Fallback) {
+        ASSERT_TRUE(TakeValue(desc_idx.Delete(vals)));
+      }
+    } else {
+      kept.push_back(rows[i]);
+    }
+  }
+
+  auto expected_asc = kept;
+  std::ranges::sort(expected_asc, [](const auto& l, const auto& r) {
+    return l.first != r.first ? l.first < r.first : l.second < r.second;
+  });
+  auto expected_desc = kept;
+  std::ranges::sort(expected_desc, [](const auto& l, const auto& r) {
+    return l.first != r.first ? l.first > r.first : l.second < r.second;
+  });
+
+  {
+    IndexBtreeCursor cur = TakeValue(IndexBtreeCursor::Open(*db, asc_idx.root_page(), asc_info));
+    std::size_t pos = 0U;
+    for (bool ok = TakeValue(cur.First()); ok; ok = TakeValue(cur.Next()), ++pos) {
+      ASSERT_LT(pos, expected_asc.size());
+      const ByteBuffer payload = TakeValue(cur.CopyPayload());
+      const RecordView rec = TakeValue(RecordView::Parse(payload.view()));
+      const auto text_opt = TakeValue(rec.field(0U)).text_value();
+      ASSERT_TRUE(text_opt.has_value());
+      EXPECT_EQ(expected_asc[pos].first, text_opt->bytes());
+      EXPECT_EQ(expected_asc[pos].second, TakeValue(rec.field(1U)).integer_value());
+    }
+    EXPECT_EQ(expected_asc.size(), pos);
+  }
+  {
+    IndexBtreeCursor cur = TakeValue(IndexBtreeCursor::Open(*db, desc_idx.root_page(), desc_info));
+    std::size_t pos = 0U;
+    for (bool ok = TakeValue(cur.First()); ok; ok = TakeValue(cur.Next()), ++pos) {
+      ASSERT_LT(pos, expected_desc.size());
+      const ByteBuffer payload = TakeValue(cur.CopyPayload());
+      const RecordView rec = TakeValue(RecordView::Parse(payload.view()));
+      const auto text_opt = TakeValue(rec.field(0U)).text_value();
+      ASSERT_TRUE(text_opt.has_value());
+      EXPECT_EQ(expected_desc[pos].first, text_opt->bytes());
+      EXPECT_EQ(expected_desc[pos].second, TakeValue(rec.field(1U)).integer_value());
+    }
+    EXPECT_EQ(expected_desc.size(), pos);
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

@@ -599,171 +599,18 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
     }
   }
 
-  const auto cell_cost = [&cells](std::size_t index) noexcept -> std::uint16_t {
-    return cells->TryEnsureCellSizeFast(index);
-  };
-  const auto cell_cost_checked = [&cells, &cell_cost](std::size_t index) -> Result<std::size_t> {
-    if (const std::uint16_t fast = cell_cost(index); fast != 0U) [[likely]] {
-      return static_cast<std::size_t>(fast) + 2U;
-    }
-    auto sz = cells->EnsureCellSize(index);
-    if (!sz.has_value()) {
-      return std::unexpected(std::move(sz.error()));
-    }
-    return *sz + 2U;
-  };
-
-  // First reproduce SQLite's left-biased packing. Signed totals are required:
-  // a page may temporarily lend more bytes than it originally contained.
   std::size_t new_page_count = old_page_count;
-  for (std::size_t index = 0U; index < new_page_count; ++index) {
-    while (new_sizes[index] > signed_usable_space) {
-      if (new_cell_ends[index] == 0U) {
-        return fail(Corruption("non-root balance cannot move a cell from an empty page"));
-      }
-      if (index + 1U >= new_page_count) {
-        if (new_page_count >= kMaximumNewPages) {
-          return fail(Corruption("non-root balance requires too many output pages"));
-        }
-        new_sizes[new_page_count] = 0;
-        new_cell_ends[new_page_count] = cells->size();
-        ++new_page_count;
-      }
-      std::size_t removed_val = cell_cost(new_cell_ends[index] - 1U);
-      if (removed_val != 0U) [[likely]] {
-        removed_val += 2U;
-      } else {
-        auto removed = cell_cost_checked(new_cell_ends[index] - 1U);
-        if (!removed.has_value()) {
-          return fail(std::move(removed.error()));
-        }
-        removed_val = *removed;
-      }
-      const auto removed_size = static_cast<std::int64_t>(removed_val);
-      if (removed_size > new_sizes[index]) {
-        return fail(Corruption("non-root balance page size accounting underflows"));
-      }
-      new_sizes[index] -= removed_size;
-      std::size_t transferred = removed_val;
-      if (!leaf_data) {
-        if (new_cell_ends[index] < cells->size()) {
-          std::size_t div_val = cell_cost(new_cell_ends[index]);
-          if (div_val != 0U) [[likely]] {
-            div_val += 2U;
-          } else {
-            auto divider = cell_cost_checked(new_cell_ends[index]);
-            if (!divider.has_value()) {
-              return fail(std::move(divider.error()));
-            }
-            div_val = *divider;
-          }
-          transferred = div_val;
-        } else {
-          transferred = 0U;
-        }
-      }
-      new_sizes[index + 1U] += static_cast<std::int64_t>(transferred);
-      --new_cell_ends[index];
-    }
-
-    while (new_cell_ends[index] < cells->size()) {
-      std::size_t added_val = cell_cost(new_cell_ends[index]);
-      if (added_val != 0U) [[likely]] {
-        added_val += 2U;
-      } else {
-        auto added = cell_cost_checked(new_cell_ends[index]);
-        if (!added.has_value()) {
-          return fail(std::move(added.error()));
-        }
-        added_val = *added;
-      }
-      const auto added_size = static_cast<std::int64_t>(added_val);
-      if (new_sizes[index] + added_size > signed_usable_space) {
-        break;
-      }
-      new_sizes[index] += added_size;
-      ++new_cell_ends[index];
-      std::size_t transferred = added_val;
-      if (!leaf_data) {
-        if (new_cell_ends[index] < cells->size()) {
-          std::size_t div_val = cell_cost(new_cell_ends[index]);
-          if (div_val != 0U) [[likely]] {
-            div_val += 2U;
-          } else {
-            auto divider = cell_cost_checked(new_cell_ends[index]);
-            if (!divider.has_value()) {
-              return fail(std::move(divider.error()));
-            }
-            div_val = *divider;
-          }
-          transferred = div_val;
-        } else {
-          transferred = 0U;
-        }
-      }
-      new_sizes[index + 1U] -= static_cast<std::int64_t>(transferred);
-    }
-    if (new_cell_ends[index] >= cells->size()) {
-      new_page_count = index + 1U;
-    } else if (new_cell_ends[index] <= (index == 0U ? 0U : new_cell_ends[index - 1U])) {
-      return fail(Corruption("non-root balance produced an empty interior sibling"));
-    }
-  }
-
-  // The right-to-left adjustment is mandatory; without it the final sibling
-  // may be empty even though the initial packing fits.
-  for (std::size_t index = new_page_count; index > 1U; --index) {
-    const std::size_t right_index = index - 1U;
-    std::int64_t right_size = new_sizes[right_index];
-    std::int64_t left_size = new_sizes[right_index - 1U];
-    if (new_cell_ends[right_index - 1U] == 0U) {
-      return fail(Corruption("non-root balance left sibling has no boundary cell"));
-    }
-    std::ptrdiff_t rightmost_left =
-        static_cast<std::ptrdiff_t>(new_cell_ends[right_index - 1U]) - 1;
-    std::ptrdiff_t first_right =
-        rightmost_left + 1 - static_cast<std::ptrdiff_t>(leaf_data ? 1U : 0U);
-    while (rightmost_left >= 0 && first_right >= 0 &&
-           static_cast<std::size_t>(first_right) < cells->size()) {
-      std::size_t r_sz = cell_cost(static_cast<std::size_t>(rightmost_left));
-      if (r_sz == 0U) [[unlikely]] {
-        auto rightmost_cost = cell_cost_checked(static_cast<std::size_t>(rightmost_left));
-        if (!rightmost_cost.has_value()) {
-          return fail(std::move(rightmost_cost.error()));
-        }
-        r_sz = *rightmost_cost - 2U;
-      }
-      std::size_t d_sz = cell_cost(static_cast<std::size_t>(first_right));
-      if (d_sz == 0U) [[unlikely]] {
-        auto divider_cost = cell_cost_checked(static_cast<std::size_t>(first_right));
-        if (!divider_cost.has_value()) {
-          return fail(std::move(divider_cost.error()));
-        }
-        d_sz = *divider_cost - 2U;
-      }
-      const auto rightmost_size = static_cast<std::int64_t>(r_sz);
-      const auto divider_size = static_cast<std::int64_t>(d_sz);
-      const std::int64_t left_reserve =
-          rightmost_size + (right_index + 1U == new_page_count ? 0 : 2);
-      if (right_size != 0 &&
-          (bulk_load || right_size + divider_size + 2 > left_size - left_reserve)) {
-        break;
-      }
-      right_size += divider_size + 2;
-      left_size -= rightmost_size + 2;
-      new_cell_ends[right_index - 1U] = static_cast<std::size_t>(rightmost_left);
-      --rightmost_left;
-      --first_right;
-    }
-    new_sizes[right_index] = right_size;
-    new_sizes[right_index - 1U] = left_size;
-    if (right_size < 0 || left_size < 0) {
-      return fail(Corruption("non-root balance produced a negative page size"));
-    }
-    if (new_cell_ends[right_index - 1U] <=
-        (right_index > 1U ? new_cell_ends[right_index - 2U] : 0U)) {
-      return fail(Corruption("non-root balance right adjustment emptied a sibling"));
-    }
+  auto packed = cells->PackBalanceRanges(
+      CellArray::BalancePackRequest{
+          .old_page_count = old_page_count,
+          .maximum_new_pages = kMaximumNewPages,
+          .signed_usable_space = signed_usable_space,
+          .leaf_data = leaf_data,
+          .bulk_load = bulk_load,
+      },
+      new_cell_ends, new_sizes, new_page_count);
+  if (!packed.has_value()) {
+    return fail(std::move(packed.error()));
   }
 
   if (new_cell_ends[0] == 0U &&
@@ -1132,6 +979,25 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
     }
     if (old_is_current[index]) {
       page.ClearStagedCells();
+    }
+  }
+  if (!balanced_shallower && parent.staged_count_ == 0U && !parent.is_leaf()) {
+    if (const auto parent_frame = owner.Frame(parent.owner_slot_); parent_frame.has_value()) {
+      const ByteView pb = parent_frame->get().bytes();
+      const std::size_t phdr = parent.header_offset_;
+      if (pb.size() == parent.geometry_.page_size().value() && phdr + 12U <= pb.size()) {
+        const PageNumber rm{Load32(pb, phdr + 8U)};
+        if (IsValidPageReference(rm, parent.geometry_)) {
+          std::size_t pcontent = Load16(pb, phdr + 5U);
+          if (pcontent == 0U && parent.geometry_.usable_size().value() == 65536U) {
+            pcontent = 65536U;
+          }
+          UpdateInteriorHeaderHint(parent_frame->get(), parent.page_number_, parent.geometry_,
+                                   parent.type_, phdr, parent.cell_count_, pcontent,
+                                   Load16(pb, phdr + 1U),
+                                   std::to_integer<std::uint8_t>(pb[phdr + 7U]), rm);
+        }
+      }
     }
   }
   return {};
@@ -1564,7 +1430,8 @@ Status MutableBtreePage::EditImpl(const CellArray& cells, std::size_t old_first,
           return false;
         }
         content -= cell.size();
-        std::memcpy(dst_data + static_cast<std::ptrdiff_t>(content), cell.data(), cell.size());
+        CopySmallCellBytes(dst_data + static_cast<std::ptrdiff_t>(content), cell.data(),
+                           cell.size());
         Store16(dst, BigEndian16{.offset = pointer, .value = content});
         pointer += 2U;
       }

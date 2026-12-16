@@ -9,6 +9,7 @@
 #include <limits>
 #include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -95,19 +96,30 @@ struct FastIndexLeafRange {
 [[nodiscard]] inline bool TryFillFastIndexLeafRange(const FastLeafSpanParams& params,
                                                     FastIndexLeafRange range,
                                                     CellLocator* out_base) noexcept {
+  static_assert(sizeof(CellLocator) == 8U && offsetof(CellLocator, offset) == 0U &&
+                offsetof(CellLocator, size) == 4U && offsetof(CellLocator, source_slot) == 6U &&
+                offsetof(CellLocator, flags) == 7U);
   const std::byte* const base = params.page.data();
-  const std::byte* const ptrs = base + params.ptr_array_offset;
+  const std::byte* const ptrs = base + params.ptr_array_offset + (range.from * 2U);
+  const std::size_t count = range.count;
   const std::size_t content_off = params.content_offset;
   const std::size_t usable_sz = params.usable_size;
   const std::size_t max_off = usable_sz - 4U;
+  if (count != 0U && max_off < content_off) [[unlikely]] {
+    return false;
+  }
+  const std::size_t span = max_off - content_off;
   const std::size_t max_loc = params.max_local;
+  const std::uint8_t slot_val = range.slot_val;
   const auto flags_borrowed = static_cast<std::uint8_t>(CellLocatorFlags::Borrowed);
-  for (std::size_t i = 0U; i < range.count; ++i) {
+  const std::uint64_t hi_bits = (static_cast<std::uint64_t>(slot_val) << 48U) |
+                                (static_cast<std::uint64_t>(flags_borrowed) << 56U);
+  for (std::size_t i = 0U; i < count; ++i) {
     std::uint16_t raw_off = 0U;
-    std::memcpy(&raw_off, ptrs + ((range.from + i) * 2U), sizeof(raw_off));
+    std::memcpy(&raw_off, ptrs + (i * 2U), sizeof(raw_off));
     const std::size_t offset =
         std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
-    if (offset >= content_off && offset <= max_off) [[likely]] {
+    if (offset - content_off <= span) [[likely]] {
       const std::byte* const ptr = base + offset;
       const std::size_t avail = usable_sz - offset;
       const auto b0 = std::to_integer<std::uint8_t>(ptr[0]);
@@ -115,12 +127,19 @@ struct FastIndexLeafRange {
         const std::size_t unpadded = 1U + b0;
         const std::size_t encoded_size = unpadded < 4U ? 4U : unpadded;
         if (encoded_size <= avail) [[likely]] {
-          out_base[i] = CellLocator{
-              .offset = static_cast<std::uint32_t>(offset),
-              .size = static_cast<std::uint16_t>(encoded_size),
-              .source_slot = range.slot_val,
-              .flags = flags_borrowed,
-          };
+          if constexpr (std::endian::native == std::endian::little) {
+            const std::uint64_t packed = static_cast<std::uint64_t>(offset) |
+                                         (static_cast<std::uint64_t>(encoded_size) << 32U) |
+                                         hi_bits;
+            out_base[i] = std::bit_cast<CellLocator>(packed);
+          } else {
+            out_base[i] = CellLocator{
+                .offset = static_cast<std::uint32_t>(offset),
+                .size = static_cast<std::uint16_t>(encoded_size),
+                .source_slot = slot_val,
+                .flags = flags_borrowed,
+            };
+          }
           continue;
         }
       }
@@ -139,23 +158,44 @@ struct LazyPointerRange {
   std::uint8_t slot_val = 0U;
 };
 
-[[nodiscard]] inline bool FillLazyPointerRange(const LazyPointerRange& params,
+[[nodiscard]] inline bool FillLazyPointerRange(LazyPointerRange params,
                                                CellLocator* out_base) noexcept {
+  static_assert(sizeof(CellLocator) == 8U && offsetof(CellLocator, offset) == 0U &&
+                offsetof(CellLocator, size) == 4U && offsetof(CellLocator, source_slot) == 6U &&
+                offsetof(CellLocator, flags) == 7U);
+  const std::size_t count = params.count;
+  if (count == 0U) {
+    return true;
+  }
+  const std::size_t content_off = params.content_offset;
+  const std::size_t max_off = params.max_offset;
+  if (max_off < content_off) [[unlikely]] {
+    return false;
+  }
+  const std::size_t span = max_off - content_off;
+  const std::byte* const ptrs = params.ptrs + (params.from * 2U);
+  const std::uint8_t slot_val = params.slot_val;
   const auto flags_borrowed = static_cast<std::uint8_t>(CellLocatorFlags::Borrowed);
-  for (std::size_t i = 0U; i < params.count; ++i) {
+  const std::uint64_t hi_bits = (static_cast<std::uint64_t>(slot_val) << 48U) |
+                                (static_cast<std::uint64_t>(flags_borrowed) << 56U);
+  for (std::size_t i = 0U; i < count; ++i) {
     std::uint16_t raw_off = 0U;
-    std::memcpy(&raw_off, params.ptrs + ((params.from + i) * 2U), sizeof(raw_off));
+    std::memcpy(&raw_off, ptrs + (i * 2U), sizeof(raw_off));
     const std::size_t offset =
         std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
-    if (offset < params.content_offset || offset > params.max_offset) [[unlikely]] {
+    if (offset - content_off > span) [[unlikely]] {
       return false;
     }
-    out_base[i] = CellLocator{
-        .offset = static_cast<std::uint32_t>(offset),
-        .size = 0U,
-        .source_slot = params.slot_val,
-        .flags = flags_borrowed,
-    };
+    if constexpr (std::endian::native == std::endian::little) {
+      out_base[i] = std::bit_cast<CellLocator>(static_cast<std::uint64_t>(offset) | hi_bits);
+    } else {
+      out_base[i] = CellLocator{
+          .offset = static_cast<std::uint32_t>(offset),
+          .size = 0U,
+          .source_slot = slot_val,
+          .flags = flags_borrowed,
+      };
+    }
   }
   return true;
 }
@@ -909,6 +949,208 @@ Result<ByteView> CellArray::ResolveForTarget(std::size_t index, ByteView target,
     return target_copy.subspan(**offset, cells_[index].size);
   }
   return Cell(index);
+}
+
+Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_t> new_cell_ends,
+                                    std::span<std::int64_t> new_sizes,
+                                    std::size_t& new_page_count_out) {
+  CellLocator* const locs = cells_.data();
+  const ByteView* const srcs = sources_.data();
+  const std::size_t total_cells = cell_count_;
+  const std::size_t usable_sz = geometry_.usable_size().value();
+  const std::size_t max_idx_local = geometry_.maximum_index_local_payload().value();
+  const bool is_leaf_idx = lazy_page_type_ == BtreePageType::LeafIndex;
+  constexpr auto kFlagsBorrowed = static_cast<std::uint8_t>(CellLocatorFlags::Borrowed);
+
+  const auto fast_size = [locs, srcs, usable_sz, max_idx_local,
+                          is_leaf_idx](std::size_t idx) noexcept -> std::uint16_t {
+    CellLocator& loc = locs[idx];
+    if (loc.size != 0U) [[likely]] {
+      return loc.size;
+    }
+    if (is_leaf_idx && loc.flags == kFlagsBorrowed && loc.offset < usable_sz) [[likely]] {
+      const auto b0 = std::to_integer<std::uint8_t>(srcs[loc.source_slot].data()[loc.offset]);
+      if (b0 < 0x80U && b0 <= max_idx_local) [[likely]] {
+        const std::size_t sz = b0 < 3U ? 4U : (1U + static_cast<std::size_t>(b0));
+        if (sz <= usable_sz - loc.offset) [[likely]] {
+          loc.size = static_cast<std::uint16_t>(sz);
+          return loc.size;
+        }
+      }
+    }
+    return 0U;
+  };
+
+  std::size_t new_page_count = req.old_page_count;
+  for (std::size_t index = 0U; index < new_page_count; ++index) {
+    while (new_sizes[index] > req.signed_usable_space) {
+      if (new_cell_ends[index] == 0U) {
+        return std::unexpected(
+            Corruption("non-root balance cannot move a cell from an empty page"));
+      }
+      if (index + 1U >= new_page_count) {
+        if (new_page_count >= req.maximum_new_pages) {
+          return std::unexpected(Corruption("non-root balance requires too many output pages"));
+        }
+        new_sizes[new_page_count] = 0;
+        new_cell_ends[new_page_count] = total_cells;
+        ++new_page_count;
+      }
+      const std::size_t rem_idx = new_cell_ends[index] - 1U;
+      std::size_t removed_val = fast_size(rem_idx);
+      if (removed_val != 0U) [[likely]] {
+        removed_val += 2U;
+      } else {
+        auto sz = EnsureCellSize(rem_idx);
+        if (!sz.has_value()) {
+          return std::unexpected(std::move(sz.error()));
+        }
+        removed_val = *sz + 2U;
+      }
+      const auto removed_size = static_cast<std::int64_t>(removed_val);
+      if (removed_size > new_sizes[index]) {
+        return std::unexpected(Corruption("non-root balance page size accounting underflows"));
+      }
+      new_sizes[index] -= removed_size;
+      std::size_t transferred = removed_val;
+      if (!req.leaf_data) {
+        if (new_cell_ends[index] < total_cells) {
+          const std::size_t div_idx = new_cell_ends[index];
+          std::size_t div_val = fast_size(div_idx);
+          if (div_val != 0U) [[likely]] {
+            div_val += 2U;
+          } else {
+            auto sz = EnsureCellSize(div_idx);
+            if (!sz.has_value()) {
+              return std::unexpected(std::move(sz.error()));
+            }
+            div_val = *sz + 2U;
+          }
+          transferred = div_val;
+        } else {
+          transferred = 0U;
+        }
+      }
+      new_sizes[index + 1U] += static_cast<std::int64_t>(transferred);
+      --new_cell_ends[index];
+    }
+
+    while (new_cell_ends[index] < total_cells) {
+      const std::size_t add_idx = new_cell_ends[index];
+      std::size_t added_val = fast_size(add_idx);
+      if (added_val != 0U) [[likely]] {
+        added_val += 2U;
+      } else {
+        auto sz = EnsureCellSize(add_idx);
+        if (!sz.has_value()) {
+          return std::unexpected(std::move(sz.error()));
+        }
+        added_val = *sz + 2U;
+      }
+      const auto added_size = static_cast<std::int64_t>(added_val);
+      if (new_sizes[index] + added_size > req.signed_usable_space) {
+        break;
+      }
+      new_sizes[index] += added_size;
+      ++new_cell_ends[index];
+      std::size_t transferred = added_val;
+      if (!req.leaf_data) {
+        if (new_cell_ends[index] < total_cells) {
+          const std::size_t div_idx = new_cell_ends[index];
+          std::size_t div_val = fast_size(div_idx);
+          if (div_val != 0U) [[likely]] {
+            div_val += 2U;
+          } else {
+            auto sz = EnsureCellSize(div_idx);
+            if (!sz.has_value()) {
+              return std::unexpected(std::move(sz.error()));
+            }
+            div_val = *sz + 2U;
+          }
+          transferred = div_val;
+        } else {
+          transferred = 0U;
+        }
+      }
+      new_sizes[index + 1U] -= static_cast<std::int64_t>(transferred);
+    }
+    if (new_cell_ends[index] >= total_cells) {
+      new_page_count = index + 1U;
+    } else if (new_cell_ends[index] <= (index == 0U ? 0U : new_cell_ends[index - 1U])) {
+      return std::unexpected(Corruption("non-root balance produced an empty interior sibling"));
+    }
+  }
+
+  // The right-to-left adjustment is mandatory; without it the final sibling
+  // may be empty even though the initial packing fits.
+  for (std::size_t index = new_page_count; index > 1U; --index) {
+    const std::size_t right_index = index - 1U;
+    std::int64_t right_size = new_sizes[right_index];
+    std::int64_t left_size = new_sizes[right_index - 1U];
+    if (new_cell_ends[right_index - 1U] == 0U) {
+      return std::unexpected(Corruption("non-root balance left sibling has no boundary cell"));
+    }
+    std::ptrdiff_t rightmost_left =
+        static_cast<std::ptrdiff_t>(new_cell_ends[right_index - 1U]) - 1;
+    std::ptrdiff_t first_right =
+        rightmost_left + 1 - static_cast<std::ptrdiff_t>(req.leaf_data ? 1U : 0U);
+    const std::int64_t right_end_reserve = (right_index + 1U == new_page_count) ? 0 : 2;
+    std::size_t cached_d_sz = 0U;
+    bool have_cached_d = false;
+    while (rightmost_left >= 0 && first_right >= 0 && std::cmp_less(first_right, total_cells)) {
+      const auto r_idx = static_cast<std::size_t>(rightmost_left);
+      std::size_t r_sz = fast_size(r_idx);
+      if (r_sz == 0U) [[unlikely]] {
+        auto sz = EnsureCellSize(r_idx);
+        if (!sz.has_value()) {
+          return std::unexpected(std::move(sz.error()));
+        }
+        r_sz = *sz;
+      }
+      std::size_t d_sz = 0U;
+      if (req.leaf_data) {
+        d_sz = r_sz;
+      } else if (have_cached_d) [[likely]] {
+        d_sz = cached_d_sz;
+      } else {
+        const auto d_idx = static_cast<std::size_t>(first_right);
+        d_sz = fast_size(d_idx);
+        if (d_sz == 0U) [[unlikely]] {
+          auto sz = EnsureCellSize(d_idx);
+          if (!sz.has_value()) {
+            return std::unexpected(std::move(sz.error()));
+          }
+          d_sz = *sz;
+        }
+      }
+      const auto rightmost_size = static_cast<std::int64_t>(r_sz);
+      const auto divider_size = static_cast<std::int64_t>(d_sz);
+      if (right_size != 0 &&
+          (req.bulk_load ||
+           right_size + divider_size + 2 > left_size - (rightmost_size + right_end_reserve))) {
+        break;
+      }
+      right_size += divider_size + 2;
+      left_size -= rightmost_size + 2;
+      new_cell_ends[right_index - 1U] = r_idx;
+      cached_d_sz = r_sz;
+      have_cached_d = true;
+      --rightmost_left;
+      --first_right;
+    }
+    new_sizes[right_index] = right_size;
+    new_sizes[right_index - 1U] = left_size;
+    if (right_size < 0 || left_size < 0) {
+      return std::unexpected(Corruption("non-root balance produced a negative page size"));
+    }
+    if (new_cell_ends[right_index - 1U] <=
+        (right_index > 1U ? new_cell_ends[right_index - 2U] : 0U)) {
+      return std::unexpected(Corruption("non-root balance right adjustment emptied a sibling"));
+    }
+  }
+
+  new_page_count_out = new_page_count;
+  return {};
 }
 
 }  // namespace modern_sqlite::btree_internal

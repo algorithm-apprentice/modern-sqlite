@@ -45,13 +45,13 @@ namespace {
 namespace btree_internal {
 
 bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page,
-                                                            std::int64_t rowid,
-                                                            ByteView payload) noexcept {
+                                                            std::int64_t rowid, ByteView payload,
+                                                            FastRootEntry* known_entry) noexcept {
   const auto geom_opt = geometry_;
-  if (!geom_opt.has_value() || database_->HasCursors(root_page)) {
+  if (!geom_opt.has_value() || database_->HasCursorsFast(root_page)) {
     return false;
   }
-  RootEntry* const found = FindRootEntry(root_page);
+  RootEntry* const found = known_entry != nullptr ? known_entry : FindRootEntry(root_page);
   if (found == nullptr) {
     return false;
   }
@@ -101,7 +101,16 @@ bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page
   const std::size_t cell_size = unpadded < 4U ? 4U : unpadded;
 
   const PageNumber leaf_page = entry.rightmost_leaf;
-  const PageFrame* const peek_frame = pager_->TryPeekCachedFrame(leaf_page);
+  if (leaf_page.value() == 0U || leaf_page.value() > pager_->page_count() ||
+      leaf_page == geom.locking_page()) {
+    return false;
+  }
+  const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
+  const PageCache::BorrowableSlot leaf_slot = fast_cache != nullptr
+                                                  ? fast_cache->TryPeekBorrowableSlotFast(leaf_page)
+                                                  : PageCache::BorrowableSlot{};
+  const PageFrame* const peek_frame =
+      fast_cache != nullptr ? leaf_slot.frame() : pager_->TryPeekCachedFrame(leaf_page);
   if (peek_frame == nullptr) {
     return false;
   }
@@ -196,8 +205,8 @@ bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page
       (cached_free.has_value() && *cached_free >= cell_size + 2U)
           ? std::optional<std::size_t>{*cached_free - (cell_size + 2U)}
           : std::nullopt;
-  const MutableByteView writable = pager_->TryBorrowUnpinnedWritableBytes(
-      leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeader);
+  const MutableByteView writable = pager_->TryBorrowUnpinnedWritableSlot(
+      leaf_slot, leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeader);
   if (writable.empty()) {
     return false;
   }
@@ -231,7 +240,7 @@ bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page
 bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
     PageNumber root_page, std::int64_t rowid, ByteView payload,
     std::optional<TableLeafHint> hint) noexcept {
-  if (!geometry_.has_value() || database_->HasCursors(root_page)) {
+  if (!geometry_.has_value() || database_->HasCursorsFast(root_page)) {
     return false;
   }
   const BtreePageGeometry geom = *geometry_;
@@ -241,17 +250,20 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
   const std::uint32_t page_count = pager_->page_count();
   PageNumber leaf_page{};
   std::size_t cell_index = 0U;
+  PageCache::BorrowableSlot leaf_slot{};
   const PageFrame* leaf_frame = nullptr;
   std::optional<BtreePageView> leaf_view;
   ByteView existing_local{};
   bool found_cell = false;
+  const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
 
   if (hint.has_value() && hint->leaf_page.value() != 0U && hint->leaf_page.value() <= page_count &&
       hint->leaf_page != geom.locking_page()) {
-    const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
-    if (const PageFrame* const peek = fast_cache != nullptr
-                                          ? fast_cache->TryPeekCachedFrameFast(hint->leaf_page)
-                                          : pager_->TryPeekCachedFrame(hint->leaf_page);
+    const PageCache::BorrowableSlot hint_slot =
+        fast_cache != nullptr ? fast_cache->TryPeekBorrowableSlotFast(hint->leaf_page)
+                              : PageCache::BorrowableSlot{};
+    if (const PageFrame* const peek =
+            fast_cache != nullptr ? hint_slot.frame() : pager_->TryPeekCachedFrame(hint->leaf_page);
         peek != nullptr) {
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
       const ByteView raw_bytes = peek->bytes();
@@ -272,8 +284,9 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
             existing_rowid == rowid && existing_local.size() == payload.size()) [[likely]] {
           const auto found_offset =
               static_cast<std::size_t>(existing_local.data() - raw_bytes.data());
-          const MutableByteView fast_writable = pager_->TryBorrowUnpinnedWritableBytes(
-              hint->leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot);
+          const MutableByteView fast_writable = pager_->TryBorrowUnpinnedWritableSlot(
+              hint_slot, hint->leaf_page,
+              Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot);
           if (fast_writable.empty() || found_offset > fast_writable.size() ||
               payload.size() > fast_writable.size() - found_offset) {
             return false;
@@ -303,6 +316,7 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
           existing_rowid == rowid) {
         leaf_page = hint->leaf_page;
         cell_index = hint->cell_index;
+        leaf_slot = hint_slot;
         leaf_frame = peek;
         leaf_view = *view;
         found_cell = true;
@@ -313,7 +327,15 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
   if (!found_cell) {
     PageNumber cur_page = root_page;
     for (std::size_t depth = 0U; depth < kMaximumBtreeDepth; ++depth) {
-      const PageFrame* const peek = pager_->TryPeekCachedFrame(cur_page);
+      if (cur_page.value() == 0U || cur_page.value() > page_count ||
+          cur_page == geom.locking_page()) {
+        return false;
+      }
+      const PageCache::BorrowableSlot cur_slot =
+          fast_cache != nullptr ? fast_cache->TryPeekBorrowableSlotFast(cur_page)
+                                : PageCache::BorrowableSlot{};
+      const PageFrame* const peek =
+          fast_cache != nullptr ? cur_slot.frame() : pager_->TryPeekCachedFrame(cur_page);
       if (peek == nullptr) {
         return false;
       }
@@ -350,6 +372,7 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
       }
       leaf_page = cur_page;
       cell_index = search->cell_index;
+      leaf_slot = cur_slot;
       leaf_frame = peek;
       leaf_view = page_view;
       found_cell = true;
@@ -362,8 +385,8 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
   const ByteView page_bytes = leaf_frame->bytes();
   if (existing_local.size() == payload.size()) {
     const auto found_offset = static_cast<std::size_t>(existing_local.data() - page_bytes.data());
-    const MutableByteView fast_writable = pager_->TryBorrowUnpinnedWritableBytes(
-        leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot);
+    const MutableByteView fast_writable = pager_->TryBorrowUnpinnedWritableSlot(
+        leaf_slot, leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot);
     if (fast_writable.empty() || found_offset > fast_writable.size() ||
         payload.size() > fast_writable.size() - found_offset) {
       return false;
@@ -458,8 +481,8 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
         if (content_offset == 0U && usable_size == 65536U) {
           content_offset = 65536U;
         }
-        const MutableByteView writable = pager_->TryBorrowUnpinnedWritableBytes(
-            leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot);
+        const MutableByteView writable = pager_->TryBorrowUnpinnedWritableSlot(
+            leaf_slot, leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot);
         if (writable.empty()) {
           return false;
         }
@@ -486,8 +509,8 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
                                 .known_free_bytes = cached_free,
                             },
                             tail_plan)) {
-        const MutableByteView writable = pager_->TryBorrowUnpinnedWritableBytes(
-            leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot);
+        const MutableByteView writable = pager_->TryBorrowUnpinnedWritableSlot(
+            leaf_slot, leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot);
         if (writable.empty()) {
           return false;
         }
@@ -523,8 +546,8 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
   const std::size_t pointer_end = hdr + 8U + (plan.cell_count * 2U);
   if (plan.updated_content_offset >= pointer_end &&
       new_cell_size <= plan.updated_content_offset - pointer_end) {
-    const MutableByteView writable = pager_->TryBorrowUnpinnedWritableBytes(
-        leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot);
+    const MutableByteView writable = pager_->TryBorrowUnpinnedWritableSlot(
+        leaf_slot, leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot);
     if (writable.empty()) {
       return false;
     }
@@ -545,8 +568,8 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
     LeafFreeSpacePlan shrunk = plan;
     shrunk.end = plan.end - new_cell_size;
     const std::size_t new_offset = shrunk.end;
-    const MutableByteView writable = pager_->TryBorrowUnpinnedWritableBytes(
-        leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot);
+    const MutableByteView writable = pager_->TryBorrowUnpinnedWritableSlot(
+        leaf_slot, leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot);
     if (writable.empty()) {
       return false;
     }
@@ -610,20 +633,26 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
 bool BtreeWriterCore::TryFastTableLeafDeleteBorrowOnly(PageNumber root_page, std::int64_t rowid,
                                                        bool& deleted_out,
                                                        std::optional<TableLeafHint> hint) noexcept {
-  if (!geometry_.has_value() || database_->HasCursors(root_page)) {
+  if (!geometry_.has_value() || database_->HasCursorsFast(root_page)) {
     return false;
   }
   const BtreePageGeometry geom = *geometry_;
   const std::uint32_t page_count = pager_->page_count();
   PageNumber leaf_page{};
   std::size_t cell_index = 0U;
+  PageCache::BorrowableSlot leaf_slot{};
   const PageFrame* leaf_frame = nullptr;
   ByteView local_payload{};
   bool found_cell = false;
+  const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
 
   if (hint.has_value() && hint->leaf_page.value() != 0U && hint->leaf_page.value() <= page_count &&
       hint->leaf_page != geom.locking_page()) {
-    if (const PageFrame* const peek = pager_->TryPeekCachedFrame(hint->leaf_page);
+    const PageCache::BorrowableSlot hint_slot =
+        fast_cache != nullptr ? fast_cache->TryPeekBorrowableSlotFast(hint->leaf_page)
+                              : PageCache::BorrowableSlot{};
+    if (const PageFrame* const peek =
+            fast_cache != nullptr ? hint_slot.frame() : pager_->TryPeekCachedFrame(hint->leaf_page);
         peek != nullptr) {
       std::optional<BtreePageView> view;
       if (!TryParseCachedPage(*peek, hint->leaf_page, geom, view)) {
@@ -639,6 +668,7 @@ bool BtreeWriterCore::TryFastTableLeafDeleteBorrowOnly(PageNumber root_page, std
           existing_rowid == rowid) {
         leaf_page = hint->leaf_page;
         cell_index = hint->cell_index;
+        leaf_slot = hint_slot;
         leaf_frame = peek;
         found_cell = true;
       }
@@ -648,7 +678,15 @@ bool BtreeWriterCore::TryFastTableLeafDeleteBorrowOnly(PageNumber root_page, std
   if (!found_cell) {
     PageNumber cur_page = root_page;
     for (std::size_t depth = 0U; depth < kMaximumBtreeDepth; ++depth) {
-      const PageFrame* const peek = pager_->TryPeekCachedFrame(cur_page);
+      if (cur_page.value() == 0U || cur_page.value() > page_count ||
+          cur_page == geom.locking_page()) {
+        return false;
+      }
+      const PageCache::BorrowableSlot cur_slot =
+          fast_cache != nullptr ? fast_cache->TryPeekBorrowableSlotFast(cur_page)
+                                : PageCache::BorrowableSlot{};
+      const PageFrame* const peek =
+          fast_cache != nullptr ? cur_slot.frame() : pager_->TryPeekCachedFrame(cur_page);
       if (peek == nullptr) {
         return false;
       }
@@ -695,6 +733,7 @@ bool BtreeWriterCore::TryFastTableLeafDeleteBorrowOnly(PageNumber root_page, std
       }
       leaf_page = cur_page;
       cell_index = search->cell_index;
+      leaf_slot = cur_slot;
       leaf_frame = peek;
       found_cell = true;
       break;
@@ -734,8 +773,8 @@ bool BtreeWriterCore::TryFastTableLeafDeleteBorrowOnly(PageNumber root_page, std
                          plan)) {
     return false;
   }
-  const MutableByteView writable = pager_->TryBorrowUnpinnedWritableBytes(
-      leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeader);
+  const MutableByteView writable = pager_->TryBorrowUnpinnedWritableSlot(
+      leaf_slot, leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeader);
   if (writable.empty()) {
     return false;
   }
@@ -767,10 +806,11 @@ bool BtreeWriterCore::TryFastTableLeafDeleteBorrowOnly(PageNumber root_page, std
 }
 
 bool BtreeWriterCore::TryContainsTableRowIdFast(PageNumber root_page, std::int64_t rowid,
-                                                bool& found_out,
-                                                TableLeafHint* hint_out) const noexcept {
+                                                bool& found_out, TableLeafHint* hint_out,
+                                                const FastRootEntry* known_entry) const noexcept {
   const std::uint64_t write_gen = pager_->write_transaction_generation();
-  const RootEntry* const root_entry = FindRootEntry(root_page);
+  const RootEntry* const root_entry =
+      known_entry != nullptr ? known_entry : FindRootEntry(root_page);
   if (root_entry != nullptr && root_entry->rightmost_leaf_valid &&
       root_entry->rightmost_write_generation == write_gen &&
       rowid > root_entry->rightmost_max_rowid) {

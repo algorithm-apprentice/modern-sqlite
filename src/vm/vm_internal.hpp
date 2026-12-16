@@ -752,6 +752,7 @@ struct RuntimeWriteCursor {
   std::optional<IndexBtreeWriter> index;
   std::optional<RuntimeIndexRefill> index_refill;
   std::optional<IndexComparisonInfo> cached_index_info;
+  FastWriteRootHandle fast_root;
   bool fast_open = false;
 
   void CloseFast() noexcept {
@@ -1644,8 +1645,6 @@ struct Vm::Impl {
   [[nodiscard]] bool ExecFastFallbackOrig(const vm_detail::FastOp& op, std::uint64_t step_count,
                                           bool any_peek_used, bool& returned_step_out,
                                           VmStep& step_out);
-  [[nodiscard]] Result<bool> ExecFastWriteOp(const vm_detail::FastOp& op, bool allow_format4_ints);
-  [[nodiscard]] Result<bool> ExecFastJumpWriteOp(const vm_detail::FastOp& op, bool& jumped_out);
   [[nodiscard]] bool TryBuildFastOpsSafe() noexcept;
 
   [[nodiscard]] bool CheckProgressCallback(std::uint64_t delta_ops) noexcept;
@@ -1876,9 +1875,14 @@ struct Vm::Impl {
     }
   }
 
+  void RefreshActiveWriteSession() noexcept {
+    active_write_session_ = writer_ != nullptr ? writer_->TryActiveWriteSessionFast() : nullptr;
+  }
+
   std::uint32_t column_cache_counter_ = 1U;
   std::uint32_t fast_row_epoch_ = 1U;
   std::uint32_t column_write_counter_ = 0;
+  BtreeWriteSession* active_write_session_ = nullptr;
   std::uint64_t cursor_invalidation_epoch_ = 0U;
   std::vector<std::int64_t> rowid_list_;
   std::vector<SubroutineContinuation> subroutine_continuations_;

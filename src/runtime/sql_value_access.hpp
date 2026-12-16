@@ -121,7 +121,7 @@ class SqlValueAccess {
     value.type_ = SqlValueType::Null;
     value.flags_ = 0U;
     value.subtype_ = 0U;
-    if (value.storage_kind_ == SqlValue::StorageKind::None) {
+    if (value.storage_kind_ == SqlValue::StorageKind::None) [[likely]] {
       return;
     }
     if (value.storage_kind_ == SqlValue::StorageKind::Retained &&

@@ -1122,7 +1122,8 @@ IndexComparisonInfo::IndexComparisonInfo(IndexComparisonInfo&& other) noexcept
       columns_(std::move(other.columns_)),
       column_count_(std::exchange(other.column_count_, 0U)),
       key_field_count_(std::exchange(other.key_field_count_, std::uint16_t{0})),
-      all_field_count_(std::exchange(other.all_field_count_, std::uint16_t{0})) {}
+      all_field_count_(std::exchange(other.all_field_count_, std::uint16_t{0})),
+      fast_key_flags_(std::exchange(other.fast_key_flags_, std::uint16_t{0})) {}
 
 IndexComparisonInfo& IndexComparisonInfo::operator=(IndexComparisonInfo&& other) noexcept {
   if (this != &other) {
@@ -1131,6 +1132,7 @@ IndexComparisonInfo& IndexComparisonInfo::operator=(IndexComparisonInfo&& other)
     column_count_ = std::exchange(other.column_count_, 0U);
     key_field_count_ = std::exchange(other.key_field_count_, std::uint16_t{0});
     all_field_count_ = std::exchange(other.all_field_count_, std::uint16_t{0});
+    fast_key_flags_ = std::exchange(other.fast_key_flags_, std::uint16_t{0});
   }
   return *this;
 }

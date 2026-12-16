@@ -98,6 +98,7 @@ class TransactionWriter final {
                                                  ByteView payload) noexcept;
   [[nodiscard]] bool TryValidateTableWriteRootFast(PageNumber root_page) noexcept;
   [[nodiscard]] bool TryOpenWriteRootFast(PageNumber root_page, bool is_table) noexcept;
+  [[nodiscard]] BtreeWriteSession* TryActiveWriteSessionFast() noexcept;
   [[nodiscard]] bool TryContainsTableRowIdFast(PageNumber root_page, std::int64_t rowid,
                                                bool& found_out,
                                                TableLeafHint* hint_out = nullptr) noexcept;
