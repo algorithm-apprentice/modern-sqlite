@@ -356,7 +356,7 @@ void StatementBinder::PrepareParenthesizedJoinColumns(const SelectCore& core,
     const std::string default_qual =
         owner_is_paren
             ? std::string{}
-            : (def.alias.has_value() ? *def.alias
+            : (def.alias.has_value() ? std::string{*def.alias}
                                      : ((def.kind == BoundSourceKind::SchemaTable ||
                                          def.schema_table_db_index.has_value())
                                             ? (def.schema_table_db_index == kTempDatabaseIndex
@@ -1221,13 +1221,18 @@ TypeAffinity StatementBinder::DerivedColumnAffinity(const BoundQuery& subquery,
 
 BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinition(
     const TableSource& source) {
-  std::optional<std::string> alias;
+  std::optional<std::string_view> alias;
   if (source.alias.has_value()) {
-    BindExpected<std::string> bound_alias = Dequote(*source.alias);
-    if (!bound_alias.has_value()) {
-      return std::unexpected(std::move(bound_alias.error()));
+    const std::string_view raw_alias = SpanText(*source.alias);
+    if (!IsQuotedToken(raw_alias)) [[likely]] {
+      alias = InternSyntaxSlice(raw_alias);
+    } else {
+      BindExpected<std::string> bound_alias = Dequote(*source.alias);
+      if (!bound_alias.has_value()) {
+        return std::unexpected(std::move(bound_alias.error()));
+      }
+      alias = InternSourceString(*bound_alias);
     }
-    alias = std::move(*bound_alias);
   }
 
   if (const auto subquery = source.subquery; subquery.has_value()) {
@@ -1253,7 +1258,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
           .table = std::nullopt,
           .subquery = subquery,
           .name = {},
-          .alias = std::move(alias),
+          .alias = alias,
           .subquery_columns = std::move(columns),
           .cold =
               TableSourceColdMetadata{
@@ -1275,7 +1280,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
         .table = std::nullopt,
         .subquery = subquery,
         .name = {},
-        .alias = std::move(alias),
+        .alias = alias,
         .subquery_columns = std::move(*columns),
     };
   }
@@ -1329,7 +1334,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
         .view = std::nullopt,
         .schema_table_db_index = kTempDatabaseIndex,
         .name = "sqlite_temp_schema",
-        .alias = std::move(alias),
+        .alias = alias,
         .subquery_columns = {"type", "name", "tbl_name", "rootpage", "sql"},
     };
   };
@@ -1348,7 +1353,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
         .cte = std::nullopt,
         .view = view_id,
         .name = catalog_->view(view_id).name,
-        .alias = std::move(alias),
+        .alias = alias,
         .subquery_columns = std::move(*columns),
     };
   };
@@ -1370,7 +1375,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
           .kind = BoundSourceKind::CatalogTable,
           .table = temp_table_id,
           .name = catalog_->table(*temp_table_id).name,
-          .alias = std::move(alias),
+          .alias = alias,
       };
     }
     if (const auto temp_view_id = catalog_->FindView(requested_name, SchemaScope::Temp);
@@ -1393,7 +1398,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
           .view = std::nullopt,
           .schema_table_db_index = explicit_db,
           .name = "sqlite_schema",
-          .alias = std::move(alias),
+          .alias = alias,
           .subquery_columns = {"type", "name", "tbl_name", "rootpage", "sql"},
       };
     }
@@ -1406,7 +1411,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
           .kind = BoundSourceKind::CatalogTable,
           .table = attached_table_id,
           .name = catalog_->table(*attached_table_id).name,
-          .alias = std::move(alias),
+          .alias = alias,
       };
     }
     return NoSuchTable(source.name.span);
@@ -1426,7 +1431,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
           .subquery = std::nullopt,
           .cte = active_rec->cte,
           .name = InternSourceString(rec_cte.name),
-          .alias = std::move(alias),
+          .alias = alias,
           .subquery_columns = active_rec->column_names,
       };
     }
@@ -1462,7 +1467,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
           .subquery_rewrite_policy = rewrite_policy,
           .cte_group_id = cte.cte_group_id,
           .name = InternSourceString(cte.name),
-          .alias = std::move(alias),
+          .alias = alias,
           .subquery_columns = std::move(*columns),
       };
     }
@@ -1478,7 +1483,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
         .kind = BoundSourceKind::SchemaTable,
         .table = std::nullopt,
         .name = "sqlite_schema",
-        .alias = std::move(alias),
+        .alias = alias,
     };
   }
 
@@ -1502,7 +1507,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
         .kind = BoundSourceKind::CatalogTable,
         .table = tid,
         .name = catalog_->table(tid).name,
-        .alias = std::move(alias),
+        .alias = alias,
     };
   };
   if (table_id.has_value() && catalog_->table(*table_id).database_index <= kTempDatabaseIndex) {
@@ -1544,7 +1549,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
         .virtual_eponymous = eponymous,
         .virtual_without_rowid = vschema.without_rowid,
         .name = InternSourceString(vname),
-        .alias = std::move(alias),
+        .alias = alias,
         .cold =
             TableSourceColdMetadata{
                 .virtual_module_name = std::move(mod_name),
@@ -1622,7 +1627,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
   const std::size_t column_begin = impl_->source_columns.size();
   source_scope_.states.push_back(SourceState{
       .id = *source_id,
-      .name = std::string{definition.name},
+      .name = definition.name,
       .alias = definition.alias,
       .table = definition.table,
       .view = definition.view,
@@ -1723,11 +1728,8 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
         BoundCoreResultColumns(impl_->query_cores[leftmost_owner.core_begin]);
     for (std::size_t index = 0; index < column_count; ++index) {
       const std::string_view column_name = InternSourceString(definition.subquery_columns[index]);
-      std::optional<std::string_view> declared_type;
-      if (const auto& output_type = subquery.output_columns[index].declared_type;
-          output_type.has_value()) {
-        declared_type = InternSourceString(*output_type);
-      }
+      const std::optional<std::string_view> declared_type =
+          subquery.output_columns[index].declared_type;
       std::string_view collation_name = "BINARY";
       if (index < leftmost.size()) {
         if (const auto collation = Properties(leftmost[index].expression).collation;
@@ -1748,16 +1750,9 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
                          : std::string_view{"sqlite_master"};
         origin_col = column_name;
       } else if (subquery.recursive == nullptr) {
-        if (const auto& db = subquery.output_columns[index].database_name; db.has_value()) {
-          origin_db = InternSourceString(*db);
-        }
-        if (const auto& tbl = subquery.output_columns[index].table_name; tbl.has_value()) {
-          origin_tbl = InternSourceString(*tbl);
-        }
-        if (const auto& col_origin = subquery.output_columns[index].origin_name;
-            col_origin.has_value()) {
-          origin_col = InternSourceString(*col_origin);
-        }
+        origin_db = subquery.output_columns[index].database_name;
+        origin_tbl = subquery.output_columns[index].table_name;
+        origin_col = subquery.output_columns[index].origin_name;
       }
       const auto sub_visibility = definition.subquery_column_visibility();
       const bool hidden = index < sub_visibility.size() &&
@@ -1852,8 +1847,8 @@ BindExpected<void> StatementBinder::BindParenthesizedJoinResults(
           .expression = *bound,
           .affinity = Properties(*bound).affinity,
       };
-      PopulateImplicitResultMetadata(*bound, select.span, output, entry.name);
-      impl_->result_columns.push_back(std::move(output));
+      PopulateImplicitResultMetadata(*bound, select.span, output, InternSourceString(entry.name));
+      impl_->result_columns.push_back(output);
       impl_->result_definitions.push_back(
           ResultDefinition{.value_checked = true, .has_native_name = true});
       continue;
@@ -1911,23 +1906,22 @@ BindExpected<void> StatementBinder::BindResults(const SelectCore& select,
     if (!bound.has_value()) {
       return std::unexpected(std::move(bound.error()));
     }
-    std::optional<std::string> explicit_alias;
+    std::optional<std::string_view> explicit_alias;
     if (result.alias.has_value()) {
-      BindExpected<std::string> alias = Dequote(*result.alias);
-      if (!alias.has_value()) {
-        return std::unexpected(std::move(alias.error()));
+      const std::string_view raw_alias = SpanText(*result.alias);
+      if (!IsQuotedToken(raw_alias)) [[likely]] {
+        explicit_alias = InternSyntaxSlice(raw_alias);
+      } else {
+        BindExpected<std::string> alias = Dequote(*result.alias);
+        if (!alias.has_value()) {
+          return std::unexpected(std::move(alias.error()));
+        }
+        explicit_alias = InternSourceString(*alias);
       }
-      explicit_alias = std::move(*alias);
     }
     BoundResultColumn& output = impl_->result_columns.emplace_back(*bound);
     output.affinity = Properties(*bound).affinity;
-    PopulateImplicitResultMetadata(*bound, expression.span, output,
-                                   explicit_alias.has_value()
-                                       ? std::optional<std::string_view>{std::string_view{}}
-                                       : std::nullopt);
-    if (explicit_alias.has_value()) {
-      output.name = std::move(*explicit_alias);
-    }
+    PopulateImplicitResultMetadata(*bound, expression.span, output, explicit_alias);
 
     impl_->result_definitions.push_back(ResultDefinition{
         .syntax = result.expression,
@@ -1942,7 +1936,7 @@ BindExpected<void> StatementBinder::BindResults(const SelectCore& select,
 
 void StatementBinder::PopulateImplicitResultMetadata(
     BoundExpressionId expression, SourceSpan span, BoundResultColumn& result,
-    std::optional<std::string_view> synthetic_name) const {
+    std::optional<std::string_view> synthetic_name) {
   while (const auto* alias = std::get_if<BoundAliasReferenceExpression>(
              &impl_->expressions[expression.value()].payload)) {
     expression = alias->target;
@@ -1950,21 +1944,11 @@ void StatementBinder::PopulateImplicitResultMetadata(
   const BoundExpression& bound = impl_->expressions[expression.value()];
   if (const auto* column = std::get_if<BoundColumnExpression>(&bound.payload); column != nullptr) {
     const BoundSourceColumn& source = impl_->source_columns[column->column.value()];
-    if (source.declared_type.has_value()) {
-      result.declared_type.emplace(*source.declared_type);
-    } else {
-      result.declared_type.reset();
-    }
-    result.name.assign(synthetic_name.value_or(source.name));
-    if (source.origin_database.has_value()) {
-      result.database_name.emplace(*source.origin_database);
-    }
-    if (source.origin_table.has_value()) {
-      result.table_name.emplace(*source.origin_table);
-    }
-    if (source.origin_column.has_value()) {
-      result.origin_name.emplace(*source.origin_column);
-    }
+    result.declared_type = source.declared_type;
+    result.name = synthetic_name.value_or(source.name);
+    result.database_name = source.origin_database;
+    result.table_name = source.origin_table;
+    result.origin_name = source.origin_column;
     return;
   }
   result.declared_type = ExpressionDeclaredType(expression);
@@ -1975,28 +1959,28 @@ void StatementBinder::PopulateImplicitResultMetadata(
         const CatalogTable& table = catalog_->table(*table_id);
         const std::string_view db_name =
             catalog_->SchemaNameForDatabase(table.database_index).value_or(table.schema_name);
-        result.database_name = std::string{db_name};
+        result.database_name = db_name;
         result.table_name = table.name;
         if (table.rowid_alias.has_value() &&
             table.rowid_alias->value < owner->source_column_count) {
           const BoundSourceColumn& source =
               impl_->source_columns[owner->source_column_begin + table.rowid_alias->value];
-          result.name = std::string{synthetic_name.value_or(source.name)};
-          result.origin_name = std::string{source.name};
+          result.name = synthetic_name.value_or(source.name);
+          result.origin_name = source.name;
           return;
         }
-        result.origin_name = "rowid";
+        result.origin_name = std::string_view{"rowid"};
       } else if (owner->virtual_table) {
-        result.database_name = "main";
-        result.table_name = owner->name;
-        result.origin_name = "rowid";
+        result.database_name = std::string_view{"main"};
+        result.table_name = InternSourceString(owner->name);
+        result.origin_name = std::string_view{"rowid"};
       } else if (owner->schema_table) {
-        result.database_name = std::string{catalog_->schema_name()};
-        result.table_name = "sqlite_master";
-        result.origin_name = "rowid";
+        result.database_name = catalog_->schema_name();
+        result.table_name = std::string_view{"sqlite_master"};
+        result.origin_name = std::string_view{"rowid"};
       }
     }
-    result.name = std::string{synthetic_name.value_or("rowid")};
+    result.name = synthetic_name.value_or(std::string_view{"rowid"});
     return;
   }
   if (const auto* aff = std::get_if<BoundAffinityExpression>(&bound.payload); aff != nullptr) {
@@ -2006,10 +1990,10 @@ void StatementBinder::PopulateImplicitResultMetadata(
         const CatalogColumn& col = table.columns[aff->catalog_column.value];
         const std::string_view db_name =
             catalog_->SchemaNameForDatabase(table.database_index).value_or(table.schema_name);
-        result.database_name = std::string{db_name};
+        result.database_name = db_name;
         result.table_name = table.name;
         result.origin_name = col.name;
-        result.name = std::string{synthetic_name.value_or(col.name)};
+        result.name = synthetic_name.value_or(col.name);
         return;
       }
     }
@@ -2023,10 +2007,10 @@ void StatementBinder::PopulateImplicitResultMetadata(
       result.table_name = scalar_col.table_name;
       result.origin_name = scalar_col.origin_name;
     }
-    result.name = std::string{synthetic_name.value_or(SpanText(span))};
+    result.name = synthetic_name.has_value() ? *synthetic_name : InternSyntaxSlice(SpanText(span));
     return;
   }
-  result.name = std::string{synthetic_name.value_or(SpanText(span))};
+  result.name = synthetic_name.has_value() ? *synthetic_name : InternSyntaxSlice(SpanText(span));
 }
 
 bool StatementBinder::WildcardUsesJoinedScope(std::span<const TableSource> from, std::size_t owner,
@@ -2078,7 +2062,7 @@ BindExpected<void> StatementBinder::BindWildcardColumn(
       HasInnerParenWildcardMatch(*value_owner, *wildcard_qualifier);
   std::string_view source_name = value_owner->schema_table ? std::string_view{"sqlite_master"}
                                                            : std::string_view{value_owner->name};
-  const std::optional<std::string>& alias = value_owner->alias;
+  const std::optional<std::string_view>& alias = value_owner->alias;
   if (alias.has_value()) {
     source_name = *alias;
   }
@@ -2167,7 +2151,7 @@ BindExpected<void> StatementBinder::BindWildcardColumn(
       .affinity = Properties(expression).affinity,
   };
   PopulateImplicitResultMetadata(expression, span, result, column.name);
-  impl_->result_columns.push_back(std::move(result));
+  impl_->result_columns.push_back(result);
   impl_->result_definitions.push_back(
       ResultDefinition{.value_checked = true, .has_native_name = true});
   return {};
@@ -2197,7 +2181,7 @@ BindExpected<void> StatementBinder::ExpandWildcard(const std::optional<DecodedNa
 }
 
 bool StatementBinder::WildcardQualifierMatches(std::string_view name,
-                                               const std::optional<std::string>& alias,
+                                               std::optional<std::string_view> alias,
                                                bool schema_table, bool subquery,
                                                std::string_view schema_name,
                                                const DecodedNameParts& parts) const noexcept {

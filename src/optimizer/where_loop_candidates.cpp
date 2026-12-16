@@ -1180,16 +1180,13 @@ bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& sour
               equality.probe_affinity = aff->probe;
             }
             AutomaticCandidatePlan automatic{
-                .node =
-                    PhysicalAutomaticIndexNode{
-                        .core_index = core_index_,
-                        .source = source.id,
-                        .source_kind = source.source_kind,
-                        .table = source.table,
-                        .table_root_page = source.root_page,
-                        .subquery = source.subquery,
-                        .equalities = {equality},
-                    },
+                .core_index = core_index_,
+                .source = source.id,
+                .source_kind = source.source_kind,
+                .table = source.table,
+                .table_root_page = source.root_page,
+                .subquery = source.subquery,
+                .initial_equality = std::move(equality),
                 .selected_terms = SmallBitset{terms_.size()},
             };
             automatic.selected_terms.Set(match.term);
@@ -1251,22 +1248,19 @@ bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& sour
     const LogEst range_output = RangeEstimate(rows, spec.lower_bound, spec.upper_bound);
     const LogEst run_cost = AddLogEst(LogEstLogarithm(rows), range_output);
     AutomaticCandidatePlan automatic{
-        .node =
-            PhysicalAutomaticIndexNode{
-                .core_index = core_index_,
-                .source = source.id,
-                .source_kind = source.source_kind,
-                .table = source.table,
-                .table_root_page = source.root_page,
-                .subquery = source.subquery,
-                .range =
-                    PhysicalAutomaticRange{
-                        .column = spec.column,
-                        .collation_name = std::string{spec.collation_name},
-                        .affinity = spec.affinity,
-                        .lower_bound = spec.lower_bound,
-                        .upper_bound = spec.upper_bound,
-                    },
+        .core_index = core_index_,
+        .source = source.id,
+        .source_kind = source.source_kind,
+        .table = source.table,
+        .table_root_page = source.root_page,
+        .subquery = source.subquery,
+        .range =
+            PhysicalAutomaticRange{
+                .column = spec.column,
+                .collation_name = std::string{spec.collation_name},
+                .affinity = spec.affinity,
+                .lower_bound = spec.lower_bound,
+                .upper_bound = spec.upper_bound,
             },
         .selected_terms = SmallBitset{terms_.size()},
     };
@@ -1921,7 +1915,22 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteVirtualTable(
 std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAccessCandidate& loop,
                                                                         SourceMask ready) {
   auto& automatic = std::get<AutomaticCandidatePlan>(loop.payload);
-  PhysicalAutomaticIndexNode& auto_node = *automatic.node;
+  if (!automatic.completed.has_value()) {
+    automatic.completed.emplace(PhysicalAutomaticIndexNode{
+        .core_index = automatic.core_index,
+        .source = automatic.source,
+        .source_kind = automatic.source_kind,
+        .table = automatic.table,
+        .table_root_page = automatic.table_root_page,
+        .subquery = automatic.subquery,
+        .range = std::move(automatic.range),
+    });
+    if (automatic.initial_equality.has_value()) {
+      automatic.completed->equalities.push_back(std::move(*automatic.initial_equality));
+      automatic.initial_equality.reset();
+    }
+  }
+  PhysicalAutomaticIndexNode& auto_node = *automatic.completed;
   const auto& source = core_.table_sources[loop.source_position];
   const bool is_subquery = source.kind == BoundSourceKind::Subquery;
   const CatalogTable* const table =

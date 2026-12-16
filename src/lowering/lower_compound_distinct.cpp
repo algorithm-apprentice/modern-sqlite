@@ -2146,14 +2146,22 @@ lowering_internal::GroupedAggregateInput PlanLowerer::MakeGroupedAggregateInput(
                   HasAggregateRepresentativeController(),
     };
   }
+  const std::span<const RegisterId> retained_leaf_regs =
+      read_registers_->rep_vecs.has_value()
+          ? std::span<const RegisterId>{read_registers_->rep_vecs->grouped_retained_leaf_registers}
+          : std::span<const RegisterId>{};
+  const std::span<const RegisterId> representative_regs =
+      read_registers_->rep_vecs.has_value()
+          ? std::span<const RegisterId>{read_registers_->rep_vecs->grouped_representative_registers}
+          : std::span<const RegisterId>{};
   return lowering_internal::GroupedAggregateInput{
       .builder = AssumeValue(builder_),
       .program = *aggregate_program_,
       .mode = mode,
       .collation_symbols = collation_symbols_,
       .retained_leaves = grouped_retained_leaves_,
-      .retained_leaf_registers = read_registers_->grouped_retained_leaf_registers,
-      .representative_registers = read_registers_->grouped_representative_registers,
+      .retained_leaf_registers = retained_leaf_regs,
+      .representative_registers = representative_regs,
       .current_group_first = AssumeValue(read_registers_->grouped_current_group_first),
       .previous_group_first = AssumeValue(read_registers_->grouped_previous_group_first),
       .has_group_register = AssumeValue(read_registers_->grouped_has_group_register),

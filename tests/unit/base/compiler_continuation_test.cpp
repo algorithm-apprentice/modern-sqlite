@@ -486,5 +486,71 @@ TEST(CompilerContinuation, SmallVectorSelfAliasingAndExceptionSafety) {
   EXPECT_EQ(0, tracker.live);
 }
 
+TEST(CompilerContinuation, SmallVectorCompactHeapSpillAndCrossStateTransfers) {
+  // Heap spill uses a single-allocation unique_ptr<T, HeapDeleter> instead of an inline
+  // std::vector<T> + bool flag (40B vs 56B for SmallVector<uint64_t, 2>).
+  static_assert(sizeof(compiler_detail::SmallVector<std::uint64_t, 2U>) <= 40U);
+
+  // Move/copy across all four (inline/heap) x (inline/heap) assignment combinations + clear reuse.
+  compiler_detail::SmallVector<int, 2U> a;
+  a.push_back(1);
+  a.push_back(2);
+  a.push_back(3);  // spilled to heap
+
+  compiler_detail::SmallVector<int, 2U> b;
+  b.push_back(9);  // inline
+
+  // inline <- heap copy
+  b = a;
+  ASSERT_EQ(3U, b.size());
+  EXPECT_EQ(1, b[0]);
+  EXPECT_EQ(3, b[2]);
+
+  // heap <- inline copy
+  compiler_detail::SmallVector<int, 2U> c;
+  c.push_back(7);
+  b = c;
+  ASSERT_EQ(1U, b.size());
+  EXPECT_EQ(7, b[0]);
+
+  // inline <- heap move, then reuse moved-from source
+  compiler_detail::SmallVector<int, 2U> d;
+  d.push_back(42);
+  d = std::move(a);
+  ASSERT_EQ(3U, d.size());
+  EXPECT_EQ(3, d[2]);
+  EXPECT_TRUE(a.empty());
+  a.push_back(100);
+  ASSERT_EQ(1U, a.size());
+  EXPECT_EQ(100, a[0]);
+
+  // heap <- inline move, then ReleaseAsVector on both inline and heap states
+  d = std::move(a);
+  ASSERT_EQ(1U, d.size());
+  EXPECT_EQ(100, d[0]);
+  std::vector<int> released_inline = d.ReleaseAsVector();
+  ASSERT_EQ(1U, released_inline.size());
+  EXPECT_EQ(100, released_inline[0]);
+  EXPECT_TRUE(d.empty());
+
+  const std::array vals{5, 6, 7, 8};
+  d.assign(vals.begin(), vals.end());
+  // Re-assigning count <= capacity() on a spilled nothrow-copyable SmallVector reuses heap storage.
+  const int* const heap_ptr = d.data();
+  const std::size_t heap_cap = d.capacity();
+  d.assign(2U, 77);
+  EXPECT_EQ(heap_ptr, d.data());
+  EXPECT_EQ(heap_cap, d.capacity());
+  ASSERT_EQ(2U, d.size());
+  EXPECT_EQ(77, d[0]);
+  EXPECT_EQ(77, d[1]);
+  d.assign(vals.begin(), vals.end());
+  std::vector<int> released_heap = d.ReleaseAsVector();
+  ASSERT_EQ(4U, released_heap.size());
+  EXPECT_EQ(5, released_heap[0]);
+  EXPECT_EQ(8, released_heap[3]);
+  EXPECT_TRUE(d.empty());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

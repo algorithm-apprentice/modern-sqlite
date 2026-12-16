@@ -843,7 +843,7 @@ BindExpected<BoundCreateTableAsSelect> StatementBinder::RunCreateTableAsSelect()
   std::vector<std::string> col_names;
   col_names.reserve(out_cols.size());
   for (std::size_t i = 0U; i < out_cols.size(); ++i) {
-    std::string col_name = out_cols[i].name;
+    std::string col_name{out_cols[i].name};
     const bool has_explicit_or_wildcard_name =
         i < first_defs.size() && first_defs[i].has_native_name;
     // Unwrap COLLATE/likely/unlikely/generated-column wrappers when no explicit AS alias was

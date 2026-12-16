@@ -1305,12 +1305,16 @@ LoweringResult<void> PlanLowerer::FinishConditionalNull(RegisterId destination, 
 
 std::optional<RegisterId> PlanLowerer::RetainedAggregateRegister(
     const BoundSourceLeafIdentity& identity) const noexcept {
+  if (!read_registers_->rep_vecs.has_value()) {
+    return std::nullopt;
+  }
+  const ReadRepresentativeVectors& rv = *read_registers_->rep_vecs;
   const auto& mapping = global_aggregate_query_ && global_representative_query_
-                            ? read_registers_->global_representative_register_map
+                            ? rv.global_representative_register_map
                         : read_registers_->aggregate_expression_source ==
                                 lowering_internal::AggregateExpressionSource::SortedRow
-                            ? read_registers_->grouped_sorted_register_map
-                            : read_registers_->grouped_representative_register_map;
+                            ? rv.grouped_sorted_register_map
+                            : rv.grouped_representative_register_map;
   const auto* const found = std::ranges::find(mapping, identity, &AggregateLeafRegister::leaf);
   return found != mapping.end() ? std::optional{found->reg} : std::nullopt;
 }

@@ -233,7 +233,7 @@ BindExpected<BoundQueryId> StatementBinder::BindTempSchemaSubquery(SourceSpan sp
       }
       results.push_back(BoundResultColumn{
           .expression = *null_expr,
-          .name = std::string{kColNames[i]},
+          .name = kColNames[i],
           .affinity = kColAffinities[i],
       });
     }
@@ -249,7 +249,7 @@ BindExpected<BoundQueryId> StatementBinder::BindTempSchemaSubquery(SourceSpan sp
     for (std::size_t i = 0; i < 5U; ++i) {
       results.push_back(BoundResultColumn{
           .expression = rows.front()[i],
-          .name = std::string{kColNames[i]},
+          .name = kColNames[i],
           .affinity = kColAffinities[i],
       });
     }

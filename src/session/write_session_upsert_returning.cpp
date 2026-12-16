@@ -652,15 +652,19 @@ Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
     if (auto ok = ValidateBoundSelectHasNoAggOrWindow(bound_select, "RETURNING"); !ok.has_value()) {
       return std::unexpected(std::move(ok.error()));
     }
+    const auto to_opt_string =
+        [](std::optional<std::string_view> sv) -> std::optional<std::string> {
+      return sv.has_value() ? std::optional<std::string>{std::string{*sv}} : std::nullopt;
+    };
     returning_cols.reserve(bound_select.result_columns().size());
     for (const BoundResultColumn& col : bound_select.result_columns()) {
       returning_cols.push_back(ResultColumnMetadata{
-          .name = col.name,
-          .declared_type = col.declared_type,
+          .name = std::string{col.name},
+          .declared_type = to_opt_string(col.declared_type),
           .affinity = col.affinity,
-          .database_name = col.database_name,
-          .table_name = col.table_name,
-          .origin_name = col.origin_name,
+          .database_name = to_opt_string(col.database_name),
+          .table_name = to_opt_string(col.table_name),
+          .origin_name = to_opt_string(col.origin_name),
       });
     }
   }

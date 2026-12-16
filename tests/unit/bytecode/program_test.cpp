@@ -13,6 +13,7 @@
 #include <variant>
 #include <vector>
 
+#include "modern_sqlite/bytecode/program_pool.hpp"
 #include "tests/support/invocation_once_program.hpp"
 
 namespace modern_sqlite {
@@ -7006,6 +7007,189 @@ TEST(BytecodeProgramTest, SinglePassFastVerifierMatchesCanonicalAcrossBackEdgeRe
     EXPECT_FALSE(BytecodeProgram::Create(tight_can, tight).has_value());
     ProgramInput tight_fast = make_rewind_shrink();
     EXPECT_FALSE(BytecodeProgram::Create(std::move(tight_fast), tight).has_value());
+  }
+}
+
+TEST(BytecodeProgramTest, ExecutionSummaryAndRecycledInPlaceBuilderHandleOverflowLabelsAndReuse) {
+  RecycledProgramStorage pool;
+
+  // 1. Build a single-row RowId seek program with a Compare instruction and a 12-byte text const.
+  std::optional<ProgramBuilder> builder;
+  ASSERT_TRUE(pool.EmplaceBuilder(builder, {}, Resources(3)).has_value());
+  const auto c_key = builder->AddConstant(SqlValue::Integer(42));
+  const auto c_txt = builder->AddConstant(SqlValue::Text("twelve_bytes"));
+  const auto sym_bin = builder->AddSymbol("BINARY");
+  const auto cur = builder->AddCursor(RowIdCursorDescriptor());
+  ASSERT_TRUE(c_key && c_txt && sym_bin && cur);
+  const auto missing = builder->CreateLabel();
+  const auto done = builder->CreateLabel();
+  ASSERT_TRUE(missing.has_value() && done.has_value());
+  ASSERT_TRUE(builder->Append(OpenReadCursorInstruction{.cursor = *cur}).has_value());
+  ASSERT_TRUE(
+      builder->Append(LoadConstantInstruction{.constant = *c_key, .output = Reg(0)}).has_value());
+  ASSERT_TRUE(
+      builder->Append(LoadConstantInstruction{.constant = *c_txt, .output = Reg(1)}).has_value());
+  ASSERT_TRUE(builder->EmitSeekRowId(*cur, Reg(0), *missing, RowIdSeekMode::Equal).has_value());
+  ASSERT_TRUE(builder
+                  ->Append(CompareInstruction{
+                      .comparison = SqlComparison::Equal,
+                      .affinity = TypeAffinity::None,
+                      .collation = *sym_bin,
+                      .left = Reg(0),
+                      .right = Reg(1),
+                      .output = Reg(2),
+                  })
+                  .has_value());
+  ASSERT_TRUE(builder->Append(CloseCursorInstruction{.cursor = *cur}).has_value());
+  ASSERT_TRUE(builder->EmitJump(*done).has_value());
+  ASSERT_TRUE(builder->BindLabel(*missing).has_value());
+  ASSERT_TRUE(builder->Append(CloseCursorInstruction{.cursor = *cur}).has_value());
+  ASSERT_TRUE(builder->BindLabel(*done).has_value());
+  ASSERT_TRUE(builder->Append(HaltInstruction{}).has_value());
+  auto p1 = pool.BuildShared(std::move(*builder), {});
+  ASSERT_TRUE(p1.has_value());
+  const ProgramExecutionSummary& s1 = (*p1)->execution_summary();
+  EXPECT_TRUE(s1.instruction_summary_valid);
+  EXPECT_TRUE(s1.has_max_constant_bytes);
+  EXPECT_EQ(12U, s1.max_constant_bytes);
+  EXPECT_EQ(1ULL, s1.peek_single_row_cursor_mask);
+  EXPECT_EQ(1ULL << sym_bin->value(), s1.compare_collation_mask);
+  EXPECT_FALSE(s1.has_scalar_calls);
+  EXPECT_FALSE(s1.compare_collation_overflow);
+
+  // Recycle p1 and verify in-place reuse returns the exact same BytecodeProgram allocation.
+  const BytecodeProgram* const p1_addr = p1->get();
+  pool.TryRecycle(*p1);
+  EXPECT_EQ(nullptr, *p1);
+  EXPECT_FALSE(pool.empty());
+
+  // 2. Build a second program in-place with > 32 labels (spilling to ColdState) + Rewind
+  //    (disqualifying peek_single_row_cursor_mask) + CallScalar (setting has_scalar_calls).
+  builder.reset();
+  ASSERT_TRUE(pool.EmplaceBuilder(builder, {}, Resources(2)).has_value());
+  const auto cur2 = builder->AddCursor(RowIdCursorDescriptor());
+  const auto sym_fn = builder->AddSymbol("abs");
+  const auto sym_col = builder->AddSymbol("BINARY");
+  const auto c_val = builder->AddConstant(SqlValue::Integer(-5));
+  ASSERT_TRUE(cur2 && sym_fn && sym_col && c_val);
+  std::vector<Label> labels;
+  labels.reserve(41U);
+  for (int i = 0; i < 41; ++i) {
+    auto lbl = builder->CreateLabel();
+    ASSERT_TRUE(lbl.has_value());
+    labels.push_back(*lbl);
+  }
+  const Label empty_lbl = labels[39];
+  const Label done_lbl = labels[40];
+  ASSERT_TRUE(builder->Append(OpenReadCursorInstruction{.cursor = *cur2}).has_value());
+  ASSERT_TRUE(builder->EmitRewind(*cur2, empty_lbl).has_value());
+  for (std::size_t i = 0; i < 39U; ++i) {
+    ASSERT_TRUE(builder->EmitJump(labels[i]).has_value());
+    ASSERT_TRUE(builder->BindLabel(labels[i]).has_value());
+  }
+  ASSERT_TRUE(
+      builder->Append(LoadConstantInstruction{.constant = *c_val, .output = Reg(0)}).has_value());
+  ASSERT_TRUE(builder
+                  ->Append(CallScalarInstruction{
+                      .function = *sym_fn,
+                      .collation = *sym_col,
+                      .first_argument = Reg(0),
+                      .argument_count = 1U,
+                      .output = Reg(1),
+                  })
+                  .has_value());
+  ASSERT_TRUE(builder->Append(CloseCursorInstruction{.cursor = *cur2}).has_value());
+  ASSERT_TRUE(builder->EmitJump(done_lbl).has_value());
+  ASSERT_TRUE(builder->BindLabel(empty_lbl).has_value());
+  ASSERT_TRUE(builder->Append(CloseCursorInstruction{.cursor = *cur2}).has_value());
+  ASSERT_TRUE(builder->BindLabel(done_lbl).has_value());
+  ASSERT_TRUE(builder->Append(HaltInstruction{}).has_value());
+  auto p2 = pool.BuildShared(std::move(*builder), {});
+  ASSERT_TRUE(p2.has_value());
+  EXPECT_EQ(p1_addr, p2->get());
+  const ProgramExecutionSummary& s2 = (*p2)->execution_summary();
+  EXPECT_TRUE(s2.instruction_summary_valid);
+  EXPECT_EQ(0ULL, s2.peek_single_row_cursor_mask);
+  EXPECT_TRUE(s2.has_scalar_calls);
+  EXPECT_EQ(0U, s2.max_constant_bytes);
+
+  // 3. Abandoning a borrowed builder without calling BuildShared must leave pool safely reusable.
+  pool.TryRecycle(*p2);
+  builder.reset();
+  ASSERT_TRUE(pool.EmplaceBuilder(builder, {}, Resources(1)).has_value());
+  ASSERT_TRUE(builder->Append(HaltInstruction{}).has_value());
+  builder.reset();
+  ASSERT_TRUE(pool.EmplaceBuilder(builder, {}, Resources(1)).has_value());
+  ASSERT_TRUE(builder->Append(HaltInstruction{}).has_value());
+  auto p3 = pool.BuildShared(std::move(*builder), {});
+  ASSERT_TRUE(p3.has_value());
+
+  // 4. Invalid resource limits in EmplaceBuilder must retain the recycled slot.
+  pool.TryRecycle(*p3);
+  EXPECT_FALSE(pool.empty());
+  ProgramLimits tiny_limits{};
+  tiny_limits.maximum_registers = 0U;
+  std::optional<ProgramBuilder> rejected_builder;
+  const auto rejected_emplace =
+      pool.EmplaceBuilder(rejected_builder, {}, Resources(2), tiny_limits);
+  ASSERT_FALSE(rejected_emplace.has_value());
+  EXPECT_EQ(ProgramErrorCode::RegisterLimitExceeded, rejected_emplace.error().code);
+  EXPECT_FALSE(pool.empty());
+
+  // 5. Post-Build / post-BuildShared / post-RecycledProgramStorage::BuildShared builders must
+  //    cleanly reject EmitJump (AppendPatched), EmitOnce, Append, and repeated Build calls.
+  {
+    auto b = ProgramBuilder::Create({}, Resources(1));
+    ASSERT_TRUE(b.has_value());
+    const auto lbl = b->CreateLabel();
+    const auto once = b->AddOnceSite();
+    ASSERT_TRUE(lbl.has_value() && once.has_value());
+    ASSERT_TRUE(b->BindLabel(*lbl).has_value());
+    ASSERT_TRUE(b->Append(HaltInstruction{}).has_value());
+    const auto built = std::move(*b).Build({});
+    ASSERT_TRUE(built.has_value());
+    const auto jmp_after = b->EmitJump(*lbl);
+    ASSERT_FALSE(jmp_after.has_value());
+    EXPECT_EQ(ProgramErrorCode::InvalidBuilder, jmp_after.error().code);
+    const auto once_after = b->EmitOnce(*once, *lbl);
+    ASSERT_FALSE(once_after.has_value());
+    EXPECT_EQ(ProgramErrorCode::InvalidBuilder, once_after.error().code);
+    const auto append_after = b->Append(HaltInstruction{});
+    ASSERT_FALSE(append_after.has_value());
+    EXPECT_EQ(ProgramErrorCode::InvalidBuilder, append_after.error().code);
+    const auto rebuild = std::move(*b).Build({});
+    ASSERT_FALSE(rebuild.has_value());
+    EXPECT_EQ(ProgramErrorCode::InvalidBuilder, rebuild.error().code);
+  }
+  {
+    std::optional<ProgramBuilder> b;
+    ASSERT_TRUE(pool.EmplaceBuilder(b, {}, Resources(1)).has_value());
+    const auto lbl = b->CreateLabel();
+    ASSERT_TRUE(lbl.has_value());
+    ASSERT_TRUE(b->BindLabel(*lbl).has_value());
+    ASSERT_TRUE(b->Append(HaltInstruction{}).has_value());
+    auto built = pool.BuildShared(std::move(*b), {});
+    ASSERT_TRUE(built.has_value());
+    const auto jmp_after = b->EmitJump(*lbl);
+    ASSERT_FALSE(jmp_after.has_value());
+    EXPECT_EQ(ProgramErrorCode::InvalidBuilder, jmp_after.error().code);
+    const auto rebuild = pool.BuildShared(std::move(*b), {});
+    ASSERT_FALSE(rebuild.has_value());
+    EXPECT_EQ(ProgramErrorCode::InvalidBuilder, rebuild.error().code);
+  }
+  {
+    // Non-borrowed fallback path in RecycledProgramStorage::BuildShared must also invalidate.
+    auto b = ProgramBuilder::Create({}, Resources(1));
+    ASSERT_TRUE(b.has_value());
+    const auto lbl = b->CreateLabel();
+    ASSERT_TRUE(lbl.has_value());
+    ASSERT_TRUE(b->BindLabel(*lbl).has_value());
+    ASSERT_TRUE(b->Append(HaltInstruction{}).has_value());
+    auto built = pool.BuildShared(std::move(*b), {});
+    ASSERT_TRUE(built.has_value());
+    const auto jmp_after = b->EmitJump(*lbl);
+    ASSERT_FALSE(jmp_after.has_value());
+    EXPECT_EQ(ProgramErrorCode::InvalidBuilder, jmp_after.error().code);
   }
 }
 

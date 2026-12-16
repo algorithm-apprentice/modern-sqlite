@@ -747,13 +747,15 @@ enum class BoundExpressionKind : std::uint8_t {
 
 struct BoundResultColumn {
   BoundExpressionId expression;
-  std::string name{};
-  std::optional<std::string> declared_type{};
+  std::string_view name{};
+  std::optional<std::string_view> declared_type{};
   TypeAffinity affinity = TypeAffinity::None;
-  std::optional<std::string> database_name{};
-  std::optional<std::string> table_name{};
-  std::optional<std::string> origin_name{};
+  std::optional<std::string_view> database_name{};
+  std::optional<std::string_view> table_name{};
+  std::optional<std::string_view> origin_name{};
 };
+static_assert(std::is_trivially_copyable_v<BoundResultColumn>);
+static_assert(std::is_trivially_destructible_v<BoundResultColumn>);
 
 enum class BoundValuesGenerationPhase : std::uint8_t {
   FirstRow,
@@ -1160,6 +1162,7 @@ class BoundSelect final {
   [[nodiscard]] std::span<const CompoundOperator> compound_operators() const noexcept;
   [[nodiscard]] std::span<const BoundCollationId> compound_collations() const noexcept;
   [[nodiscard]] std::span<const BoundResultColumn> result_columns() const noexcept;
+  [[nodiscard]] std::size_t max_scalar_arg_count() const noexcept;
   [[nodiscard]] std::optional<BoundExpressionId> where_expression() const noexcept;
   [[nodiscard]] std::span<const BoundOrderingTerm> order_by() const noexcept;
   [[nodiscard]] const BoundLimit* limit() const noexcept;

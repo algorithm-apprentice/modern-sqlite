@@ -464,7 +464,7 @@ class StatementBinder final {
 
   [[nodiscard]] BoundExpressionId ScalarResultExpression(BoundQueryId id) const;
 
-  [[nodiscard]] std::optional<std::string> ExpressionDeclaredType(BoundExpressionId id) const;
+  [[nodiscard]] std::optional<std::string_view> ExpressionDeclaredType(BoundExpressionId id) const;
 
   void BeginQueryCore();
 
@@ -700,6 +700,10 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<BoundSourceId> AllocateSourceId(SourceSpan span);
 
   [[nodiscard]] std::string_view InternSourceString(std::string_view value);
+
+  [[nodiscard]] std::string_view InternSyntaxSlice(std::string_view value) {
+    return detached_syntax_tree_ ? InternSourceString(value) : value;
+  }
 
   [[nodiscard]] BindExpected<void> PropagateChildCaptures(BoundQueryId child_id, SourceSpan span);
 
@@ -974,7 +978,7 @@ class StatementBinder final {
 
   void PopulateImplicitResultMetadata(
       BoundExpressionId expression, SourceSpan span, BoundResultColumn& result,
-      std::optional<std::string_view> synthetic_name = std::nullopt) const;
+      std::optional<std::string_view> synthetic_name = std::nullopt);
 
   [[nodiscard]] bool WildcardUsesJoinedScope(std::span<const TableSource> from, std::size_t owner,
                                              std::string_view name) const noexcept;
@@ -1100,7 +1104,7 @@ class StatementBinder final {
                                                   std::span<const TableSource> from);
 
   [[nodiscard]] bool WildcardQualifierMatches(std::string_view name,
-                                              const std::optional<std::string>& alias,
+                                              std::optional<std::string_view> alias,
                                               bool schema_table, bool subquery,
                                               std::string_view schema_name,
                                               const DecodedNameParts& parts) const noexcept;
@@ -1594,6 +1598,11 @@ class StatementBinder final {
         .contains_aggregate = properties.contains_aggregate,
         .references_aggregate = properties.references_aggregate,
     };
+    if constexpr (std::is_same_v<Payload, BoundScalarCallExpression> ||
+                  std::is_same_v<Payload, BoundCoalesceExpression> ||
+                  std::is_same_v<Payload, BoundConditionalExpression>) {
+      impl_->max_scalar_arg_count = std::max(impl_->max_scalar_arg_count, payload.arguments.size());
+    }
     const BoundExpressionId id{static_cast<std::uint32_t>(impl_->expressions.size())};
     impl_->expressions.push_back(BoundExpression{
         .span = span,

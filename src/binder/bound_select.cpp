@@ -635,6 +635,10 @@ std::span<const BoundResultColumn> BoundSelect::result_columns() const noexcept 
                           : std::span<const BoundResultColumn>{};
 }
 
+std::size_t BoundSelect::max_scalar_arg_count() const noexcept {
+  return impl_ != nullptr ? impl_->max_scalar_arg_count : 0U;
+}
+
 std::optional<BoundExpressionId> BoundSelect::where_expression() const noexcept {
   if (impl_ == nullptr || impl_->root_query.core_count == 0U) {
     return std::nullopt;

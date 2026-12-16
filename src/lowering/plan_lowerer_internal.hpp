@@ -574,8 +574,26 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     TopN,
   };
 
+  struct ReadRepresentativeVectors {
+    std::vector<RegisterId> grouped_retained_leaf_registers;
+    compiler_detail::SmallVector<RegisterId, 4U> grouped_representative_registers;
+    AggregateLeafRegisterList grouped_sorted_register_map;
+    AggregateLeafRegisterList grouped_representative_register_map;
+    std::vector<RegisterId> streaming_global_representative_registers;
+    std::vector<RegisterId> streaming_grouped_representative_registers;
+    std::vector<RegisterId> streaming_grouped_retained_registers;
+    std::vector<RegisterId> global_representative_registers;
+    AggregateLeafRegisterList global_representative_register_map;
+  };
+
   struct ReadRegisterLayout {
     ReadRegisterLayout() noexcept = default;
+    [[nodiscard]] ReadRepresentativeVectors& EnsureRepVecs() noexcept {
+      if (!rep_vecs.has_value()) {
+        rep_vecs.emplace();
+      }
+      return *rep_vecs;
+    }
     RegisterId result_block_first{0};
     std::optional<SelectOutputContext> row_destination;
     std::optional<RegisterId> limit_input;
@@ -612,20 +630,12 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<RegisterId> grouped_sorter_record_first;
     std::optional<RegisterId> grouped_representative_effect_register;
     std::optional<RegisterId> grouped_representative_replace_register;
-    std::vector<RegisterId> grouped_retained_leaf_registers;
-    compiler_detail::SmallVector<RegisterId, 4U> grouped_representative_registers;
-    AggregateLeafRegisterList grouped_sorted_register_map;
-    AggregateLeafRegisterList grouped_representative_register_map;
     std::optional<RegisterId> global_has_representative_row_register;
     std::optional<RegisterId> global_representative_effect_register;
     std::optional<RegisterId> global_representative_replace_register;
     std::optional<RegisterId> global_representative_comparison_register;
     std::optional<RegisterId> global_modifier_seen_row_register;
-    std::vector<RegisterId> streaming_global_representative_registers;
-    std::vector<RegisterId> streaming_grouped_representative_registers;
-    std::vector<RegisterId> streaming_grouped_retained_registers;
-    std::vector<RegisterId> global_representative_registers;
-    AggregateLeafRegisterList global_representative_register_map;
+    std::optional<ReadRepresentativeVectors> rep_vecs;
     std::optional<CursorId> cursor;
     std::optional<CursorId> index_cursor;
     std::optional<SorterId> sorter;
@@ -669,7 +679,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     // Whether this emitter has a Yield edge, not whether its table contains rows.
     bool emits_rows = true;
     bool required = true;
-    std::optional<ReadRegisterLayout> registers{};
+    std::unique_ptr<ReadRegisterLayout> registers{};
     std::optional<Label> entry{};
     ConstantFactoring factoring = ConstantFactoring::Enabled;
   };
@@ -920,6 +930,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       JoinedSourcePlan& source, const PhysicalAutomaticIndexNode& automatic);
 
   [[nodiscard]] LoweringResult<void> AddCursorDescriptor();
+  [[nodiscard]] LoweringResult<void> AddCursorDescriptorSlow();
 
   [[nodiscard]] LoweringResult<void> PublishSourceCursor(BoundSourceId source, CursorId cursor,
                                                          std::optional<CursorFieldId> rowid_field,

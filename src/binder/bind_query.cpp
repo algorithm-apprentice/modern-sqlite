@@ -1163,8 +1163,9 @@ BindExpected<BoundExpressionId> StatementBinder::FinishBindSubquery(BoundQueryId
   } else if (query.destination == BoundQueryDestination::Membership &&
              !query.output_columns.empty()) {
     const BoundQueryCore& last = impl_->query_cores[query.core_begin + query.core_count - 1U];
-    if (const auto* select = std::get_if<BoundSelectCore>(&last); select != nullptr) {
-      const BoundResultColumn& column = select->result_columns.front();
+    if (std::holds_alternative<BoundSelectCore>(last)) {
+      const auto& select = std::get<BoundSelectCore>(last);
+      const BoundResultColumn& column = select.result_columns.front();
       const ExpressionProperties column_properties = Properties(column.expression);
       result_affinity = column.affinity;
       result_collation = column_properties.collation;
@@ -1247,13 +1248,14 @@ BindExpected<BoundExpressionId> StatementBinder::BindSubquery(const SubqueryExpr
 BoundExpressionId StatementBinder::ScalarResultExpression(BoundQueryId id) const {
   const BoundQuery& query = Query(id);
   const BoundQueryCore& last = impl_->query_cores[query.core_begin + query.core_count - 1U];
-  if (const auto* values = std::get_if<BoundValuesCore>(&last); values != nullptr) {
-    return values->rows.back().front();
+  if (std::holds_alternative<BoundValuesCore>(last)) {
+    return std::get<BoundValuesCore>(last).rows.back().front();
   }
   return std::get<BoundSelectCore>(last).result_columns.front().expression;
 }
 
-std::optional<std::string> StatementBinder::ExpressionDeclaredType(BoundExpressionId id) const {
+std::optional<std::string_view> StatementBinder::ExpressionDeclaredType(
+    BoundExpressionId id) const {
   while (true) {
     const BoundExpression& expression = impl_->expressions[id.value()];
     if (const auto* alias = std::get_if<BoundAliasReferenceExpression>(&expression.payload);
@@ -1269,15 +1271,15 @@ std::optional<std::string> StatementBinder::ExpressionDeclaredType(BoundExpressi
     }
     if (const auto* column = std::get_if<BoundColumnExpression>(&expression.payload);
         column != nullptr) {
-      const auto type = impl_->source_columns[column->column.value()].declared_type;
-      return type.has_value() ? std::optional<std::string>{std::string{*type}} : std::nullopt;
+      return impl_->source_columns[column->column.value()].declared_type;
     }
     if (const auto* aff = std::get_if<BoundAffinityExpression>(&expression.payload);
         aff != nullptr) {
       if (catalog_ != nullptr && aff->catalog_table.value < catalog_->tables().size()) {
         const CatalogTable& table = catalog_->table(aff->catalog_table);
         if (aff->catalog_column.value < table.columns.size()) {
-          return table.columns[aff->catalog_column.value].declared_type;
+          const auto& dt = table.columns[aff->catalog_column.value].declared_type;
+          return dt.has_value() ? std::optional<std::string_view>{*dt} : std::nullopt;
         }
       }
       return std::nullopt;
@@ -1287,10 +1289,10 @@ std::optional<std::string> StatementBinder::ExpressionDeclaredType(BoundExpressi
       for (const BoundSourceColumn& column : impl_->source_columns) {
         if (column.source == rowid->source && column.rowid_alias &&
             column.declared_type.has_value()) {
-          return std::string{*column.declared_type};
+          return column.declared_type;
         }
       }
-      return std::string{"INTEGER"};
+      return std::string_view{"INTEGER"};
     }
     return std::nullopt;
   }
@@ -1707,13 +1709,21 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
     rows.push_back(std::move(row));
   }
 
+  static constexpr std::array<std::string_view, 16> kValuesColumnNames{
+      "column1", "column2",  "column3",  "column4",  "column5",  "column6",  "column7",  "column8",
+      "column9", "column10", "column11", "column12", "column13", "column14", "column15", "column16",
+  };
   std::vector<BoundResultColumn> results;
   results.reserve(column_count);
   for (std::size_t index = 0; index < column_count; ++index) {
     const BoundExpressionId expression = rows.front()[index];
+    const std::string_view col_name =
+        index < kValuesColumnNames.size()
+            ? kValuesColumnNames[index]
+            : InternSourceString("column" + std::to_string(index + 1U));
     results.push_back(BoundResultColumn{
         .expression = expression,
-        .name = "column" + std::to_string(index + 1U),
+        .name = col_name,
         .declared_type = ExpressionDeclaredType(expression),
         .affinity = Properties(expression).affinity,
     });

@@ -544,9 +544,10 @@ BindExpected<BoundExpressionId> StatementBinder::BindAliasReference(
   const ExpressionProperties properties = Properties(target);
   if (properties.contains_window &&
       (context.has_value() || definition_scope.scope.windows != WindowPermission::Allowed)) {
-    return std::unexpected(BinderError(
-        BindErrorCode::AggregateMisuse, span,
-        "misuse of aliased window function " + definition_scope.result_columns[result_index].name));
+    return std::unexpected(
+        BinderError(BindErrorCode::AggregateMisuse, span,
+                    "misuse of aliased window function " +
+                        std::string{definition_scope.result_columns[result_index].name}));
   }
   if (properties.references_aggregate) {
     bool definition_owns_aggregate = false;
@@ -937,7 +938,7 @@ BindExpected<void> StatementBinder::ResolveParenthesizedSourceName(
         }
       }
     }
-    if (const std::optional<std::string>& alias = source.alias;
+    if (const std::optional<std::string_view>& alias = source.alias;
         !any_inner_match && (!qualification->schema.has_value() || wildcard_subquery_alias) &&
         alias.has_value() && NamesEqual(*alias, qual_name)) {
       for (std::size_t col_idx = 0; col_idx < source.source_column_count; ++col_idx) {

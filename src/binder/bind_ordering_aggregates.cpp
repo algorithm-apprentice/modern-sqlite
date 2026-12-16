@@ -923,7 +923,8 @@ BindExpected<void> StatementBinder::MatchCompoundOrderByCore(const SelectStateme
               source_scope_.states.clear();
               source_scope_.states.push_back(SourceState{
                   .id = *source,
-                  .name = std::to_string(candidates.size()) + "-ROW VALUES CLAUSE",
+                  .name =
+                      InternSourceString(std::to_string(candidates.size()) + "-ROW VALUES CLAUSE"),
                   .alias = std::nullopt,
                   .table = std::nullopt,
                   .schema_table = false,

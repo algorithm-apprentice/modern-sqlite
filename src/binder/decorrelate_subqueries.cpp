@@ -115,6 +115,14 @@ struct SubqueryDecorrelator final {
       impl->expression_origins.reserve(std::max(next_size, grown));
     }
     const BoundExpressionId id{static_cast<std::uint32_t>(impl->expressions.size())};
+    if (const auto* call = std::get_if<BoundScalarCallExpression>(&payload); call != nullptr) {
+      impl->max_scalar_arg_count = std::max(impl->max_scalar_arg_count, call->arguments.size());
+    } else if (const auto* coal = std::get_if<BoundCoalesceExpression>(&payload); coal != nullptr) {
+      impl->max_scalar_arg_count = std::max(impl->max_scalar_arg_count, coal->arguments.size());
+    } else if (const auto* cond = std::get_if<BoundConditionalExpression>(&payload);
+               cond != nullptr) {
+      impl->max_scalar_arg_count = std::max(impl->max_scalar_arg_count, cond->arguments.size());
+    }
     impl->expressions.push_back(BoundExpression{
         .span = span,
         .properties = props,
@@ -1160,7 +1168,7 @@ struct SubqueryDecorrelator final {
       } else {
         val_col.expression = *remapped_res;
       }
-      build_core.result_columns.push_back(std::move(val_col));
+      build_core.result_columns.push_back(val_col);
 
       std::unordered_map<std::uint32_t, BoundExpressionId> empty_cache;
       auto eg_expr = CloneWithAggregateRemap(inner_copy.result_columns[0].expression,

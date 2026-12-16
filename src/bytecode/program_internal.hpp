@@ -143,10 +143,10 @@ template <typename T>
   const char* const p = text.data();
   for (std::size_t i = 0U; i < n; ++i) {
     const auto c = static_cast<unsigned char>(p[i]);
-    if (c == 0U) {
-      return false;
-    }
-    if (c >= 0x80U) [[unlikely]] {
+    if (static_cast<unsigned char>(c - 1U) >= 0x7FU) [[unlikely]] {
+      if (c == 0U) {
+        return false;
+      }
       return text.find('\0', i) == std::string_view::npos &&
              ValidateUtf8(Utf8View{text}).has_value();
     }
@@ -580,6 +580,7 @@ inline constexpr std::size_t kCoroutineIntervalFields = 2U;
 
 struct ProgramAnalysis {
   ProgramVerificationMetrics metrics;
+  ProgramExecutionSummary execution_summary{};
   std::vector<std::optional<CursorId>> relation_borrowers;
   std::vector<std::optional<std::uint32_t>> coroutine_ownership;
 };
@@ -709,8 +710,10 @@ static_assert(AllInstructionsClassified<Instruction>::value,
 struct OwnedBytesSummary {
   std::size_t logical = 0;
   std::size_t retained = 0;
+  std::size_t max_constant_bytes = 0;
   bool logical_ok = true;
   bool retained_ok = true;
+  bool has_max_constant_bytes = false;
 };
 
 [[nodiscard]] ProgramResult<std::size_t> ComputeOwnedBytes(const ProgramInput& input,
@@ -720,6 +723,9 @@ struct OwnedBytesSummary {
                                                          const ProgramLimits& limits) noexcept;
 void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept;
 void MoveProgramInputForReuse(ProgramInput& dst, ProgramInput& src) noexcept;
+void ResetProgramInputForPool(ProgramInput& input) noexcept;
+[[nodiscard]] ProgramResult<ProgramAnalysis> VerifyBuilderInput(ProgramInput& input,
+                                                                ProgramLimits limits);
 [[nodiscard]] ProgramInput CloneProgramInput(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckCounts(const ProgramInput& input,
                                               const ProgramLimits& limits);

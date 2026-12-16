@@ -183,6 +183,10 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Next), Instruction>,
           NextInstruction>);
   static_assert(
+      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Previous),
+                                                Instruction>,
+                     PreviousInstruction>);
+  static_assert(
       std::is_same_v<std::variant_alternative_t<
                          static_cast<std::size_t>(InstructionKind::ReadField), Instruction>,
                      ReadFieldInstruction>);
@@ -1063,6 +1067,72 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                 }
                 if (!fast_ops_.ops.empty()) {
                   program_counter_ = op.next_target.value();
+                  flush_counters();
+                  return TryRunFastOps(step_out);
+                }
+              }
+              continue;
+            }
+          }
+        }
+        break;
+      }
+      case InstructionKind::Previous: {
+        const auto& op = InstructionGet<PreviousInstruction>(instruction);
+        RuntimeCursor& rt = cursors_[op.cursor.value()];
+        if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
+          if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+            ByteView local{};
+            std::int64_t rid = 0;
+            if (tbl->TryPreviousLeafLocal(local, &rid)) {
+              if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+                rt.columns.Invalidate();
+              }
+              rt.row_bytes = local;
+              rt.column_cache_status = 0;
+              rt.fast_row_counter = fast_row_epoch_;
+              rt.fast_rowid = rid;
+              rt.has_fast_local_row = true;
+              rt.has_fast_rowid = true;
+              rt.fast_columns_ready = false;
+              pc = instructions + op.previous_target.value();
+              if (!fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U && !has_progress &&
+                  limits_.maximum_instructions_per_step ==
+                      std::numeric_limits<std::uint64_t>::max()) {
+                if (!TryBuildFastOpsSafe()) {
+                  flush_counters();
+                  return FailFast(Error::OutOfMemory());
+                }
+                if (!fast_ops_.ops.empty()) {
+                  program_counter_ = op.previous_target.value();
+                  flush_counters();
+                  return TryRunFastOps(step_out);
+                }
+              }
+              continue;
+            }
+          } else if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+            ByteView local{};
+            if (idx->TryPreviousLeafLocal(local)) {
+              if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+                rt.columns.Invalidate();
+              }
+              rt.row_bytes = local;
+              rt.column_cache_status = 0;
+              rt.fast_row_counter = fast_row_epoch_;
+              rt.has_fast_local_row = true;
+              rt.has_fast_rowid = false;
+              rt.fast_columns_ready = false;
+              pc = instructions + op.previous_target.value();
+              if (!fast_ops_attempted_ && ++fast_ops_loop_ticks_ >= 64U && !has_progress &&
+                  limits_.maximum_instructions_per_step ==
+                      std::numeric_limits<std::uint64_t>::max()) {
+                if (!TryBuildFastOpsSafe()) {
+                  flush_counters();
+                  return FailFast(Error::OutOfMemory());
+                }
+                if (!fast_ops_.ops.empty()) {
+                  program_counter_ = op.previous_target.value();
                   flush_counters();
                   return TryRunFastOps(step_out);
                 }
