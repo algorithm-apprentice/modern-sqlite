@@ -1463,7 +1463,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingLimitRegisters(bool offset) {
 
 PlanLowerer::ReadRegisterLayout& PlanLowerer::NativeRegisters(std::size_t producer) noexcept {
   auto& registers = native_producers_[producer].registers;
-  return registers.has_value() ? *registers : pooled_read_registers_;
+  return registers != nullptr ? *registers : pooled_read_registers_;
 }
 
 LoweringResult<std::size_t> PlanLowerer::NativeBoundaryCore(PhysicalNodeId node, bool last) const {
@@ -1535,8 +1535,8 @@ LoweringResult<void> PlanLowerer::PrepareNativeProducerScopes() {
       NativeProducer left_producer{.root = merge->left, .parent = index, .has_input_limit = share};
       NativeProducer right_producer{
           .root = merge->right, .parent = index, .has_input_limit = share};
-      left_producer.registers.emplace();
-      right_producer.registers.emplace();
+      left_producer.registers = std::make_unique<ReadRegisterLayout>();
+      right_producer.registers = std::make_unique<ReadRegisterLayout>();
       native_producers_.push_back(std::move(left_producer));
       native_producers_.push_back(std::move(right_producer));
       native_producers_[index].left = left;

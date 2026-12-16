@@ -679,7 +679,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     // Whether this emitter has a Yield edge, not whether its table contains rows.
     bool emits_rows = true;
     bool required = true;
-    std::optional<ReadRegisterLayout> registers{};
+    std::unique_ptr<ReadRegisterLayout> registers{};
     std::optional<Label> entry{};
     ConstantFactoring factoring = ConstantFactoring::Enabled;
   };

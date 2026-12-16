@@ -1163,8 +1163,9 @@ BindExpected<BoundExpressionId> StatementBinder::FinishBindSubquery(BoundQueryId
   } else if (query.destination == BoundQueryDestination::Membership &&
              !query.output_columns.empty()) {
     const BoundQueryCore& last = impl_->query_cores[query.core_begin + query.core_count - 1U];
-    if (const auto* select = std::get_if<BoundSelectCore>(&last); select != nullptr) {
-      const BoundResultColumn& column = select->result_columns.front();
+    if (std::holds_alternative<BoundSelectCore>(last)) {
+      const auto& select = std::get<BoundSelectCore>(last);
+      const BoundResultColumn& column = select.result_columns.front();
       const ExpressionProperties column_properties = Properties(column.expression);
       result_affinity = column.affinity;
       result_collation = column_properties.collation;
@@ -1247,8 +1248,8 @@ BindExpected<BoundExpressionId> StatementBinder::BindSubquery(const SubqueryExpr
 BoundExpressionId StatementBinder::ScalarResultExpression(BoundQueryId id) const {
   const BoundQuery& query = Query(id);
   const BoundQueryCore& last = impl_->query_cores[query.core_begin + query.core_count - 1U];
-  if (const auto* values = std::get_if<BoundValuesCore>(&last); values != nullptr) {
-    return values->rows.back().front();
+  if (std::holds_alternative<BoundValuesCore>(last)) {
+    return std::get<BoundValuesCore>(last).rows.back().front();
   }
   return std::get<BoundSelectCore>(last).result_columns.front().expression;
 }
