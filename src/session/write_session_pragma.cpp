@@ -64,7 +64,7 @@ using trigger_internal::SliceSpan;
 
 [[nodiscard]] std::string ViewColumnTypeText(const BoundResultColumn& col) {
   if (col.declared_type.has_value()) {
-    return *col.declared_type;
+    return std::string{*col.declared_type};
   }
   switch (col.affinity) {
     case TypeAffinity::Integer:
@@ -83,9 +83,9 @@ using trigger_internal::SliceSpan;
   return {};
 }
 
-[[nodiscard]] Result<std::vector<BoundResultColumn>> BindViewColumns(
-    const CatalogSnapshotPtr& catalog, const CatalogView& view,
-    const SessionRegistrationSnapshot* registrations) {
+[[nodiscard]] Result<BoundSelect> BindViewSelect(const CatalogSnapshotPtr& catalog,
+                                                 const CatalogView& view,
+                                                 const SessionRegistrationSnapshot* registrations) {
   const std::string sql = "SELECT * FROM " + trigger_internal::QualifiedViewSql(*catalog, view);
   auto parsed = ParseOne(Utf8View{sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
@@ -97,8 +97,7 @@ using trigger_internal::SliceSpan;
     return std::unexpected(
         PragmaError(bound.error().base_error_code(), std::string{bound.error().detail}));
   }
-  const auto cols = bound->result_columns();
-  return std::vector<BoundResultColumn>{cols.begin(), cols.end()};
+  return std::move(*bound);
 }
 
 // ============================================================================
@@ -114,16 +113,17 @@ using trigger_internal::SliceSpan;
   const auto emit_view_rows = [&](ViewId vid) -> Result<std::vector<std::vector<SqlValue>>> {
     std::vector<std::vector<SqlValue>> out;
     const CatalogView& view = catalog->view(vid);
-    auto bound_cols = BindViewColumns(catalog, view, registrations);
-    if (!bound_cols.has_value()) {
-      return std::unexpected(std::move(bound_cols.error()));
+    auto bound_view = BindViewSelect(catalog, view, registrations);
+    if (!bound_view.has_value()) {
+      return std::unexpected(std::move(bound_view.error()));
     }
-    for (std::size_t i = 0U; i < bound_cols->size(); ++i) {
+    const auto bound_cols = bound_view->result_columns();
+    for (std::size_t i = 0U; i < bound_cols.size(); ++i) {
       std::vector<SqlValue> row;
       row.reserve(xinfo ? 7U : 6U);
       row.push_back(SqlValue::Integer(static_cast<std::int64_t>(i)));
-      row.push_back(SqlValue::Text((*bound_cols)[i].name));
-      row.push_back(SqlValue::Text(ViewColumnTypeText((*bound_cols)[i])));
+      row.push_back(SqlValue::Text(Utf8View{bound_cols[i].name}));
+      row.push_back(SqlValue::Text(ViewColumnTypeText(bound_cols[i])));
       row.push_back(SqlValue::Integer(0));
       row.emplace_back();
       row.push_back(SqlValue::Integer(0));
@@ -327,8 +327,8 @@ using trigger_internal::SliceSpan;
         continue;
       }
       std::int64_t ncol = 0;
-      if (auto cols = BindViewColumns(catalog, view, registrations); cols.has_value()) {
-        ncol = static_cast<std::int64_t>(cols->size());
+      if (auto bv = BindViewSelect(catalog, view, registrations); bv.has_value()) {
+        ncol = static_cast<std::int64_t>(bv->result_columns().size());
       }
       std::vector<SqlValue> row;
       row.reserve(6U);
@@ -400,8 +400,8 @@ using trigger_internal::SliceSpan;
         continue;
       }
       std::int64_t ncol = 0;
-      if (auto cols = BindViewColumns(catalog, view, registrations); cols.has_value()) {
-        ncol = static_cast<std::int64_t>(cols->size());
+      if (auto bv = BindViewSelect(catalog, view, registrations); bv.has_value()) {
+        ncol = static_cast<std::int64_t>(bv->result_columns().size());
       }
       std::vector<SqlValue> row;
       row.reserve(6U);

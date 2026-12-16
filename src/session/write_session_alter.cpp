@@ -254,7 +254,7 @@ using trigger_internal::SliceSpan;
       }
       std::vector<std::string> cols;
       for (const BoundResultColumn& rc : std::get<BoundSelect>(*bv).result_columns()) {
-        cols.push_back(rc.name);
+        cols.emplace_back(rc.name);
       }
       return std::pair{reloaded->view(*vid).name, std::move(cols)};
     }
@@ -569,7 +569,7 @@ using trigger_internal::SliceSpan;
       const auto& sel = std::get<BoundSelect>(*bound_view);
       dummy_row.has_rowid = false;
       for (const BoundResultColumn& col : sel.result_columns()) {
-        dummy_row.column_names.push_back(col.name);
+        dummy_row.column_names.emplace_back(col.name);
         dummy_row.column_affinities.push_back(TypeAffinity::None);
         dummy_row.column_collations.emplace_back("BINARY");
         dummy_row.values.emplace_back();

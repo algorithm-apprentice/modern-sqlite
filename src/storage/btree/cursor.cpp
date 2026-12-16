@@ -951,6 +951,11 @@ bool TableBtreeCursor::TryNextLeafLocal(ByteView& local_payload_out,
   return impl_ != nullptr && impl_->core.TryNextLeafLocal(local_payload_out, rowid_out);
 }
 
+bool TableBtreeCursor::TryPreviousLeafLocal(ByteView& local_payload_out,
+                                            std::int64_t* rowid_out) noexcept {
+  return impl_ != nullptr && impl_->core.TryPreviousLeafLocal(local_payload_out, rowid_out);
+}
+
 bool TableBtreeCursor::TryBorrowLocalPayload(ByteView& local_payload_out,
                                              std::int64_t* rowid_out) const noexcept {
   return impl_ != nullptr && impl_->core.TryBorrowLocalPayload(local_payload_out, rowid_out);
@@ -1235,6 +1240,10 @@ Result<bool> IndexBtreeCursor::Next() {
 
 bool IndexBtreeCursor::TryNextLeafLocal(ByteView& local_payload_out) noexcept {
   return impl_ != nullptr && impl_->core.TryNextLeafLocal(local_payload_out, nullptr);
+}
+
+bool IndexBtreeCursor::TryPreviousLeafLocal(ByteView& local_payload_out) noexcept {
+  return impl_ != nullptr && impl_->core.TryPreviousLeafLocal(local_payload_out, nullptr);
 }
 
 bool IndexBtreeCursor::TryBorrowLocalPayload(ByteView& local_payload_out) const noexcept {

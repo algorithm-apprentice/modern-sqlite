@@ -1250,17 +1250,12 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
     });
     window_output_columns.push_back(BoundResultColumn{
         .expression = slot.expression,
-        .name = std::string{col_name},
-        .declared_type = declared_type.has_value()
-                             ? std::optional<std::string>{std::string{*declared_type}}
-                             : std::nullopt,
+        .name = col_name,
+        .declared_type = declared_type,
         .affinity = affinity,
-        .database_name = origin_db.has_value() ? std::optional<std::string>{std::string{*origin_db}}
-                                               : std::nullopt,
-        .table_name = origin_tbl.has_value() ? std::optional<std::string>{std::string{*origin_tbl}}
-                                             : std::nullopt,
-        .origin_name = origin_col.has_value() ? std::optional<std::string>{std::string{*origin_col}}
-                                              : std::nullopt,
+        .database_name = origin_db,
+        .table_name = origin_tbl,
+        .origin_name = origin_col,
     });
   }
   for (std::size_t w = 0; w < window_count; ++w) {

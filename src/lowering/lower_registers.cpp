@@ -130,14 +130,15 @@ LoweringResult<void> PlanLowerer::AllocateGlobalRepresentativeRegisters() {
   if (!representative.has_value()) {
     return std::unexpected(std::move(representative.error()));
   }
-  read_registers_->global_representative_registers.reserve(global_representative_leaves_.size());
+  auto& rv = read_registers_->EnsureRepVecs();
+  rv.global_representative_registers.reserve(global_representative_leaves_.size());
   for (std::size_t index = 0; index < global_representative_leaves_.size(); ++index) {
-    read_registers_->global_representative_registers.emplace_back(
-        representative->value() + static_cast<std::uint32_t>(index));
+    rv.global_representative_registers.emplace_back(representative->value() +
+                                                    static_cast<std::uint32_t>(index));
   }
   if (auto mapped = MapAggregateLeafRegisters(global_representative_leaves_,
-                                              read_registers_->global_representative_registers,
-                                              read_registers_->global_representative_register_map);
+                                              rv.global_representative_registers,
+                                              rv.global_representative_register_map);
       !mapped.has_value()) {
     return mapped;
   }
@@ -947,15 +948,15 @@ LoweringResult<void> PlanLowerer::AllocateGroupedRepresentativeRegisters() {
   if (!representative.has_value()) {
     return std::unexpected(std::move(representative.error()));
   }
-  read_registers_->grouped_representative_registers.reserve(
-      aggregate_program_->representative_leaves.size());
+  auto& rv = read_registers_->EnsureRepVecs();
+  rv.grouped_representative_registers.reserve(aggregate_program_->representative_leaves.size());
   for (std::size_t index = 0; index < aggregate_program_->representative_leaves.size(); ++index) {
-    read_registers_->grouped_representative_registers.emplace_back(
-        representative->value() + static_cast<std::uint32_t>(index));
+    rv.grouped_representative_registers.emplace_back(representative->value() +
+                                                     static_cast<std::uint32_t>(index));
   }
   if (auto mapped = MapAggregateLeafRegisters(aggregate_program_->representative_leaves,
-                                              read_registers_->grouped_representative_registers,
-                                              read_registers_->grouped_representative_register_map);
+                                              rv.grouped_representative_registers,
+                                              rv.grouped_representative_register_map);
       !mapped.has_value()) {
     return mapped;
   }
@@ -999,15 +1000,18 @@ LoweringResult<void> PlanLowerer::AllocateGroupedSortedRegisters() {
   if (!sorter_record.has_value()) {
     return std::unexpected(std::move(sorter_record.error()));
   }
-  read_registers_->grouped_retained_leaf_registers.reserve(grouped_retained_leaves_.size());
-  for (std::size_t index = 0; index < grouped_retained_leaves_.size(); ++index) {
-    read_registers_->grouped_retained_leaf_registers.emplace_back(
-        retained_registers->value() + static_cast<std::uint32_t>(index));
-  }
   read_registers_->grouped_sorter_record_first = *sorter_record;
-  return MapAggregateLeafRegisters(grouped_retained_leaves_,
-                                   read_registers_->grouped_retained_leaf_registers,
-                                   read_registers_->grouped_sorted_register_map);
+  if (grouped_retained_leaves_.empty()) {
+    return {};
+  }
+  auto& rv = read_registers_->EnsureRepVecs();
+  rv.grouped_retained_leaf_registers.reserve(grouped_retained_leaves_.size());
+  for (std::size_t index = 0; index < grouped_retained_leaves_.size(); ++index) {
+    rv.grouped_retained_leaf_registers.emplace_back(retained_registers->value() +
+                                                    static_cast<std::uint32_t>(index));
+  }
+  return MapAggregateLeafRegisters(grouped_retained_leaves_, rv.grouped_retained_leaf_registers,
+                                   rv.grouped_sorted_register_map);
 }
 
 void PlanLowerer::BuildGroupedKeyRegisterMap() {
@@ -1885,11 +1889,13 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
     }
   }
 
-  if (auto allocated =
-          AllocateRegisterPool(maximum_global_representatives,
-                               &read_registers_->streaming_global_representative_registers);
-      !allocated.has_value()) {
-    return allocated;
+  if (maximum_global_representatives != 0U) {
+    if (auto allocated = AllocateRegisterPool(
+            maximum_global_representatives,
+            &read_registers_->EnsureRepVecs().streaming_global_representative_registers);
+        !allocated.has_value()) {
+      return allocated;
+    }
   }
   if (has_global_representatives) {
     auto has_row = AllocateRegisters(1);
@@ -1938,11 +1944,13 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
     read_registers_->grouped_has_group_register = *has_group;
     read_registers_->grouped_comparison_register = *comparison;
   }
-  if (auto allocated =
-          AllocateRegisterPool(maximum_grouped_representatives,
-                               &read_registers_->streaming_grouped_representative_registers);
-      !allocated.has_value()) {
-    return allocated;
+  if (maximum_grouped_representatives != 0U) {
+    if (auto allocated = AllocateRegisterPool(
+            maximum_grouped_representatives,
+            &read_registers_->EnsureRepVecs().streaming_grouped_representative_registers);
+        !allocated.has_value()) {
+      return allocated;
+    }
   }
   if (has_grouped_controller) {
     auto effect = AllocateRegisters(1);
@@ -1956,10 +1964,13 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
     read_registers_->grouped_representative_effect_register = *effect;
     read_registers_->grouped_representative_replace_register = *replacement;
   }
-  if (auto allocated = AllocateRegisterPool(maximum_grouped_retained,
-                                            &read_registers_->streaming_grouped_retained_registers);
-      !allocated.has_value()) {
-    return allocated;
+  if (maximum_grouped_retained != 0U) {
+    if (auto allocated = AllocateRegisterPool(
+            maximum_grouped_retained,
+            &read_registers_->EnsureRepVecs().streaming_grouped_retained_registers);
+        !allocated.has_value()) {
+      return allocated;
+    }
   }
   if (maximum_grouped_sorter_fields != 0U) {
     auto record = AllocateRegisters(maximum_grouped_sorter_fields);

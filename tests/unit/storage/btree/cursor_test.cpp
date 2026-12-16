@@ -2587,5 +2587,112 @@ TEST(BtreeCursor, IndexInt64LeLocalFastMatchesStandardSeekOnThreeColumnIndexes) 
   }
 }
 
+TEST(BtreeCursor, TryPreviousLeafLocalMatchesPreviousAcrossMultiLeafBoundariesAndOverflow) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<BtreeDatabase> database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 256U);
+  Pager& pager = database->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+  PageNumber table_root{};
+  PageNumber index_root{};
+  const std::array<IndexColumnOrder, 2> columns{IndexColumnOrder{BinaryCollation()},
+                                                IndexColumnOrder{BinaryCollation()}};
+  const IndexComparisonInfo idx_info = TakeValue(IndexComparisonInfo::CopyOf(columns));
+  {
+    BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+    RequireStatus(session.InitializeDatabase());
+    TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+    table_root = table.root_page();
+    IndexBtreeWriter index = TakeValue(session.CreateIndexBtree(idx_info));
+    index_root = index.root_page();
+    for (std::int64_t i = 1; i <= 400; ++i) {
+      // Mix normal inline payloads with periodic overflow payloads (> 4KB) so both fast leaf
+      // stepping and overflow fallback are exercised on multi-leaf trees.
+      const std::string text =
+          (i % 97 == 0) ? std::string(5000U, 'x') : ("val_" + std::to_string(i));
+      const std::array row{SqlValue::Integer(i), SqlValue::Text(text)};
+      const ByteBuffer encoded = TakeValue(EncodeRecord(row));
+      RequireStatus(table.Insert(i, encoded.view()));
+
+      const std::array ikey{SqlValue::Integer(i), SqlValue::Integer(i * 3)};
+      const ByteBuffer encoded_key = TakeValue(EncodeRecord(ikey));
+      ASSERT_TRUE(TakeValue(index.InsertIfAbsentEncoded(encoded_key.view())));
+    }
+  }
+  RequireStatus(pager.Commit());
+  RequireStatus(pager.EndRead());
+
+  RequireStatus(pager.BeginRead());
+  {
+    TableBtreeCursor tfast = TakeValue(TableBtreeCursor::Open(*database, table_root));
+    TableBtreeCursor tref = TakeValue(TableBtreeCursor::Open(*database, table_root));
+    ASSERT_TRUE(TakeValue(tfast.Last()));
+    ASSERT_TRUE(TakeValue(tref.Last()));
+    std::size_t fast_hits = 0U;
+    std::size_t fallbacks = 0U;
+    std::size_t seen = 1U;
+    while (true) {
+      const bool ref_prev = TakeValue(tref.Previous());
+      ByteView local{};
+      std::int64_t rid = 0;
+      if (tfast.TryPreviousLeafLocal(local, &rid)) {
+        ASSERT_TRUE(ref_prev);
+        EXPECT_EQ(TakeValue(tref.rowid()), rid);
+        EXPECT_TRUE(std::ranges::equal(TakeValue(tref.CopyPayload()).view(), local));
+        ++fast_hits;
+      } else {
+        const bool fb_prev = TakeValue(tfast.Previous());
+        ASSERT_EQ(ref_prev, fb_prev);
+        if (!fb_prev) {
+          break;
+        }
+        EXPECT_EQ(TakeValue(tref.rowid()), TakeValue(tfast.rowid()));
+        EXPECT_TRUE(std::ranges::equal(TakeValue(tref.CopyPayload()).view(),
+                                       TakeValue(tfast.CopyPayload()).view()));
+        ++fallbacks;
+      }
+      ++seen;
+    }
+    EXPECT_EQ(400U, seen);
+    EXPECT_GT(fast_hits, 350U);
+    EXPECT_GT(fallbacks, 4U);  // Leaf boundaries + overflow rows must fall back cleanly.
+
+    IndexBtreeCursor ifast = TakeValue(modern_sqlite::test::OpenIndexCursor(
+        *database, index_root, columns,
+        modern_sqlite::IndexKeyShape{.key_field_count = 2U, .all_field_count = 2U}));
+    IndexBtreeCursor iref = TakeValue(modern_sqlite::test::OpenIndexCursor(
+        *database, index_root, columns,
+        modern_sqlite::IndexKeyShape{.key_field_count = 2U, .all_field_count = 2U}));
+    ASSERT_TRUE(TakeValue(ifast.Last()));
+    ASSERT_TRUE(TakeValue(iref.Last()));
+    std::size_t idx_fast_hits = 0U;
+    std::size_t idx_fallbacks = 0U;
+    std::size_t idx_seen = 1U;
+    while (true) {
+      const bool ref_prev = TakeValue(iref.Previous());
+      ByteView local{};
+      if (ifast.TryPreviousLeafLocal(local)) {
+        ASSERT_TRUE(ref_prev);
+        EXPECT_TRUE(std::ranges::equal(TakeValue(iref.CopyPayload()).view(), local));
+        ++idx_fast_hits;
+      } else {
+        const bool fb_prev = TakeValue(ifast.Previous());
+        ASSERT_EQ(ref_prev, fb_prev);
+        if (!fb_prev) {
+          break;
+        }
+        EXPECT_TRUE(std::ranges::equal(TakeValue(iref.CopyPayload()).view(),
+                                       TakeValue(ifast.CopyPayload()).view()));
+        ++idx_fallbacks;
+      }
+      ++idx_seen;
+    }
+    EXPECT_EQ(400U, idx_seen);
+    EXPECT_GT(idx_fast_hits, 350U);
+    EXPECT_GT(idx_fallbacks, 0U);
+  }
+  RequireStatus(pager.EndRead());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

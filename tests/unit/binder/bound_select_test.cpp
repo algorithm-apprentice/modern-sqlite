@@ -8715,5 +8715,39 @@ TEST(Binder, FastPathLeafAndBinaryBindingPreservesCurrentTimePatternAndRewriteSe
   EXPECT_TRUE(det.query(BoundQueryId{1U}).elided);
 }
 
+TEST(Binder, ResultColumnStringViewLifetimesAndMaxScalarArgCount) {
+  const auto catalog = TestCatalog();
+  static_assert(std::is_trivially_copyable_v<BoundResultColumn>);
+  static_assert(std::is_trivially_destructible_v<BoundResultColumn>);
+
+  // Unquoted alias, quoted alias with escaped quote, base column, and scalar expression.
+  BoundSelect aliased = BindOrThrow(
+      "SELECT t.id AS plain_id, t.Name AS \"quoted\"\"name\", t.Score, "
+      "coalesce(t.id, t.Score, 1, 2, 3), iif(t.id > 0, t.Name, 'x') "
+      "FROM Items AS t",
+      catalog);
+  // Move BoundSelect to prove BoundResultColumn string_views remain valid across moves.
+  const BoundSelect moved_aliased = std::move(aliased);
+  ASSERT_EQ(5U, moved_aliased.result_columns().size());
+  EXPECT_EQ("plain_id", moved_aliased.result_columns()[0].name);
+  EXPECT_EQ("INTEGER", moved_aliased.result_columns()[0].declared_type);
+  EXPECT_EQ("Items", moved_aliased.result_columns()[0].table_name);
+  EXPECT_EQ("id", moved_aliased.result_columns()[0].origin_name);
+  EXPECT_EQ("quoted\"name", moved_aliased.result_columns()[1].name);
+  EXPECT_EQ("TEXT", moved_aliased.result_columns()[1].declared_type);
+  EXPECT_EQ("Score", moved_aliased.result_columns()[2].name);
+  EXPECT_EQ(5U, moved_aliased.max_scalar_arg_count());
+
+  // 20-column VALUES spans both static column1..column16 and interned column17..column20 names.
+  const BoundSelect wide_values =
+      BindOrThrow("VALUES (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20)", catalog);
+  ASSERT_EQ(20U, wide_values.result_columns().size());
+  EXPECT_EQ("column1", wide_values.result_columns()[0].name);
+  EXPECT_EQ("column16", wide_values.result_columns()[15].name);
+  EXPECT_EQ("column17", wide_values.result_columns()[16].name);
+  EXPECT_EQ("column20", wide_values.result_columns()[19].name);
+  EXPECT_EQ(0U, wide_values.max_scalar_arg_count());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

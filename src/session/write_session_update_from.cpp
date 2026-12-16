@@ -1039,7 +1039,7 @@ Status ValidateViewDmlAtPrepare(const SyntaxTree& tree, const CatalogSnapshotPtr
   std::vector<std::string> view_cols;
   view_cols.reserve(bound_select.result_columns().size());
   for (const BoundResultColumn& col : bound_select.result_columns()) {
-    view_cols.push_back(col.name);
+    view_cols.emplace_back(col.name);
   }
   const auto has_view_col = [&](std::string_view name) {
     return std::ranges::any_of(view_cols,

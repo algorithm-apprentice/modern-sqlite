@@ -256,13 +256,16 @@ LoweringResult<void> PlanLowerer::InitializeGlobalRepresentatives() {
   if (!null_constant.has_value()) {
     return std::unexpected(std::move(null_constant.error()));
   }
-  for (const RegisterId representative : read_registers_->global_representative_registers) {
-    if (auto loaded = Append(LoadConstantInstruction{
-            .constant = *null_constant,
-            .output = representative,
-        });
-        !loaded.has_value()) {
-      return loaded;
+  if (read_registers_->rep_vecs.has_value()) {
+    for (const RegisterId representative :
+         read_registers_->rep_vecs->global_representative_registers) {
+      if (auto loaded = Append(LoadConstantInstruction{
+              .constant = *null_constant,
+              .output = representative,
+          });
+          !loaded.has_value()) {
+        return loaded;
+      }
     }
   }
   if (HasAggregateRepresentativeController()) {
@@ -307,10 +310,13 @@ LoweringResult<void> PlanLowerer::InitializeGlobalRepresentatives() {
 }
 
 LoweringResult<void> PlanLowerer::CaptureGlobalRepresentatives() {
+  if (global_representative_leaves_.empty()) {
+    return {};
+  }
+  const auto& rep_regs = AssumeValue(read_registers_->rep_vecs).global_representative_registers;
   for (std::size_t index = 0; index < global_representative_leaves_.size(); ++index) {
     if (auto emitted =
-            EmitAggregateExpression(global_representative_leaves_[index],
-                                    read_registers_->global_representative_registers[index],
+            EmitAggregateExpression(global_representative_leaves_[index], rep_regs[index],
                                     lowering_internal::AggregateExpressionSource::AccessRow);
         !emitted.has_value()) {
       return emitted;

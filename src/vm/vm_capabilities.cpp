@@ -1,3 +1,5 @@
+#include <bit>
+
 #include "vm_internal.hpp"
 
 namespace modern_sqlite {
@@ -1904,7 +1906,13 @@ Status Vm::Impl::Initialize() {
           VmError(ErrorCode::Misuse, "VM environment contains a null collation"));
     }
   }
-  if (limits_.maximum_value_bytes < 8U) [[unlikely]] {
+  const ProgramExecutionSummary& summary = program_->execution_summary();
+  if (summary.has_max_constant_bytes) [[likely]] {
+    if (summary.max_constant_bytes > limits_.maximum_value_bytes) [[unlikely]] {
+      return std::unexpected(
+          VmError(ErrorCode::TooLarge, "bytecode constant exceeds the VM value limit"));
+    }
+  } else if (limits_.maximum_value_bytes < 8U) [[unlikely]] {
     for (const SqlValue& constant : program_->constants()) {
       if (ValueByteSize(constant) > limits_.maximum_value_bytes) {
         return std::unexpected(
@@ -2143,6 +2151,28 @@ Status Vm::Impl::Initialize() {
         runtime_inv.order_collations.push_back(*coll);
       }
     }
+  }
+
+  if (summary.instruction_summary_valid && !summary.has_scalar_calls &&
+      !summary.compare_collation_overflow) [[likely]] {
+    std::uint64_t pm = summary.peek_single_row_cursor_mask;
+    while (pm != 0U) {
+      const auto idx = static_cast<std::size_t>(std::countr_zero(pm));
+      cursors_[idx].peek_single_row_eligible = true;
+      pm &= (pm - 1U);
+    }
+    std::uint64_t cm = summary.compare_collation_mask;
+    while (cm != 0U) {
+      const auto sym_idx = static_cast<std::uint32_t>(std::countr_zero(cm));
+      auto collation = ResolveCollationFast(SymbolId{sym_idx});
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+      cm &= (cm - 1U);
+    }
+    functions_ = nullptr;
+    available_collations_ = {};
+    return {};
   }
 
   const std::span<const Instruction> instructions = program_->instructions();

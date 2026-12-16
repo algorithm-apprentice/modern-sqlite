@@ -617,14 +617,20 @@ LoweringResult<std::vector<ResultColumnMetadata>> PlanLowerer::EmitReadToBuilder
       statement_.program_pool != nullptr ? statement_.program_pool->TakeResultColumnsBuffer()
                                          : std::vector<ResultColumnMetadata>{};
   result_columns.reserve(bound_select_->result_columns().size());
+  const auto to_opt_string = [](std::optional<std::string_view> sv) -> std::optional<std::string> {
+    if (sv.has_value()) {
+      return std::string{*sv};
+    }
+    return std::nullopt;
+  };
   for (const BoundResultColumn& column : bound_select_->result_columns()) {
     result_columns.push_back(ResultColumnMetadata{
-        .name = column.name,
-        .declared_type = column.declared_type,
+        .name = std::string{column.name},
+        .declared_type = to_opt_string(column.declared_type),
         .affinity = column.affinity,
-        .database_name = column.database_name,
-        .table_name = column.table_name,
-        .origin_name = column.origin_name,
+        .database_name = to_opt_string(column.database_name),
+        .table_name = to_opt_string(column.table_name),
+        .origin_name = to_opt_string(column.origin_name),
     });
   }
   return result_columns;

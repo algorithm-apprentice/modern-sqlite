@@ -111,366 +111,6 @@ using bytecode_detail::TryVerifyAndAnalyzeSingleScopeFast;
 
 }  // namespace
 
-std::string_view InstructionKindName(InstructionKind kind) noexcept {
-  switch (kind) {
-    case InstructionKind::Halt:
-      return "halt";
-    case InstructionKind::LoadConstant:
-      return "load_constant";
-    case InstructionKind::LoadParameter:
-      return "load_parameter";
-    case InstructionKind::Copy:
-      return "copy";
-    case InstructionKind::Unary:
-      return "unary";
-    case InstructionKind::Binary:
-      return "binary";
-    case InstructionKind::ApplyAffinity:
-      return "apply_affinity";
-    case InstructionKind::MustBeInteger:
-      return "must_be_integer";
-    case InstructionKind::RealAffinity:
-      return "real_affinity";
-    case InstructionKind::RealStorageAffinity:
-      return "real_storage_affinity";
-    case InstructionKind::Cast:
-      return "cast";
-    case InstructionKind::OpenRead:
-      return "open_read";
-    case InstructionKind::OpenMutation:
-      return "open_mutation";
-    case InstructionKind::OpenWrite:
-      return "open_write";
-    case InstructionKind::Close:
-      return "close";
-    case InstructionKind::CloseWrite:
-      return "close_write";
-    case InstructionKind::Rewind:
-      return "rewind";
-    case InstructionKind::Next:
-      return "next";
-    case InstructionKind::Last:
-      return "last";
-    case InstructionKind::Previous:
-      return "previous";
-    case InstructionKind::NullRow:
-      return "null_row";
-    case InstructionKind::CallSubroutine:
-      return "call_subroutine";
-    case InstructionKind::ReturnSubroutine:
-      return "return_subroutine";
-    case InstructionKind::ClearRowIdList:
-      return "clear_rowid_list";
-    case InstructionKind::AppendRowIdList:
-      return "append_rowid_list";
-    case InstructionKind::RewindRowIdList:
-      return "rewind_rowid_list";
-    case InstructionKind::NextRowIdList:
-      return "next_rowid_list";
-    case InstructionKind::SeekRowId:
-      return "seek_rowid";
-    case InstructionKind::SeekTableRowId:
-      return "seek_table_rowid";
-    case InstructionKind::SeekIndex:
-      return "seek_index";
-    case InstructionKind::CheckIndexRange:
-      return "check_index_range";
-    case InstructionKind::ReadField:
-      return "read_field";
-    case InstructionKind::ReadRowId:
-      return "read_rowid";
-    case InstructionKind::ResolveInsertRowId:
-      return "resolve_insert_rowid";
-    case InstructionKind::CheckInsertRowId:
-      return "check_insert_rowid";
-    case InstructionKind::CheckUpdateRowId:
-      return "check_update_rowid";
-    case InstructionKind::BuildTableRecord:
-      return "build_table_record";
-    case InstructionKind::CheckUniqueIndex:
-      return "check_unique_index";
-    case InstructionKind::InsertIndex:
-      return "insert_index";
-    case InstructionKind::InsertSorterIndex:
-      return "insert_sorter_index";
-    case InstructionKind::DeleteIndex:
-      return "delete_index";
-    case InstructionKind::InsertTable:
-      return "insert_table";
-    case InstructionKind::DeleteTable:
-      return "delete_table";
-    case InstructionKind::DeleteCurrentTable:
-      return "delete_current_table";
-    case InstructionKind::UpdateCurrentTable:
-      return "update_current_table";
-    case InstructionKind::UpdateTable:
-      return "update_table";
-    case InstructionKind::EnsureDatabaseInitialized:
-      return "ensure_database_initialized";
-    case InstructionKind::CreateTableRoot:
-      return "create_table_root";
-    case InstructionKind::CreateIndexRoot:
-      return "create_index_root";
-    case InstructionKind::ClearStat1:
-      return "clear_stat1";
-    case InstructionKind::ComputeIndexStat1:
-      return "compute_index_stat1";
-    case InstructionKind::ComputeTableStat1:
-      return "compute_table_stat1";
-    case InstructionKind::IncrementSchemaCookie:
-      return "increment_schema_cookie";
-    case InstructionKind::Compare:
-      return "compare";
-    case InstructionKind::CallScalar:
-      return "call_scalar";
-    case InstructionKind::CallColumnScalar:
-      return "call_column_scalar";
-    case InstructionKind::InitCoroutine:
-      return "init_coroutine";
-    case InstructionKind::ResumeCoroutine:
-      return "resume_coroutine";
-    case InstructionKind::YieldCoroutine:
-      return "yield_coroutine";
-    case InstructionKind::EndCoroutine:
-      return "end_coroutine";
-    case InstructionKind::CancelCoroutine:
-      return "cancel_coroutine";
-    case InstructionKind::EncodeRecord:
-      return "encode_record";
-    case InstructionKind::Move:
-      return "move";
-    case InstructionKind::InsertEncodedSorter:
-      return "insert_encoded_sorter";
-    case InstructionKind::InsertEncodedTopN:
-      return "insert_encoded_top_n";
-    case InstructionKind::Jump:
-      return "jump";
-    case InstructionKind::JumpIf:
-      return "jump_if";
-    case InstructionKind::ResultRow:
-      return "result_row";
-    case InstructionKind::OpenSorter:
-      return "open_sorter";
-    case InstructionKind::InsertSorter:
-      return "insert_sorter";
-    case InstructionKind::RewindSorter:
-      return "rewind_sorter";
-    case InstructionKind::ReadSorterField:
-      return "read_sorter_field";
-    case InstructionKind::NextSorter:
-      return "next_sorter";
-    case InstructionKind::ResetSorter:
-      return "reset_sorter";
-    case InstructionKind::CloseSorter:
-      return "close_sorter";
-    case InstructionKind::OpenTopN:
-      return "open_top_n";
-    case InstructionKind::CheckTopN:
-      return "check_top_n";
-    case InstructionKind::InsertTopN:
-      return "insert_top_n";
-    case InstructionKind::RewindTopN:
-      return "rewind_top_n";
-    case InstructionKind::ReadTopNField:
-      return "read_top_n_field";
-    case InstructionKind::NextTopN:
-      return "next_top_n";
-    case InstructionKind::ResetTopN:
-      return "reset_top_n";
-    case InstructionKind::CloseTopN:
-      return "close_top_n";
-    case InstructionKind::OpenRelation:
-      return "open_relation";
-    case InstructionKind::InsertRelation:
-      return "insert_relation";
-    case InstructionKind::ContainsRelation:
-      return "contains_relation";
-    case InstructionKind::DeleteRelation:
-      return "delete_relation";
-    case InstructionKind::RewindRelation:
-      return "rewind_relation";
-    case InstructionKind::ReadRelationField:
-      return "read_relation_field";
-    case InstructionKind::NextRelation:
-      return "next_relation";
-    case InstructionKind::PopRelation:
-      return "pop_relation";
-    case InstructionKind::ResetRelation:
-      return "reset_relation";
-    case InstructionKind::CloseRelation:
-      return "close_relation";
-    case InstructionKind::CompareRecords:
-      return "compare_records";
-    case InstructionKind::OpenAggregate:
-      return "open_aggregate";
-    case InstructionKind::StepAggregate:
-      return "step_aggregate";
-    case InstructionKind::FinalizeAggregate:
-      return "finalize_aggregate";
-    case InstructionKind::ResetAggregate:
-      return "reset_aggregate";
-    case InstructionKind::CloseAggregate:
-      return "close_aggregate";
-    case InstructionKind::EvaluateWindow:
-      return "evaluate_window";
-    case InstructionKind::CurrentTime:
-      return "current_time";
-    case InstructionKind::HaltConstraint:
-      return "halt_constraint";
-    case InstructionKind::CheckRowIdExists:
-      return "check_rowid_exists";
-    case InstructionKind::FindUniqueIndexConflict:
-      return "find_unique_index_conflict";
-    case InstructionKind::DeleteConflictingRow:
-      return "delete_conflicting_row";
-    case InstructionKind::LoadAutoIncrement:
-      return "load_autoincrement";
-    case InstructionKind::UpdateAutoIncrementMax:
-      return "update_autoincrement_max";
-    case InstructionKind::StoreAutoIncrement:
-      return "store_autoincrement";
-    case InstructionKind::Raise:
-      return "raise";
-    case InstructionKind::StrictTypeCheck:
-      return "strict_type_check";
-    case InstructionKind::FilterVirtualCursor:
-      return "filter_virtual_cursor";
-    case InstructionKind::OpenHashGroup:
-      return "open_hash_group";
-    case InstructionKind::StepHashGroup:
-      return "step_hash_group";
-    case InstructionKind::RewindHashGroup:
-      return "rewind_hash_group";
-    case InstructionKind::ReadHashGroupField:
-      return "read_hash_group_field";
-    case InstructionKind::NextHashGroup:
-      return "next_hash_group";
-    case InstructionKind::CloseHashGroup:
-      return "close_hash_group";
-    case InstructionKind::OpenHashJoin:
-      return "open_hash_join";
-    case InstructionKind::CheckHashJoin:
-      return "check_hash_join";
-    case InstructionKind::BuildHashJoin:
-      return "build_hash_join";
-    case InstructionKind::SealHashJoin:
-      return "seal_hash_join";
-    case InstructionKind::ProbeHashJoin:
-      return "probe_hash_join";
-    case InstructionKind::NextHashJoin:
-      return "next_hash_join";
-    case InstructionKind::ReadHashJoinField:
-      return "read_hash_join_field";
-    case InstructionKind::NullHashJoin:
-      return "null_hash_join";
-    case InstructionKind::CloseHashJoin:
-      return "close_hash_join";
-    case InstructionKind::CheckRelationLookup:
-      return "check_relation_lookup";
-    case InstructionKind::CheckRelationMembership:
-      return "check_relation_membership";
-    case InstructionKind::ProbeRelationMembership:
-      return "probe_relation_membership";
-    case InstructionKind::Once:
-      return "once";
-    case InstructionKind::SealRelation:
-      return "seal_relation";
-    case InstructionKind::SeekRelationPrefix:
-      return "seek_relation_prefix";
-    case InstructionKind::NextRelationPrefix:
-      return "next_relation_prefix";
-  }
-  return "unknown";
-}
-
-ErrorCode ProgramError::base_error_code() const noexcept {
-  switch (code) {
-    case ProgramErrorCode::InstructionLimitExceeded:
-    case ProgramErrorCode::RegisterLimitExceeded:
-    case ProgramErrorCode::CursorLimitExceeded:
-    case ProgramErrorCode::SorterLimitExceeded:
-    case ProgramErrorCode::TopNLimitExceeded:
-    case ProgramErrorCode::RelationLimitExceeded:
-    case ProgramErrorCode::RecordComparisonLimitExceeded:
-    case ProgramErrorCode::ParameterLimitExceeded:
-    case ProgramErrorCode::ConstantLimitExceeded:
-    case ProgramErrorCode::SymbolLimitExceeded:
-    case ProgramErrorCode::ResultColumnLimitExceeded:
-    case ProgramErrorCode::LabelLimitExceeded:
-    case ProgramErrorCode::OwnedBytesLimitExceeded:
-    case ProgramErrorCode::AnalysisLimitExceeded:
-    case ProgramErrorCode::AnalysisWorkLimitExceeded:
-    case ProgramErrorCode::AggregateLimitExceeded:
-    case ProgramErrorCode::HashGroupLimitExceeded:
-    case ProgramErrorCode::HashJoinLimitExceeded:
-      return ErrorCode::TooLarge;
-    case ProgramErrorCode::EmptyProgram:
-    case ProgramErrorCode::InvalidRootPage:
-    case ProgramErrorCode::InvalidCursorDescriptor:
-    case ProgramErrorCode::InvalidExecutionMetadata:
-    case ProgramErrorCode::InvalidRegister:
-    case ProgramErrorCode::InvalidRegisterRange:
-    case ProgramErrorCode::InvalidParameter:
-    case ProgramErrorCode::InvalidConstant:
-    case ProgramErrorCode::InvalidSymbol:
-    case ProgramErrorCode::InvalidCursor:
-    case ProgramErrorCode::InvalidSorter:
-    case ProgramErrorCode::InvalidTopN:
-    case ProgramErrorCode::InvalidRelation:
-    case ProgramErrorCode::InvalidRecordComparison:
-    case ProgramErrorCode::InvalidOrderingDescriptor:
-    case ProgramErrorCode::InvalidField:
-    case ProgramErrorCode::InvalidBranchTarget:
-    case ProgramErrorCode::InvalidEnumValue:
-    case ProgramErrorCode::InvalidText:
-    case ProgramErrorCode::ResultShapeMismatch:
-    case ProgramErrorCode::BranchRequiresLabel:
-    case ProgramErrorCode::InvalidBuilder:
-    case ProgramErrorCode::ForeignLabel:
-    case ProgramErrorCode::InvalidLabel:
-    case ProgramErrorCode::LabelAlreadyBound:
-    case ProgramErrorCode::UnboundLabel:
-    case ProgramErrorCode::LabelTargetOutOfRange:
-    case ProgramErrorCode::UninitializedRegister:
-    case ProgramErrorCode::CursorAlreadyOpen:
-    case ProgramErrorCode::CursorAlreadyClosed:
-    case ProgramErrorCode::CursorNotOpen:
-    case ProgramErrorCode::CursorNotPositioned:
-    case ProgramErrorCode::CursorStateConflict:
-    case ProgramErrorCode::CapabilityAlreadyOpen:
-    case ProgramErrorCode::CapabilityAlreadyClosed:
-    case ProgramErrorCode::CapabilityNotOpen:
-    case ProgramErrorCode::CapabilityNotWriting:
-    case ProgramErrorCode::CapabilityNotPositioned:
-    case ProgramErrorCode::CapabilityStateConflict:
-    case ProgramErrorCode::TopNCandidatePending:
-    case ProgramErrorCode::TopNCandidateRequired:
-    case ProgramErrorCode::RowIdOperationRequiresRowIdTable:
-    case ProgramErrorCode::IndexOperationRequiresIndex:
-    case ProgramErrorCode::FallthroughPastEnd:
-    case ProgramErrorCode::UnreachableInstruction:
-    case ProgramErrorCode::InvalidAggregate:
-    case ProgramErrorCode::InvalidAggregateDescriptor:
-    case ProgramErrorCode::InvalidSubroutine:
-    case ProgramErrorCode::InvalidSubroutineDescriptor:
-    case ProgramErrorCode::RecursiveSubroutine:
-    case ProgramErrorCode::InvalidSubroutineControl:
-    case ProgramErrorCode::InvalidCoroutine:
-    case ProgramErrorCode::InvalidCoroutineDescriptor:
-    case ProgramErrorCode::InvalidCoroutineControl:
-    case ProgramErrorCode::UninitializedCoroutine:
-    case ProgramErrorCode::CoroutineStateConflict:
-    case ProgramErrorCode::CoroutineRegisterConflict:
-    case ProgramErrorCode::InvalidOnceSite:
-    case ProgramErrorCode::InvalidHashGroup:
-    case ProgramErrorCode::InvalidHashGroupDescriptor:
-    case ProgramErrorCode::InvalidHashJoin:
-    case ProgramErrorCode::InvalidHashJoinDescriptor:
-      return ErrorCode::Misuse;
-  }
-  return ErrorCode::Internal;
-}
-
 namespace {
 
 [[nodiscard]] ProgramResult<ProgramAnalysis> VerifyProgramAnalysis(const ProgramInput& input,
@@ -588,9 +228,11 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   if (owned.retained_ok) {
     if (auto fast = TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained);
         fast.has_value()) {
+      fast->execution_summary.max_constant_bytes = owned.max_constant_bytes;
+      fast->execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
       NormalizeRequiresDatabaseSnapshot(input);
       return BytecodeProgram(std::move(input), fast->metrics, std::move(fast->relation_borrowers),
-                             std::move(fast->coroutine_ownership));
+                             std::move(fast->coroutine_ownership), fast->execution_summary);
     }
   }
   static constexpr std::size_t kInlineMergeTargetWords = 16U;
@@ -615,15 +257,16 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   if (!verified) {
     return std::unexpected(verified.error());
   }
+  verified->execution_summary.max_constant_bytes = owned.max_constant_bytes;
+  verified->execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
   return BytecodeProgram(std::move(input), verified->metrics,
                          std::move(verified->relation_borrowers),
-                         std::move(verified->coroutine_ownership));
+                         std::move(verified->coroutine_ownership), verified->execution_summary);
 }
 
-namespace {
+namespace bytecode_detail {
 
-[[nodiscard]] ProgramResult<ProgramAnalysis> VerifyBuilderInput(ProgramInput& input,
-                                                                ProgramLimits limits) {
+ProgramResult<ProgramAnalysis> VerifyBuilderInput(ProgramInput& input, ProgramLimits limits) {
   if (auto checked = CheckCounts(input, limits); !checked) {
     return std::unexpected(checked.error());
   }
@@ -684,6 +327,8 @@ namespace {
   if (owned.retained_ok) {
     if (auto fast = TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained);
         fast.has_value()) {
+      fast->execution_summary.max_constant_bytes = owned.max_constant_bytes;
+      fast->execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
       NormalizeRequiresDatabaseSnapshot(input);
       return std::move(*fast);
     }
@@ -706,33 +351,59 @@ namespace {
   }
 
   NormalizeRequiresDatabaseSnapshot(input);
-  return AnalyzeProgram(input, limits, owned.retained, merge_targets, has_rowid_list);
+  auto analyzed = AnalyzeProgram(input, limits, owned.retained, merge_targets, has_rowid_list);
+  if (analyzed.has_value()) {
+    analyzed->execution_summary.max_constant_bytes = owned.max_constant_bytes;
+    analyzed->execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
+  }
+  return analyzed;
 }
 
-}  // namespace
+}  // namespace bytecode_detail
 
 ProgramResult<BytecodeProgram> BytecodeProgram::CreateFromBuilder(
     ProgramInput&& input, ProgramLimits limits, bool reserved_instruction_capacity) {
   (void)reserved_instruction_capacity;
-  auto verified = VerifyBuilderInput(input, limits);
+  auto verified = bytecode_detail::VerifyBuilderInput(input, limits);
   if (!verified) {
     return std::unexpected(verified.error());
   }
   return BytecodeProgram(std::move(input), verified->metrics,
                          std::move(verified->relation_borrowers),
-                         std::move(verified->coroutine_ownership));
+                         std::move(verified->coroutine_ownership), verified->execution_summary);
 }
 
 ProgramResult<std::shared_ptr<BytecodeProgram>> BytecodeProgram::CreateSharedFromBuilder(
     ProgramInput&& input, ProgramLimits limits, bool reserved_instruction_capacity) {
   (void)reserved_instruction_capacity;
-  auto verified = VerifyBuilderInput(input, limits);
+  auto verified = bytecode_detail::VerifyBuilderInput(input, limits);
   if (!verified) {
     return std::unexpected(verified.error());
   }
-  return std::make_shared<BytecodeProgram>(ConstructTag{}, std::move(input), verified->metrics,
-                                           std::move(verified->relation_borrowers),
-                                           std::move(verified->coroutine_ownership));
+  return std::make_shared<BytecodeProgram>(
+      ConstructTag{}, std::move(input), verified->metrics, std::move(verified->relation_borrowers),
+      std::move(verified->coroutine_ownership), verified->execution_summary);
+}
+
+bool BytecodeProgram::uses_extra_databases() const noexcept {
+  for (const ReadCursorDescriptor& c : input_.cursors) {
+    if (c.database_index != 0U) {
+      return true;
+    }
+  }
+  for (const WriteCursorDescriptor& wc : input_.write_cursors) {
+    if (wc.database_index != 0U) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool BytecodeProgram::writes_main_database() const noexcept {
+  if (input_.transaction_access != ProgramTransactionAccess::Write) {
+    return false;
+  }
+  return writes_database(0U) || !uses_extra_databases();
 }
 
 bool BytecodeProgram::writes_database(std::uint16_t database_index) const noexcept {
@@ -911,12 +582,52 @@ std::optional<CoroutineId> BytecodeProgram::coroutine_owner(AggregateId id) cons
                             input_.hash_joins.size() + input_.relations.size() + id.value());
 }
 
+struct ProgramBuilder::ColdState final {
+  struct PendingSubroutine {
+    Label entry;
+    Label last;
+    SubroutineKind kind;
+  };
+  struct PendingCoroutine {
+    Label entry;
+    Label last;
+    RegisterId first_output;
+    std::uint32_t output_count;
+    CoroutineKind kind;
+  };
+  std::vector<LabelPatch> label_patches_{};
+  std::vector<std::size_t> label_addresses_{};
+  std::vector<PendingSubroutine> subroutine_regions_{};
+  std::vector<PendingCoroutine> coroutine_regions_{};
+};
+
+ProgramBuilder::ColdState& ProgramBuilder::EnsureColdState() {
+  if (cold_ == nullptr) {
+    cold_ = std::make_unique<ColdState>();
+  }
+  return *cold_;
+}
+
+ProgramBuilder::~ProgramBuilder() noexcept = default;
+
 ProgramBuilder::ProgramBuilder(std::uint64_t owner, SchemaVersionRequirement schema_version,
-                               ProgramResourceCounts resources, ProgramLimits limits) noexcept
-    : owner_(owner), limits_(limits) {
-  input_.schema_version = schema_version;
-  input_.register_count = resources.registers;
-  input_.parameter_count = resources.parameters;
+                               ProgramResourceCounts resources, ProgramLimits limits,
+                               std::shared_ptr<BytecodeProgram> borrowed_slot,
+                               std::unique_ptr<ProgramInput> owned_input) noexcept
+    : owner_(owner),
+      limits_(limits),
+      owned_input_(std::move(owned_input)),
+      borrowed_slot_(std::move(borrowed_slot)) {
+  if (borrowed_slot_ != nullptr) {
+    input_ = &borrowed_slot_->input_;
+  } else {
+    input_ = owned_input_.get();
+  }
+  if (input_ != nullptr) {
+    input_->schema_version = schema_version;
+    input_->register_count = resources.registers;
+    input_->parameter_count = resources.parameters;
+  }
 }
 
 ProgramBuilder::ProgramBuilder(ProgramBuilder&& other) noexcept
@@ -924,15 +635,19 @@ ProgramBuilder::ProgramBuilder(ProgramBuilder&& other) noexcept
       limits_(other.limits_),
       owned_bytes_(std::exchange(other.owned_bytes_, 0)),
       reserved_instruction_capacity_(std::exchange(other.reserved_instruction_capacity_, false)),
-      input_(std::move(other.input_)),
-      label_patches_(std::move(other.label_patches_)),
+      owned_input_(std::move(other.owned_input_)),
+      borrowed_slot_(std::move(other.borrowed_slot_)),
       label_patch_count_(std::exchange(other.label_patch_count_, 0U)),
       label_patches_on_heap_(std::exchange(other.label_patches_on_heap_, false)),
-      label_addresses_(std::move(other.label_addresses_)),
       label_address_count_(std::exchange(other.label_address_count_, 0U)),
       label_addresses_on_heap_(std::exchange(other.label_addresses_on_heap_, false)),
-      subroutine_regions_(std::move(other.subroutine_regions_)),
-      coroutine_regions_(std::move(other.coroutine_regions_)) {
+      cold_(std::move(other.cold_)) {
+  if (borrowed_slot_ != nullptr) {
+    input_ = &borrowed_slot_->input_;
+  } else {
+    input_ = owned_input_.get();
+  }
+  other.input_ = nullptr;
   if (!label_patches_on_heap_) {
     for (std::size_t i = 0; i < label_patch_count_; ++i) {
       inline_label_patches_[i] = other.inline_label_patches_[i];
@@ -951,8 +666,14 @@ ProgramBuilder& ProgramBuilder::operator=(ProgramBuilder&& other) noexcept {
     limits_ = other.limits_;
     owned_bytes_ = std::exchange(other.owned_bytes_, 0);
     reserved_instruction_capacity_ = std::exchange(other.reserved_instruction_capacity_, false);
-    input_ = std::move(other.input_);
-    label_patches_ = std::move(other.label_patches_);
+    owned_input_ = std::move(other.owned_input_);
+    borrowed_slot_ = std::move(other.borrowed_slot_);
+    if (borrowed_slot_ != nullptr) {
+      input_ = &borrowed_slot_->input_;
+    } else {
+      input_ = owned_input_.get();
+    }
+    other.input_ = nullptr;
     label_patch_count_ = std::exchange(other.label_patch_count_, 0U);
     label_patches_on_heap_ = std::exchange(other.label_patches_on_heap_, false);
     if (!label_patches_on_heap_) {
@@ -960,7 +681,6 @@ ProgramBuilder& ProgramBuilder::operator=(ProgramBuilder&& other) noexcept {
         inline_label_patches_[i] = other.inline_label_patches_[i];
       }
     }
-    label_addresses_ = std::move(other.label_addresses_);
     label_address_count_ = std::exchange(other.label_address_count_, 0U);
     label_addresses_on_heap_ = std::exchange(other.label_addresses_on_heap_, false);
     if (!label_addresses_on_heap_) {
@@ -968,8 +688,7 @@ ProgramBuilder& ProgramBuilder::operator=(ProgramBuilder&& other) noexcept {
         inline_label_addresses_[i] = other.inline_label_addresses_[i];
       }
     }
-    subroutine_regions_ = std::move(other.subroutine_regions_);
-    coroutine_regions_ = std::move(other.coroutine_regions_);
+    cold_ = std::move(other.cold_);
   }
   return *this;
 }
@@ -979,15 +698,17 @@ void ProgramBuilder::ReserveLabelAddresses(std::size_t count) {
     if (count <= kInlineLabelAddresses) {
       return;
     }
-    label_addresses_.reserve(count);
-    label_addresses_.insert(
-        label_addresses_.end(), inline_label_addresses_.begin(),
+    auto& addrs = EnsureColdState().label_addresses_;
+    addrs.reserve(count);
+    addrs.insert(
+        addrs.end(), inline_label_addresses_.begin(),
         inline_label_addresses_.begin() + static_cast<std::ptrdiff_t>(label_address_count_));
     label_addresses_on_heap_ = true;
     return;
   }
-  if (count > label_addresses_.capacity()) {
-    label_addresses_.reserve(count);
+  auto& addrs = EnsureColdState().label_addresses_;
+  if (count > addrs.capacity()) {
+    addrs.reserve(count);
   }
 }
 
@@ -999,10 +720,11 @@ void ProgramBuilder::PushLabelAddress(std::size_t address) {
   if (!label_addresses_on_heap_) {
     ReserveLabelAddresses(kInlineLabelAddresses * 2U);
   } else {
-    ReserveBuilderAppend(label_addresses_);
+    ReserveBuilderAppend(EnsureColdState().label_addresses_);
   }
-  label_addresses_.push_back(address);
-  label_address_count_ = label_addresses_.size();
+  auto& addrs = EnsureColdState().label_addresses_;
+  addrs.push_back(address);
+  label_address_count_ = addrs.size();
 }
 
 void ProgramBuilder::ReserveLabelPatches(std::size_t count) {
@@ -1010,15 +732,16 @@ void ProgramBuilder::ReserveLabelPatches(std::size_t count) {
     if (count <= kInlineLabelPatches) {
       return;
     }
-    label_patches_.reserve(count);
-    label_patches_.insert(
-        label_patches_.end(), inline_label_patches_.begin(),
-        inline_label_patches_.begin() + static_cast<std::ptrdiff_t>(label_patch_count_));
+    auto& patches = EnsureColdState().label_patches_;
+    patches.reserve(count);
+    patches.insert(patches.end(), inline_label_patches_.begin(),
+                   inline_label_patches_.begin() + static_cast<std::ptrdiff_t>(label_patch_count_));
     label_patches_on_heap_ = true;
     return;
   }
-  if (count > label_patches_.capacity()) {
-    label_patches_.reserve(count);
+  auto& patches = EnsureColdState().label_patches_;
+  if (count > patches.capacity()) {
+    patches.reserve(count);
   }
 }
 
@@ -1030,17 +753,31 @@ void ProgramBuilder::PushLabelPatch(LabelPatch patch) {
   if (!label_patches_on_heap_) {
     ReserveLabelPatches(kInlineLabelPatches * 2U);
   } else {
-    ReserveBuilderAppend(label_patches_);
+    ReserveBuilderAppend(EnsureColdState().label_patches_);
   }
-  label_patches_.push_back(patch);
-  label_patch_count_ = label_patches_.size();
+  auto& patches = EnsureColdState().label_patches_;
+  patches.push_back(patch);
+  label_patch_count_ = patches.size();
 }
 
 namespace {
 
 [[nodiscard]] std::uint64_t AllocateBuilderOwner() noexcept {
-  static std::atomic<std::uint64_t> next_owner{1};
-  return next_owner.fetch_add(1, std::memory_order_relaxed);
+  static std::atomic<std::uint64_t> next_epoch{1U};
+  thread_local std::uint32_t local_epoch = 0U;
+  thread_local std::uint32_t local_seq = 0U;
+  if (local_seq == 0U) [[unlikely]] {
+    const std::uint64_t epoch = next_epoch.fetch_add(1U, std::memory_order_relaxed);
+    if (epoch == 0U || epoch > std::numeric_limits<std::uint32_t>::max()) {
+      return 0U;
+    }
+    local_epoch = static_cast<std::uint32_t>(epoch);
+    local_seq = 1U;
+  }
+  const std::uint64_t id =
+      (static_cast<std::uint64_t>(local_epoch) << 32U) | static_cast<std::uint64_t>(local_seq);
+  ++local_seq;
+  return id;
 }
 
 }  // namespace
@@ -1058,13 +795,14 @@ ProgramResult<ProgramBuilder> ProgramBuilder::Create(SchemaVersionRequirement sc
   if (owner == 0) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidLabel));
   }
-  return ProgramBuilder(owner, schema_version, resources, limits);
+  auto owned_input = std::make_unique<ProgramInput>();
+  return ProgramBuilder(owner, schema_version, resources, limits, nullptr, std::move(owned_input));
 }
 
-ProgramResult<void> ProgramBuilder::EmplaceInto(std::optional<ProgramBuilder>& target,
-                                                SchemaVersionRequirement schema_version,
-                                                ProgramResourceCounts resources,
-                                                ProgramLimits limits) {
+ProgramResult<void> ProgramBuilder::EmplaceIntoWithSlot(
+    std::optional<ProgramBuilder>& target, SchemaVersionRequirement schema_version,
+    ProgramResourceCounts resources, ProgramLimits limits,
+    std::shared_ptr<BytecodeProgram> borrowed_slot) {
   if (static_cast<std::size_t>(resources.registers) > limits.maximum_registers) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::RegisterLimitExceeded));
   }
@@ -1075,8 +813,20 @@ ProgramResult<void> ProgramBuilder::EmplaceInto(std::optional<ProgramBuilder>& t
   if (owner == 0) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidLabel));
   }
-  target.emplace(ConstructTag{}, owner, schema_version, resources, limits);
+  std::unique_ptr<ProgramInput> owned_input{};
+  if (borrowed_slot == nullptr) {
+    owned_input = std::make_unique<ProgramInput>();
+  }
+  target.emplace(ConstructTag{}, owner, schema_version, resources, limits, std::move(borrowed_slot),
+                 std::move(owned_input));
   return {};
+}
+
+ProgramResult<void> ProgramBuilder::EmplaceInto(std::optional<ProgramBuilder>& target,
+                                                SchemaVersionRequirement schema_version,
+                                                ProgramResourceCounts resources,
+                                                ProgramLimits limits) {
+  return EmplaceIntoWithSlot(target, schema_version, resources, limits, nullptr);
 }
 
 ProgramResult<RegisterId> ProgramBuilder::AllocateRegisters(std::size_t count) {
@@ -1086,11 +836,11 @@ ProgramResult<RegisterId> ProgramBuilder::AllocateRegisters(std::size_t count) {
   const std::size_t limit =
       std::min(limits_.maximum_registers,
                static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()));
-  if (count > limit - input_.register_count) {
+  if (count > limit - input_->register_count) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::RegisterLimitExceeded));
   }
-  const RegisterId first{input_.register_count};
-  input_.register_count += static_cast<std::uint32_t>(count);
+  const RegisterId first{input_->register_count};
+  input_->register_count += static_cast<std::uint32_t>(count);
   return first;
 }
 
@@ -1098,11 +848,11 @@ ProgramResult<OnceId> ProgramBuilder::AddOnceSite() {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.once_site_count >= limits_.maximum_instructions ||
-      input_.once_site_count == std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->once_site_count >= limits_.maximum_instructions ||
+      input_->once_site_count == std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
-  return OnceId{input_.once_site_count++};
+  return OnceId{input_->once_site_count++};
 }
 
 ProgramResult<void> ProgramBuilder::ReserveOwnedBytes(std::size_t bytes) noexcept {
@@ -1120,8 +870,8 @@ ProgramResult<ConstantId> ProgramBuilder::AddConstant(SqlValue value) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.constants.size() >= limits_.maximum_constants ||
-      input_.constants.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->constants.size() >= limits_.maximum_constants ||
+      input_->constants.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::ConstantLimitExceeded));
   }
   std::size_t bytes = sizeof(SqlValue);
@@ -1132,21 +882,21 @@ ProgramResult<ConstantId> ProgramBuilder::AddConstant(SqlValue value) {
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(input_.constants);
-    input_.constants.push_back(std::move(value));
+    ReserveBuilderAppend(input_->constants);
+    input_->constants.push_back(std::move(value));
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
   }
-  return ConstantId(static_cast<std::uint32_t>(input_.constants.size() - 1));
+  return ConstantId(static_cast<std::uint32_t>(input_->constants.size() - 1));
 }
 
 ProgramResult<SymbolId> ProgramBuilder::AddSymbol(std::string symbol) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.symbols.size() >= limits_.maximum_symbols ||
-      input_.symbols.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->symbols.size() >= limits_.maximum_symbols ||
+      input_->symbols.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::SymbolLimitExceeded));
   }
   if (!IsValidText(symbol, false)) {
@@ -1160,21 +910,21 @@ ProgramResult<SymbolId> ProgramBuilder::AddSymbol(std::string symbol) {
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(input_.symbols);
-    input_.symbols.push_back(std::move(symbol));
+    ReserveBuilderAppend(input_->symbols);
+    input_->symbols.push_back(std::move(symbol));
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
   }
-  return SymbolId(static_cast<std::uint32_t>(input_.symbols.size() - 1));
+  return SymbolId(static_cast<std::uint32_t>(input_->symbols.size() - 1));
 }
 
 ProgramResult<CursorId> ProgramBuilder::AddCursor(ReadCursorDescriptor cursor) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.cursors.size() >= limits_.maximum_cursors ||
-      input_.cursors.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->cursors.size() >= limits_.maximum_cursors ||
+      input_->cursors.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::CursorLimitExceeded));
   }
   const std::size_t bytes = CursorOwnedBytes(cursor);
@@ -1185,25 +935,25 @@ ProgramResult<CursorId> ProgramBuilder::AddCursor(ReadCursorDescriptor cursor) {
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(input_.cursors);
-    input_.cursors.push_back(std::move(cursor));
-    input_.requires_database_snapshot |=
-        (!IsEphemeralCursor(input_.cursors.back().storage) &&
-         input_.cursors.back().storage != CursorStorageKind::VirtualTable);
+    ReserveBuilderAppend(input_->cursors);
+    input_->cursors.push_back(std::move(cursor));
+    input_->requires_database_snapshot |=
+        (!IsEphemeralCursor(input_->cursors.back().storage) &&
+         input_->cursors.back().storage != CursorStorageKind::VirtualTable);
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
   }
-  return CursorId(static_cast<std::uint32_t>(input_.cursors.size() - 1));
+  return CursorId(static_cast<std::uint32_t>(input_->cursors.size() - 1));
 }
 
 ProgramResult<WriteCursorId> ProgramBuilder::AddWriteCursor(WriteCursorDescriptor cursor) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.cursors.size() >= limits_.maximum_cursors ||
-      input_.write_cursors.size() >= limits_.maximum_cursors - input_.cursors.size() ||
-      input_.write_cursors.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->cursors.size() >= limits_.maximum_cursors ||
+      input_->write_cursors.size() >= limits_.maximum_cursors - input_->cursors.size() ||
+      input_->write_cursors.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::CursorLimitExceeded));
   }
   const std::size_t bytes = CursorOwnedBytes(cursor);
@@ -1214,22 +964,22 @@ ProgramResult<WriteCursorId> ProgramBuilder::AddWriteCursor(WriteCursorDescripto
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(input_.write_cursors);
-    input_.write_cursors.push_back(std::move(cursor));
-    input_.requires_database_snapshot = true;
+    ReserveBuilderAppend(input_->write_cursors);
+    input_->write_cursors.push_back(std::move(cursor));
+    input_->requires_database_snapshot = true;
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
   }
-  return WriteCursorId(static_cast<std::uint32_t>(input_.write_cursors.size() - 1));
+  return WriteCursorId(static_cast<std::uint32_t>(input_->write_cursors.size() - 1));
 }
 
 ProgramResult<SorterId> ProgramBuilder::AddSorter(OrderingRecordDescriptor sorter) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.sorters.size() >= limits_.maximum_sorters ||
-      input_.sorters.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->sorters.size() >= limits_.maximum_sorters ||
+      input_->sorters.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::SorterLimitExceeded));
   }
   const std::size_t bytes = OrderingOwnedBytes(sorter);
@@ -1240,21 +990,21 @@ ProgramResult<SorterId> ProgramBuilder::AddSorter(OrderingRecordDescriptor sorte
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(input_.sorters);
-    input_.sorters.push_back(std::move(sorter));
+    ReserveBuilderAppend(input_->sorters);
+    input_->sorters.push_back(std::move(sorter));
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
   }
-  return SorterId(static_cast<std::uint32_t>(input_.sorters.size() - 1U));
+  return SorterId(static_cast<std::uint32_t>(input_->sorters.size() - 1U));
 }
 
 ProgramResult<TopNId> ProgramBuilder::AddTopN(OrderingRecordDescriptor top_n) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.top_ns.size() >= limits_.maximum_top_ns ||
-      input_.top_ns.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->top_ns.size() >= limits_.maximum_top_ns ||
+      input_->top_ns.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::TopNLimitExceeded));
   }
   const std::size_t bytes = OrderingOwnedBytes(top_n);
@@ -1265,21 +1015,21 @@ ProgramResult<TopNId> ProgramBuilder::AddTopN(OrderingRecordDescriptor top_n) {
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(input_.top_ns);
-    input_.top_ns.push_back(std::move(top_n));
+    ReserveBuilderAppend(input_->top_ns);
+    input_->top_ns.push_back(std::move(top_n));
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
   }
-  return TopNId(static_cast<std::uint32_t>(input_.top_ns.size() - 1U));
+  return TopNId(static_cast<std::uint32_t>(input_->top_ns.size() - 1U));
 }
 
 ProgramResult<HashGroupId> ProgramBuilder::AddHashGroup(HashGroupDescriptor hash_group) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.hash_groups.size() >= limits_.maximum_hash_groups ||
-      input_.hash_groups.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->hash_groups.size() >= limits_.maximum_hash_groups ||
+      input_->hash_groups.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::HashGroupLimitExceeded));
   }
   const std::size_t bytes = HashGroupOwnedBytes(hash_group);
@@ -1290,21 +1040,21 @@ ProgramResult<HashGroupId> ProgramBuilder::AddHashGroup(HashGroupDescriptor hash
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(input_.hash_groups);
-    input_.hash_groups.push_back(std::move(hash_group));
+    ReserveBuilderAppend(input_->hash_groups);
+    input_->hash_groups.push_back(std::move(hash_group));
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
   }
-  return HashGroupId(static_cast<std::uint32_t>(input_.hash_groups.size() - 1U));
+  return HashGroupId(static_cast<std::uint32_t>(input_->hash_groups.size() - 1U));
 }
 
 ProgramResult<HashJoinId> ProgramBuilder::AddHashJoin(HashJoinDescriptor hash_join) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.hash_joins.size() >= limits_.maximum_hash_joins ||
-      input_.hash_joins.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->hash_joins.size() >= limits_.maximum_hash_joins ||
+      input_->hash_joins.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::HashJoinLimitExceeded));
   }
   const std::size_t bytes = HashJoinOwnedBytes(hash_join);
@@ -1315,21 +1065,21 @@ ProgramResult<HashJoinId> ProgramBuilder::AddHashJoin(HashJoinDescriptor hash_jo
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(input_.hash_joins);
-    input_.hash_joins.push_back(std::move(hash_join));
+    ReserveBuilderAppend(input_->hash_joins);
+    input_->hash_joins.push_back(std::move(hash_join));
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
   }
-  return HashJoinId(static_cast<std::uint32_t>(input_.hash_joins.size() - 1U));
+  return HashJoinId(static_cast<std::uint32_t>(input_->hash_joins.size() - 1U));
 }
 
 ProgramResult<RelationId> ProgramBuilder::AddRelation(OrderingRecordDescriptor relation) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.relations.size() >= limits_.maximum_relations ||
-      input_.relations.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->relations.size() >= limits_.maximum_relations ||
+      input_->relations.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::RelationLimitExceeded));
   }
   const std::size_t bytes = OrderingOwnedBytes(relation);
@@ -1340,13 +1090,13 @@ ProgramResult<RelationId> ProgramBuilder::AddRelation(OrderingRecordDescriptor r
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(input_.relations);
-    input_.relations.push_back(std::move(relation));
+    ReserveBuilderAppend(input_->relations);
+    input_->relations.push_back(std::move(relation));
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
   }
-  return RelationId(static_cast<std::uint32_t>(input_.relations.size() - 1U));
+  return RelationId(static_cast<std::uint32_t>(input_->relations.size() - 1U));
 }
 
 ProgramResult<RecordComparisonId> ProgramBuilder::AddRecordComparison(
@@ -1354,8 +1104,8 @@ ProgramResult<RecordComparisonId> ProgramBuilder::AddRecordComparison(
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.record_comparisons.size() >= limits_.maximum_record_comparisons ||
-      input_.record_comparisons.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->record_comparisons.size() >= limits_.maximum_record_comparisons ||
+      input_->record_comparisons.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::RecordComparisonLimitExceeded));
   }
   const std::size_t bytes = RecordComparisonOwnedBytes(comparison);
@@ -1366,42 +1116,42 @@ ProgramResult<RecordComparisonId> ProgramBuilder::AddRecordComparison(
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(input_.record_comparisons);
-    input_.record_comparisons.push_back(std::move(comparison));
+    ReserveBuilderAppend(input_->record_comparisons);
+    input_->record_comparisons.push_back(std::move(comparison));
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
   }
-  return RecordComparisonId(static_cast<std::uint32_t>(input_.record_comparisons.size() - 1U));
+  return RecordComparisonId(static_cast<std::uint32_t>(input_->record_comparisons.size() - 1U));
 }
 
 ProgramResult<AggregateId> ProgramBuilder::AddAggregate(AggregateDescriptor aggregate) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.aggregates.size() >= limits_.maximum_aggregates ||
-      input_.aggregates.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->aggregates.size() >= limits_.maximum_aggregates ||
+      input_->aggregates.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::AggregateLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(sizeof(AggregateDescriptor)); !reserved) {
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(input_.aggregates);
-    input_.aggregates.push_back(aggregate);
+    ReserveBuilderAppend(input_->aggregates);
+    input_->aggregates.push_back(aggregate);
   } catch (...) {
     owned_bytes_ -= sizeof(AggregateDescriptor);
     throw;
   }
-  return AggregateId(static_cast<std::uint32_t>(input_.aggregates.size() - 1U));
+  return AggregateId(static_cast<std::uint32_t>(input_->aggregates.size() - 1U));
 }
 
 ProgramResult<WindowId> ProgramBuilder::AddWindow(WindowDescriptor window) {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.windows.size() >= limits_.maximum_aggregates ||
-      input_.windows.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->windows.size() >= limits_.maximum_aggregates ||
+      input_->windows.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::AggregateLimitExceeded));
   }
   std::size_t bytes = sizeof(WindowDescriptor);
@@ -1419,13 +1169,13 @@ ProgramResult<WindowId> ProgramBuilder::AddWindow(WindowDescriptor window) {
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(input_.windows);
-    input_.windows.push_back(std::move(window));
+    ReserveBuilderAppend(input_->windows);
+    input_->windows.push_back(std::move(window));
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
   }
-  return WindowId(static_cast<std::uint32_t>(input_.windows.size() - 1U));
+  return WindowId(static_cast<std::uint32_t>(input_->windows.size() - 1U));
 }
 
 ProgramResult<ConflictDeleteId> ProgramBuilder::AddConflictDelete(
@@ -1433,8 +1183,8 @@ ProgramResult<ConflictDeleteId> ProgramBuilder::AddConflictDelete(
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.conflict_deletes.size() >= limits_.maximum_cursors ||
-      input_.conflict_deletes.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->conflict_deletes.size() >= limits_.maximum_cursors ||
+      input_->conflict_deletes.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::CursorLimitExceeded));
   }
   std::size_t bytes = sizeof(ConflictDeleteDescriptor);
@@ -1452,13 +1202,13 @@ ProgramResult<ConflictDeleteId> ProgramBuilder::AddConflictDelete(
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(input_.conflict_deletes);
-    input_.conflict_deletes.push_back(std::move(descriptor));
+    ReserveBuilderAppend(input_->conflict_deletes);
+    input_->conflict_deletes.push_back(std::move(descriptor));
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
   }
-  return ConflictDeleteId(static_cast<std::uint32_t>(input_.conflict_deletes.size() - 1U));
+  return ConflictDeleteId(static_cast<std::uint32_t>(input_->conflict_deletes.size() - 1U));
 }
 
 ProgramResult<SubroutineId> ProgramBuilder::AddSubroutine(Label entry, Label last,
@@ -1472,21 +1222,22 @@ ProgramResult<SubroutineId> ProgramBuilder::AddSubroutine(Label entry, Label las
   if (!IsValid(kind)) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidEnumValue));
   }
-  if (subroutine_regions_.size() >= limits_.maximum_instructions ||
-      subroutine_regions_.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  auto& sub_regions = EnsureColdState().subroutine_regions_;
+  if (sub_regions.size() >= limits_.maximum_instructions ||
+      sub_regions.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(sizeof(SubroutineDescriptor)); !reserved) {
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(subroutine_regions_);
-    subroutine_regions_.push_back(PendingSubroutine{.entry = entry, .last = last, .kind = kind});
+    ReserveBuilderAppend(sub_regions);
+    sub_regions.push_back(ColdState::PendingSubroutine{.entry = entry, .last = last, .kind = kind});
   } catch (...) {
     owned_bytes_ -= sizeof(SubroutineDescriptor);
     throw;
   }
-  return SubroutineId(static_cast<std::uint32_t>(subroutine_regions_.size() - 1U));
+  return SubroutineId(static_cast<std::uint32_t>(sub_regions.size() - 1U));
 }
 
 ProgramResult<CoroutineId> ProgramBuilder::AddCoroutine(Label entry, Label last,
@@ -1502,29 +1253,30 @@ ProgramResult<CoroutineId> ProgramBuilder::AddCoroutine(Label entry, Label last,
   if (kind != CoroutineKind::Value && kind != CoroutineKind::Read) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidEnumValue));
   }
-  if (coroutine_regions_.size() >= limits_.maximum_instructions ||
-      coroutine_regions_.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  auto& coro_regions = EnsureColdState().coroutine_regions_;
+  if (coro_regions.size() >= limits_.maximum_instructions ||
+      coro_regions.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
-  if (first_output.value() > input_.register_count ||
-      output_count > input_.register_count - first_output.value()) {
+  if (first_output.value() > input_->register_count ||
+      output_count > input_->register_count - first_output.value()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidCoroutineDescriptor));
   }
   if (auto reserved = ReserveOwnedBytes(sizeof(CoroutineDescriptor)); !reserved) {
     return std::unexpected(reserved.error());
   }
   try {
-    ReserveBuilderAppend(coroutine_regions_);
-    coroutine_regions_.push_back(PendingCoroutine{.entry = entry,
-                                                  .last = last,
-                                                  .first_output = first_output,
-                                                  .output_count = output_count,
-                                                  .kind = kind});
+    ReserveBuilderAppend(coro_regions);
+    coro_regions.push_back(ColdState::PendingCoroutine{.entry = entry,
+                                                       .last = last,
+                                                       .first_output = first_output,
+                                                       .output_count = output_count,
+                                                       .kind = kind});
   } catch (...) {
     owned_bytes_ -= sizeof(CoroutineDescriptor);
     throw;
   }
-  return CoroutineId(static_cast<std::uint32_t>(coroutine_regions_.size() - 1U));
+  return CoroutineId(static_cast<std::uint32_t>(coro_regions.size() - 1U));
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitResumeCoroutine(
@@ -1545,13 +1297,13 @@ ProgramResult<void> ProgramBuilder::SetExecutionMetadata(
   if (auto usable = CheckUsable(); !usable) {
     return usable;
   }
-  input_.statement_kind = statement_kind;
-  input_.transaction_access = transaction_access;
-  input_.rollback_mode = rollback_mode;
-  input_.write_effects = write_effects;
-  input_.mutation_result = std::move(mutation_result);
+  input_->statement_kind = statement_kind;
+  input_->transaction_access = transaction_access;
+  input_->rollback_mode = rollback_mode;
+  input_->write_effects = write_effects;
+  input_->mutation_result = std::move(mutation_result);
   if (transaction_access == ProgramTransactionAccess::Write) {
-    input_.requires_database_snapshot = true;
+    input_->requires_database_snapshot = true;
   }
   return {};
 }
@@ -1560,7 +1312,7 @@ ProgramResult<void> ProgramBuilder::MarkMayAbort() {
   if (auto usable = CheckUsable(); !usable) {
     return usable;
   }
-  input_.write_effects.may_abort = true;
+  input_->write_effects.may_abort = true;
   return {};
 }
 
@@ -1568,7 +1320,7 @@ ProgramResult<void> ProgramBuilder::RequireDatabaseSnapshot() {
   if (auto usable = CheckUsable(); !usable) {
     return usable;
   }
-  input_.requires_database_snapshot = true;
+  input_->requires_database_snapshot = true;
   return {};
 }
 
@@ -1577,10 +1329,10 @@ ProgramResult<void> ProgramBuilder::ReserveInstructionCapacity(std::size_t count
     return usable;
   }
   if (count > limits_.maximum_instructions || count > std::numeric_limits<std::uint32_t>::max() ||
-      count > input_.instructions.max_size()) {
+      count > input_->instructions.max_size()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
-  input_.instructions.reserve(count);
+  input_->instructions.reserve(count);
   reserved_instruction_capacity_ = true;
   return {};
 }
@@ -1590,7 +1342,7 @@ ProgramResult<void> ProgramBuilder::ReserveLabelCapacity(std::size_t count) {
     return usable;
   }
   if (count > limits_.maximum_labels || count > std::numeric_limits<std::uint32_t>::max() ||
-      count > label_addresses_.max_size()) {
+      count > std::vector<std::size_t>{}.max_size()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::LabelLimitExceeded));
   }
   ReserveLabelAddresses(count);
@@ -1605,8 +1357,8 @@ void ProgramBuilder::HintEmissionCapacity(EmissionCapacityHint hint) {
   const std::size_t insn_cap =
       std::min({hint.instructions, limits_.maximum_instructions, max_by_bytes,
                 std::size_t{std::numeric_limits<std::uint32_t>::max()}});
-  if (insn_cap > input_.instructions.capacity()) {
-    input_.instructions.reserve(insn_cap);
+  if (insn_cap > input_->instructions.capacity()) {
+    input_->instructions.reserve(insn_cap);
   }
   const std::size_t label_cap = std::min({hint.labels, limits_.maximum_labels,
                                           std::size_t{std::numeric_limits<std::uint32_t>::max()}});
@@ -1624,11 +1376,11 @@ void ProgramBuilder::HintEmissionCapacity(EmissionCapacityHint hint) {
       vec.reserve(capped);
     }
   };
-  reserve_exact(input_.constants, hint.constants, limits_.maximum_constants);
-  reserve_exact(input_.symbols, hint.symbols, limits_.maximum_symbols);
-  reserve_exact(input_.cursors, hint.cursors, limits_.maximum_cursors);
-  reserve_exact(input_.write_cursors, hint.write_cursors, limits_.maximum_cursors);
-  reserve_exact(input_.aggregates, hint.aggregates, limits_.maximum_aggregates);
+  reserve_exact(input_->constants, hint.constants, limits_.maximum_constants);
+  reserve_exact(input_->symbols, hint.symbols, limits_.maximum_symbols);
+  reserve_exact(input_->cursors, hint.cursors, limits_.maximum_cursors);
+  reserve_exact(input_->write_cursors, hint.write_cursors, limits_.maximum_cursors);
+  reserve_exact(input_->aggregates, hint.aggregates, limits_.maximum_aggregates);
 }
 
 ProgramResult<Label> ProgramBuilder::CreateLabel() {
@@ -1644,7 +1396,7 @@ ProgramResult<Label> ProgramBuilder::CreateLabel() {
 }
 
 ProgramResult<void> ProgramBuilder::CheckUsable() const noexcept {
-  if (owner_ == 0) {
+  if (owner_ == 0 || input_ == nullptr) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidBuilder));
   }
   return {};
@@ -1667,12 +1419,12 @@ ProgramResult<void> ProgramBuilder::BindLabel(Label label) {
   if (auto checked = CheckLabel(label); !checked) {
     return checked;
   }
-  std::size_t& slot = label_addresses_on_heap_ ? label_addresses_[label.index_]
+  std::size_t& slot = label_addresses_on_heap_ ? cold_->label_addresses_[label.index_]
                                                : inline_label_addresses_[label.index_];
   if (slot != kUnboundLabel) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::LabelAlreadyBound));
   }
-  slot = input_.instructions.size();
+  slot = input_->instructions.size();
   return {};
 }
 
@@ -1681,17 +1433,17 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendInstruction(
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (input_.instructions.size() >= limits_.maximum_instructions ||
-      input_.instructions.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (input_->instructions.size() >= limits_.maximum_instructions ||
+      input_->instructions.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(sizeof(Instruction)); !reserved) {
     return std::unexpected(reserved.error());
   }
-  const auto address = InstructionAddress(static_cast<std::uint32_t>(input_.instructions.size()));
+  const auto address = InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size()));
   try {
-    ReserveBuilderAppend(input_.instructions);
-    input_.instructions.push_back(instruction);
+    ReserveBuilderAppend(input_->instructions);
+    input_->instructions.push_back(instruction);
   } catch (...) {
     owned_bytes_ -= sizeof(Instruction);
     throw;
@@ -1701,15 +1453,16 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendInstruction(
 
 ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched(const Instruction& instruction,
                                                                 Label target) {
-  if (owner_ != 0U && target.owner_ == owner_ && target.index_ < label_address_count_ &&
-      !label_patches_on_heap_ && label_patch_count_ < kInlineLabelPatches &&
-      input_.instructions.size() < input_.instructions.capacity() &&
-      input_.instructions.size() < limits_.maximum_instructions &&
-      input_.instructions.size() < std::numeric_limits<std::uint32_t>::max() &&
+  if (owner_ != 0U && input_ != nullptr && target.owner_ == owner_ &&
+      target.index_ < label_address_count_ && !label_patches_on_heap_ &&
+      label_patch_count_ < kInlineLabelPatches &&
+      input_->instructions.size() < input_->instructions.capacity() &&
+      input_->instructions.size() < limits_.maximum_instructions &&
+      input_->instructions.size() < std::numeric_limits<std::uint32_t>::max() &&
       sizeof(Instruction) <= limits_.maximum_owned_bytes - owned_bytes_) [[likely]] {
-    const auto idx = static_cast<std::uint32_t>(input_.instructions.size());
+    const auto idx = static_cast<std::uint32_t>(input_->instructions.size());
     owned_bytes_ += sizeof(Instruction);
-    input_.instructions.push_back(instruction);
+    input_->instructions.push_back(instruction);
     inline_label_patches_[label_patch_count_++] = LabelPatch{
         .instruction_index = idx,
         .label_index = target.index_,
@@ -1722,9 +1475,9 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched(const Instructio
   }
   if (label_patch_count_ + 1U > kInlineLabelPatches) {
     const std::size_t cap =
-        label_patches_on_heap_ ? label_patches_.capacity() : kInlineLabelPatches;
+        label_patches_on_heap_ ? cold_->label_patches_.capacity() : kInlineLabelPatches;
     if (cap < label_patch_count_ + 1U) {
-      const std::size_t max_size = label_patches_.max_size();
+      const std::size_t max_size = std::vector<LabelPatch>{}.max_size();
       const std::size_t doubled = cap > max_size / 2U ? max_size : cap * 2U;
       ReserveLabelPatches(std::max<std::size_t>(label_patch_count_ + 1U, doubled));
     }
@@ -1751,9 +1504,9 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched2(const Instructi
   }
   if (label_patch_count_ + 2U > kInlineLabelPatches) {
     const std::size_t cap =
-        label_patches_on_heap_ ? label_patches_.capacity() : kInlineLabelPatches;
+        label_patches_on_heap_ ? cold_->label_patches_.capacity() : kInlineLabelPatches;
     if (cap < label_patch_count_ + 2U) {
-      const std::size_t max_size = label_patches_.max_size();
+      const std::size_t max_size = std::vector<LabelPatch>{}.max_size();
       const std::size_t doubled = cap > max_size / 2U ? max_size : cap * 2U;
       ReserveLabelPatches(std::max<std::size_t>(label_patch_count_ + 2U, doubled));
     }
@@ -1779,9 +1532,9 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched3(const Instructi
   }
   if (label_patch_count_ + 3U > kInlineLabelPatches) {
     const std::size_t cap =
-        label_patches_on_heap_ ? label_patches_.capacity() : kInlineLabelPatches;
+        label_patches_on_heap_ ? cold_->label_patches_.capacity() : kInlineLabelPatches;
     if (cap < label_patch_count_ + 3U) {
-      const std::size_t max_size = label_patches_.max_size();
+      const std::size_t max_size = std::vector<LabelPatch>{}.max_size();
       const std::size_t doubled = cap > max_size / 2U ? max_size : cap * 2U;
       ReserveLabelPatches(std::max<std::size_t>(label_patch_count_ + 3U, doubled));
     }
@@ -2208,10 +1961,10 @@ ProgramResult<void> ProgramBuilder::PrepareForBuild(
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  const std::size_t instruction_count = input_.instructions.size();
+  const std::size_t instruction_count = input_->instructions.size();
   const std::span<const std::size_t> label_addrs =
       label_addresses_on_heap_
-          ? std::span<const std::size_t>{label_addresses_}
+          ? std::span<const std::size_t>{cold_->label_addresses_}
           : std::span<const std::size_t>{inline_label_addresses_.data(), label_address_count_};
   for (std::size_t index = 0; index < label_addrs.size(); ++index) {
     if (label_addrs[index] == kUnboundLabel) {
@@ -2241,36 +1994,38 @@ ProgramResult<void> ProgramBuilder::PrepareForBuild(
   const auto target_addr = [&](std::uint32_t label_index) noexcept {
     return InstructionAddress(static_cast<std::uint32_t>(label_addrs[label_index]));
   };
-  if (!subroutine_regions_.empty()) {
-    input_.subroutines.reserve(subroutine_regions_.size());
-    for (const PendingSubroutine& region : subroutine_regions_) {
-      input_.subroutines.push_back(SubroutineDescriptor{
-          .entry = target_addr(region.entry.index_),
-          .end = InstructionAddress{target_addr(region.last.index_).value() + 1U},
-          .kind = region.kind,
-      });
+  if (cold_ != nullptr) [[unlikely]] {
+    if (!cold_->subroutine_regions_.empty()) {
+      input_->subroutines.reserve(cold_->subroutine_regions_.size());
+      for (const ColdState::PendingSubroutine& region : cold_->subroutine_regions_) {
+        input_->subroutines.push_back(SubroutineDescriptor{
+            .entry = target_addr(region.entry.index_),
+            .end = InstructionAddress{target_addr(region.last.index_).value() + 1U},
+            .kind = region.kind,
+        });
+      }
     }
-  }
-  if (!coroutine_regions_.empty()) {
-    input_.coroutines.reserve(coroutine_regions_.size());
-    for (const PendingCoroutine& region : coroutine_regions_) {
-      input_.coroutines.push_back(CoroutineDescriptor{
-          .entry = target_addr(region.entry.index_),
-          .end = InstructionAddress{target_addr(region.last.index_).value() + 1U},
-          .first_output = region.first_output,
-          .output_count = region.output_count,
-          .kind = region.kind,
-      });
+    if (!cold_->coroutine_regions_.empty()) {
+      input_->coroutines.reserve(cold_->coroutine_regions_.size());
+      for (const ColdState::PendingCoroutine& region : cold_->coroutine_regions_) {
+        input_->coroutines.push_back(CoroutineDescriptor{
+            .entry = target_addr(region.entry.index_),
+            .end = InstructionAddress{target_addr(region.last.index_).value() + 1U},
+            .first_output = region.first_output,
+            .output_count = region.output_count,
+            .kind = region.kind,
+        });
+      }
     }
   }
 
   // Patch only branch instructions in-place (zero instruction copies!).
   const std::span<const LabelPatch> patches =
       label_patches_on_heap_
-          ? std::span<const LabelPatch>{label_patches_}
+          ? std::span<const LabelPatch>{cold_->label_patches_}
           : std::span<const LabelPatch>{inline_label_patches_.data(), label_patch_count_};
   for (const LabelPatch& patch : patches) {
-    Instruction& inst = input_.instructions[patch.instruction_index];
+    Instruction& inst = input_->instructions[patch.instruction_index];
     const InstructionAddress addr = target_addr(patch.label_index);
     switch (InstructionKindOf(inst)) {
       case InstructionKind::Jump:
@@ -2409,69 +2164,67 @@ ProgramResult<void> ProgramBuilder::PrepareForBuild(
     }
   }
 
-  input_.result_columns = std::move(result_columns);
+  input_->result_columns = std::move(result_columns);
   return {};
 }
 
 ProgramResult<BytecodeProgram> ProgramBuilder::Build(
     std::vector<ResultColumnMetadata> result_columns) && {
   if (auto ready = PrepareForBuild(std::move(result_columns)); !ready) {
+    owner_ = 0U;
+    input_ = nullptr;
+    borrowed_slot_.reset();
+    owned_input_.reset();
     return std::unexpected(ready.error());
   }
-  return BytecodeProgram::CreateFromBuilder(std::move(input_), limits_,
-                                            reserved_instruction_capacity_);
+  auto out = BytecodeProgram::CreateFromBuilder(std::move(*input_), limits_,
+                                                reserved_instruction_capacity_);
+  owner_ = 0U;
+  input_ = nullptr;
+  borrowed_slot_.reset();
+  owned_input_.reset();
+  return out;
 }
 
 ProgramResult<std::shared_ptr<BytecodeProgram>> ProgramBuilder::BuildShared(
     std::vector<ResultColumnMetadata> result_columns) && {
   if (auto ready = PrepareForBuild(std::move(result_columns)); !ready) {
+    owner_ = 0U;
+    input_ = nullptr;
+    borrowed_slot_.reset();
+    owned_input_.reset();
     return std::unexpected(ready.error());
   }
-  return BytecodeProgram::CreateSharedFromBuilder(std::move(input_), limits_,
-                                                  reserved_instruction_capacity_);
-}
-
-ProgramResult<void> RecycledProgramStorage::EmplaceBuilder(std::optional<ProgramBuilder>& target,
-                                                           SchemaVersionRequirement schema_version,
-                                                           ProgramResourceCounts resources,
-                                                           ProgramLimits limits) {
-  if (auto created = ProgramBuilder::EmplaceInto(target, schema_version, resources, limits);
-      !created) {
-    return created;
-  }
-  if (target.has_value() && slot_ != nullptr && slot_.use_count() == 1L) {
-    ProgramInput& src = slot_->input_;
-    src.schema_version = schema_version;
-    src.register_count = resources.registers;
-    src.parameter_count = resources.parameters;
-    bytecode_detail::MoveProgramInputForReuse(target->input_, src);
-  }
-  return {};
-}
-
-ProgramResult<std::shared_ptr<BytecodeProgram>> RecycledProgramStorage::BuildShared(
-    ProgramBuilder&& builder, std::vector<ResultColumnMetadata> result_columns) {
-  if (auto ready = builder.PrepareForBuild(std::move(result_columns)); !ready) {
-    return std::unexpected(ready.error());
-  }
-  auto verified = VerifyBuilderInput(builder.input_, builder.limits_);
-  if (!verified) {
-    return std::unexpected(verified.error());
-  }
-  if (slot_ != nullptr && slot_.use_count() == 1L) {
-    bytecode_detail::MoveProgramInputForReuse(slot_->input_, builder.input_);
-    slot_->metrics_ = verified->metrics;
-    if (!verified->relation_borrowers.empty() || !slot_->relation_borrowers_.empty()) {
-      slot_->relation_borrowers_ = std::move(verified->relation_borrowers);
+  if (borrowed_slot_ != nullptr && input_ == &borrowed_slot_->input_) {
+    auto verified = bytecode_detail::VerifyBuilderInput(*input_, limits_);
+    if (!verified) {
+      owner_ = 0U;
+      input_ = nullptr;
+      borrowed_slot_.reset();
+      owned_input_.reset();
+      return std::unexpected(verified.error());
     }
-    if (!verified->coroutine_ownership.empty() || !slot_->coroutine_ownership_.empty()) {
-      slot_->coroutine_ownership_ = std::move(verified->coroutine_ownership);
+    std::shared_ptr<BytecodeProgram> out = std::move(borrowed_slot_);
+    owner_ = 0U;
+    input_ = nullptr;
+    owned_input_.reset();
+    out->metrics_ = verified->metrics;
+    out->execution_summary_ = verified->execution_summary;
+    if (!verified->relation_borrowers.empty() || !out->relation_borrowers_.empty()) {
+      out->relation_borrowers_ = std::move(verified->relation_borrowers);
     }
-    return std::move(slot_);
+    if (!verified->coroutine_ownership.empty() || !out->coroutine_ownership_.empty()) {
+      out->coroutine_ownership_ = std::move(verified->coroutine_ownership);
+    }
+    return out;
   }
-  return std::make_shared<BytecodeProgram>(
-      BytecodeProgram::ConstructTag{}, std::move(builder.input_), verified->metrics,
-      std::move(verified->relation_borrowers), std::move(verified->coroutine_ownership));
+  auto out = BytecodeProgram::CreateSharedFromBuilder(std::move(*input_), limits_,
+                                                      reserved_instruction_capacity_);
+  owner_ = 0U;
+  input_ = nullptr;
+  borrowed_slot_.reset();
+  owned_input_.reset();
+  return out;
 }
 
 }  // namespace modern_sqlite

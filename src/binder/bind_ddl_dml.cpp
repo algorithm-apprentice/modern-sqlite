@@ -1449,20 +1449,25 @@ BindExpected<void> StatementBinder::PublishMutationSource(const BoundMutationTar
   if (!id.has_value()) {
     return std::unexpected(std::move(id.error()));
   }
-  std::optional<std::string> decoded_alias;
+  std::optional<std::string_view> decoded_alias;
   if (alias.has_value()) {
-    auto decoded = Dequote(*alias);
-    if (!decoded.has_value()) {
-      return std::unexpected(std::move(decoded.error()));
+    const std::string_view raw = SpanText(*alias);
+    if (!IsQuotedToken(raw)) [[likely]] {
+      decoded_alias = InternSyntaxSlice(raw);
+    } else {
+      auto decoded = Dequote(*alias);
+      if (!decoded.has_value()) {
+        return std::unexpected(std::move(decoded.error()));
+      }
+      decoded_alias = InternSourceString(*decoded);
     }
-    decoded_alias = std::move(*decoded);
   }
   const CatalogTable& table = catalog_->table(target.table);
   const std::size_t col_begin = impl_->source_columns.size();
   source_scope_.states.push_back(SourceState{
       .id = *id,
       .name = table.name,
-      .alias = std::move(decoded_alias),
+      .alias = decoded_alias,
       .table = target.table,
       .schema_table = false,
       .source_column_begin = col_begin,
@@ -1542,7 +1547,7 @@ BindExpected<void> StatementBinder::BindInsertUpserts(const InsertStatement& ins
   const SourceState target_state = source_scope_.states.back();
   output.target_source_id = target_state.id;
   output.target_source_column_begin = target_state.source_column_begin;
-  const std::string effective_target_qual =
+  const std::string_view effective_target_qual =
       target_state.alias.has_value() ? *target_state.alias : target_state.name;
   const CatalogTable& table = catalog_->table(output.target.table);
   const UpsertQualifierStrip target_strip{

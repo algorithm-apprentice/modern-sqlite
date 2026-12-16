@@ -197,7 +197,7 @@ struct RecursiveWorkingTableState {
   CteRef cte{};
   std::vector<std::string> column_names{};
   std::vector<TypeAffinity> column_affinities{};
-  std::vector<std::optional<std::string>> column_declared_types{};
+  std::vector<std::optional<std::string_view>> column_declared_types{};
   std::vector<std::string> column_collations{};
   bool direct_from_allowed = false;
   std::size_t bound_reference_count = 0;
@@ -234,7 +234,7 @@ struct TableSourceDefinition {
   bool virtual_eponymous = false;
   bool virtual_without_rowid = false;
   std::string_view name;
-  std::optional<std::string> alias;
+  std::optional<std::string_view> alias;
   std::vector<std::string> subquery_columns{};
   OptionalBox<TableSourceColdMetadata> cold{};
 
@@ -265,8 +265,8 @@ struct TableSourceDefinition {
 
 struct SourceState {
   BoundSourceId id{0};
-  std::string name;
-  std::optional<std::string> alias;
+  std::string_view name;
+  std::optional<std::string_view> alias;
   std::optional<TableId> table;
   std::optional<ViewId> view{};
   bool schema_table = false;
@@ -953,6 +953,7 @@ struct BoundSelect::Impl final {
     }
     trim_vec(recycled_query_source_preparations, 4U);
     where.reset();
+    max_scalar_arg_count = 0U;
     pooled_reset_ = true;
   }
 
@@ -1040,7 +1041,7 @@ struct BoundSelect::Impl final {
   CatalogSnapshotPtr catalog;
   std::uint64_t registration_generation = 0;
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-  std::array<char, 256> inline_source_strings_;
+  std::array<char, 512> inline_source_strings_;
   std::size_t inline_source_strings_used_ = 0U;
   std::forward_list<std::string> owned_source_strings;
   compiler_detail::SmallVector<BoundSourceColumn, 8U> source_columns;
@@ -1075,6 +1076,7 @@ struct BoundSelect::Impl final {
   std::vector<binder_detail::PreparedQuerySources> recycled_query_source_preparations;
   binder_detail::ResultDefinitionList result_definitions;
   std::optional<BoundExpressionId> where;
+  std::size_t max_scalar_arg_count = 0U;
   bool pooled_reset_ = false;
 
   [[nodiscard]] binder_detail::BindExpected<void> ValidateNativeComparisonOperands(

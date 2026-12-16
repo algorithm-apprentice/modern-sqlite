@@ -98,6 +98,8 @@ class TableBtreeCursor final {
   [[nodiscard]] Result<bool> Next();
   [[nodiscard]] bool TryNextLeafLocal(ByteView& local_payload_out,
                                       std::int64_t* rowid_out = nullptr) noexcept;
+  [[nodiscard]] bool TryPreviousLeafLocal(ByteView& local_payload_out,
+                                          std::int64_t* rowid_out = nullptr) noexcept;
   [[nodiscard]] bool TryBorrowLocalPayload(ByteView& local_payload_out,
                                            std::int64_t* rowid_out = nullptr) const noexcept;
   [[nodiscard]] bool TryBorrowLeafBatch(BtreeLeafBatch& out) const noexcept;
@@ -164,6 +166,7 @@ class IndexBtreeCursor final {
   [[nodiscard]] Result<bool> Last();
   [[nodiscard]] Result<bool> Next();
   [[nodiscard]] bool TryNextLeafLocal(ByteView& local_payload_out) noexcept;
+  [[nodiscard]] bool TryPreviousLeafLocal(ByteView& local_payload_out) noexcept;
   [[nodiscard]] bool TryBorrowLocalPayload(ByteView& local_payload_out) const noexcept;
   [[nodiscard]] bool TryBorrowLeafBatch(BtreeLeafBatch& out) const noexcept;
   void CommitLeafIndex(std::size_t cell_index) noexcept;

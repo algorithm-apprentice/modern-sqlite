@@ -1207,9 +1207,12 @@ Status ValidateSelectLimits(const SessionLimitsState& limits, const BoundSelect&
     return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
   }
   const int fn_arg_limit = limits.Get(WriteSession::LimitId::FunctionArg);
-  if (auto st = CheckBoundExprArgLimits(fn_arg_limit, sel.expressions(), sel.functions());
-      !st.has_value()) {
-    return st;
+  if (fn_arg_limit >= 0 && sel.max_scalar_arg_count() > static_cast<std::size_t>(fn_arg_limit))
+      [[unlikely]] {
+    if (auto st = CheckBoundExprArgLimits(fn_arg_limit, sel.expressions(), sel.functions());
+        !st.has_value()) {
+      return st;
+    }
   }
   if (fn_arg_limit >= 0) {
     const auto max_args = static_cast<std::size_t>(fn_arg_limit);

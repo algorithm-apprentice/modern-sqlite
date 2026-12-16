@@ -1051,6 +1051,129 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     return {};
   }
   read_registers_->in_relation.reset();
+  if (index_scan_ != nullptr ||
+      (rowid_lookup_ != nullptr && rowid_lookup_->in_source.has_value())) {
+    return AddCursorDescriptorSlow();
+  }
+  BoundSourceId owner{0};
+  BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
+  std::optional<TableId> access_table;
+  std::uint32_t root_page = 0;
+  if (rowid_lookup_ != nullptr) {
+    owner = rowid_lookup_->source;
+    source_kind = rowid_lookup_->source_kind;
+    access_table = rowid_lookup_->table;
+    root_page = rowid_lookup_->root_page.value;
+  } else if (table_scan_ != nullptr) {
+    owner = table_scan_->source;
+    source_kind = table_scan_->source_kind;
+    access_table = table_scan_->table;
+    root_page = table_scan_->root_page.value;
+  } else if (rowid_range_ != nullptr) {
+    owner = rowid_range_->source;
+    source_kind = rowid_range_->source_kind;
+    access_table = rowid_range_->table;
+    root_page = rowid_range_->root_page.value;
+  } else {
+    return AddCursorDescriptorSlow();
+  }
+  if (source_kind != BoundSourceKind::CatalogTable || !access_table.has_value()) {
+    return AddCursorDescriptorSlow();
+  }
+  const CatalogTable& table = bound_select_->catalog()->table(*access_table);
+  if (table.without_rowid) [[unlikely]] {
+    return AddCursorDescriptorSlow();
+  }
+  const std::span<const BoundSourceColumn> all_columns = bound_select_->source_columns();
+  if (active_source_column_begin_ > all_columns.size() ||
+      active_source_column_count_ > all_columns.size() - active_source_column_begin_) [[unlikely]] {
+    return std::unexpected(InternalFailure("active source column range is invalid"));
+  }
+  if (table.columns.size() > std::numeric_limits<std::uint32_t>::max()) [[unlikely]] {
+    return std::unexpected(InternalFailure("table record field count is too large"));
+  }
+  const std::span<const BoundSourceColumn> active_columns =
+      all_columns.subspan(active_source_column_begin_, active_source_column_count_);
+  const std::size_t col_count = active_columns.size();
+  const bool direct_append = source_cursor_fields_.empty() && source_field_real_affinity_.empty() &&
+                             active_source_column_begin_ == 0U && col_count == all_columns.size();
+  if (direct_append) [[likely]] {
+    source_cursor_fields_.reserve(col_count);
+    source_field_real_affinity_.reserve(col_count);
+  } else {
+    if (source_cursor_fields_.size() != all_columns.size()) {
+      source_cursor_fields_.assign(all_columns.size(), std::nullopt);
+    }
+    if (source_field_real_affinity_.size() != all_columns.size()) {
+      source_field_real_affinity_.assign(all_columns.size(), 0U);
+    }
+  }
+  ReadCursorDescriptor descriptor{
+      .root_page = RootPageNumber(root_page),
+      .storage = CursorStorageKind::RowIdTable,
+      .record_field_count = table.stored_column_count,
+      .fields = statement_.program_pool != nullptr
+                    ? statement_.program_pool->TakeCursorFieldsBuffer(col_count)
+                    : std::vector<CursorFieldSource>{},
+      .index_columns = {},
+      .database_index = table.database_index,
+  };
+  descriptor.fields.reserve(col_count);
+  const std::optional<ColumnId> rowid_col = table.rowid_alias;
+  const std::size_t table_col_count = table.columns.size();
+  const CatalogColumn* const table_cols = table.columns.data();
+  for (std::size_t index = 0; index < col_count; ++index) {
+    const BoundSourceColumn& source_column = active_columns[index];
+    if (source_column.source != owner) [[unlikely]] {
+      return std::unexpected(
+          InternalFailure("cursor source ownership does not match bound columns"));
+    }
+    if (!source_column.catalog_column.has_value() ||
+        source_column.catalog_column->value >= table_col_count) [[unlikely]] {
+      return std::unexpected(InternalFailure("bound source column is not a table column"));
+    }
+    const ColumnId column_id = *source_column.catalog_column;
+    if (rowid_col.has_value() && *rowid_col == column_id) {
+      descriptor.fields.push_back(
+          CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0});
+    } else {
+      const CatalogColumn& col = table_cols[column_id.value];
+      if (!col.default_expression.has_value() && !col.is_virtual() && col.storage_index.has_value())
+          [[likely]] {
+        descriptor.fields.push_back(CursorFieldSource{
+            .kind = CursorFieldSourceKind::RecordField,
+            .record_field = *col.storage_index,
+        });
+      } else {
+        auto field = CatalogFieldSource(table, column_id);
+        if (!field.has_value()) {
+          return std::unexpected(std::move(field.error()));
+        }
+        descriptor.fields.push_back(*field);
+      }
+    }
+    const auto real_flag =
+        source_column.affinity == TypeAffinity::Real ? std::uint8_t{1U} : std::uint8_t{0U};
+    const CursorFieldId fid{static_cast<std::uint32_t>(index)};
+    if (direct_append) [[likely]] {
+      source_field_real_affinity_.push_back(real_flag);
+      source_cursor_fields_.push_back(fid);
+    } else {
+      const std::size_t source_index = active_source_column_begin_ + index;
+      source_field_real_affinity_[source_index] = real_flag;
+      source_cursor_fields_[source_index] = fid;
+    }
+  }
+  auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(descriptor)),
+                                     "unable to add the read cursor descriptor");
+  if (!cursor.has_value()) {
+    return std::unexpected(std::move(cursor.error()));
+  }
+  read_registers_->cursor = *cursor;
+  return PublishSourceCursor(owner, *cursor, std::nullopt, false);
+}
+
+LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
   if (rowid_lookup_ != nullptr && rowid_lookup_->in_source.has_value()) {
     auto rel = AddInKeyRelationDescriptor(
         *rowid_lookup_->in_source, rowid_lookup_->direction == PhysicalScanDirection::Reverse);

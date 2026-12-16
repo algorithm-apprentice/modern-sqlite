@@ -1149,7 +1149,10 @@ std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
   }
   if (const auto* automatic = std::get_if<AutomaticCandidatePlan>(&selected.payload);
       automatic != nullptr) {
-    PhysicalAutomaticIndexNode node = *automatic->node;
+    if (!automatic->completed.has_value()) {
+      return std::unexpected(InvariantFailure("selected automatic loop was not completed"));
+    }
+    PhysicalAutomaticIndexNode node = *automatic->completed;
     node.direction = selected.direction;
     return node;
   }
@@ -1208,7 +1211,10 @@ std::expected<PhysicalNodePayload, OptimizerError> TakeJoinedAccessLeaf(
   }
   if (auto* automatic = std::get_if<AutomaticCandidatePlan>(&selected.payload);
       automatic != nullptr) {
-    PhysicalAutomaticIndexNode node = std::move(*automatic->node);
+    if (!automatic->completed.has_value()) {
+      return std::unexpected(InvariantFailure("selected automatic loop was not completed"));
+    }
+    PhysicalAutomaticIndexNode node = std::move(*automatic->completed);
     node.direction = selected.direction;
     return node;
   }

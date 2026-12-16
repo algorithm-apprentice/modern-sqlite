@@ -439,7 +439,15 @@ struct IndexCandidatePlan {
 };
 
 struct AutomaticCandidatePlan {
-  OptionalBox<PhysicalAutomaticIndexNode> node{};
+  std::size_t core_index = 0;
+  BoundSourceId source{0};
+  BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
+  std::optional<TableId> table{};
+  RootPageId table_root_page{};
+  std::optional<BoundQueryId> subquery{};
+  std::optional<PhysicalIndexEquality> initial_equality{};
+  OptionalBox<PhysicalAutomaticRange> range{};
+  OptionalBox<PhysicalAutomaticIndexNode> completed{};
   SmallBitset selected_terms{};
 };
 

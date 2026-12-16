@@ -53,60 +53,87 @@ LoweringResult<void> PlanLowerer::SetStreamingAggregateCoreContext(const Streami
 
   if (global_aggregate_query_) {
     global_representative_leaves_ = core.global_representative_leaves;
-    read_registers_->global_representative_registers.assign(
-        read_registers_->streaming_global_representative_registers.begin(),
-        read_registers_->streaming_global_representative_registers.begin() +
-            static_cast<std::ptrdiff_t>(global_representative_leaves_.size()));
-    if (auto mapped = MapAggregateLeafRegisters(
-            global_representative_leaves_, read_registers_->global_representative_registers,
-            read_registers_->global_representative_register_map);
-        !mapped.has_value()) {
-      return mapped;
+    if (!global_representative_leaves_.empty()) {
+      auto& rv = read_registers_->EnsureRepVecs();
+      rv.global_representative_registers.assign(
+          rv.streaming_global_representative_registers.begin(),
+          rv.streaming_global_representative_registers.begin() +
+              static_cast<std::ptrdiff_t>(global_representative_leaves_.size()));
+      if (auto mapped = MapAggregateLeafRegisters(global_representative_leaves_,
+                                                  rv.global_representative_registers,
+                                                  rv.global_representative_register_map);
+          !mapped.has_value()) {
+        return mapped;
+      }
+    } else if (read_registers_->rep_vecs.has_value()) {
+      read_registers_->rep_vecs->global_representative_registers.clear();
+      read_registers_->rep_vecs->global_representative_register_map.clear();
     }
   } else {
     global_representative_leaves_ = {};
-    read_registers_->global_representative_registers.clear();
-    read_registers_->global_representative_register_map.clear();
+    if (read_registers_->rep_vecs.has_value()) {
+      read_registers_->rep_vecs->global_representative_registers.clear();
+      read_registers_->rep_vecs->global_representative_register_map.clear();
+    }
   }
 
   if (grouped_aggregate_query_) {
-    if (read_registers_->streaming_grouped_representative_registers.size() <
-            aggregate_program_->representative_leaves.size() ||
-        read_registers_->streaming_grouped_retained_registers.size() <
-            core.grouped_retained_leaves.size()) {
+    const std::size_t need_rep = aggregate_program_->representative_leaves.size();
+    const std::size_t need_ret = core.grouped_retained_leaves.size();
+    const std::size_t have_rep =
+        read_registers_->rep_vecs.has_value()
+            ? read_registers_->rep_vecs->streaming_grouped_representative_registers.size()
+            : 0U;
+    const std::size_t have_ret =
+        read_registers_->rep_vecs.has_value()
+            ? read_registers_->rep_vecs->streaming_grouped_retained_registers.size()
+            : 0U;
+    if (have_rep < need_rep || have_ret < need_ret) {
       return std::unexpected(
           InternalFailure("streaming grouped aggregate register pool is incomplete"));
     }
-    read_registers_->grouped_representative_registers.assign(
-        read_registers_->streaming_grouped_representative_registers.begin(),
-        read_registers_->streaming_grouped_representative_registers.begin() +
-            static_cast<std::ptrdiff_t>(aggregate_program_->representative_leaves.size()));
-    if (auto mapped =
-            MapAggregateLeafRegisters(aggregate_program_->representative_leaves,
-                                      read_registers_->grouped_representative_registers,
-                                      read_registers_->grouped_representative_register_map);
-        !mapped.has_value()) {
-      return mapped;
+    if (need_rep != 0U) {
+      auto& rv = read_registers_->EnsureRepVecs();
+      rv.grouped_representative_registers.assign(
+          rv.streaming_grouped_representative_registers.begin(),
+          rv.streaming_grouped_representative_registers.begin() +
+              static_cast<std::ptrdiff_t>(need_rep));
+      if (auto mapped = MapAggregateLeafRegisters(aggregate_program_->representative_leaves,
+                                                  rv.grouped_representative_registers,
+                                                  rv.grouped_representative_register_map);
+          !mapped.has_value()) {
+        return mapped;
+      }
+    } else if (read_registers_->rep_vecs.has_value()) {
+      read_registers_->rep_vecs->grouped_representative_registers.clear();
+      read_registers_->rep_vecs->grouped_representative_register_map.clear();
     }
 
     grouped_retained_leaves_ = core.grouped_retained_leaves;
-    read_registers_->grouped_retained_leaf_registers.assign(
-        read_registers_->streaming_grouped_retained_registers.begin(),
-        read_registers_->streaming_grouped_retained_registers.begin() +
-            static_cast<std::ptrdiff_t>(grouped_retained_leaves_.size()));
-    if (auto mapped = MapAggregateLeafRegisters(grouped_retained_leaves_,
-                                                read_registers_->grouped_retained_leaf_registers,
-                                                read_registers_->grouped_sorted_register_map);
-        !mapped.has_value()) {
-      return mapped;
+    if (need_ret != 0U) {
+      auto& rv = read_registers_->EnsureRepVecs();
+      rv.grouped_retained_leaf_registers.assign(
+          rv.streaming_grouped_retained_registers.begin(),
+          rv.streaming_grouped_retained_registers.begin() + static_cast<std::ptrdiff_t>(need_ret));
+      if (auto mapped = MapAggregateLeafRegisters(grouped_retained_leaves_,
+                                                  rv.grouped_retained_leaf_registers,
+                                                  rv.grouped_sorted_register_map);
+          !mapped.has_value()) {
+        return mapped;
+      }
+    } else if (read_registers_->rep_vecs.has_value()) {
+      read_registers_->rep_vecs->grouped_retained_leaf_registers.clear();
+      read_registers_->rep_vecs->grouped_sorted_register_map.clear();
     }
     BuildGroupedKeyRegisterMap();
   } else {
-    read_registers_->grouped_representative_registers.clear();
-    read_registers_->grouped_representative_register_map.clear();
+    if (read_registers_->rep_vecs.has_value()) {
+      read_registers_->rep_vecs->grouped_representative_registers.clear();
+      read_registers_->rep_vecs->grouped_representative_register_map.clear();
+      read_registers_->rep_vecs->grouped_retained_leaf_registers.clear();
+      read_registers_->rep_vecs->grouped_sorted_register_map.clear();
+    }
     grouped_retained_leaves_.clear();
-    read_registers_->grouped_retained_leaf_registers.clear();
-    read_registers_->grouped_sorted_register_map.clear();
     grouped_key_expression_registers_.assign(expressions_.size(), std::nullopt);
   }
   return {};

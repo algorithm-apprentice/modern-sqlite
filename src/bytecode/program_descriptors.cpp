@@ -203,12 +203,15 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
                                            const ProgramLimits& limits) noexcept {
   OwnedBytesSummary summary{};
   const std::size_t max_bytes = limits.maximum_owned_bytes;
+  const auto empty_bounded = [](const auto& vec, std::size_t max_cap) noexcept {
+    return vec.empty() && vec.capacity() <= max_cap;
+  };
   // Fast zero-overflow-branch path for typical small/medium queries with default or large limits.
-  if (max_bytes >= (std::size_t{1} << 20U) && input.write_cursors.capacity() == 0U &&
-      input.sorters.capacity() == 0U && input.hash_joins.capacity() == 0U &&
-      input.relations.capacity() == 0U && input.record_comparisons.capacity() == 0U &&
-      input.windows.capacity() == 0U && input.conflict_deletes.capacity() == 0U &&
-      input.subroutines.capacity() == 0U && input.coroutines.capacity() == 0U &&
+  if (max_bytes >= (std::size_t{1} << 20U) && empty_bounded(input.write_cursors, 64U) &&
+      empty_bounded(input.sorters, 64U) && empty_bounded(input.hash_joins, 64U) &&
+      empty_bounded(input.relations, 64U) && empty_bounded(input.record_comparisons, 64U) &&
+      empty_bounded(input.windows, 64U) && empty_bounded(input.conflict_deletes, 64U) &&
+      empty_bounded(input.subroutines, 64U) && empty_bounded(input.coroutines, 64U) &&
       input.instructions.capacity() <= 4096U && input.constants.capacity() <= 4096U &&
       input.symbols.capacity() <= 4096U && input.cursors.capacity() <= 256U &&
       input.top_ns.capacity() <= 64U && input.hash_groups.capacity() <= 64U &&
@@ -224,15 +227,30 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
     std::size_t rb = (input.constants.capacity() * sizeof(SqlValue)) +
                      (input.symbols.capacity() * sizeof(std::string)) +
                      (input.cursors.capacity() * sizeof(ReadCursorDescriptor)) +
+                     (input.write_cursors.capacity() * sizeof(WriteCursorDescriptor)) +
+                     (input.sorters.capacity() * sizeof(OrderingRecordDescriptor)) +
                      (input.top_ns.capacity() * sizeof(OrderingRecordDescriptor)) +
                      (input.hash_groups.capacity() * sizeof(HashGroupDescriptor)) +
+                     (input.hash_joins.capacity() * sizeof(HashJoinDescriptor)) +
+                     (input.relations.capacity() * sizeof(OrderingRecordDescriptor)) +
+                     (input.record_comparisons.capacity() * sizeof(RecordComparisonDescriptor)) +
                      (input.result_columns.capacity() * sizeof(ResultColumnMetadata)) +
                      (input.instructions.capacity() * sizeof(Instruction)) +
-                     (input.aggregates.capacity() * sizeof(AggregateDescriptor));
+                     (input.aggregates.capacity() * sizeof(AggregateDescriptor)) +
+                     (input.windows.capacity() * sizeof(WindowDescriptor)) +
+                     (input.conflict_deletes.capacity() * sizeof(ConflictDeleteDescriptor)) +
+                     (input.subroutines.capacity() * sizeof(SubroutineDescriptor)) +
+                     (input.coroutines.capacity() * sizeof(CoroutineDescriptor));
     bool simple_ok = true;
+    std::size_t max_const_bytes = 0U;
     for (const auto& value : input.constants) {
       const SqlValueType t = value.type();
       if (t == SqlValueType::Text || t == SqlValueType::Blob || value.has_pointer()) [[unlikely]] {
+        if (const auto text = value.text_value(); text.has_value()) {
+          max_const_bytes = std::max(max_const_bytes, text->bytes().size());
+        } else if (const auto blob = value.blob_value(); blob.has_value()) {
+          max_const_bytes = std::max(max_const_bytes, blob->size());
+        }
         const std::size_t dyn_l = DynamicValueBytes(value, OwnedByteMeasure::LogicalSize);
         const std::size_t dyn_r = value.owned_capacity_bytes();
         if (dyn_l > (std::size_t{1} << 18U) || dyn_r > (std::size_t{1} << 18U)) {
@@ -308,6 +326,8 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
     if (simple_ok && lb <= max_bytes && rb <= max_bytes) [[likely]] {
       summary.logical = lb;
       summary.retained = rb;
+      summary.max_constant_bytes = max_const_bytes;
+      summary.has_max_constant_bytes = true;
       return summary;
     }
   }
@@ -359,12 +379,18 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
   for (const auto& value : input.constants) {
     const SqlValueType t = value.type();
     if (t == SqlValueType::Text || t == SqlValueType::Blob || value.has_pointer()) [[unlikely]] {
+      if (const auto text = value.text_value(); text.has_value()) {
+        summary.max_constant_bytes = std::max(summary.max_constant_bytes, text->bytes().size());
+      } else if (const auto blob = value.blob_value(); blob.has_value()) {
+        summary.max_constant_bytes = std::max(summary.max_constant_bytes, blob->size());
+      }
       if (!add_pair(DynamicValueBytes(value, OwnedByteMeasure::LogicalSize),
                     value.owned_capacity_bytes())) {
         return summary;
       }
     }
   }
+  summary.has_max_constant_bytes = true;
   if (!add_vec(input.symbols)) {
     return summary;
   }
@@ -1376,6 +1402,44 @@ ProgramResult<void> CheckTextAndMetadata(const ProgramInput& input) {
   return CheckResultColumnsTextAndMetadata(input);
 }
 
+void ResetProgramInputForPool(ProgramInput& input) noexcept {
+  const auto trim = [](auto& vec, std::size_t max_cap) noexcept {
+    if (!vec.empty()) {
+      vec.clear();
+    }
+    if (vec.capacity() > max_cap) {
+      std::remove_reference_t<decltype(vec)>{}.swap(vec);
+    }
+  };
+  input.schema_version = {};
+  input.statement_kind = ProgramStatementKind::Select;
+  input.transaction_access = ProgramTransactionAccess::Read;
+  input.rollback_mode = ProgramRollbackMode::TransactionScope;
+  input.write_effects = {};
+  input.mutation_result = {};
+  input.register_count = 0U;
+  input.parameter_count = 0U;
+  input.once_site_count = 0U;
+  input.requires_database_snapshot = false;
+  trim(input.constants, 64U);
+  trim(input.symbols, 32U);
+  trim(input.cursors, 16U);
+  trim(input.write_cursors, 16U);
+  trim(input.sorters, 8U);
+  trim(input.top_ns, 8U);
+  trim(input.hash_groups, 8U);
+  trim(input.hash_joins, 8U);
+  trim(input.relations, 8U);
+  trim(input.record_comparisons, 16U);
+  trim(input.result_columns, 32U);
+  trim(input.instructions, 256U);
+  trim(input.aggregates, 16U);
+  trim(input.windows, 8U);
+  trim(input.conflict_deletes, 8U);
+  trim(input.subroutines, 8U);
+  trim(input.coroutines, 8U);
+}
+
 }  // namespace modern_sqlite::bytecode_detail
 
 namespace modern_sqlite {
@@ -1423,37 +1487,81 @@ void RecycledProgramStorage::TryRecycle(std::shared_ptr<BytecodeProgram>& progra
     input.result_columns.clear();
     result_columns_ = std::move(input.result_columns);
   }
-  input.schema_version = {};
-  input.statement_kind = ProgramStatementKind::Select;
-  input.transaction_access = ProgramTransactionAccess::Read;
-  input.rollback_mode = ProgramRollbackMode::TransactionScope;
-  input.write_effects = {};
-  input.mutation_result = {};
-  input.register_count = 0U;
-  input.parameter_count = 0U;
-  input.once_site_count = 0U;
-  input.requires_database_snapshot = false;
-  trim(input.constants, 64U);
-  trim(input.symbols, 32U);
-  trim(input.cursors, 16U);
-  trim(input.write_cursors, 16U);
-  trim(input.sorters, 8U);
-  trim(input.top_ns, 8U);
-  trim(input.hash_groups, 8U);
-  trim(input.hash_joins, 8U);
-  trim(input.relations, 8U);
-  trim(input.record_comparisons, 16U);
-  trim(input.result_columns, 32U);
-  trim(input.instructions, 256U);
-  trim(input.aggregates, 16U);
-  trim(input.windows, 8U);
-  trim(input.conflict_deletes, 8U);
-  trim(input.subroutines, 8U);
-  trim(input.coroutines, 8U);
+  bytecode_detail::ResetProgramInputForPool(input);
   program->metrics_ = {};
+  program->execution_summary_ = {};
   trim(program->relation_borrowers_, 8U);
   trim(program->coroutine_ownership_, 16U);
   slot_ = std::move(program);
+}
+
+ProgramResult<void> RecycledProgramStorage::EmplaceBuilder(std::optional<ProgramBuilder>& target,
+                                                           SchemaVersionRequirement schema_version,
+                                                           ProgramResourceCounts resources,
+                                                           ProgramLimits limits) {
+  std::shared_ptr<BytecodeProgram> borrowed{};
+  if (static_cast<std::size_t>(resources.registers) <= limits.maximum_registers &&
+      static_cast<std::size_t>(resources.parameters) <= limits.maximum_parameters &&
+      slot_ != nullptr && slot_.use_count() == 1L) {
+    borrowed = std::move(slot_);
+  }
+  auto created = ProgramBuilder::EmplaceIntoWithSlot(target, schema_version, resources, limits,
+                                                     std::move(borrowed));
+  if (!created) {
+    return created;
+  }
+  return {};
+}
+
+ProgramResult<std::shared_ptr<BytecodeProgram>> RecycledProgramStorage::BuildShared(
+    ProgramBuilder&& builder, std::vector<ResultColumnMetadata> result_columns) {
+  const auto invalidate_builder = [&builder]() noexcept {
+    builder.owner_ = 0U;
+    builder.input_ = nullptr;
+    builder.borrowed_slot_.reset();
+    builder.owned_input_.reset();
+  };
+  if (auto ready = builder.PrepareForBuild(std::move(result_columns)); !ready) {
+    invalidate_builder();
+    return std::unexpected(ready.error());
+  }
+  auto verified = bytecode_detail::VerifyBuilderInput(*builder.input_, builder.limits_);
+  if (!verified) {
+    invalidate_builder();
+    return std::unexpected(verified.error());
+  }
+  if (builder.borrowed_slot_ != nullptr && builder.input_ == &builder.borrowed_slot_->input_) {
+    std::shared_ptr<BytecodeProgram> out = std::move(builder.borrowed_slot_);
+    invalidate_builder();
+    out->metrics_ = verified->metrics;
+    out->execution_summary_ = verified->execution_summary;
+    if (!verified->relation_borrowers.empty() || !out->relation_borrowers_.empty()) {
+      out->relation_borrowers_ = std::move(verified->relation_borrowers);
+    }
+    if (!verified->coroutine_ownership.empty() || !out->coroutine_ownership_.empty()) {
+      out->coroutine_ownership_ = std::move(verified->coroutine_ownership);
+    }
+    return out;
+  }
+  if (slot_ != nullptr && slot_.use_count() == 1L) {
+    bytecode_detail::MoveProgramInputForReuse(slot_->input_, *builder.input_);
+    invalidate_builder();
+    slot_->metrics_ = verified->metrics;
+    slot_->execution_summary_ = verified->execution_summary;
+    if (!verified->relation_borrowers.empty() || !slot_->relation_borrowers_.empty()) {
+      slot_->relation_borrowers_ = std::move(verified->relation_borrowers);
+    }
+    if (!verified->coroutine_ownership.empty() || !slot_->coroutine_ownership_.empty()) {
+      slot_->coroutine_ownership_ = std::move(verified->coroutine_ownership);
+    }
+    return std::move(slot_);
+  }
+  auto out = std::make_shared<BytecodeProgram>(
+      BytecodeProgram::ConstructTag{}, std::move(*builder.input_), verified->metrics,
+      std::move(verified->relation_borrowers), std::move(verified->coroutine_ownership),
+      verified->execution_summary);
+  invalidate_builder();
+  return out;
 }
 
 std::vector<ResultColumnMetadata> RecycledProgramStorage::TakeResultColumnsBuffer() noexcept {
@@ -1513,6 +1621,366 @@ std::vector<IndexColumnMetadata> RecycledProgramStorage::TakeIndexColumnsBuffer(
   }
   out.clear();
   return out;
+}
+
+std::string_view InstructionKindName(InstructionKind kind) noexcept {
+  switch (kind) {
+    case InstructionKind::Halt:
+      return "halt";
+    case InstructionKind::LoadConstant:
+      return "load_constant";
+    case InstructionKind::LoadParameter:
+      return "load_parameter";
+    case InstructionKind::Copy:
+      return "copy";
+    case InstructionKind::Unary:
+      return "unary";
+    case InstructionKind::Binary:
+      return "binary";
+    case InstructionKind::ApplyAffinity:
+      return "apply_affinity";
+    case InstructionKind::MustBeInteger:
+      return "must_be_integer";
+    case InstructionKind::RealAffinity:
+      return "real_affinity";
+    case InstructionKind::RealStorageAffinity:
+      return "real_storage_affinity";
+    case InstructionKind::Cast:
+      return "cast";
+    case InstructionKind::OpenRead:
+      return "open_read";
+    case InstructionKind::OpenMutation:
+      return "open_mutation";
+    case InstructionKind::OpenWrite:
+      return "open_write";
+    case InstructionKind::Close:
+      return "close";
+    case InstructionKind::CloseWrite:
+      return "close_write";
+    case InstructionKind::Rewind:
+      return "rewind";
+    case InstructionKind::Next:
+      return "next";
+    case InstructionKind::Last:
+      return "last";
+    case InstructionKind::Previous:
+      return "previous";
+    case InstructionKind::NullRow:
+      return "null_row";
+    case InstructionKind::CallSubroutine:
+      return "call_subroutine";
+    case InstructionKind::ReturnSubroutine:
+      return "return_subroutine";
+    case InstructionKind::ClearRowIdList:
+      return "clear_rowid_list";
+    case InstructionKind::AppendRowIdList:
+      return "append_rowid_list";
+    case InstructionKind::RewindRowIdList:
+      return "rewind_rowid_list";
+    case InstructionKind::NextRowIdList:
+      return "next_rowid_list";
+    case InstructionKind::SeekRowId:
+      return "seek_rowid";
+    case InstructionKind::SeekTableRowId:
+      return "seek_table_rowid";
+    case InstructionKind::SeekIndex:
+      return "seek_index";
+    case InstructionKind::CheckIndexRange:
+      return "check_index_range";
+    case InstructionKind::ReadField:
+      return "read_field";
+    case InstructionKind::ReadRowId:
+      return "read_rowid";
+    case InstructionKind::ResolveInsertRowId:
+      return "resolve_insert_rowid";
+    case InstructionKind::CheckInsertRowId:
+      return "check_insert_rowid";
+    case InstructionKind::CheckUpdateRowId:
+      return "check_update_rowid";
+    case InstructionKind::BuildTableRecord:
+      return "build_table_record";
+    case InstructionKind::CheckUniqueIndex:
+      return "check_unique_index";
+    case InstructionKind::InsertIndex:
+      return "insert_index";
+    case InstructionKind::InsertSorterIndex:
+      return "insert_sorter_index";
+    case InstructionKind::DeleteIndex:
+      return "delete_index";
+    case InstructionKind::InsertTable:
+      return "insert_table";
+    case InstructionKind::DeleteTable:
+      return "delete_table";
+    case InstructionKind::DeleteCurrentTable:
+      return "delete_current_table";
+    case InstructionKind::UpdateCurrentTable:
+      return "update_current_table";
+    case InstructionKind::UpdateTable:
+      return "update_table";
+    case InstructionKind::EnsureDatabaseInitialized:
+      return "ensure_database_initialized";
+    case InstructionKind::CreateTableRoot:
+      return "create_table_root";
+    case InstructionKind::CreateIndexRoot:
+      return "create_index_root";
+    case InstructionKind::ClearStat1:
+      return "clear_stat1";
+    case InstructionKind::ComputeIndexStat1:
+      return "compute_index_stat1";
+    case InstructionKind::ComputeTableStat1:
+      return "compute_table_stat1";
+    case InstructionKind::IncrementSchemaCookie:
+      return "increment_schema_cookie";
+    case InstructionKind::Compare:
+      return "compare";
+    case InstructionKind::CallScalar:
+      return "call_scalar";
+    case InstructionKind::CallColumnScalar:
+      return "call_column_scalar";
+    case InstructionKind::InitCoroutine:
+      return "init_coroutine";
+    case InstructionKind::ResumeCoroutine:
+      return "resume_coroutine";
+    case InstructionKind::YieldCoroutine:
+      return "yield_coroutine";
+    case InstructionKind::EndCoroutine:
+      return "end_coroutine";
+    case InstructionKind::CancelCoroutine:
+      return "cancel_coroutine";
+    case InstructionKind::EncodeRecord:
+      return "encode_record";
+    case InstructionKind::Move:
+      return "move";
+    case InstructionKind::InsertEncodedSorter:
+      return "insert_encoded_sorter";
+    case InstructionKind::InsertEncodedTopN:
+      return "insert_encoded_top_n";
+    case InstructionKind::Jump:
+      return "jump";
+    case InstructionKind::JumpIf:
+      return "jump_if";
+    case InstructionKind::ResultRow:
+      return "result_row";
+    case InstructionKind::OpenSorter:
+      return "open_sorter";
+    case InstructionKind::InsertSorter:
+      return "insert_sorter";
+    case InstructionKind::RewindSorter:
+      return "rewind_sorter";
+    case InstructionKind::ReadSorterField:
+      return "read_sorter_field";
+    case InstructionKind::NextSorter:
+      return "next_sorter";
+    case InstructionKind::ResetSorter:
+      return "reset_sorter";
+    case InstructionKind::CloseSorter:
+      return "close_sorter";
+    case InstructionKind::OpenTopN:
+      return "open_top_n";
+    case InstructionKind::CheckTopN:
+      return "check_top_n";
+    case InstructionKind::InsertTopN:
+      return "insert_top_n";
+    case InstructionKind::RewindTopN:
+      return "rewind_top_n";
+    case InstructionKind::ReadTopNField:
+      return "read_top_n_field";
+    case InstructionKind::NextTopN:
+      return "next_top_n";
+    case InstructionKind::ResetTopN:
+      return "reset_top_n";
+    case InstructionKind::CloseTopN:
+      return "close_top_n";
+    case InstructionKind::OpenRelation:
+      return "open_relation";
+    case InstructionKind::InsertRelation:
+      return "insert_relation";
+    case InstructionKind::ContainsRelation:
+      return "contains_relation";
+    case InstructionKind::DeleteRelation:
+      return "delete_relation";
+    case InstructionKind::RewindRelation:
+      return "rewind_relation";
+    case InstructionKind::ReadRelationField:
+      return "read_relation_field";
+    case InstructionKind::NextRelation:
+      return "next_relation";
+    case InstructionKind::PopRelation:
+      return "pop_relation";
+    case InstructionKind::ResetRelation:
+      return "reset_relation";
+    case InstructionKind::CloseRelation:
+      return "close_relation";
+    case InstructionKind::CompareRecords:
+      return "compare_records";
+    case InstructionKind::OpenAggregate:
+      return "open_aggregate";
+    case InstructionKind::StepAggregate:
+      return "step_aggregate";
+    case InstructionKind::FinalizeAggregate:
+      return "finalize_aggregate";
+    case InstructionKind::ResetAggregate:
+      return "reset_aggregate";
+    case InstructionKind::CloseAggregate:
+      return "close_aggregate";
+    case InstructionKind::EvaluateWindow:
+      return "evaluate_window";
+    case InstructionKind::CurrentTime:
+      return "current_time";
+    case InstructionKind::HaltConstraint:
+      return "halt_constraint";
+    case InstructionKind::CheckRowIdExists:
+      return "check_rowid_exists";
+    case InstructionKind::FindUniqueIndexConflict:
+      return "find_unique_index_conflict";
+    case InstructionKind::DeleteConflictingRow:
+      return "delete_conflicting_row";
+    case InstructionKind::LoadAutoIncrement:
+      return "load_autoincrement";
+    case InstructionKind::UpdateAutoIncrementMax:
+      return "update_autoincrement_max";
+    case InstructionKind::StoreAutoIncrement:
+      return "store_autoincrement";
+    case InstructionKind::Raise:
+      return "raise";
+    case InstructionKind::StrictTypeCheck:
+      return "strict_type_check";
+    case InstructionKind::FilterVirtualCursor:
+      return "filter_virtual_cursor";
+    case InstructionKind::OpenHashGroup:
+      return "open_hash_group";
+    case InstructionKind::StepHashGroup:
+      return "step_hash_group";
+    case InstructionKind::RewindHashGroup:
+      return "rewind_hash_group";
+    case InstructionKind::ReadHashGroupField:
+      return "read_hash_group_field";
+    case InstructionKind::NextHashGroup:
+      return "next_hash_group";
+    case InstructionKind::CloseHashGroup:
+      return "close_hash_group";
+    case InstructionKind::OpenHashJoin:
+      return "open_hash_join";
+    case InstructionKind::CheckHashJoin:
+      return "check_hash_join";
+    case InstructionKind::BuildHashJoin:
+      return "build_hash_join";
+    case InstructionKind::SealHashJoin:
+      return "seal_hash_join";
+    case InstructionKind::ProbeHashJoin:
+      return "probe_hash_join";
+    case InstructionKind::NextHashJoin:
+      return "next_hash_join";
+    case InstructionKind::ReadHashJoinField:
+      return "read_hash_join_field";
+    case InstructionKind::NullHashJoin:
+      return "null_hash_join";
+    case InstructionKind::CloseHashJoin:
+      return "close_hash_join";
+    case InstructionKind::CheckRelationLookup:
+      return "check_relation_lookup";
+    case InstructionKind::CheckRelationMembership:
+      return "check_relation_membership";
+    case InstructionKind::ProbeRelationMembership:
+      return "probe_relation_membership";
+    case InstructionKind::Once:
+      return "once";
+    case InstructionKind::SealRelation:
+      return "seal_relation";
+    case InstructionKind::SeekRelationPrefix:
+      return "seek_relation_prefix";
+    case InstructionKind::NextRelationPrefix:
+      return "next_relation_prefix";
+  }
+  return "unknown";
+}
+
+ErrorCode ProgramError::base_error_code() const noexcept {
+  switch (code) {
+    case ProgramErrorCode::InstructionLimitExceeded:
+    case ProgramErrorCode::RegisterLimitExceeded:
+    case ProgramErrorCode::CursorLimitExceeded:
+    case ProgramErrorCode::SorterLimitExceeded:
+    case ProgramErrorCode::TopNLimitExceeded:
+    case ProgramErrorCode::RelationLimitExceeded:
+    case ProgramErrorCode::RecordComparisonLimitExceeded:
+    case ProgramErrorCode::ParameterLimitExceeded:
+    case ProgramErrorCode::ConstantLimitExceeded:
+    case ProgramErrorCode::SymbolLimitExceeded:
+    case ProgramErrorCode::ResultColumnLimitExceeded:
+    case ProgramErrorCode::LabelLimitExceeded:
+    case ProgramErrorCode::OwnedBytesLimitExceeded:
+    case ProgramErrorCode::AnalysisLimitExceeded:
+    case ProgramErrorCode::AnalysisWorkLimitExceeded:
+    case ProgramErrorCode::AggregateLimitExceeded:
+    case ProgramErrorCode::HashGroupLimitExceeded:
+    case ProgramErrorCode::HashJoinLimitExceeded:
+      return ErrorCode::TooLarge;
+    case ProgramErrorCode::EmptyProgram:
+    case ProgramErrorCode::InvalidRootPage:
+    case ProgramErrorCode::InvalidCursorDescriptor:
+    case ProgramErrorCode::InvalidExecutionMetadata:
+    case ProgramErrorCode::InvalidRegister:
+    case ProgramErrorCode::InvalidRegisterRange:
+    case ProgramErrorCode::InvalidParameter:
+    case ProgramErrorCode::InvalidConstant:
+    case ProgramErrorCode::InvalidSymbol:
+    case ProgramErrorCode::InvalidCursor:
+    case ProgramErrorCode::InvalidSorter:
+    case ProgramErrorCode::InvalidTopN:
+    case ProgramErrorCode::InvalidRelation:
+    case ProgramErrorCode::InvalidRecordComparison:
+    case ProgramErrorCode::InvalidOrderingDescriptor:
+    case ProgramErrorCode::InvalidField:
+    case ProgramErrorCode::InvalidBranchTarget:
+    case ProgramErrorCode::InvalidEnumValue:
+    case ProgramErrorCode::InvalidText:
+    case ProgramErrorCode::ResultShapeMismatch:
+    case ProgramErrorCode::BranchRequiresLabel:
+    case ProgramErrorCode::InvalidBuilder:
+    case ProgramErrorCode::ForeignLabel:
+    case ProgramErrorCode::InvalidLabel:
+    case ProgramErrorCode::LabelAlreadyBound:
+    case ProgramErrorCode::UnboundLabel:
+    case ProgramErrorCode::LabelTargetOutOfRange:
+    case ProgramErrorCode::UninitializedRegister:
+    case ProgramErrorCode::CursorAlreadyOpen:
+    case ProgramErrorCode::CursorAlreadyClosed:
+    case ProgramErrorCode::CursorNotOpen:
+    case ProgramErrorCode::CursorNotPositioned:
+    case ProgramErrorCode::CursorStateConflict:
+    case ProgramErrorCode::CapabilityAlreadyOpen:
+    case ProgramErrorCode::CapabilityAlreadyClosed:
+    case ProgramErrorCode::CapabilityNotOpen:
+    case ProgramErrorCode::CapabilityNotWriting:
+    case ProgramErrorCode::CapabilityNotPositioned:
+    case ProgramErrorCode::CapabilityStateConflict:
+    case ProgramErrorCode::TopNCandidatePending:
+    case ProgramErrorCode::TopNCandidateRequired:
+    case ProgramErrorCode::RowIdOperationRequiresRowIdTable:
+    case ProgramErrorCode::IndexOperationRequiresIndex:
+    case ProgramErrorCode::FallthroughPastEnd:
+    case ProgramErrorCode::UnreachableInstruction:
+    case ProgramErrorCode::InvalidAggregate:
+    case ProgramErrorCode::InvalidAggregateDescriptor:
+    case ProgramErrorCode::InvalidSubroutine:
+    case ProgramErrorCode::InvalidSubroutineDescriptor:
+    case ProgramErrorCode::RecursiveSubroutine:
+    case ProgramErrorCode::InvalidSubroutineControl:
+    case ProgramErrorCode::InvalidCoroutine:
+    case ProgramErrorCode::InvalidCoroutineDescriptor:
+    case ProgramErrorCode::InvalidCoroutineControl:
+    case ProgramErrorCode::UninitializedCoroutine:
+    case ProgramErrorCode::CoroutineStateConflict:
+    case ProgramErrorCode::CoroutineRegisterConflict:
+    case ProgramErrorCode::InvalidOnceSite:
+    case ProgramErrorCode::InvalidHashGroup:
+    case ProgramErrorCode::InvalidHashGroupDescriptor:
+    case ProgramErrorCode::InvalidHashJoin:
+    case ProgramErrorCode::InvalidHashJoinDescriptor:
+      return ErrorCode::Misuse;
+  }
+  return ErrorCode::Internal;
 }
 
 }  // namespace modern_sqlite

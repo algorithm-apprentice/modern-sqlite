@@ -1,10 +1,12 @@
 #ifndef MODERN_SQLITE_BASE_SMALL_VECTOR_HPP_
 #define MODERN_SQLITE_BASE_SMALL_VECTOR_HPP_
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <concepts>
 #include <cstddef>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <span>
@@ -17,12 +19,54 @@ namespace modern_sqlite::compiler_detail {
 // Contiguous inline-first dynamic array that avoids default-constructing unused inline slots.
 // Supports non-default-constructible and move-only element types with strict C++23 lifetime
 // management (implicit-lifetime array T[InlineCap] in aligned std::byte storage + std::launder;
+// single-allocation heap spill owned by std::unique_ptr<T, HeapDeleter> via std::allocator<T>;
 // no reinterpret_cast, no inactive union member access, no owning raw pointers).
 template <typename T, std::size_t InlineCap>
 class SmallVector final {
   static_assert(InlineCap > 0U, "SmallVector requires a positive inline capacity");
 
   using RawArray = T[InlineCap];  // NOLINT(modernize-avoid-c-arrays)
+
+  struct HeapDeleter {
+    std::size_t capacity = 0U;
+
+    void operator()(T* ptr) const noexcept {
+      if (ptr != nullptr) {
+        std::allocator<T>{}.deallocate(ptr, capacity);
+      }
+    }
+  };
+
+  using HeapPtr = std::unique_ptr<T, HeapDeleter>;
+
+  struct ConstructedGuard {
+    T* base;
+    std::size_t count = 0U;
+
+    ~ConstructedGuard() noexcept {
+      if constexpr (!std::is_trivially_destructible_v<T>) {
+        while (count > 0U) {
+          std::destroy_at(base + (--count));
+        }
+      }
+    }
+
+    void Commit() noexcept { count = 0U; }
+  };
+
+  struct SingleElementGuard {
+    T* slot = nullptr;
+
+    ~SingleElementGuard() noexcept {
+      if constexpr (!std::is_trivially_destructible_v<T>) {
+        if (slot != nullptr) {
+          std::destroy_at(slot);
+        }
+      }
+    }
+
+    void Commit() noexcept { slot = nullptr; }
+  };
 
  public:
   using value_type = T;
@@ -32,34 +76,33 @@ class SmallVector final {
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   SmallVector() noexcept = default;
 
-  ~SmallVector() { DestroyInline(); }
+  ~SmallVector() { DestroyElements(data(), size_); }
 
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   SmallVector(const SmallVector& other)
     requires std::copy_constructible<T>
   {
+    if (other.size_ == 0U) {
+      return;
+    }
+    const T* const src = other.data();
     if (other.size_ <= InlineCap) {
       T* const dst = InlineData();
-      std::size_t constructed = 0U;
-      try {
-        for (; constructed < other.size_; ++constructed) {
-          std::construct_at(dst + constructed, other[constructed]);
-        }
-      } catch (...) {
-        while (constructed > 0U) {
-          std::destroy_at(dst + (--constructed));
-        }
-        throw;
+      ConstructedGuard guard{dst, 0U};
+      for (; guard.count < other.size_; ++guard.count) {
+        std::construct_at(dst + guard.count, src[guard.count]);
       }
+      guard.Commit();
       size_ = other.size_;
-      on_heap_ = false;
     } else {
-      heap_.reserve(other.size_);
-      for (std::size_t i = 0U; i < other.size_; ++i) {
-        heap_.push_back(other[i]);
+      HeapPtr next = AllocateHeap(other.size_);
+      ConstructedGuard guard{next.get(), 0U};
+      for (; guard.count < other.size_; ++guard.count) {
+        std::construct_at(next.get() + guard.count, src[guard.count]);
       }
-      size_ = heap_.size();
-      on_heap_ = true;
+      guard.Commit();
+      heap_ = std::move(next);
+      size_ = other.size_;
     }
   }
 
@@ -82,21 +125,24 @@ class SmallVector final {
   SmallVector& operator=(SmallVector&& other) noexcept(std::is_nothrow_move_constructible_v<T>) {
     if (this != &other) {
       clear();
-      heap_.clear();
-      on_heap_ = false;
+      ReleaseHeap();
       MoveFrom(std::move(other));
     }
     return *this;
   }
 
-  [[nodiscard]] T* data() noexcept { return on_heap_ ? heap_.data() : InlineData(); }
-  [[nodiscard]] const T* data() const noexcept { return on_heap_ ? heap_.data() : InlineData(); }
+  [[nodiscard]] T* data() noexcept { return heap_ != nullptr ? heap_.get() : InlineData(); }
+  [[nodiscard]] const T* data() const noexcept {
+    return heap_ != nullptr ? heap_.get() : InlineData();
+  }
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
   [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
   [[nodiscard]] std::size_t capacity() const noexcept {
-    return on_heap_ ? heap_.capacity() : InlineCap;
+    return heap_ != nullptr ? heap_.get_deleter().capacity : InlineCap;
   }
-  [[nodiscard]] std::size_t max_size() const noexcept { return heap_.max_size(); }
+  [[nodiscard]] std::size_t max_size() const noexcept {
+    return std::allocator_traits<std::allocator<T>>::max_size(std::allocator<T>{});
+  }
 
   [[nodiscard]] std::span<T> span() noexcept { return std::span<T>{data(), size_}; }
   [[nodiscard]] std::span<const T> span() const noexcept {
@@ -105,11 +151,11 @@ class SmallVector final {
 
   [[nodiscard]] T& operator[](std::size_t index) noexcept {
     assert(index < size_);
-    return on_heap_ ? heap_[index] : InlineData()[index];
+    return data()[index];
   }
   [[nodiscard]] const T& operator[](std::size_t index) const noexcept {
     assert(index < size_);
-    return on_heap_ ? heap_[index] : InlineData()[index];
+    return data()[index];
   }
   [[nodiscard]] T& front() noexcept { return (*this)[0U]; }
   [[nodiscard]] const T& front() const noexcept { return (*this)[0U]; }
@@ -122,33 +168,24 @@ class SmallVector final {
   [[nodiscard]] const_iterator end() const noexcept { return data() + size_; }
 
   void reserve(std::size_t new_cap) {
-    if (!on_heap_) {
-      if (new_cap <= InlineCap) {
-        return;
-      }
-      SpillToHeap(new_cap);
-    } else if (new_cap > heap_.capacity()) {
-      heap_.reserve(new_cap);
+    if (new_cap <= capacity()) {
+      return;
     }
+    ReallocateToHeap(new_cap);
   }
 
   void clear() noexcept {
-    if (on_heap_) {
-      heap_.clear();
-      size_ = 0U;
-    } else {
-      DestroyInline();
-    }
+    DestroyElements(data(), size_);
+    size_ = 0U;
   }
 
   void clear_and_trim(std::size_t max_retained_capacity) noexcept {
-    if (size_ == 0U && !on_heap_) {
+    if (size_ == 0U && heap_ == nullptr) {
       return;
     }
     clear();
-    if (on_heap_ && heap_.capacity() > max_retained_capacity) {
-      std::vector<T>{}.swap(heap_);
-      on_heap_ = false;
+    if (heap_ != nullptr && heap_.get_deleter().capacity > max_retained_capacity) {
+      ReleaseHeap();
     }
   }
 
@@ -157,6 +194,12 @@ class SmallVector final {
     requires std::copy_constructible<T>
   {
     clear();
+    if constexpr (std::random_access_iterator<InputIt>) {
+      const auto dist = last - first;
+      if (dist > 0) {
+        reserve(static_cast<std::size_t>(dist));
+      }
+    }
     for (; first != last; ++first) {
       push_back(*first);
     }
@@ -164,41 +207,47 @@ class SmallVector final {
 
   void resize(std::size_t new_size) {
     if (new_size < size_) {
-      if (on_heap_) {
-        heap_.resize(new_size);
-        size_ = new_size;
-      } else {
-        T* const ptr = InlineData();
+      if constexpr (!std::is_trivially_destructible_v<T>) {
+        T* const ptr = data();
         while (size_ > new_size) {
           std::destroy_at(ptr + (--size_));
         }
+      } else {
+        size_ = new_size;
       }
       return;
     }
     if (new_size == size_) {
       return;
     }
-    if (!on_heap_ && new_size <= InlineCap) {
-      T* const ptr = InlineData();
-      const std::size_t old_size = size_;
-      try {
-        while (size_ < new_size) {
-          std::construct_at(ptr + size_);
-          ++size_;
-        }
-      } catch (...) {
-        while (size_ > old_size) {
-          std::destroy_at(ptr + (--size_));
-        }
-        throw;
+    if (new_size <= capacity()) {
+      T* const ptr = data();
+      ConstructedGuard guard{ptr + size_, 0U};
+      const std::size_t add = new_size - size_;
+      for (; guard.count < add; ++guard.count) {
+        std::construct_at(ptr + size_ + guard.count);
       }
+      guard.Commit();
+      size_ = new_size;
       return;
     }
-    if (!on_heap_) {
-      SpillToHeap(new_size);
+    HeapPtr next = AllocateHeap(new_size);
+    T* const dst = next.get();
+    ConstructedGuard moved_guard{dst, 0U};
+    T* const src = data();
+    for (; moved_guard.count < size_; ++moved_guard.count) {
+      std::construct_at(dst + moved_guard.count, std::move_if_noexcept(src[moved_guard.count]));
     }
-    heap_.resize(new_size);
-    size_ = heap_.size();
+    ConstructedGuard added_guard{dst + size_, 0U};
+    const std::size_t add = new_size - size_;
+    for (; added_guard.count < add; ++added_guard.count) {
+      std::construct_at(dst + size_ + added_guard.count);
+    }
+    moved_guard.Commit();
+    added_guard.Commit();
+    DestroyElements(src, size_);
+    heap_ = std::move(next);
+    size_ = new_size;
   }
 
   template <typename Range>
@@ -211,79 +260,87 @@ class SmallVector final {
   void assign(std::size_t count, const T& value)
     requires std::copy_constructible<T>
   {
-    // Copy value before mutating *this so self-aliasing calls like vec.assign(n, vec[0]) are safe.
-    const T copy(value);
-    if (!on_heap_ && count <= InlineCap) {
+    if (count == 0U) {
       clear();
-      T* const ptr = InlineData();
-      while (size_ < count) {
-        std::construct_at(ptr + size_, copy);
-        ++size_;
-      }
       return;
     }
-    // Build the replacement heap buffer first so exceptions never leave size_/on_heap_ desynced.
-    std::vector<T> next(count, copy);
-    DestroyInline();
+    // Copy value before mutating *this so self-aliasing calls like vec.assign(n, vec[0]) are safe.
+    const T copy(value);
+    if (count <= capacity() && (heap_ == nullptr || std::is_nothrow_copy_constructible_v<T>)) {
+      clear();
+      T* const ptr = data();
+      ConstructedGuard guard{ptr, 0U};
+      for (; guard.count < count; ++guard.count) {
+        std::construct_at(ptr + guard.count, copy);
+      }
+      guard.Commit();
+      size_ = count;
+      return;
+    }
+    // Build the replacement heap buffer first so exceptions leave *this unmodified.
+    HeapPtr next = AllocateHeap(count);
+    T* const dst = next.get();
+    ConstructedGuard guard{dst, 0U};
+    for (; guard.count < count; ++guard.count) {
+      std::construct_at(dst + guard.count, copy);
+    }
+    guard.Commit();
+    DestroyElements(data(), size_);
     heap_ = std::move(next);
-    on_heap_ = true;
-    size_ = heap_.size();
+    size_ = count;
   }
 
   void push_back(const T& value)
     requires std::copy_constructible<T>
   {
-    if (!on_heap_ && size_ < InlineCap) [[likely]] {
-      std::construct_at(InlineData() + size_, value);
+    T* const ptr = data();
+    if (size_ < capacity()) [[likely]] {
+      std::construct_at(ptr + size_, value);
       ++size_;
       return;
     }
-    PushBackSlow(value);
+    static_cast<void>(GrowAndEmplace(value));
   }
 
   void push_back(T&& value) {
-    if (!on_heap_ && size_ < InlineCap) [[likely]] {
-      std::construct_at(InlineData() + size_, std::move(value));
+    T* const ptr = data();
+    if (size_ < capacity()) [[likely]] {
+      std::construct_at(ptr + size_, std::move(value));
       ++size_;
       return;
     }
-    PushBackSlow(std::move(value));
+    static_cast<void>(GrowAndEmplace(std::move(value)));
   }
 
   template <typename... Args>
   T& emplace_back(Args&&... args) {
-    if (!on_heap_ && size_ < InlineCap) [[likely]] {
-      T* const ptr = std::construct_at(InlineData() + size_, std::forward<Args>(args)...);
+    T* const ptr = data();
+    if (size_ < capacity()) [[likely]] {
+      T* const slot = std::construct_at(ptr + size_, std::forward<Args>(args)...);
       ++size_;
-      return *ptr;
+      return *slot;
     }
-    return EmplaceBackSlow(std::forward<Args>(args)...);
+    return GrowAndEmplace(std::forward<Args>(args)...);
   }
 
   void pop_back() noexcept {
     assert(size_ > 0U);
-    if (on_heap_) {
-      heap_.pop_back();
-      --size_;
-    } else {
-      --size_;
-      std::destroy_at(InlineData() + size_);
+    --size_;
+    if constexpr (!std::is_trivially_destructible_v<T>) {
+      std::destroy_at(data() + size_);
     }
   }
 
   void erase_at(std::size_t index) {
     assert(index < size_);
-    if (on_heap_) {
-      heap_.erase(heap_.begin() + static_cast<std::ptrdiff_t>(index));
-      size_ = heap_.size();
-      return;
-    }
-    T* const ptr = InlineData();
+    T* const ptr = data();
     for (std::size_t i = index + 1U; i < size_; ++i) {
       ptr[i - 1U] = std::move(ptr[i]);
     }
     --size_;
-    std::destroy_at(ptr + size_);
+    if constexpr (!std::is_trivially_destructible_v<T>) {
+      std::destroy_at(ptr + size_);
+    }
   }
 
   iterator erase(const_iterator pos) {
@@ -293,43 +350,37 @@ class SmallVector final {
   }
 
   iterator erase(const_iterator first, const_iterator last) {
-    const auto start = static_cast<std::size_t>(first - data());
-    const auto finish = static_cast<std::size_t>(last - data());
+    T* const ptr = data();
+    const auto start = static_cast<std::size_t>(first - ptr);
+    const auto finish = static_cast<std::size_t>(last - ptr);
     assert(start <= finish && finish <= size_);
     if (start == finish) {
-      return data() + start;
-    }
-    if (on_heap_) {
-      heap_.erase(heap_.begin() + static_cast<std::ptrdiff_t>(start),
-                  heap_.begin() + static_cast<std::ptrdiff_t>(finish));
-      size_ = heap_.size();
-      return heap_.data() + start;
+      return ptr + start;
     }
     const std::size_t count = finish - start;
     const std::size_t target_size = size_ - count;
-    T* const ptr = InlineData();
     for (std::size_t i = finish; i < size_; ++i) {
       ptr[i - count] = std::move(ptr[i]);
     }
-    while (size_ > target_size) {
-      std::destroy_at(ptr + (--size_));
+    if constexpr (!std::is_trivially_destructible_v<T>) {
+      while (size_ > target_size) {
+        std::destroy_at(ptr + (--size_));
+      }
+    } else {
+      size_ = target_size;
     }
     return ptr + start;
   }
 
   [[nodiscard]] std::vector<T> ReleaseAsVector() {
-    if (on_heap_) {
-      size_ = 0U;
-      on_heap_ = false;
-      return std::move(heap_);
-    }
     std::vector<T> out;
     out.reserve(size_);
-    T* const ptr = InlineData();
+    T* const ptr = data();
     for (std::size_t i = 0U; i < size_; ++i) {
       out.push_back(std::move_if_noexcept(ptr[i]));
     }
-    DestroyInline();
+    clear();
+    ReleaseHeap();
     return out;
   }
 
@@ -342,52 +393,34 @@ class SmallVector final {
     return *std::launder(static_cast<const RawArray*>(static_cast<const void*>(raw_.data())));
   }
 
-  void PushBackSlow(const T& value)
-    requires std::copy_constructible<T>
-  {
-    if (!on_heap_) {
-      static_cast<void>(SpillAndEmplace(value));
-      return;
+  [[nodiscard]] HeapPtr AllocateHeap(std::size_t cap) {
+    if (cap > max_size()) {
+      throw std::bad_alloc{};
     }
-    heap_.push_back(value);
-    size_ = heap_.size();
+    return HeapPtr(std::allocator<T>{}.allocate(cap), HeapDeleter{cap});
   }
 
-  void PushBackSlow(T&& value) {
-    if (!on_heap_) {
-      static_cast<void>(SpillAndEmplace(std::move(value)));
-      return;
-    }
-    heap_.push_back(std::move(value));
-    size_ = heap_.size();
+  void ReleaseHeap() noexcept {
+    heap_.reset();
+    heap_.get_deleter().capacity = 0U;
   }
 
-  template <typename... Args>
-  T& EmplaceBackSlow(Args&&... args) {
-    if (!on_heap_) {
-      return SpillAndEmplace(std::forward<Args>(args)...);
-    }
-    T& ref = heap_.emplace_back(std::forward<Args>(args)...);
-    size_ = heap_.size();
-    return ref;
-  }
-
-  void DestroyInline() noexcept {
-    if (!on_heap_) {
-      T* const ptr = InlineData();
-      while (size_ > 0U) {
-        std::destroy_at(ptr + (--size_));
+  static void DestroyElements(T* ptr, std::size_t count) noexcept {
+    if constexpr (!std::is_trivially_destructible_v<T>) {
+      while (count > 0U) {
+        std::destroy_at(ptr + (--count));
       }
+    } else {
+      static_cast<void>(ptr);
+      static_cast<void>(count);
     }
   }
 
   void MoveFrom(SmallVector&& other) noexcept(std::is_nothrow_move_constructible_v<T>) {
-    if (other.on_heap_) {
+    if (other.heap_ != nullptr) {
       heap_ = std::move(other.heap_);
-      size_ = heap_.size();
-      on_heap_ = true;
-      other.size_ = 0U;
-      other.on_heap_ = false;
+      other.heap_.get_deleter().capacity = 0U;
+      size_ = std::exchange(other.size_, 0U);
       return;
     }
     T* const dst = InlineData();
@@ -397,59 +430,61 @@ class SmallVector final {
         std::construct_at(dst + i, std::move(src[i]));
       }
     } else {
-      std::size_t moved = 0U;
-      try {
-        for (; moved < other.size_; ++moved) {
-          std::construct_at(dst + moved, std::move(src[moved]));
-        }
-      } catch (...) {
-        while (moved > 0U) {
-          std::destroy_at(dst + (--moved));
-        }
-        throw;
+      ConstructedGuard guard{dst, 0U};
+      for (; guard.count < other.size_; ++guard.count) {
+        std::construct_at(dst + guard.count, std::move(src[guard.count]));
       }
+      guard.Commit();
     }
     size_ = other.size_;
-    on_heap_ = false;
-    other.DestroyInline();
+    other.clear();
   }
 
-  void SpillToHeap(std::size_t new_cap) {
-    std::vector<T> next;
-    next.reserve(new_cap < size_ ? size_ : new_cap);
-    T* const ptr = InlineData();
-    for (std::size_t i = 0U; i < size_; ++i) {
-      next.push_back(std::move_if_noexcept(ptr[i]));
+  void ReallocateToHeap(std::size_t new_cap) {
+    const std::size_t target_cap = std::max(new_cap, size_);
+    HeapPtr next = AllocateHeap(target_cap);
+    T* const dst = next.get();
+    T* const src = data();
+    ConstructedGuard guard{dst, 0U};
+    for (; guard.count < size_; ++guard.count) {
+      std::construct_at(dst + guard.count, std::move_if_noexcept(src[guard.count]));
     }
-    DestroyInline();
+    guard.Commit();
+    DestroyElements(src, size_);
     heap_ = std::move(next);
-    on_heap_ = true;
-    size_ = heap_.size();
   }
 
   template <typename... Args>
-  T& SpillAndEmplace(Args&&... args) {
-    // Construct the incoming element BEFORE moving/destroying existing inline elements so
-    // aliasing calls (e.g. vec.push_back(vec[0])) and throwing constructors are completely safe.
-    T elem(std::forward<Args>(args)...);
-    std::vector<T> next;
-    next.reserve(InlineCap * 2U);
-    T* const ptr = InlineData();
-    for (std::size_t i = 0U; i < size_; ++i) {
-      next.push_back(std::move_if_noexcept(ptr[i]));
+  T& GrowAndEmplace(Args&&... args) {
+    const std::size_t max_n = max_size();
+    if (size_ >= max_n) {
+      throw std::bad_alloc{};
     }
-    next.push_back(std::move(elem));
-    DestroyInline();
+    const std::size_t cur_cap = capacity();
+    const std::size_t min_grow = std::max(InlineCap * 2U, std::size_t{4U});
+    const std::size_t new_cap = (cur_cap > max_n / 2U) ? max_n : std::max(cur_cap * 2U, min_grow);
+    HeapPtr next = AllocateHeap(new_cap);
+    T* const dst = next.get();
+    // Construct the incoming element first so aliasing arguments (e.g. vec.push_back(vec[0]))
+    // remain valid and throwing constructors leave *this untouched.
+    T* const placed = std::construct_at(dst + size_, std::forward<Args>(args)...);
+    SingleElementGuard elem_guard{placed};
+    T* const src = data();
+    ConstructedGuard moved_guard{dst, 0U};
+    for (; moved_guard.count < size_; ++moved_guard.count) {
+      std::construct_at(dst + moved_guard.count, std::move_if_noexcept(src[moved_guard.count]));
+    }
+    moved_guard.Commit();
+    elem_guard.Commit();
+    DestroyElements(src, size_);
     heap_ = std::move(next);
-    on_heap_ = true;
-    size_ = heap_.size();
-    return heap_.back();
+    ++size_;
+    return dst[size_ - 1U];
   }
 
   alignas(T) std::array<std::byte, sizeof(T) * InlineCap> raw_;
-  std::vector<T> heap_{};
+  HeapPtr heap_{};
   std::size_t size_ = 0U;
-  bool on_heap_ = false;
 };
 
 }  // namespace modern_sqlite::compiler_detail

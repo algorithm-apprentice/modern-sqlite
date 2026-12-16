@@ -130,6 +130,22 @@ template <std::size_t MaxInsns>
   const std::size_t edge_words = std::max<std::size_t>(cfg.state_words, 1U);
   std::size_t remaining_edge_words = limits.maximum_analysis_edge_words;
 
+  const bool peek_is_write =
+      input.transaction_access == ProgramTransactionAccess::Write || !input.write_cursors.empty();
+  std::uint64_t peek_mask = 0U;
+  if (read_cursor_count != 0U &&
+      (!peek_is_write || (read_cursor_count == 1U && !input.write_cursors.empty()))) {
+    for (std::size_t i = 0U; i < read_cursor_count; ++i) {
+      if (input.cursors[i].database_index == 0U &&
+          input.cursors[i].storage == CursorStorageKind::RowIdTable) {
+        peek_mask |= (std::uint64_t{1} << i);
+      }
+    }
+  }
+  std::uint64_t compare_collation_mask = 0U;
+  bool compare_collation_overflow = false;
+  bool has_scalar_calls = false;
+
   const auto merge_edge_impl = [&](std::size_t target, FastPackedState incoming,
                                    bool is_jump) noexcept -> bool {
     if (target >= n || edge_words > remaining_edge_words) [[unlikely]] {
@@ -307,6 +323,11 @@ template <std::size_t MaxInsns>
               !reg_ok(op.output)) [[unlikely]] {
             return std::nullopt;
           }
+          if (op.collation.value() < 64U) [[likely]] {
+            compare_collation_mask |= (std::uint64_t{1} << op.collation.value());
+          } else {
+            compare_collation_overflow = true;
+          }
           const std::uint64_t req =
               (std::uint64_t{1} << op.left.value()) | (std::uint64_t{1} << op.right.value());
           if ((regs & req) != req) [[unlikely]] {
@@ -348,6 +369,7 @@ template <std::size_t MaxInsns>
               !range_ok(op.first_argument, op.argument_count) || !reg_ok(op.output)) [[unlikely]] {
             return std::nullopt;
           }
+          has_scalar_calls = true;
           const std::uint64_t req = RegRangeMask(op.first_argument.value(), op.argument_count);
           if ((regs & req) != req) [[unlikely]] {
             return std::nullopt;
@@ -363,6 +385,7 @@ template <std::size_t MaxInsns>
               GetCur2(curs, op.cursor.value()) != CursorState::Positioned) [[unlikely]] {
             return std::nullopt;
           }
+          has_scalar_calls = true;
           regs |=
               (std::uint64_t{1} << op.output.value()) | (std::uint64_t{1} << op.argument.value());
           break;
@@ -454,6 +477,7 @@ template <std::size_t MaxInsns>
               GetCur2(curs, c) == CursorState::Closed || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
+          peek_mask &= ~(std::uint64_t{1} << c);
           std::uint64_t c_pos = curs;
           SetCur2(c_pos, c, CursorState::Positioned);
           if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps},
@@ -476,6 +500,7 @@ template <std::size_t MaxInsns>
               GetCur2(curs, c) == CursorState::Closed || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
+          peek_mask &= ~(std::uint64_t{1} << c);
           std::uint64_t c_pos = curs;
           SetCur2(c_pos, c, CursorState::Positioned);
           if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps},
@@ -498,6 +523,7 @@ template <std::size_t MaxInsns>
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
+          peek_mask &= ~(std::uint64_t{1} << c);
           SetCur2(curs, c, CursorState::Unpositioned);
           break;
         }
@@ -511,6 +537,7 @@ template <std::size_t MaxInsns>
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
             return std::nullopt;
           }
+          peek_mask &= ~(std::uint64_t{1} << c);
           SetCur2(curs, c, CursorState::Unpositioned);
           break;
         }
@@ -522,6 +549,9 @@ template <std::size_t MaxInsns>
               GetCur2(curs, c) == CursorState::Closed ||
               (regs & (std::uint64_t{1} << op.key.value())) == 0ULL || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
+          }
+          if (op.mode != RowIdSeekMode::Equal) {
+            peek_mask &= ~(std::uint64_t{1} << c);
           }
           std::uint64_t c_pos = curs;
           SetCur2(c_pos, c, CursorState::Positioned);
@@ -542,6 +572,9 @@ template <std::size_t MaxInsns>
           const std::size_t c = op.cursor.value();
           if (c >= read_cursor_count || GetCur2(curs, c) == CursorState::Closed) [[unlikely]] {
             return std::nullopt;
+          }
+          if (peek_is_write || op.without_rowid_pk_count != 0U) {
+            peek_mask &= ~(std::uint64_t{1} << c);
           }
           const ReadCursorDescriptor& desc = input.cursors[c];
           if (op.without_rowid_pk_count > 0U) {
@@ -1106,6 +1139,16 @@ template <std::size_t MaxInsns>
               .processed_edge_words = limits.maximum_analysis_edge_words - remaining_edge_words,
               .reachable_instruction_count = reachable_count,
               .maximum_subroutine_depth = 0U,
+          },
+      .execution_summary =
+          ProgramExecutionSummary{
+              .peek_single_row_cursor_mask = peek_mask,
+              .compare_collation_mask = compare_collation_mask,
+              .max_constant_bytes = 0U,
+              .instruction_summary_valid = true,
+              .compare_collation_overflow = compare_collation_overflow,
+              .has_scalar_calls = has_scalar_calls,
+              .has_max_constant_bytes = false,
           },
       .relation_borrowers = {},
       .coroutine_ownership = {},

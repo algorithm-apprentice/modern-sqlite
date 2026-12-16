@@ -37,49 +37,27 @@ class BytecodeId final {
   std::uint32_t value_;
 };
 
-struct InstructionAddressTag;
-struct RegisterIdTag;
-struct CursorIdTag;
-struct WriteCursorIdTag;
-struct SorterIdTag;
-struct TopNIdTag;
-struct HashGroupIdTag;
-struct HashJoinIdTag;
-struct RelationIdTag;
-struct RecordComparisonIdTag;
-struct AggregateIdTag;
-struct WindowIdTag;
-struct ConflictDeleteIdTag;
-struct ParameterIdTag;
-struct ConstantIdTag;
-struct SymbolIdTag;
-struct RootPageNumberTag;
-struct CursorFieldIdTag;
-struct SubroutineIdTag;
-struct CoroutineIdTag;
-struct OnceIdTag;
-
-using InstructionAddress = BytecodeId<InstructionAddressTag>;
-using RegisterId = BytecodeId<RegisterIdTag>;
-using CursorId = BytecodeId<CursorIdTag>;
-using WriteCursorId = BytecodeId<WriteCursorIdTag>;
-using SorterId = BytecodeId<SorterIdTag>;
-using TopNId = BytecodeId<TopNIdTag>;
-using HashGroupId = BytecodeId<HashGroupIdTag>;
-using HashJoinId = BytecodeId<HashJoinIdTag>;
-using RelationId = BytecodeId<RelationIdTag>;
-using RecordComparisonId = BytecodeId<RecordComparisonIdTag>;
-using AggregateId = BytecodeId<AggregateIdTag>;
-using WindowId = BytecodeId<WindowIdTag>;
-using ConflictDeleteId = BytecodeId<ConflictDeleteIdTag>;
-using ParameterId = BytecodeId<ParameterIdTag>;
-using ConstantId = BytecodeId<ConstantIdTag>;
-using SymbolId = BytecodeId<SymbolIdTag>;
-using RootPageNumber = BytecodeId<RootPageNumberTag>;
-using CursorFieldId = BytecodeId<CursorFieldIdTag>;
-using SubroutineId = BytecodeId<SubroutineIdTag>;
-using CoroutineId = BytecodeId<CoroutineIdTag>;
-using OnceId = BytecodeId<OnceIdTag>;
+using InstructionAddress = BytecodeId<struct InstructionAddressTag>;
+using RegisterId = BytecodeId<struct RegisterIdTag>;
+using CursorId = BytecodeId<struct CursorIdTag>;
+using WriteCursorId = BytecodeId<struct WriteCursorIdTag>;
+using SorterId = BytecodeId<struct SorterIdTag>;
+using TopNId = BytecodeId<struct TopNIdTag>;
+using HashGroupId = BytecodeId<struct HashGroupIdTag>;
+using HashJoinId = BytecodeId<struct HashJoinIdTag>;
+using RelationId = BytecodeId<struct RelationIdTag>;
+using RecordComparisonId = BytecodeId<struct RecordComparisonIdTag>;
+using AggregateId = BytecodeId<struct AggregateIdTag>;
+using WindowId = BytecodeId<struct WindowIdTag>;
+using ConflictDeleteId = BytecodeId<struct ConflictDeleteIdTag>;
+using ParameterId = BytecodeId<struct ParameterIdTag>;
+using ConstantId = BytecodeId<struct ConstantIdTag>;
+using SymbolId = BytecodeId<struct SymbolIdTag>;
+using RootPageNumber = BytecodeId<struct RootPageNumberTag>;
+using CursorFieldId = BytecodeId<struct CursorFieldIdTag>;
+using SubroutineId = BytecodeId<struct SubroutineIdTag>;
+using CoroutineId = BytecodeId<struct CoroutineIdTag>;
+using OnceId = BytecodeId<struct OnceIdTag>;
 
 enum class SubroutineKind : std::uint8_t {
   Value,
@@ -1713,6 +1691,29 @@ struct ProgramVerificationMetrics {
   constexpr auto operator<=>(const ProgramVerificationMetrics&) const noexcept = default;
 };
 
+// Static execution facts extracted during verification so VM init avoids redundant full scans.
+struct ProgramExecutionSummary {
+  std::uint64_t peek_single_row_cursor_mask = 0U;
+  std::uint64_t compare_collation_mask = 0U;
+  std::size_t max_constant_bytes = 0U;
+  bool instruction_summary_valid = false;
+  bool compare_collation_overflow = false;
+  bool has_scalar_calls = false;
+  bool has_max_constant_bytes = false;
+
+  constexpr bool operator==(const ProgramExecutionSummary&) const noexcept = default;
+};
+
+struct EmissionCapacityHint {
+  std::size_t instructions = 0;
+  std::size_t labels = 0;
+  std::size_t constants = 0;
+  std::size_t symbols = 0;
+  std::size_t cursors = 0;
+  std::size_t write_cursors = 0;
+  std::size_t aggregates = 0;
+};
+
 [[nodiscard]] ProgramResult<ProgramVerificationMetrics> VerifyProgram(const ProgramInput& input,
                                                                       ProgramLimits limits = {});
 
@@ -1756,27 +1757,10 @@ class BytecodeProgram final {
   [[nodiscard]] bool requires_database_snapshot() const noexcept {
     return input_.requires_database_snapshot;
   }
-  [[nodiscard]] bool uses_extra_databases() const noexcept {
-    for (const ReadCursorDescriptor& c : input_.cursors) {
-      if (c.database_index != 0U) {
-        return true;
-      }
-    }
-    for (const WriteCursorDescriptor& wc : input_.write_cursors) {
-      if (wc.database_index != 0U) {
-        return true;
-      }
-    }
-    return false;
-  }
+  [[nodiscard]] bool uses_extra_databases() const noexcept;
   [[nodiscard]] bool writes_database(std::uint16_t database_index) const noexcept;
   [[nodiscard]] std::optional<std::uint16_t> extra_write_database_index() const noexcept;
-  [[nodiscard]] bool writes_main_database() const noexcept {
-    if (input_.transaction_access != ProgramTransactionAccess::Write) {
-      return false;
-    }
-    return writes_database(0U) || !uses_extra_databases();
-  }
+  [[nodiscard]] bool writes_main_database() const noexcept;
   [[nodiscard]] std::span<const SqlValue> constants() const noexcept { return input_.constants; }
   [[nodiscard]] std::span<const std::string> symbols() const noexcept { return input_.symbols; }
   [[nodiscard]] std::span<const ReadCursorDescriptor> cursors() const noexcept {
@@ -1827,6 +1811,9 @@ class BytecodeProgram final {
   [[nodiscard]] const ProgramVerificationMetrics& verification_metrics() const noexcept {
     return metrics_;
   }
+  [[nodiscard]] const ProgramExecutionSummary& execution_summary() const noexcept {
+    return execution_summary_;
+  }
 
   [[nodiscard]] const SqlValue& constant(ConstantId id) const noexcept;
   [[nodiscard]] std::string_view symbol(SymbolId id) const noexcept;
@@ -1875,16 +1862,19 @@ class BytecodeProgram final {
  public:
   BytecodeProgram(ConstructTag, ProgramInput input, ProgramVerificationMetrics metrics,
                   std::vector<std::optional<CursorId>> relation_borrowers,
-                  std::vector<std::optional<std::uint32_t>> coroutine_ownership) noexcept
+                  std::vector<std::optional<std::uint32_t>> coroutine_ownership,
+                  ProgramExecutionSummary execution_summary = {}) noexcept
       : BytecodeProgram(std::move(input), metrics, std::move(relation_borrowers),
-                        std::move(coroutine_ownership)) {}
+                        std::move(coroutine_ownership), execution_summary) {}
 
  private:
   BytecodeProgram(ProgramInput input, ProgramVerificationMetrics metrics,
                   std::vector<std::optional<CursorId>> relation_borrowers,
-                  std::vector<std::optional<std::uint32_t>> coroutine_ownership) noexcept
+                  std::vector<std::optional<std::uint32_t>> coroutine_ownership,
+                  ProgramExecutionSummary execution_summary = {}) noexcept
       : input_(std::move(input)),
         metrics_(metrics),
+        execution_summary_(execution_summary),
         relation_borrowers_(std::move(relation_borrowers)),
         coroutine_ownership_(std::move(coroutine_ownership)) {}
 
@@ -1892,6 +1882,7 @@ class BytecodeProgram final {
 
   ProgramInput input_;
   ProgramVerificationMetrics metrics_;
+  ProgramExecutionSummary execution_summary_{};
   std::vector<std::optional<CursorId>> relation_borrowers_;
   std::vector<std::optional<std::uint32_t>> coroutine_ownership_;
 };
@@ -1910,23 +1901,13 @@ class Label final {
   std::uint32_t index_;
 };
 
-struct EmissionCapacityHint {
-  std::size_t instructions = 0;
-  std::size_t labels = 0;
-  std::size_t constants = 0;
-  std::size_t symbols = 0;
-  std::size_t cursors = 0;
-  std::size_t write_cursors = 0;
-  std::size_t aggregates = 0;
-};
-
 class ProgramBuilder final {
  public:
   ProgramBuilder(const ProgramBuilder&) = delete;
   ProgramBuilder& operator=(const ProgramBuilder&) = delete;
   ProgramBuilder(ProgramBuilder&& other) noexcept;
   ProgramBuilder& operator=(ProgramBuilder&& other) noexcept;
-  ~ProgramBuilder() = default;
+  ~ProgramBuilder() noexcept;
 
   [[nodiscard]] static ProgramResult<ProgramBuilder> Create(SchemaVersionRequirement schema_version,
                                                             ProgramResourceCounts resources,
@@ -1971,12 +1952,16 @@ class ProgramBuilder final {
   [[nodiscard]] ProgramResult<void> ReserveInstructionCapacity(std::size_t count);
   [[nodiscard]] ProgramResult<void> ReserveLabelCapacity(std::size_t count);
   void HintEmissionCapacity(EmissionCapacityHint hint);
-  [[nodiscard]] std::span<const std::string> symbols() const noexcept { return input_.symbols; }
+  [[nodiscard]] std::span<const std::string> symbols() const noexcept {
+    return input_ != nullptr ? std::span<const std::string>{input_->symbols}
+                             : std::span<const std::string>{};
+  }
 
   [[nodiscard]] ProgramResult<Label> CreateLabel();
   [[nodiscard]] ProgramResult<void> BindLabel(Label label);
   [[nodiscard]] std::optional<Label> TryCreateLabelFast() noexcept {
-    if (owner_ == 0U || label_addresses_on_heap_ || label_address_count_ >= kInlineLabelAddresses ||
+    if (owner_ == 0U || input_ == nullptr || label_addresses_on_heap_ ||
+        label_address_count_ >= kInlineLabelAddresses ||
         label_address_count_ >= limits_.maximum_labels) [[unlikely]] {
       return std::nullopt;
     }
@@ -1984,12 +1969,12 @@ class ProgramBuilder final {
     return Label(owner_, static_cast<std::uint32_t>(label_address_count_++));
   }
   [[nodiscard]] bool TryBindLabelFast(Label label) noexcept {
-    if (owner_ == 0U || label_addresses_on_heap_ || label.owner_ != owner_ ||
+    if (owner_ == 0U || input_ == nullptr || label_addresses_on_heap_ || label.owner_ != owner_ ||
         label.index_ >= label_address_count_ ||
         inline_label_addresses_[label.index_] != kUnboundLabel) [[unlikely]] {
       return false;
     }
-    inline_label_addresses_[label.index_] = input_.instructions.size();
+    inline_label_addresses_[label.index_] = input_->instructions.size();
     return true;
   }
   [[nodiscard]] ProgramResult<InstructionAddress> Append(Instruction instruction);
@@ -2011,14 +1996,15 @@ class ProgramBuilder final {
                  requires(const std::decay_t<Op>& x) { x.no_conflict_target; } ||
                  requires(const std::decay_t<Op>& x) { x.already_seen_target; }))
   [[nodiscard]] bool TryAppendSimpleFast(Op&& op) noexcept {
-    if (owner_ == 0U || input_.instructions.size() >= input_.instructions.capacity() ||
-        input_.instructions.size() >= limits_.maximum_instructions ||
-        input_.instructions.size() >= std::numeric_limits<std::uint32_t>::max() ||
+    if (owner_ == 0U || input_ == nullptr ||
+        input_->instructions.size() >= input_->instructions.capacity() ||
+        input_->instructions.size() >= limits_.maximum_instructions ||
+        input_->instructions.size() >= std::numeric_limits<std::uint32_t>::max() ||
         sizeof(Instruction) > limits_.maximum_owned_bytes - owned_bytes_) [[unlikely]] {
       return false;
     }
     owned_bytes_ += sizeof(Instruction);
-    input_.instructions.emplace_back(std::in_place_type<std::decay_t<Op>>, std::forward<Op>(op));
+    input_->instructions.emplace_back(std::in_place_type<std::decay_t<Op>>, std::forward<Op>(op));
     return true;
   }
   [[nodiscard]] ProgramResult<InstructionAddress> EmitRewind(CursorId cursor, Label empty_target);
@@ -2119,8 +2105,11 @@ class ProgramBuilder final {
 
  public:
   ProgramBuilder(ConstructTag, std::uint64_t owner, SchemaVersionRequirement schema_version,
-                 ProgramResourceCounts resources, ProgramLimits limits) noexcept
-      : ProgramBuilder(owner, schema_version, resources, limits) {}
+                 ProgramResourceCounts resources, ProgramLimits limits,
+                 std::shared_ptr<BytecodeProgram> borrowed_slot = nullptr,
+                 std::unique_ptr<ProgramInput> owned_input = nullptr) noexcept
+      : ProgramBuilder(owner, schema_version, resources, limits, std::move(borrowed_slot),
+                       std::move(owned_input)) {}
 
   [[nodiscard]] ProgramResult<BytecodeProgram> Build(
       std::vector<ResultColumnMetadata> result_columns) &&;
@@ -2129,21 +2118,14 @@ class ProgramBuilder final {
 
  private:
   friend class RecycledProgramStorage;
+  struct ColdState;
+  [[nodiscard]] static ProgramResult<void> EmplaceIntoWithSlot(
+      std::optional<ProgramBuilder>& target, SchemaVersionRequirement schema_version,
+      ProgramResourceCounts resources, ProgramLimits limits,
+      std::shared_ptr<BytecodeProgram> borrowed_slot);
   [[nodiscard]] ProgramResult<void> PrepareForBuild(
       std::vector<ResultColumnMetadata> result_columns);
-  struct PendingSubroutine {
-    Label entry;
-    Label last;
-    SubroutineKind kind;
-  };
-
-  struct PendingCoroutine {
-    Label entry;
-    Label last;
-    RegisterId first_output;
-    std::uint32_t output_count;
-    CoroutineKind kind;
-  };
+  [[nodiscard]] ColdState& EnsureColdState();
 
   struct LabelPatch {
     std::uint32_t instruction_index = 0;
@@ -2152,7 +2134,9 @@ class ProgramBuilder final {
   };
 
   ProgramBuilder(std::uint64_t owner, SchemaVersionRequirement schema_version,
-                 ProgramResourceCounts resources, ProgramLimits limits) noexcept;
+                 ProgramResourceCounts resources, ProgramLimits limits,
+                 std::shared_ptr<BytecodeProgram> borrowed_slot,
+                 std::unique_ptr<ProgramInput> owned_input) noexcept;
 
   [[nodiscard]] ProgramResult<void> CheckLabel(Label label) const noexcept;
   [[nodiscard]] ProgramResult<void> CheckUsable() const noexcept;
@@ -2178,19 +2162,18 @@ class ProgramBuilder final {
   ProgramLimits limits_;
   std::size_t owned_bytes_ = 0;
   bool reserved_instruction_capacity_ = false;
-  ProgramInput input_;
+  std::unique_ptr<ProgramInput> owned_input_;
+  std::shared_ptr<BytecodeProgram> borrowed_slot_;
+  ProgramInput* input_ = nullptr;
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   std::array<LabelPatch, kInlineLabelPatches> inline_label_patches_;
-  std::vector<LabelPatch> label_patches_;
   std::size_t label_patch_count_ = 0U;
   bool label_patches_on_heap_ = false;
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   std::array<std::size_t, kInlineLabelAddresses> inline_label_addresses_;
-  std::vector<std::size_t> label_addresses_;
   std::size_t label_address_count_ = 0U;
   bool label_addresses_on_heap_ = false;
-  std::vector<PendingSubroutine> subroutine_regions_;
-  std::vector<PendingCoroutine> coroutine_regions_;
+  std::unique_ptr<ColdState> cold_;
 };
 
 }  // namespace modern_sqlite

@@ -180,6 +180,24 @@ class CursorCore final : public CursorState {
     return false;
   }
 
+  [[nodiscard]] bool TryPreviousLeafLocal(ByteView& local_payload_out,
+                                          std::int64_t* rowid_out = nullptr) noexcept {
+    if (state_ == BtreeCursorPhase::Valid && page_view_.has_value() && page_view_->is_leaf() &&
+        pager_->in_read_transaction() && pager_->data_version() == data_version_ &&
+        frame_count_ > 0U) {
+      if (auto& opt = frames_[frame_count_ - 1U]; opt.has_value() && opt->index > 0U) {
+        const std::size_t prev_index = opt->index - 1U;
+        if (page_view_->TryDecodeLeafLocalCell(prev_index, local_payload_out, rowid_out)) {
+          cell_view_.reset();
+          InvalidateOverflowPages();
+          opt->index = prev_index;
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   [[nodiscard]] bool TryBorrowLeafBatch(BtreeLeafBatch& out) const noexcept {
     if (state_ == BtreeCursorPhase::Valid && page_view_.has_value() && page_view_->is_leaf() &&
         pager_->in_read_transaction() && pager_->data_version() == data_version_ &&
