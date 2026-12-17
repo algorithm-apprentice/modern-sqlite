@@ -797,6 +797,63 @@ TEST(PageCache, SetCapacityPagesGrowsDirectLookupAndPreservesPivotHintWhenReques
   EXPECT_EQ(0U, high->index_pivot_hint().state);
 }
 
+TEST(PageCache, ZeroPinFastPeekAndAlreadyDirtySlotRespectExclusivePinAndDontWrite) {
+  auto cache = MakeCache(8, 4);
+  ASSERT_NE(nullptr, cache);
+  EXPECT_EQ(nullptr, cache->TryPeekCachedFrameFast(PageNumber{0}));
+  EXPECT_FALSE(cache->TryPeekBorrowableSlotFast(PageNumber{0}).valid());
+
+  {
+    auto p1 = cache->InsertExclusive(PageNumber{1}, MakePage(0x11));
+    ASSERT_TRUE(p1.has_value());
+    EXPECT_TRUE(p1->MarkDirty().has_value());
+    // While page 1 is exclusively pinned, fast peek and borrowable slot must reject it.
+    EXPECT_EQ(nullptr, cache->TryPeekCachedFrameFast(PageNumber{1}));
+    EXPECT_FALSE(cache->TryPeekBorrowableSlotFast(PageNumber{1}).valid());
+    const auto p2 = cache->Insert(PageNumber{2}, MakePage(0x22));
+    ASSERT_TRUE(p2.has_value());
+    // Page 2 is shared-pinned while exclusive_pin_count_ > 0: still peekable, not dirty-borrowable.
+    EXPECT_NE(nullptr, cache->TryPeekCachedFrameFast(PageNumber{2}));
+    const auto slot2 = cache->TryPeekBorrowableSlotFast(PageNumber{2});
+    ASSERT_TRUE(slot2.valid());
+    EXPECT_TRUE(cache->TryBorrowUnpinnedAlreadyDirtySlot(slot2, PageNumber{2}, true, true).empty());
+  }
+
+  // With total_pin_count_ == 0 and exclusive_pin_count_ == 0: dirty page 1 is directly borrowable.
+  const auto slot1 = cache->TryPeekBorrowableSlotFast(PageNumber{1});
+  ASSERT_TRUE(slot1.valid());
+  const MutableByteView borrowed1 =
+      cache->TryBorrowUnpinnedAlreadyDirtySlot(slot1, PageNumber{1}, true, true);
+  ASSERT_EQ(8U, borrowed1.size());
+  EXPECT_EQ(std::byte{0x11}, borrowed1[0]);
+  borrowed1[0] = std::byte{0x5A};
+
+  // While page 1 is shared-pinned (total_pin_count_ > 0), unpinned dirty borrow must reject it.
+  {
+    const auto shared = cache->Lookup(PageNumber{1});
+    ASSERT_TRUE(shared.has_value());
+    ASSERT_TRUE(shared->has_value());
+    EXPECT_EQ(std::byte{0x5A}, (**shared)->bytes()[0]);
+    EXPECT_TRUE(cache->TryBorrowUnpinnedAlreadyDirtySlot(slot1, PageNumber{1}, true, true).empty());
+  }
+
+  // Marking page 1 dont_write must block TryBorrowUnpinnedAlreadyDirtySlot until cleared.
+  {
+    auto ex = cache->LookupExclusive(PageNumber{1});
+    ASSERT_TRUE(ex.has_value());
+    ASSERT_TRUE(ex->has_value());
+    EXPECT_TRUE((**ex).MarkDontWrite().has_value());
+  }
+  EXPECT_TRUE(cache->TryBorrowUnpinnedAlreadyDirtySlot(slot1, PageNumber{1}, true, true).empty());
+  {
+    auto ex = cache->LookupExclusive(PageNumber{1});
+    ASSERT_TRUE(ex.has_value());
+    ASSERT_TRUE(ex->has_value());
+    EXPECT_TRUE((**ex).MarkDirty().has_value());
+  }
+  EXPECT_EQ(8U, cache->TryBorrowUnpinnedAlreadyDirtySlot(slot1, PageNumber{1}, true, true).size());
+}
+
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION
 TEST(PageCacheInstrumentation, CountsOnlyValidHitAndMissLookups) {
   using instrumentation::Counter;

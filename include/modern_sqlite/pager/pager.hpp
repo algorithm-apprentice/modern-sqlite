@@ -383,6 +383,18 @@ class Pager final {
     }
     return nullptr;
   }
+  // Faster cache accessor for write paths that have already validated an active write transaction
+  // with no write failure via BtreeWriterCore::IsActiveFast().
+  [[nodiscard]] const PageCache* TryFastWriteCacheForPeek() const noexcept {
+    if (!concurrent_tracking_ && cached_locking_page_ != 0U && cache_ != nullptr &&
+        (state_ == PagerState::WriterLocked || state_ == PagerState::WriterCacheModified ||
+         state_ == PagerState::WriterDatabaseModified) &&
+        !write_attempt_sealed_ && !final_image_ &&
+        (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages())) {
+      return cache_.get();
+    }
+    return nullptr;
+  }
   [[nodiscard]] Result<bool> ReadOverflowDirect(PageNumber page_number,
                                                 MutableByteView link_and_payload);
   // Mutable views from the consumed write pin must no longer be used.

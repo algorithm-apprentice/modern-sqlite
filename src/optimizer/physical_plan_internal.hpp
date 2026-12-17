@@ -364,7 +364,7 @@ struct IndexCandidateNode {
   RootPageId table_root_page{};
   IndexId index{};
   RootPageId index_root_page{};
-  compiler_detail::SmallVector<PhysicalIndexEquality, 1U> equalities{};
+  compiler_detail::SmallVector<PhysicalIndexEquality, 2U> equalities{};
   OptionalBox<PhysicalIndexRange> range{};
   bool covering = false;
   OptionalBox<std::vector<PhysicalCoveringIndexExpression>> covering_expressions{};

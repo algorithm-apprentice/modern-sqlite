@@ -1853,4 +1853,113 @@ LoweringResult<void> PlanLowerer::EmitInsert() {
   return Append(HaltInstruction{});
 }
 
+std::optional<std::uint32_t> PlanLowerer::TargetColumnIndex(const BoundMutationTarget& target,
+                                                            ColumnId column) noexcept {
+  const std::span<const BoundMutationColumn> columns = target.columns;
+  const auto found = std::ranges::find_if(columns, [column](const BoundMutationColumn& candidate) {
+    return candidate.column == column;
+  });
+  if (found == columns.end()) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint32_t>(std::distance(columns.begin(), found));
+}
+
+LoweringResult<bool> PlanLowerer::UpdateAssignmentsAffectIndex(
+    const BoundMutationTarget& target, std::span<const BoundUpdateAssignment> assignments,
+    const BoundIndexMaintenance& index) {
+  const bool rowid_assigned =
+      std::ranges::any_of(assignments, [](const BoundUpdateAssignment& assignment) {
+        return assignment.effective && assignment.target.rowid;
+      });
+  for (const BoundIndexTerm& term : index.terms) {
+    if (term.rowid) {
+      if (rowid_assigned) {
+        return true;
+      }
+      continue;
+    }
+    if (term.expression.has_value()) {
+      if (term.references_rowid && rowid_assigned) {
+        return true;
+      }
+      for (std::size_t col_idx = 0U;
+           col_idx < term.references_column.size() && col_idx < target.columns.size(); ++col_idx) {
+        if (!term.references_column[col_idx]) {
+          continue;
+        }
+        if (target.columns[col_idx].generated_kind != GeneratedColumnKind::None) {
+          return true;
+        }
+        if (target.columns[col_idx].rowid_alias && rowid_assigned) {
+          return true;
+        }
+        const ColumnId ref_col = target.columns[col_idx].column;
+        for (const BoundUpdateAssignment& assignment : assignments) {
+          if (assignment.effective && assignment.target.column == ref_col) {
+            return true;
+          }
+        }
+      }
+      continue;
+    }
+    if (!term.column.has_value()) {
+      return std::unexpected(
+          InternalFailure("bound index maintenance term has no physical source"));
+    }
+    const ColumnId indexed_column = term.column.value();
+    const std::optional<std::uint32_t> target_col_idx = TargetColumnIndex(target, indexed_column);
+    if (!target_col_idx.has_value()) {
+      return std::unexpected(
+          InternalFailure("bound index maintenance term targets an unknown column"));
+    }
+    if (target.columns[*target_col_idx].generated_kind != GeneratedColumnKind::None) {
+      return true;
+    }
+    for (const BoundUpdateAssignment& assignment : assignments) {
+      if (!assignment.effective || !assignment.target.column.has_value()) {
+        continue;
+      }
+      const ColumnId assigned_column = assignment.target.column.value();
+      if (!TargetColumnIndex(target, assigned_column).has_value()) {
+        return std::unexpected(
+            InternalFailure("effective UPDATE assignment targets an unknown column"));
+      }
+      if (assigned_column == indexed_column) {
+        return true;
+      }
+    }
+  }
+  if (index.partial_predicate.has_value()) {
+    if (index.partial_references_rowid && rowid_assigned) {
+      return true;
+    }
+    for (std::size_t col_idx = 0U;
+         col_idx < index.partial_references_column.size() && col_idx < target.columns.size();
+         ++col_idx) {
+      if (!index.partial_references_column[col_idx]) {
+        continue;
+      }
+      if (target.columns[col_idx].generated_kind != GeneratedColumnKind::None) {
+        return true;
+      }
+      if (target.columns[col_idx].rowid_alias && rowid_assigned) {
+        return true;
+      }
+      const ColumnId ref_col = target.columns[col_idx].column;
+      for (const BoundUpdateAssignment& assignment : assignments) {
+        if (assignment.effective && assignment.target.column == ref_col) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
+                                                     const BoundIndexMaintenance& index) {
+  return UpdateAssignmentsAffectIndex(update.target(), update.assignments(), index);
+}
+
 }  // namespace modern_sqlite::lowering_detail

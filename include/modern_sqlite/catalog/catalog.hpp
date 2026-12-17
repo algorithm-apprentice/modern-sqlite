@@ -286,6 +286,7 @@ struct CatalogIndex {
   bool unique = false;
   bool unique_not_null = false;
   bool standard_builtin_shape = false;
+  bool all_binary_collations = false;
   std::optional<ConflictAction> conflict_action{};
   std::size_t key_term_count = 0;
   std::vector<CatalogIndexTerm> terms{};

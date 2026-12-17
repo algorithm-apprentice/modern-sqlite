@@ -1052,15 +1052,74 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     return {};
   }
   read_registers_->in_relation.reset();
-  if (index_scan_ != nullptr ||
-      (rowid_lookup_ != nullptr && rowid_lookup_->in_source.has_value())) {
+  if (rowid_lookup_ != nullptr && rowid_lookup_->in_source.has_value()) {
     return AddCursorDescriptorSlow();
   }
   BoundSourceId owner{0};
   BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
   std::optional<TableId> access_table;
   std::uint32_t root_page = 0;
-  if (rowid_lookup_ != nullptr) {
+  if (index_scan_ != nullptr) {
+    if (index_scan_->covering ||
+        std::ranges::any_of(index_scan_->equalities, [](const PhysicalIndexEquality& eq) noexcept {
+          return eq.in_source.has_value();
+        })) {
+      return AddCursorDescriptorSlow();
+    }
+    const CatalogSnapshot& catalog = *bound_select_->catalog();
+    if (index_scan_->table.value >= catalog.tables().size() ||
+        index_scan_->index.value >= catalog.indexes().size()) [[unlikely]] {
+      return AddCursorDescriptorSlow();
+    }
+    const CatalogTable& tbl = catalog.table(index_scan_->table);
+    const CatalogIndex& idx = catalog.index(index_scan_->index);
+    if (tbl.without_rowid || !idx.all_binary_collations || !idx.standard_builtin_shape ||
+        idx.table != index_scan_->table || tbl.root_page != index_scan_->table_root_page ||
+        idx.root_page != index_scan_->index_root_page) {
+      return AddCursorDescriptorSlow();
+    }
+    auto binary = EnsureBinarySymbol();
+    if (!binary.has_value()) {
+      return std::unexpected(std::move(binary.error()));
+    }
+    const std::size_t term_count = idx.terms.size();
+    ReadCursorDescriptor idx_desc{
+        .root_page = RootPageNumber(idx.root_page.value),
+        .storage = CursorStorageKind::Index,
+        .record_field_count = static_cast<std::uint32_t>(term_count),
+        .fields = statement_.program_pool != nullptr
+                      ? statement_.program_pool->TakeCursorFieldsBuffer(1U)
+                      : std::vector<CursorFieldSource>{},
+        .index_columns = statement_.program_pool != nullptr
+                             ? statement_.program_pool->TakeIndexColumnsBuffer(term_count)
+                             : std::vector<IndexColumnMetadata>{},
+        .index_key_field_count =
+            static_cast<std::uint32_t>(idx.unique_not_null ? idx.key_term_count : term_count),
+        .database_index = idx.database_index,
+    };
+    idx_desc.fields.push_back(CursorFieldSource{
+        .kind = CursorFieldSourceKind::RecordField,
+        .record_field = static_cast<std::uint32_t>(term_count - 1U),
+    });
+    idx_desc.index_columns.resize(
+        term_count,
+        IndexColumnMetadata{.collation = *binary, .order = BytecodeSortOrder::Ascending});
+    for (std::size_t ti = 0U; ti < term_count; ++ti) {
+      if (idx.terms[ti].order == SortOrder::Descending) [[unlikely]] {
+        idx_desc.index_columns[ti].order = BytecodeSortOrder::Descending;
+      }
+    }
+    auto idx_cur = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(idx_desc)),
+                                        "unable to add the index cursor descriptor");
+    if (!idx_cur.has_value()) {
+      return std::unexpected(std::move(idx_cur.error()));
+    }
+    read_registers_->index_lookup_pk_count = 0U;
+    read_registers_->index_cursor = *idx_cur;
+    owner = index_scan_->source;
+    access_table = index_scan_->table;
+    root_page = index_scan_->table_root_page.value;
+  } else if (rowid_lookup_ != nullptr) {
     owner = rowid_lookup_->source;
     source_kind = rowid_lookup_->source_kind;
     access_table = rowid_lookup_->table;
@@ -1266,6 +1325,14 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
       descriptor.fields.reserve(index.terms.size());
     }
     descriptor.index_columns.reserve(index.terms.size());
+    std::optional<SymbolId> all_binary_sym;
+    if (index.all_binary_collations) [[likely]] {
+      auto bin = EnsureBinarySymbol();
+      if (!bin.has_value()) {
+        return std::unexpected(std::move(bin.error()));
+      }
+      all_binary_sym = *bin;
+    }
     compiler_detail::SmallBuffer<std::optional<std::uint32_t>, 32U> field_by_column;
     if (index_scan_->covering) {
       field_by_column.resize(table.columns.size());
@@ -1274,34 +1341,31 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
       const CatalogIndexTerm& term = index.terms[term_index];
       const auto field = static_cast<std::uint32_t>(term_index);
       if (index_scan_->covering) {
-        if (is_wr_pk) {
-          if (const auto* col = std::get_if<ColumnId>(&term.target);
-              col != nullptr && col->value < table.columns.size()) {
-            auto src = CatalogFieldSource(table.columns[col->value], field);
-            if (!src.has_value()) {
-              return std::unexpected(std::move(src.error()));
-            }
-            descriptor.fields.push_back(*src);
-          } else {
-            descriptor.fields.push_back(CursorFieldSource{
-                .kind = CursorFieldSourceKind::RecordField,
-                .record_field = field,
-            });
+        if (const auto* col = is_wr_pk ? std::get_if<ColumnId>(&term.target) : nullptr;
+            col != nullptr && col->value < table.columns.size()) {
+          auto src = CatalogFieldSource(table.columns[col->value], field);
+          if (!src.has_value()) {
+            return std::unexpected(std::move(src.error()));
           }
+          descriptor.fields.push_back(*src);
         } else {
-          descriptor.fields.push_back(CursorFieldSource{
-              .kind = CursorFieldSourceKind::RecordField,
-              .record_field = field,
-          });
+          descriptor.fields.push_back(
+              {.kind = CursorFieldSourceKind::RecordField, .record_field = field});
         }
       }
-      auto collation = term.collation_name == "BINARY" ? EnsureBinarySymbol()
-                                                       : SymbolForName(term.collation_name);
-      if (!collation.has_value()) {
-        return std::unexpected(std::move(collation.error()));
+      SymbolId coll_sym{0U};
+      if (all_binary_sym.has_value()) [[likely]] {
+        coll_sym = *all_binary_sym;
+      } else {
+        auto collation = term.collation_name == "BINARY" ? EnsureBinarySymbol()
+                                                         : SymbolForName(term.collation_name);
+        if (!collation.has_value()) {
+          return std::unexpected(std::move(collation.error()));
+        }
+        coll_sym = *collation;
       }
       descriptor.index_columns.push_back(IndexColumnMetadata{
-          .collation = *collation,
+          .collation = coll_sym,
           .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
                                                        : BytecodeSortOrder::Ascending,
       });
@@ -1430,59 +1494,46 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
                             : kMainDatabaseIndex,
   };
   std::optional<RelationId> materialized_relation;
-  if (source_kind == BoundSourceKind::Subquery) {
-    if (!access_subquery.has_value() || active_columns.empty() ||
-        active_columns.size() >= kMaximumRecordFieldCount) {
-      return std::unexpected(InternalFailure("derived table cursor shape is invalid"));
+  if (source_kind == BoundSourceKind::Subquery ||
+      source_kind == BoundSourceKind::RecursiveWorkingTable) {
+    if (active_columns.empty() || active_columns.size() >= kMaximumRecordFieldCount) {
+      return std::unexpected(InternalFailure("ephemeral table cursor shape is invalid"));
     }
-    auto binary = EnsureBinarySymbol();
-    if (!binary.has_value()) {
-      return std::unexpected(std::move(binary.error()));
-    }
-    OrderingRecordDescriptor relation_desc{
-        .field_count = static_cast<std::uint32_t>(active_columns.size()),
-        .key_field_count = 1U,
-        .key_columns = {OrderingColumnMetadata{.collation = *binary}},
-        .relation_purpose = RelationPurpose::Materialized,
-    };
-    auto relation =
-        ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation_desc)),
-                             "unable to add derived table relation descriptor");
-    if (!relation.has_value()) {
-      return std::unexpected(std::move(relation.error()));
-    }
-    materialized_relation = *relation;
-    descriptor.root_page = RootPageNumber(0);
-    descriptor.storage = CursorStorageKind::EphemeralTable;
-    descriptor.relation = *relation;
-    descriptor.record_field_count = static_cast<std::uint32_t>(active_columns.size() + 1U);
-    descriptor.fields.reserve(active_columns.size());
-    for (std::size_t index = 0; index < active_columns.size(); ++index) {
-      descriptor.fields.push_back(CursorFieldSource{
-          .kind = CursorFieldSourceKind::RecordField,
-          .record_field = static_cast<std::uint32_t>(index + 1U),
-      });
-      source_field_real_affinity_[active_source_column_begin_ + index] =
-          active_columns[index].affinity == TypeAffinity::Real ? std::uint8_t{1U}
-                                                               : std::uint8_t{0U};
-      source_cursor_fields_[active_source_column_begin_ + index] =
-          CursorFieldId{static_cast<std::uint32_t>(index)};
-    }
-  } else if (source_kind == BoundSourceKind::RecursiveWorkingTable) {
-    if (!recursive_working_relation_.has_value() || active_columns.empty() ||
-        active_columns.size() >= kMaximumRecordFieldCount) {
-      return std::unexpected(InternalFailure("recursive working table cursor shape is invalid"));
+    if (source_kind == BoundSourceKind::Subquery) {
+      if (!access_subquery.has_value()) {
+        return std::unexpected(InternalFailure("derived table cursor shape is invalid"));
+      }
+      auto binary = EnsureBinarySymbol();
+      if (!binary.has_value()) {
+        return std::unexpected(std::move(binary.error()));
+      }
+      OrderingRecordDescriptor relation_desc{
+          .field_count = static_cast<std::uint32_t>(active_columns.size()),
+          .key_field_count = 1U,
+          .key_columns = {OrderingColumnMetadata{.collation = *binary}},
+          .relation_purpose = RelationPurpose::Materialized,
+      };
+      auto relation =
+          ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation_desc)),
+                               "unable to add derived table relation descriptor");
+      if (!relation.has_value()) {
+        return std::unexpected(std::move(relation.error()));
+      }
+      materialized_relation = *relation;
+      descriptor.relation = *relation;
+    } else {
+      if (!recursive_working_relation_.has_value()) {
+        return std::unexpected(InternalFailure("recursive working table cursor shape is invalid"));
+      }
+      descriptor.relation = *recursive_working_relation_;
     }
     descriptor.root_page = RootPageNumber(0);
     descriptor.storage = CursorStorageKind::EphemeralTable;
-    descriptor.relation = *recursive_working_relation_;
     descriptor.record_field_count = static_cast<std::uint32_t>(active_columns.size() + 1U);
-    descriptor.fields.reserve(active_columns.size());
+    descriptor.fields.resize(active_columns.size());
     for (std::size_t index = 0; index < active_columns.size(); ++index) {
-      descriptor.fields.push_back(CursorFieldSource{
-          .kind = CursorFieldSourceKind::RecordField,
-          .record_field = static_cast<std::uint32_t>(index + 1U),
-      });
+      descriptor.fields[index] = {.kind = CursorFieldSourceKind::RecordField,
+                                  .record_field = static_cast<std::uint32_t>(index + 1U)};
       source_field_real_affinity_[active_source_column_begin_ + index] =
           active_columns[index].affinity == TypeAffinity::Real ? std::uint8_t{1U}
                                                                : std::uint8_t{0U};
@@ -2378,115 +2429,6 @@ LoweringResult<void> PlanLowerer::AddAnalyzeDescriptors(const PhysicalAnalyzeMut
     mut_->analyze_table_cursors.push_back(*cursor);
   }
   return {};
-}
-
-std::optional<std::uint32_t> PlanLowerer::TargetColumnIndex(const BoundMutationTarget& target,
-                                                            ColumnId column) noexcept {
-  const std::span<const BoundMutationColumn> columns = target.columns;
-  const auto found = std::ranges::find_if(columns, [column](const BoundMutationColumn& candidate) {
-    return candidate.column == column;
-  });
-  if (found == columns.end()) {
-    return std::nullopt;
-  }
-  return static_cast<std::uint32_t>(std::distance(columns.begin(), found));
-}
-
-LoweringResult<bool> PlanLowerer::UpdateAssignmentsAffectIndex(
-    const BoundMutationTarget& target, std::span<const BoundUpdateAssignment> assignments,
-    const BoundIndexMaintenance& index) {
-  const bool rowid_assigned =
-      std::ranges::any_of(assignments, [](const BoundUpdateAssignment& assignment) {
-        return assignment.effective && assignment.target.rowid;
-      });
-  for (const BoundIndexTerm& term : index.terms) {
-    if (term.rowid) {
-      if (rowid_assigned) {
-        return true;
-      }
-      continue;
-    }
-    if (term.expression.has_value()) {
-      if (term.references_rowid && rowid_assigned) {
-        return true;
-      }
-      for (std::size_t col_idx = 0U;
-           col_idx < term.references_column.size() && col_idx < target.columns.size(); ++col_idx) {
-        if (!term.references_column[col_idx]) {
-          continue;
-        }
-        if (target.columns[col_idx].generated_kind != GeneratedColumnKind::None) {
-          return true;
-        }
-        if (target.columns[col_idx].rowid_alias && rowid_assigned) {
-          return true;
-        }
-        const ColumnId ref_col = target.columns[col_idx].column;
-        for (const BoundUpdateAssignment& assignment : assignments) {
-          if (assignment.effective && assignment.target.column == ref_col) {
-            return true;
-          }
-        }
-      }
-      continue;
-    }
-    if (!term.column.has_value()) {
-      return std::unexpected(
-          InternalFailure("bound index maintenance term has no physical source"));
-    }
-    const ColumnId indexed_column = term.column.value();
-    const std::optional<std::uint32_t> target_col_idx = TargetColumnIndex(target, indexed_column);
-    if (!target_col_idx.has_value()) {
-      return std::unexpected(
-          InternalFailure("bound index maintenance term targets an unknown column"));
-    }
-    if (target.columns[*target_col_idx].generated_kind != GeneratedColumnKind::None) {
-      return true;
-    }
-    for (const BoundUpdateAssignment& assignment : assignments) {
-      if (!assignment.effective || !assignment.target.column.has_value()) {
-        continue;
-      }
-      const ColumnId assigned_column = assignment.target.column.value();
-      if (!TargetColumnIndex(target, assigned_column).has_value()) {
-        return std::unexpected(
-            InternalFailure("effective UPDATE assignment targets an unknown column"));
-      }
-      if (assigned_column == indexed_column) {
-        return true;
-      }
-    }
-  }
-  if (index.partial_predicate.has_value()) {
-    if (index.partial_references_rowid && rowid_assigned) {
-      return true;
-    }
-    for (std::size_t col_idx = 0U;
-         col_idx < index.partial_references_column.size() && col_idx < target.columns.size();
-         ++col_idx) {
-      if (!index.partial_references_column[col_idx]) {
-        continue;
-      }
-      if (target.columns[col_idx].generated_kind != GeneratedColumnKind::None) {
-        return true;
-      }
-      if (target.columns[col_idx].rowid_alias && rowid_assigned) {
-        return true;
-      }
-      const ColumnId ref_col = target.columns[col_idx].column;
-      for (const BoundUpdateAssignment& assignment : assignments) {
-        if (assignment.effective && assignment.target.column == ref_col) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
-LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
-                                                     const BoundIndexMaintenance& index) {
-  return UpdateAssignmentsAffectIndex(update.target(), update.assignments(), index);
 }
 
 }  // namespace modern_sqlite::lowering_detail

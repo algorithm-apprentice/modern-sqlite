@@ -741,22 +741,48 @@ TEST(CatalogValidation, FindColumnMatchesCaseInsensitivelyForSmallAndWideTables)
 }
 
 TEST(CatalogValidation, PrecomputesStandardBuiltinShapeForCoreAndCustomCollationIndexes) {
+  const auto expect_binary_flag = [](const CatalogIndex& idx) {
+    const bool expected =
+        !idx.terms.empty() && std::ranges::all_of(idx.terms, [](const CatalogIndexTerm& term) {
+          return CatalogNamesEqual(term.collation_name, "BINARY");
+        });
+    EXPECT_EQ(expected, idx.all_binary_collations) << idx.name;
+  };
+
   CatalogInput rowid_input = MakeRowidCatalog();
   const CatalogSnapshotPtr rowid_snap = Build(std::move(rowid_input));
   for (const CatalogIndex& idx : rowid_snap->indexes()) {
     EXPECT_TRUE(idx.standard_builtin_shape) << idx.name;
+    expect_binary_flag(idx);
   }
+
+  CatalogInput all_bin_input = MakeRowidCatalog();
+  for (CatalogIndexTerm& term : all_bin_input.indexes[0].terms) {
+    term.collation_name = "BINARY";
+  }
+  const CatalogSnapshotPtr all_bin_snap = Build(std::move(all_bin_input));
+  EXPECT_TRUE(all_bin_snap->index(IndexId{0}).standard_builtin_shape);
+  EXPECT_TRUE(all_bin_snap->index(IndexId{0}).all_binary_collations);
+
+  CatalogInput nocase_input = MakeRowidCatalog();
+  nocase_input.indexes[0].terms[0].collation_name = "NOCASE";
+  const CatalogSnapshotPtr nocase_snap = Build(std::move(nocase_input));
+  EXPECT_TRUE(nocase_snap->index(IndexId{0}).standard_builtin_shape);
+  EXPECT_FALSE(nocase_snap->index(IndexId{0}).all_binary_collations);
 
   CatalogInput custom_input = MakeRowidCatalog();
   custom_input.indexes[0].terms[0].collation_name = "custom_coll";
   const CatalogSnapshotPtr custom_snap = Build(std::move(custom_input));
   EXPECT_FALSE(custom_snap->index(IndexId{0}).standard_builtin_shape);
+  EXPECT_FALSE(custom_snap->index(IndexId{0}).all_binary_collations);
   EXPECT_TRUE(custom_snap->index(IndexId{1}).standard_builtin_shape);
+  expect_binary_flag(custom_snap->index(IndexId{1}));
 
   CatalogInput wr_input = MakeWithoutRowidCatalog();
   const CatalogSnapshotPtr wr_snap = Build(std::move(wr_input));
   for (const CatalogIndex& idx : wr_snap->indexes()) {
     EXPECT_TRUE(idx.standard_builtin_shape) << idx.name;
+    expect_binary_flag(idx);
   }
 }
 

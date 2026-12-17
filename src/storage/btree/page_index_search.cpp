@@ -1381,9 +1381,9 @@ template <bool kLeaf, bool kDesc0, bool kShortTarget>
             wa0 = std::byteswap(wa0);
           }
           if constexpr (kShortTarget) {
-            const std::uint32_t common = text_len < target_size ? text_len : target_size;
-            if (((wa0 ^ target_w0) & kTopByteMasks[common]) != 0U) [[likely]] {
-              const bool go_right = kDesc0 ? (wa0 > target_w0) : (wa0 < target_w0);
+            const std::uint64_t masked_wa0 = wa0 & kTopByteMasks[text_len < 8U ? text_len : 8U];
+            if (masked_wa0 != target_w0) [[likely]] {
+              const bool go_right = kDesc0 ? (masked_wa0 > target_w0) : (masked_wa0 < target_w0);
               base = go_right ? (mid + 1U) : base;
               len = go_right ? (len - half - 1U) : half;
               continue;
@@ -1651,19 +1651,28 @@ bool BtreePageView::TrySearchIndexTextBinaryRange(IndexTextProbeOptions options,
       options, lo, hi, result);
 }
 
-bool BtreePageView::TryBuildIndexTextLeafBounds([[maybe_unused]] bool allow_const_ints,
-                                                bool descending,
+bool BtreePageView::TryBuildIndexTextLeafBounds(bool allow_const_ints, bool descending,
                                                 IndexLeafTextBounds& out) const noexcept {
   if (type_ != BtreePageType::LeafIndex || cell_count_ < 8U) {
     return false;
   }
+  static constexpr std::array<std::uint8_t, 10> kIntSizes = {0U, 1U, 2U, 3U, 4U,
+                                                             6U, 8U, 0U, 0U, 0U};
+  const std::uint32_t valid_st_mask = allow_const_ints ? 0x37EU : 0x07EU;
   const std::size_t usable_size = geometry_.usable_size().value();
   const std::size_t max_offset = usable_size - 4U;
   const std::size_t max_local = geometry_.maximum_index_local_payload().value();
   const std::byte* const base_page = page_.data();
   const std::byte* const ptr_array = base_page + cell_pointer_array_offset_;
 
-  const auto decode_leaf_text = [&](std::size_t idx, std::string_view& sv_out) noexcept -> bool {
+  struct DecodedLeafTextCell {
+    std::string_view text{};
+    bool has_int1 = false;
+    std::int64_t int1 = 0;
+  };
+  const auto decode_leaf_text = [&](std::size_t idx,
+                                    DecodedLeafTextCell& decoded) noexcept -> bool {
+    decoded = {};
     std::uint16_t raw_off = 0U;
     std::memcpy(&raw_off, ptr_array + (idx * 2U), sizeof(raw_off));
     const std::size_t offset =
@@ -1711,15 +1720,33 @@ bool BtreePageView::TryBuildIndexTextLeafBounds([[maybe_unused]] bool allow_cons
     if (text_len > payload_size - hdr) {
       return false;
     }
-    sv_out = std::string_view{reinterpret_cast<const char*>(rec + hdr), text_len};
+    decoded.text = std::string_view{reinterpret_cast<const char*>(rec + hdr), text_len};
+    if (hdr == 3U && s0 < 0x80U) {
+      const auto st1 = std::to_integer<std::uint8_t>(rec[2]);
+      if (st1 < 10U && ((valid_st_mask >> st1) & 1U) != 0U) {
+        const std::uint32_t sz1 = kIntSizes[st1];
+        if (3U + text_len + sz1 == payload_size) {
+          const std::size_t v1_off = offset + cur + 3U + text_len;
+          decoded.int1 =
+              sz1 == 0U
+                  ? static_cast<std::int64_t>(st1 - 8U)
+                  : ((v1_off + 8U <= usable_size)
+                         ? DecodeBigEndianSigned64Fast(rec + 3U + text_len, sz1)
+                         : DecodeRecordSignedIntFast(ByteView{rec + 3U + text_len, sz1}, st1));
+          decoded.has_int1 = true;
+        }
+      }
+    }
     return true;
   };
 
-  std::string_view first_sv{};
-  std::string_view last_sv{};
-  if (!decode_leaf_text(0U, first_sv) || !decode_leaf_text(cell_count_ - 1U, last_sv)) {
+  DecodedLeafTextCell first_cell{};
+  DecodedLeafTextCell last_cell{};
+  if (!decode_leaf_text(0U, first_cell) || !decode_leaf_text(cell_count_ - 1U, last_cell)) {
     return false;
   }
+  const std::string_view first_sv = first_cell.text;
+  const std::string_view last_sv = last_cell.text;
   const int fl_cmp = first_sv.compare(last_sv);
   if ((!descending && fl_cmp > 0) || (descending && fl_cmp < 0)) {
     return false;
@@ -1732,11 +1759,17 @@ bool BtreePageView::TryBuildIndexTextLeafBounds([[maybe_unused]] bool allow_cons
   const auto load_be8 = [](std::string_view sv, std::size_t off) noexcept -> std::uint64_t {
     return LoadBe8TextBytes(sv, off);
   };
+  const bool homog_i1 =
+      fl_cmp == 0 && first_sv.size() <= 8U && first_cell.has_int1 && last_cell.has_int1;
   out = IndexLeafTextBounds{
       .prefix_word = plen == 0U ? 0U : (load_be8(first_sv, 0U) >> ((8U - plen) * 8U)),
       .w_first = load_be8(first_sv, plen),
       .w_last = load_be8(last_sv, plen),
       .prefix_len = static_cast<std::uint8_t>(plen),
+      .same_text_int64 = homog_i1,
+      .same_text_len = homog_i1 ? static_cast<std::uint16_t>(first_sv.size()) : std::uint16_t{0U},
+      .second_first = homog_i1 ? first_cell.int1 : 0,
+      .second_last = homog_i1 ? last_cell.int1 : 0,
   };
   return true;
 }

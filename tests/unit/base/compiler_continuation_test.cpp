@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -550,6 +551,76 @@ TEST(CompilerContinuation, SmallVectorCompactHeapSpillAndCrossStateTransfers) {
   EXPECT_EQ(5, released_heap[0]);
   EXPECT_EQ(8, released_heap[3]);
   EXPECT_TRUE(d.empty());
+}
+
+TEST(CompilerContinuation, SmallBufferLazyInlineStorageHandlesOptionalCopyMoveResizeAndSpill) {
+  const compiler_detail::SmallBuffer<std::optional<std::uint64_t>, 4U> empty_buf;
+  EXPECT_TRUE(empty_buf.empty());
+  EXPECT_EQ(0U, empty_buf.size());
+  EXPECT_EQ(4U, empty_buf.capacity());
+
+  compiler_detail::SmallBuffer<std::optional<std::uint64_t>, 4U> buf;
+  buf.resize(2U);
+  ASSERT_EQ(2U, buf.size());
+  EXPECT_FALSE(buf[0].has_value());
+  EXPECT_FALSE(buf[1].has_value());
+  buf[1] = 42U;
+  buf.emplace_back(99U);
+  buf.push_back(std::nullopt);
+  ASSERT_EQ(4U, buf.size());
+  EXPECT_EQ(42U, buf[1]);
+  EXPECT_EQ(99U, buf[2]);
+  EXPECT_FALSE(buf[3].has_value());
+
+  // Inline copy & move.
+  const auto copied_inline = buf;
+  ASSERT_EQ(4U, copied_inline.size());
+  EXPECT_EQ(99U, copied_inline[2]);
+
+  auto moved_inline = std::move(buf);
+  EXPECT_TRUE(buf.empty());  // NOLINT(bugprone-use-after-move)
+  ASSERT_EQ(4U, moved_inline.size());
+  EXPECT_EQ(42U, moved_inline[1]);
+
+  // Spill beyond InlineCap via emplace_back & resize.
+  moved_inline.emplace_back(777U);
+  ASSERT_EQ(5U, moved_inline.size());
+  EXPECT_EQ(777U, moved_inline[4]);
+  moved_inline.resize(7U);
+  ASSERT_EQ(7U, moved_inline.size());
+  EXPECT_FALSE(moved_inline[5].has_value());
+  EXPECT_FALSE(moved_inline[6].has_value());
+
+  // Heap copy & move assignment back into an inline buffer.
+  compiler_detail::SmallBuffer<std::optional<std::uint64_t>, 4U> target;
+  target.assign(2U, std::optional<std::uint64_t>{5U});
+  ASSERT_EQ(2U, target.size());
+  EXPECT_EQ(5U, target[1]);
+  target = copied_inline;
+  ASSERT_EQ(4U, target.size());
+  EXPECT_EQ(99U, target[2]);
+  target = std::move(moved_inline);
+  ASSERT_EQ(7U, target.size());
+  EXPECT_EQ(777U, target[4]);
+
+  // assign_range inline and spilled, plus self-aliasing inline assign.
+  const std::array<std::optional<std::uint64_t>, 5U> range{1U, std::nullopt, 3U, 4U, 5U};
+  compiler_detail::SmallBuffer<std::optional<std::uint64_t>, 4U> ranged;
+  ranged.assign_range(std::span{range}.first(3U));
+  const auto ranged_inline = ranged.span();
+  ASSERT_EQ(3U, ranged_inline.size());
+  ASSERT_NE(nullptr, ranged_inline.data());
+  EXPECT_EQ(1U, ranged_inline[0]);
+  EXPECT_FALSE(ranged_inline[1].has_value());
+  EXPECT_EQ(3U, ranged_inline[2]);
+  ranged.assign(3U, ranged[0]);
+  ASSERT_EQ(3U, ranged.size());
+  EXPECT_EQ(1U, ranged[2]);
+  ranged.assign_range(range);
+  const auto ranged_heap = ranged.span();
+  ASSERT_EQ(5U, ranged_heap.size());
+  ASSERT_NE(nullptr, ranged_heap.data());
+  EXPECT_EQ(5U, ranged_heap[4]);
 }
 
 }  // namespace

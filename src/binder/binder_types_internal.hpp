@@ -859,10 +859,12 @@ struct BoundSelect::Impl final {
       return;
     }
     const auto trim_vec = [](auto& vec, std::size_t max_cap) noexcept {
-      if (!vec.empty()) {
-        vec.clear();
+      const std::size_t cap = vec.capacity();
+      if (cap == 0U) [[likely]] {
+        return;
       }
-      if (vec.capacity() > max_cap) {
+      vec.clear();
+      if (cap > max_cap) [[unlikely]] {
         std::remove_reference_t<decltype(vec)>{}.swap(vec);
       }
     };

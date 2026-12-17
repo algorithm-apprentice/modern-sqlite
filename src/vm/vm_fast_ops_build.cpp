@@ -89,9 +89,11 @@ struct FastRegPass2 {
   std::uint32_t def_epoch = 0U;
   std::uint32_t read_count = 0U;
   std::uint32_t min_read_pc = std::numeric_limits<std::uint32_t>::max();
+  std::uint32_t max_read_pc = 0U;
   std::uint32_t min_read_epoch = std::numeric_limits<std::uint32_t>::max();
   std::uint32_t max_read_epoch = 0U;
   std::uint8_t is_ephemeral = 0U;
+  std::uint8_t is_peek_ephemeral = 0U;
 };
 
 }  // namespace
@@ -247,11 +249,13 @@ void Vm::Impl::BuildFastOps() {
     if (reg_info[r].write_count == 1U && reg_info[r].sole_const_pc != kNoPc) {
       const std::uint32_t cpc = reg_info[r].sole_const_pc;
       const auto& lc = InstructionGet<LoadConstantInstruction>(insns[cpc]);
-      fast_ops_.hoisted_constants.push_back(HoistedConstant{
-          .reg = static_cast<std::uint16_t>(r),
-          .constant = static_cast<std::uint16_t>(lc.constant.value()),
-      });
-      insn_info[cpc].elided_const = 1U;
+      if (!program_->constant(lc.constant).has_pointer()) [[likely]] {
+        fast_ops_.hoisted_constants.push_back(HoistedConstant{
+            .reg = static_cast<std::uint16_t>(r),
+            .constant = static_cast<std::uint16_t>(lc.constant.value()),
+        });
+        insn_info[cpc].elided_const = 1U;
+      }
     }
   }
 
@@ -2139,6 +2143,9 @@ void Vm::Impl::BuildFastOps() {
         if (fpc < entry.min_read_pc) {
           entry.min_read_pc = fpc;
         }
+        if (fpc > entry.max_read_pc) {
+          entry.max_read_pc = fpc;
+        }
         const std::uint32_t ep = fast_insn[fpc].epoch;
         if (ep < entry.min_read_epoch) {
           entry.min_read_epoch = ep;
@@ -2441,11 +2448,27 @@ void Vm::Impl::BuildFastOps() {
                                           ~static_cast<unsigned>(kFastOpFlagReadFieldUseCache));
           }
         }
-        if ((fop.flags & kFastOpFlagReadFieldRecord) != 0U && can_borrow_reg(fop.c, fpc) &&
-            (fop.a >= cursor_peek_eligible.size() || cursor_peek_eligible[fop.a] == 0U) &&
-            (fop.a >= cursors_.size() || !cursors_[fop.a].peek_single_row_eligible)) {
-          fop.flags |= kFastOpFlagReadFieldBorrow;
-          fast_reg[fop.c].is_ephemeral = 1U;
+        if ((fop.flags & kFastOpFlagReadFieldRecord) != 0U && can_borrow_reg(fop.c, fpc)) {
+          const bool is_peek_cursor =
+              (fop.a < cursor_peek_eligible.size() && cursor_peek_eligible[fop.a] != 0U) ||
+              (fop.a < cursors_.size() && cursors_[fop.a].peek_single_row_eligible);
+          if (!is_peek_cursor) {
+            fop.flags |= kFastOpFlagReadFieldBorrow;
+            fast_reg[fop.c].is_ephemeral = 1U;
+          } else {
+            // For unpinned single-row peek cursors, ephemeral borrow is sound iff no instruction
+            // up to the register's last read can touch PageCache or alias the borrowed slice.
+            const std::uint32_t last_use = fast_reg[fop.c].max_read_pc;
+            bool peek_borrow_safe = last_use > fpc && last_use < nf;
+            for (std::uint32_t q = fpc + 1U; peek_borrow_safe && q <= last_use; ++q) {
+              peek_borrow_safe = vm_detail::IsPurePeekBorrowStep(fast_ops_.ops[q]);
+            }
+            if (peek_borrow_safe) {
+              fop.flags |= kFastOpFlagReadFieldBorrow;
+              fast_reg[fop.c].is_ephemeral = 1U;
+              fast_reg[fop.c].is_peek_ephemeral = 1U;
+            }
+          }
         }
       } else if (fop.op == FastOpCode::ReadHashJoinField) {
         if (can_borrow_reg(fop.c, fpc)) {
@@ -2462,7 +2485,7 @@ void Vm::Impl::BuildFastOps() {
               src < nregs && reg_info[src].write_count <= 1U && fast_reg[src].write_count <= 1U &&
               (fast_reg[src].write_count == 0U || fast_reg[src].def_pc < fpc);
           const bool src_alive_in_epoch =
-              src < nregs &&
+              src < nregs && fast_reg[src].is_peek_ephemeral == 0U &&
               (fast_reg[src].is_ephemeral == 0U || fast_reg[src].def_epoch == fast_insn[fpc].epoch);
           if (src_immutable_after && src_alive_in_epoch) {
             fop.flags |= kFastOpFlagCallScalarBorrow;

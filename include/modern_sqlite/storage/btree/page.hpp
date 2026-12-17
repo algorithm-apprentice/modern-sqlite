@@ -232,6 +232,10 @@ struct IndexLeafTextBounds {
   std::uint64_t w_first = 0;
   std::uint64_t w_last = 0;
   std::uint8_t prefix_len = 0;
+  bool same_text_int64 = false;
+  std::uint16_t same_text_len = 0;
+  std::int64_t second_first = 0;
+  std::int64_t second_last = 0;
 };
 
 struct TableLeafRowidBounds {

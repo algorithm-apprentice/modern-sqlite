@@ -646,7 +646,7 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
 
   const auto columns = info.columns();
   const PreparedIndexKey prepared_key = PrepareIndexKey(values, info, record_options_, 0);
-  const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
+  const PageCache* const fast_cache = pager_->TryFastWriteCacheForPeek();
   const std::uint32_t page_count = pager_->page_count();
   const std::uint32_t locking_page = geom.locking_page().value();
   PageNumber cur_page = root_page;
@@ -963,12 +963,28 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
         RecordLastIndexLeaf(root_page, cur_page, leaf_hint.pivots[0], leaf_hint.pivots[1],
                             prepared_key.desc0, known_entry);
       } else if (leaf_hint.state == 8U) {
+        const std::uint64_t inserted_w = LoadBe8TextWord(prepared_key.text, leaf_hint.prefix_len);
         if (search.insertion_index == 0U) {
-          leaf_hint.pivots[0] =
-              std::bit_cast<std::int64_t>(LoadBe8TextWord(prepared_key.text, leaf_hint.prefix_len));
+          leaf_hint.pivots[0] = std::bit_cast<std::int64_t>(inserted_w);
         } else if (search.insertion_index == cell_count) {
-          leaf_hint.pivots[1] =
-              std::bit_cast<std::int64_t>(LoadBe8TextWord(prepared_key.text, leaf_hint.prefix_len));
+          leaf_hint.pivots[1] = std::bit_cast<std::int64_t>(inserted_w);
+        }
+        if (leaf_hint.pivots[4] != 0) {
+          const auto hlen =
+              static_cast<std::size_t>(static_cast<std::uint64_t>(leaf_hint.pivots[4]) & 0xFFFFU);
+          const bool same_text = prepared_key.has_second_int64 && !prepared_key.has_third_int64 &&
+                                 prepared_key.text.size() == hlen &&
+                                 inserted_w == std::bit_cast<std::uint64_t>(leaf_hint.pivots[0]) &&
+                                 (leaf_hint.prefix_len == 0U ||
+                                  (LoadBe8TextWord(prepared_key.text, 0U) >>
+                                   ((8U - leaf_hint.prefix_len) * 8U)) == leaf_hint.prefix_word);
+          if (!same_text) {
+            leaf_hint.pivots[4] = 0;
+          } else if (search.insertion_index == 0U) {
+            leaf_hint.pivots[2] = prepared_key.target1;
+          } else if (search.insertion_index == cell_count) {
+            leaf_hint.pivots[3] = prepared_key.target1;
+          }
         }
         RecordLastIndexLeafText(root_page, cur_page, leaf_hint.prefix_len, leaf_hint.prefix_word,
                                 std::bit_cast<std::uint64_t>(leaf_hint.pivots[0]),
@@ -997,7 +1013,7 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
   const std::size_t max_index_local = geom.maximum_index_local_payload().value();
   const auto columns = info.columns();
   const PreparedIndexKey prepared_key = PrepareIndexKey(values, info, record_options_, 0);
-  const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
+  const PageCache* const fast_cache = pager_->TryFastWriteCacheForPeek();
   const std::uint32_t page_count = pager_->page_count();
   const std::uint32_t locking_page = geom.locking_page().value();
   PageNumber cur_page = root_page;
