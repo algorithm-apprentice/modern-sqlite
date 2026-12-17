@@ -295,11 +295,12 @@ struct RecordIntSpec {
     return static_cast<std::int64_t>(serial_type - 8U);
   }
   if (avail_bytes.size() >= 8U && serial_type >= 1U && serial_type <= 6U) {
-    constexpr std::array<std::uint8_t, 7> kRightShift{0, 56, 48, 40, 32, 16, 0};
+    constexpr std::uint64_t kRightShifts =
+        (56ULL << 8U) | (48ULL << 16U) | (40ULL << 24U) | (32ULL << 32U) | (16ULL << 40U);
     std::uint64_t raw = 0U;
     std::memcpy(&raw, avail_bytes.data(), sizeof(raw));
     const std::uint64_t be = std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-    const std::uint8_t shift = kRightShift[serial_type];
+    const auto shift = static_cast<unsigned>((kRightShifts >> (serial_type * 8U)) & 0x3FU);
     return std::bit_cast<std::int64_t>(be) >> shift;
   }
   return DecodeRecordSignedInt(avail_bytes.data(), serial_type);

@@ -308,18 +308,20 @@ namespace {
       }
     }
     if (hint.state == 2U) [[likely]] {
+      static_assert(std::tuple_size_v<decltype(hint.pivots)> == 15U);
+      const std::int64_t* const piv = hint.pivots.data();
       const bool desc = probe.descending;
       const bool upper = probe.prefix_bias < 0;
       const std::int64_t target = probe.target;
       std::uint32_t k = 1U;
       if (upper) {
         for (int step = 0; step < 4; ++step) {
-          const std::int64_t p = hint.pivots[k - 1U];
+          const std::int64_t p = piv[k - 1U];
           k = (k << 1U) + static_cast<std::uint32_t>(desc ? (p >= target) : (p <= target));
         }
       } else {
         for (int step = 0; step < 4; ++step) {
-          const std::int64_t p = hint.pivots[k - 1U];
+          const std::int64_t p = piv[k - 1U];
           k = (k << 1U) + static_cast<std::uint32_t>(desc ? (p > target) : (p < target));
         }
       }

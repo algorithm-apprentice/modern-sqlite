@@ -712,17 +712,34 @@ Status FreeBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, PageN
     if (!trunk_frame.has_value()) {
       return fail(std::move(trunk_frame.error()));
     }
-    auto trunk = FreelistTrunkView::Parse(trunk_frame->get().bytes(), geometry);
-    if (!trunk.has_value()) {
-      return fail(std::move(trunk.error()));
+    const ByteView trunk_ro = trunk_frame->get().bytes();
+    if (trunk_ro.size() != geometry.page_size().value()) {
+      return fail(Misuse("freelist trunk page image has the wrong size"));
     }
-    leaf_count = trunk->leaf_count();
+    const std::uint32_t raw_next_trunk = Load32(trunk_ro, 0U);
+    if (raw_next_trunk != 0U && !IsValidPageReference(PageNumber{raw_next_trunk}, geometry)) {
+      return fail(Corruption("freelist trunk has an invalid next-trunk reference"));
+    }
+    const std::uint32_t raw_leaf_count = Load32(trunk_ro, 4U);
+    const std::size_t maximum_leaf_count = geometry.usable_size().value() / 4U - 2U;
+    if (raw_leaf_count > maximum_leaf_count) {
+      return fail(Corruption("freelist trunk leaf count exceeds the usable region"));
+    }
+    leaf_count = raw_leaf_count;
+    const std::uint32_t target_be = std::endian::native == std::endian::little
+                                        ? std::byteswap(page_number.value())
+                                        : page_number.value();
+    const std::uint32_t locking_be = std::endian::native == std::endian::little
+                                         ? std::byteswap(geometry.locking_page().value())
+                                         : geometry.locking_page().value();
+    const std::byte* const leaf_ptr = trunk_ro.data() + 8U;
     for (std::size_t index = 0U; index < leaf_count; ++index) {
-      auto leaf = trunk->leaf_page(index);
-      if (!leaf.has_value()) {
-        return fail(std::move(leaf.error()));
+      std::uint32_t raw_be = 0U;
+      std::memcpy(&raw_be, leaf_ptr + (index * 4U), sizeof(raw_be));
+      if (raw_be == 0U || raw_be == 0xFFFFFFFFU || raw_be == locking_be) [[unlikely]] {
+        return fail(Corruption("freelist trunk has an invalid leaf-page reference"));
       }
-      if (*leaf == page_number) {
+      if (raw_be == target_be) [[unlikely]] {
         return fail(Corruption("database page is already on the freelist"));
       }
     }
@@ -1012,19 +1029,98 @@ namespace {
   if (!frame.has_value()) {
     return std::unexpected(std::move(frame.error()));
   }
-  auto page = BtreePageView::Parse(frame->get().bytes(), page_number, geometry);
-  if (!page.has_value()) {
-    return std::unexpected(std::move(page.error()));
-  }
-
-  std::uint64_t cleared =
-      page->is_table() && !page->is_leaf() ? 0U : static_cast<std::uint64_t>(page->cell_count());
-  for (std::size_t index = 0U; index < page->cell_count(); ++index) {
-    auto cell = page->cell(index);
-    if (!cell.has_value()) {
-      return std::unexpected(std::move(cell.error()));
+  std::optional<BtreePageView> page;
+  if (!TryParseFrameHeaderCached(frame->get(), page_number, geometry, page)) {
+    auto parsed = BtreePageView::Parse(frame->get().bytes(), page_number, geometry);
+    if (!parsed.has_value()) {
+      return std::unexpected(std::move(parsed.error()));
     }
-    if (!page->is_leaf()) {
+    page.emplace(*parsed);
+  }
+  if (!page.has_value()) {
+    return std::unexpected(Internal("cached B-tree header parse yielded no page view"));
+  }
+  const BtreePageView& page_view = *page;
+
+  const std::size_t cell_count = page_view.cell_count();
+  std::uint64_t cleared =
+      page_view.is_table() && !page_view.is_leaf() ? 0U : static_cast<std::uint64_t>(cell_count);
+  if (page_view.is_leaf()) {
+    const ByteView page_bytes = frame->get().bytes();
+    const std::byte* const base = page_bytes.data();
+    const std::size_t ptr_off = (page_number == PageNumber{1} ? 100U : 0U) + 8U;
+    const std::byte* const ptr_base = base + ptr_off;
+    const std::size_t content_off = page_view.cell_content_offset().value();
+    const std::size_t usable_size = geometry.usable_size().value();
+    const std::size_t max_off = usable_size - 4U;
+    const bool is_table = page_view.is_table();
+    const std::size_t max_local = is_table ? geometry.maximum_table_leaf_local_payload().value()
+                                           : geometry.maximum_index_local_payload().value();
+    const std::size_t fast_max_b0 = std::min<std::size_t>(0x7FU, max_local);
+    for (std::size_t index = 0U; index < cell_count; ++index) {
+      std::uint16_t raw_off = 0U;
+      std::memcpy(&raw_off, ptr_base + (index * 2U), sizeof(raw_off));
+      const std::size_t offset =
+          std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
+      if (offset >= content_off && offset <= max_off) [[likely]] {
+        const std::byte* const ptr = base + offset;
+        const std::size_t avail = usable_size - offset;
+        const auto b0 = std::to_integer<std::uint8_t>(ptr[0]);
+        if (b0 <= fast_max_b0) [[likely]] {
+          if (!is_table) {
+            if (1U + static_cast<std::size_t>(b0) <= avail) [[likely]] {
+              continue;
+            }
+          } else {
+            std::size_t cursor = 2U;
+            const auto r0 = std::to_integer<std::uint8_t>(ptr[1]);
+            bool rid_ok = true;
+            if (r0 >= 0x80U) {
+              const auto r1 = std::to_integer<std::uint8_t>(ptr[2]);
+              cursor = 3U;
+              if (r1 >= 0x80U) {
+                const auto r2 = std::to_integer<std::uint8_t>(ptr[3]);
+                cursor = 4U;
+                if (r2 >= 0x80U) {
+                  rid_ok = (avail >= 5U && std::to_integer<std::uint8_t>(ptr[4]) < 0x80U);
+                  cursor = 5U;
+                }
+              }
+            }
+            if (rid_ok && cursor + static_cast<std::size_t>(b0) <= avail) [[likely]] {
+              continue;
+            }
+          }
+        }
+      }
+      auto cell = page_view.cell(index);
+      if (!cell.has_value()) {
+        return std::unexpected(std::move(cell.error()));
+      }
+      auto overflow = ClearCellOverflow(owner, geometry, *cell);
+      if (!overflow.has_value()) {
+        return std::unexpected(std::move(overflow.error()));
+      }
+    }
+  } else {
+    const bool is_table = page_view.is_table();
+    for (std::size_t index = 0U; index < cell_count; ++index) {
+      PageNumber left_child{};
+      if (is_table && page_view.TryReadInteriorChild(index, left_child)) [[likely]] {
+        auto child = ClearBtreePage(owner, geometry, left_child, depth + 1U, true);
+        if (!child.has_value()) {
+          return std::unexpected(std::move(child.error()));
+        }
+        if (*child > (std::numeric_limits<std::uint64_t>::max)() - cleared) {
+          return std::unexpected(Corruption("cleared B-tree entry count overflows"));
+        }
+        cleared += *child;
+        continue;
+      }
+      auto cell = page_view.cell(index);
+      if (!cell.has_value()) {
+        return std::unexpected(std::move(cell.error()));
+      }
       if (!cell->left_child().has_value()) {
         return std::unexpected(Corruption("cleared interior B-tree cell has no child"));
       }
@@ -1036,17 +1132,17 @@ namespace {
         return std::unexpected(Corruption("cleared B-tree entry count overflows"));
       }
       cleared += *child;
-    }
-    auto overflow = ClearCellOverflow(owner, geometry, *cell);
-    if (!overflow.has_value()) {
-      return std::unexpected(std::move(overflow.error()));
+      auto overflow = ClearCellOverflow(owner, geometry, *cell);
+      if (!overflow.has_value()) {
+        return std::unexpected(std::move(overflow.error()));
+      }
     }
   }
-  if (!page->is_leaf()) {
-    if (!page->rightmost_child().has_value()) {
+  if (!page_view.is_leaf()) {
+    if (!page_view.rightmost_child().has_value()) {
       return std::unexpected(Corruption("cleared interior B-tree page has no rightmost child"));
     }
-    auto child = ClearBtreePage(owner, geometry, *page->rightmost_child(), depth + 1U, true);
+    auto child = ClearBtreePage(owner, geometry, *page_view.rightmost_child(), depth + 1U, true);
     if (!child.has_value()) {
       return std::unexpected(std::move(child.error()));
     }
@@ -1071,7 +1167,7 @@ namespace {
       return std::unexpected(std::move(root.error()));
     }
     auto zeroed =
-        root->Zero(page->is_table() ? BtreePageType::LeafTable : BtreePageType::LeafIndex);
+        root->Zero(page_view.is_table() ? BtreePageType::LeafTable : BtreePageType::LeafIndex);
     if (!zeroed.has_value()) {
       return std::unexpected(std::move(zeroed.error()));
     }
@@ -2016,6 +2112,7 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
     if (mutable_cells != nullptr) {
       const std::size_t usable_sz = geometry_.usable_size().value();
       const std::size_t max_idx_local = geometry_.maximum_index_local_payload().value();
+      const std::size_t fast_max_b0 = std::min<std::size_t>(0x7FU, max_idx_local);
       const bool is_leaf_idx = mutable_cells->lazy_page_type_ == BtreePageType::LeafIndex;
       const std::byte* const target_ptr = target.data();
       const std::size_t target_sz = target.size();
@@ -2026,9 +2123,11 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
         resolved_bases[slot] =
             (src.data() == target_ptr && src.size() == target_sz) ? copy_ptr : src.data();
       }
-      CellLocator* const loc_base = mutable_cells->cells_.data() + first;
+      const std::byte* const* const bases = resolved_bases.data();
+      const CellLocator* const loc_base = mutable_cells->cells_.data() + first;
+      std::byte* ptr_out = dst_data + static_cast<std::ptrdiff_t>(cell_pointer_offset_);
       for (std::size_t index = 0U; index < count; ++index) {
-        CellLocator& loc = loc_base[index];
+        const CellLocator& loc = loc_base[index];
         const std::byte* src_ptr = nullptr;
         std::size_t cell_sz = 0U;
         if (loc.flags == static_cast<std::uint8_t>(CellLocatorFlags::Staged)) [[unlikely]] {
@@ -2036,16 +2135,15 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
           src_ptr = staged.data();
           cell_sz = staged.size();
         } else {
-          const std::byte* const base = resolved_bases[loc.source_slot];
-          std::uint16_t sz = loc.size;
+          const std::byte* const base = bases[loc.source_slot];
+          std::size_t sz = loc.size;
           if (sz == 0U) {
             if (is_leaf_idx && loc.offset < usable_sz) [[likely]] {
               const auto b0 = std::to_integer<std::uint8_t>(base[loc.offset]);
-              if (b0 < 0x80U && b0 <= max_idx_local) [[likely]] {
+              if (b0 <= fast_max_b0) [[likely]] {
                 const std::size_t s = b0 < 3U ? 4U : (1U + static_cast<std::size_t>(b0));
-                if (s <= usable_sz - loc.offset) [[likely]] {
-                  sz = static_cast<std::uint16_t>(s);
-                  loc.size = sz;
+                if (loc.offset + s <= usable_sz) [[likely]] {
+                  sz = s;
                 }
               }
             }
@@ -2057,21 +2155,39 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
               if (!slow_sz.has_value()) {
                 return std::unexpected(std::move(slow_sz.error()));
               }
-              sz = static_cast<std::uint16_t>(*slow_sz);
+              sz = *slow_sz;
             }
           }
           src_ptr = base + loc.offset;
           cell_sz = sz;
         }
-        if (cell_sz > content || content - cell_sz < pointer_end) [[unlikely]] {
+        if (cell_sz > content - pointer_end) [[unlikely]] {
           return std::unexpected(Corruption("rebuilt B-tree cells exceed the usable page"));
         }
         content -= cell_sz;
-        Store16(*bytes, BigEndian16{
-                            .offset = cell_pointer_offset_ + index * 2U,
-                            .value = content,
-                        });
-        CopySmallCellBytes(dst_data + static_cast<std::ptrdiff_t>(content), src_ptr, cell_sz);
+        const auto be_off = std::endian::native == std::endian::little
+                                ? std::byteswap(static_cast<std::uint16_t>(content))
+                                : static_cast<std::uint16_t>(content);
+        std::memcpy(ptr_out, &be_off, sizeof(be_off));
+        ptr_out += 2U;
+        std::byte* const cell_dst = dst_data + static_cast<std::ptrdiff_t>(content);
+        if (cell_sz >= 8U && cell_sz <= 16U) [[likely]] {
+          std::uint64_t lo = 0U;
+          std::uint64_t hi = 0U;
+          std::memcpy(&lo, src_ptr, 8U);
+          std::memcpy(&hi, src_ptr + (cell_sz - 8U), 8U);
+          std::memcpy(cell_dst, &lo, 8U);
+          std::memcpy(cell_dst + (cell_sz - 8U), &hi, 8U);
+        } else if (cell_sz >= 4U && cell_sz < 8U) {
+          std::uint32_t lo = 0U;
+          std::uint32_t hi = 0U;
+          std::memcpy(&lo, src_ptr, 4U);
+          std::memcpy(&hi, src_ptr + (cell_sz - 4U), 4U);
+          std::memcpy(cell_dst, &lo, 4U);
+          std::memcpy(cell_dst + (cell_sz - 4U), &hi, 4U);
+        } else {
+          std::memcpy(cell_dst, src_ptr, cell_sz);
+        }
       }
     } else {
       for (std::size_t index = 0U; index < count; ++index) {
