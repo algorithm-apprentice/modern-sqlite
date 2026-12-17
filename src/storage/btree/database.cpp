@@ -30,6 +30,7 @@ struct RawLeafCellDecodeParams {
   std::size_t ptr_off = 0U;
   std::size_t content_off = 0U;
   std::size_t usable_size = 0U;
+  std::uint32_t locking_page = 0U;
 };
 
 [[nodiscard]] inline bool DecodeRawTableLeafLocalCellInline(const RawLeafCellDecodeParams& p,
@@ -76,6 +77,70 @@ struct RawLeafCellDecodeParams {
   }
   rowid_out = static_cast<std::int64_t>(rid);
   local_payload_out = ByteView{ptr + cursor, payload_size};
+  return true;
+}
+
+constexpr std::uint32_t kMaximumTablePageNumber = 0xfffffffeU;
+
+[[nodiscard]] inline bool SearchRawInteriorTableRowidInline(
+    const RawLeafCellDecodeParams& p, std::int64_t rowid, InteriorRowidRange range,
+    std::size_t& insertion_index_out) noexcept {
+  if (range.lo > range.hi || p.usable_size < 5U || p.ptr_off > p.usable_size ||
+      range.hi > (p.usable_size - p.ptr_off) / 2U) [[unlikely]] {
+    return false;
+  }
+  const std::byte* const ptr_base = p.page_data + p.ptr_off;
+  const std::size_t max_off = p.usable_size - 5U;
+  std::size_t base = range.lo;
+  std::size_t len = range.hi - range.lo;
+  while (len > 0U) {
+    const std::size_t half = len >> 1U;
+    const std::size_t mid = base + half;
+    std::uint16_t raw_off = 0U;
+    std::memcpy(&raw_off, ptr_base + (mid * 2U), sizeof(raw_off));
+    const std::size_t offset =
+        std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
+    if (offset < p.content_off || offset > max_off) [[unlikely]] {
+      return false;
+    }
+    const std::byte* const cell_ptr = p.page_data + offset;
+    std::uint32_t raw_child = 0U;
+    std::memcpy(&raw_child, cell_ptr, sizeof(raw_child));
+    const std::uint32_t child =
+        std::endian::native == std::endian::little ? std::byteswap(raw_child) : raw_child;
+    if (child == 0U || child > kMaximumTablePageNumber || child == p.locking_page) [[unlikely]] {
+      return false;
+    }
+    const std::byte* const rp = cell_ptr + 4U;
+    const std::size_t ravail = p.usable_size - offset - 4U;
+    const auto r0 = std::to_integer<std::uint8_t>(rp[0]);
+    std::int64_t key = r0;
+    if (r0 >= 0x80U) {
+      if (ravail < 2U) [[unlikely]] {
+        return false;
+      }
+      const auto r1 = std::to_integer<std::uint8_t>(rp[1]);
+      if (r1 < 0x80U) {
+        key = static_cast<std::int64_t>((static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) | r1);
+      } else if (ravail >= 3U && std::to_integer<std::uint8_t>(rp[2]) < 0x80U) {
+        key = static_cast<std::int64_t>((static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
+                                        (static_cast<std::uint64_t>(r1 & 0x7FU) << 7U) |
+                                        std::to_integer<std::uint8_t>(rp[2]));
+      } else if (ravail >= 4U && std::to_integer<std::uint8_t>(rp[3]) < 0x80U) {
+        key = static_cast<std::int64_t>(
+            (static_cast<std::uint64_t>(r0 & 0x7FU) << 21U) |
+            (static_cast<std::uint64_t>(r1 & 0x7FU) << 14U) |
+            (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[2]) & 0x7FU) << 7U) |
+            std::to_integer<std::uint8_t>(rp[3]));
+      } else {
+        return false;
+      }
+    }
+    const bool lt = key < rowid;
+    base = lt ? (mid + 1U) : base;
+    len = lt ? (len - half - 1U) : half;
+  }
+  insertion_index_out = base;
   return true;
 }
 #endif
@@ -276,75 +341,66 @@ const Pager& BtreeDatabase::pager() const noexcept {
   return *pager_;
 }
 
-bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid, bool& found_out,
-                                        ByteView& local_payload_out,
-                                        TablePeekLeafCache* leaf_cache) const noexcept {
-  if (pager_ == nullptr || root_page.value() == 0U) {
-    return false;
-  }
-  const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
+namespace {
+
+struct PeekTableDescentArgs {
+  const Pager* pager = nullptr;
+  const PageCache* fast_cache = nullptr;
+  std::uint64_t invalidation_epoch = 0U;
+  PageNumber root_page{};
+  std::int64_t rowid = 0;
+  TablePeekLeafCache* leaf_cache = nullptr;
+  bool allow_leaf_cache = false;
+  bool cache_epoch_ok = false;
+  std::uint32_t live_page_count = 0U;
+};
+
+[[nodiscard]] bool TryPeekTableRowDescent(const PeekTableDescentArgs& a, bool& found_out,
+                                          ByteView& local_payload_out) noexcept {
+  const Pager* const pager_ = a.pager;
+  const PageCache* const fast_cache = a.fast_cache;
+  const PageNumber root_page = a.root_page;
+  const std::int64_t rowid = a.rowid;
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-  const bool allow_leaf_cache = leaf_cache != nullptr && !pager_->in_write_transaction();
-  if (allow_leaf_cache && leaf_cache->valid && leaf_cache->root_page == root_page &&
-      fast_cache != nullptr && rowid >= leaf_cache->k_first && rowid <= leaf_cache->k_last &&
-      leaf_cache->data_version == pager_->data_version() &&
-      leaf_cache->write_generation == pager_->write_transaction_generation() &&
-      leaf_cache->invalidation_epoch == cursor_invalidation_epoch_ &&
-      leaf_cache->page_count == pager_->page_count()) [[likely]] {
-    const PageFrame* const leaf_peek = fast_cache->TryPeekCachedFrameFast(leaf_cache->leaf_page);
-    if (leaf_peek != nullptr && leaf_peek->page_number() == leaf_cache->leaf_page &&
-        leaf_peek->header_hint().key == leaf_cache->leaf_hint_key) [[likely]] {
-      const auto raw_live_content =
-          static_cast<std::size_t>((leaf_peek->header_hint().word0 >> 48U) & 0xFFFFU);
-      const std::size_t live_content_off = raw_live_content == 0U ? 65536U : raw_live_content;
-      const PageFrame::IndexPivotHint& lh = leaf_peek->index_pivot_hint();
-      if (live_content_off == leaf_cache->cell_content_offset && lh.state == 5U &&
-          lh.key == leaf_cache->leaf_hint_key && lh.cell_count == leaf_cache->leaf_cell_count &&
-          lh.pivots[0] == leaf_cache->k_first && lh.pivots[1] == leaf_cache->k_last &&
-          (lh.prefix_len != 0U) == leaf_cache->dense) [[likely]] {
-        if (leaf_cache->dense) [[likely]] {
-          const auto exact = static_cast<std::size_t>(
-              static_cast<std::uint64_t>(rowid) - static_cast<std::uint64_t>(leaf_cache->k_first));
-          const ByteView leaf_bytes = leaf_peek->bytes();
-          if (exact < leaf_cache->leaf_cell_count && leaf_bytes.size() >= leaf_cache->usable_size)
-              [[likely]] {
-            std::int64_t ekey = 0;
-            const RawLeafCellDecodeParams ldp{
-                .page_data = leaf_bytes.data(),
-                .ptr_off = leaf_cache->cell_ptr_offset,
-                .content_off = leaf_cache->cell_content_offset,
-                .usable_size = leaf_cache->usable_size,
-            };
-            if (DecodeRawTableLeafLocalCellInline(ldp, exact, local_payload_out, ekey) &&
-                ekey == rowid) [[likely]] {
-              found_out = true;
-              return true;
-            }
-          }
-        } else {
-          if (const DatabaseHeader* const hdr = pager_->TryHeaderFast(); hdr != nullptr) {
-            if (const auto geom_opt =
-                    BtreePageGeometry::TryCreateFast(hdr->page_size(), hdr->usable_size());
-                geom_opt.has_value()) {
-              if (const auto lview = btree_internal::TryParseCachedPage(
-                      *leaf_peek, leaf_cache->leaf_page, *geom_opt);
-                  lview.has_value() && lview->TryPeekLeafRowidWithBounds(
-                                           rowid,
-                                           TableLeafRowidBounds{.k_first = leaf_cache->k_first,
-                                                                .k_last = leaf_cache->k_last,
-                                                                .dense = false},
-                                           found_out, local_payload_out)) {
-                return true;
-              }
-            }
-          }
-        }
-      }
+  TablePeekLeafCache* const leaf_cache = a.leaf_cache;
+  const std::uint64_t cursor_invalidation_epoch_ = a.invalidation_epoch;
+  const bool allow_leaf_cache = a.allow_leaf_cache;
+  const bool cache_epoch_ok = a.cache_epoch_ok;
+  std::optional<BtreePageGeometry> geom_lazy;
+  std::size_t page_size = 0U;
+  std::size_t usable_size = 0U;
+  std::uint32_t locking_page = 0U;
+  const std::uint32_t page_count = a.live_page_count;
+  if (cache_epoch_ok && leaf_cache->page_size != 0U) [[likely]] {
+    page_size = leaf_cache->page_size;
+    usable_size = leaf_cache->usable_size;
+    locking_page = leaf_cache->locking_page;
+  } else {
+    const DatabaseHeader* const header = pager_->TryHeaderFast();
+    if (header == nullptr) {
+      return false;
     }
+    geom_lazy = BtreePageGeometry::TryCreateFast(header->page_size(), header->usable_size());
+    if (!geom_lazy.has_value()) {
+      return false;
+    }
+    page_size = geom_lazy->page_size().value();
+    usable_size = geom_lazy->usable_size().value();
+    locking_page = geom_lazy->locking_page().value();
   }
+  const std::uint64_t hkey_lo = (static_cast<std::uint64_t>(usable_size - 1U) << 16U) |
+                                static_cast<std::uint64_t>(page_size - 1U);
+  const auto ensure_geom = [&]() noexcept -> const BtreePageGeometry* {
+    if (!geom_lazy.has_value()) {
+      const DatabaseHeader* const header = pager_->TryHeaderFast();
+      if (header == nullptr) {
+        return nullptr;
+      }
+      geom_lazy = BtreePageGeometry::TryCreateFast(header->page_size(), header->usable_size());
+    }
+    return geom_lazy.has_value() ? &*geom_lazy : nullptr;
+  };
 #else
-  (void)leaf_cache;
-#endif
   const DatabaseHeader* const header = pager_->TryHeaderFast();
   if (header == nullptr) {
     return false;
@@ -355,10 +411,9 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
     return false;
   }
   const BtreePageGeometry geom = *geom_opt;
-  const std::size_t page_size = geom.page_size().value();
-  const std::size_t usable_size = geom.usable_size().value();
   const std::uint32_t page_count = pager_->page_count();
   const std::uint32_t locking_page = geom.locking_page().value();
+#endif
   PageNumber cur_page = root_page;
   for (std::size_t depth = 0U; depth < kMaximumBtreeDepth; ++depth) {
     const std::uint32_t pg = cur_page.value();
@@ -373,7 +428,7 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
     }
     MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::CacheHits, 1U);
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-    const std::uint64_t hkey = BtreePageView::HeaderHintKey(cur_page, geom);
+    const std::uint64_t hkey = (static_cast<std::uint64_t>(pg) << 32U) | hkey_lo;
     const PageFrame::HeaderHint& hh = peek->header_hint();
     const ByteView raw_bytes = peek->bytes();
     if (hh.key == hkey && peek->page_number() == cur_page && raw_bytes.size() == page_size)
@@ -386,13 +441,9 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
       if (ptype == BtreePageType::InteriorTable && n_cells > 0U) {
         std::size_t child_slot = 0U;
         bool searched = false;
-        const RawInteriorTablePage raw_page{
-            .page = raw_bytes,
-            .cell_pointer_array_offset = ptr_off,
-            .cell_content_offset = content_off,
-            .usable_size = usable_size,
-            .locking_page = locking_page,
-        };
+        std::size_t lo = 0U;
+        std::size_t hi = n_cells;
+        bool run_bsearch = true;
         if (n_cells >= 16U) [[likely]] {
           const PageFrame::IndexPivotHint& ph = peek->index_pivot_hint();
           if (ph.state == 6U && ph.key == hkey && ph.cell_count == n_cells) [[likely]] {
@@ -405,16 +456,25 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
             if (j < 15U && piv[j] == rowid) {
               child_slot = ((j + 1U) * n_cells) / 16U;
               searched = true;
+              run_bsearch = false;
             } else {
-              const std::size_t lo = (j == 0U) ? 0U : (((j * n_cells) / 16U) + 1U);
-              const std::size_t hi = (j == 15U) ? n_cells : (((j + 1U) * n_cells) / 16U);
-              searched = BtreePageView::TrySearchRawInteriorRowidRange(
-                  raw_page, rowid, InteriorRowidRange{.lo = lo, .hi = hi}, child_slot);
+              lo = (j == 0U) ? 0U : (((j * n_cells) / 16U) + 1U);
+              hi = (j == 15U) ? n_cells : (((j + 1U) * n_cells) / 16U);
             }
+          } else {
+            run_bsearch = false;
           }
-        } else {
-          searched = BtreePageView::TrySearchRawInteriorRowidRange(
-              raw_page, rowid, InteriorRowidRange{.lo = 0U, .hi = n_cells}, child_slot);
+        }
+        if (run_bsearch) {
+          const RawLeafCellDecodeParams idp{
+              .page_data = raw_bytes.data(),
+              .ptr_off = ptr_off,
+              .content_off = content_off,
+              .usable_size = usable_size,
+              .locking_page = locking_page,
+          };
+          searched = SearchRawInteriorTableRowidInline(
+              idp, rowid, InteriorRowidRange{.lo = lo, .hi = hi}, child_slot);
         }
         if (searched) [[likely]] {
           if (child_slot == n_cells) {
@@ -460,7 +520,9 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
               leaf_cache->root_page = root_page;
               leaf_cache->leaf_page = cur_page;
               leaf_cache->page_count = page_count;
+              leaf_cache->page_size = static_cast<std::uint32_t>(page_size);
               leaf_cache->usable_size = static_cast<std::uint32_t>(usable_size);
+              leaf_cache->locking_page = locking_page;
               leaf_cache->cell_content_offset = static_cast<std::uint32_t>(content_off);
               leaf_cache->cell_ptr_offset = static_cast<std::uint16_t>(ptr_off);
               leaf_cache->leaf_cell_count = static_cast<std::uint16_t>(n_cells);
@@ -493,9 +555,11 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
         }
       }
     }
-#else
-    (void)page_size;
-    (void)usable_size;
+    const BtreePageGeometry* const geom_ptr = ensure_geom();
+    if (geom_ptr == nullptr) {
+      return false;
+    }
+    const BtreePageGeometry geom = *geom_ptr;
 #endif
     std::optional<BtreePageView> view = btree_internal::TryParseCachedPage(*peek, cur_page, geom);
     if (!view.has_value()) {
@@ -533,7 +597,9 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
             leaf_cache->root_page = root_page;
             leaf_cache->leaf_page = cur_page;
             leaf_cache->page_count = page_count;
+            leaf_cache->page_size = static_cast<std::uint32_t>(geom.page_size().value());
             leaf_cache->usable_size = static_cast<std::uint32_t>(geom.usable_size().value());
+            leaf_cache->locking_page = locking_page;
             leaf_cache->cell_content_offset =
                 static_cast<std::uint32_t>(page_view.cell_content_offset().value());
             leaf_cache->cell_ptr_offset =
@@ -650,6 +716,101 @@ bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid
     cur_page = next_page;
   }
   return false;
+}
+
+}  // namespace
+
+bool BtreeDatabase::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid, bool& found_out,
+                                        ByteView& local_payload_out,
+                                        TablePeekLeafCache* leaf_cache) const noexcept {
+  if (pager_ == nullptr || root_page.value() == 0U) {
+    return false;
+  }
+  const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+  const bool allow_leaf_cache = leaf_cache != nullptr && !pager_->in_write_transaction();
+  const std::uint32_t live_page_count = pager_->page_count();
+  const bool cache_epoch_ok =
+      allow_leaf_cache && leaf_cache->valid && leaf_cache->root_page == root_page &&
+      fast_cache != nullptr && leaf_cache->data_version == pager_->data_version() &&
+      leaf_cache->write_generation == pager_->write_transaction_generation() &&
+      leaf_cache->invalidation_epoch == cursor_invalidation_epoch_ &&
+      leaf_cache->page_count == live_page_count;
+  if (cache_epoch_ok && rowid >= leaf_cache->k_first && rowid <= leaf_cache->k_last) [[likely]] {
+    const PageFrame* const leaf_peek = fast_cache->TryPeekCachedFrameFast(leaf_cache->leaf_page);
+    if (leaf_peek != nullptr && leaf_peek->page_number() == leaf_cache->leaf_page &&
+        leaf_peek->header_hint().key == leaf_cache->leaf_hint_key) [[likely]] {
+      const auto raw_live_content =
+          static_cast<std::size_t>((leaf_peek->header_hint().word0 >> 48U) & 0xFFFFU);
+      const std::size_t live_content_off = raw_live_content == 0U ? 65536U : raw_live_content;
+      const PageFrame::IndexPivotHint& lh = leaf_peek->index_pivot_hint();
+      if (live_content_off == leaf_cache->cell_content_offset && lh.state == 5U &&
+          lh.key == leaf_cache->leaf_hint_key && lh.cell_count == leaf_cache->leaf_cell_count &&
+          lh.pivots[0] == leaf_cache->k_first && lh.pivots[1] == leaf_cache->k_last &&
+          (lh.prefix_len != 0U) == leaf_cache->dense) [[likely]] {
+        if (leaf_cache->dense) [[likely]] {
+          const auto exact = static_cast<std::size_t>(
+              static_cast<std::uint64_t>(rowid) - static_cast<std::uint64_t>(leaf_cache->k_first));
+          const ByteView leaf_bytes = leaf_peek->bytes();
+          if (exact < leaf_cache->leaf_cell_count && leaf_bytes.size() >= leaf_cache->usable_size)
+              [[likely]] {
+            std::int64_t ekey = 0;
+            const RawLeafCellDecodeParams ldp{
+                .page_data = leaf_bytes.data(),
+                .ptr_off = leaf_cache->cell_ptr_offset,
+                .content_off = leaf_cache->cell_content_offset,
+                .usable_size = leaf_cache->usable_size,
+            };
+            if (DecodeRawTableLeafLocalCellInline(ldp, exact, local_payload_out, ekey) &&
+                ekey == rowid) [[likely]] {
+              found_out = true;
+              return true;
+            }
+          }
+        } else if (const DatabaseHeader* const hdr = pager_->TryHeaderFast(); hdr != nullptr) {
+          if (const auto geom_opt =
+                  BtreePageGeometry::TryCreateFast(hdr->page_size(), hdr->usable_size());
+              geom_opt.has_value()) {
+            if (const auto lview = btree_internal::TryParseCachedPage(
+                    *leaf_peek, leaf_cache->leaf_page, *geom_opt);
+                lview.has_value() && lview->TryPeekLeafRowidWithBounds(
+                                         rowid,
+                                         TableLeafRowidBounds{.k_first = leaf_cache->k_first,
+                                                              .k_last = leaf_cache->k_last,
+                                                              .dense = false},
+                                         found_out, local_payload_out)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+  return TryPeekTableRowDescent(
+      PeekTableDescentArgs{
+          .pager = pager_.get(),
+          .fast_cache = fast_cache,
+          .invalidation_epoch = cursor_invalidation_epoch_,
+          .root_page = root_page,
+          .rowid = rowid,
+          .leaf_cache = leaf_cache,
+          .allow_leaf_cache = allow_leaf_cache,
+          .cache_epoch_ok = cache_epoch_ok,
+          .live_page_count = live_page_count,
+      },
+      found_out, local_payload_out);
+#else
+  return TryPeekTableRowDescent(
+      PeekTableDescentArgs{
+          .pager = pager_.get(),
+          .fast_cache = fast_cache,
+          .invalidation_epoch = cursor_invalidation_epoch_,
+          .root_page = root_page,
+          .rowid = rowid,
+          .leaf_cache = leaf_cache,
+      },
+      found_out, local_payload_out);
+#endif
 }
 
 namespace btree_internal {

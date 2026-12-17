@@ -1687,7 +1687,11 @@ bool Vm::Impl::TryBindTextFast(ParameterId parameter, std::string_view text) noe
       text.size() > limits_.maximum_value_bytes) {
     return false;
   }
-  return SqlValueAccess::CopyText(parameters_[parameter.value()], Utf8View{text}).has_value();
+  SqlValue& dst = parameters_[parameter.value()];
+  if (SqlValueAccess::TryCopySmallText(dst, text)) [[likely]] {
+    return true;
+  }
+  return SqlValueAccess::CopyText(dst, Utf8View{text}).has_value();
 }
 
 bool Vm::Impl::TryResetFast() noexcept {
@@ -1892,6 +1896,10 @@ bool Vm::Impl::ExecFastAggregateControl(const vm_detail::FastOp& op, std::uint64
   }
   if (op.flags == vm_detail::kFastOpFlagAggFinalize) {
     AggregateState& state = VerifiedOpen(rt.state);
+    if (rt.function->TryFinalizeFast(state, registers_[op.c])) [[likely]] {
+      MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Finalize);
+      return true;
+    }
     bool overflowed = false;
     auto res = rt.function->Finalize(state, rt.defer_integer_overflow ? &overflowed : nullptr);
     if (!res.has_value()) [[unlikely]] {

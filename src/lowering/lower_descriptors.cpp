@@ -1085,7 +1085,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
   if (table.without_rowid) [[unlikely]] {
     return AddCursorDescriptorSlow();
   }
-  const std::span<const BoundSourceColumn> all_columns = bound_select_->source_columns();
+  const std::span<const BoundSourceColumn> all_columns = source_columns_;
   if (active_source_column_begin_ > all_columns.size() ||
       active_source_column_count_ > all_columns.size() - active_source_column_begin_) [[unlikely]] {
     return std::unexpected(InternalFailure("active source column range is invalid"));
@@ -1099,8 +1099,8 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
   const bool direct_append = source_cursor_fields_.empty() && source_field_real_affinity_.empty() &&
                              active_source_column_begin_ == 0U && col_count == all_columns.size();
   if (direct_append) [[likely]] {
-    source_cursor_fields_.reserve(col_count);
-    source_field_real_affinity_.reserve(col_count);
+    source_cursor_fields_.resize(col_count);
+    source_field_real_affinity_.resize(col_count);
   } else {
     if (source_cursor_fields_.size() != all_columns.size()) {
       source_cursor_fields_.assign(all_columns.size(), std::nullopt);
@@ -1119,10 +1119,15 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       .index_columns = {},
       .database_index = table.database_index,
   };
-  descriptor.fields.reserve(col_count);
+  descriptor.fields.resize(col_count);
+  CursorFieldSource* const fields_data = descriptor.fields.data();
   const std::optional<ColumnId> rowid_col = table.rowid_alias;
   const std::size_t table_col_count = table.columns.size();
   const CatalogColumn* const table_cols = table.columns.data();
+  auto* const real_aff_data =
+      source_field_real_affinity_.data() + (direct_append ? 0U : active_source_column_begin_);
+  auto* const cursor_fields_data =
+      source_cursor_fields_.data() + (direct_append ? 0U : active_source_column_begin_);
   for (std::size_t index = 0; index < col_count; ++index) {
     const BoundSourceColumn& source_column = active_columns[index];
     if (source_column.source != owner) [[unlikely]] {
@@ -1135,35 +1140,24 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     }
     const ColumnId column_id = *source_column.catalog_column;
     if (rowid_col.has_value() && *rowid_col == column_id) {
-      descriptor.fields.push_back(
-          CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0});
+      fields_data[index] = {.kind = CursorFieldSourceKind::RowId, .record_field = 0};
     } else {
       const CatalogColumn& col = table_cols[column_id.value];
       if (!col.default_expression.has_value() && !col.is_virtual() && col.storage_index.has_value())
           [[likely]] {
-        descriptor.fields.push_back(CursorFieldSource{
-            .kind = CursorFieldSourceKind::RecordField,
-            .record_field = *col.storage_index,
-        });
+        fields_data[index] = {.kind = CursorFieldSourceKind::RecordField,
+                              .record_field = *col.storage_index};
       } else {
         auto field = CatalogFieldSource(table, column_id);
         if (!field.has_value()) {
           return std::unexpected(std::move(field.error()));
         }
-        descriptor.fields.push_back(*field);
+        fields_data[index] = *field;
       }
     }
-    const auto real_flag =
+    real_aff_data[index] =
         source_column.affinity == TypeAffinity::Real ? std::uint8_t{1U} : std::uint8_t{0U};
-    const CursorFieldId fid{static_cast<std::uint32_t>(index)};
-    if (direct_append) [[likely]] {
-      source_field_real_affinity_.push_back(real_flag);
-      source_cursor_fields_.push_back(fid);
-    } else {
-      const std::size_t source_index = active_source_column_begin_ + index;
-      source_field_real_affinity_[source_index] = real_flag;
-      source_cursor_fields_[source_index] = fid;
-    }
+    cursor_fields_data[index] = CursorFieldId{static_cast<std::uint32_t>(index)};
   }
   auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(descriptor)),
                                      "unable to add the read cursor descriptor");
@@ -1556,12 +1550,14 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
       }
       descriptor.record_field_count = table.stored_column_count;
       const std::size_t col_count = active_columns.size();
-      descriptor.fields.reserve(col_count);
+      descriptor.fields.resize(col_count);
+      CursorFieldSource* const fields_data = descriptor.fields.data();
       const std::optional<ColumnId> rowid_col = table.rowid_alias;
       const std::size_t table_col_count = table.columns.size();
       const CatalogColumn* const table_cols = table.columns.data();
+      auto* const real_aff_data = source_field_real_affinity_.data() + active_source_column_begin_;
+      auto* const cursor_fields_data = source_cursor_fields_.data() + active_source_column_begin_;
       for (std::size_t index = 0; index < col_count; ++index) {
-        const std::size_t source_index = active_source_column_begin_ + index;
         const BoundSourceColumn& source_column = active_columns[index];
         if (source_column.source != owner) [[unlikely]] {
           return std::unexpected(
@@ -1573,27 +1569,24 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
         }
         const ColumnId column_id = *source_column.catalog_column;
         if (rowid_col.has_value() && *rowid_col == column_id) {
-          descriptor.fields.push_back(
-              CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0});
+          fields_data[index] = {.kind = CursorFieldSourceKind::RowId, .record_field = 0};
         } else {
           const CatalogColumn& col = table_cols[column_id.value];
           if (!col.default_expression.has_value() && !col.is_virtual() &&
               col.storage_index.has_value()) [[likely]] {
-            descriptor.fields.push_back(CursorFieldSource{
-                .kind = CursorFieldSourceKind::RecordField,
-                .record_field = *col.storage_index,
-            });
+            fields_data[index] = {.kind = CursorFieldSourceKind::RecordField,
+                                  .record_field = *col.storage_index};
           } else {
             auto field = CatalogFieldSource(table, column_id);
             if (!field.has_value()) {
               return std::unexpected(std::move(field.error()));
             }
-            descriptor.fields.push_back(*field);
+            fields_data[index] = *field;
           }
         }
-        source_field_real_affinity_[source_index] =
+        real_aff_data[index] =
             source_column.affinity == TypeAffinity::Real ? std::uint8_t{1U} : std::uint8_t{0U};
-        source_cursor_fields_[source_index] = CursorFieldId{static_cast<std::uint32_t>(index)};
+        cursor_fields_data[index] = CursorFieldId{static_cast<std::uint32_t>(index)};
       }
     } else {
       descriptor.storage = CursorStorageKind::Index;

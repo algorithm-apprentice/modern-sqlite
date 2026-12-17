@@ -1099,6 +1099,17 @@ class BindEnvironment final {
   bool allow_virtual_tables_;
 };
 
+struct BoundSelectHotSpans {
+  const CatalogSnapshot* catalog = nullptr;
+  std::span<const BoundQueryCore> query_cores{};
+  std::span<const BoundSourceColumn> source_columns{};
+  std::span<const BoundExpression> expressions{};
+  std::span<const BoundCollation> collations{};
+  std::span<const BoundAggregateFunction> aggregate_functions{};
+  std::span<const BoundAggregateInvocation> aggregate_invocations{};
+  bool has_all_core_collations = false;
+};
+
 class BoundSelect final {
  private:
   struct Impl;
@@ -1134,31 +1145,56 @@ class BoundSelect final {
   BoundSelect& operator=(BoundSelect&&) noexcept;
   ~BoundSelect();
 
+  using HotSpans = BoundSelectHotSpans;
+  [[nodiscard]] const HotSpans* hot_spans_ptr() const noexcept {
+    return impl_ != nullptr ? hot_spans_ : nullptr;
+  }
+  [[nodiscard]] bool has_all_core_collations() const noexcept {
+    return hot_spans_->has_all_core_collations;
+  }
+
   [[nodiscard]] RecycledStorage ReleaseStorageForReuse(
       SyntaxTree::RecycledStorage* syntax_storage = nullptr) && noexcept;
 
   [[nodiscard]] bool valid() const noexcept { return impl_ != nullptr; }
   [[nodiscard]] Utf8View source() const noexcept;
-  [[nodiscard]] const CatalogSnapshot* catalog() const noexcept;
+  [[nodiscard]] const CatalogSnapshot* catalog() const noexcept { return hot_spans_->catalog; }
   [[nodiscard]] std::uint64_t registration_generation() const noexcept;
   [[nodiscard]] std::span<const BoundTableSource> table_sources() const noexcept;
-  [[nodiscard]] std::span<const BoundSourceColumn> source_columns() const noexcept;
+  [[nodiscard]] std::span<const BoundSourceColumn> source_columns() const noexcept {
+    return hot_spans_->source_columns;
+  }
   [[nodiscard]] std::span<const std::string> registered_collations() const noexcept;
-  [[nodiscard]] std::span<const BoundCollation> collations() const noexcept;
+  [[nodiscard]] std::span<const BoundCollation> collations() const noexcept {
+    return hot_spans_->collations;
+  }
   [[nodiscard]] std::span<const BoundScalarFunction> functions() const noexcept;
-  [[nodiscard]] std::span<const BoundAggregateFunction> aggregate_functions() const noexcept;
-  [[nodiscard]] std::span<const BoundAggregateInvocation> aggregate_invocations() const noexcept;
+  [[nodiscard]] std::span<const BoundAggregateFunction> aggregate_functions() const noexcept {
+    return hot_spans_->aggregate_functions;
+  }
+  [[nodiscard]] std::span<const BoundAggregateInvocation> aggregate_invocations() const noexcept {
+    return hot_spans_->aggregate_invocations;
+  }
   [[nodiscard]] std::span<const BoundParameter> parameters() const noexcept;
-  [[nodiscard]] std::span<const BoundExpression> expressions() const noexcept;
+  [[nodiscard]] std::span<const BoundExpression> expressions() const noexcept {
+    return hot_spans_->expressions;
+  }
   [[nodiscard]] std::span<const BoundValuesGenerationRoot> native_values_generation_roots()
       const noexcept;
-  [[nodiscard]] const BoundExpression& expression(BoundExpressionId id) const noexcept;
+  [[nodiscard]] const BoundExpression& expression(BoundExpressionId id) const noexcept {
+    if (id.value() >= hot_spans_->expressions.size()) {
+      std::terminate();
+    }
+    return hot_spans_->expressions[id.value()];
+  }
   void MaskColumnExpressionToNull(BoundExpressionId id) noexcept;
   [[nodiscard]] std::expected<void, BindError> RewriteSubqueries();
   [[nodiscard]] const BoundQuery& root_query() const noexcept;
   [[nodiscard]] const BoundQuery& query(BoundQueryId id) const noexcept;
   [[nodiscard]] std::size_t query_count() const noexcept;
-  [[nodiscard]] std::span<const BoundQueryCore> query_cores() const noexcept;
+  [[nodiscard]] std::span<const BoundQueryCore> query_cores() const noexcept {
+    return hot_spans_->query_cores;
+  }
   [[nodiscard]] std::span<const CompoundOperator> compound_operators() const noexcept;
   [[nodiscard]] std::span<const BoundCollationId> compound_collations() const noexcept;
   [[nodiscard]] std::span<const BoundResultColumn> result_columns() const noexcept;
@@ -1179,9 +1215,13 @@ class BoundSelect final {
       RecycledStorage& storage, SyntaxTree tree, CatalogSnapshotPtr catalog,
       BindEnvironment environment, BindOptions options);
 
+  friend class BoundQueryView;
+  static inline constexpr HotSpans kEmptyHotSpans{};
+
   explicit BoundSelect(std::unique_ptr<Impl> impl) noexcept;
 
   std::unique_ptr<Impl> impl_;
+  const HotSpans* hot_spans_ = &kEmptyHotSpans;
 };
 
 [[nodiscard]] std::expected<bool, BindError> NativeBoundExpressionsEquivalent(
@@ -1196,7 +1236,8 @@ class BoundQueryView final {
  public:
   explicit BoundQueryView(const BoundSelect& owner, BoundQueryId id = BoundQueryId{0}) noexcept
       : owner_(&owner),
-        query_(owner.valid() && id.value() < owner.query_count() ? &owner.query(id) : nullptr) {}
+        query_(owner.valid() && id.value() < owner.query_count() ? &owner.query(id) : nullptr),
+        spans_(owner.hot_spans_) {}
 
   [[nodiscard]] bool valid() const noexcept { return query_ != nullptr && owner_->valid(); }
   [[nodiscard]] const BoundSelect& owner() const noexcept { return *owner_; }
@@ -1207,10 +1248,13 @@ class BoundQueryView final {
     return *query_;
   }
   [[nodiscard]] Utf8View source() const noexcept { return owner_->source(); }
-  [[nodiscard]] const CatalogSnapshot* catalog() const noexcept { return owner_->catalog(); }
+  [[nodiscard]] const CatalogSnapshot* catalog() const noexcept { return spans_->catalog; }
+  [[nodiscard]] bool has_all_core_collations() const noexcept {
+    return spans_->has_all_core_collations;
+  }
   [[nodiscard]] std::span<const BoundQueryCore> query_cores() const noexcept {
     const BoundQuery& q = query();
-    return owner_->query_cores().subspan(q.core_begin, q.core_count);
+    return spans_->query_cores.subspan(q.core_begin, q.core_count);
   }
   [[nodiscard]] std::span<const BoundTableSource> table_sources() const noexcept {
     const auto cores = query_cores();
@@ -1224,31 +1268,34 @@ class BoundQueryView final {
     return core != nullptr ? core->where : std::nullopt;
   }
   [[nodiscard]] std::span<const BoundSourceColumn> source_columns() const noexcept {
-    return owner_->source_columns();
+    return spans_->source_columns;
   }
   [[nodiscard]] std::span<const BoundParameter> parameters() const noexcept {
     return owner_->parameters();
   }
   [[nodiscard]] std::span<const BoundExpression> expressions() const noexcept {
-    return owner_->expressions();
+    return spans_->expressions;
   }
   [[nodiscard]] const BoundExpression& expression(BoundExpressionId id) const noexcept {
-    return owner_->expression(id);
+    if (id.value() >= spans_->expressions.size()) {
+      std::terminate();
+    }
+    return spans_->expressions[id.value()];
   }
   [[nodiscard]] std::span<const std::string> registered_collations() const noexcept {
     return owner_->registered_collations();
   }
   [[nodiscard]] std::span<const BoundCollation> collations() const noexcept {
-    return owner_->collations();
+    return spans_->collations;
   }
   [[nodiscard]] std::span<const BoundScalarFunction> functions() const noexcept {
     return owner_->functions();
   }
   [[nodiscard]] std::span<const BoundAggregateFunction> aggregate_functions() const noexcept {
-    return owner_->aggregate_functions();
+    return spans_->aggregate_functions;
   }
   [[nodiscard]] std::span<const BoundAggregateInvocation> aggregate_invocations() const noexcept {
-    return owner_->aggregate_invocations();
+    return spans_->aggregate_invocations;
   }
   [[nodiscard]] std::span<const CompoundOperator> compound_operators() const noexcept {
     return query().compound_operators;
@@ -1271,10 +1318,11 @@ class BoundQueryView final {
   friend class LogicalQueryView;
 
   BoundQueryView(const BoundSelect& owner, const BoundQuery* query) noexcept
-      : owner_(&owner), query_(query) {}
+      : owner_(&owner), query_(query), spans_(owner.hot_spans_) {}
 
   const BoundSelect* owner_;
   const BoundQuery* query_;
+  const BoundSelect::HotSpans* spans_;
 };
 
 using BindSelectResult = std::expected<BoundSelect, BindError>;

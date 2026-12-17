@@ -326,6 +326,66 @@ class AggregateFunction final {
   }
 
   [[nodiscard]] AggregateState CreateState() const noexcept;
+  [[nodiscard]] bool TryStepCountStarFast(AggregateState& state) const noexcept {
+    if (kind_ != Kind::Count || state.function_ != this || state.finalized_ ||
+        state.impl_ != nullptr || !arity_.Accepts(0U) ||
+        state.fast_.count == std::numeric_limits<std::int64_t>::max()) [[unlikely]] {
+      return false;
+    }
+    state.fast_.active = true;
+    ++state.fast_.count;
+    return true;
+  }
+  [[nodiscard]] bool TryFinalizeFast(AggregateState& state, SqlValue& out) const noexcept {
+    if (state.function_ != this || state.finalized_ || state.impl_ != nullptr) [[unlikely]] {
+      return false;
+    }
+    const auto fast_real_sum = [&]() noexcept {
+      return std::isfinite(state.fast_.real_error) ? (state.fast_.real_sum + state.fast_.real_error)
+                                                   : state.fast_.real_sum;
+    };
+    switch (kind_) {
+      case Kind::Count:
+        out = SqlValue::Integer(state.fast_.active ? state.fast_.count : 0);
+        break;
+      case Kind::Sum:
+        if (!state.fast_.active || state.fast_.count == 0) {
+          out = SqlValue{};
+        } else if (state.fast_.approximate) {
+          out = SqlValue::Real(fast_real_sum());
+        } else {
+          out = SqlValue::Integer(state.fast_.value);
+        }
+        break;
+      case Kind::Total:
+        if (!state.fast_.active || state.fast_.count == 0) {
+          out = SqlValue::Real(0.0);
+        } else {
+          out = SqlValue::Real(state.fast_.approximate ? fast_real_sum()
+                                                       : static_cast<double>(state.fast_.value));
+        }
+        break;
+      case Kind::Average:
+        if (!state.fast_.active || state.fast_.count == 0) {
+          out = SqlValue{};
+        } else {
+          const double total_val =
+              state.fast_.approximate ? fast_real_sum() : static_cast<double>(state.fast_.value);
+          out = SqlValue::Real(total_val / static_cast<double>(state.fast_.count));
+        }
+        break;
+      case Kind::Minimum:
+      case Kind::Maximum:
+        out = (state.fast_.active && state.fast_.has_value) ? SqlValue::Integer(state.fast_.value)
+                                                            : SqlValue{};
+        break;
+      default:
+        return false;
+    }
+    state.fast_ = AggregateState::FastAccum{};
+    state.finalized_ = true;
+    return true;
+  }
   [[nodiscard]] bool TryStepFast(AggregateState& state, std::span<const SqlValue> arguments,
                                  AggregateStepEffect& effect_out) const noexcept {
     if (state.function_ != this || state.finalized_ || state.impl_ != nullptr ||

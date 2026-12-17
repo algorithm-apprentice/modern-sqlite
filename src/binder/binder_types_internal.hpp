@@ -954,6 +954,7 @@ struct BoundSelect::Impl final {
     trim_vec(recycled_query_source_preparations, 4U);
     where.reset();
     max_scalar_arg_count = 0U;
+    hot_spans = {};
     pooled_reset_ = true;
   }
 
@@ -1078,6 +1079,20 @@ struct BoundSelect::Impl final {
   std::optional<BoundExpressionId> where;
   std::size_t max_scalar_arg_count = 0U;
   bool pooled_reset_ = false;
+  BoundSelect::HotSpans hot_spans{};
+
+  void RefreshHotSpans() noexcept {
+    hot_spans = BoundSelect::HotSpans{
+        .catalog = catalog.get(),
+        .query_cores = std::span<const BoundQueryCore>{query_cores},
+        .source_columns = std::span<const BoundSourceColumn>{source_columns},
+        .expressions = std::span<const BoundExpression>{expressions},
+        .collations = std::span<const BoundCollation>{collations},
+        .aggregate_functions = std::span<const BoundAggregateFunction>{aggregate_functions},
+        .aggregate_invocations = std::span<const BoundAggregateInvocation>{aggregate_invocations},
+        .has_all_core_collations = !core_registered_collations.empty(),
+    };
+  }
 
   [[nodiscard]] binder_detail::BindExpected<void> ValidateNativeComparisonOperands(
       BoundExpressionId left_id, BoundExpressionId right_id) const {

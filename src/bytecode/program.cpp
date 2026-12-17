@@ -1602,8 +1602,11 @@ ProgramResult<InstructionAddress> ProgramBuilder::Append(Instruction instruction
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitRewind(CursorId cursor, Label empty_target) {
-  return AppendPatched(RewindInstruction{.cursor = cursor, .empty_target = InstructionAddress{0}},
-                       empty_target);
+  RewindInstruction op{.cursor = cursor, .empty_target = InstructionAddress{0}};
+  if (TryAppendPatchedFast(op, empty_target)) [[likely]] {
+    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
+  }
+  return AppendPatched(op, empty_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitFilterVirtualCursor(
@@ -1623,20 +1626,28 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitFilterVirtualCursor(
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitNext(CursorId cursor, Label next_target) {
-  return AppendPatched(NextInstruction{.cursor = cursor, .next_target = InstructionAddress{0}},
-                       next_target);
+  NextInstruction op{.cursor = cursor, .next_target = InstructionAddress{0}};
+  if (TryAppendPatchedFast(op, next_target)) [[likely]] {
+    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
+  }
+  return AppendPatched(op, next_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitLast(CursorId cursor, Label empty_target) {
-  return AppendPatched(LastInstruction{.cursor = cursor, .empty_target = InstructionAddress{0}},
-                       empty_target);
+  LastInstruction op{.cursor = cursor, .empty_target = InstructionAddress{0}};
+  if (TryAppendPatchedFast(op, empty_target)) [[likely]] {
+    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
+  }
+  return AppendPatched(op, empty_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitPrevious(CursorId cursor,
                                                                Label previous_target) {
-  return AppendPatched(
-      PreviousInstruction{.cursor = cursor, .previous_target = InstructionAddress{0}},
-      previous_target);
+  PreviousInstruction op{.cursor = cursor, .previous_target = InstructionAddress{0}};
+  if (TryAppendPatchedFast(op, previous_target)) [[likely]] {
+    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
+  }
+  return AppendPatched(op, previous_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitRewindRowIdList(RegisterId output,
@@ -1863,14 +1874,16 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitNextRelationPrefix(CursorI
 ProgramResult<InstructionAddress> ProgramBuilder::EmitSeekRowId(CursorId cursor, RegisterId key,
                                                                 Label missing_target,
                                                                 RowIdSeekMode mode) {
-  return AppendPatched(
-      SeekRowIdInstruction{
-          .cursor = cursor,
-          .key = key,
-          .missing_target = InstructionAddress{0},
-          .mode = mode,
-      },
-      missing_target);
+  SeekRowIdInstruction op{
+      .cursor = cursor,
+      .key = key,
+      .missing_target = InstructionAddress{0},
+      .mode = mode,
+  };
+  if (TryAppendPatchedFast(op, missing_target)) [[likely]] {
+    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
+  }
+  return AppendPatched(op, missing_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitSeekIndex(CursorId cursor,
@@ -1878,15 +1891,17 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitSeekIndex(CursorId cursor,
                                                                 std::uint32_t key_count,
                                                                 Label missing_target,
                                                                 IndexSeekMode mode) {
-  return AppendPatched(
-      SeekIndexInstruction{
-          .cursor = cursor,
-          .first_key = first_key,
-          .key_count = key_count,
-          .missing_target = InstructionAddress{0},
-          .mode = mode,
-      },
-      missing_target);
+  SeekIndexInstruction op{
+      .cursor = cursor,
+      .first_key = first_key,
+      .key_count = key_count,
+      .missing_target = InstructionAddress{0},
+      .mode = mode,
+  };
+  if (TryAppendPatchedFast(op, missing_target)) [[likely]] {
+    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
+  }
+  return AppendPatched(op, missing_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckIndexRange(CursorId cursor,
@@ -1894,15 +1909,17 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckIndexRange(CursorId c
                                                                       std::uint32_t key_count,
                                                                       Label end_target,
                                                                       IndexRangeEndMode mode) {
-  return AppendPatched(
-      CheckIndexRangeInstruction{
-          .cursor = cursor,
-          .first_key = first_key,
-          .key_count = key_count,
-          .end_target = InstructionAddress{0},
-          .mode = mode,
-      },
-      end_target);
+  CheckIndexRangeInstruction op{
+      .cursor = cursor,
+      .first_key = first_key,
+      .key_count = key_count,
+      .end_target = InstructionAddress{0},
+      .mode = mode,
+  };
+  if (TryAppendPatchedFast(op, end_target)) [[likely]] {
+    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
+  }
+  return AppendPatched(op, end_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitDeleteCurrentTable(CursorId cursor,

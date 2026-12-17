@@ -94,8 +94,8 @@ void DiscoverAllCatalogRequiredSourceValues(const BoundQueryView& bound_select,
   }
 }
 
-template <std::size_t MaxPaths, std::size_t InlineSequenceSlots, std::size_t InlineSolverLoops,
-          typename OrderEvaluator, typename SortCost>
+template <bool kOrdered, std::size_t MaxPaths, std::size_t InlineSequenceSlots,
+          std::size_t InlineSolverLoops, typename OrderEvaluator, typename SortCost>
 [[nodiscard]] std::expected<void, OptimizerError> SolveWherePathImpl(
     WhereLoopPlan& plan, const BoundQueryView& bound, const BoundSelectCore& core,
     LogEst outer_loops, std::span<const BoundOrderingTerm> requested_order, std::size_t width,
@@ -109,13 +109,17 @@ template <std::size_t MaxPaths, std::size_t InlineSequenceSlots, std::size_t Inl
     std::span<std::uint16_t> loops{};
   };
   const std::size_t count = core.table_sources.size();
-  const std::size_t order_terms = requested_order.size();
+  const std::size_t order_terms = kOrdered ? requested_order.size() : 0U;
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   std::array<Path, 2U * MaxPaths> headers;
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-  std::array<LogEst, kMaximumOrderedTerms> sorting_costs;
-  if (order_terms != 0U) {
+  std::conditional_t<kOrdered, std::array<LogEst, kMaximumOrderedTerms>, const int> sorting_costs{};
+  if constexpr (kOrdered) {
     std::fill_n(sorting_costs.begin(), order_terms, LogEst{0});
+  } else {
+    (void)requested_order;
+    (void)evaluate_order;
+    (void)sort_cost;
+    (void)sorting_costs;
   }
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   std::array<std::uint16_t, InlineSequenceSlots> inline_sequences;
@@ -187,7 +191,7 @@ template <std::size_t MaxPaths, std::size_t InlineSequenceSlots, std::size_t Inl
   from[0].cost = 0;
   from[0].unsorted = 0;
   from[0].order = WherePathOrder{};
-  if (order_terms != 0U) {
+  if constexpr (kOrdered) {
     from[0].order.prefix.reset();
   }
   std::size_t from_count = 1;
@@ -220,20 +224,29 @@ template <std::size_t MaxPaths, std::size_t InlineSequenceSlots, std::size_t Inl
           continue;
         }
         const std::uint16_t choice = sloop.choice;
-        WherePathOrder order = prefix.order;
-        if (!order.prefix.has_value()) {
-          order = evaluate_order(prefix.loops.first(level), choice);
-        }
-        LogEst cost = unsorted;
-        if (order.prefix.has_value() && *order.prefix < order_terms) {
-          const std::size_t sorted_prefix = *order.prefix;
-          if (sorting_costs[sorted_prefix] == 0) {
-            sorting_costs[sorted_prefix] = sort_cost(sorted_prefix);
+        const auto compute_order_and_cost = [&]() -> std::pair<WherePathOrder, LogEst> {
+          if constexpr (kOrdered) {
+            WherePathOrder ord = prefix.order;
+            if (!ord.prefix.has_value()) {
+              ord = evaluate_order(prefix.loops.first(level), choice);
+            }
+            if (ord.prefix.has_value() && *ord.prefix < order_terms) {
+              const std::size_t sorted_prefix = *ord.prefix;
+              if (sorting_costs[sorted_prefix] == 0) {
+                sorting_costs[sorted_prefix] = sort_cost(sorted_prefix);
+              }
+              return {ord, AddLogEst(unsorted, sorting_costs[sorted_prefix]) + 3};
+            }
+            const LogEst base_cost = unsorted;
+            unsorted -= 2;
+            return {ord, base_cost};
+          } else {
+            const LogEst base_cost = unsorted;
+            unsorted -= 2;
+            return {prefix.order, base_cost};
           }
-          cost = AddLogEst(unsorted, sorting_costs[sorted_prefix]) + 3;
-        } else {
-          unsorted -= 2;
-        }
+        };
+        const auto [order, cost] = compute_order_and_cost();
         const LogEst rows = prefix_rows + sloop.output_log_est;
         const SourceMask visited = prefix_visited | sloop.self;
         std::size_t target = 0;
@@ -250,10 +263,16 @@ template <std::size_t MaxPaths, std::size_t InlineSequenceSlots, std::size_t Inl
             }
           }
         } else {
-          const bool order_known = order.prefix.has_value();
-          while (target < to_count && (to[target].visited != visited ||
-                                       to[target].order.prefix.has_value() != order_known)) {
-            ++target;
+          if constexpr (kOrdered) {
+            const bool order_known = order.prefix.has_value();
+            while (target < to_count && (to[target].visited != visited ||
+                                         to[target].order.prefix.has_value() != order_known)) {
+              ++target;
+            }
+          } else {
+            while (target < to_count && to[target].visited != visited) {
+              ++target;
+            }
           }
           if (target == to_count) {
             if (to_count >= width) {
@@ -328,12 +347,22 @@ template <typename OrderEvaluator, typename SortCost>
     WhereLoopPlan& plan, const BoundQueryView& bound, const BoundSelectCore& core,
     LogEst outer_loops, std::span<const BoundOrderingTerm> requested_order, std::size_t width,
     OrderEvaluator& evaluate_order, SortCost& sort_cost, bool* pruned_out = nullptr) {
-  if (width <= 6U) [[likely]] {
-    return SolveWherePathImpl<6U, 72U, 24U>(plan, bound, core, outer_loops, requested_order, width,
-                                            evaluate_order, sort_cost, pruned_out);
+  if (requested_order.empty()) {
+    if (width <= 6U) [[likely]] {
+      return SolveWherePathImpl<false, 6U, 72U, 24U>(plan, bound, core, outer_loops,
+                                                     requested_order, width, evaluate_order,
+                                                     sort_cost, pruned_out);
+    }
+    return SolveWherePathImpl<false, 18U, 288U, 32U>(plan, bound, core, outer_loops,
+                                                     requested_order, width, evaluate_order,
+                                                     sort_cost, pruned_out);
   }
-  return SolveWherePathImpl<18U, 288U, 32U>(plan, bound, core, outer_loops, requested_order, width,
-                                            evaluate_order, sort_cost, pruned_out);
+  if (width <= 6U) [[likely]] {
+    return SolveWherePathImpl<true, 6U, 72U, 24U>(plan, bound, core, outer_loops, requested_order,
+                                                  width, evaluate_order, sort_cost, pruned_out);
+  }
+  return SolveWherePathImpl<true, 18U, 288U, 32U>(plan, bound, core, outer_loops, requested_order,
+                                                  width, evaluate_order, sort_cost, pruned_out);
 }
 
 }  // namespace
@@ -384,6 +413,7 @@ std::expected<void, OptimizerError> WhereLoopBuilder::Run() {
   }
   const auto joins = plan_.JoinKinds(core_.table_sources.size());
   joins_ = joins;
+  any_join_preserves_right_ = std::ranges::any_of(joins, SourceJoinPreservesRight);
   if (auto prepared = PrepareLoopTerms(bound_, core_, joins, terms_); !prepared.has_value()) {
     return std::unexpected(std::move(prepared.error()));
   }
@@ -392,6 +422,11 @@ std::expected<void, OptimizerError> WhereLoopBuilder::Run() {
     const ReadPredicateTerm& term = terms_[index];
     if (term.comparison != nullptr && (term.left_is_column || term.right_is_column)) {
       has_comparison_terms_ = true;
+      const SqlComparison op = term.comparison->comparison;
+      if (op == SqlComparison::Less || op == SqlComparison::LessEqual ||
+          op == SqlComparison::Greater || op == SqlComparison::GreaterEqual) {
+        has_range_comparison_terms_ = true;
+      }
       if (cache_comparisons) {
         const bool commuted = !term.left_is_column;
         const auto col = commuted ? term.right_column : term.left_column;

@@ -1115,7 +1115,14 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<RegisterId> ExpressionRegister(BoundExpressionId id,
                                                               ExpressionRegisterUse use);
 
-  [[nodiscard]] LoweringResult<RegisterId> Home(BoundExpressionId id) override;
+  [[nodiscard]] LoweringResult<RegisterId> Home(BoundExpressionId id) override {
+    if (id.value() < expressions_.size() &&
+        expression_register_blocks_.size() == expressions_.size() &&
+        std::holds_alternative<std::monostate>(statement_.expression_register_owner)) [[likely]] {
+      return RegisterId{id.value()};
+    }
+    return ExpressionRegister(id, ExpressionRegisterUse::Home);
+  }
 
   [[nodiscard]] LoweringResult<RegisterId> ArgumentBlock(BoundExpressionId id);
 

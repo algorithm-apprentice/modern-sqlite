@@ -140,11 +140,13 @@ class WhereLoopBuilder final {
   WhereLoopPlan& plan_;
   std::optional<OptimizerError> error_{};
   bool has_comparison_terms_ = false;
+  bool has_range_comparison_terms_ = false;
   bool has_both_col_comparisons_ = false;
   bool has_between_terms_ = false;
   bool has_like_prefix_terms_ = false;
   bool has_in_list_terms_ = false;
   bool has_base_required_ = false;
+  bool any_join_preserves_right_ = false;
   std::span<const SourceJoinKind> joins_{};
   compiler_detail::SmallVector<ComparisonEntry, 16U> comparison_entries_{};
   compiler_detail::SmallBuffer<SourceInfo, 4U> source_infos_{};

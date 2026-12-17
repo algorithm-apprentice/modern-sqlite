@@ -1527,6 +1527,21 @@ bool WriteStatement::TryBindTextFast(std::size_t parameter_index_value,
 }
 
 Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& value) {
+  if (impl_ != nullptr && impl_->lifecycle == StatementState::Ready && impl_->cold == nullptr &&
+      impl_->execution != nullptr && parameter_index_value > 0U &&
+      parameter_index_value <= impl_->parameter_names.size()) [[likely]] {
+    const ParameterId pid(static_cast<std::uint32_t>(parameter_index_value - 1U));
+    if (const auto iv = value.integer_value(); iv.has_value()) [[likely]] {
+      if (impl_->execution->vm.TryBindInt64Fast(pid, *iv)) [[likely]] {
+        return {};
+      }
+    } else if (value.subtype() == 0U) {
+      if (const auto tv = value.text_value();
+          tv.has_value() && impl_->execution->vm.TryBindTextFast(pid, tv->bytes())) [[likely]] {
+        return {};
+      }
+    }
+  }
   try {
     if (!valid()) {
       return std::unexpected(Misuse("cannot bind a finalized writable statement"));

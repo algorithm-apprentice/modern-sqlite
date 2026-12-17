@@ -1793,10 +1793,12 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
     }
   } else {
     const std::string_view table_db =
-        catalog_->SchemaNameForDatabase(table->database_index).value_or(table->schema_name);
+        table->database_index == kMainDatabaseIndex
+            ? catalog_->schema_name()
+            : catalog_->SchemaNameForDatabase(table->database_index).value_or(table->schema_name);
     for (std::size_t index = 0; index < table->columns.size(); ++index) {
       const CatalogColumn& column = table->columns[index];
-      impl_->source_columns.push_back(BoundSourceColumn{
+      impl_->source_columns.emplace_back(BoundSourceColumn{
           .source = *source_id,
           .rowid_alias = table->rowid_alias == ColumnId{index},
           .name = column.name,

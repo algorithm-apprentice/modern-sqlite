@@ -2500,10 +2500,12 @@ TEST(Binder, PublishesDistinctOccurrenceOwnersAcrossCompoundSourceScopes) {
       "UNION ALL VALUES(0,0) "
       "UNION ALL SELECT b.id,b._rowid_ FROM Items AS b",
       TestCatalog());
-  ASSERT_EQ(3U, select.query_cores().size());
-  const auto* left = std::get_if<BoundSelectCore>(&select.query_cores()[0]);
-  const auto* right = std::get_if<BoundSelectCore>(&select.query_cores()[2]);
+  const std::span<const BoundQueryCore> cores = select.query_cores();
+  ASSERT_EQ(3U, cores.size());
+  ASSERT_NE(nullptr, cores.data());
+  const auto* left = std::get_if<BoundSelectCore>(&cores[0]);
   ASSERT_NE(nullptr, left);
+  const auto* right = std::get_if<BoundSelectCore>(&cores[2]);
   ASSERT_NE(nullptr, right);
   ASSERT_EQ(1U, left->table_sources.size());
   ASSERT_EQ(1U, right->table_sources.size());
@@ -8747,6 +8749,46 @@ TEST(Binder, ResultColumnStringViewLifetimesAndMaxScalarArgCount) {
   EXPECT_EQ("column17", wide_values.result_columns()[16].name);
   EXPECT_EQ("column20", wide_values.result_columns()[19].name);
   EXPECT_EQ(0U, wide_values.max_scalar_arg_count());
+}
+
+TEST(Binder, HotSpansStayConsistentAcrossMovesSubqueryRewriteAndPoolRelease) {
+  const CatalogSnapshotPtr catalog = TestCatalog();
+  BoundSelect original = BindOrThrow(
+      "WITH sub AS (SELECT id, Score FROM Items WHERE id > 0) "
+      "SELECT id, SUM(Score), COUNT(*) FROM sub GROUP BY id HAVING COUNT(*) > 0",
+      catalog);
+  ASSERT_NE(nullptr, original.hot_spans_ptr());
+  EXPECT_TRUE(original.has_all_core_collations());
+
+  // Move construction transfers hot_spans_ptr cleanly and clears the moved-from source.
+  BoundSelect moved = std::move(original);
+  EXPECT_EQ(nullptr, original.hot_spans_ptr());
+  ASSERT_NE(nullptr, moved.hot_spans_ptr());
+  EXPECT_EQ(catalog.get(), moved.catalog());
+
+  // RewriteSubqueries mutates expressions/query_cores and must refresh hot_spans_.
+  const auto rewritten = moved.RewriteSubqueries();
+  ASSERT_TRUE(rewritten.has_value());
+  const BoundQueryView view{moved};
+  EXPECT_EQ(moved.catalog(), view.catalog());
+  EXPECT_EQ(moved.expressions().size(), view.expressions().size());
+  EXPECT_EQ(moved.source_columns().size(), view.source_columns().size());
+  EXPECT_EQ(moved.query_cores().size(), moved.hot_spans_ptr()->query_cores.size());
+  EXPECT_EQ(moved.aggregate_functions().size(), view.aggregate_functions().size());
+  EXPECT_EQ(moved.aggregate_invocations().size(), view.aggregate_invocations().size());
+
+  // Move assignment preserves the refreshed hot_spans_ptr.
+  BoundSelect assigned = BindOrThrow("SELECT 1", catalog);
+  assigned = std::move(moved);
+  EXPECT_EQ(nullptr, moved.hot_spans_ptr());
+  ASSERT_NE(nullptr, assigned.hot_spans_ptr());
+  EXPECT_EQ(catalog.get(), assigned.catalog());
+
+  // Releasing storage for reuse resets hot_spans_ptr cleanly.
+  SyntaxTree::RecycledStorage syn_pool;
+  BoundSelect::RecycledStorage bind_pool = std::move(assigned).ReleaseStorageForReuse(&syn_pool);
+  EXPECT_EQ(nullptr, assigned.hot_spans_ptr());
+  EXPECT_FALSE(bind_pool.empty());
 }
 
 }  // namespace

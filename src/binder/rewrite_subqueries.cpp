@@ -1999,6 +1999,11 @@ std::expected<void, BindError> BoundSelect::RewriteSubqueries() {
   if (impl_ == nullptr || impl_->nested_queries.empty()) {
     return {};
   }
+  struct RefreshGuard final {
+    BoundSelect::Impl* impl;
+    ~RefreshGuard() noexcept { impl->RefreshHotSpans(); }
+  };
+  const RefreshGuard refresh_guard{impl_.get()};
   binder_detail::SubqueryRewriter rewriter{.impl = impl_.get()};
   if (auto rewritten = rewriter.Run(); !rewritten.has_value()) {
     return rewritten;
