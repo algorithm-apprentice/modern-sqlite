@@ -339,6 +339,57 @@ struct VmFastOpProgram {
   std::vector<HoistedConstant> hoisted_constants;
 };
 
+[[nodiscard]] inline bool IsPurePeekBorrowStep(const FastOp& hop) noexcept {
+  switch (hop.op) {
+    case FastOpCode::LoadConstant:
+    case FastOpCode::LoadParameter:
+    case FastOpCode::Add:
+    case FastOpCode::Subtract:
+    case FastOpCode::Multiply:
+    case FastOpCode::Divide:
+    case FastOpCode::Remainder:
+    case FastOpCode::BitwiseAnd:
+    case FastOpCode::BitwiseOr:
+    case FastOpCode::ShiftLeft:
+    case FastOpCode::ShiftRight:
+    case FastOpCode::LogicalAnd:
+    case FastOpCode::LogicalOr:
+    case FastOpCode::Negate:
+    case FastOpCode::BitwiseNot:
+    case FastOpCode::LogicalNot:
+    case FastOpCode::CmpEq:
+    case FastOpCode::CmpNe:
+    case FastOpCode::CmpLt:
+    case FastOpCode::CmpLe:
+    case FastOpCode::CmpGt:
+    case FastOpCode::CmpGe:
+    case FastOpCode::CmpIs:
+    case FastOpCode::CmpIsNot:
+    case FastOpCode::JumpIfCmpEq:
+    case FastOpCode::JumpIfCmpNe:
+    case FastOpCode::JumpIfCmpLt:
+    case FastOpCode::JumpIfCmpLe:
+    case FastOpCode::JumpIfCmpGt:
+    case FastOpCode::JumpIfCmpGe:
+    case FastOpCode::JumpIfCmpIs:
+    case FastOpCode::JumpIfCmpIsNot:
+    case FastOpCode::JumpIfNull:
+    case FastOpCode::JumpIfNotNull:
+    case FastOpCode::JumpIfTrue:
+    case FastOpCode::JumpIfFalse:
+    case FastOpCode::JumpIfTrueOrNull:
+    case FastOpCode::JumpIfFalseOrNull:
+      return true;
+    case FastOpCode::CallScalar: {
+      const auto bkind = static_cast<BuiltinScalarKind>(hop.flags & 0x7FU);
+      return bkind != BuiltinScalarKind::Other &&
+             (hop.c < hop.a || hop.c >= static_cast<std::uint32_t>(hop.a) + hop.b);
+    }
+    default:
+      return false;
+  }
+}
+
 [[nodiscard]] inline bool IsNoOpInPlaceAffinity(const SqlValue& src, TypeAffinity affinity,
                                                 std::size_t max_value_bytes) noexcept {
   const SqlValueType t = src.type();

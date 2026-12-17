@@ -609,6 +609,14 @@ inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame*
             hint.prefix_word = bounds.prefix_word;
             hint.pivots[0] = std::bit_cast<std::int64_t>(bounds.w_first);
             hint.pivots[1] = std::bit_cast<std::int64_t>(bounds.w_last);
+            if (bounds.same_text_int64) {
+              hint.pivots[2] = bounds.second_first;
+              hint.pivots[3] = bounds.second_last;
+              hint.pivots[4] = static_cast<std::int64_t>(
+                  0x10000ULL | static_cast<std::uint64_t>(bounds.same_text_len));
+            } else {
+              hint.pivots[4] = 0;
+            }
             hint.cell_count = static_cast<std::uint16_t>(n);
             hint.prefix_len = bounds.prefix_len;
             hint.state = 8U;
@@ -902,6 +910,26 @@ inline bool BtreeWriterCore::TrySearchCachedIndexPageRaw(
               result_out = BtreePageSearchResult{
                   .cell_index = n - 1U, .insertion_index = n, .comparison = -1};
               return true;
+            }
+            if (wf == wl && pk.has_second_int64 && !pk.has_third_int64 && hint.pivots[4] != 0) {
+              const auto hlen =
+                  static_cast<std::size_t>(static_cast<std::uint64_t>(hint.pivots[4]) & 0xFFFFU);
+              if (sv.size() == hlen) [[likely]] {
+                const std::int64_t sf = hint.pivots[2];
+                const std::int64_t sl = hint.pivots[3];
+                if (!pk.desc1 ? (sf <= sl) : (sf >= sl)) [[likely]] {
+                  if (!pk.desc1 ? (pk.target1 < sf) : (pk.target1 > sf)) {
+                    result_out = BtreePageSearchResult{
+                        .cell_index = 0U, .insertion_index = 0U, .comparison = 1};
+                    return true;
+                  }
+                  if (!pk.desc1 ? (pk.target1 > sl) : (pk.target1 < sl)) {
+                    result_out = BtreePageSearchResult{
+                        .cell_index = n - 1U, .insertion_index = n, .comparison = -1};
+                    return true;
+                  }
+                }
+              }
             }
           }
         } else if (hint.state != 3U || hint.key != pkey || hint.cell_count != n) {

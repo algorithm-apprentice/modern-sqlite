@@ -216,6 +216,22 @@ template <std::size_t MaxInsns>
     std::uint64_t curs = states[pc].curs;
     std::uint64_t caps = states[pc].caps;
 
+    const auto jump_or_merge = [&](std::size_t target) noexcept -> int {
+      if (target >= n || edge_words > remaining_edge_words) [[unlikely]] {
+        return -1;
+      }
+      if (!test_bit(reachable, target)) {
+        set_bit(jump_targets, target);
+        remaining_edge_words -= edge_words;
+        set_bit(reachable, target);
+        ++reachable_count;
+        states[target] = FastPackedState{.regs = regs, .curs = curs, .caps = caps};
+        pc = target;
+        return 1;
+      }
+      return merge_edge(target, FastPackedState{.regs = regs, .curs = curs, .caps = caps}) ? 0 : -1;
+    };
+
     while (true) {
       const Instruction& inst = insns[pc];
       bool fallthrough = true;
@@ -431,8 +447,11 @@ template <std::size_t MaxInsns>
           break;
         }
         case InstructionKind::Jump: {
-          if (!merge_edge(InstructionGet<JumpInstruction>(inst).target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+          const int j = jump_or_merge(InstructionGet<JumpInstruction>(inst).target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -524,8 +543,11 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
-          if (!merge_edge(op.empty_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+          const int j = jump_or_merge(op.empty_target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -556,8 +578,11 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
-          if (!merge_edge(op.empty_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+          const int j = jump_or_merge(op.empty_target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -636,8 +661,11 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
-          if (!merge_edge(op.missing_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+          const int j = jump_or_merge(op.missing_target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -706,8 +734,11 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
-          if (!merge_edge(op.missing_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+          const int j = jump_or_merge(op.missing_target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -737,16 +768,17 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
-          if ((regs & req) != req) [[unlikely]] {
-            return std::nullopt;
-          }
-          if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = caps},
+          if ((regs & req) != req ||
+              !merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = caps},
                                false)) [[unlikely]] {
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
-          if (!merge_edge(op.end_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+          const int j = jump_or_merge(op.end_target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -783,8 +815,11 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
-          if (!merge_edge(op.missing_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+          const int j = jump_or_merge(op.missing_target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -894,8 +929,11 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           SetCap4(caps, s, CapabilityState::Exhausted);
-          if (!merge_edge(op.empty_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+          const int j = jump_or_merge(op.empty_target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -974,8 +1012,11 @@ template <std::size_t MaxInsns>
                                false)) [[unlikely]] {
             return std::nullopt;
           }
-          if (!merge_edge(op.rejected_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+          const int j = jump_or_merge(op.rejected_target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -1027,8 +1068,11 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           SetCap4(caps, t, CapabilityState::Exhausted);
-          if (!merge_edge(op.empty_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+          const int j = jump_or_merge(op.empty_target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -1130,8 +1174,11 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           SetCap4(caps, h, CapabilityState::Exhausted);
-          if (!merge_edge(op.empty_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+          const int j = jump_or_merge(op.empty_target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -1205,9 +1252,14 @@ template <std::size_t MaxInsns>
           const std::uint64_t req = RegRangeMask(op.first_value.value(), op.value_count);
           if ((regs & req) != req ||
               !merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = caps},
-                               false) ||
-              !merge_edge(op.duplicate_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+                               false)) [[unlikely]] {
+            return std::nullopt;
+          }
+          const int j = jump_or_merge(op.duplicate_target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -1231,9 +1283,14 @@ template <std::size_t MaxInsns>
           const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
           if ((regs & req) != req ||
               !merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = caps},
-                               false) ||
-              !merge_edge(op.found_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+                               false)) [[unlikely]] {
+            return std::nullopt;
+          }
+          const int j = jump_or_merge(op.found_target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;
@@ -1277,8 +1334,11 @@ template <std::size_t MaxInsns>
             return std::nullopt;
           }
           SetCap4(caps, relation_base + r, CapabilityState::Exhausted);
-          if (!merge_edge(op.empty_target.value(),
-                          FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
+          const int j = jump_or_merge(op.empty_target.value());
+          if (j > 0) {
+            continue;
+          }
+          if (j < 0) [[unlikely]] {
             return std::nullopt;
           }
           fallthrough = false;

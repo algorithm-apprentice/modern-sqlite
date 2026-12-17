@@ -37,11 +37,11 @@ Result<MutableByteView> PageCache::Pin::mutable_bytes() {
     if (!entry_->frame.dirty_) {
       return std::unexpected(Misuse("mutable page bytes require dirty state"));
     }
-    if (entry_->dont_write) {
+    if (entry_->frame.dont_write_) {
       return std::unexpected(Misuse("mutable page bytes require writable state"));
     }
     entry_->frame.ClearHeaderHint();
-    return entry_->frame.bytes_.mutable_view();
+    return entry_->frame.cached_view_;
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
@@ -50,14 +50,14 @@ Result<MutableByteView> PageCache::Pin::mutable_bytes() {
 MutableByteView PageCache::Pin::MutableBytesForSoleDirtyPager(
     bool preserve_header_hint) const noexcept {
   if (entry_ == nullptr || entry_->pin_count != 1U || entry_->exclusively_pinned ||
-      !entry_->frame.dirty_ || entry_->dont_write) {
+      !entry_->frame.dirty_ || entry_->frame.dont_write_) {
     return {};
   }
   entry_->frame.ClearPivotHint();
   if (!preserve_header_hint) {
     entry_->frame.ClearHeaderHint();
   }
-  return entry_->frame.bytes_.mutable_view();
+  return entry_->frame.cached_view_;
 }
 
 Status PageCache::Pin::MarkDirty() {
@@ -104,7 +104,9 @@ bool PageCache::Pin::sole() const noexcept { return entry_ != nullptr && entry_-
 
 bool PageCache::Pin::needs_sync() const noexcept { return entry_ != nullptr && entry_->needs_sync; }
 
-bool PageCache::Pin::dont_write() const noexcept { return entry_ != nullptr && entry_->dont_write; }
+bool PageCache::Pin::dont_write() const noexcept {
+  return entry_ != nullptr && entry_->frame.dont_write_;
+}
 
 void PageCache::Pin::Reset() noexcept {
   if (cache_ == nullptr) {
@@ -284,7 +286,7 @@ MutableByteView PageCache::TryBorrowUnpinnedDirtyBytes(
     }
   }
   if (entry == nullptr || entry->pin_count != 0U || entry->exclusively_pinned ||
-      entry->dont_write || (options.require_needs_sync && !entry->needs_sync)) {
+      entry->frame.dont_write_ || (options.require_needs_sync && !entry->needs_sync)) {
     return {};
   }
   if (!entry->frame.dirty_) {
@@ -307,7 +309,7 @@ MutableByteView PageCache::TryBorrowUnpinnedDirtyBytes(
   if (!options.preserve_header_hint) {
     entry->frame.ClearHeaderHintOnly();
   }
-  return entry->frame.bytes_.mutable_view();
+  return entry->frame.cached_view_;
 }
 
 bool PageCache::IsPageDirtyForPager(PageNumber page_number) const noexcept {
@@ -660,7 +662,7 @@ void PageCache::MarkDirtyForPager(PageNumber page_number) noexcept {
   if (entry == nullptr) {
     return;
   }
-  entry->dont_write = false;
+  entry->frame.dont_write_ = false;
   if (entry->frame.dirty_) {
     return;
   }
@@ -687,7 +689,7 @@ bool PageCache::MarkDontWriteForPager(PageNumber page_number) noexcept {
   if (entry == nullptr || !entry->frame.dirty_) {
     return false;
   }
-  entry->dont_write = true;
+  entry->frame.dont_write_ = true;
   return true;
 }
 
@@ -772,7 +774,7 @@ void PageCache::Release(Entry& entry) noexcept {
 
 void PageCache::MarkDirty(Entry& entry) noexcept {
   assert(entry.pin_count > 0);
-  entry.dont_write = false;
+  entry.frame.dont_write_ = false;
   if (entry.frame.dirty_) {
     return;
   }
@@ -790,7 +792,7 @@ void PageCache::MarkClean(Entry& entry) noexcept {
   assert(entry.pin_count > 0);
   if (!entry.frame.dirty_) {
     entry.needs_sync = false;
-    entry.dont_write = false;
+    entry.frame.dont_write_ = false;
     return;
   }
 
@@ -801,7 +803,7 @@ void PageCache::MarkClean(Entry& entry) noexcept {
   RemoveDirty(entry);
   entry.frame.dirty_ = false;
   entry.needs_sync = false;
-  entry.dont_write = false;
+  entry.frame.dont_write_ = false;
   assert(dirty_page_count_ > 0);
   --dirty_page_count_;
 }
@@ -831,7 +833,7 @@ void PageCache::MarkNeedsSync(Entry& entry) noexcept {
 void PageCache::MarkDontWrite(Entry& entry) noexcept {
   assert(entry.pin_count > 0);
   assert(entry.frame.dirty_);
-  entry.dont_write = true;
+  entry.frame.dont_write_ = true;
 }
 
 PageCache::Entry* PageCache::Find(PageNumber page_number) const noexcept {
@@ -1034,7 +1036,7 @@ void PageCache::ResetEntry(Entry& entry) noexcept {
   entry.in_dirty_list = false;
   entry.exclusively_pinned = false;
   entry.needs_sync = false;
-  entry.dont_write = false;
+  entry.frame.dont_write_ = false;
 }
 
 void PageCache::AppendCleanNewest(Entry& entry) noexcept {

@@ -4158,5 +4158,131 @@ TEST(WriteSession, CompilerPipelineRecyclingPreservesIsolationAcrossUncachedSele
   EXPECT_EQ(93, grows[0][2].integer_value());
 }
 
+TEST(WriteSession, PreparedResetReusesHoistedConstantsPeekBorrowAndHomogTextIndexLeaf) {
+  auto db = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(db,
+              "CREATE TABLE t(id INTEGER PRIMARY KEY, acct INT, ts INT, status TEXT, note TEXT)");
+  ExecuteDone(db, "CREATE INDEX idx_acct_ts ON t(acct, ts)");
+  ExecuteDone(db, "CREATE INDEX idx_status ON t(status)");
+  ExecuteDone(db, "BEGIN");
+  {
+    auto prep = TakeValue(db.Prepare(Utf8View{"INSERT INTO t VALUES (?, ?, ?, ?, ?)"}));
+    ASSERT_TRUE(prep.statement.has_value());
+    WriteStatement& st = *prep.statement;
+    const std::string long_note(400U, 'L');
+    for (int i = 1; i <= 400; ++i) {
+      RequireStatus(st.Reset());
+      RequireStatus(st.Bind(1, SqlValue::Integer(i)));
+      RequireStatus(st.Bind(2, SqlValue::Integer((i % 10) + 1)));
+      RequireStatus(st.Bind(3, SqlValue::Integer(1000 + i)));
+      // First 300 rows share identical short text 'ok' to exercise homogeneous (TEXT, INT64)
+      // index leaf fence bounds; remaining rows mix short & embedded-NUL-length texts.
+      const std::string status = i <= 300 ? "ok" : (i % 2 == 0 ? "ok2" : "a");
+      RequireStatus(st.Bind(4, SqlValue::Text(status)));
+      RequireStatus(st.Bind(
+          5, SqlValue::Text(i % 25 == 0 ? long_note : ("inv_" + std::to_string(100000 + i)))));
+      ASSERT_EQ(WriteStep::Done, TakeValue(st.Step()));
+    }
+    RequireStatus(st.Finalize());
+  }
+  ExecuteDone(db, "COMMIT");
+
+  // Exercise VM pool reuse from a query leaving Retained (48B) buffers in registers into a
+  // prepared query with hoisted constants, resetting mid-stream from WriteStep::Row and after Done.
+  {
+    const std::string med(48U, 'M');
+    ExecuteDone(db,
+                "CREATE TABLE retain_src(id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT, "
+                "d TEXT, e TEXT, f TEXT, g TEXT, h TEXT)");
+    ExecuteDone(db, "INSERT INTO retain_src VALUES (1,'" + med + "','" + med + "','" + med + "','" +
+                        med + "','" + med + "','" + med + "','" + med + "','" + med + "')");
+    auto warm = TakeValue(
+        db.Prepare(Utf8View{"SELECT a, b, c, d, e, f, g, h FROM retain_src WHERE id = 1"}));
+    ASSERT_TRUE(warm.statement.has_value());
+    ASSERT_EQ(WriteStep::Row, TakeValue(warm.statement->Step()));
+    ASSERT_EQ(WriteStep::Done, TakeValue(warm.statement->Step()));
+    RequireStatus(warm.statement->Finalize());
+
+    auto reused = TakeValue(
+        db.Prepare(Utf8View{"SELECT id, SUBSTR(note, 1, 8), 'hoisted_const' FROM t "
+                            "WHERE acct = ? AND status = 'ok' ORDER BY ts DESC LIMIT 5"}));
+    ASSERT_TRUE(reused.statement.has_value());
+    WriteStatement& rst = *reused.statement;
+    RequireStatus(rst.Bind(1, SqlValue::Integer(1)));
+    // Reset early from WriteStep::Row (forces ClearExecution while attached), then re-run twice.
+    ASSERT_EQ(WriteStep::Row, TakeValue(rst.Step()));
+    ASSERT_EQ(3U, rst.row().size());
+    const auto first_hc = rst.row()[2].text_value();
+    ASSERT_TRUE(first_hc.has_value());
+    EXPECT_EQ("hoisted_const", first_hc->bytes());
+    RequireStatus(rst.Reset());
+    for (int pass = 0; pass < 2; ++pass) {
+      RequireStatus(rst.Bind(1, SqlValue::Integer(2 + pass)));
+      int rows = 0;
+      while (TakeValue(rst.Step()) == WriteStep::Row) {
+        ASSERT_EQ(3U, rst.row().size());
+        const auto hc = rst.row()[2].text_value();
+        ASSERT_TRUE(hc.has_value());
+        EXPECT_EQ("hoisted_const", hc->bytes());
+        ++rows;
+      }
+      EXPECT_EQ(5, rows);
+      RequireStatus(rst.Reset());
+    }
+    RequireStatus(rst.Finalize());
+  }
+
+  // Repeated Reset()+Bind()+Step() on a prepared index range + peek-single-row query with
+  // hoisted constants ('ok', 1, 8), ephemeral peek borrow on status & note, and mixed Inline +
+  // Retained (>256B) note values.
+  auto prep =
+      TakeValue(db.Prepare(Utf8View{"SELECT id, SUBSTR(note, 1, 8), LENGTH(note) FROM t "
+                                    "WHERE acct = ? AND status = 'ok' ORDER BY ts DESC LIMIT 5"}));
+  ASSERT_TRUE(prep.statement.has_value());
+  WriteStatement& st = *prep.statement;
+  for (int acct = 1; acct <= 10; ++acct) {
+    RequireStatus(st.Reset());
+    RequireStatus(st.Bind(1, SqlValue::Integer(acct)));
+    int count = 0;
+    std::int64_t prev_id = 10000;
+    while (TakeValue(st.Step()) == WriteStep::Row) {
+      ASSERT_EQ(3U, st.row().size());
+      const auto id = st.row()[0].integer_value();
+      const auto sub = st.row()[1].text_value();
+      const auto len = st.row()[2].integer_value();
+      ASSERT_TRUE(id.has_value());
+      ASSERT_TRUE(sub.has_value());
+      ASSERT_TRUE(len.has_value());
+      EXPECT_LT(*id, prev_id);
+      EXPECT_LE(*id, 300);
+      prev_id = *id;
+      if (*id % 25 == 0) {
+        EXPECT_EQ("LLLLLLLL", sub->bytes());
+        EXPECT_EQ(400, *len);
+      } else {
+        EXPECT_EQ("inv_" + std::to_string(100000 + *id).substr(0, 4), sub->bytes());
+        EXPECT_EQ(10, *len);
+      }
+      ++count;
+    }
+    EXPECT_EQ(5, count);
+  }
+  RequireStatus(st.Finalize());
+
+  // Also verify embedded-NUL TEXT binary search ordering ('a' < 'a\0' < 'a\0b') on idx_status.
+  ExecuteDone(db,
+              "INSERT INTO t VALUES (501, 1, 2001, 'a' || char(0), 'n1'), "
+              "(502, 1, 2002, 'a' || char(0) || 'b', 'n2')");
+  const auto nul_rows = QueryRows(db, "SELECT id FROM t WHERE status = ('a' || char(0))");
+  ASSERT_EQ(1U, nul_rows.size());
+  EXPECT_EQ(501, nul_rows[0][0].integer_value());
+  const auto nul_rows2 = QueryRows(db, "SELECT id FROM t WHERE status = ('a' || char(0) || 'b')");
+  ASSERT_EQ(1U, nul_rows2.size());
+  EXPECT_EQ(502, nul_rows2[0][0].integer_value());
+  const auto a_rows = QueryRows(db, "SELECT COUNT(*) FROM t WHERE status = 'a'");
+  ASSERT_EQ(1U, a_rows.size());
+  EXPECT_EQ(50, a_rows[0][0].integer_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

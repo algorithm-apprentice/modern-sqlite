@@ -58,16 +58,27 @@ struct RawLeafCellDecodeParams {
     if (r1 < 0x80U) {
       rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) | r1;
       cursor = 3U;
+    } else if (avail >= 5U) [[likely]] {
+      const auto r2 = std::to_integer<std::uint8_t>(ptr[3]);
+      if (r2 < 0x80U) {
+        rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
+              (static_cast<std::uint64_t>(r1 & 0x7FU) << 7U) | r2;
+        cursor = 4U;
+      } else {
+        const auto r3 = std::to_integer<std::uint8_t>(ptr[4]);
+        if (r3 < 0x80U) {
+          rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 21U) |
+                (static_cast<std::uint64_t>(r1 & 0x7FU) << 14U) |
+                (static_cast<std::uint64_t>(r2 & 0x7FU) << 7U) | r3;
+          cursor = 5U;
+        } else {
+          return false;
+        }
+      }
     } else if (avail >= 4U && std::to_integer<std::uint8_t>(ptr[3]) < 0x80U) {
       rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
             (static_cast<std::uint64_t>(r1 & 0x7FU) << 7U) | std::to_integer<std::uint8_t>(ptr[3]);
       cursor = 4U;
-    } else if (avail >= 5U && std::to_integer<std::uint8_t>(ptr[4]) < 0x80U) {
-      rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 21U) |
-            (static_cast<std::uint64_t>(r1 & 0x7FU) << 14U) |
-            (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(ptr[3]) & 0x7FU) << 7U) |
-            std::to_integer<std::uint8_t>(ptr[4]);
-      cursor = 5U;
     } else {
       return false;
     }
@@ -82,17 +93,25 @@ struct RawLeafCellDecodeParams {
 
 constexpr std::uint32_t kMaximumTablePageNumber = 0xfffffffeU;
 
-[[nodiscard]] inline bool SearchRawInteriorTableRowidInline(
-    const RawLeafCellDecodeParams& p, std::int64_t rowid, InteriorRowidRange range,
-    std::size_t& insertion_index_out) noexcept {
-  if (range.lo > range.hi || p.usable_size < 5U || p.ptr_off > p.usable_size ||
+struct InteriorRowidSearchOut {
+  std::size_t insertion_index = 0U;
+  std::uint32_t ge_child = 0U;
+};
+
+[[nodiscard]] inline bool SearchRawInteriorTableRowidInline(const RawLeafCellDecodeParams& p,
+                                                            std::int64_t rowid,
+                                                            InteriorRowidRange range,
+                                                            InteriorRowidSearchOut& out) noexcept {
+  if (range.lo > range.hi || p.usable_size < 8U || p.ptr_off > p.usable_size ||
       range.hi > (p.usable_size - p.ptr_off) / 2U) [[unlikely]] {
     return false;
   }
   const std::byte* const ptr_base = p.page_data + p.ptr_off;
   const std::size_t max_off = p.usable_size - 5U;
+  const std::size_t fast_varint_max_off = p.usable_size - 8U;
   std::size_t base = range.lo;
   std::size_t len = range.hi - range.lo;
+  std::uint32_t ge_child = 0U;
   while (len > 0U) {
     const std::size_t half = len >> 1U;
     const std::size_t mid = base + half;
@@ -112,35 +131,53 @@ constexpr std::uint32_t kMaximumTablePageNumber = 0xfffffffeU;
       return false;
     }
     const std::byte* const rp = cell_ptr + 4U;
-    const std::size_t ravail = p.usable_size - offset - 4U;
     const auto r0 = std::to_integer<std::uint8_t>(rp[0]);
     std::int64_t key = r0;
     if (r0 >= 0x80U) {
-      if (ravail < 2U) [[unlikely]] {
-        return false;
-      }
-      const auto r1 = std::to_integer<std::uint8_t>(rp[1]);
-      if (r1 < 0x80U) {
-        key = static_cast<std::int64_t>((static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) | r1);
-      } else if (ravail >= 3U && std::to_integer<std::uint8_t>(rp[2]) < 0x80U) {
-        key = static_cast<std::int64_t>((static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
-                                        (static_cast<std::uint64_t>(r1 & 0x7FU) << 7U) |
-                                        std::to_integer<std::uint8_t>(rp[2]));
-      } else if (ravail >= 4U && std::to_integer<std::uint8_t>(rp[3]) < 0x80U) {
-        key = static_cast<std::int64_t>(
-            (static_cast<std::uint64_t>(r0 & 0x7FU) << 21U) |
-            (static_cast<std::uint64_t>(r1 & 0x7FU) << 14U) |
-            (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[2]) & 0x7FU) << 7U) |
-            std::to_integer<std::uint8_t>(rp[3]));
+      if (offset <= fast_varint_max_off) [[likely]] {
+        const auto r1 = std::to_integer<std::uint8_t>(rp[1]);
+        if (r1 < 0x80U) {
+          key = static_cast<std::int64_t>((static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) | r1);
+        } else {
+          const auto r2 = std::to_integer<std::uint8_t>(rp[2]);
+          if (r2 < 0x80U) {
+            key = static_cast<std::int64_t>((static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
+                                            (static_cast<std::uint64_t>(r1 & 0x7FU) << 7U) | r2);
+          } else {
+            const auto r3 = std::to_integer<std::uint8_t>(rp[3]);
+            if (r3 < 0x80U) {
+              key = static_cast<std::int64_t>((static_cast<std::uint64_t>(r0 & 0x7FU) << 21U) |
+                                              (static_cast<std::uint64_t>(r1 & 0x7FU) << 14U) |
+                                              (static_cast<std::uint64_t>(r2 & 0x7FU) << 7U) | r3);
+            } else {
+              return false;
+            }
+          }
+        }
       } else {
-        return false;
+        const std::size_t ravail = p.usable_size - offset - 4U;
+        if (ravail < 2U) [[unlikely]] {
+          return false;
+        }
+        const auto r1 = std::to_integer<std::uint8_t>(rp[1]);
+        if (r1 < 0x80U) {
+          key = static_cast<std::int64_t>((static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) | r1);
+        } else if (ravail >= 3U && std::to_integer<std::uint8_t>(rp[2]) < 0x80U) {
+          key = static_cast<std::int64_t>((static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
+                                          (static_cast<std::uint64_t>(r1 & 0x7FU) << 7U) |
+                                          std::to_integer<std::uint8_t>(rp[2]));
+        } else {
+          return false;
+        }
       }
     }
     const bool lt = key < rowid;
+    ge_child = lt ? ge_child : child;
     base = lt ? (mid + 1U) : base;
     len = lt ? (len - half - 1U) : half;
   }
-  insertion_index_out = base;
+  out.insertion_index = base;
+  out.ge_child = ge_child;
   return true;
 }
 #endif
@@ -465,6 +502,7 @@ struct PeekTableDescentArgs {
             run_bsearch = false;
           }
         }
+        std::uint32_t ge_child = 0U;
         if (run_bsearch) {
           const RawLeafCellDecodeParams idp{
               .page_data = raw_bytes.data(),
@@ -473,10 +511,20 @@ struct PeekTableDescentArgs {
               .usable_size = usable_size,
               .locking_page = locking_page,
           };
+          InteriorRowidSearchOut bsearch_out{};
           searched = SearchRawInteriorTableRowidInline(
-              idp, rowid, InteriorRowidRange{.lo = lo, .hi = hi}, child_slot);
+              idp, rowid, InteriorRowidRange{.lo = lo, .hi = hi}, bsearch_out);
+          child_slot = bsearch_out.insertion_index;
+          ge_child = bsearch_out.ge_child;
         }
         if (searched) [[likely]] {
+          if (ge_child != 0U) [[likely]] {
+            if (ge_child > page_count) [[unlikely]] {
+              return false;
+            }
+            cur_page = PageNumber{ge_child};
+            continue;
+          }
           if (child_slot == n_cells) {
             if (((hh.word1 >> 32U) & 1U) == 0U) [[unlikely]] {
               return false;

@@ -1500,14 +1500,21 @@ class CatalogBuilder final {
              : (catalog_index.key_term_count < catalog_index.terms.size() &&
                 catalog_index.terms.size() == catalog_index.key_term_count + 1U &&
                 std::holds_alternative<RowIdIndexTerm>(catalog_index.terms.back().target)));
-    for (std::size_t ti = 0U; standard_shape && ti < catalog_index.terms.size(); ++ti) {
+    bool all_binary = !catalog_index.terms.empty();
+    for (std::size_t ti = 0U; ti < catalog_index.terms.size(); ++ti) {
       const CatalogIndexTerm& term = catalog_index.terms[ti];
-      const bool core_coll = CatalogNamesEqual(term.collation_name, "BINARY") ||
-                             CatalogNamesEqual(term.collation_name, "NOCASE") ||
+      const bool is_binary = CatalogNamesEqual(term.collation_name, "BINARY");
+      if (!is_binary) {
+        all_binary = false;
+      }
+      if (!standard_shape) {
+        continue;
+      }
+      const bool core_coll = is_binary || CatalogNamesEqual(term.collation_name, "NOCASE") ||
                              CatalogNamesEqual(term.collation_name, "RTRIM");
       if (!core_coll) {
         standard_shape = false;
-        break;
+        continue;
       }
       if (ti < catalog_index.key_term_count) {
         if (const auto* col = std::get_if<ColumnId>(&term.target); col != nullptr) {
@@ -1526,6 +1533,7 @@ class CatalogBuilder final {
       }
     }
     catalog_index.standard_builtin_shape = standard_shape;
+    catalog_index.all_binary_collations = all_binary;
     return Success();
   }
 

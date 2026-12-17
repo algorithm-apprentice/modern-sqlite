@@ -1426,10 +1426,12 @@ ProgramResult<void> CheckTextAndMetadata(const ProgramInput& input) {
 
 void ResetProgramInputForPool(ProgramInput& input) noexcept {
   const auto trim = [](auto& vec, std::size_t max_cap) noexcept {
-    if (!vec.empty()) {
-      vec.clear();
+    const std::size_t cap = vec.capacity();
+    if (cap == 0U) [[likely]] {
+      return;
     }
-    if (vec.capacity() > max_cap) {
+    vec.clear();
+    if (cap > max_cap) [[unlikely]] {
       std::remove_reference_t<decltype(vec)>{}.swap(vec);
     }
   };
@@ -1484,10 +1486,12 @@ void RecycledProgramStorage::TryRecycle(std::shared_ptr<BytecodeProgram>& progra
     return;
   }
   const auto trim = [](auto& vec, std::size_t max_cap) noexcept {
-    if (!vec.empty()) {
-      vec.clear();
+    const std::size_t cap = vec.capacity();
+    if (cap == 0U) [[likely]] {
+      return;
     }
-    if (vec.capacity() > max_cap) {
+    vec.clear();
+    if (cap > max_cap) [[unlikely]] {
       std::remove_reference_t<decltype(vec)>{}.swap(vec);
     }
   };

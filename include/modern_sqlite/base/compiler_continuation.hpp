@@ -4,7 +4,8 @@
 #include <array>
 #include <cassert>
 #include <cstddef>
-#include <optional>
+#include <memory>
+#include <new>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -19,8 +20,11 @@ class ContinuationStack final {
   static_assert(std::is_nothrow_move_constructible_v<Frame>);
   static_assert(std::is_nothrow_destructible_v<Frame>);
 
+  using RawArray = Frame[InlineCap];  // NOLINT(modernize-avoid-c-arrays)
+
  public:
-  ContinuationStack() = default;
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init,modernize-use-equals-default)
+  ContinuationStack() noexcept {}
   ContinuationStack(const ContinuationStack&) = delete;
   ContinuationStack& operator=(const ContinuationStack&) = delete;
   ContinuationStack(ContinuationStack&&) = delete;
@@ -30,8 +34,11 @@ class ContinuationStack final {
     while (!overflow_.empty()) {
       overflow_.pop_back();
     }
-    while (inline_size_ > 0U) {
-      inline_[--inline_size_].reset();
+    if constexpr (!std::is_trivially_destructible_v<Frame>) {
+      Frame* const base = InlineData();
+      while (inline_size_ > 0U) {
+        std::destroy_at(base + (--inline_size_));
+      }
     }
   }
 
@@ -42,7 +49,8 @@ class ContinuationStack final {
   void Push(Frame&& frame) {
     if (inline_size_ < InlineCap) {
       assert(overflow_.empty());
-      inline_[inline_size_++].emplace(std::move(frame));
+      std::construct_at(InlineData() + inline_size_, std::move(frame));
+      ++inline_size_;
     } else {
       if (overflow_.size() == overflow_.capacity()) {
         const auto capacity = overflow_.capacity();
@@ -61,13 +69,21 @@ class ContinuationStack final {
       overflow_.pop_back();
       return frame;
     }
-    Frame frame = std::move(*inline_[--inline_size_]);
-    inline_[inline_size_].reset();
+    Frame* const slot = InlineData() + (--inline_size_);
+    Frame frame = std::move(*slot);
+    if constexpr (!std::is_trivially_destructible_v<Frame>) {
+      std::destroy_at(slot);
+    }
     return frame;
   }
 
  private:
-  std::array<std::optional<Frame>, InlineCap> inline_{};
+  [[nodiscard]] Frame* InlineData() noexcept {
+    return *std::launder(static_cast<RawArray*>(static_cast<void*>(inline_raw_.data())));
+  }
+
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  alignas(Frame) std::array<std::byte, sizeof(Frame) * InlineCap> inline_raw_;
   std::size_t inline_size_ = 0U;
   std::vector<Frame> overflow_{};
 };
@@ -83,38 +99,24 @@ template <typename T>
 }
 
 template <typename T, std::size_t InlineCap>
-[[nodiscard]] constexpr std::array<T, InlineCap> MakeSmallBufferInlineArray() noexcept {
-  return []<std::size_t... Is>(std::index_sequence<Is...>) constexpr noexcept {
-    return std::array<T, InlineCap>{(static_cast<void>(Is), MakeSmallBufferDefault<T>())...};
-  }(std::make_index_sequence<InlineCap>{});
-}
-
-template <typename T, std::size_t InlineCap>
-struct SmallBufferInlineHolder {
-  std::array<T, InlineCap> data = MakeSmallBufferInlineArray<T, InlineCap>();
-};
-
-template <typename T, std::size_t InlineCap>
-  requires std::is_trivially_default_constructible_v<T>
-struct SmallBufferInlineHolder<T, InlineCap> {
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init,modernize-use-equals-default)
-  SmallBufferInlineHolder() noexcept {}
-  std::array<T, InlineCap> data;  // NOLINT(cppcoreguidelines-pro-type-member-init)
-};
-
-template <typename T, std::size_t InlineCap>
 class SmallBuffer final {
   static_assert(InlineCap >= 1U);
   static_assert(std::is_trivially_copyable_v<T>);
 
+  using RawArray = T[InlineCap];  // NOLINT(modernize-avoid-c-arrays)
+
  public:
-  SmallBuffer() noexcept = default;
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init,modernize-use-equals-default)
+  SmallBuffer() noexcept {}
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   SmallBuffer(const SmallBuffer& other) : size_(other.size_), using_heap_(other.using_heap_) {
     if (using_heap_) {
       heap_ = other.heap_;
     } else {
+      T* const dst = InlineData();
+      const T* const src = other.InlineData();
       for (std::size_t index = 0; index < size_; ++index) {
-        inline_.data[index] = other.inline_.data[index];
+        std::construct_at(dst + index, src[index]);
       }
     }
   }
@@ -126,22 +128,27 @@ class SmallBuffer final {
       } else {
         heap_.clear();
         using_heap_ = false;
+        T* const dst = InlineData();
+        const T* const src = other.InlineData();
         for (std::size_t index = 0; index < other.size_; ++index) {
-          inline_.data[index] = other.inline_.data[index];
+          std::construct_at(dst + index, src[index]);
         }
       }
       size_ = other.size_;
     }
     return *this;
   }
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   SmallBuffer(SmallBuffer&& other) noexcept
       : size_(std::exchange(other.size_, 0U)),
         using_heap_(std::exchange(other.using_heap_, false)) {
     if (using_heap_) {
       heap_ = std::move(other.heap_);
     } else {
+      T* const dst = InlineData();
+      const T* const src = other.InlineData();
       for (std::size_t index = 0; index < size_; ++index) {
-        inline_.data[index] = other.inline_.data[index];
+        std::construct_at(dst + index, src[index]);
       }
     }
   }
@@ -154,8 +161,10 @@ class SmallBuffer final {
         other.heap_.clear();
       } else {
         heap_.clear();
+        T* const dst = InlineData();
+        const T* const src = other.InlineData();
         for (std::size_t index = 0; index < size_; ++index) {
-          inline_.data[index] = other.inline_.data[index];
+          std::construct_at(dst + index, src[index]);
         }
       }
     }
@@ -169,10 +178,8 @@ class SmallBuffer final {
     return using_heap_ ? heap_.capacity() : InlineCap;
   }
   [[nodiscard]] std::size_t max_size() const noexcept { return heap_.max_size(); }
-  [[nodiscard]] T* data() noexcept { return using_heap_ ? heap_.data() : inline_.data.data(); }
-  [[nodiscard]] const T* data() const noexcept {
-    return using_heap_ ? heap_.data() : inline_.data.data();
-  }
+  [[nodiscard]] T* data() noexcept { return using_heap_ ? heap_.data() : InlineData(); }
+  [[nodiscard]] const T* data() const noexcept { return using_heap_ ? heap_.data() : InlineData(); }
   [[nodiscard]] T& operator[](std::size_t index) noexcept {
     assert(index < size_);
     return data()[index];
@@ -201,8 +208,8 @@ class SmallBuffer final {
     }
     if (!using_heap_) {
       heap_.reserve(new_capacity);
-      heap_.insert(heap_.end(), inline_.data.begin(),
-                   inline_.data.begin() + static_cast<std::ptrdiff_t>(size_));
+      const T* const src = InlineData();
+      heap_.insert(heap_.end(), src, src + size_);
       using_heap_ = true;
     } else {
       heap_.reserve(new_capacity);
@@ -212,16 +219,17 @@ class SmallBuffer final {
   void resize(std::size_t new_size) {
     const T fill = MakeSmallBufferDefault<T>();
     if (!using_heap_ && new_size <= InlineCap) {
+      T* const dst = InlineData();
       for (std::size_t index = size_; index < new_size; ++index) {
-        inline_.data[index] = fill;
+        std::construct_at(dst + index, fill);
       }
       size_ = new_size;
       return;
     }
     if (!using_heap_) {
       heap_.reserve(new_size);
-      heap_.insert(heap_.end(), inline_.data.begin(),
-                   inline_.data.begin() + static_cast<std::ptrdiff_t>(size_));
+      const T* const src = InlineData();
+      heap_.insert(heap_.end(), src, src + size_);
       heap_.resize(new_size, fill);
       using_heap_ = true;
     } else {
@@ -231,14 +239,16 @@ class SmallBuffer final {
   }
 
   void assign(std::size_t new_size, const T& value) {
+    const T copy = value;
     if (!using_heap_ && new_size <= InlineCap) {
+      T* const dst = InlineData();
       for (std::size_t index = 0; index < new_size; ++index) {
-        inline_.data[index] = value;
+        std::construct_at(dst + index, copy);
       }
       size_ = new_size;
       return;
     }
-    heap_.assign(new_size, value);
+    heap_.assign(new_size, copy);
     using_heap_ = true;
     size_ = new_size;
   }
@@ -247,9 +257,10 @@ class SmallBuffer final {
   void assign_range(const Range& range) {
     const std::size_t count = range.size();
     if (!using_heap_ && count <= InlineCap) {
+      T* const dst = InlineData();
       std::size_t index = 0U;
       for (const T& item : range) {
-        inline_.data[index++] = item;
+        std::construct_at(dst + (index++), item);
       }
       size_ = count;
       return;
@@ -261,13 +272,14 @@ class SmallBuffer final {
 
   void push_back(const T& value) {
     if (!using_heap_ && size_ < InlineCap) {
-      inline_.data[size_++] = value;
+      std::construct_at(InlineData() + size_, value);
+      ++size_;
       return;
     }
     if (!using_heap_) {
       heap_.reserve(InlineCap * 2U);
-      heap_.insert(heap_.end(), inline_.data.begin(),
-                   inline_.data.begin() + static_cast<std::ptrdiff_t>(size_));
+      const T* const src = InlineData();
+      heap_.insert(heap_.end(), src, src + size_);
       using_heap_ = true;
     }
     heap_.push_back(value);
@@ -277,13 +289,14 @@ class SmallBuffer final {
   template <typename... Args>
   T& emplace_back(Args&&... args) {
     if (!using_heap_ && size_ < InlineCap) {
-      inline_.data[size_] = T{std::forward<Args>(args)...};
-      return inline_.data[size_++];
+      T* const slot = std::construct_at(InlineData() + size_, std::forward<Args>(args)...);
+      ++size_;
+      return *slot;
     }
     if (!using_heap_) {
       heap_.reserve(InlineCap * 2U);
-      heap_.insert(heap_.end(), inline_.data.begin(),
-                   inline_.data.begin() + static_cast<std::ptrdiff_t>(size_));
+      const T* const src = InlineData();
+      heap_.insert(heap_.end(), src, src + size_);
       using_heap_ = true;
     }
     T& ref = heap_.emplace_back(std::forward<Args>(args)...);
@@ -300,7 +313,17 @@ class SmallBuffer final {
   }
 
  private:
-  SmallBufferInlineHolder<T, InlineCap> inline_{};
+  [[nodiscard]] T* InlineData() noexcept {
+    return *std::launder(static_cast<RawArray*>(static_cast<void*>(inline_raw_.data())));
+  }
+
+  [[nodiscard]] const T* InlineData() const noexcept {
+    return *std::launder(
+        static_cast<const RawArray*>(static_cast<const void*>(inline_raw_.data())));
+  }
+
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  alignas(T) std::array<std::byte, sizeof(T) * InlineCap> inline_raw_;
   std::vector<T> heap_{};
   std::size_t size_ = 0U;
   bool using_heap_ = false;

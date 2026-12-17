@@ -102,6 +102,9 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
 
   if (!fast_ops_constants_loaded_) {
     for (const HoistedConstant& hc : fast_ops_.hoisted_constants) {
+      if (SqlValueAccess::HasExternalStorage(regs[hc.reg])) [[unlikely]] {
+        SqlValueAccess::Release(regs[hc.reg]);
+      }
       SqlValueAccess::BorrowStable(regs[hc.reg], program_->constant(ConstantId{hc.constant}));
     }
     fast_ops_constants_loaded_ = true;
@@ -1000,8 +1003,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
                   if (off <= row_len && byte_len <= row_len - off &&
                       byte_len <= limits_.maximum_value_bytes) [[likely]] {
                     const bool is_text = (st & 1U) != 0U;
-                    if ((op.flags & kFastOpFlagReadFieldBorrow) != 0U &&
-                        !rt.peek_single_row_active) {
+                    if ((op.flags & kFastOpFlagReadFieldBorrow) != 0U) {
                       if (is_text) {
                         SqlValueAccess::BorrowEphemeralText(
                             regs[op.c],

@@ -62,6 +62,12 @@ Vm::Impl::~Impl() { ClearExecution(); }
 
 void Vm::Impl::DetachForPool() noexcept {
   ClearExecution();
+  fast_ops_constants_loaded_ = false;
+  for (SqlValue& value : registers_) {
+    if (value.type() != SqlValueType::Null || value.subtype() != 0U || value.has_pointer()) {
+      SqlValueAccess::ClearForReuse(value);
+    }
+  }
   for (RuntimeCursor& rt : cursors_) {
     if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
       if (!recycled_table_cursor_.has_value()) {
@@ -408,7 +414,6 @@ Status Vm::Impl::Reset() {
   pending_fast_error_.reset();
   deferred_sum_overflow_ = false;
   if (state_ == VmState::Done && pager_ == nullptr && !execution_dirty_ && rowid_list_.empty()) {
-    fast_ops_constants_loaded_ = false;
     program_counter_ = 0;
     executed_instruction_count_ = 0;
     change_count_ = 0;

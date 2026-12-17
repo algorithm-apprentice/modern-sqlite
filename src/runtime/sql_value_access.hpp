@@ -121,6 +121,10 @@ class SqlValueAccess {
     value.flags_ = 0U;
     value.subtype_ = 0U;
   }
+  [[nodiscard]] static bool HasExternalStorage(const SqlValue& value) noexcept {
+    return value.storage_kind_ != SqlValue::StorageKind::None &&
+           value.storage_kind_ != SqlValue::StorageKind::Inline;
+  }
   static void ClearForReuse(SqlValue& value, std::size_t max_retained_bytes = 256U) noexcept {
     value.size_ = 0U;
     value.type_ = SqlValueType::Null;

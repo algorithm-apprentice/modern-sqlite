@@ -1428,7 +1428,6 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
   }
 }
 void Vm::Impl::ClearExecution() noexcept {
-  fast_ops_constants_loaded_ = false;
   deferred_sum_overflow_ = false;
   if (!execution_dirty_) {
     return;
@@ -1451,7 +1450,9 @@ void Vm::Impl::ClearExecution() noexcept {
     }
   }
   for (RuntimeWriteCursor& cursor : write_cursors_) {
-    cursor.fast_open = false;
+    if (cursor.fast_open) {
+      cursor.fast_open = false;
+    }
     if (cursor.index_refill.has_value()) {
       cursor.index_refill.reset();
     }
@@ -1517,8 +1518,13 @@ void Vm::Impl::ClearExecution() noexcept {
   if (statement_temporary_storage_.has_value()) {
     statement_temporary_storage_.reset();
   }
+  // Bytecode dataflow verification guarantees every register read on the next execution is
+  // written first, and hoisted BorrowStable constants stay valid until DetachForPool/Rebind.
+  // Only registers holding external heap/pointer storage need release on Reset().
   for (SqlValue& value : registers_) {
-    SqlValueAccess::ClearForReuse(value);
+    if (SqlValueAccess::HasExternalStorage(value)) [[unlikely]] {
+      SqlValueAccess::ClearForReuse(value);
+    }
   }
   ClearRow();
   execution_data_version_.reset();
@@ -1699,7 +1705,6 @@ bool Vm::Impl::TryResetFast() noexcept {
       pending_fast_error_.has_value()) {
     return false;
   }
-  fast_ops_constants_loaded_ = false;
   program_counter_ = 0;
   executed_instruction_count_ = 0;
   change_count_ = 0;
