@@ -163,17 +163,22 @@ class CiWorkflowPolicyTest(unittest.TestCase):
 
     def test_quality_bootstrap_exposes_owned_phases_without_changing_commands(self) -> None:
         phases = (
-            ("Verify quality runner architecture", ["uname -m | grep -Fx arm64"]),
             (
-                "Install verified quality CMake",
+                "Install quality compiler tools",
                 [
-                    "cmake_bin=$(python3 tools/install_ci_cmake.py)",
-                    'export PATH="$cmake_bin:$PATH"',
-                    "cmake --version",
-                    "ctest --version",
+                    "sudo apt-get update",
+                    "sudo apt-get install --yes clang-22 clang-tidy-22 ninja-build python3-venv",
                 ],
             ),
-            ("Install quality compiler tools", ["brew install llvm ninja"]),
+            (
+                "Verify quality toolchain",
+                [
+                    "cmake --version",
+                    "ctest --version",
+                    "clang++-22 --version",
+                    "clang-tidy-22 --version",
+                ],
+            ),
             (
                 "Install quality formatter",
                 [
@@ -184,7 +189,6 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             (
                 "Publish quality tool paths",
                 [
-                    'echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"',
                     'echo "$PWD/.quality-tools/bin" >> "$GITHUB_PATH"',
                 ],
             ),
@@ -221,7 +225,9 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         workers = event_block(ci, "quality_shards")
         gate = event_block(ci, "quality")
         self.assertIn("name: quality-shard (${{ matrix.shard }})", workers)
-        self.assertIn("runs-on: macos-15", workers)
+        self.assertIn("runs-on: ubuntu-26.04", workers)
+        self.assertIn("CC: clang-22", workers)
+        self.assertIn("CXX: clang++-22", workers)
         self.assertIn(
             "timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 10 }}",
             workers,
@@ -265,15 +271,10 @@ class CiWorkflowPolicyTest(unittest.TestCase):
 
     def test_macos_jobs_select_the_shared_verified_cmake_profile(self) -> None:
         ci = STANDARD_CI_WORKFLOW.read_text(encoding="utf-8")
-        full = FULL_QUALITY_WORKFLOW.read_text(encoding="utf-8")
         for workflow, job, step, guard_step in (
             (ci, "build-and-test", "Install Ninja on macOS", "Install Ninja on macOS"),
             (ci, "read-performance-contract", "Install benchmark tools on macOS",
              "Install benchmark tools on macOS"),
-            (ci, "quality_shards", "Install verified quality CMake",
-             "Verify quality runner architecture"),
-            (full, "full-quality", "Install verified quality CMake",
-             "Verify quality runner architecture"),
         ):
             with self.subTest(job=job):
                 block = event_block(workflow, job)
@@ -485,10 +486,26 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         for block, minutes in ((runtime, 30), (native, 20), (full_quality, 45)):
             self.assertIn(f"timeout-minutes: {minutes}", block)
         for block in (runtime, native):
-            self.assertIn("runs-on: ${{ matrix.os }}", block)
+            self.assertIn(
+                "runs-on: ${{ (github.event_name == 'push' || matrix.run_on_pr) && matrix.os || 'ubuntu-latest' }}",
+                block,
+            )
             self.assertIn("github.event_name == 'push' || matrix.run_on_pr", block)
+        # Keep PR macOS arm64 runner allocation bounded to active PR macOS jobs only (<= 2).
+        pr_macos_jobs = [
+            entry
+            for entry in re.findall(
+                r"^\s+- os: (macos-\S+)\n(?:\s+preset: \S+\n)?\s+run_on_pr: (true|false)$",
+                runtime + "\n" + native, re.MULTILINE,
+            )
+            if entry[1] == "true"
+        ]
+        self.assertLessEqual(len(pr_macos_jobs), 2)
         for block in (quality, full_quality):
-            self.assertIn("runs-on: macos-15", block)
+            self.assertIn("runs-on: ubuntu-26.04", block)
+            self.assertIn("CC: clang-22", block)
+            self.assertIn("CXX: clang++-22", block)
+            self.assertIn("clang-tidy-22", block)
             self.assertIn("clang-format==23.1.2", block)
             self.assertIn("cmake --build --preset clang-tidy", block)
         self.assertIn(
@@ -503,8 +520,6 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         for block, step in (
             (runtime, "Install Ninja on macOS"),
             (native, "Install benchmark tools on macOS"),
-            (quality, "Verify quality runner architecture"),
-            (full_quality, "Verify quality runner architecture"),
         ):
             installation = block.split("- name: " + step, 1)[1].split("- name:", 1)[0]
             self.assertRegex(installation, r"(?m)^\s+shell: bash$")

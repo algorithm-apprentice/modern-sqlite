@@ -123,25 +123,25 @@ jobs:
         github.event.action != 'labeled' &&
         contains(github.event.pull_request.labels.*.name, 'full-quality')
       )
-    runs-on: macos-15
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
+    env:
+      CC: clang-22
+      CXX: clang++-22
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Verify quality runner architecture
-        shell: bash
-        run: |
-          uname -m | grep -Fx arm64
-      - name: Install verified quality CMake
-        shell: bash
-        run: |
-          cmake_bin=$(python3 tools/install_ci_cmake.py)
-          export PATH="$cmake_bin:$PATH"
-          cmake --version
-          ctest --version
       - name: Install quality compiler tools
         shell: bash
         run: |
-          brew install llvm ninja
+          sudo apt-get update
+          sudo apt-get install --yes clang-22 clang-tidy-22 ninja-build python3-venv
+      - name: Verify quality toolchain
+        shell: bash
+        run: |
+          cmake --version
+          ctest --version
+          clang++-22 --version
+          clang-tidy-22 --version
       - name: Install quality formatter
         shell: bash
         run: |
@@ -150,7 +150,6 @@ jobs:
       - name: Publish quality tool paths
         shell: bash
         run: |
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$PWD/.quality-tools/bin" >> "$GITHUB_PATH"
       - name: Check engineering discipline
         run: python3 tools/check_engineering_discipline.py
@@ -158,11 +157,11 @@ jobs:
         run: |
           cmake --preset clang-tidy \
             -DMODERN_SQLITE_CLANG_FORMAT_EXECUTABLE="$PWD/.quality-tools/bin/clang-format" \
-            -DMODERN_SQLITE_CLANG_TIDY_EXECUTABLE="$(brew --prefix llvm)/bin/clang-tidy"
+            -DMODERN_SQLITE_CLANG_TIDY_EXECUTABLE="$(command -v clang-tidy-22)"
       - name: Build with clang-tidy
         run: >
           cmake --build --preset clang-tidy
-          --parallel 3
+          --parallel 4
           --target modern_sqlite modern_sqlite_instrumentation
       - name: Check formatting
         run: cmake --build --preset clang-tidy --target check-format
