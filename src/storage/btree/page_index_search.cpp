@@ -1520,8 +1520,12 @@ template <bool kLeaf, bool kDesc0, bool kShortTarget>
   const std::byte* const ptr_array = base_page + page.cell_pointer_array_offset;
   const std::string_view target = options.target;
   const std::size_t target_size = target.size();
-  const std::uint64_t target_w0 = target_size != 0U ? LoadBe8TextBytes(target, 0U) : 0U;
-  const std::uint64_t target_w1 = target_size > 8U ? LoadBe8TextBytes(target, 8U) : 0U;
+  const std::uint64_t target_w0 = options.has_precomputed_words
+                                      ? options.target_w0
+                                      : (target_size != 0U ? LoadBe8TextBytes(target, 0U) : 0U);
+  const std::uint64_t target_w1 = options.has_precomputed_words
+                                      ? options.target_w1
+                                      : (target_size > 8U ? LoadBe8TextBytes(target, 8U) : 0U);
   return IndexTextPageParams{
       .base_page = base_page,
       .ptr_array = ptr_array,
@@ -1759,17 +1763,51 @@ bool BtreePageView::TryBuildIndexTextLeafBounds(bool allow_const_ints, bool desc
   const auto load_be8 = [](std::string_view sv, std::size_t off) noexcept -> std::uint64_t {
     return LoadBe8TextBytes(sv, off);
   };
+  const std::uint64_t prefix_word =
+      plen == 0U ? 0U : (load_be8(first_sv, 0U) >> ((8U - plen) * 8U));
+  const std::uint64_t w_first = load_be8(first_sv, plen);
+  const std::uint64_t w_last = load_be8(last_sv, plen);
   const bool homog_i1 =
       fl_cmp == 0 && first_sv.size() <= 8U && first_cell.has_int1 && last_cell.has_int1;
+  bool has_samples = false;
+  std::array<std::uint64_t, 7> sample_words{};
+  std::array<std::uint16_t, 7> sample_indices{};
+  if (!homog_i1 && w_first != w_last && cell_count_ >= 24U && cell_count_ <= 65535U) {
+    has_samples = true;
+    std::uint64_t prev_w = w_first;
+    for (std::size_t k = 0U; k < 7U; ++k) {
+      const std::size_t sidx = ((k + 1U) * cell_count_) >> 3U;
+      DecodedLeafTextCell sc{};
+      if (!decode_leaf_text(sidx, sc) || sc.text.size() < plen) {
+        has_samples = false;
+        break;
+      }
+      if (plen != 0U && (load_be8(sc.text, 0U) >> ((8U - plen) * 8U)) != prefix_word) {
+        has_samples = false;
+        break;
+      }
+      const std::uint64_t sw = load_be8(sc.text, plen);
+      if (!descending ? (sw < prev_w || sw > w_last) : (sw > prev_w || sw < w_last)) {
+        has_samples = false;
+        break;
+      }
+      sample_words[k] = sw;
+      sample_indices[k] = static_cast<std::uint16_t>(sidx);
+      prev_w = sw;
+    }
+  }
   out = IndexLeafTextBounds{
-      .prefix_word = plen == 0U ? 0U : (load_be8(first_sv, 0U) >> ((8U - plen) * 8U)),
-      .w_first = load_be8(first_sv, plen),
-      .w_last = load_be8(last_sv, plen),
+      .prefix_word = prefix_word,
+      .w_first = w_first,
+      .w_last = w_last,
       .prefix_len = static_cast<std::uint8_t>(plen),
       .same_text_int64 = homog_i1,
+      .has_samples = has_samples,
       .same_text_len = homog_i1 ? static_cast<std::uint16_t>(first_sv.size()) : std::uint16_t{0U},
       .second_first = homog_i1 ? first_cell.int1 : 0,
       .second_last = homog_i1 ? last_cell.int1 : 0,
+      .sample_words = sample_words,
+      .sample_indices = sample_indices,
   };
   return true;
 }

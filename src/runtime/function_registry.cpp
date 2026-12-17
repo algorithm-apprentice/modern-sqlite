@@ -1167,7 +1167,7 @@ constexpr std::size_t kMaximumPatternBytes = 50'000U;
                                                     std::span<const SqlValue> arguments) {
   const std::optional<std::int64_t> tag = arguments[0].integer_value();
   if (!tag.has_value() || *tag <= 0 ||
-      static_cast<std::uint64_t>(*tag) >= instrumentation::kProbeTagCount) {
+      std::cmp_greater_equal(*tag, instrumentation::kProbeTagCount)) {
     return std::unexpected(Error::Create(ErrorCode::Misuse, "modern_sqlite_probe tag is invalid"));
   }
   MODERN_SQLITE_RECORD_PROBE_CALL(static_cast<std::size_t>(*tag));
@@ -2081,7 +2081,7 @@ constexpr std::size_t kCoreAggBuckets = 64U;
 constexpr std::size_t kMaxCoreAggs = 64U;
 constexpr std::uint16_t kNoFuncEntry = 0xFFFFU;
 
-[[nodiscard]] inline std::uint32_t HashFunctionName(std::string_view name) noexcept {
+[[nodiscard]] constexpr std::uint32_t HashFunctionName(std::string_view name) noexcept {
   std::uint32_t h = 2166136261U ^ static_cast<std::uint32_t>(name.size());
   for (const char ch : name) {
     h ^= static_cast<std::uint32_t>(SqliteToLower(static_cast<std::uint8_t>(ch)));
@@ -2095,7 +2095,7 @@ struct CoreScalarIndex {
   std::array<std::uint16_t, kMaxCoreScalars> next{};
   bool valid = false;
 
-  explicit CoreScalarIndex(std::span<const ScalarFunction> funcs) noexcept {
+  constexpr explicit CoreScalarIndex(std::span<const ScalarFunction> funcs) noexcept {
     heads.fill(kNoFuncEntry);
     next.fill(kNoFuncEntry);
     if (funcs.size() > kMaxCoreScalars) {
@@ -2116,21 +2116,41 @@ struct CoreAggIndex {
   std::array<std::uint16_t, kMaxCoreAggs> next{};
   bool valid = false;
 
-  explicit CoreAggIndex(std::span<const AggregateFunction> funcs) noexcept {
+  constexpr explicit CoreAggIndex(std::span<const std::string_view> names) noexcept {
     heads.fill(kNoFuncEntry);
     next.fill(kNoFuncEntry);
-    if (funcs.size() > kMaxCoreAggs) {
+    if (names.size() > kMaxCoreAggs) {
       return;
     }
-    for (std::size_t i = funcs.size(); i > 0U; --i) {
+    for (std::size_t i = names.size(); i > 0U; --i) {
       const std::size_t idx = i - 1U;
-      const std::size_t b = HashFunctionName(funcs[idx].name()) & (kCoreAggBuckets - 1U);
+      const std::size_t b = HashFunctionName(names[idx]) & (kCoreAggBuckets - 1U);
       next[idx] = heads[b];
       heads[b] = static_cast<std::uint16_t>(idx);
     }
     valid = true;
   }
 };
+
+constexpr std::array<std::string_view, 14> kCoreAggregateNames{
+    "count",
+    "count",
+    "sum",
+    "total",
+    "avg",
+    "min",
+    "max",
+    "group_concat",
+    "group_concat",
+    "string_agg",
+    "json_group_array",
+    "json_group_object",
+    "jsonb_group_array",
+    "jsonb_group_object",
+};
+
+constexpr CoreScalarIndex kCoreScalarIndex{std::span<const ScalarFunction>{kCoreFunctions}};
+constexpr CoreAggIndex kCoreAggIndex{std::span<const std::string_view>{kCoreAggregateNames}};
 
 }  // namespace
 
@@ -2208,24 +2228,22 @@ const ScalarFunction* FunctionRegistry::FindScalar(std::string_view name,
         break;
       }
     }
-  } else {
-    const FunctionRegistry& core = CoreFunctionRegistry();
-    static const CoreScalarIndex kIndex{core.functions()};
-    if (kIndex.valid && functions_.data() == core.functions().data() &&
-        functions_.size() == core.functions().size()) {
-      const std::size_t bucket = HashFunctionName(name) & (kCoreScalarBuckets - 1U);
-      for (std::uint16_t idx = kIndex.heads[bucket]; idx != kNoFuncEntry; idx = kIndex.next[idx]) {
-        consider(functions_[idx]);
-        if (best != nullptr && best->arity().is_exact()) {
-          break;
-        }
+  } else if (const FunctionRegistry& core = CoreFunctionRegistry();
+             kCoreScalarIndex.valid && functions_.data() == core.functions().data() &&
+             functions_.size() == core.functions().size()) [[likely]] {
+    const std::size_t bucket = HashFunctionName(name) & (kCoreScalarBuckets - 1U);
+    for (std::uint16_t idx = kCoreScalarIndex.heads[bucket]; idx != kNoFuncEntry;
+         idx = kCoreScalarIndex.next[idx]) {
+      consider(functions_[idx]);
+      if (best != nullptr && best->arity().is_exact()) {
+        break;
       }
-    } else {
-      for (const ScalarFunction& function : functions_) {
-        consider(function);
-        if (best != nullptr && best->arity().is_exact()) {
-          break;
-        }
+    }
+  } else {
+    for (const ScalarFunction& function : functions_) {
+      consider(function);
+      if (best != nullptr && best->arity().is_exact()) {
+        break;
       }
     }
   }
@@ -2280,33 +2298,30 @@ const AggregateFunction* FunctionRegistry::FindAggregate(std::string_view name,
         }
       }
     }
+  } else if (const FunctionRegistry& core = CoreFunctionRegistry();
+             kCoreAggIndex.valid && aggregate_pointers_.empty() &&
+             aggregate_functions_.data() == core.aggregate_functions().data() &&
+             aggregate_functions_.size() == core.aggregate_functions().size()) [[likely]] {
+    const std::size_t bucket = HashFunctionName(name) & (kCoreAggBuckets - 1U);
+    for (std::uint16_t idx = kCoreAggIndex.heads[bucket]; idx != kNoFuncEntry;
+         idx = kCoreAggIndex.next[idx]) {
+      consider(aggregate_functions_[idx]);
+      if (best != nullptr && best->arity().is_exact()) {
+        break;
+      }
+    }
   } else {
-    const FunctionRegistry& core = CoreFunctionRegistry();
-    static const CoreAggIndex kAggIndex{core.aggregate_functions()};
-    if (kAggIndex.valid && aggregate_pointers_.empty() &&
-        aggregate_functions_.data() == core.aggregate_functions().data() &&
-        aggregate_functions_.size() == core.aggregate_functions().size()) {
-      const std::size_t bucket = HashFunctionName(name) & (kCoreAggBuckets - 1U);
-      for (std::uint16_t idx = kAggIndex.heads[bucket]; idx != kNoFuncEntry;
-           idx = kAggIndex.next[idx]) {
-        consider(aggregate_functions_[idx]);
+    for (const AggregateFunction& function : aggregate_functions_) {
+      consider(function);
+      if (best != nullptr && best->arity().is_exact()) {
+        break;
+      }
+    }
+    for (const AggregateFunction* function : aggregate_pointers_) {
+      if (function != nullptr) {
+        consider(*function);
         if (best != nullptr && best->arity().is_exact()) {
           break;
-        }
-      }
-    } else {
-      for (const AggregateFunction& function : aggregate_functions_) {
-        consider(function);
-        if (best != nullptr && best->arity().is_exact()) {
-          break;
-        }
-      }
-      for (const AggregateFunction* function : aggregate_pointers_) {
-        if (function != nullptr) {
-          consider(*function);
-          if (best != nullptr && best->arity().is_exact()) {
-            break;
-          }
         }
       }
     }
@@ -2378,6 +2393,15 @@ const FunctionRegistry& CoreFunctionRegistry() noexcept {
                         FunctionDeterminism::Deterministic, FunctionCollationUse::None,
                         AggregateExtremumKind::None, AggregateFunction::Kind::JsonbGroupObject},
   };
+  static_assert(kCoreAggregateFunctions.size() == kCoreAggregateNames.size());
+  static_assert([]() consteval {
+    for (std::size_t i = 0U; i < kCoreAggregateFunctions.size(); ++i) {
+      if (kCoreAggregateFunctions[i].name() != kCoreAggregateNames[i]) {
+        return false;
+      }
+    }
+    return true;
+  }());
   static constexpr auto kAnnotatedCoreFunctions = []() consteval {
     auto arr = kCoreFunctions;
     for (ScalarFunction& fn : arr) {

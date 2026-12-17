@@ -4284,5 +4284,80 @@ TEST(WriteSession, PreparedResetReusesHoistedConstantsPeekBorrowAndHomogTextInde
   EXPECT_EQ(50, a_rows[0][0].integer_value());
 }
 
+TEST(WriteSession, TextIndexLeafSamplePivotsStayExactAcrossInsertsDeletesAndDescending) {
+  WriteSession db = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT NOT NULL)");
+  ExecuteDone(db, "CREATE INDEX idx_asc ON t(k ASC)");
+  ExecuteDone(db, "CREATE INDEX idx_desc ON t(k DESC)");
+
+  // Insert 120 initial rows with common prefix 'tag_' so both ASC and DESC leaves populate
+  // state==8 7-sample-pivot hints (cell_count >= 24).
+  ExecuteDone(db, "BEGIN");
+  for (int i = 1; i <= 120; ++i) {
+    const std::string tag =
+        "tag_" + std::string(i < 10 ? "00" : (i < 100 ? "0" : "")) + std::to_string(i);
+    ExecuteDone(db, "INSERT INTO t VALUES (" + std::to_string(i) + ", '" + tag + "')");
+  }
+  ExecuteDone(db, "COMMIT");
+
+  // Exercise interior inserts (shifting sample indices), boundary inserts (including prefix-break),
+  // duplicate ties on sample keys, and embedded-NUL keys.
+  ExecuteDone(db, "BEGIN");
+  ExecuteDone(db, "INSERT INTO t VALUES (201, 'tag_000')");
+  ExecuteDone(db, "INSERT INTO t VALUES (202, 'tag_999')");
+  ExecuteDone(db, "INSERT INTO t VALUES (203, 'tag_015')");
+  ExecuteDone(db, "INSERT INTO t VALUES (204, 'tag_030')");
+  ExecuteDone(db, "INSERT INTO t VALUES (205, 'tag_045')");
+  ExecuteDone(db, "INSERT INTO t VALUES (206, 'tag_060')");
+  ExecuteDone(db, "INSERT INTO t VALUES (207, 'tag_075')");
+  ExecuteDone(db, "INSERT INTO t VALUES (208, 'tag_090')");
+  ExecuteDone(db, "INSERT INTO t VALUES (209, 'tag_105')");
+  ExecuteDone(db, "INSERT INTO t VALUES (210, 'tag_050' || char(0))");
+  ExecuteDone(db, "INSERT INTO t VALUES (211, 'tag_050' || char(0) || 'x')");
+  ExecuteDone(db, "INSERT INTO t VALUES (212, 'aaa_prefix_break')");
+  ExecuteDone(db, "INSERT INTO t VALUES (213, 'zzz_prefix_break')");
+  ExecuteDone(db, "COMMIT");
+
+  // Exercise interior deletes before, between, and directly ON sample pivot cells (triggering
+  // both sample-index decrement and sample-invalidation fallback), followed by more inserts.
+  ExecuteDone(db, "BEGIN");
+  ExecuteDone(db, "DELETE FROM t WHERE id IN (5, 15, 16, 30, 45, 60, 75, 90, 105, 110)");
+  ExecuteDone(db, "INSERT INTO t VALUES (214, 'tag_015')");
+  ExecuteDone(db, "INSERT INTO t VALUES (215, 'tag_060a')");
+  ExecuteDone(db, "UPDATE t SET k = 'tag_060b' WHERE id = 61");
+  ExecuteDone(db, "COMMIT");
+
+  const auto asc_rows = QueryRows(db, "SELECT id, k FROM t ORDER BY k ASC, id ASC");
+  const auto desc_rows = QueryRows(db, "SELECT id, k FROM t ORDER BY k DESC, id DESC");
+  ASSERT_EQ(125U, asc_rows.size());
+  ASSERT_EQ(125U, desc_rows.size());
+  for (std::size_t i = 0U; i < asc_rows.size(); ++i) {
+    EXPECT_EQ(asc_rows[i][0].integer_value(),
+              desc_rows[desc_rows.size() - 1U - i][0].integer_value());
+    EXPECT_EQ(asc_rows[i][1].text_value()->bytes(),
+              desc_rows[desc_rows.size() - 1U - i][1].text_value()->bytes());
+    if (i > 0U) {
+      EXPECT_LE(asc_rows[i - 1U][1].text_value()->bytes(), asc_rows[i][1].text_value()->bytes());
+    }
+  }
+
+  const auto dup15 = QueryRows(db, "SELECT id FROM t WHERE k = 'tag_015' ORDER BY id");
+  ASSERT_EQ(2U, dup15.size());
+  EXPECT_EQ(203, dup15[0][0].integer_value());
+  EXPECT_EQ(214, dup15[1][0].integer_value());
+
+  const auto nul0 = QueryRows(db, "SELECT id FROM t WHERE k = ('tag_050' || char(0))");
+  ASSERT_EQ(1U, nul0.size());
+  EXPECT_EQ(210, nul0[0][0].integer_value());
+
+  const auto nul1 = QueryRows(db, "SELECT id FROM t WHERE k = ('tag_050' || char(0) || 'x')");
+  ASSERT_EQ(1U, nul1.size());
+  EXPECT_EQ(211, nul1[0][0].integer_value());
+
+  const auto ic = QueryRows(db, "PRAGMA integrity_check");
+  ASSERT_EQ(1U, ic.size());
+  EXPECT_EQ("ok", ic[0][0].text_value()->bytes());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

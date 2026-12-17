@@ -786,5 +786,41 @@ TEST(CatalogValidation, PrecomputesStandardBuiltinShapeForCoreAndCustomCollation
   }
 }
 
+TEST(CatalogSnapshot, PrecomputesDerivedTableAndIndexRowSizes) {
+  CatalogInput input = MakeRowidCatalog();
+  const CatalogSnapshotPtr snap = Build(std::move(input));
+  const CatalogTable& table = snap->table(TableId{0});
+  std::uint64_t expected_table_units = 0U;
+  for (const CatalogColumn& col : table.columns) {
+    expected_table_units +=
+        (col.affinity == TypeAffinity::Integer || col.affinity == TypeAffinity::Real ||
+         col.affinity == TypeAffinity::Numeric)
+            ? 1U
+            : 5U;
+  }
+  if (!table.rowid_alias.has_value()) {
+    ++expected_table_units;
+  }
+  EXPECT_EQ(expected_table_units * 4U, table.derived_row_size);
+
+  for (const CatalogIndex& idx : snap->indexes()) {
+    std::uint64_t expected_idx_units = 0U;
+    for (const CatalogIndexTerm& term : idx.terms) {
+      if (const auto* col = std::get_if<ColumnId>(&term.target); col != nullptr) {
+        const TypeAffinity aff = table.columns[col->value].affinity;
+        expected_idx_units += (aff == TypeAffinity::Integer || aff == TypeAffinity::Real ||
+                               aff == TypeAffinity::Numeric)
+                                  ? 1U
+                                  : 5U;
+      } else if (std::holds_alternative<RowIdIndexTerm>(term.target)) {
+        expected_idx_units += 1U;
+      } else {
+        expected_idx_units += 5U;
+      }
+    }
+    EXPECT_EQ(expected_idx_units * 4U, idx.derived_row_size) << idx.name;
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

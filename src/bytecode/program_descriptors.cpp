@@ -1008,6 +1008,12 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
     }
 
     for (const auto& field : cursor.fields) {
+      if (field.kind == CursorFieldSourceKind::RecordField &&
+          field.missing_value_kind == MissingFieldValueKind::Null &&
+          !field.missing_value.has_value() && field.record_field < cursor.record_field_count)
+          [[likely]] {
+        continue;
+      }
       if (!IsValid(field.kind) || !IsValid(field.missing_value_kind)) {
         return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
@@ -1045,6 +1051,23 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
                                        ProgramError::kNoInstruction, cursor_index));
       }
     }
+  }
+  const std::size_t aux_non_agg_descriptors =
+      input.write_cursors.size() | input.sorters.size() | input.top_ns.size() |
+      input.hash_groups.size() | input.hash_joins.size() | input.relations.size() |
+      input.record_comparisons.size() | input.windows.size() | input.conflict_deletes.size() |
+      input.subroutines.size() | input.coroutines.size();
+  if (aux_non_agg_descriptors == 0U) [[likely]] {
+    for (std::size_t aggregate_index = 0; aggregate_index < input.aggregates.size();
+         ++aggregate_index) {
+      const AggregateDescriptor& descriptor = input.aggregates[aggregate_index];
+      if (descriptor.function.value() >= input.symbols.size() ||
+          descriptor.collation.value() >= input.symbols.size()) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregateDescriptor,
+                                       ProgramError::kNoInstruction, aggregate_index));
+      }
+    }
+    return {};
   }
   for (std::size_t cursor_index = 0; cursor_index < input.write_cursors.size(); ++cursor_index) {
     const WriteCursorDescriptor& cursor = input.write_cursors[cursor_index];

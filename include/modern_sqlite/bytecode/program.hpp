@@ -1430,16 +1430,15 @@ template <typename T>
   return std::get_if<kInstructionIndex<T>>(instruction);
 }
 
-template <typename T>
-[[nodiscard]] constexpr const T& InstructionGet(const Instruction& instruction) {
+template <typename T, typename Inst>
+  requires std::is_same_v<std::remove_const_t<Inst>, Instruction>
+[[nodiscard]] constexpr auto& InstructionGet(Inst& instruction) noexcept {
   static_assert(kInstructionIndex<T> < std::variant_size_v<Instruction>);
-  return std::get<kInstructionIndex<T>>(instruction);
-}
-
-template <typename T>
-[[nodiscard]] constexpr T& InstructionGet(Instruction& instruction) {
-  static_assert(kInstructionIndex<T> < std::variant_size_v<Instruction>);
-  return std::get<kInstructionIndex<T>>(instruction);
+  if (auto* ptr = std::get_if<kInstructionIndex<T>>(&instruction); ptr != nullptr) {
+    return *ptr;
+  }
+  assert(false && "InstructionGet called with mismatched Instruction alternative");
+  std::unreachable();
 }
 
 namespace bytecode_dispatch_detail {

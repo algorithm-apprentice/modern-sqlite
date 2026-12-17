@@ -397,8 +397,20 @@ BindExpected<void> StatementBinder::FinalizeAggregatePhase(BoundAggregateProgram
     std::optional<std::size_t> selected_index;
     for (std::size_t index = 0; index < program.invocations.size(); ++index) {
       const BoundAggregateInvocationId id = program.invocations[index];
-      auto equivalent = AggregateInvocationsEquivalent(impl_->aggregate_invocations[id.value()],
-                                                       pending.invocation);
+      const BoundAggregateInvocation& existing = impl_->aggregate_invocations[id.value()];
+      if (existing.function != pending.invocation.function ||
+          existing.arguments.size() != pending.invocation.arguments.size() ||
+          existing.distinct != pending.invocation.distinct ||
+          existing.order_by.size() != pending.invocation.order_by.size() ||
+          existing.filter.has_value() != pending.invocation.filter.has_value()) {
+        continue;
+      }
+      if (existing.arguments.empty() && existing.order_by.empty() && !existing.filter.has_value() &&
+          existing.collation == pending.invocation.collation) {
+        selected_index = index;
+        break;
+      }
+      auto equivalent = AggregateInvocationsEquivalent(existing, pending.invocation);
       if (!equivalent.has_value()) {
         return std::unexpected(std::move(equivalent.error()));
       }
@@ -1527,9 +1539,9 @@ StatementBinder::BindingStepResult StatementBinder::BeginAggregateModifiers(
       frame.scope.aggregates == AggregatePermission::DiscardedLocalOrder) {
     work.modifier_scope.requires_value = false;
   }
-  if (frame.scope.purpose != BindingPurpose::Executable
-          ? (!call.arguments.empty() && !HasWildcardArgument(call))
-          : !frame.arguments.empty()) {
+  if (!call.order_by.empty() && (frame.scope.purpose != BindingPurpose::Executable
+                                     ? (!call.arguments.empty() && !HasWildcardArgument(call))
+                                     : !frame.arguments.empty())) {
     work.order_by.reserve(call.order_by.size());
   }
   frame.next_argument = 0;
@@ -1700,33 +1712,41 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
     return RejectAggregateMisuse(function, span);
   }
   if (source_anchored) {
-    const NameScopeView* selected = nullptr;
-    for (const NameScopeView* candidate = &definition_scope; candidate != nullptr;
-         candidate = candidate->outer) {
-      const bool owns_source = std::ranges::any_of(source_dependencies, [&](BoundSourceId source) {
-        return std::ranges::contains(candidate->sources, source, &SourceState::id);
-      });
-      const bool owns_aggregate = std::ranges::any_of(
-          aggregate_dependencies, [&](const BoundAggregateContextCapture& aggregate) {
-            const auto* call_expression = std::get_if<BoundAggregateCallExpression>(
-                &impl_->expressions[aggregate.expression.value()].payload);
-            const BoundAggregateInvocation* invocation =
-                call_expression == nullptr
-                    ? nullptr
-                    : AggregateInvocationForExpression(aggregate.expression, *call_expression);
-            return aggregate.query == candidate->query && invocation != nullptr &&
-                   invocation->source_anchored;
-          });
-      if (owns_source || owns_aggregate) {
-        selected = candidate;
-        break;
+    if (definition_scope.outer == nullptr && aggregate_dependencies.empty() &&
+        source_dependencies.size() == 1U &&
+        std::ranges::contains(definition_scope.sources, source_dependencies[0], &SourceState::id))
+        [[likely]] {
+      // owner_scope is already definition_scope.
+    } else {
+      const NameScopeView* selected = nullptr;
+      for (const NameScopeView* candidate = &definition_scope; candidate != nullptr;
+           candidate = candidate->outer) {
+        const bool owns_source =
+            std::ranges::any_of(source_dependencies, [&](BoundSourceId source) {
+              return std::ranges::contains(candidate->sources, source, &SourceState::id);
+            });
+        const bool owns_aggregate = std::ranges::any_of(
+            aggregate_dependencies, [&](const BoundAggregateContextCapture& aggregate) {
+              const auto* call_expression = std::get_if<BoundAggregateCallExpression>(
+                  &impl_->expressions[aggregate.expression.value()].payload);
+              const BoundAggregateInvocation* invocation =
+                  call_expression == nullptr
+                      ? nullptr
+                      : AggregateInvocationForExpression(aggregate.expression, *call_expression);
+              return aggregate.query == candidate->query && invocation != nullptr &&
+                     invocation->source_anchored;
+            });
+        if (owns_source || owns_aggregate) {
+          selected = candidate;
+          break;
+        }
       }
+      if (selected == nullptr) {
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
+                                           "aggregate owner scope is unavailable"));
+      }
+      owner_scope = *selected;
     }
-    if (selected == nullptr) {
-      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
-                                         "aggregate owner scope is unavailable"));
-    }
-    owner_scope = *selected;
   }
   for (const BoundAggregateContextCapture& aggregate : aggregate_dependencies) {
     if (aggregate.query == owner_scope.query ||

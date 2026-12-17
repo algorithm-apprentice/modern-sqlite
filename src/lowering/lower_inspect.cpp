@@ -347,6 +347,36 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
       std::ranges::iter_swap(core.joined_sources.begin() + static_cast<std::ptrdiff_t>(level),
                              selected);
     }
+    for (const PhysicalNode& node : core.source_nodes) {
+      const auto* join_node = std::get_if<PhysicalNestedLoopJoinNode>(&node.payload);
+      if (join_node == nullptr) {
+        continue;
+      }
+      for (const PhysicalJoinPredicatePlacement& pred : join_node->predicates) {
+        if (pred.consumed_by_access) {
+          continue;
+        }
+        for (JoinedSourcePlan& js : core.joined_sources) {
+          if (js.source == pred.source) {
+            js.has_unconsumed_on = true;
+            if (!pred.outer_on) {
+              js.has_unconsumed_inner_on = true;
+            }
+            break;
+          }
+        }
+      }
+    }
+    if (core.filter != nullptr) {
+      for (const BoundSourceId pred_src : core.filter->predicate_sources) {
+        for (JoinedSourcePlan& js : core.joined_sources) {
+          if (js.source == pred_src) {
+            js.has_filter_predicate = true;
+            break;
+          }
+        }
+      }
+    }
   }
 
   if (compound_count != bound_select_->compound_operators().size()) {

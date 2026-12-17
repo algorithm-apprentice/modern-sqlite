@@ -1471,11 +1471,13 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
           .subquery_columns = std::move(*columns),
       };
     }
-    if (IsTempSchemaTableName(requested_name)) {
+    if (requested_name.size() >= 18U && (requested_name[0] == 's' || requested_name[0] == 'S') &&
+        IsTempSchemaTableName(requested_name)) [[unlikely]] {
       return make_temp_schema_def();
     }
   }
-  if (IsSchemaTableName(requested_name)) {
+  if (requested_name.size() >= 13U && (requested_name[0] == 's' || requested_name[0] == 'S') &&
+      IsSchemaTableName(requested_name)) [[unlikely]] {
     if (auto ok = reject_unexpected_args(); !ok.has_value()) {
       return std::unexpected(std::move(ok.error()));
     }
@@ -1487,7 +1489,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     };
   }
 
-  if (!explicit_main && !restrict_to_main_schema_) {
+  if (!explicit_main && !restrict_to_main_schema_ && !catalog_->views().empty()) {
     if (const auto temp_view_id = catalog_->FindView(requested_name, SchemaScope::Temp);
         temp_view_id.has_value()) {
       return make_view_def(*temp_view_id);

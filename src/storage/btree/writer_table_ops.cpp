@@ -121,6 +121,7 @@ bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page
       ro[hdr] != std::byte{static_cast<std::uint8_t>(BtreePageType::LeafTable)}) {
     return false;
   }
+  const std::size_t first_fb = LoadBigEndian<std::uint16_t>(ro.subspan(hdr + 1U, 2U).first<2U>());
   const std::size_t cell_count = LoadBigEndian<std::uint16_t>(ro.subspan(hdr + 3U, 2U).first<2U>());
   if (cell_count == 0U) {
     return false;
@@ -133,17 +134,22 @@ bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page
   if (content_offset < pointer_end || content_offset > usable_size) {
     return false;
   }
+  bool direct_unallocated = false;
   LeafAllocPlan alloc{};
-  if (!PlanLeafAllocateSpace(ro,
-                             LeafAllocRequest{
-                                 .header_offset = hdr,
-                                 .usable_size = usable_size,
-                                 .cell_count = cell_count,
-                                 .cell_size = cell_size,
-                                 .adding_cell = true,
-                             },
-                             alloc)) {
-    return false;
+  if (first_fb == 0U && cell_size + 2U <= content_offset - pointer_end) [[likely]] {
+    direct_unallocated = true;
+    alloc.alloc_offset = content_offset - cell_size;
+    alloc.updated_content_offset = alloc.alloc_offset;
+    alloc.updated_fragments = std::to_integer<std::uint8_t>(ro[hdr + 7U]);
+  } else {
+    const LeafAllocRequest req{.header_offset = hdr,
+                               .usable_size = usable_size,
+                               .cell_count = cell_count,
+                               .cell_size = cell_size,
+                               .adding_cell = true};
+    if (!PlanLeafAllocateSpace(ro, req, alloc)) {
+      return false;
+    }
   }
 
   const std::size_t last_off =
@@ -153,65 +159,37 @@ bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page
   }
   const std::byte* const lp = ro.data() + last_off;
   const std::size_t lavail = usable_size - last_off;
-  std::int64_t last_rowid_val = 0;
-  std::size_t lp_len = 0U;
-  if (lavail >= 2U && std::to_integer<std::uint8_t>(lp[0]) < 0x80U) {
-    lp_len = 1U;
-  } else {
-    auto pv = DecodeSqliteVarint(ByteView{lp, lavail});
-    if (!pv.has_value()) {
-      return false;
-    }
-    lp_len = pv->bytes_consumed.value();
-  }
-  if (lp_len >= lavail) {
+  const auto pv = DecodeSqliteVarintFast(ByteView{lp, lavail});
+  if (!pv.has_value() || pv->bytes_consumed.value() >= lavail) {
     return false;
   }
-  const std::byte* const rp = lp + lp_len;
-  const std::size_t ravail = lavail - lp_len;
-  const auto r0 = std::to_integer<std::uint8_t>(rp[0]);
-  if (r0 < 0x80U) {
-    last_rowid_val = static_cast<std::int64_t>(r0);
-  } else if (ravail >= 2U && std::to_integer<std::uint8_t>(rp[1]) < 0x80U) {
-    last_rowid_val =
-        static_cast<std::int64_t>((static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) |
-                                  static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[1])));
-  } else if (ravail >= 3U && std::to_integer<std::uint8_t>(rp[2]) < 0x80U) {
-    last_rowid_val = static_cast<std::int64_t>(
-        (static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
-        (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[1]) & 0x7FU) << 7U) |
-        static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[2])));
-  } else {
-    auto rv = DecodeSqliteVarint(ByteView{rp, ravail});
-    if (!rv.has_value()) {
-      return false;
-    }
-    last_rowid_val = std::bit_cast<std::int64_t>(rv->value);
-  }
-  if (last_rowid_val != entry.rightmost_max_rowid) {
+  const std::size_t lp_len = pv->bytes_consumed.value();
+  const auto rv = DecodeSqliteVarintFast(ByteView{lp + lp_len, lavail - lp_len});
+  if (!rv.has_value() || std::bit_cast<std::int64_t>(rv->value) != entry.rightmost_max_rowid) {
     return false;
   }
 
   const std::uint64_t hint_key = BtreePageView::HeaderHintKey(leaf_page, geom);
-  std::optional<std::size_t> cached_free;
-  {
-    const PageFrame::HeaderHint& hint = peek_frame->header_hint();
-    if (hint.key == hint_key && ((hint.word1 >> 32U) & 1U) == 0U &&
-        (hint.word1 & kLeafFreeBytesValidBit) != 0U) {
-      cached_free = static_cast<std::size_t>(hint.word1 & kLeafFreeBytesMask);
-    }
+  std::optional<std::size_t> updated_free;
+  if (direct_unallocated) [[likely]] {
+    updated_free = (content_offset - pointer_end) + alloc.updated_fragments - (cell_size + 2U);
+  } else if (const auto cf = TryGetCachedLeafFreeBytes(*peek_frame, leaf_page, geom);
+             cf.has_value() && *cf >= cell_size + 2U) {
+    updated_free = *cf - (cell_size + 2U);
   }
-  const std::optional<std::size_t> updated_free =
-      (cached_free.has_value() && *cached_free >= cell_size + 2U)
-          ? std::optional<std::size_t>{*cached_free - (cell_size + 2U)}
-          : std::nullopt;
   const MutableByteView writable = pager_->TryBorrowUnpinnedWritableSlot(
       leaf_slot, leaf_page, Pager::UnpinnedWritableHintPolicy::PreserveHeader);
   if (writable.empty()) {
     return false;
   }
-  ApplyLeafAllocateSpace(writable, hdr, alloc);
   const std::size_t new_offset = alloc.alloc_offset;
+  if (direct_unallocated) [[likely]] {
+    StoreBigEndian<std::uint16_t>(
+        writable.subspan(hdr + 5U, 2U).first<2U>(),
+        static_cast<std::uint16_t>(new_offset == 65536U ? 0U : new_offset));
+  } else {
+    ApplyLeafAllocateSpace(writable, hdr, alloc);
+  }
   std::byte* const dst = writable.data();
   std::size_t pos = new_offset;
   if (payload_vlen == 1U) [[likely]] {
