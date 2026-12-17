@@ -447,11 +447,11 @@ void AppendCtasIdent(std::string& out, std::string_view ident) {
 BindExpected<BoundDropObject> StatementBinder::RunDropTable() {
   const auto& drop = std::get<DropStatement>(tree_.statement());
   if (auto env = ValidateEnvironment(); !env.has_value()) {
-    return std::unexpected(std::move(env.error()));
+    return std::unexpected(env.error());
   }
   BindExpected<DecodedNameParts> parts = NameParts(drop.name);
   if (!parts.has_value()) {
-    return std::unexpected(std::move(parts.error()));
+    return std::unexpected(parts.error());
   }
   if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(
@@ -574,11 +574,11 @@ BindExpected<BoundDropObject> StatementBinder::RunDropTable() {
 BindExpected<BoundDropObject> StatementBinder::RunDropIndex() {
   const auto& drop = std::get<DropStatement>(tree_.statement());
   if (auto env = ValidateEnvironment(); !env.has_value()) {
-    return std::unexpected(std::move(env.error()));
+    return std::unexpected(env.error());
   }
   BindExpected<DecodedNameParts> parts = NameParts(drop.name);
   if (!parts.has_value()) {
-    return std::unexpected(std::move(parts.error()));
+    return std::unexpected(parts.error());
   }
   if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(
@@ -644,11 +644,11 @@ BindExpected<BoundDropObject> StatementBinder::RunDropIndex() {
 BindExpected<BoundCreateVirtualTable> StatementBinder::RunCreateVirtualTable() {
   const auto& vtab = std::get<CreateVirtualTableStatement>(tree_.statement());
   if (auto env = ValidateEnvironment(); !env.has_value()) {
-    return std::unexpected(std::move(env.error()));
+    return std::unexpected(env.error());
   }
   BindExpected<DecodedNameParts> parts = NameParts(vtab.name);
   if (!parts.has_value()) {
-    return std::unexpected(std::move(parts.error()));
+    return std::unexpected(parts.error());
   }
   if (parts->empty() || parts->size() > 2U ||
       (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
@@ -663,7 +663,7 @@ BindExpected<BoundCreateVirtualTable> StatementBinder::RunCreateVirtualTable() {
   }
   auto module_name = Dequote(vtab.module_name);
   if (!module_name.has_value()) {
-    return std::unexpected(std::move(module_name.error()));
+    return std::unexpected(module_name.error());
   }
   if (catalog_->FindIndex(table_name, kMainDatabaseIndex).has_value()) {
     return std::unexpected(
@@ -739,11 +739,11 @@ BindExpected<BoundCreateTableAsSelect> StatementBinder::RunCreateTableAsSelect()
   const auto& table = std::get<CreateTableStatement>(tree_.statement());
   BindExpected<void> initialized = InitializeCommon();
   if (!initialized.has_value()) {
-    return std::unexpected(std::move(initialized.error()));
+    return std::unexpected(initialized.error());
   }
   BindExpected<DecodedNameParts> parts = NameParts(table.name);
   if (!parts.has_value()) {
-    return std::unexpected(std::move(parts.error()));
+    return std::unexpected(parts.error());
   }
   if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(
@@ -818,7 +818,7 @@ BindExpected<BoundCreateTableAsSelect> StatementBinder::RunCreateTableAsSelect()
                                        "syntax tree contains an invalid reference"));
   }
   if (auto bound = BindQueryWithSourceTypeInfo(select, true); !bound.has_value()) {
-    return std::unexpected(std::move(bound.error()));
+    return std::unexpected(bound.error());
   }
 
   const CtasAffinityView aff_view{

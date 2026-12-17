@@ -2,7 +2,8 @@
 
 namespace modern_sqlite::lowering_detail {
 
-LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& create) {
+LoweringResult<BytecodeProgram> PlanLowerer::RunCreateTable(
+    const PhysicalCreateTableMutation& create) {
   if (bound_create_ == nullptr || !std::holds_alternative<LogicalCreateTableMutation>(
                                       mutation_plan_->logical_plan().payload())) {
     return std::unexpected(
@@ -27,7 +28,7 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
                                           limits_),
                                       "unable to create bytecode builder");
   if (!created.has_value()) {
-    return std::unexpected(std::move(created.error()));
+    return std::unexpected(created.error());
   }
   builder_.emplace(std::move(*created));
 
@@ -45,22 +46,22 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
           }),
       "unable to set CREATE TABLE execution metadata");
   if (!metadata.has_value()) {
-    return std::unexpected(std::move(metadata.error()));
+    return std::unexpected(metadata.error());
   }
   auto snapshot = ConvertProgramResult(AssumeValue(builder_).RequireDatabaseSnapshot(),
                                        "unable to require a database snapshot");
   if (!snapshot.has_value()) {
-    return std::unexpected(std::move(snapshot.error()));
+    return std::unexpected(snapshot.error());
   }
   if (create.no_op) {
     if (auto halted = Append(HaltInstruction{}); !halted.has_value()) {
-      return std::unexpected(std::move(halted.error()));
+      return std::unexpected(halted.error());
     }
   } else {
     const std::uint16_t target_db = bound_create_->database_index();
     auto schema_cursor = AddSchemaWriteCursorDescriptor(target_db);
     if (!schema_cursor.has_value()) {
-      return std::unexpected(std::move(schema_cursor.error()));
+      return std::unexpected(schema_cursor.error());
     }
     mut_->schema_write_cursor = *schema_cursor;
     mut_->create_table_auto_index_cursors.clear();
@@ -84,7 +85,7 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
       for (const BoundCreateIndexTerm& term : auto_index.terms) {
         auto coll = AddNamedSymbol(term.collation_name);
         if (!coll.has_value()) {
-          return std::unexpected(std::move(coll.error()));
+          return std::unexpected(coll.error());
         }
         index_desc.index_columns.push_back(IndexColumnMetadata{
             .collation = *coll,
@@ -95,7 +96,7 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
       if (!is_without_rowid) {
         auto binary = EnsureBinarySymbol();
         if (!binary.has_value()) {
-          return std::unexpected(std::move(binary.error()));
+          return std::unexpected(binary.error());
         }
         index_desc.index_columns.push_back(IndexColumnMetadata{
             .collation = *binary,
@@ -105,24 +106,25 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
       auto added = ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(index_desc)),
                                         "unable to add CREATE TABLE autoindex write cursor");
       if (!added.has_value()) {
-        return std::unexpected(std::move(added.error()));
+        return std::unexpected(added.error());
       }
       mut_->create_table_auto_index_cursors.push_back(*added);
     }
     if (auto emitted = EmitCreateTable(); !emitted.has_value()) {
-      return std::unexpected(std::move(emitted.error()));
+      return std::unexpected(emitted.error());
     }
   }
 
   auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).Build({}),
                                     "lowered CREATE TABLE bytecode failed verification");
   if (!built.has_value()) {
-    return std::unexpected(std::move(built.error()));
+    return std::unexpected(built.error());
   }
   return std::move(*built);
 }
 
-LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& create) {
+LoweringResult<BytecodeProgram> PlanLowerer::RunCreateIndex(
+    const PhysicalCreateIndexMutation& create) {
   if (bound_create_index_ == nullptr || !std::holds_alternative<LogicalCreateIndexMutation>(
                                             mutation_plan_->logical_plan().payload())) {
     return std::unexpected(
@@ -145,23 +147,23 @@ LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& c
   if (!create.no_op) {
     if (virtual_target != nullptr) {
       if (auto layout = BeginExpressionRegisterLayout(); !layout.has_value()) {
-        return std::unexpected(std::move(layout.error()));
+        return std::unexpected(layout.error());
       }
       if (next_register_ < 8U) {
         next_register_ = 8U;
       }
       auto key_block = AllocateRegisters(key_register_count);
       if (!key_block.has_value()) {
-        return std::unexpected(std::move(key_block.error()));
+        return std::unexpected(key_block.error());
       }
       mut_->create_index_key_first = *key_block;
       auto row_block = AllocateRegisters(virtual_target->columns.size());
       if (!row_block.has_value()) {
-        return std::unexpected(std::move(row_block.error()));
+        return std::unexpected(row_block.error());
       }
       mut_->create_index_row_first = *row_block;
       if (auto finished = FinishRegisterLayout(); !finished.has_value()) {
-        return std::unexpected(std::move(finished.error()));
+        return std::unexpected(finished.error());
       }
       register_count = static_cast<std::uint32_t>(next_register_);
     } else {
@@ -182,7 +184,7 @@ LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& c
                                           limits_),
                                       "unable to create bytecode builder");
   if (!created.has_value()) {
-    return std::unexpected(std::move(created.error()));
+    return std::unexpected(created.error());
   }
   builder_.emplace(std::move(*created));
 
@@ -200,28 +202,28 @@ LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& c
           }),
       "unable to set CREATE INDEX execution metadata");
   if (!metadata.has_value()) {
-    return std::unexpected(std::move(metadata.error()));
+    return std::unexpected(metadata.error());
   }
   auto snapshot = ConvertProgramResult(AssumeValue(builder_).RequireDatabaseSnapshot(),
                                        "unable to require a database snapshot");
   if (!snapshot.has_value()) {
-    return std::unexpected(std::move(snapshot.error()));
+    return std::unexpected(snapshot.error());
   }
   if (create.no_op) {
     if (auto halted = Append(HaltInstruction{}); !halted.has_value()) {
-      return std::unexpected(std::move(halted.error()));
+      return std::unexpected(halted.error());
     }
   } else {
     if (virtual_target != nullptr) {
       if (auto constants = AddBoundConstants(); !constants.has_value()) {
-        return std::unexpected(std::move(constants.error()));
+        return std::unexpected(constants.error());
       }
       if (auto symbols = AddBoundSymbols(); !symbols.has_value()) {
-        return std::unexpected(std::move(symbols.error()));
+        return std::unexpected(symbols.error());
       }
     }
     if (auto descriptors = AddCreateIndexDescriptors(); !descriptors.has_value()) {
-      return std::unexpected(std::move(descriptors.error()));
+      return std::unexpected(descriptors.error());
     }
     if (virtual_target == nullptr) {
       constexpr std::size_t kCreateIndexFixedInstructions = 25;
@@ -237,29 +239,29 @@ LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& c
                                                    key_term_count + kCreateIndexFixedInstructions),
                                                "unable to reserve CREATE INDEX instructions");
       if (!instructions.has_value()) {
-        return std::unexpected(std::move(instructions.error()));
+        return std::unexpected(instructions.error());
       }
       auto labels =
           ConvertProgramResult(AssumeValue(builder_).ReserveLabelCapacity(kCreateIndexBranchLabels),
                                "unable to reserve CREATE INDEX branch labels");
       if (!labels.has_value()) {
-        return std::unexpected(std::move(labels.error()));
+        return std::unexpected(labels.error());
       }
     }
     std::optional<EntryConstantLabels> initialization;
     if (virtual_target != nullptr) {
       auto init = BeginInvocationValueInitialization();
       if (!init.has_value()) {
-        return std::unexpected(std::move(init.error()));
+        return std::unexpected(init.error());
       }
       initialization = *init;
     }
     if (auto emitted = EmitCreateIndex(); !emitted.has_value()) {
-      return std::unexpected(std::move(emitted.error()));
+      return std::unexpected(emitted.error());
     }
     if (virtual_target != nullptr) {
       if (auto caches = EmitInvocationValueInitialization(initialization); !caches.has_value()) {
-        return std::unexpected(std::move(caches.error()));
+        return std::unexpected(caches.error());
       }
     }
   }
@@ -267,12 +269,13 @@ LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& c
   auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).Build({}),
                                     "lowered CREATE INDEX bytecode failed verification");
   if (!built.has_value()) {
-    return std::unexpected(std::move(built.error()));
+    return std::unexpected(built.error());
   }
   return std::move(*built);
 }
 
-LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_plan) {
+LoweringResult<BytecodeProgram> PlanLowerer::RunSchemaDdl(
+    const PhysicalSchemaDdlMutation& ddl_plan) {
   if (bound_schema_ddl_ == nullptr ||
       !std::holds_alternative<LogicalSchemaDdlMutation>(mutation_plan_->logical_plan().payload())) {
     return std::unexpected(InternalFailure("physical schema DDL plan has inconsistent ownership"));
@@ -295,7 +298,7 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
                                           limits_),
                                       "unable to create schema DDL bytecode builder");
   if (!created.has_value()) {
-    return std::unexpected(std::move(created.error()));
+    return std::unexpected(created.error());
   }
   builder_.emplace(std::move(*created));
 
@@ -313,21 +316,21 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
           }),
       "unable to set schema DDL execution metadata");
   if (!metadata.has_value()) {
-    return std::unexpected(std::move(metadata.error()));
+    return std::unexpected(metadata.error());
   }
   auto snapshot = ConvertProgramResult(AssumeValue(builder_).RequireDatabaseSnapshot(),
                                        "unable to require a database snapshot");
   if (!snapshot.has_value()) {
-    return std::unexpected(std::move(snapshot.error()));
+    return std::unexpected(snapshot.error());
   }
   if (ddl_plan.no_op) {
     if (auto halted = Append(HaltInstruction{}); !halted.has_value()) {
-      return std::unexpected(std::move(halted.error()));
+      return std::unexpected(halted.error());
     }
     auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).Build({}),
                                       "lowered schema DDL bytecode failed verification");
     if (!built.has_value()) {
-      return std::unexpected(std::move(built.error()));
+      return std::unexpected(built.error());
     }
     return std::move(*built);
   }
@@ -335,39 +338,39 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
   if (ddl.kind == BoundSchemaDdlKind::CreateView || ddl.kind == BoundSchemaDdlKind::CreateTrigger) {
     auto schema_cursor = AddSchemaWriteCursorDescriptor();
     if (!schema_cursor.has_value()) {
-      return std::unexpected(std::move(schema_cursor.error()));
+      return std::unexpected(schema_cursor.error());
     }
     mut_->schema_write_cursor = *schema_cursor;
     if (auto initialized = Append(EnsureDatabaseInitializedInstruction{});
         !initialized.has_value()) {
-      return std::unexpected(std::move(initialized.error()));
+      return std::unexpected(initialized.error());
     }
     auto zero_const = AddConstant(SqlValue::Integer(0));
     if (!zero_const.has_value()) {
-      return std::unexpected(std::move(zero_const.error()));
+      return std::unexpected(zero_const.error());
     }
     if (auto loaded =
             Append(LoadConstantInstruction{.constant = *zero_const, .output = RegisterId{3}});
         !loaded.has_value()) {
-      return std::unexpected(std::move(loaded.error()));
+      return std::unexpected(loaded.error());
     }
     if (auto emitted =
             EmitSchemaRecord(ddl.object_type, ddl.object_name, ddl.target_name, ddl.canonical_sql);
         !emitted.has_value()) {
-      return std::unexpected(std::move(emitted.error()));
+      return std::unexpected(emitted.error());
     }
     if (auto incremented = Append(IncrementSchemaCookieInstruction{.output = RegisterId{7}});
         !incremented.has_value()) {
-      return std::unexpected(std::move(incremented.error()));
+      return std::unexpected(incremented.error());
     }
     if (auto halted = Append(HaltInstruction{}); !halted.has_value()) {
-      return std::unexpected(std::move(halted.error()));
+      return std::unexpected(halted.error());
     }
   } else {
     auto nocase_sym = ConvertProgramResult(AssumeValue(builder_).AddSymbol("NOCASE"),
                                            "unable to add NOCASE symbol for DROP DDL");
     if (!nocase_sym.has_value()) {
-      return std::unexpected(std::move(nocase_sym.error()));
+      return std::unexpected(nocase_sym.error());
     }
     auto cursor_id = ConvertProgramResult(
         AssumeValue(builder_).AddCursor(ReadCursorDescriptor{
@@ -387,7 +390,7 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
         }),
         "unable to add sqlite_schema cursor for DROP DDL");
     if (!cursor_id.has_value()) {
-      return std::unexpected(std::move(cursor_id.error()));
+      return std::unexpected(cursor_id.error());
     }
     auto obj_type_const = AddConstant(SqlValue::Text(ddl.object_type));
     auto obj_name_const = AddConstant(SqlValue::Text(ddl.object_name));
@@ -400,17 +403,17 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
     if (auto r =
             Append(LoadConstantInstruction{.constant = *obj_type_const, .output = RegisterId{3}});
         !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r =
             Append(LoadConstantInstruction{.constant = *obj_name_const, .output = RegisterId{4}});
         !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r =
             Append(LoadConstantInstruction{.constant = *trig_type_const, .output = RegisterId{5}});
         !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     auto candidate = CreateLabel();
     auto do_delete = CreateLabel();
@@ -421,28 +424,28 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
       return std::unexpected(InternalFailure("unable to allocate DROP DDL labels"));
     }
     if (auto r = Append(OpenMutationCursorInstruction{.cursor = *cursor_id}); !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r = ConvertProgramResult(AssumeValue(builder_).EmitRewind(*cursor_id, *exhausted),
                                       "unable to emit DROP DDL rewind");
         !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r = BindLabel(*candidate); !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     // Read type -> reg 0, name -> reg 1, tbl_name -> reg 2.
     for (std::uint32_t f = 0; f < 3U; ++f) {
       if (auto r = Append(ReadFieldInstruction{
               .cursor = *cursor_id, .field = CursorFieldId{f}, .output = RegisterId{f}});
           !r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
     }
     // Match 1: type == object_type AND name == object_name (NOCASE).
     auto check_second = ddl.kind == BoundSchemaDdlKind::DropView ? CreateLabel() : advance;
     if (!check_second.has_value()) {
-      return std::unexpected(std::move(check_second.error()));
+      return std::unexpected(check_second.error());
     }
     if (auto r = Append(CompareInstruction{
             .comparison = SqlComparison::Equal,
@@ -453,14 +456,14 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
             .output = RegisterId{6},
         });
         !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r =
             ConvertProgramResult(AssumeValue(builder_).EmitJumpIf(
                                      RegisterId{6}, JumpCondition::IfFalseOrNull, *check_second),
                                  "unable to emit DROP type jump");
         !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r = Append(CompareInstruction{
             .comparison = SqlComparison::Equal,
@@ -471,18 +474,18 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
             .output = RegisterId{6},
         });
         !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r = ConvertProgramResult(
             AssumeValue(builder_).EmitJumpIf(RegisterId{6}, JumpCondition::IfTrue, *do_delete),
             "unable to emit DROP name jump");
         !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (ddl.kind == BoundSchemaDdlKind::DropView) {
       // Match 2: type == 'trigger' AND tbl_name == view_name (auto-drop view triggers).
       if (auto r = BindLabel(*check_second); !r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
       if (auto r = Append(CompareInstruction{
               .comparison = SqlComparison::Equal,
@@ -493,13 +496,13 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
               .output = RegisterId{6},
           });
           !r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
       if (auto r = ConvertProgramResult(AssumeValue(builder_).EmitJumpIf(
                                             RegisterId{6}, JumpCondition::IfFalseOrNull, *advance),
                                         "unable to emit DROP VIEW trigger type jump");
           !r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
       if (auto r = Append(CompareInstruction{
               .comparison = SqlComparison::Equal,
@@ -510,62 +513,62 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
               .output = RegisterId{6},
           });
           !r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
       if (auto r = ConvertProgramResult(AssumeValue(builder_).EmitJumpIf(
                                             RegisterId{6}, JumpCondition::IfFalseOrNull, *advance),
                                         "unable to emit DROP VIEW trigger target jump");
           !r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
     } else {
       if (auto r = EmitJump(*advance); !r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
     }
     if (auto r = BindLabel(*do_delete); !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r = ConvertProgramResult(
             AssumeValue(builder_).EmitDeleteCurrentTable(*cursor_id, *exhausted),
             "unable to emit DROP schema row delete");
         !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r = EmitJump(*candidate); !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r = BindLabel(*advance); !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r = ConvertProgramResult(AssumeValue(builder_).EmitNext(*cursor_id, *candidate),
                                       "unable to emit DROP schema advance");
         !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r = BindLabel(*exhausted); !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r = Append(CloseCursorInstruction{.cursor = *cursor_id}); !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r = Append(IncrementSchemaCookieInstruction{.output = RegisterId{7}});
         !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
     if (auto r = Append(HaltInstruction{}); !r.has_value()) {
-      return std::unexpected(std::move(r.error()));
+      return std::unexpected(r.error());
     }
   }
   auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).Build({}),
                                     "lowered schema DDL bytecode failed verification");
   if (!built.has_value()) {
-    return std::unexpected(std::move(built.error()));
+    return std::unexpected(built.error());
   }
   return std::move(*built);
 }
 
-LowerPlanResult PlanLowerer::RunAnalyze(const PhysicalAnalyzeMutation& analyze) {
+LoweringResult<BytecodeProgram> PlanLowerer::RunAnalyze(const PhysicalAnalyzeMutation& analyze) {
   if (bound_analyze_ == nullptr ||
       !std::holds_alternative<LogicalAnalyzeMutation>(mutation_plan_->logical_plan().payload())) {
     return std::unexpected(InternalFailure("physical ANALYZE plan has inconsistent ownership"));
@@ -587,7 +590,7 @@ LowerPlanResult PlanLowerer::RunAnalyze(const PhysicalAnalyzeMutation& analyze) 
                                           limits_),
                                       "unable to create bytecode builder");
   if (!created.has_value()) {
-    return std::unexpected(std::move(created.error()));
+    return std::unexpected(created.error());
   }
   builder_.emplace(std::move(*created));
 
@@ -604,24 +607,24 @@ LowerPlanResult PlanLowerer::RunAnalyze(const PhysicalAnalyzeMutation& analyze) 
           }),
       "unable to set ANALYZE execution metadata");
   if (!metadata.has_value()) {
-    return std::unexpected(std::move(metadata.error()));
+    return std::unexpected(metadata.error());
   }
   auto snapshot = ConvertProgramResult(AssumeValue(builder_).RequireDatabaseSnapshot(),
                                        "unable to require a database snapshot");
   if (!snapshot.has_value()) {
-    return std::unexpected(std::move(snapshot.error()));
+    return std::unexpected(snapshot.error());
   }
   if (auto descriptors = AddAnalyzeDescriptors(analyze); !descriptors.has_value()) {
-    return std::unexpected(std::move(descriptors.error()));
+    return std::unexpected(descriptors.error());
   }
   if (auto emitted = EmitAnalyze(analyze); !emitted.has_value()) {
-    return std::unexpected(std::move(emitted.error()));
+    return std::unexpected(emitted.error());
   }
 
   auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).Build({}),
                                     "lowered ANALYZE bytecode failed verification");
   if (!built.has_value()) {
-    return std::unexpected(std::move(built.error()));
+    return std::unexpected(built.error());
   }
   return std::move(*built);
 }
@@ -636,24 +639,24 @@ LoweringResult<void> PlanLowerer::EmitSchemaRecord(std::string_view type_name,
   }
   auto type = AddConstant(SqlValue::Text(Utf8View{type_name}));
   if (!type.has_value()) {
-    return std::unexpected(std::move(type.error()));
+    return std::unexpected(type.error());
   }
   auto name = AddConstant(SqlValue::Text(Utf8View{object_name}));
   if (!name.has_value()) {
-    return std::unexpected(std::move(name.error()));
+    return std::unexpected(name.error());
   }
   auto table = AddConstant(SqlValue::Text(Utf8View{table_name}));
   if (!table.has_value()) {
-    return std::unexpected(std::move(table.error()));
+    return std::unexpected(table.error());
   }
   auto sql = canonical_sql.has_value() ? AddConstant(SqlValue::Text(Utf8View{*canonical_sql}))
                                        : AddConstant(SqlValue{});
   if (!sql.has_value()) {
-    return std::unexpected(std::move(sql.error()));
+    return std::unexpected(sql.error());
   }
   auto null_rowid = AddConstant(SqlValue{});
   if (!null_rowid.has_value()) {
-    return std::unexpected(std::move(null_rowid.error()));
+    return std::unexpected(null_rowid.error());
   }
   const std::array loads{
       LoadConstantInstruction{.constant = AssumeValue(type), .output = RegisterId{0}},
@@ -868,15 +871,15 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
   auto exhausted = CreateLabel();
   auto loop = CreateLabel();
   if (!exhausted.has_value()) {
-    return std::unexpected(std::move(exhausted.error()));
+    return std::unexpected(exhausted.error());
   }
   if (!loop.has_value()) {
-    return std::unexpected(std::move(loop.error()));
+    return std::unexpected(loop.error());
   }
   auto rewound = ConvertProgramResult(AssumeValue(builder_).EmitRewind(table_cursor, *exhausted),
                                       "unable to emit CREATE INDEX table rewind");
   if (!rewound.has_value()) {
-    return std::unexpected(std::move(rewound.error()));
+    return std::unexpected(rewound.error());
   }
   if (auto bound = BindLabel(*loop); !bound.has_value()) {
     return bound;
@@ -921,7 +924,7 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
         partial_pred.has_value()) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       skip_row = *label;
       if (auto guard =
@@ -1022,7 +1025,7 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
   auto next = ConvertProgramResult(AssumeValue(builder_).EmitNext(table_cursor, *loop),
                                    "unable to emit CREATE INDEX table advance");
   if (!next.has_value()) {
-    return std::unexpected(std::move(next.error()));
+    return std::unexpected(next.error());
   }
   if (auto bound = BindLabel(*exhausted); !bound.has_value()) {
     return bound;
@@ -1030,15 +1033,15 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
   auto complete = CreateLabel();
   auto drain = CreateLabel();
   if (!complete.has_value()) {
-    return std::unexpected(std::move(complete.error()));
+    return std::unexpected(complete.error());
   }
   if (!drain.has_value()) {
-    return std::unexpected(std::move(drain.error()));
+    return std::unexpected(drain.error());
   }
   auto sorted = ConvertProgramResult(AssumeValue(builder_).EmitRewindSorter(sorter, *complete),
                                      "unable to emit CREATE INDEX sorter rewind");
   if (!sorted.has_value()) {
-    return std::unexpected(std::move(sorted.error()));
+    return std::unexpected(sorted.error());
   }
   if (auto bound = BindLabel(*drain); !bound.has_value()) {
     return bound;
@@ -1050,7 +1053,7 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
   auto advanced = ConvertProgramResult(AssumeValue(builder_).EmitNextSorter(sorter, *drain),
                                        "unable to emit CREATE INDEX sorter advance");
   if (!advanced.has_value()) {
-    return std::unexpected(std::move(advanced.error()));
+    return std::unexpected(advanced.error());
   }
   if (auto bound = BindLabel(*complete); !bound.has_value()) {
     return bound;
@@ -1080,21 +1083,21 @@ LoweringResult<void> PlanLowerer::EmitStat1Record(std::string_view table_name,
   }
   auto table = AddConstant(SqlValue::Text(Utf8View{table_name}));
   if (!table.has_value()) {
-    return std::unexpected(std::move(table.error()));
+    return std::unexpected(table.error());
   }
   LoweringResult<ConstantId> index = index_name.has_value()
                                          ? AddConstant(SqlValue::Text(Utf8View{*index_name}))
                                          : EnsureNullConstant();
   if (!index.has_value()) {
-    return std::unexpected(std::move(index.error()));
+    return std::unexpected(index.error());
   }
   auto null_rowid = EnsureNullConstant();
   if (!null_rowid.has_value()) {
-    return std::unexpected(std::move(null_rowid.error()));
+    return std::unexpected(null_rowid.error());
   }
   auto skip = CreateLabel();
   if (!skip.has_value()) {
-    return std::unexpected(std::move(skip.error()));
+    return std::unexpected(skip.error());
   }
   if (auto jumped = EmitJumpIf(RegisterId{2}, JumpCondition::IfNull, *skip); !jumped.has_value()) {
     return jumped;
@@ -1173,7 +1176,7 @@ LoweringResult<void> PlanLowerer::EmitAnalyze(const PhysicalAnalyzeMutation& ana
   if (bound_analyze_->scope() != BoundAnalyzeScope::Database) {
     auto name = AddConstant(SqlValue::Text(Utf8View{bound_analyze_->scope_name()}));
     if (!name.has_value()) {
-      return std::unexpected(std::move(name.error()));
+      return std::unexpected(name.error());
     }
     if (auto loaded = Append(LoadConstantInstruction{
             .constant = *name,

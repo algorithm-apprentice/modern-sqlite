@@ -205,7 +205,7 @@ StatementResult Parser::ParseCreateTrigger(Token create_keyword, bool temporary)
   };
 }
 
-std::expected<bool, ParseError> Parser::ParseIfExists() {
+std::expected<bool, ParseFailure> Parser::ParseIfExists() {
   if (!ConsumeIf(TokenKind::If)) {
     return false;
   }
@@ -276,7 +276,7 @@ StatementResult Parser::ParsePragma() {
   if (!name.has_value()) {
     return std::unexpected(name.error());
   }
-  const auto parse_pragma_value = [this]() -> std::expected<SourceSpan, ParseError> {
+  const auto parse_pragma_value = [this]() -> std::expected<SourceSpan, ParseFailure> {
     const Token first = Peek();
     if (first.kind == TokenKind::Plus || first.kind == TokenKind::Minus) {
       static_cast<void>(Consume());

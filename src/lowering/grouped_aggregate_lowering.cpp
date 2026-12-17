@@ -14,7 +14,7 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
  public:
   GroupedAggregateEmitter(const GroupedAggregateInput& input,
                           GroupedAggregateServices& services) noexcept
-      : ProgramBuilderEmitter(input.builder), input_(input), services_(services) {
+      : ProgramBuilderEmitter(input.builder, input.error_slot), input_(input), services_(services) {
     assert(!input_.program.group_by.empty());
     assert(!input_.stops_after_output || input_.may_stop_early);
     assert(input_.representative_registers.size() == input_.program.representative_leaves.size());
@@ -182,7 +182,7 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
 
     auto keep = CreateLabel();
     if (!keep.has_value()) {
-      return std::unexpected(std::move(keep.error()));
+      return std::unexpected(keep.error());
     }
     if (auto compared = Append(CompareInstruction{
             .comparison = SqlComparison::Equal,
@@ -241,7 +241,7 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
     if (!has_rep_controller) {
       auto step = CreateLabel();
       if (!step.has_value()) {
-        return std::unexpected(std::move(step.error()));
+        return std::unexpected(step.error());
       }
       if (auto jumped = EmitJumpIf(input_.has_group_register, JumpCondition::IfTrue, *step);
           !jumped.has_value()) {
@@ -270,10 +270,10 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
     auto first = CreateLabel();
     auto done = CreateLabel();
     if (!first.has_value()) {
-      return std::unexpected(std::move(first.error()));
+      return std::unexpected(first.error());
     }
     if (!done.has_value()) {
-      return std::unexpected(std::move(done.error()));
+      return std::unexpected(done.error());
     }
     if (auto jumped = EmitJumpIf(input_.has_group_register, JumpCondition::IfFalse, *first);
         !jumped.has_value()) {
@@ -311,21 +311,21 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
     auto done = CreateLabel();
     std::optional<Label> stopped;
     if (!first.has_value()) {
-      return std::unexpected(std::move(first.error()));
+      return std::unexpected(first.error());
     }
     if (!changed.has_value()) {
-      return std::unexpected(std::move(changed.error()));
+      return std::unexpected(changed.error());
     }
     if (!continue_group.has_value()) {
-      return std::unexpected(std::move(continue_group.error()));
+      return std::unexpected(continue_group.error());
     }
     if (!done.has_value()) {
-      return std::unexpected(std::move(done.error()));
+      return std::unexpected(done.error());
     }
     if (input_.may_stop_early) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       stopped = *label;
     }
@@ -427,16 +427,16 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
     auto empty = CreateLabel();
     auto row = CreateLabel();
     if (!empty.has_value()) {
-      return std::unexpected(std::move(empty.error()));
+      return std::unexpected(empty.error());
     }
     if (!row.has_value()) {
-      return std::unexpected(std::move(row.error()));
+      return std::unexpected(row.error());
     }
     std::optional<Label> next;
     if (OutputMayContinue()) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       next = *label;
     }
@@ -444,14 +444,14 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
     if (input_.may_stop_early) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       stopped = *label;
     }
     auto rewound = ConvertProgramResult(input_.builder.EmitRewindHashGroup(hash.hash_group, *empty),
                                         "unable to emit hash-group rewind");
     if (!rewound.has_value()) {
-      return std::unexpected(std::move(rewound.error()));
+      return std::unexpected(rewound.error());
     }
     if (auto bound = BindLabel(*row); !bound.has_value()) {
       return bound;
@@ -505,7 +505,7 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
       auto advanced = ConvertProgramResult(input_.builder.EmitNextHashGroup(hash.hash_group, *row),
                                            "unable to emit hash-group advance");
       if (!advanced.has_value()) {
-        return std::unexpected(std::move(advanced.error()));
+        return std::unexpected(advanced.error());
       }
       if (auto bound = BindLabel(*empty); !bound.has_value()) {
         return bound;
@@ -531,10 +531,7 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
     }
     // OutputMayContinue() is false (stops_after_output && !having); stopped is always allocated.
     if (!stopped.has_value()) {
-      return std::unexpected(PlanLoweringError{
-          .code = PlanLoweringErrorCode::InternalInvariant,
-          .detail = "hash-group early-stop label is unavailable",
-      });
+      return std::unexpected(InternalFailure("hash-group early-stop label is unavailable"));
     }
     const Label stop_label = *stopped;
     if (auto emitted = services_.EmitCompletedGroupedAggregate(GroupedCompletionTargets{
@@ -618,19 +615,19 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
     auto close_active = CreateLabel();
     auto finish = CreateLabel();
     if (!no_group.has_value()) {
-      return std::unexpected(std::move(no_group.error()));
+      return std::unexpected(no_group.error());
     }
     if (!close_active.has_value()) {
-      return std::unexpected(std::move(close_active.error()));
+      return std::unexpected(close_active.error());
     }
     if (!finish.has_value()) {
-      return std::unexpected(std::move(finish.error()));
+      return std::unexpected(finish.error());
     }
     std::optional<Label> stopped;
     if (input_.may_stop_early) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       stopped = *label;
     }
@@ -699,15 +696,15 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
     auto empty = CreateLabel();
     auto row = CreateLabel();
     if (!empty.has_value()) {
-      return std::unexpected(std::move(empty.error()));
+      return std::unexpected(empty.error());
     }
     if (!row.has_value()) {
-      return std::unexpected(std::move(row.error()));
+      return std::unexpected(row.error());
     }
     auto rewound = ConvertProgramResult(input_.builder.EmitRewindSorter(sorted.sorter, *empty),
                                         "unable to emit grouped sorter rewind");
     if (!rewound.has_value()) {
-      return std::unexpected(std::move(rewound.error()));
+      return std::unexpected(rewound.error());
     }
     if (auto bound = BindLabel(*row); !bound.has_value()) {
       return bound;
@@ -722,7 +719,7 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
     auto advanced = ConvertProgramResult(input_.builder.EmitNextSorter(sorted.sorter, *row),
                                          "unable to emit grouped sorter advance");
     if (!advanced.has_value()) {
-      return std::unexpected(std::move(advanced.error()));
+      return std::unexpected(advanced.error());
     }
     if (auto finished = FinishActiveGroup(sorted.sorter); !finished.has_value()) {
       return finished;

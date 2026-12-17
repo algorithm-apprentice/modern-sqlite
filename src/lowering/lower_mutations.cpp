@@ -2,7 +2,7 @@
 
 namespace modern_sqlite::lowering_detail {
 
-LowerPlanResult PlanLowerer::RunMutation() {
+LoweringResult<BytecodeProgram> PlanLowerer::RunMutation() {
   const auto* insert = std::get_if<PhysicalInsertMutation>(&mutation_plan_->payload());
   if (insert != nullptr) {
     return RunInsert(*insert);
@@ -34,7 +34,7 @@ LowerPlanResult PlanLowerer::RunMutation() {
   return std::unexpected(UnsupportedFailure("physical mutation plan is not implemented"));
 }
 
-LowerPlanResult PlanLowerer::RunInsert(const PhysicalInsertMutation& insert) {
+LoweringResult<BytecodeProgram> PlanLowerer::RunInsert(const PhysicalInsertMutation& insert) {
   if (bound_insert_ == nullptr ||
       !std::holds_alternative<LogicalInsertMutation>(mutation_plan_->logical_plan().payload())) {
     return std::unexpected(InternalFailure("physical INSERT plan has inconsistent ownership"));
@@ -43,15 +43,15 @@ LowerPlanResult PlanLowerer::RunInsert(const PhysicalInsertMutation& insert) {
     return std::unexpected(InternalFailure("bound INSERT does not retain a catalog"));
   }
   if (auto layout = BuildInsertRegisterLayout(); !layout.has_value()) {
-    return std::unexpected(std::move(layout.error()));
+    return std::unexpected(layout.error());
   }
   if (auto queries = PrepareMutationQueries(); !queries.has_value()) {
-    return std::unexpected(std::move(queries.error()));
+    return std::unexpected(queries.error());
   }
 
   const CatalogVersion version = bound_insert_->required_catalog_version();
   if (auto created = CreateStatementBuilder(version); !created.has_value()) {
-    return std::unexpected(std::move(created.error()));
+    return std::unexpected(created.error());
   }
 
   const ProgramRollbackMode rollback_mode = insert.atomicity == MutationAtomicity::StatementScope
@@ -78,63 +78,63 @@ LowerPlanResult PlanLowerer::RunInsert(const PhysicalInsertMutation& insert) {
           }),
       "unable to set INSERT execution metadata");
   if (!metadata.has_value()) {
-    return std::unexpected(std::move(metadata.error()));
+    return std::unexpected(metadata.error());
   }
   if (auto constants = AddBoundConstants(); !constants.has_value()) {
-    return std::unexpected(std::move(constants.error()));
+    return std::unexpected(constants.error());
   }
   if (auto symbols = AddBoundSymbols(); !symbols.has_value()) {
-    return std::unexpected(std::move(symbols.error()));
+    return std::unexpected(symbols.error());
   }
   if (auto cursor = AddMutationWriteCursorDescriptor(bound_insert_->target(),
                                                      &mut_->insert_default_constants);
       !cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
+    return std::unexpected(cursor.error());
   }
   if (auto indexes = AddMutationIndexWriteCursorDescriptors(bound_insert_->target());
       !indexes.has_value()) {
-    return std::unexpected(std::move(indexes.error()));
+    return std::unexpected(indexes.error());
   }
   if (has_do_update) {
     if (auto upsert_rc = AddUpsertReadCursorDescriptor(target, *bound_insert_->catalog());
         !upsert_rc.has_value()) {
-      return std::unexpected(std::move(upsert_rc.error()));
+      return std::unexpected(upsert_rc.error());
     }
   }
   if (has_replace) {
     if (auto cd = AddConflictDeleteDescriptor(target); !cd.has_value()) {
-      return std::unexpected(std::move(cd.error()));
+      return std::unexpected(cd.error());
     }
   }
   if (auto autoinc = AddAutoIncrementDescriptor(target); !autoinc.has_value()) {
-    return std::unexpected(std::move(autoinc.error()));
+    return std::unexpected(autoinc.error());
   }
   if (auto insert_src = AddInsertSourceDescriptors(); !insert_src.has_value()) {
-    return std::unexpected(std::move(insert_src.error()));
+    return std::unexpected(insert_src.error());
   }
   auto initialization = BeginInvocationValueInitialization();
   if (!initialization.has_value()) {
-    return std::unexpected(std::move(initialization.error()));
+    return std::unexpected(initialization.error());
   }
   if (auto emitted = EmitInsert(); !emitted.has_value()) {
-    return std::unexpected(std::move(emitted.error()));
+    return std::unexpected(emitted.error());
   }
   if (auto bodies = EmitSubqueryBodies(); !bodies.has_value()) {
-    return std::unexpected(std::move(bodies.error()));
+    return std::unexpected(bodies.error());
   }
   if (auto caches = EmitInvocationValueInitialization(*initialization); !caches.has_value()) {
-    return std::unexpected(std::move(caches.error()));
+    return std::unexpected(caches.error());
   }
 
   auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).Build({}),
                                     "lowered INSERT bytecode failed verification");
   if (!built.has_value()) {
-    return std::unexpected(std::move(built.error()));
+    return std::unexpected(built.error());
   }
   return std::move(*built);
 }
 
-LowerPlanResult PlanLowerer::RunDelete(const PhysicalDeleteMutation& delete_plan) {
+LoweringResult<BytecodeProgram> PlanLowerer::RunDelete(const PhysicalDeleteMutation& delete_plan) {
   if (bound_delete_ == nullptr ||
       !std::holds_alternative<LogicalDeleteMutation>(mutation_plan_->logical_plan().payload())) {
     return std::unexpected(InternalFailure("physical DELETE plan has inconsistent ownership"));
@@ -143,15 +143,15 @@ LowerPlanResult PlanLowerer::RunDelete(const PhysicalDeleteMutation& delete_plan
     return std::unexpected(InternalFailure("bound DELETE does not retain a catalog"));
   }
   if (auto layout = BuildDeleteRegisterLayout(delete_plan); !layout.has_value()) {
-    return std::unexpected(std::move(layout.error()));
+    return std::unexpected(layout.error());
   }
   if (auto queries = PrepareMutationQueries(); !queries.has_value()) {
-    return std::unexpected(std::move(queries.error()));
+    return std::unexpected(queries.error());
   }
 
   const CatalogVersion version = bound_delete_->required_catalog_version();
   if (auto created = CreateStatementBuilder(version); !created.has_value()) {
-    return std::unexpected(std::move(created.error()));
+    return std::unexpected(created.error());
   }
 
   const ProgramRollbackMode rollback_mode =
@@ -168,55 +168,55 @@ LowerPlanResult PlanLowerer::RunDelete(const PhysicalDeleteMutation& delete_plan
           }),
       "unable to set DELETE execution metadata");
   if (!metadata.has_value()) {
-    return std::unexpected(std::move(metadata.error()));
+    return std::unexpected(metadata.error());
   }
   if (auto constants = AddBoundConstants(); !constants.has_value()) {
-    return std::unexpected(std::move(constants.error()));
+    return std::unexpected(constants.error());
   }
   if (auto symbols = AddBoundSymbols(); !symbols.has_value()) {
-    return std::unexpected(std::move(symbols.error()));
+    return std::unexpected(symbols.error());
   }
   if (delete_plan.access.kind != MutationAccessKind::Empty) {
     if (auto read_cursor =
             AddMutationReadCursorDescriptor(bound_delete_->target(), *bound_delete_->catalog());
         !read_cursor.has_value()) {
-      return std::unexpected(std::move(read_cursor.error()));
+      return std::unexpected(read_cursor.error());
     }
     if (delete_plan.access.kind == MutationAccessKind::RowIdLookup ||
         delete_plan.collect_original_rowids) {
       if (auto write_cursor = AddMutationWriteCursorDescriptor(bound_delete_->target(), nullptr);
           !write_cursor.has_value()) {
-        return std::unexpected(std::move(write_cursor.error()));
+        return std::unexpected(write_cursor.error());
       }
     }
     if (auto indexes = AddMutationIndexWriteCursorDescriptors(bound_delete_->target());
         !indexes.has_value()) {
-      return std::unexpected(std::move(indexes.error()));
+      return std::unexpected(indexes.error());
     }
   }
   auto initialization = BeginInvocationValueInitialization();
   if (!initialization.has_value()) {
-    return std::unexpected(std::move(initialization.error()));
+    return std::unexpected(initialization.error());
   }
   if (auto emitted = EmitDelete(delete_plan); !emitted.has_value()) {
-    return std::unexpected(std::move(emitted.error()));
+    return std::unexpected(emitted.error());
   }
   if (auto bodies = EmitSubqueryBodies(); !bodies.has_value()) {
-    return std::unexpected(std::move(bodies.error()));
+    return std::unexpected(bodies.error());
   }
   if (auto caches = EmitInvocationValueInitialization(*initialization); !caches.has_value()) {
-    return std::unexpected(std::move(caches.error()));
+    return std::unexpected(caches.error());
   }
 
   auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).Build({}),
                                     "lowered DELETE bytecode failed verification");
   if (!built.has_value()) {
-    return std::unexpected(std::move(built.error()));
+    return std::unexpected(built.error());
   }
   return std::move(*built);
 }
 
-LowerPlanResult PlanLowerer::RunUpdate(const PhysicalUpdateMutation& update) {
+LoweringResult<BytecodeProgram> PlanLowerer::RunUpdate(const PhysicalUpdateMutation& update) {
   if (bound_update_ == nullptr ||
       !std::holds_alternative<LogicalUpdateMutation>(mutation_plan_->logical_plan().payload())) {
     return std::unexpected(InternalFailure("physical UPDATE plan has inconsistent ownership"));
@@ -225,15 +225,15 @@ LowerPlanResult PlanLowerer::RunUpdate(const PhysicalUpdateMutation& update) {
     return std::unexpected(InternalFailure("bound UPDATE does not retain a catalog"));
   }
   if (auto layout = BuildUpdateRegisterLayout(update); !layout.has_value()) {
-    return std::unexpected(std::move(layout.error()));
+    return std::unexpected(layout.error());
   }
   if (auto queries = PrepareMutationQueries(); !queries.has_value()) {
-    return std::unexpected(std::move(queries.error()));
+    return std::unexpected(queries.error());
   }
 
   const CatalogVersion version = bound_update_->required_catalog_version();
   if (auto created = CreateStatementBuilder(version); !created.has_value()) {
-    return std::unexpected(std::move(created.error()));
+    return std::unexpected(created.error());
   }
 
   const ProgramRollbackMode rollback_mode = update.atomicity == MutationAtomicity::StatementScope
@@ -241,7 +241,7 @@ LowerPlanResult PlanLowerer::RunUpdate(const PhysicalUpdateMutation& update) {
                                                 : ProgramRollbackMode::TransactionScope;
   auto update_replace = HasUpdateReplaceConflict(bound_update_->target(), *bound_update_);
   if (!update_replace.has_value()) {
-    return std::unexpected(std::move(update_replace.error()));
+    return std::unexpected(update_replace.error());
   }
   const bool has_replace = update.access.kind != MutationAccessKind::Empty && *update_replace;
   auto metadata = ConvertProgramResult(
@@ -259,53 +259,53 @@ LowerPlanResult PlanLowerer::RunUpdate(const PhysicalUpdateMutation& update) {
           }),
       "unable to set UPDATE execution metadata");
   if (!metadata.has_value()) {
-    return std::unexpected(std::move(metadata.error()));
+    return std::unexpected(metadata.error());
   }
   if (auto constants = AddBoundConstants(); !constants.has_value()) {
-    return std::unexpected(std::move(constants.error()));
+    return std::unexpected(constants.error());
   }
   if (auto symbols = AddBoundSymbols(); !symbols.has_value()) {
-    return std::unexpected(std::move(symbols.error()));
+    return std::unexpected(symbols.error());
   }
   if (update.access.kind != MutationAccessKind::Empty) {
     if (auto read_cursor =
             AddMutationReadCursorDescriptor(bound_update_->target(), *bound_update_->catalog());
         !read_cursor.has_value()) {
-      return std::unexpected(std::move(read_cursor.error()));
+      return std::unexpected(read_cursor.error());
     }
     if (auto write_cursor = AddMutationWriteCursorDescriptor(bound_update_->target(), nullptr);
         !write_cursor.has_value()) {
-      return std::unexpected(std::move(write_cursor.error()));
+      return std::unexpected(write_cursor.error());
     }
     if (auto indexes = AddMutationIndexWriteCursorDescriptors(bound_update_->target(),
                                                               bound_update_, has_replace);
         !indexes.has_value()) {
-      return std::unexpected(std::move(indexes.error()));
+      return std::unexpected(indexes.error());
     }
     if (has_replace) {
       if (auto cd = AddConflictDeleteDescriptor(bound_update_->target()); !cd.has_value()) {
-        return std::unexpected(std::move(cd.error()));
+        return std::unexpected(cd.error());
       }
     }
   }
   auto initialization = BeginInvocationValueInitialization();
   if (!initialization.has_value()) {
-    return std::unexpected(std::move(initialization.error()));
+    return std::unexpected(initialization.error());
   }
   if (auto emitted = EmitUpdate(update); !emitted.has_value()) {
-    return std::unexpected(std::move(emitted.error()));
+    return std::unexpected(emitted.error());
   }
   if (auto bodies = EmitSubqueryBodies(); !bodies.has_value()) {
-    return std::unexpected(std::move(bodies.error()));
+    return std::unexpected(bodies.error());
   }
   if (auto caches = EmitInvocationValueInitialization(*initialization); !caches.has_value()) {
-    return std::unexpected(std::move(caches.error()));
+    return std::unexpected(caches.error());
   }
 
   auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).Build({}),
                                     "lowered UPDATE bytecode failed verification");
   if (!built.has_value()) {
-    return std::unexpected(std::move(built.error()));
+    return std::unexpected(built.error());
   }
   return std::move(*built);
 }
@@ -560,7 +560,7 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
     if (column.generated_kind != GeneratedColumnKind::None) {
       auto null_const = EnsureNullConstant();
       if (!null_const.has_value()) {
-        return std::unexpected(std::move(null_const.error()));
+        return std::unexpected(null_const.error());
       }
       if (auto loaded =
               Append(LoadConstantInstruction{.constant = *null_const, .output = destination});
@@ -767,7 +767,7 @@ LoweringResult<void> PlanLowerer::EmitMutationExact(const PhysicalMutationAccess
   if (!access.guards.empty()) {
     auto completion = CreateLabel();
     if (!completion.has_value()) {
-      return std::unexpected(std::move(completion.error()));
+      return std::unexpected(completion.error());
     }
     guard_completion = *completion;
     if (auto guards = EmitMutationPredicates(access.guards, *guard_completion);
@@ -786,23 +786,23 @@ LoweringResult<void> PlanLowerer::EmitMutationExact(const PhysicalMutationAccess
   }
   auto key = EmitExpressionAtHome(*access.key);
   if (!key.has_value()) {
-    return std::unexpected(std::move(key.error()));
+    return std::unexpected(key.error());
   }
 
   auto missing = CreateLabel();
   auto rejected = CreateLabel();
   if (!missing.has_value()) {
-    return std::unexpected(std::move(missing.error()));
+    return std::unexpected(missing.error());
   }
   if (!rejected.has_value()) {
-    return std::unexpected(std::move(rejected.error()));
+    return std::unexpected(rejected.error());
   }
   auto sought = ConvertProgramResult(
       AssumeValue(builder_).EmitSeekRowId(AssumeValue(read_registers_->cursor), *key, *missing,
                                           RowIdSeekMode::Equal),
       "unable to emit exact mutation rowid seek");
   if (!sought.has_value()) {
-    return std::unexpected(std::move(sought.error()));
+    return std::unexpected(sought.error());
   }
   if (auto snapshot = SnapshotMutationRow(); !snapshot.has_value()) {
     return snapshot;
@@ -861,7 +861,7 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
   if (!access.guards.empty()) {
     auto completion = CreateLabel();
     if (!completion.has_value()) {
-      return std::unexpected(std::move(completion.error()));
+      return std::unexpected(completion.error());
     }
     guard_completion = *completion;
     if (auto guards = EmitMutationPredicates(access.guards, *guard_completion);
@@ -885,20 +885,20 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
   if (!access.residuals.empty()) {
     auto created = CreateLabel();
     if (!created.has_value()) {
-      return std::unexpected(std::move(created.error()));
+      return std::unexpected(created.error());
     }
     advance = *created;
   }
   if (!exhausted.has_value()) {
-    return std::unexpected(std::move(exhausted.error()));
+    return std::unexpected(exhausted.error());
   }
   if (!candidate.has_value()) {
-    return std::unexpected(std::move(candidate.error()));
+    return std::unexpected(candidate.error());
   }
   if (access.kind == MutationAccessKind::RowIdRange && access.lower_bound.has_value()) {
     auto lower_key = EmitExpressionAtHome(access.lower_bound->key);
     if (!lower_key.has_value()) {
-      return std::unexpected(std::move(lower_key.error()));
+      return std::unexpected(lower_key.error());
     }
     const RowIdSeekMode seek_mode =
         access.lower_bound->inclusive ? RowIdSeekMode::GreaterOrEqual : RowIdSeekMode::Greater;
@@ -906,13 +906,13 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
         AssumeValue(builder_).EmitSeekRowId(cursor, *lower_key, *exhausted, seek_mode),
         "unable to emit one-pass DELETE range seek");
     if (!sought.has_value()) {
-      return std::unexpected(std::move(sought.error()));
+      return std::unexpected(sought.error());
     }
   } else {
     auto rewound = ConvertProgramResult(AssumeValue(builder_).EmitRewind(cursor, *exhausted),
                                         "unable to emit one-pass DELETE rewind");
     if (!rewound.has_value()) {
-      return std::unexpected(std::move(rewound.error()));
+      return std::unexpected(rewound.error());
     }
   }
   std::optional<RegisterId> upper_key;
@@ -920,12 +920,12 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
   if (access.kind == MutationAccessKind::RowIdRange && access.upper_bound.has_value()) {
     auto emitted_upper = EmitExpressionAtHome(access.upper_bound->key);
     if (!emitted_upper.has_value()) {
-      return std::unexpected(std::move(emitted_upper.error()));
+      return std::unexpected(emitted_upper.error());
     }
     upper_key = *emitted_upper;
     auto end_label = CreateLabel();
     if (!end_label.has_value()) {
-      return std::unexpected(std::move(end_label.error()));
+      return std::unexpected(end_label.error());
     }
     positioned_end = *end_label;
   }
@@ -938,7 +938,7 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
     }
     auto binary = EnsureBinarySymbol();
     if (!binary.has_value()) {
-      return std::unexpected(std::move(binary.error()));
+      return std::unexpected(binary.error());
     }
     const lowering_internal::RowIdTraversal traversal{
         .end = &*access.upper_bound,
@@ -1018,7 +1018,7 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
       ConvertProgramResult(AssumeValue(builder_).EmitDeleteCurrentTable(cursor, *exhausted),
                            "unable to emit one-pass DELETE mutation");
   if (!deleted.has_value()) {
-    return std::unexpected(std::move(deleted.error()));
+    return std::unexpected(deleted.error());
   }
   if (auto jumped = EmitJump(*candidate); !jumped.has_value()) {
     return jumped;
@@ -1030,7 +1030,7 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
     auto next = ConvertProgramResult(AssumeValue(builder_).EmitNext(cursor, *candidate),
                                      "unable to emit one-pass DELETE advance");
     if (!next.has_value()) {
-      return std::unexpected(std::move(next.error()));
+      return std::unexpected(next.error());
     }
   }
   if (auto bound = BindLabel(*exhausted); !bound.has_value()) {
@@ -1042,7 +1042,7 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
   if (positioned_end.has_value()) {
     auto after_close = CreateLabel();
     if (!after_close.has_value()) {
-      return std::unexpected(std::move(after_close.error()));
+      return std::unexpected(after_close.error());
     }
     if (auto jumped = EmitJump(*after_close); !jumped.has_value()) {
       return jumped;
@@ -1086,7 +1086,7 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
   if (!access.guards.empty()) {
     auto completion = CreateLabel();
     if (!completion.has_value()) {
-      return std::unexpected(std::move(completion.error()));
+      return std::unexpected(completion.error());
     }
     guard_completion = *completion;
     if (auto guards = EmitMutationPredicates(access.guards, *guard_completion);
@@ -1105,18 +1105,18 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
   auto candidate = CreateLabel();
   auto advance = CreateLabel();
   if (!exhausted.has_value()) {
-    return std::unexpected(std::move(exhausted.error()));
+    return std::unexpected(exhausted.error());
   }
   if (!candidate.has_value()) {
-    return std::unexpected(std::move(candidate.error()));
+    return std::unexpected(candidate.error());
   }
   if (!advance.has_value()) {
-    return std::unexpected(std::move(advance.error()));
+    return std::unexpected(advance.error());
   }
   if (access.kind == MutationAccessKind::RowIdRange && access.lower_bound.has_value()) {
     auto lower_key = EmitExpressionAtHome(access.lower_bound->key);
     if (!lower_key.has_value()) {
-      return std::unexpected(std::move(lower_key.error()));
+      return std::unexpected(lower_key.error());
     }
     const RowIdSeekMode seek_mode =
         access.lower_bound->inclusive ? RowIdSeekMode::GreaterOrEqual : RowIdSeekMode::Greater;
@@ -1124,13 +1124,13 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
         AssumeValue(builder_).EmitSeekRowId(cursor, *lower_key, *exhausted, seek_mode),
         "unable to emit one-pass UPDATE range seek");
     if (!sought.has_value()) {
-      return std::unexpected(std::move(sought.error()));
+      return std::unexpected(sought.error());
     }
   } else {
     auto rewound = ConvertProgramResult(AssumeValue(builder_).EmitRewind(cursor, *exhausted),
                                         "unable to emit one-pass UPDATE rewind");
     if (!rewound.has_value()) {
-      return std::unexpected(std::move(rewound.error()));
+      return std::unexpected(rewound.error());
     }
   }
   std::optional<RegisterId> upper_key;
@@ -1138,12 +1138,12 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
   if (access.kind == MutationAccessKind::RowIdRange && access.upper_bound.has_value()) {
     auto emitted_upper = EmitExpressionAtHome(access.upper_bound->key);
     if (!emitted_upper.has_value()) {
-      return std::unexpected(std::move(emitted_upper.error()));
+      return std::unexpected(emitted_upper.error());
     }
     upper_key = *emitted_upper;
     auto end_label = CreateLabel();
     if (!end_label.has_value()) {
-      return std::unexpected(std::move(end_label.error()));
+      return std::unexpected(end_label.error());
     }
     positioned_end = *end_label;
   }
@@ -1156,7 +1156,7 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
     }
     auto binary = EnsureBinarySymbol();
     if (!binary.has_value()) {
-      return std::unexpected(std::move(binary.error()));
+      return std::unexpected(binary.error());
     }
     const lowering_internal::RowIdTraversal traversal{
         .end = &*access.upper_bound,
@@ -1233,7 +1233,7 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
   auto next = ConvertProgramResult(AssumeValue(builder_).EmitNext(cursor, *candidate),
                                    "unable to emit one-pass UPDATE advance");
   if (!next.has_value()) {
-    return std::unexpected(std::move(next.error()));
+    return std::unexpected(next.error());
   }
   if (auto bound = BindLabel(*exhausted); !bound.has_value()) {
     return bound;
@@ -1244,7 +1244,7 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
   if (positioned_end.has_value()) {
     auto after_close = CreateLabel();
     if (!after_close.has_value()) {
-      return std::unexpected(std::move(after_close.error()));
+      return std::unexpected(after_close.error());
     }
     if (auto jumped = EmitJump(*after_close); !jumped.has_value()) {
       return jumped;
@@ -1301,7 +1301,7 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
   if (!access.guards.empty()) {
     auto completion = CreateLabel();
     if (!completion.has_value()) {
-      return std::unexpected(std::move(completion.error()));
+      return std::unexpected(completion.error());
     }
     guard_completion = *completion;
     if (auto guards = EmitMutationPredicates(access.guards, *guard_completion);
@@ -1322,19 +1322,19 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
   auto collection_candidate = CreateLabel();
   auto collection_advance = CreateLabel();
   if (!collection_exhausted.has_value()) {
-    return std::unexpected(std::move(collection_exhausted.error()));
+    return std::unexpected(collection_exhausted.error());
   }
   if (!collection_candidate.has_value()) {
-    return std::unexpected(std::move(collection_candidate.error()));
+    return std::unexpected(collection_candidate.error());
   }
   if (!collection_advance.has_value()) {
-    return std::unexpected(std::move(collection_advance.error()));
+    return std::unexpected(collection_advance.error());
   }
   const CursorId read_cursor = AssumeValue(read_registers_->cursor);
   if (access.kind == MutationAccessKind::RowIdRange && access.lower_bound.has_value()) {
     auto lower_key = EmitExpressionAtHome(access.lower_bound->key);
     if (!lower_key.has_value()) {
-      return std::unexpected(std::move(lower_key.error()));
+      return std::unexpected(lower_key.error());
     }
     const RowIdSeekMode seek_mode =
         access.lower_bound->inclusive ? RowIdSeekMode::GreaterOrEqual : RowIdSeekMode::Greater;
@@ -1343,14 +1343,14 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
                                                                  *collection_exhausted, seek_mode),
                              "unable to emit mutation collection range seek");
     if (!sought.has_value()) {
-      return std::unexpected(std::move(sought.error()));
+      return std::unexpected(sought.error());
     }
   } else {
     auto rewound =
         ConvertProgramResult(AssumeValue(builder_).EmitRewind(read_cursor, *collection_exhausted),
                              "unable to emit UPDATE collection rewind");
     if (!rewound.has_value()) {
-      return std::unexpected(std::move(rewound.error()));
+      return std::unexpected(rewound.error());
     }
   }
   std::optional<RegisterId> upper_key;
@@ -1358,12 +1358,12 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
   if (access.kind == MutationAccessKind::RowIdRange && access.upper_bound.has_value()) {
     auto emitted_upper = EmitExpressionAtHome(access.upper_bound->key);
     if (!emitted_upper.has_value()) {
-      return std::unexpected(std::move(emitted_upper.error()));
+      return std::unexpected(emitted_upper.error());
     }
     upper_key = *emitted_upper;
     auto end_label = CreateLabel();
     if (!end_label.has_value()) {
-      return std::unexpected(std::move(end_label.error()));
+      return std::unexpected(end_label.error());
     }
     positioned_end = *end_label;
   }
@@ -1377,7 +1377,7 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
     }
     auto binary = EnsureBinarySymbol();
     if (!binary.has_value()) {
-      return std::unexpected(std::move(binary.error()));
+      return std::unexpected(binary.error());
     }
     const lowering_internal::RowIdTraversal traversal{
         .end = &*access.upper_bound,
@@ -1415,7 +1415,7 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
       AssumeValue(builder_).EmitNext(AssumeValue(read_registers_->cursor), *collection_candidate),
       "unable to emit UPDATE collection advance");
   if (!next_row.has_value()) {
-    return std::unexpected(std::move(next_row.error()));
+    return std::unexpected(next_row.error());
   }
 
   if (auto bound = BindLabel(*collection_exhausted); !bound.has_value()) {
@@ -1427,7 +1427,7 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
   if (positioned_end.has_value()) {
     auto after_close = CreateLabel();
     if (!after_close.has_value()) {
-      return std::unexpected(std::move(after_close.error()));
+      return std::unexpected(after_close.error());
     }
     if (auto jumped = EmitJump(*after_close); !jumped.has_value()) {
       return jumped;
@@ -1448,22 +1448,22 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
   auto missing_row = CreateLabel();
   auto list_advance = CreateLabel();
   if (!no_matches.has_value()) {
-    return std::unexpected(std::move(no_matches.error()));
+    return std::unexpected(no_matches.error());
   }
   if (!mutation_loop.has_value()) {
-    return std::unexpected(std::move(mutation_loop.error()));
+    return std::unexpected(mutation_loop.error());
   }
   if (!missing_row.has_value()) {
-    return std::unexpected(std::move(missing_row.error()));
+    return std::unexpected(missing_row.error());
   }
   if (!list_advance.has_value()) {
-    return std::unexpected(std::move(list_advance.error()));
+    return std::unexpected(list_advance.error());
   }
   auto list_rewound = ConvertProgramResult(
       AssumeValue(builder_).EmitRewindRowIdList(AssumeValue(source_rowid_register_), *no_matches),
       "unable to rewind collected mutation rowids");
   if (!list_rewound.has_value()) {
-    return std::unexpected(std::move(list_rewound.error()));
+    return std::unexpected(list_rewound.error());
   }
   if (auto opened = OpenMutationWriteCursors(); !opened.has_value()) {
     return opened;
@@ -1482,7 +1482,7 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
                                                                *missing_row, RowIdSeekMode::Equal),
                            "unable to seek a collected mutation rowid");
   if (!row_sought.has_value()) {
-    return std::unexpected(std::move(row_sought.error()));
+    return std::unexpected(row_sought.error());
   }
   std::vector<std::uint8_t> delete_pass2_required;
   bool prune_delete_pass2 = false;
@@ -1547,7 +1547,7 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
       AssumeValue(builder_).EmitNextRowIdList(AssumeValue(source_rowid_register_), *mutation_loop),
       "unable to advance collected mutation rowids");
   if (!next.has_value()) {
-    return std::unexpected(std::move(next.error()));
+    return std::unexpected(next.error());
   }
   if (auto closed = CloseMutationWriteCursors(); !closed.has_value()) {
     return closed;
@@ -1642,7 +1642,7 @@ LoweringResult<std::uint32_t> PlanLowerer::EmitMutationIndexKey(
       auto emitted = EmitExpression(*term.expression, destination);
       mut_->check_register_binding = saved_binding;
       if (!emitted.has_value()) {
-        return std::unexpected(std::move(emitted.error()));
+        return std::unexpected(emitted.error());
       }
       continue;
     }
@@ -1671,7 +1671,7 @@ LoweringResult<std::uint32_t> PlanLowerer::EmitMutationIndexKey(
             .output = destination,
         });
         !copied.has_value()) {
-      return std::unexpected(std::move(copied.error()));
+      return std::unexpected(copied.error());
     }
   }
   return static_cast<std::uint32_t>(index.terms.size());
@@ -1761,18 +1761,18 @@ LoweringResult<void> PlanLowerer::EmitInsert() {
     auto row_loop = CreateLabel();
     auto skip_row = CreateLabel();
     if (!done.has_value()) {
-      return std::unexpected(std::move(done.error()));
+      return std::unexpected(done.error());
     }
     if (!row_loop.has_value()) {
-      return std::unexpected(std::move(row_loop.error()));
+      return std::unexpected(row_loop.error());
     }
     if (!skip_row.has_value()) {
-      return std::unexpected(std::move(skip_row.error()));
+      return std::unexpected(skip_row.error());
     }
     auto rewound = ConvertProgramResult(AssumeValue(builder_).EmitRewind(source_cursor, *done),
                                         "unable to emit INSERT SELECT source rewind");
     if (!rewound.has_value()) {
-      return std::unexpected(std::move(rewound.error()));
+      return std::unexpected(rewound.error());
     }
     if (auto bound = BindLabel(*row_loop); !bound.has_value()) {
       return bound;
@@ -1813,7 +1813,7 @@ LoweringResult<void> PlanLowerer::EmitInsert() {
     auto next = ConvertProgramResult(AssumeValue(builder_).EmitNext(source_cursor, *row_loop),
                                      "unable to emit INSERT SELECT source advance");
     if (!next.has_value()) {
-      return std::unexpected(std::move(next.error()));
+      return std::unexpected(next.error());
     }
     if (auto bound = BindLabel(*done); !bound.has_value()) {
       return bound;

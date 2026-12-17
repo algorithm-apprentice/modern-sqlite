@@ -6,11 +6,11 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   const auto& table = std::get<CreateTableStatement>(tree_.statement());
   BindExpected<void> initialized = InitializeCommon();
   if (!initialized.has_value()) {
-    return std::unexpected(std::move(initialized.error()));
+    return std::unexpected(initialized.error());
   }
   BindExpected<DecodedNameParts> parts = NameParts(table.name);
   if (!parts.has_value()) {
-    return std::unexpected(std::move(parts.error()));
+    return std::unexpected(parts.error());
   }
   if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(
@@ -92,7 +92,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
     const ColumnDefinition& column = table.columns[index];
     BindExpected<std::string> column_name = Dequote(column.name);
     if (!column_name.has_value()) {
-      return std::unexpected(std::move(column_name.error()));
+      return std::unexpected(column_name.error());
     }
     if (std::ranges::any_of(column_names, [&column_name](const std::string& existing) {
           return NamesEqual(existing, *column_name);
@@ -106,7 +106,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
     if (column.type_name.has_value()) {
       BindExpected<std::string> decoded_type = Dequote(*column.type_name);
       if (!decoded_type.has_value()) {
-        return std::unexpected(std::move(decoded_type.error()));
+        return std::unexpected(decoded_type.error());
       }
       declared_type = std::move(*decoded_type);
     }
@@ -150,7 +150,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
           collate != nullptr) {
         BindExpected<std::string> decoded = Dequote(collate->collation);
         if (!decoded.has_value()) {
-          return std::unexpected(std::move(decoded.error()));
+          return std::unexpected(decoded.error());
         }
         if (FindRegisteredCollation(*decoded) == nullptr) {
           return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, collate->collation,
@@ -168,7 +168,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
         }
         auto validated = ValidateCreateDefault(default_constraint->expression, *column_name);
         if (!validated.has_value()) {
-          return std::unexpected(std::move(validated.error()));
+          return std::unexpected(validated.error());
         }
         default_expression = tree_.expression(default_constraint->expression).span;
         continue;
@@ -286,7 +286,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
     if (const auto* ident = std::get_if<IdentifierExpression>(&expr.payload); ident != nullptr) {
       BindExpected<DecodedNameParts> col_parts = NameParts(ident->name);
       if (!col_parts.has_value()) {
-        return std::unexpected(std::move(col_parts.error()));
+        return std::unexpected(col_parts.error());
       }
       if (col_parts->size() != 1U) {
         return std::unexpected(
@@ -298,7 +298,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
                lit != nullptr && lit->kind == LiteralKind::String) {
       BindExpected<std::string> decoded = Dequote(lit->token);
       if (!decoded.has_value()) {
-        return std::unexpected(std::move(decoded.error()));
+        return std::unexpected(decoded.error());
       }
       col_name = std::move(*decoded);
     } else {
@@ -320,7 +320,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
     if (collation_span.has_value()) {
       BindExpected<std::string> decoded = Dequote(*collation_span);
       if (!decoded.has_value()) {
-        return std::unexpected(std::move(decoded.error()));
+        return std::unexpected(decoded.error());
       }
       if (FindRegisteredCollation(*decoded) == nullptr) {
         return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, *collation_span,
@@ -413,7 +413,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
                                        ColumnId{col_idx}, key->order == SortOrder::Descending,
                                        constraint.span);
             !ok.has_value()) {
-          return std::unexpected(std::move(ok.error()));
+          return std::unexpected(ok.error());
         }
       } else if (const auto* unique = std::get_if<UniqueColumnConstraint>(&constraint.payload);
                  unique != nullptr) {
@@ -426,20 +426,20 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
         }};
         if (auto ok = add_auto_index(false, unique->conflict, std::move(terms), constraint.span);
             !ok.has_value()) {
-          return std::unexpected(std::move(ok.error()));
+          return std::unexpected(ok.error());
         }
       } else if (const auto* check = std::get_if<CheckColumnConstraint>(&constraint.payload);
                  check != nullptr) {
         if (auto ok = ValidateCreateCheckExpression(check->expression, column_names,
                                                     !table.without_rowid);
             !ok.has_value()) {
-          return std::unexpected(std::move(ok.error()));
+          return std::unexpected(ok.error());
         }
       } else if (const auto* fk = std::get_if<ForeignKeyColumnConstraint>(&constraint.payload);
                  fk != nullptr) {
         auto parent_table = Dequote(fk->clause.parent_table);
         if (!parent_table.has_value()) {
-          return std::unexpected(std::move(parent_table.error()));
+          return std::unexpected(parent_table.error());
         }
         if (!fk->clause.parent_columns.empty() && fk->clause.parent_columns.size() != 1U) {
           return std::unexpected(BinderError(BindErrorCode::InvalidInput, constraint.span,
@@ -450,7 +450,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
         for (const SourceSpan col_span : fk->clause.parent_columns) {
           auto pcol = Dequote(col_span);
           if (!pcol.has_value()) {
-            return std::unexpected(std::move(pcol.error()));
+            return std::unexpected(pcol.error());
           }
         }
       }
@@ -465,7 +465,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       for (const IndexedTerm& term : primary->terms) {
         auto resolved = resolve_constraint_term(term);
         if (!resolved.has_value()) {
-          return std::unexpected(std::move(resolved.error()));
+          return std::unexpected(resolved.error());
         }
         terms.push_back(std::move(*resolved));
       }
@@ -474,7 +474,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       if (auto ok = register_primary(std::move(terms), primary->conflict, primary->autoincrement,
                                      alias, false, constraint.span);
           !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
     } else if (const auto* unique = std::get_if<UniqueTableConstraint>(&constraint.payload);
                unique != nullptr) {
@@ -483,20 +483,20 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       for (const IndexedTerm& term : unique->terms) {
         auto resolved = resolve_constraint_term(term);
         if (!resolved.has_value()) {
-          return std::unexpected(std::move(resolved.error()));
+          return std::unexpected(resolved.error());
         }
         terms.push_back(std::move(*resolved));
       }
       if (auto ok = add_auto_index(false, unique->conflict, std::move(terms), constraint.span);
           !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
     } else if (const auto* check = std::get_if<CheckTableConstraint>(&constraint.payload);
                check != nullptr) {
       if (auto ok =
               ValidateCreateCheckExpression(check->expression, column_names, !table.without_rowid);
           !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
     } else if (const auto* fk = std::get_if<ForeignKeyTableConstraint>(&constraint.payload);
                fk != nullptr) {
@@ -509,12 +509,12 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       }
       auto parent_table = Dequote(fk->clause.parent_table);
       if (!parent_table.has_value()) {
-        return std::unexpected(std::move(parent_table.error()));
+        return std::unexpected(parent_table.error());
       }
       for (const SourceSpan col_span : fk->columns) {
         auto col_name = Dequote(col_span);
         if (!col_name.has_value()) {
-          return std::unexpected(std::move(col_name.error()));
+          return std::unexpected(col_name.error());
         }
         bool found = false;
         for (const std::string& existing : column_names) {
@@ -532,7 +532,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       for (const SourceSpan col_span : fk->clause.parent_columns) {
         auto pcol = Dequote(col_span);
         if (!pcol.has_value()) {
-          return std::unexpected(std::move(pcol.error()));
+          return std::unexpected(pcol.error());
         }
       }
     }
@@ -548,7 +548,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       if (auto ok =
               ValidateCreateGeneratedExpression(*column_generated_expr[col_idx], column_names);
           !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
       gen_deps[col_idx].assign(table.columns.size(), false);
       std::vector<ExpressionId> stack{*column_generated_expr[col_idx]};
@@ -669,7 +669,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
                                  std::move(deferred_without_rowid_primary->terms),
                                  deferred_without_rowid_primary->span);
         !ok.has_value()) {
-      return std::unexpected(std::move(ok.error()));
+      return std::unexpected(ok.error());
     }
   }
   if (table.without_rowid && !primary_seen) {
@@ -719,12 +719,12 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
   const auto& index = std::get<CreateIndexStatement>(tree_.statement());
   BindExpected<void> environment = ValidateEnvironment();
   if (!environment.has_value()) {
-    return std::unexpected(std::move(environment.error()));
+    return std::unexpected(environment.error());
   }
 
   BindExpected<DecodedNameParts> index_parts = NameParts(index.name);
   if (!index_parts.has_value()) {
-    return std::unexpected(std::move(index_parts.error()));
+    return std::unexpected(index_parts.error());
   }
   if (index_parts->empty() || index_parts->size() > 2U) {
     return std::unexpected(
@@ -741,7 +741,7 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
   }
   BindExpected<DecodedNameParts> table_parts = NameParts(index.table);
   if (!table_parts.has_value()) {
-    return std::unexpected(std::move(table_parts.error()));
+    return std::unexpected(table_parts.error());
   }
   if (table_parts->size() != 1U) {
     return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, index.table.span,
@@ -820,7 +820,7 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
     if (auto valid_where = ValidateCreatePartialIndexWhere(
             *index.where, table.name, ensure_column_names(), !table.without_rowid);
         !valid_where.has_value()) {
-      return std::unexpected(std::move(valid_where.error()));
+      return std::unexpected(valid_where.error());
     }
   }
 
@@ -855,7 +855,7 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
         identifier != nullptr) {
       BindExpected<DecodedNameParts> column_parts = NameParts(identifier->name);
       if (!column_parts.has_value()) {
-        return std::unexpected(std::move(column_parts.error()));
+        return std::unexpected(column_parts.error());
       }
       if (column_parts->size() != 1U) {
         return std::unexpected(BinderError(BindErrorCode::InvalidInput, term.span,
@@ -877,7 +877,7 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
                literal != nullptr && literal->kind == LiteralKind::String) {
       BindExpected<std::string> decoded = Dequote(literal->token);
       if (!decoded.has_value()) {
-        return std::unexpected(std::move(decoded.error()));
+        return std::unexpected(decoded.error());
       }
       column_id = catalog_->FindColumn(*table_id, *decoded);
       if (!column_id.has_value()) {
@@ -892,7 +892,7 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
       if (collation_span.has_value()) {
         BindExpected<std::string> decoded = Dequote(*collation_span);
         if (!decoded.has_value()) {
-          return std::unexpected(std::move(decoded.error()));
+          return std::unexpected(decoded.error());
         }
         collation_name = std::move(*decoded);
       }
@@ -914,13 +914,13 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
     } else {
       if (auto valid_expr = ValidateCreateIndexExpression(term.expression, ensure_column_names());
           !valid_expr.has_value()) {
-        return std::unexpected(std::move(valid_expr.error()));
+        return std::unexpected(valid_expr.error());
       }
       std::string collation_name{"BINARY"};
       if (collation_span.has_value()) {
         BindExpected<std::string> decoded = Dequote(*collation_span);
         if (!decoded.has_value()) {
-          return std::unexpected(std::move(decoded.error()));
+          return std::unexpected(decoded.error());
         }
         collation_name = std::move(*decoded);
       }
@@ -997,7 +997,7 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
   if (indexes_virtual || has_expression_term || index.where.has_value()) {
     if (auto bound = BindCreateIndexTargetAndPartial(index, *table_id, expression_terms, *output);
         !bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
   }
 
@@ -1029,7 +1029,7 @@ BindExpected<void> StatementBinder::ValidateCreateIndexExpression(
                         "non-deterministic functions prohibited in index expressions"));
       }
       if (auto valid_lit = ValidateLiteralToken(*lit, false); !valid_lit.has_value()) {
-        return std::unexpected(std::move(valid_lit.error()));
+        return std::unexpected(valid_lit.error());
       }
       continue;
     }
@@ -1057,7 +1057,7 @@ BindExpected<void> StatementBinder::ValidateCreateIndexExpression(
       const SourceSpan col_span = ident->name.parts.front();
       auto col_name = Dequote(col_span);
       if (!col_name.has_value()) {
-        return std::unexpected(std::move(col_name.error()));
+        return std::unexpected(col_name.error());
       }
       const bool exists = std::ranges::any_of(
           column_names, [&](const std::string& col) { return NamesEqual(col, *col_name); });
@@ -1114,7 +1114,7 @@ BindExpected<void> StatementBinder::ValidateCreateIndexExpression(
                collate != nullptr) {
       auto name = Dequote(collate->collation);
       if (!name.has_value()) {
-        return std::unexpected(std::move(name.error()));
+        return std::unexpected(name.error());
       }
       if (FindRegisteredCollation(*name) == nullptr) {
         return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, collate->collation,
@@ -1134,7 +1134,7 @@ BindExpected<void> StatementBinder::ValidateCreateIndexExpression(
       }
       auto fn_name = Dequote(fn->name.parts.front());
       if (!fn_name.has_value()) {
-        return std::unexpected(std::move(fn_name.error()));
+        return std::unexpected(fn_name.error());
       }
       if (fn->over.has_value()) {
         return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, span,

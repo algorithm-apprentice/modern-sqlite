@@ -65,7 +65,7 @@ LoweringResult<bool> PlanLowerer::HasUpdateReplaceConflict(const BoundMutationTa
     }
     auto affected = UpdateAffectsIndex(update, index);
     if (!affected.has_value()) {
-      return std::unexpected(std::move(affected.error()));
+      return std::unexpected(affected.error());
     }
     if (*affected) {
       return true;
@@ -188,14 +188,14 @@ LoweringResult<void> PlanLowerer::AddConflictDeleteDescriptor(const BoundMutatio
     for (const BoundMutationColumn& col : target.columns) {
       auto field = CatalogFieldSource(table, col.column);
       if (!field.has_value()) {
-        return std::unexpected(std::move(field.error()));
+        return std::unexpected(field.error());
       }
       read_desc.fields.push_back(*field);
     }
     auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(read_desc)),
                                        "unable to add conflict read cursor descriptor");
     if (!cursor.has_value()) {
-      return std::unexpected(std::move(cursor.error()));
+      return std::unexpected(cursor.error());
     }
     mut_->conflict_read_cursor = *cursor;
     ConflictDeleteDescriptor table_only{
@@ -206,7 +206,7 @@ LoweringResult<void> PlanLowerer::AddConflictDeleteDescriptor(const BoundMutatio
         ConvertProgramResult(AssumeValue(builder_).AddConflictDelete(std::move(table_only)),
                              "unable to add table-only conflict delete descriptor");
     if (!added.has_value()) {
-      return std::unexpected(std::move(added.error()));
+      return std::unexpected(added.error());
     }
     mut_->conflict_delete_id = *added;
     return {};
@@ -219,7 +219,7 @@ LoweringResult<void> PlanLowerer::AddConflictDeleteDescriptor(const BoundMutatio
     if (!column.rowid_alias && column.missing_record_value != nullptr) {
       auto constant = AddConstant(column.missing_record_value->Clone());
       if (!constant.has_value()) {
-        return std::unexpected(std::move(constant.error()));
+        return std::unexpected(constant.error());
       }
       desc.missing_column_constants.emplace_back(*constant);
     } else {
@@ -254,7 +254,7 @@ LoweringResult<void> PlanLowerer::AddConflictDeleteDescriptor(const BoundMutatio
   auto added = ConvertProgramResult(AssumeValue(builder_).AddConflictDelete(std::move(desc)),
                                     "unable to add conflict delete descriptor");
   if (!added.has_value()) {
-    return std::unexpected(std::move(added.error()));
+    return std::unexpected(added.error());
   }
   mut_->conflict_delete_id = *added;
   return {};
@@ -286,12 +286,12 @@ LoweringResult<void> PlanLowerer::AddAutoIncrementDescriptor(const BoundMutation
   auto cursor = ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(descriptor)),
                                      "unable to add sqlite_sequence write cursor");
   if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
+    return std::unexpected(cursor.error());
   }
   mut_->sequence_write_cursor = *cursor;
   auto name_const = AddConstant(SqlValue::Text(Utf8View{target.table_name}));
   if (!name_const.has_value()) {
-    return std::unexpected(std::move(name_const.error()));
+    return std::unexpected(name_const.error());
   }
   mut_->autoinc_table_name_constant = *name_const;
   return {};
@@ -307,7 +307,7 @@ LoweringResult<void> PlanLowerer::AddInsertSourceDescriptors() {
   }
   auto binary = EnsureBinarySymbol();
   if (!binary.has_value()) {
-    return std::unexpected(std::move(binary.error()));
+    return std::unexpected(binary.error());
   }
   OrderingRecordDescriptor relation_desc{
       .field_count = static_cast<std::uint32_t>(col_count),
@@ -318,7 +318,7 @@ LoweringResult<void> PlanLowerer::AddInsertSourceDescriptors() {
   auto relation = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation_desc)),
                                        "unable to add INSERT source relation descriptor");
   if (!relation.has_value()) {
-    return std::unexpected(std::move(relation.error()));
+    return std::unexpected(relation.error());
   }
   mut_->insert_source_relation = *relation;
 
@@ -341,7 +341,7 @@ LoweringResult<void> PlanLowerer::AddInsertSourceDescriptors() {
   auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(cursor_desc)),
                                      "unable to add INSERT source cursor descriptor");
   if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
+    return std::unexpected(cursor.error());
   }
   mut_->insert_source_cursor = *cursor;
   return {};
@@ -351,7 +351,7 @@ LoweringResult<Label> PlanLowerer::EnsureSkipRowLabel(std::optional<Label>& skip
   if (!skip_row.has_value()) {
     auto created = CreateLabel();
     if (!created.has_value()) {
-      return std::unexpected(std::move(created.error()));
+      return std::unexpected(created.error());
     }
     skip_row = *created;
   }
@@ -364,7 +364,7 @@ LoweringResult<void> PlanLowerer::EmitConstraintFailure(ConflictAction action,
   if (action == ConflictAction::Ignore) {
     auto target = EnsureSkipRowLabel(skip_row);
     if (!target.has_value()) {
-      return std::unexpected(std::move(target.error()));
+      return std::unexpected(target.error());
     }
     return EmitJump(*target);
   }
@@ -383,7 +383,7 @@ LoweringResult<void> PlanLowerer::EmitConstraintFailure(ConflictAction action,
   }
   auto msg_const = AddConstant(SqlValue::Text(Utf8View{message}));
   if (!msg_const.has_value()) {
-    return std::unexpected(std::move(msg_const.error()));
+    return std::unexpected(msg_const.error());
   }
   return Append(HaltConstraintInstruction{
       .action = bc_action,
@@ -425,13 +425,13 @@ LoweringResult<void> PlanLowerer::EmitNotNullChecks(const BoundMutationTarget& t
       if (action == ConflictAction::Replace) {
         auto ok = CreateLabel();
         if (!ok.has_value()) {
-          return std::unexpected(std::move(ok.error()));
+          return std::unexpected(ok.error());
         }
         auto jumped = ConvertProgramResult(
             AssumeValue(builder_).EmitJumpIf(col_reg, JumpCondition::IfNotNull, *ok),
             "unable to emit NOT NULL REPLACE jump");
         if (!jumped.has_value()) {
-          return std::unexpected(std::move(jumped.error()));
+          return std::unexpected(jumped.error());
         }
         if (column.default_expression.has_value()) {
           if (auto emitted = EmitExpression(*column.default_expression, col_reg);
@@ -441,7 +441,7 @@ LoweringResult<void> PlanLowerer::EmitNotNullChecks(const BoundMutationTarget& t
         } else if (column.default_value != nullptr) {
           auto constant = AddConstant(column.default_value->Clone());
           if (!constant.has_value()) {
-            return std::unexpected(std::move(constant.error()));
+            return std::unexpected(constant.error());
           }
           if (auto loaded =
                   Append(LoadConstantInstruction{.constant = *constant, .output = col_reg});
@@ -451,7 +451,7 @@ LoweringResult<void> PlanLowerer::EmitNotNullChecks(const BoundMutationTarget& t
         } else {
           auto null_const = EnsureNullConstant();
           if (!null_const.has_value()) {
-            return std::unexpected(std::move(null_const.error()));
+            return std::unexpected(null_const.error());
           }
           if (auto loaded =
                   Append(LoadConstantInstruction{.constant = *null_const, .output = col_reg});
@@ -466,24 +466,24 @@ LoweringResult<void> PlanLowerer::EmitNotNullChecks(const BoundMutationTarget& t
       } else if (action == ConflictAction::Ignore) {
         auto target_label = EnsureSkipRowLabel(skip_row);
         if (!target_label.has_value()) {
-          return std::unexpected(std::move(target_label.error()));
+          return std::unexpected(target_label.error());
         }
         auto jumped = ConvertProgramResult(
             AssumeValue(builder_).EmitJumpIf(col_reg, JumpCondition::IfNull, *target_label),
             "unable to emit NOT NULL IGNORE jump");
         if (!jumped.has_value()) {
-          return std::unexpected(std::move(jumped.error()));
+          return std::unexpected(jumped.error());
         }
       } else {
         auto ok = CreateLabel();
         if (!ok.has_value()) {
-          return std::unexpected(std::move(ok.error()));
+          return std::unexpected(ok.error());
         }
         auto jumped = ConvertProgramResult(
             AssumeValue(builder_).EmitJumpIf(col_reg, JumpCondition::IfNotNull, *ok),
             "unable to emit NOT NULL check jump");
         if (!jumped.has_value()) {
-          return std::unexpected(std::move(jumped.error()));
+          return std::unexpected(jumped.error());
         }
         std::string msg = "NOT NULL constraint failed: ";
         msg.append(target.table_name);
@@ -653,17 +653,17 @@ LoweringResult<void> PlanLowerer::EmitCheckConstraints(const BoundMutationTarget
     }
     auto result_reg = EmitExpressionAtHome(check.expression);
     if (!result_reg.has_value()) {
-      return std::unexpected(std::move(result_reg.error()));
+      return std::unexpected(result_reg.error());
     }
     auto ok = CreateLabel();
     if (!ok.has_value()) {
-      return std::unexpected(std::move(ok.error()));
+      return std::unexpected(ok.error());
     }
     auto jumped = ConvertProgramResult(
         AssumeValue(builder_).EmitJumpIf(*result_reg, JumpCondition::IfTrueOrNull, *ok),
         "unable to emit CHECK constraint pass jump");
     if (!jumped.has_value()) {
-      return std::unexpected(std::move(jumped.error()));
+      return std::unexpected(jumped.error());
     }
     if (auto failed = EmitConstraintFailure(action, "CHECK constraint failed", skip_row);
         !failed.has_value()) {
@@ -696,13 +696,13 @@ LoweringResult<void> PlanLowerer::EmitPartialIndexGuard(const BoundMutationTarge
   };
   auto result_reg = EmitExpressionAtHome(predicate);
   if (!result_reg.has_value()) {
-    return std::unexpected(std::move(result_reg.error()));
+    return std::unexpected(result_reg.error());
   }
   auto jumped = ConvertProgramResult(
       AssumeValue(builder_).EmitJumpIf(*result_reg, JumpCondition::IfFalseOrNull, skip_label),
       "unable to emit partial index predicate branch");
   if (!jumped.has_value()) {
-    return std::unexpected(std::move(jumped.error()));
+    return std::unexpected(jumped.error());
   }
   return {};
 }
@@ -716,7 +716,7 @@ LoweringResult<void> PlanLowerer::EmitGuardedIndexMutation(const BoundMutationTa
   if (maintenance.partial_predicate.has_value()) {
     auto label = CreateLabel();
     if (!label.has_value()) {
-      return std::unexpected(std::move(label.error()));
+      return std::unexpected(label.error());
     }
     skip_index = *label;
     if (auto guard = EmitPartialIndexGuard(target, *maintenance.partial_predicate,
@@ -727,7 +727,7 @@ LoweringResult<void> PlanLowerer::EmitGuardedIndexMutation(const BoundMutationTa
   }
   auto key = EmitMutationIndexKey(target, maintenance, registers);
   if (!key.has_value()) {
-    return std::unexpected(std::move(key.error()));
+    return std::unexpected(key.error());
   }
   if (is_insert) {
     if (auto inserted = Append(InsertIndexInstruction{
@@ -775,13 +775,13 @@ LoweringResult<void> PlanLowerer::EmitConflictRowDelete(const BoundMutationTarge
   const ConflictDeleteId delete_id = *mut_->conflict_delete_id;
   auto done = CreateLabel();
   if (!done.has_value()) {
-    return std::unexpected(std::move(done.error()));
+    return std::unexpected(done.error());
   }
   auto sought =
       ConvertProgramResult(AssumeValue(builder_).EmitSeekRowId(read_cursor, rowid_register, *done),
                            "unable to emit conflict row seek");
   if (!sought.has_value()) {
-    return std::unexpected(std::move(sought.error()));
+    return std::unexpected(sought.error());
   }
   for (std::size_t col_idx = 0U; col_idx < target.columns.size(); ++col_idx) {
     const RegisterId col_reg{row_first.value() + static_cast<std::uint32_t>(col_idx)};
@@ -879,14 +879,14 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
     }
     auto ok = CreateLabel();
     if (!ok.has_value()) {
-      return std::unexpected(std::move(ok.error()));
+      return std::unexpected(ok.error());
     }
     auto checked = ConvertProgramResult(
         AssumeValue(builder_).EmitCheckRowIdExists(AssumeValue(mut_->write_cursor),
                                                    new_rowid_register, ignored_rowid_register, *ok),
         "unable to emit rowid conflict check");
     if (!checked.has_value()) {
-      return std::unexpected(std::move(checked.error()));
+      return std::unexpected(checked.error());
     }
     if (replace_phase) {
       if (auto deleted = EmitConflictRowDelete(target, new_rowid_register); !deleted.has_value()) {
@@ -922,7 +922,7 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
       if (maintenance.partial_predicate.has_value()) {
         auto label = CreateLabel();
         if (!label.has_value()) {
-          return std::unexpected(std::move(label.error()));
+          return std::unexpected(label.error());
         }
         skip_index = *label;
         if (auto guard = EmitPartialIndexGuard(target, *maintenance.partial_predicate, values_first,
@@ -937,7 +937,7 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
                                           .rowid = new_rowid_register,
                                       });
       if (!key.has_value()) {
-        return std::unexpected(std::move(key.error()));
+        return std::unexpected(key.error());
       }
       if (!replace_phase && idx_action == ConflictAction::Abort) {
         auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
@@ -961,7 +961,7 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
         }
         auto ok = CreateLabel();
         if (!ok.has_value()) {
-          return std::unexpected(std::move(ok.error()));
+          return std::unexpected(ok.error());
         }
         auto found = ConvertProgramResult(
             AssumeValue(builder_).EmitFindUniqueIndexConflict(
@@ -969,7 +969,7 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
                 ignored_rowid_register, *mut_->mutation_conflict_rowid_register, *ok),
             "unable to emit unique index conflict check");
         if (!found.has_value()) {
-          return std::unexpected(std::move(found.error()));
+          return std::unexpected(found.error());
         }
         if (replace_phase) {
           if (auto deleted = EmitConflictRowDelete(target, *mut_->mutation_conflict_rowid_register);
@@ -1012,7 +1012,7 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
 LoweringResult<void> PlanLowerer::EmitLoadInsertDefaults(const BoundMutationTarget& target) {
   auto null_constant = EnsureNullConstant();
   if (!null_constant.has_value()) {
-    return std::unexpected(std::move(null_constant.error()));
+    return std::unexpected(null_constant.error());
   }
   for (std::size_t index = 0; index < target.columns.size(); ++index) {
     const BoundMutationColumn& column = target.columns[index];
@@ -1043,7 +1043,7 @@ LoweringResult<void> PlanLowerer::EmitInsertValuesInputs(const BoundMutationTarg
   const auto values = bound_insert_->values();
   auto null_constant = EnsureNullConstant();
   if (!null_constant.has_value()) {
-    return std::unexpected(std::move(null_constant.error()));
+    return std::unexpected(null_constant.error());
   }
   for (std::size_t index = 0; index < target.columns.size(); ++index) {
     const BoundMutationColumn& column = target.columns[index];
@@ -1117,7 +1117,7 @@ LoweringResult<void> PlanLowerer::EmitUpsertDoUpdateHandler(const BoundMutationT
 
   auto missing_label = CreateLabel();
   if (!missing_label.has_value()) {
-    return std::unexpected(std::move(missing_label.error()));
+    return std::unexpected(missing_label.error());
   }
   if (auto opened = Append(OpenReadCursorInstruction{.cursor = read_cursor}); !opened.has_value()) {
     return opened;
@@ -1127,7 +1127,7 @@ LoweringResult<void> PlanLowerer::EmitUpsertDoUpdateHandler(const BoundMutationT
                                read_cursor, conflict_rowid, *missing_label, RowIdSeekMode::Equal),
                            "unable to emit UPSERT conflict row seek");
   if (!sought.has_value()) {
-    return std::unexpected(std::move(sought.error()));
+    return std::unexpected(sought.error());
   }
   for (std::size_t col_idx = 0U; col_idx < target.columns.size(); ++col_idx) {
     const RegisterId col_reg{target_row_first.value() + static_cast<std::uint32_t>(col_idx)};
@@ -1201,7 +1201,7 @@ LoweringResult<void> PlanLowerer::EmitUpsertDoUpdateHandler(const BoundMutationT
     if (column.generated_kind != GeneratedColumnKind::None) {
       auto null_const = EnsureNullConstant();
       if (!null_const.has_value()) {
-        return std::unexpected(std::move(null_const.error()));
+        return std::unexpected(null_const.error());
       }
       if (auto loaded = Append(LoadConstantInstruction{.constant = *null_const, .output = dest});
           !loaded.has_value()) {
@@ -1238,7 +1238,7 @@ LoweringResult<void> PlanLowerer::EmitUpsertDoUpdateHandler(const BoundMutationT
       for (std::size_t k = 0U; k < saved_updated.size(); ++k) {
         mut_->index_write_cursors[k].updated_by_statement = saved_updated[k];
       }
-      return std::unexpected(std::move(affected.error()));
+      return std::unexpected(affected.error());
     }
     index_cursor.updated_by_statement = *affected;
     any_affected_index = any_affected_index || *affected;
@@ -1448,7 +1448,7 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
   } else {
     auto ensured_skip = EnsureSkipRowLabel(skip_row);
     if (!ensured_skip.has_value()) {
-      return std::unexpected(std::move(ensured_skip.error()));
+      return std::unexpected(ensured_skip.error());
     }
     const Label skip_label = *ensured_skip;
     if (!mut_->mutation_conflict_rowid_register.has_value()) {
@@ -1467,7 +1467,7 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
       if (!upsert_clause_labels[ci].has_value()) {
         auto lbl = CreateLabel();
         if (!lbl.has_value()) {
-          return std::unexpected(std::move(lbl.error()));
+          return std::unexpected(lbl.error());
         }
         upsert_clause_labels[ci] = *lbl;
         any_do_update_emitted = true;
@@ -1489,7 +1489,7 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
       }
       auto handler = ensure_clause_label(ci);
       if (!handler.has_value()) {
-        return std::unexpected(std::move(handler.error()));
+        return std::unexpected(handler.error());
       }
       return EmitJump(*handler);
     };
@@ -1516,7 +1516,7 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
     const auto emit_probe_rowid_for_clause = [&](std::size_t ci) -> LoweringResult<void> {
       auto ok = CreateLabel();
       if (!ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
       auto checked =
           ConvertProgramResult(AssumeValue(builder_).EmitCheckRowIdExists(
@@ -1524,7 +1524,7 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
                                    AssumeValue(mut_->insert_rowid_register), std::nullopt, *ok),
                                "unable to emit UPSERT rowid conflict probe");
       if (!checked.has_value()) {
-        return std::unexpected(std::move(checked.error()));
+        return std::unexpected(checked.error());
       }
       if (auto hit = emit_upsert_hit(ci, true); !hit.has_value()) {
         return hit;
@@ -1543,7 +1543,7 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
       if (maintenance.partial_predicate.has_value()) {
         auto lbl = CreateLabel();
         if (!lbl.has_value()) {
-          return std::unexpected(std::move(lbl.error()));
+          return std::unexpected(lbl.error());
         }
         skip_index = *lbl;
         if (auto guard = EmitPartialIndexGuard(
@@ -1559,18 +1559,18 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
                                           .rowid = AssumeValue(mut_->insert_rowid_register),
                                       });
       if (!key.has_value()) {
-        return std::unexpected(std::move(key.error()));
+        return std::unexpected(key.error());
       }
       auto ok = CreateLabel();
       if (!ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
       auto found = ConvertProgramResult(AssumeValue(builder_).EmitFindUniqueIndexConflict(
                                             ic->cursor, AssumeValue(mut_->mutation_index_key_first),
                                             std::nullopt, conflict_rowid_reg, *ok),
                                         "unable to emit UPSERT unique index conflict probe");
       if (!found.has_value()) {
-        return std::unexpected(std::move(found.error()));
+        return std::unexpected(found.error());
       }
       if (auto hit = emit_upsert_hit(ci, false); !hit.has_value()) {
         return hit;
@@ -1656,7 +1656,7 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
         }
         auto ok = CreateLabel();
         if (!ok.has_value()) {
-          return std::unexpected(std::move(ok.error()));
+          return std::unexpected(ok.error());
         }
         auto checked =
             ConvertProgramResult(AssumeValue(builder_).EmitCheckRowIdExists(
@@ -1664,7 +1664,7 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
                                      AssumeValue(mut_->insert_rowid_register), std::nullopt, *ok),
                                  "unable to emit untargeted rowid conflict check");
         if (!checked.has_value()) {
-          return std::unexpected(std::move(checked.error()));
+          return std::unexpected(checked.error());
         }
         if (replace_phase) {
           if (auto del = EmitConflictRowDelete(target, AssumeValue(mut_->insert_rowid_register));
@@ -1696,7 +1696,7 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
           if (maintenance.partial_predicate.has_value()) {
             auto lbl = CreateLabel();
             if (!lbl.has_value()) {
-              return std::unexpected(std::move(lbl.error()));
+              return std::unexpected(lbl.error());
             }
             skip_index = *lbl;
             if (auto guard = EmitPartialIndexGuard(
@@ -1713,7 +1713,7 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
                                        .rowid = AssumeValue(mut_->insert_rowid_register),
                                    });
           if (!key.has_value()) {
-            return std::unexpected(std::move(key.error()));
+            return std::unexpected(key.error());
           }
           if (!replace_phase && idx_action == ConflictAction::Abort) {
             auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
@@ -1733,7 +1733,7 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
           } else {
             auto ok = CreateLabel();
             if (!ok.has_value()) {
-              return std::unexpected(std::move(ok.error()));
+              return std::unexpected(ok.error());
             }
             auto found =
                 ConvertProgramResult(AssumeValue(builder_).EmitFindUniqueIndexConflict(
@@ -1741,7 +1741,7 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
                                          std::nullopt, conflict_rowid_reg, *ok),
                                      "unable to emit untargeted unique index conflict check");
             if (!found.has_value()) {
-              return std::unexpected(std::move(found.error()));
+              return std::unexpected(found.error());
             }
             if (replace_phase) {
               if (auto del = EmitConflictRowDelete(target, conflict_rowid_reg); !del.has_value()) {

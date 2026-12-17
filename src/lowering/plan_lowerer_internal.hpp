@@ -42,19 +42,11 @@ template <typename T>
 using LoweringResult = lowering_internal::LoweringResult<T>;
 
 using lowering_internal::AssumeValue;
-using lowering_internal::ConvertProgramResult;
-using lowering_internal::ConvertProgramStatus;
-using lowering_internal::EmitIndexTableLookup;
 using lowering_internal::EmitIndexTraversalEndCheck;
 using lowering_internal::EmitIndexTraversalSeek;
-using lowering_internal::EmitRowIdTraversalEndCheck;
 using lowering_internal::IndexKeyPhase;
 using lowering_internal::IndexTraversal;
 using lowering_internal::IndexTraversalBound;
-using lowering_internal::InternalFailure;
-using lowering_internal::ProgramFailure;
-using lowering_internal::ResolveIndexTraversal;
-using lowering_internal::UnsupportedFailure;
 
 [[nodiscard]] inline bool NamesEqual(std::string_view left, std::string_view right) noexcept {
   return CatalogNamesEqual(left, right);
@@ -153,6 +145,7 @@ struct StatementLoweringState {
   compiler_detail::SmallVector<SymbolId, 8U> function_symbols;
   compiler_detail::SmallVector<SymbolId, 8U> aggregate_function_symbols;
   std::optional<SymbolId> binary_symbol;
+  lowering_internal::LoweringErrorSlot error_slot{};
   std::vector<SubqueryCallBinding> subqueries;
   std::vector<std::unique_ptr<PlanLowerer>> query_frames;
   ConstantFactoring constant_factoring = ConstantFactoring::Enabled;
@@ -169,7 +162,8 @@ struct RestoreExpressionRegisterOwner {
   ~RestoreExpressionRegisterOwner() { statement.expression_register_owner = std::monostate{}; }
 };
 
-class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServices,
+class PlanLowerer final : private lowering_internal::LoweringErrorContext,
+                          private lowering_internal::GlobalAggregateAccessServices,
                           private lowering_internal::GroupedAggregateServices {
  public:
   PlanLowerer(const PlanLowerer&) = delete;
@@ -214,7 +208,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> CreateStatementBuilder(CatalogVersion version);
 
   [[nodiscard]] LoweringResult<std::vector<ResultColumnMetadata>> EmitReadToBuilder();
-  [[nodiscard]] LowerPlanResult RunRead();
+  [[nodiscard]] LoweringResult<BytecodeProgram> RunRead();
 
   [[nodiscard]] LoweringResult<void> AddReadDescriptors();
 
@@ -372,21 +366,24 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<void> EmitInlineQuery(PlanLowerer& parent);
 
-  [[nodiscard]] LowerPlanResult RunMutation();
+  [[nodiscard]] LoweringResult<BytecodeProgram> RunMutation();
 
-  [[nodiscard]] LowerPlanResult RunInsert(const PhysicalInsertMutation& insert);
+  [[nodiscard]] LoweringResult<BytecodeProgram> RunInsert(const PhysicalInsertMutation& insert);
 
-  [[nodiscard]] LowerPlanResult RunDelete(const PhysicalDeleteMutation& delete_plan);
+  [[nodiscard]] LoweringResult<BytecodeProgram> RunDelete(
+      const PhysicalDeleteMutation& delete_plan);
 
-  [[nodiscard]] LowerPlanResult RunUpdate(const PhysicalUpdateMutation& update);
+  [[nodiscard]] LoweringResult<BytecodeProgram> RunUpdate(const PhysicalUpdateMutation& update);
 
-  [[nodiscard]] LowerPlanResult RunCreateTable(const PhysicalCreateTableMutation& create);
+  [[nodiscard]] LoweringResult<BytecodeProgram> RunCreateTable(
+      const PhysicalCreateTableMutation& create);
 
-  [[nodiscard]] LowerPlanResult RunCreateIndex(const PhysicalCreateIndexMutation& create);
+  [[nodiscard]] LoweringResult<BytecodeProgram> RunCreateIndex(
+      const PhysicalCreateIndexMutation& create);
 
-  [[nodiscard]] LowerPlanResult RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl);
+  [[nodiscard]] LoweringResult<BytecodeProgram> RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl);
 
-  [[nodiscard]] LowerPlanResult RunAnalyze(const PhysicalAnalyzeMutation& analyze);
+  [[nodiscard]] LoweringResult<BytecodeProgram> RunAnalyze(const PhysicalAnalyzeMutation& analyze);
 
   struct IndexNullScan {
     RegisterId pass;
@@ -992,12 +989,12 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] static std::optional<std::uint32_t> TargetColumnIndex(
       const BoundMutationTarget& target, ColumnId column) noexcept;
 
-  [[nodiscard]] static LoweringResult<bool> UpdateAssignmentsAffectIndex(
+  [[nodiscard]] LoweringResult<bool> UpdateAssignmentsAffectIndex(
       const BoundMutationTarget& target, std::span<const BoundUpdateAssignment> assignments,
       const BoundIndexMaintenance& index);
 
-  [[nodiscard]] static LoweringResult<bool> UpdateAffectsIndex(const BoundUpdate& update,
-                                                               const BoundIndexMaintenance& index);
+  [[nodiscard]] LoweringResult<bool> UpdateAffectsIndex(const BoundUpdate& update,
+                                                        const BoundIndexMaintenance& index);
 
   [[nodiscard]] LoweringResult<ConstantId> AddConstant(SqlValue value);
 
@@ -1162,7 +1159,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] std::expected<bool, PlanLoweringErrorCode> IsConstantNotJoin(
       BoundExpressionId id) const;
 
-  [[nodiscard]] static LoweringResult<void> NativeOriginFailure(PlanLoweringErrorCode code);
+  [[nodiscard]] LoweringResult<void> NativeOriginFailure(PlanLoweringErrorCode code);
 
   [[nodiscard]] std::expected<std::optional<BoundExpressionId>, PlanLoweringErrorCode>
   SimplifiedLogicalOperand(const BoundBinaryExpression& binary) const;
@@ -1189,9 +1186,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
                                                      const BoundTruthTestExpression& truth_test,
                                                      RegisterId destination);
 
-  [[nodiscard]] static LoweringResult<void> RejectConditionalValue();
+  [[nodiscard]] LoweringResult<void> RejectConditionalValue();
 
-  [[nodiscard]] static LoweringResult<void> PropagateEmissionFailure(PlanLoweringError&& error);
+  [[nodiscard]] static LoweringResult<void> PropagateEmissionFailure(
+      lowering_internal::LoweringFailure error) noexcept;
 
   [[nodiscard]] LoweringResult<void> FinishConditionalArm(Label end, Label next);
 
@@ -1722,8 +1720,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
                                                   ConflictAction statement_conflict,
                                                   bool check_rowid) noexcept;
 
-  [[nodiscard]] static LoweringResult<bool> HasUpdateReplaceConflict(
-      const BoundMutationTarget& target, const BoundUpdate& update);
+  [[nodiscard]] LoweringResult<bool> HasUpdateReplaceConflict(const BoundMutationTarget& target,
+                                                              const BoundUpdate& update);
 
   [[nodiscard]] bool NeedsExplicitNotNullChecks(const BoundMutationTarget& target,
                                                 ConflictAction statement_conflict,

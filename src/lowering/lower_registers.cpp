@@ -38,7 +38,7 @@ LoweringResult<void> PlanLowerer::BeginExpressionRegisterLayout() {
     }
     auto block = AllocateRegisters(*count);
     if (!block.has_value()) {
-      return std::unexpected(std::move(block.error()));
+      return std::unexpected(block.error());
     }
     expression_register_blocks_[index] = *block;
   }
@@ -77,10 +77,10 @@ LoweringResult<void> PlanLowerer::AllocateAggregateInvocationRegisters() {
     auto arguments = AllocateRegisters(invocation.arguments.size());
     auto result = AllocateRegisters(1);
     if (!arguments.has_value()) {
-      return std::unexpected(std::move(arguments.error()));
+      return std::unexpected(arguments.error());
     }
     if (!result.has_value()) {
-      return std::unexpected(std::move(result.error()));
+      return std::unexpected(result.error());
     }
     agg.argument_blocks[invocation_id.value()] = *arguments;
     agg.result_registers[invocation_id.value()] = *result;
@@ -103,10 +103,10 @@ LoweringResult<void> PlanLowerer::AllocateQueryAggregateInvocationRegisters() {
       auto arguments = AllocateRegisters(invocation.arguments.size());
       auto result = AllocateRegisters(1);
       if (!arguments.has_value()) {
-        return std::unexpected(std::move(arguments.error()));
+        return std::unexpected(arguments.error());
       }
       if (!result.has_value()) {
-        return std::unexpected(std::move(result.error()));
+        return std::unexpected(result.error());
       }
       agg.argument_blocks[id.value()] = *arguments;
       agg.result_registers[id.value()] = *result;
@@ -118,7 +118,7 @@ LoweringResult<void> PlanLowerer::AllocateQueryAggregateInvocationRegisters() {
 LoweringResult<void> PlanLowerer::AllocateAggregateResultRegisters() {
   auto result_block = AllocateRegisters(bound_select_->result_columns().size());
   if (!result_block.has_value()) {
-    return std::unexpected(std::move(result_block.error()));
+    return std::unexpected(result_block.error());
   }
   read_registers_->result_block_first = *result_block;
   return {};
@@ -130,7 +130,7 @@ LoweringResult<void> PlanLowerer::AllocateGlobalRepresentativeRegisters() {
   }
   auto representative = AllocateRegisters(global_representative_leaves_.size());
   if (!representative.has_value()) {
-    return std::unexpected(std::move(representative.error()));
+    return std::unexpected(representative.error());
   }
   auto& rv = read_registers_->EnsureRepVecs();
   rv.global_representative_registers.reserve(global_representative_leaves_.size());
@@ -149,13 +149,13 @@ LoweringResult<void> PlanLowerer::AllocateGlobalRepresentativeRegisters() {
     auto effect = AllocateRegisters(1);
     auto replacement = AllocateRegisters(1);
     if (!comparison.has_value()) {
-      return std::unexpected(std::move(comparison.error()));
+      return std::unexpected(comparison.error());
     }
     if (!effect.has_value()) {
-      return std::unexpected(std::move(effect.error()));
+      return std::unexpected(effect.error());
     }
     if (!replacement.has_value()) {
-      return std::unexpected(std::move(replacement.error()));
+      return std::unexpected(replacement.error());
     }
     read_registers_->global_representative_comparison_register = *comparison;
     read_registers_->global_representative_effect_register = *effect;
@@ -164,7 +164,7 @@ LoweringResult<void> PlanLowerer::AllocateGlobalRepresentativeRegisters() {
   }
   auto has_row = AllocateRegisters(1);
   if (!has_row.has_value()) {
-    return std::unexpected(std::move(has_row.error()));
+    return std::unexpected(has_row.error());
   }
   read_registers_->global_has_representative_row_register = *has_row;
   return {};
@@ -176,7 +176,7 @@ LoweringResult<void> PlanLowerer::AllocateGlobalLimitRegisters() {
   }
   auto limit_register = AllocateRegisters(1);
   if (!limit_register.has_value()) {
-    return std::unexpected(std::move(limit_register.error()));
+    return std::unexpected(limit_register.error());
   }
   read_registers_->limit_register = *limit_register;
   if (!limit_->offset.has_value()) {
@@ -187,16 +187,16 @@ LoweringResult<void> PlanLowerer::AllocateGlobalLimitRegisters() {
   auto one_register = AllocateRegisters(1);
   auto comparison_register = AllocateRegisters(1);
   if (!offset_register.has_value()) {
-    return std::unexpected(std::move(offset_register.error()));
+    return std::unexpected(offset_register.error());
   }
   if (!zero_register.has_value()) {
-    return std::unexpected(std::move(zero_register.error()));
+    return std::unexpected(zero_register.error());
   }
   if (!one_register.has_value()) {
-    return std::unexpected(std::move(one_register.error()));
+    return std::unexpected(one_register.error());
   }
   if (!comparison_register.has_value()) {
-    return std::unexpected(std::move(comparison_register.error()));
+    return std::unexpected(comparison_register.error());
   }
   read_registers_->offset_register = *offset_register;
   read_registers_->zero_register = *zero_register;
@@ -211,7 +211,7 @@ LoweringResult<void> PlanLowerer::AllocateIndexAccessRegisters(
   if (key_count != 0U) {
     auto key = AllocateRegisters(key_count);
     if (!key.has_value()) {
-      return std::unexpected(std::move(key.error()));
+      return std::unexpected(key.error());
     }
     read_registers_->index_key_first = *key;
     read_registers_->index_key_capacity = static_cast<std::uint32_t>(key_count);
@@ -219,7 +219,7 @@ LoweringResult<void> PlanLowerer::AllocateIndexAccessRegisters(
   if (two_pass_null_order) {
     auto pass = AllocateRegisters(1);
     if (!pass.has_value()) {
-      return std::unexpected(std::move(pass.error()));
+      return std::unexpected(pass.error());
     }
     read_registers_->index_null_pass = *pass;
   }
@@ -241,7 +241,7 @@ LoweringResult<void> PlanLowerer::AllocateIndexAccessRegisters(
         needed_regs > read_registers_->index_lookup_register_capacity) {
       auto rowid = AllocateRegisters(needed_regs);
       if (!rowid.has_value()) {
-        return std::unexpected(std::move(rowid.error()));
+        return std::unexpected(rowid.error());
       }
       read_registers_->index_rowid_register = *rowid;
       read_registers_->index_lookup_register_capacity = needed_regs;
@@ -254,7 +254,7 @@ LoweringResult<void> PlanLowerer::AllocateAccessRegisters(bool nullable_indexed_
   if (rowid_lookup_ != nullptr && rowid_lookup_->in_source.has_value()) {
     auto in_key = AllocateRegisters(1);
     if (!in_key.has_value()) {
-      return std::unexpected(std::move(in_key.error()));
+      return std::unexpected(in_key.error());
     }
     read_registers_->in_key_register = *in_key;
     return {};
@@ -268,7 +268,7 @@ LoweringResult<void> PlanLowerer::AllocateAccessRegisters(bool nullable_indexed_
   if (has_in_source) {
     auto in_key = AllocateRegisters(1);
     if (!in_key.has_value()) {
-      return std::unexpected(std::move(in_key.error()));
+      return std::unexpected(in_key.error());
     }
     read_registers_->in_key_register = *in_key;
   }
@@ -337,7 +337,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAccessRegisters(
   if (needs_in_key && !read_registers_->in_key_register.has_value()) {
     auto in_key = AllocateRegisters(1);
     if (!in_key.has_value()) {
-      return std::unexpected(std::move(in_key.error()));
+      return std::unexpected(in_key.error());
     }
     read_registers_->in_key_register = *in_key;
   }
@@ -372,10 +372,10 @@ LoweringResult<void> PlanLowerer::AllocateRowIdRangeRegisters(
   auto rowid = AllocateRegisters(1);
   auto comparison = AllocateRegisters(1);
   if (!rowid.has_value()) {
-    return std::unexpected(std::move(rowid.error()));
+    return std::unexpected(rowid.error());
   }
   if (!comparison.has_value()) {
-    return std::unexpected(std::move(comparison.error()));
+    return std::unexpected(comparison.error());
   }
   read_registers_->rowid_range_end = lowering_internal::RowIdRangeEndRegisters{
       .rowid = *rowid,
@@ -693,7 +693,7 @@ LoweringResult<void> PlanLowerer::BuildAggregateModifierRegisterLayout() {
       }
       auto record = AllocateRegisters(field_count);
       if (!record.has_value()) {
-        return std::unexpected(std::move(record.error()));
+        return std::unexpected(record.error());
       }
       const auto order_key_count = static_cast<std::uint32_t>(invocation.order_by.size());
       const auto record_field_count = static_cast<std::uint32_t>(field_count);
@@ -738,7 +738,7 @@ LoweringResult<void> PlanLowerer::BuildAggregateModifierRegisterLayout() {
       !read_registers_->global_modifier_seen_row_register.has_value()) {
     auto seen = AllocateRegisters(1);
     if (!seen.has_value()) {
-      return std::unexpected(std::move(seen.error()));
+      return std::unexpected(seen.error());
     }
     read_registers_->global_modifier_seen_row_register = *seen;
   }
@@ -820,16 +820,16 @@ LoweringResult<void> PlanLowerer::AllocateOrderBlockRegisters() {
   auto comparison = AllocateRegisters(1);
   auto record = AllocateRegisters(1);
   if (!previous.has_value()) {
-    return std::unexpected(std::move(previous.error()));
+    return std::unexpected(previous.error());
   }
   if (!present.has_value()) {
-    return std::unexpected(std::move(present.error()));
+    return std::unexpected(present.error());
   }
   if (!comparison.has_value()) {
-    return std::unexpected(std::move(comparison.error()));
+    return std::unexpected(comparison.error());
   }
   if (!record.has_value()) {
-    return std::unexpected(std::move(record.error()));
+    return std::unexpected(record.error());
   }
   read_registers_->order_block_registers = OrderBlockRegisters{
       .prefix_previous_first = *previous,
@@ -850,7 +850,7 @@ LoweringResult<void> PlanLowerer::AllocateGroupedOutputRegisters() {
   const std::size_t field_count = sort_->terms.size() + sort_->payload_expressions.size();
   auto sorter_record = AllocateRegisters(field_count);
   if (!sorter_record.has_value()) {
-    return std::unexpected(std::move(sorter_record.error()));
+    return std::unexpected(sorter_record.error());
   }
   read_registers_->sorter_record_first = *sorter_record;
   return {};
@@ -865,16 +865,16 @@ LoweringResult<void> PlanLowerer::AllocateGroupedLimitRegisters() {
   auto one_register = AllocateRegisters(1);
   auto negative_register = AllocateRegisters(1);
   if (!limit_register.has_value()) {
-    return std::unexpected(std::move(limit_register.error()));
+    return std::unexpected(limit_register.error());
   }
   if (!zero_register.has_value()) {
-    return std::unexpected(std::move(zero_register.error()));
+    return std::unexpected(zero_register.error());
   }
   if (!one_register.has_value()) {
-    return std::unexpected(std::move(one_register.error()));
+    return std::unexpected(one_register.error());
   }
   if (!negative_register.has_value()) {
-    return std::unexpected(std::move(negative_register.error()));
+    return std::unexpected(negative_register.error());
   }
   read_registers_->limit_register = *limit_register;
   read_registers_->zero_register = *zero_register;
@@ -885,10 +885,10 @@ LoweringResult<void> PlanLowerer::AllocateGroupedLimitRegisters() {
     auto offset_register = AllocateRegisters(1);
     auto comparison_register = AllocateRegisters(1);
     if (!offset_register.has_value()) {
-      return std::unexpected(std::move(offset_register.error()));
+      return std::unexpected(offset_register.error());
     }
     if (!comparison_register.has_value()) {
-      return std::unexpected(std::move(comparison_register.error()));
+      return std::unexpected(comparison_register.error());
     }
     read_registers_->offset_register = *offset_register;
     read_registers_->comparison_register = *comparison_register;
@@ -899,7 +899,7 @@ LoweringResult<void> PlanLowerer::AllocateGroupedLimitRegisters() {
   }
   auto top_n_bound = AllocateRegisters(1);
   if (!top_n_bound.has_value()) {
-    return std::unexpected(std::move(top_n_bound.error()));
+    return std::unexpected(top_n_bound.error());
   }
   read_registers_->top_n_bound_register = *top_n_bound;
   if (!limit_->offset.has_value()) {
@@ -908,10 +908,10 @@ LoweringResult<void> PlanLowerer::AllocateGroupedLimitRegisters() {
   auto maximum_integer = AllocateRegisters(1);
   auto bound_room = AllocateRegisters(1);
   if (!maximum_integer.has_value()) {
-    return std::unexpected(std::move(maximum_integer.error()));
+    return std::unexpected(maximum_integer.error());
   }
   if (!bound_room.has_value()) {
-    return std::unexpected(std::move(bound_room.error()));
+    return std::unexpected(bound_room.error());
   }
   read_registers_->maximum_integer_register = *maximum_integer;
   read_registers_->bound_room_register = *bound_room;
@@ -924,16 +924,16 @@ LoweringResult<void> PlanLowerer::AllocateGroupedStateRegisters() {
   auto has_group = AllocateRegisters(1);
   auto group_comparison = AllocateRegisters(1);
   if (!current_group.has_value()) {
-    return std::unexpected(std::move(current_group.error()));
+    return std::unexpected(current_group.error());
   }
   if (!previous_group.has_value()) {
-    return std::unexpected(std::move(previous_group.error()));
+    return std::unexpected(previous_group.error());
   }
   if (!has_group.has_value()) {
-    return std::unexpected(std::move(has_group.error()));
+    return std::unexpected(has_group.error());
   }
   if (!group_comparison.has_value()) {
-    return std::unexpected(std::move(group_comparison.error()));
+    return std::unexpected(group_comparison.error());
   }
   read_registers_->grouped_current_group_first = *current_group;
   read_registers_->grouped_previous_group_first = *previous_group;
@@ -948,7 +948,7 @@ LoweringResult<void> PlanLowerer::AllocateGroupedRepresentativeRegisters() {
   }
   auto representative = AllocateRegisters(aggregate_program_->representative_leaves.size());
   if (!representative.has_value()) {
-    return std::unexpected(std::move(representative.error()));
+    return std::unexpected(representative.error());
   }
   auto& rv = read_registers_->EnsureRepVecs();
   rv.grouped_representative_registers.reserve(aggregate_program_->representative_leaves.size());
@@ -968,10 +968,10 @@ LoweringResult<void> PlanLowerer::AllocateGroupedRepresentativeRegisters() {
   auto effect = AllocateRegisters(1);
   auto replacement = AllocateRegisters(1);
   if (!effect.has_value()) {
-    return std::unexpected(std::move(effect.error()));
+    return std::unexpected(effect.error());
   }
   if (!replacement.has_value()) {
-    return std::unexpected(std::move(replacement.error()));
+    return std::unexpected(replacement.error());
   }
   read_registers_->grouped_representative_effect_register = *effect;
   read_registers_->grouped_representative_replace_register = *replacement;
@@ -985,7 +985,7 @@ LoweringResult<void> PlanLowerer::AllocateGroupedSortedRegisters() {
   if (CanUseHashGroupMode()) {
     auto step_record = AllocateRegisters(HashGroupStepValueCount());
     if (!step_record.has_value()) {
-      return std::unexpected(std::move(step_record.error()));
+      return std::unexpected(step_record.error());
     }
     read_registers_->grouped_sorter_record_first = *step_record;
     return {};
@@ -997,10 +997,10 @@ LoweringResult<void> PlanLowerer::AllocateGroupedSortedRegisters() {
   auto retained_registers = AllocateRegisters(retained.size());
   auto sorter_record = AllocateRegisters(aggregate_program_->group_by.size() + retained.size());
   if (!retained_registers.has_value()) {
-    return std::unexpected(std::move(retained_registers.error()));
+    return std::unexpected(retained_registers.error());
   }
   if (!sorter_record.has_value()) {
-    return std::unexpected(std::move(sorter_record.error()));
+    return std::unexpected(sorter_record.error());
   }
   read_registers_->grouped_sorter_record_first = *sorter_record;
   if (retained.empty()) {
@@ -1082,7 +1082,7 @@ LoweringResult<void> PlanLowerer::BuildReadRegisterLayout() {
 
   auto result_block = AllocateRegisters(bound_select_->result_columns().size());
   if (!result_block.has_value()) {
-    return std::unexpected(std::move(result_block.error()));
+    return std::unexpected(result_block.error());
   }
   read_registers_->result_block_first = *result_block;
 
@@ -1090,7 +1090,7 @@ LoweringResult<void> PlanLowerer::BuildReadRegisterLayout() {
     const std::size_t field_count = sort_->terms.size() + sort_->payload_expressions.size();
     auto sorter_record = AllocateRegisters(field_count);
     if (!sorter_record.has_value()) {
-      return std::unexpected(std::move(sorter_record.error()));
+      return std::unexpected(sorter_record.error());
     }
     read_registers_->sorter_record_first = *sorter_record;
   }
@@ -1101,7 +1101,7 @@ LoweringResult<void> PlanLowerer::BuildReadRegisterLayout() {
   if (limit_ != nullptr) {
     auto limit_register = AllocateRegisters(1);
     if (!limit_register.has_value()) {
-      return std::unexpected(std::move(limit_register.error()));
+      return std::unexpected(limit_register.error());
     }
     read_registers_->limit_register = *limit_register;
 
@@ -1111,16 +1111,16 @@ LoweringResult<void> PlanLowerer::BuildReadRegisterLayout() {
       auto one_register = AllocateRegisters(1);
       auto comparison_register = AllocateRegisters(1);
       if (!offset_register.has_value()) {
-        return std::unexpected(std::move(offset_register.error()));
+        return std::unexpected(offset_register.error());
       }
       if (!zero_register.has_value()) {
-        return std::unexpected(std::move(zero_register.error()));
+        return std::unexpected(zero_register.error());
       }
       if (!one_register.has_value()) {
-        return std::unexpected(std::move(one_register.error()));
+        return std::unexpected(one_register.error());
       }
       if (!comparison_register.has_value()) {
-        return std::unexpected(std::move(comparison_register.error()));
+        return std::unexpected(comparison_register.error());
       }
       read_registers_->offset_register = *offset_register;
       read_registers_->zero_register = *zero_register;
@@ -1132,20 +1132,20 @@ LoweringResult<void> PlanLowerer::BuildReadRegisterLayout() {
       if (!read_registers_->zero_register.has_value()) {
         auto zero_register = AllocateRegisters(1);
         if (!zero_register.has_value()) {
-          return std::unexpected(std::move(zero_register.error()));
+          return std::unexpected(zero_register.error());
         }
         read_registers_->zero_register = *zero_register;
       }
       if (!read_registers_->one_register.has_value()) {
         auto one_register = AllocateRegisters(1);
         if (!one_register.has_value()) {
-          return std::unexpected(std::move(one_register.error()));
+          return std::unexpected(one_register.error());
         }
         read_registers_->one_register = *one_register;
       }
       auto negative_register = AllocateRegisters(1);
       if (!negative_register.has_value()) {
-        return std::unexpected(std::move(negative_register.error()));
+        return std::unexpected(negative_register.error());
       }
       read_registers_->negative_limit_register = *negative_register;
     }
@@ -1153,17 +1153,17 @@ LoweringResult<void> PlanLowerer::BuildReadRegisterLayout() {
     if (HasOrdering() && sort_->strategy == PhysicalSortStrategy::RuntimeLimit) {
       auto top_n_bound = AllocateRegisters(1);
       if (!top_n_bound.has_value()) {
-        return std::unexpected(std::move(top_n_bound.error()));
+        return std::unexpected(top_n_bound.error());
       }
       read_registers_->top_n_bound_register = *top_n_bound;
       if (limit_->offset.has_value()) {
         auto maximum_integer = AllocateRegisters(1);
         auto bound_room = AllocateRegisters(1);
         if (!maximum_integer.has_value()) {
-          return std::unexpected(std::move(maximum_integer.error()));
+          return std::unexpected(maximum_integer.error());
         }
         if (!bound_room.has_value()) {
-          return std::unexpected(std::move(bound_room.error()));
+          return std::unexpected(bound_room.error());
         }
         read_registers_->maximum_integer_register = *maximum_integer;
         read_registers_->bound_room_register = *bound_room;
@@ -1191,22 +1191,22 @@ LoweringResult<void> PlanLowerer::BuildDistinctRegisterLayout() {
 
   auto result_block = AllocateRegisters(bound_select_->result_columns().size());
   if (!result_block.has_value()) {
-    return std::unexpected(std::move(result_block.error()));
+    return std::unexpected(result_block.error());
   }
   read_registers_->result_block_first = *result_block;
 
   if (distinct_->strategy == PhysicalDistinctStrategy::OrderedStream) {
     auto previous_block = AllocateRegisters(bound_select_->result_columns().size());
     if (!previous_block.has_value()) {
-      return std::unexpected(std::move(previous_block.error()));
+      return std::unexpected(previous_block.error());
     }
     auto has_previous = AllocateRegisters(1);
     if (!has_previous.has_value()) {
-      return std::unexpected(std::move(has_previous.error()));
+      return std::unexpected(has_previous.error());
     }
     auto comparison_register = AllocateRegisters(1);
     if (!comparison_register.has_value()) {
-      return std::unexpected(std::move(comparison_register.error()));
+      return std::unexpected(comparison_register.error());
     }
     read_registers_->distinct_stream_registers = StreamingDistinctRegisters{
         .previous_first = *previous_block,
@@ -1220,7 +1220,7 @@ LoweringResult<void> PlanLowerer::BuildDistinctRegisterLayout() {
     const std::size_t field_count = layout.key_values.size() + layout.payload_values.size();
     auto sorter_record = AllocateRegisters(field_count);
     if (!sorter_record.has_value()) {
-      return std::unexpected(std::move(sorter_record.error()));
+      return std::unexpected(sorter_record.error());
     }
     read_registers_->sorter_record_first = *sorter_record;
   }
@@ -1228,7 +1228,7 @@ LoweringResult<void> PlanLowerer::BuildDistinctRegisterLayout() {
   if (limit_ != nullptr) {
     auto limit_register = AllocateRegisters(1);
     if (!limit_register.has_value()) {
-      return std::unexpected(std::move(limit_register.error()));
+      return std::unexpected(limit_register.error());
     }
     read_registers_->limit_register = *limit_register;
 
@@ -1238,16 +1238,16 @@ LoweringResult<void> PlanLowerer::BuildDistinctRegisterLayout() {
       auto one_register = AllocateRegisters(1);
       auto comparison_register = AllocateRegisters(1);
       if (!offset_register.has_value()) {
-        return std::unexpected(std::move(offset_register.error()));
+        return std::unexpected(offset_register.error());
       }
       if (!zero_register.has_value()) {
-        return std::unexpected(std::move(zero_register.error()));
+        return std::unexpected(zero_register.error());
       }
       if (!one_register.has_value()) {
-        return std::unexpected(std::move(one_register.error()));
+        return std::unexpected(one_register.error());
       }
       if (!comparison_register.has_value()) {
-        return std::unexpected(std::move(comparison_register.error()));
+        return std::unexpected(comparison_register.error());
       }
       read_registers_->offset_register = *offset_register;
       read_registers_->zero_register = *zero_register;
@@ -1259,20 +1259,20 @@ LoweringResult<void> PlanLowerer::BuildDistinctRegisterLayout() {
       if (!read_registers_->zero_register.has_value()) {
         auto zero_register = AllocateRegisters(1);
         if (!zero_register.has_value()) {
-          return std::unexpected(std::move(zero_register.error()));
+          return std::unexpected(zero_register.error());
         }
         read_registers_->zero_register = *zero_register;
       }
       if (!read_registers_->one_register.has_value()) {
         auto one_register = AllocateRegisters(1);
         if (!one_register.has_value()) {
-          return std::unexpected(std::move(one_register.error()));
+          return std::unexpected(one_register.error());
         }
         read_registers_->one_register = *one_register;
       }
       auto negative_register = AllocateRegisters(1);
       if (!negative_register.has_value()) {
-        return std::unexpected(std::move(negative_register.error()));
+        return std::unexpected(negative_register.error());
       }
       read_registers_->negative_limit_register = *negative_register;
     }
@@ -1298,7 +1298,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
           lookup != nullptr && lookup->in_source.has_value()) {
         auto in_key = AllocateRegisters(1);
         if (!in_key.has_value()) {
-          return std::unexpected(std::move(in_key.error()));
+          return std::unexpected(in_key.error());
         }
         source.in_key_register = *in_key;
       } else if (const auto* scan = std::get_if<PhysicalIndexScanNode>(&source.access->payload);
@@ -1310,7 +1310,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
         if (capacity != 0U) {
           auto keys = AllocateRegisters(capacity);
           if (!keys.has_value()) {
-            return std::unexpected(std::move(keys.error()));
+            return std::unexpected(keys.error());
           }
           source.access_key_first = *keys;
           source.access_key_capacity = static_cast<std::uint32_t>(capacity);
@@ -1318,7 +1318,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
         if (scan->two_pass_null_order || scan->like_blob_fallback) {
           auto pass = AllocateRegisters(1);
           if (!pass.has_value()) {
-            return std::unexpected(std::move(pass.error()));
+            return std::unexpected(pass.error());
           }
           source.index_null_pass = *pass;
         }
@@ -1327,7 +1327,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
             })) {
           auto in_key = AllocateRegisters(1);
           if (!in_key.has_value()) {
-            return std::unexpected(std::move(in_key.error()));
+            return std::unexpected(in_key.error());
           }
           source.in_key_register = *in_key;
         }
@@ -1348,7 +1348,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
               needed_regs > read_registers_->index_lookup_register_capacity) {
             auto rowid = AllocateRegisters(needed_regs);
             if (!rowid.has_value()) {
-              return std::unexpected(std::move(rowid.error()));
+              return std::unexpected(rowid.error());
             }
             read_registers_->index_rowid_register = *rowid;
             read_registers_->index_lookup_register_capacity = needed_regs;
@@ -1358,7 +1358,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
                  range != nullptr && RowIdRangeHasEnd(*range)) {
         auto key = AllocateRegisters(1);
         if (!key.has_value()) {
-          return std::unexpected(std::move(key.error()));
+          return std::unexpected(key.error());
         }
         source.access_key_first = *key;
         source.access_key_capacity = 1U;
@@ -1378,10 +1378,10 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
         auto record =
             AllocateRegisters(key_cols + automatic->covering_columns.size() + extra_rowid);
         if (!keys.has_value()) {
-          return std::unexpected(std::move(keys.error()));
+          return std::unexpected(keys.error());
         }
         if (!record.has_value()) {
-          return std::unexpected(std::move(record.error()));
+          return std::unexpected(record.error());
         }
         source.access_key_first = *keys;
         source.access_key_capacity = static_cast<std::uint32_t>(key_regs);
@@ -1390,7 +1390,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
       if (source.join != nullptr && SourceJoinPreservesLeft(source.join->join)) {
         auto matched = AllocateRegisters(1);
         if (!matched.has_value()) {
-          return std::unexpected(std::move(matched.error()));
+          return std::unexpected(matched.error());
         }
         source.matched = *matched;
       }
@@ -1413,10 +1413,10 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
         auto mode = AllocateRegisters(1);
         auto keys = AllocateRegisters(key_count);
         if (!mode.has_value()) {
-          return std::unexpected(std::move(mode.error()));
+          return std::unexpected(mode.error());
         }
         if (!keys.has_value()) {
-          return std::unexpected(std::move(keys.error()));
+          return std::unexpected(keys.error());
         }
         source.replay_mode = *mode;
         source.right_key_first = *keys;
@@ -1433,16 +1433,16 @@ LoweringResult<void> PlanLowerer::AllocateStreamingLimitRegisters(bool offset) {
   auto one = AllocateRegisters(1);
   auto negative = AllocateRegisters(1);
   if (!limit.has_value()) {
-    return std::unexpected(std::move(limit.error()));
+    return std::unexpected(limit.error());
   }
   if (!zero.has_value()) {
-    return std::unexpected(std::move(zero.error()));
+    return std::unexpected(zero.error());
   }
   if (!one.has_value()) {
-    return std::unexpected(std::move(one.error()));
+    return std::unexpected(one.error());
   }
   if (!negative.has_value()) {
-    return std::unexpected(std::move(negative.error()));
+    return std::unexpected(negative.error());
   }
   read_registers_->limit_register = *limit;
   read_registers_->zero_register = *zero;
@@ -1452,10 +1452,10 @@ LoweringResult<void> PlanLowerer::AllocateStreamingLimitRegisters(bool offset) {
     auto count = AllocateRegisters(1);
     auto comparison = AllocateRegisters(1);
     if (!count.has_value()) {
-      return std::unexpected(std::move(count.error()));
+      return std::unexpected(count.error());
     }
     if (!comparison.has_value()) {
-      return std::unexpected(std::move(comparison.error()));
+      return std::unexpected(comparison.error());
     }
     read_registers_->offset_register = *count;
     read_registers_->comparison_register = *comparison;
@@ -1498,7 +1498,7 @@ LoweringResult<void> PlanLowerer::PrepareNativeProducerScopes() {
     const PhysicalNodeId root = native_producers_[index].root;
     auto last = NativeBoundaryCore(root, true);
     if (!last.has_value()) {
-      return std::unexpected(std::move(last.error()));
+      return std::unexpected(last.error());
     }
     PhysicalNodeId node = root;
     const PhysicalCompoundNode* merge = nullptr;
@@ -1519,12 +1519,12 @@ LoweringResult<void> PlanLowerer::PrepareNativeProducerScopes() {
     }
     auto first = NativeBoundaryCore(root, false);
     if (!first.has_value()) {
-      return std::unexpected(std::move(first.error()));
+      return std::unexpected(first.error());
     }
     if (merge != nullptr) {
       auto merge_last = NativeBoundaryCore(node, true);
       if (!merge_last.has_value()) {
-        return std::unexpected(std::move(merge_last.error()));
+        return std::unexpected(merge_last.error());
       }
       native_producers_[index].merge = node;
       first = *merge_last + 1U;
@@ -1633,14 +1633,14 @@ LoweringResult<void> PlanLowerer::BuildNativeRegisterLayout() {
                               std::size_t count = 1U) -> LoweringResult<void> {
         auto registers = AllocateRegisters(count);
         if (!registers.has_value()) {
-          return std::unexpected(std::move(registers.error()));
+          return std::unexpected(registers.error());
         }
         slot = *registers;
         return {};
       };
       auto result = AllocateRegisters(bound_select_->result_columns().size());
       if (!result.has_value()) {
-        return std::unexpected(std::move(result.error()));
+        return std::unexpected(result.error());
       }
       read_registers_->result_block_first = *result;
       const auto& producer = native_producers_[index];
@@ -1757,7 +1757,7 @@ LoweringResult<void> PlanLowerer::BuildStreamingRegisterLayout() {
   }
   auto result_block = AllocateRegisters(bound_select_->result_columns().size());
   if (!result_block.has_value()) {
-    return std::unexpected(std::move(result_block.error()));
+    return std::unexpected(result_block.error());
   }
   read_registers_->result_block_first = *result_block;
   if (auto sources = AllocateStreamingCoreRegisters(streaming_cores_); !sources.has_value()) {
@@ -1780,7 +1780,7 @@ LoweringResult<void> PlanLowerer::BuildStreamingRegisterLayout() {
       ephemeral_set_compound_->operation != CompoundOperator::Union) {
     auto flag = AllocateRegisters(1);
     if (!flag.has_value()) {
-      return std::unexpected(std::move(flag.error()));
+      return std::unexpected(flag.error());
     }
     read_registers_->ephemeral_set_has_left = *flag;
   }
@@ -1794,7 +1794,7 @@ LoweringResult<void> PlanLowerer::AllocateReadConstantRegisters() {
     }
     auto allocated = AllocateRegisters(1);
     if (!allocated.has_value()) {
-      return std::unexpected(std::move(allocated.error()));
+      return std::unexpected(allocated.error());
     }
     *slot = *allocated;
   }
@@ -1809,7 +1809,7 @@ LoweringResult<void> PlanLowerer::AllocateRegisterPool(std::size_t count,
   }
   auto first = AllocateRegisters(count);
   if (!first.has_value()) {
-    return std::unexpected(std::move(first.error()));
+    return std::unexpected(first.error());
   }
   output->reserve(count);
   for (std::size_t index = 0; index < count; ++index) {
@@ -1902,7 +1902,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
   if (has_global_representatives) {
     auto has_row = AllocateRegisters(1);
     if (!has_row.has_value()) {
-      return std::unexpected(std::move(has_row.error()));
+      return std::unexpected(has_row.error());
     }
     read_registers_->global_has_representative_row_register = *has_row;
   }
@@ -1911,13 +1911,13 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
     auto effect = AllocateRegisters(1);
     auto replacement = AllocateRegisters(1);
     if (!comparison.has_value()) {
-      return std::unexpected(std::move(comparison.error()));
+      return std::unexpected(comparison.error());
     }
     if (!effect.has_value()) {
-      return std::unexpected(std::move(effect.error()));
+      return std::unexpected(effect.error());
     }
     if (!replacement.has_value()) {
-      return std::unexpected(std::move(replacement.error()));
+      return std::unexpected(replacement.error());
     }
     read_registers_->global_representative_comparison_register = *comparison;
     read_registers_->global_representative_effect_register = *effect;
@@ -1930,16 +1930,16 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
     auto has_group = AllocateRegisters(1);
     auto comparison = AllocateRegisters(1);
     if (!current.has_value()) {
-      return std::unexpected(std::move(current.error()));
+      return std::unexpected(current.error());
     }
     if (!previous.has_value()) {
-      return std::unexpected(std::move(previous.error()));
+      return std::unexpected(previous.error());
     }
     if (!has_group.has_value()) {
-      return std::unexpected(std::move(has_group.error()));
+      return std::unexpected(has_group.error());
     }
     if (!comparison.has_value()) {
-      return std::unexpected(std::move(comparison.error()));
+      return std::unexpected(comparison.error());
     }
     read_registers_->grouped_current_group_first = *current;
     read_registers_->grouped_previous_group_first = *previous;
@@ -1958,10 +1958,10 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
     auto effect = AllocateRegisters(1);
     auto replacement = AllocateRegisters(1);
     if (!effect.has_value()) {
-      return std::unexpected(std::move(effect.error()));
+      return std::unexpected(effect.error());
     }
     if (!replacement.has_value()) {
-      return std::unexpected(std::move(replacement.error()));
+      return std::unexpected(replacement.error());
     }
     read_registers_->grouped_representative_effect_register = *effect;
     read_registers_->grouped_representative_replace_register = *replacement;
@@ -1977,7 +1977,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
   if (maximum_grouped_sorter_fields != 0U) {
     auto record = AllocateRegisters(maximum_grouped_sorter_fields);
     if (!record.has_value()) {
-      return std::unexpected(std::move(record.error()));
+      return std::unexpected(record.error());
     }
     read_registers_->grouped_sorter_record_first = *record;
   }
@@ -2007,17 +2007,17 @@ LoweringResult<void> PlanLowerer::BuildInsertRegisterLayout() {
   const BoundMutationTarget& target = bound_insert_->target();
   auto values = AllocateRegisters(target.columns.size());
   if (!values.has_value()) {
-    return std::unexpected(std::move(values.error()));
+    return std::unexpected(values.error());
   }
   mut_->insert_values_first = *values;
   auto rowid = AllocateRegisters(1);
   if (!rowid.has_value()) {
-    return std::unexpected(std::move(rowid.error()));
+    return std::unexpected(rowid.error());
   }
   mut_->insert_rowid_register = *rowid;
   auto record = AllocateRegisters(1);
   if (!record.has_value()) {
-    return std::unexpected(std::move(record.error()));
+    return std::unexpected(record.error());
   }
   mut_->insert_record_register = *record;
   if (auto index_key = AllocateMutationIndexKeyRegisters(target); !index_key.has_value()) {
@@ -2032,24 +2032,24 @@ LoweringResult<void> PlanLowerer::BuildInsertRegisterLayout() {
       })) {
     auto conflict_reg = AllocateRegisters(1);
     if (!conflict_reg.has_value()) {
-      return std::unexpected(std::move(conflict_reg.error()));
+      return std::unexpected(conflict_reg.error());
     }
     mut_->mutation_conflict_rowid_register = *conflict_reg;
   }
   if (has_do_update) {
     auto target_row = AllocateRegisters(target.columns.size());
     if (!target_row.has_value()) {
-      return std::unexpected(std::move(target_row.error()));
+      return std::unexpected(target_row.error());
     }
     mut_->upsert_target_row_first = *target_row;
     auto new_values = AllocateRegisters(target.columns.size());
     if (!new_values.has_value()) {
-      return std::unexpected(std::move(new_values.error()));
+      return std::unexpected(new_values.error());
     }
     mut_->upsert_new_values_first = *new_values;
     auto new_rowid = AllocateRegisters(1);
     if (!new_rowid.has_value()) {
-      return std::unexpected(std::move(new_rowid.error()));
+      return std::unexpected(new_rowid.error());
     }
     mut_->upsert_new_rowid_register = *new_rowid;
   }
@@ -2057,14 +2057,14 @@ LoweringResult<void> PlanLowerer::BuildInsertRegisterLayout() {
       TargetNeedsDynamicConflictDelete(target)) {
     auto conflict_row = AllocateRegisters(target.columns.size());
     if (!conflict_row.has_value()) {
-      return std::unexpected(std::move(conflict_row.error()));
+      return std::unexpected(conflict_row.error());
     }
     mut_->conflict_row_first = *conflict_row;
   }
   if (target.autoincrement) {
     auto autoinc_regs = AllocateRegisters(3);
     if (!autoinc_regs.has_value()) {
-      return std::unexpected(std::move(autoinc_regs.error()));
+      return std::unexpected(autoinc_regs.error());
     }
     mut_->autoinc_state_first = *autoinc_regs;
   }
@@ -2080,7 +2080,7 @@ LoweringResult<void> PlanLowerer::AllocateMutationIndexKeyRegisters(
   if (maximum_index_terms > 0U) {
     auto index_key = AllocateRegisters(maximum_index_terms);
     if (!index_key.has_value()) {
-      return std::unexpected(std::move(index_key.error()));
+      return std::unexpected(index_key.error());
     }
     mut_->mutation_index_key_first = *index_key;
     mut_->mutation_index_key_capacity = static_cast<std::uint32_t>(maximum_index_terms);
@@ -2091,7 +2091,7 @@ LoweringResult<void> PlanLowerer::AllocateMutationIndexKeyRegisters(
 LoweringResult<void> PlanLowerer::AllocateSourceSnapshotRegisters() {
   auto source = AllocateRegisters(source_columns_.size());
   if (!source.has_value()) {
-    return std::unexpected(std::move(source.error()));
+    return std::unexpected(source.error());
   }
   source_snapshot_registers_.reserve(source_columns_.size());
   for (std::size_t index = 0; index < source_columns_.size(); ++index) {
@@ -2099,7 +2099,7 @@ LoweringResult<void> PlanLowerer::AllocateSourceSnapshotRegisters() {
   }
   auto rowid = AllocateRegisters(1);
   if (!rowid.has_value()) {
-    return std::unexpected(std::move(rowid.error()));
+    return std::unexpected(rowid.error());
   }
   source_rowid_register_ = *rowid;
   return {};
@@ -2124,7 +2124,7 @@ LoweringResult<void> PlanLowerer::BuildDeleteRegisterLayout(
       delete_plan.access.upper_bound.has_value()) {
     auto end_regs = AllocateRegisters(2);
     if (!end_regs.has_value()) {
-      return std::unexpected(std::move(end_regs.error()));
+      return std::unexpected(end_regs.error());
     }
     read_registers_->rowid_range_end = lowering_internal::RowIdRangeEndRegisters{
         .rowid = *end_regs,
@@ -2198,7 +2198,7 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
   } else {
     auto values = AllocateRegisters(target.columns.size());
     if (!values.has_value()) {
-      return std::unexpected(std::move(values.error()));
+      return std::unexpected(values.error());
     }
     mut_->update_values_first = *values;
   }
@@ -2207,13 +2207,13 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
   } else {
     auto new_rowid = AllocateRegisters(1);
     if (!new_rowid.has_value()) {
-      return std::unexpected(std::move(new_rowid.error()));
+      return std::unexpected(new_rowid.error());
     }
     mut_->update_new_rowid_register = *new_rowid;
   }
   auto record = AllocateRegisters(1);
   if (!record.has_value()) {
-    return std::unexpected(std::move(record.error()));
+    return std::unexpected(record.error());
   }
   mut_->update_record_register = *record;
   if (auto index_key = AllocateMutationIndexKeyRegisters(bound_update_->target());
@@ -2224,19 +2224,19 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
                           [](const BoundIndexMaintenance& index) { return index.unique; })) {
     auto conflict_reg = AllocateRegisters(1);
     if (!conflict_reg.has_value()) {
-      return std::unexpected(std::move(conflict_reg.error()));
+      return std::unexpected(conflict_reg.error());
     }
     mut_->mutation_conflict_rowid_register = *conflict_reg;
   }
   if (TargetNeedsDynamicConflictDelete(target)) {
     auto has_replace = HasUpdateReplaceConflict(target, *bound_update_);
     if (!has_replace.has_value()) {
-      return std::unexpected(std::move(has_replace.error()));
+      return std::unexpected(has_replace.error());
     }
     if (*has_replace) {
       auto conflict_row = AllocateRegisters(target.columns.size());
       if (!conflict_row.has_value()) {
-        return std::unexpected(std::move(conflict_row.error()));
+        return std::unexpected(conflict_row.error());
       }
       mut_->conflict_row_first = *conflict_row;
     }
@@ -2245,7 +2245,7 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
       update.access.upper_bound.has_value()) {
     auto end_regs = AllocateRegisters(2);
     if (!end_regs.has_value()) {
-      return std::unexpected(std::move(end_regs.error()));
+      return std::unexpected(end_regs.error());
     }
     read_registers_->rowid_range_end = lowering_internal::RowIdRangeEndRegisters{
         .rowid = *end_regs,

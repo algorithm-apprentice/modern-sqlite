@@ -5,14 +5,14 @@ namespace modern_sqlite::lowering_detail {
 PlanLowerer::EmissionStepResult PlanLowerer::CompleteEmission(LoweringResult<void> emitted,
                                                               std::optional<RegisterId> value) {
   if (!emitted.has_value()) {
-    return std::unexpected(std::move(emitted.error()));
+    return std::unexpected(emitted.error());
   }
   return EmissionStep{EmissionComplete{.value = value}};
 }
 
 PlanLowerer::EmissionStepResult PlanLowerer::CompleteValueEmission(RegisterId output,
                                                                    LoweringResult<void> emitted) {
-  return CompleteEmission(std::move(emitted), output);
+  return CompleteEmission(emitted, output);
 }
 
 PlanLowerer::EmissionStepResult PlanLowerer::DescendValue(
@@ -29,7 +29,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::DescendValue(
 PlanLowerer::EmissionStepResult PlanLowerer::DescendPreferred(BoundExpressionId id) {
   auto home = Home(id);
   if (!home.has_value()) {
-    return std::unexpected(std::move(home.error()));
+    return std::unexpected(home.error());
   }
   return DescendValue(id, *home, ValueDestination::Preferred);
 }
@@ -73,7 +73,7 @@ LoweringResult<void> PlanLowerer::EmitOperationLoop(EmissionRequest request) {
                                                          : BeginValueEmission(current);
     resume = false;
     if (!step.has_value()) {
-      return PropagateEmissionFailure(std::move(step.error()));
+      return PropagateEmissionFailure(step.error());
     }
     if (const auto* child = std::get_if<EmissionRequest>(&*step); child != nullptr) {
       const EmissionRequest next = *child;
@@ -105,12 +105,12 @@ LoweringResult<OnceExpressionSite> PlanLowerer::AllocateReachedOnceSite(
   auto result = ConvertProgramResult(AssumeValue(builder_).AllocateRegisters(1),
                                      "unable to allocate a reached-once expression result");
   if (!result.has_value()) {
-    return std::unexpected(std::move(result.error()));
+    return std::unexpected(result.error());
   }
   auto site = ConvertProgramResult(AssumeValue(builder_).AddOnceSite(),
                                    "unable to allocate an expression once site");
   if (!site.has_value()) {
-    return std::unexpected(std::move(site.error()));
+    return std::unexpected(site.error());
   }
   return OnceExpressionSite{.expression = expression, .result = *result, .site = *site};
 }
@@ -123,22 +123,22 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginReachedOnceEmission(EmissionFr
     if (!replay) {
       auto site = AllocateReachedOnceSite(frame.request.expression);
       if (!site.has_value()) {
-        return std::unexpected(std::move(site.error()));
+        return std::unexpected(site.error());
       }
       if (callable) {
         auto entry = CreateLabel();
         if (!entry.has_value()) {
-          return std::unexpected(std::move(entry.error()));
+          return std::unexpected(entry.error());
         }
         auto last = CreateLabel();
         if (!last.has_value()) {
-          return std::unexpected(std::move(last.error()));
+          return std::unexpected(last.error());
         }
         auto subroutine = ConvertProgramResult(
             AssumeValue(builder_).AddSubroutine(*entry, *last, SubroutineKind::Read),
             "unable to register an original VALUES once definition");
         if (!subroutine.has_value()) {
-          return std::unexpected(std::move(subroutine.error()));
+          return std::unexpected(subroutine.error());
         }
         site->callable =
             OnceCallable{.frame = this, .subroutine = *subroutine, .entry = *entry, .last = *last};
@@ -152,7 +152,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginReachedOnceEmission(EmissionFr
     return traversal->sites[traversal->next_site++];
   }();
   if (!binding.has_value()) {
-    return std::unexpected(std::move(binding.error()));
+    return std::unexpected(binding.error());
   }
   if (binding->callable.has_value() != callable) {
     return std::unexpected(InternalFailure("once generation form differs"));
@@ -161,7 +161,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginReachedOnceEmission(EmissionFr
   if (!callable) {
     auto label = CreateLabel();
     if (!label.has_value()) {
-      return std::unexpected(std::move(label.error()));
+      return std::unexpected(label.error());
     }
     end = *label;
   }
@@ -182,7 +182,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginReachedOnceEmission(EmissionFr
   auto gated = ConvertProgramResult(AssumeValue(builder_).EmitOnce(binding->site, *end),
                                     "unable to emit a reached-once expression gate");
   if (!gated.has_value()) {
-    return std::unexpected(std::move(gated.error()));
+    return std::unexpected(gated.error());
   }
   frame.phase = EmissionPhase::ReachedOnceValue;
   frame.end = *end;
@@ -220,7 +220,7 @@ LoweringResult<void> PlanLowerer::EmitNegativeNumericLiteral(const EmissionReque
       return AddConstant(SqlValue::Integer(-static_cast<std::int64_t>(*integer)));
     }();
     if (!generated.has_value()) {
-      return std::unexpected(std::move(generated.error()));
+      return std::unexpected(generated.error());
     }
     constant = *generated;
   }
@@ -282,7 +282,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginValueEmission(EmissionFrame& f
     if (const auto* between = std::get_if<BoundBetweenExpression>(&payload); between != nullptr) {
       auto regs = ArgumentBlock(id);
       if (!regs.has_value()) {
-        return std::unexpected(std::move(regs.error()));
+        return std::unexpected(regs.error());
       }
       frame.first_argument = *regs;
       frame.value_register = RegisterId{regs->value() + 1U};
@@ -293,11 +293,11 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginValueEmission(EmissionFrame& f
     if (const auto* case_expr = std::get_if<BoundCaseExpression>(&payload); case_expr != nullptr) {
       auto regs = ArgumentBlock(id);
       if (!regs.has_value()) {
-        return std::unexpected(std::move(regs.error()));
+        return std::unexpected(regs.error());
       }
       auto end = CreateLabel();
       if (!end.has_value()) {
-        return std::unexpected(std::move(end.error()));
+        return std::unexpected(end.error());
       }
       frame.first_argument = *regs;
       frame.value_register = RegisterId{regs->value() + 1U};
@@ -313,15 +313,15 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginValueEmission(EmissionFrame& f
         }
         auto zero = EnsureZeroConstant();
         if (!zero.has_value()) {
-          return std::unexpected(std::move(zero.error()));
+          return std::unexpected(zero.error());
         }
         auto zero_home = Home(id);
         if (!zero_home.has_value()) {
-          return std::unexpected(std::move(zero_home.error()));
+          return std::unexpected(zero_home.error());
         }
         if (auto loaded = Append(LoadConstantInstruction{.constant = *zero, .output = *zero_home});
             !loaded.has_value()) {
-          return std::unexpected(std::move(loaded.error()));
+          return std::unexpected(loaded.error());
         }
         frame.first_argument = *zero_home;
         frame.phase = EmissionPhase::GeneralUnaryOperand;
@@ -350,10 +350,10 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginValueEmission(EmissionFrame& f
         auto skipped = CreateLabel();
         auto done = CreateLabel();
         if (!skipped.has_value()) {
-          return std::unexpected(std::move(skipped.error()));
+          return std::unexpected(skipped.error());
         }
         if (!done.has_value()) {
-          return std::unexpected(std::move(done.error()));
+          return std::unexpected(done.error());
         }
         frame.skipped = *skipped;
         frame.end = *done;
@@ -381,7 +381,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginValueEmission(EmissionFrame& f
       }
       auto end = CreateLabel();
       if (!end.has_value()) {
-        return std::unexpected(std::move(end.error()));
+        return std::unexpected(end.error());
       }
       frame.end = *end;
       frame.phase = EmissionPhase::CoalesceArgument;
@@ -394,7 +394,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginValueEmission(EmissionFrame& f
       }
       auto end = CreateLabel();
       if (!end.has_value()) {
-        return std::unexpected(std::move(end.error()));
+        return std::unexpected(end.error());
       }
       frame.end = *end;
       return NextConditionalEmission(frame, *conditional);
@@ -417,25 +417,25 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginValueEmission(EmissionFrame& f
       auto zero = EnsureZeroConstant();
       auto null = EnsureNullConstant();
       if (!matched.has_value()) {
-        return std::unexpected(std::move(matched.error()));
+        return std::unexpected(matched.error());
       }
       if (!missing.has_value()) {
-        return std::unexpected(std::move(missing.error()));
+        return std::unexpected(missing.error());
       }
       if (!unknown.has_value()) {
-        return std::unexpected(std::move(unknown.error()));
+        return std::unexpected(unknown.error());
       }
       if (!done.has_value()) {
-        return std::unexpected(std::move(done.error()));
+        return std::unexpected(done.error());
       }
       if (!one.has_value()) {
-        return std::unexpected(std::move(one.error()));
+        return std::unexpected(one.error());
       }
       if (!zero.has_value()) {
-        return std::unexpected(std::move(zero.error()));
+        return std::unexpected(zero.error());
       }
       if (!null.has_value()) {
-        return std::unexpected(std::move(null.error()));
+        return std::unexpected(null.error());
       }
       frame.next = *matched;
       frame.skipped = *missing;
@@ -458,16 +458,16 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginScalarEmission(
   const auto output = frame.request.output;
   auto argument_block = ArgumentBlock(id);
   if (!argument_block.has_value()) {
-    return std::unexpected(std::move(argument_block.error()));
+    return std::unexpected(argument_block.error());
   }
   frame.first_argument = *argument_block;
   auto function = FunctionSymbol(call.function);
   auto collation = CollationSymbol(call.collation);
   if (!function.has_value()) {
-    return std::unexpected(std::move(function.error()));
+    return std::unexpected(function.error());
   }
   if (!collation.has_value()) {
-    return std::unexpected(std::move(collation.error()));
+    return std::unexpected(collation.error());
   }
   frame.function = *function;
   frame.collation = *collation;
@@ -483,7 +483,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginScalarEmission(
         column != nullptr) {
       auto direct = FindDirectColumnSource(*column);
       if (!direct.has_value()) {
-        return std::unexpected(std::move(direct.error()));
+        return std::unexpected(direct.error());
       }
       if (direct->has_value()) {
         return CompleteValueEmission(output, Append(CallColumnScalarInstruction{
@@ -524,7 +524,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::NextCaseEmission(
   if (frame.next_argument < case_expr.branches.size()) {
     auto next = CreateLabel();
     if (!next.has_value()) {
-      return std::unexpected(std::move(next.error()));
+      return std::unexpected(next.error());
     }
     frame.next = *next;
     frame.phase = EmissionPhase::CaseWhen;
@@ -544,7 +544,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::NextConditionalEmission(
   if (frame.next_argument < pair_count) {
     auto next = CreateLabel();
     if (!next.has_value()) {
-      return std::unexpected(std::move(next.error()));
+      return std::unexpected(next.error());
     }
     frame.next = *next;
     frame.phase = EmissionPhase::ConditionalTest;
@@ -598,7 +598,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginBranchEmission(EmissionFrame& 
       }
       auto other = CreateLabel();
       if (!other.has_value()) {
-        return std::unexpected(std::move(other.error()));
+        return std::unexpected(other.error());
       }
       frame.local = *other;
       frame.phase = EmissionPhase::BranchOpposite;
@@ -638,7 +638,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginBranchEmission(EmissionFrame& 
     if (std::holds_alternative<BoundInExpression>(payload)) {
       auto after = CreateLabel();
       if (!after.has_value()) {
-        return std::unexpected(std::move(after.error()));
+        return std::unexpected(after.error());
       }
       frame.end = *after;
       frame.phase = EmissionPhase::MembershipBranchResult;
@@ -656,7 +656,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginBranchEmission(EmissionFrame& 
     frame.phase = EmissionPhase::BranchValue;
     auto home = Home(id);
     if (!home.has_value()) {
-      return std::unexpected(std::move(home.error()));
+      return std::unexpected(home.error());
     }
     frame.request.output = *home;
     return DescendValue(id, *home, ValueDestination::Preferred);
@@ -672,7 +672,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginMembershipEmission(EmissionFra
   }
   auto block = ArgumentBlock(id);
   if (!block.has_value()) {
-    return std::unexpected(std::move(block.error()));
+    return std::unexpected(block.error());
   }
   auto& targets = AssumeValue(frame.request.membership);
   if (membership.negated) {
@@ -683,7 +683,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginMembershipEmission(EmissionFra
   frame.null_register = RegisterId{block->value() + 2U};
   auto collation = CollationSymbol(membership.collation);
   if (!collation.has_value()) {
-    return std::unexpected(std::move(collation.error()));
+    return std::unexpected(collation.error());
   }
   frame.collation = *collation;
   if (membership.query.has_value()) {
@@ -706,46 +706,46 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginMembershipEmission(EmissionFra
         }),
         "unable to add subquery membership relation");
     if (!created.has_value()) {
-      return std::unexpected(std::move(created.error()));
+      return std::unexpected(created.error());
     }
     frame.relation = *created;
     frame.close_membership_relation = correlated;
     if (correlated) {
       if (auto opened = Append(OpenRelationInstruction{.relation = *created});
           !opened.has_value()) {
-        return std::unexpected(std::move(opened.error()));
+        return std::unexpected(opened.error());
       }
       if (auto populated = statement_.query_frames[query_id.value() - 1U]->EmitMembershipQuery(
               *this, *created, membership.affinity);
           !populated.has_value()) {
-        return std::unexpected(std::move(populated.error()));
+        return std::unexpected(populated.error());
       }
       if (auto sealed = Append(SealRelationInstruction{.relation = *created});
           !sealed.has_value()) {
-        return std::unexpected(std::move(sealed.error()));
+        return std::unexpected(sealed.error());
       }
     } else {
       auto ready = CreateLabel();
       if (!ready.has_value()) {
-        return std::unexpected(std::move(ready.error()));
+        return std::unexpected(ready.error());
       }
       auto checked =
           ConvertProgramResult(AssumeValue(builder_).EmitCheckRelationMembership(*created, *ready),
                                "unable to emit lazy subquery membership readiness");
       if (!checked.has_value()) {
-        return std::unexpected(std::move(checked.error()));
+        return std::unexpected(checked.error());
       }
       if (auto populated = statement_.query_frames[query_id.value() - 1U]->EmitMembershipQuery(
               *this, *created, membership.affinity);
           !populated.has_value()) {
-        return std::unexpected(std::move(populated.error()));
+        return std::unexpected(populated.error());
       }
       if (auto sealed = Append(SealRelationInstruction{.relation = *created});
           !sealed.has_value()) {
-        return std::unexpected(std::move(sealed.error()));
+        return std::unexpected(sealed.error());
       }
       if (auto bound = BindLabel(*ready); !bound.has_value()) {
-        return std::unexpected(std::move(bound.error()));
+        return std::unexpected(bound.error());
       }
     }
     frame.phase = EmissionPhase::MembershipOperand;
@@ -764,26 +764,26 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginMembershipEmission(EmissionFra
                                         }),
                                         "unable to add reusable membership relation");
     if (!created.has_value()) {
-      return std::unexpected(std::move(created.error()));
+      return std::unexpected(created.error());
     }
     frame.relation = *created;
     auto ready = CreateLabel();
     if (!ready.has_value()) {
-      return std::unexpected(std::move(ready.error()));
+      return std::unexpected(ready.error());
     }
     frame.end = *ready;
     auto checked =
         ConvertProgramResult(AssumeValue(builder_).EmitCheckRelationMembership(*created, *ready),
                              "unable to emit lazy membership readiness");
     if (!checked.has_value()) {
-      return std::unexpected(std::move(checked.error()));
+      return std::unexpected(checked.error());
     }
     frame.phase = EmissionPhase::MembershipBuildValue;
     return NextMembershipBuild(frame, membership);
   }
   auto comparison = Home(id);
   if (!comparison.has_value()) {
-    return std::unexpected(std::move(comparison.error()));
+    return std::unexpected(comparison.error());
   }
   frame.request.output = *comparison;
   frame.phase = EmissionPhase::MembershipOperand;
@@ -798,10 +798,10 @@ PlanLowerer::EmissionStepResult PlanLowerer::NextMembershipBuild(
   }
   if (auto sealed = Append(SealRelationInstruction{.relation = AssumeValue(frame.relation)});
       !sealed.has_value()) {
-    return std::unexpected(std::move(sealed.error()));
+    return std::unexpected(sealed.error());
   }
   if (auto bound = BindLabel(AssumeValue(frame.end)); !bound.has_value()) {
-    return std::unexpected(std::move(bound.error()));
+    return std::unexpected(bound.error());
   }
   frame.phase = EmissionPhase::MembershipOperand;
   return DescendValue(membership.operand, frame.first_argument, ValueDestination::Fixed,
@@ -818,7 +818,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::NextLinearMembership(
   if (targets.missing != targets.unknown) {
     if (auto absent = EmitJumpIf(frame.null_register, JumpCondition::IfNull, targets.unknown);
         !absent.has_value()) {
-      return std::unexpected(std::move(absent.error()));
+      return std::unexpected(absent.error());
     }
   }
   return CompleteEmission(EmitJump(targets.missing));
@@ -828,10 +828,10 @@ PlanLowerer::EmissionStepResult PlanLowerer::EmitLeafBranch(EmissionFrame& frame
                                                             ExpressionEmitter emitter) {
   auto value = Home(frame.request.expression);
   if (!value.has_value()) {
-    return std::unexpected(std::move(value.error()));
+    return std::unexpected(value.error());
   }
   if (auto emitted = (this->*emitter)(frame.request.expression, *value); !emitted.has_value()) {
-    return std::unexpected(std::move(emitted.error()));
+    return std::unexpected(emitted.error());
   }
   return CompleteEmission(EmitRegisterBranch(*value, AssumeValue(frame.request.target),
                                              frame.request.branch, frame.request.jump_on_null));
@@ -842,7 +842,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginComparisonBranchEmission(
   const auto id = frame.request.expression;
   auto output = Home(id);
   if (!output.has_value()) {
-    return std::unexpected(std::move(output.error()));
+    return std::unexpected(output.error());
   }
   frame.request.output = *output;
   const bool null_equal =
@@ -859,7 +859,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginComparisonBranchEmission(
   frame.other = right_first ? comparison.left : comparison.right;
   auto first_home = Home(first);
   if (!first_home.has_value()) {
-    return std::unexpected(std::move(first_home.error()));
+    return std::unexpected(first_home.error());
   }
   frame.first_argument = *first_home;
   frame.first_null_edge = right_first || (right_query && ExpressionMayBeNull(comparison.left));
@@ -875,7 +875,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
   switch (frame.phase) {
     case EmissionPhase::ReachedOnceValue: {
       if (auto bound = BindLabel(AssumeValue(frame.end)); !bound.has_value()) {
-        return std::unexpected(std::move(bound.error()));
+        return std::unexpected(bound.error());
       }
       if (frame.request.destination == ValueDestination::Preferred) {
         return CompleteValueEmission(AssumeValue(child_value));
@@ -978,7 +978,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
       const auto& between = std::get<BoundBetweenExpression>(payload);
       auto low_collation = CollationSymbol(between.low_collation);
       if (!low_collation.has_value()) {
-        return std::unexpected(std::move(low_collation.error()));
+        return std::unexpected(low_collation.error());
       }
       if (auto emitted = Append(CompareInstruction{
               .comparison = SqlComparison::GreaterEqual,
@@ -989,7 +989,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
               .output = frame.value_register,
           });
           !emitted.has_value()) {
-        return std::unexpected(std::move(emitted.error()));
+        return std::unexpected(emitted.error());
       }
       frame.phase = EmissionPhase::BetweenHigh;
       return DescendPreferred(between.high);
@@ -998,7 +998,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
       const auto& between = std::get<BoundBetweenExpression>(payload);
       auto high_collation = CollationSymbol(between.high_collation);
       if (!high_collation.has_value()) {
-        return std::unexpected(std::move(high_collation.error()));
+        return std::unexpected(high_collation.error());
       }
       if (auto emitted = Append(CompareInstruction{
               .comparison = SqlComparison::LessEqual,
@@ -1009,12 +1009,12 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
               .output = frame.null_register,
           });
           !emitted.has_value()) {
-        return std::unexpected(std::move(emitted.error()));
+        return std::unexpected(emitted.error());
       }
       if (auto combined = EmitBinaryResult(BinaryOperation::LogicalAnd,
                                            {frame.value_register, frame.null_register}, output);
           !combined.has_value()) {
-        return std::unexpected(std::move(combined.error()));
+        return std::unexpected(combined.error());
       }
       if (between.negated) {
         if (auto inverted = Append(UnaryInstruction{
@@ -1023,7 +1023,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
                 .output = output,
             });
             !inverted.has_value()) {
-          return std::unexpected(std::move(inverted.error()));
+          return std::unexpected(inverted.error());
         }
       }
       return CompleteValueEmission(output);
@@ -1036,7 +1036,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
       const auto& branch = case_expr.branches[frame.next_argument];
       auto collation = CollationSymbol(branch.collation);
       if (!collation.has_value()) {
-        return std::unexpected(std::move(collation.error()));
+        return std::unexpected(collation.error());
       }
       if (auto compared = Append(CompareInstruction{
               .comparison = SqlComparison::Equal,
@@ -1047,12 +1047,12 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
               .output = frame.value_register,
           });
           !compared.has_value()) {
-        return std::unexpected(std::move(compared.error()));
+        return std::unexpected(compared.error());
       }
       if (auto branched = EmitRegisterBranch(frame.value_register, AssumeValue(frame.next),
                                              ConditionalBranch::False, true);
           !branched.has_value()) {
-        return std::unexpected(std::move(branched.error()));
+        return std::unexpected(branched.error());
       }
       frame.phase = EmissionPhase::CaseThen;
       return DescendValue(branch.then, output);
@@ -1060,7 +1060,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
     case EmissionPhase::CaseThen: {
       if (auto finished = FinishConditionalArm(AssumeValue(frame.end), AssumeValue(frame.next));
           !finished.has_value()) {
-        return std::unexpected(std::move(finished.error()));
+        return std::unexpected(finished.error());
       }
       ++frame.next_argument;
       return NextCaseEmission(frame, std::get<BoundCaseExpression>(payload));
@@ -1091,7 +1091,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
                                  : JumpCondition::IfFalse;
       if (auto jumped = EmitJumpIf(frame.first_argument, condition, AssumeValue(frame.skipped));
           !jumped.has_value()) {
-        return std::unexpected(std::move(jumped.error()));
+        return std::unexpected(jumped.error());
       }
       frame.phase = EmissionPhase::QueryLogicalSecond;
       return DescendPreferred(second);
@@ -1110,7 +1110,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
       if (auto jumped = EmitJumpIf(AssumeValue(child_value), JumpCondition::IfNotNull,
                                    AssumeValue(frame.end));
           !jumped.has_value()) {
-        return std::unexpected(std::move(jumped.error()));
+        return std::unexpected(jumped.error());
       }
       return DescendValue(coalesce.arguments[frame.next_argument], output);
     }
@@ -1122,7 +1122,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
     case EmissionPhase::ConditionalValue:
       if (auto finished = FinishConditionalArm(AssumeValue(frame.end), AssumeValue(frame.next));
           !finished.has_value()) {
-        return std::unexpected(std::move(finished.error()));
+        return std::unexpected(finished.error());
       }
       ++frame.next_argument;
       return NextConditionalEmission(frame, std::get<BoundConditionalExpression>(payload));
@@ -1155,7 +1155,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
               EmitComparisonResult(std::get<BoundComparisonExpression>(payload),
                                    {frame.first_argument, AssumeValue(child_value)}, output);
           !compared.has_value()) {
-        return std::unexpected(std::move(compared.error()));
+        return std::unexpected(compared.error());
       }
       return frame.request.target.has_value()
                  ? CompleteEmission(EmitRegisterBranch(output, AssumeValue(frame.request.target),
@@ -1173,17 +1173,17 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
           if (auto skipped = EmitJumpIf(frame.first_argument, JumpCondition::IfNull,
                                         AssumeValue(frame.request.target));
               !skipped.has_value()) {
-            return std::unexpected(std::move(skipped.error()));
+            return std::unexpected(skipped.error());
           }
         } else {
           auto fallthrough = CreateLabel();
           if (!fallthrough.has_value()) {
-            return std::unexpected(std::move(fallthrough.error()));
+            return std::unexpected(fallthrough.error());
           }
           frame.local = *fallthrough;
           if (auto skipped = EmitJumpIf(frame.first_argument, JumpCondition::IfNull, *fallthrough);
               !skipped.has_value()) {
-            return std::unexpected(std::move(skipped.error()));
+            return std::unexpected(skipped.error());
           }
         }
       }
@@ -1196,12 +1196,12 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
       if (auto compared =
               EmitComparisonResult(std::get<BoundComparisonExpression>(payload), operands, output);
           !compared.has_value()) {
-        return std::unexpected(std::move(compared.error()));
+        return std::unexpected(compared.error());
       }
       if (auto jumped = EmitRegisterBranch(output, AssumeValue(frame.request.target),
                                            frame.request.branch, frame.request.jump_on_null);
           !jumped.has_value()) {
-        return std::unexpected(std::move(jumped.error()));
+        return std::unexpected(jumped.error());
       }
       return frame.local.has_value() ? CompleteEmission(BindLabel(AssumeValue(frame.local)))
                                      : CompleteEmission();
@@ -1215,22 +1215,22 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
         if (auto applied = Append(
                 ApplyAffinityInstruction{.input = value, .affinity = affinity, .output = value});
             !applied.has_value()) {
-          return std::unexpected(std::move(applied.error()));
+          return std::unexpected(applied.error());
         }
       }
       auto inserted = CreateLabel();
       if (!inserted.has_value()) {
-        return std::unexpected(std::move(inserted.error()));
+        return std::unexpected(inserted.error());
       }
       auto insertion = ConvertProgramResult(
           AssumeValue(builder_).EmitInsertRelation(AssumeValue(frame.relation), value, 1,
                                                    RelationInsertMode::KeepExisting, *inserted),
           "unable to emit membership key insertion");
       if (!insertion.has_value()) {
-        return std::unexpected(std::move(insertion.error()));
+        return std::unexpected(insertion.error());
       }
       if (auto bound = BindLabel(*inserted); !bound.has_value()) {
-        return std::unexpected(std::move(bound.error()));
+        return std::unexpected(bound.error());
       }
       ++frame.next_argument;
       return NextMembershipBuild(frame, membership);
@@ -1249,7 +1249,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
                     .output = frame.first_argument,
                 });
                 !applied.has_value()) {
-              return std::unexpected(std::move(applied.error()));
+              return std::unexpected(applied.error());
             }
           }
         }
@@ -1257,16 +1257,16 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
           auto local_matched = CreateLabel();
           auto local_missing = CreateLabel();
           if (!local_matched.has_value()) {
-            return std::unexpected(std::move(local_matched.error()));
+            return std::unexpected(local_matched.error());
           }
           if (!local_missing.has_value()) {
-            return std::unexpected(std::move(local_missing.error()));
+            return std::unexpected(local_missing.error());
           }
           Label local_unknown = *local_missing;
           if (targets.missing != targets.unknown) {
             auto created_unknown = CreateLabel();
             if (!created_unknown.has_value()) {
-              return std::unexpected(std::move(created_unknown.error()));
+              return std::unexpected(created_unknown.error());
             }
             local_unknown = *created_unknown;
           }
@@ -1275,7 +1275,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
                                                 *local_matched, *local_missing, local_unknown),
                                             "unable to emit correlated membership probe");
           if (!probe.has_value()) {
-            return std::unexpected(std::move(probe.error()));
+            return std::unexpected(probe.error());
           }
           const auto emit_close_jump = [&](Label local, Label target) -> LoweringResult<void> {
             if (auto bound = BindLabel(local); !bound.has_value()) {
@@ -1289,14 +1289,14 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
             return EmitJump(target);
           };
           if (auto done = emit_close_jump(*local_matched, targets.matched); !done.has_value()) {
-            return std::unexpected(std::move(done.error()));
+            return std::unexpected(done.error());
           }
           if (auto done = emit_close_jump(*local_missing, targets.missing); !done.has_value()) {
-            return std::unexpected(std::move(done.error()));
+            return std::unexpected(done.error());
           }
           if (targets.missing != targets.unknown) {
             if (auto done = emit_close_jump(local_unknown, targets.unknown); !done.has_value()) {
-              return std::unexpected(std::move(done.error()));
+              return std::unexpected(done.error());
             }
           }
           return CompleteEmission();
@@ -1306,7 +1306,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
                                               targets.matched, targets.missing, targets.unknown),
                                           "unable to emit borrowed membership probe");
         if (!probe.has_value()) {
-          return std::unexpected(std::move(probe.error()));
+          return std::unexpected(probe.error());
         }
         return CompleteEmission();
       }
@@ -1316,7 +1316,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
                                                         .right = frame.first_argument,
                                                         .output = frame.null_register});
             !initialized.has_value()) {
-          return std::unexpected(std::move(initialized.error()));
+          return std::unexpected(initialized.error());
         }
       }
       frame.phase = EmissionPhase::MembershipLinearValue;
@@ -1332,7 +1332,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
                                                         .right = value,
                                                         .output = frame.null_register});
             !accumulated.has_value()) {
-          return std::unexpected(std::move(accumulated.error()));
+          return std::unexpected(accumulated.error());
         }
       }
       if (auto compared = Append(CompareInstruction{.comparison = SqlComparison::Equal,
@@ -1342,11 +1342,11 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
                                                     .right = value,
                                                     .output = output});
           !compared.has_value()) {
-        return std::unexpected(std::move(compared.error()));
+        return std::unexpected(compared.error());
       }
       if (auto found = EmitJumpIf(output, JumpCondition::IfTrue, targets.matched);
           !found.has_value()) {
-        return std::unexpected(std::move(found.error()));
+        return std::unexpected(found.error());
       }
       ++frame.next_argument;
       return NextLinearMembership(frame, membership);
@@ -1369,15 +1369,15 @@ PlanLowerer::EmissionStepResult PlanLowerer::FinishMembershipValue(EmissionFrame
                            std::pair{AssumeValue(frame.local), frame.null}};
   for (const auto& [target, constant] : results) {
     if (auto bound = BindLabel(target); !bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     if (auto loaded =
             Append(LoadConstantInstruction{.constant = constant, .output = frame.request.output});
         !loaded.has_value()) {
-      return std::unexpected(std::move(loaded.error()));
+      return std::unexpected(loaded.error());
     }
     if (auto completed = EmitJump(AssumeValue(frame.end)); !completed.has_value()) {
-      return std::unexpected(std::move(completed.error()));
+      return std::unexpected(completed.error());
     }
   }
   return CompleteValueEmission(frame.request.output, BindLabel(AssumeValue(frame.end)));
@@ -1392,17 +1392,17 @@ PlanLowerer::EmissionStepResult PlanLowerer::FinishQueryLogicalEmission(Emission
   if (auto combined =
           EmitBinaryResult(ToBinaryOperation(binary.operation), operands, frame.request.output);
       !combined.has_value()) {
-    return std::unexpected(std::move(combined.error()));
+    return std::unexpected(combined.error());
   }
   if (auto jumped = EmitJump(AssumeValue(frame.end)); !jumped.has_value()) {
-    return std::unexpected(std::move(jumped.error()));
+    return std::unexpected(jumped.error());
   }
   if (auto bound = BindLabel(AssumeValue(frame.skipped)); !bound.has_value()) {
-    return std::unexpected(std::move(bound.error()));
+    return std::unexpected(bound.error());
   }
   if (auto coerced = EmitLogicalCoercion(frame.first_argument, frame.request.output);
       !coerced.has_value()) {
-    return std::unexpected(std::move(coerced.error()));
+    return std::unexpected(coerced.error());
   }
   return CompleteValueEmission(frame.request.output, BindLabel(AssumeValue(frame.end)));
 }
@@ -1460,10 +1460,10 @@ LoweringResult<void> PlanLowerer::EmitExpression(BoundExpressionId id, RegisterI
 LoweringResult<RegisterId> PlanLowerer::EmitExpressionAtHome(BoundExpressionId id) {
   auto home = Home(id);
   if (!home.has_value()) {
-    return std::unexpected(std::move(home.error()));
+    return std::unexpected(home.error());
   }
   if (auto emitted = EmitExpression(id, *home); !emitted.has_value()) {
-    return std::unexpected(std::move(emitted.error()));
+    return std::unexpected(emitted.error());
   }
   return *home;
 }

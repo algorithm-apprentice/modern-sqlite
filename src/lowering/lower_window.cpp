@@ -108,7 +108,7 @@ LoweringResult<void> PlanLowerer::PrepareWindowLayout() {
   if (bound_count > 0U) {
     auto allocated = AllocateRegisters(bound_count);
     if (!allocated.has_value()) {
-      return std::unexpected(std::move(allocated.error()));
+      return std::unexpected(allocated.error());
     }
     regs.first_bound = *allocated;
   }
@@ -138,7 +138,7 @@ LoweringResult<void> PlanLowerer::EmitWindowMaterialization(PlanLowerer& parent,
 
   auto binary = EnsureBinarySymbol();
   if (!binary.has_value()) {
-    return std::unexpected(std::move(binary.error()));
+    return std::unexpected(binary.error());
   }
 
   if (!window_resources_.has_value()) {
@@ -152,7 +152,7 @@ LoweringResult<void> PlanLowerer::EmitWindowMaterialization(PlanLowerer& parent,
         ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(input_desc)),
                              "unable to add window input relation descriptor");
     if (!added_input.has_value()) {
-      return std::unexpected(std::move(added_input.error()));
+      return std::unexpected(added_input.error());
     }
 
     WindowDescriptor win_desc{
@@ -165,7 +165,7 @@ LoweringResult<void> PlanLowerer::EmitWindowMaterialization(PlanLowerer& parent,
     for (const BoundWindowInvocation& inv : win.invocations) {
       auto agg_coll = CollationSymbol(inv.aggregate_collation);
       if (!agg_coll.has_value()) {
-        return std::unexpected(std::move(agg_coll.error()));
+        return std::unexpected(agg_coll.error());
       }
       std::optional<SymbolId> agg_fn_sym;
       if (inv.kind == BoundWindowFunctionKind::Aggregate) {
@@ -196,7 +196,7 @@ LoweringResult<void> PlanLowerer::EmitWindowMaterialization(PlanLowerer& parent,
       for (const BoundWindowColumnKey& key : inv.partition_by) {
         auto sym = CollationSymbol(key.collation);
         if (!sym.has_value()) {
-          return std::unexpected(std::move(sym.error()));
+          return std::unexpected(sym.error());
         }
         inv_desc.partition_by.push_back(WindowColumnKeyDescriptor{
             .field_index = key.field_index,
@@ -212,7 +212,7 @@ LoweringResult<void> PlanLowerer::EmitWindowMaterialization(PlanLowerer& parent,
       for (const BoundWindowColumnKey& key : inv.order_by) {
         auto sym = CollationSymbol(key.collation);
         if (!sym.has_value()) {
-          return std::unexpected(std::move(sym.error()));
+          return std::unexpected(sym.error());
         }
         inv_desc.order_by.push_back(WindowColumnKeyDescriptor{
             .field_index = key.field_index,
@@ -230,7 +230,7 @@ LoweringResult<void> PlanLowerer::EmitWindowMaterialization(PlanLowerer& parent,
     auto added_win = ConvertProgramResult(AssumeValue(builder_).AddWindow(std::move(win_desc)),
                                           "unable to add window descriptor");
     if (!added_win.has_value()) {
-      return std::unexpected(std::move(added_win.error()));
+      return std::unexpected(added_win.error());
     }
     window_resources_.emplace(WindowResources{
         .input_relation = *added_input,

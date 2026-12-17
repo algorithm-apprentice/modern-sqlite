@@ -554,10 +554,10 @@ BindExpected<void> StatementBinder::RequireValuesSourceTypes(ValuesTypeInfoRange
         auto required =
             RequireRegisteredCollation(*expression.properties.collation, expression.span);
         if (!required.has_value()) {
-          if (required.error().code != BindErrorCode::NoSuchCollation) {
+          if (CurrentErrorCode() != BindErrorCode::NoSuchCollation) {
             return required;
           }
-          last_error = std::move(required.error());
+          last_error = TakeFailure();
         }
       }
     }
@@ -568,8 +568,9 @@ BindExpected<void> StatementBinder::RequireValuesSourceTypes(ValuesTypeInfoRange
     return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "VALUES source type range does not reach its tail"));
   }
-  return last_error.has_value() ? BindExpected<void>{std::unexpected(std::move(*last_error))}
-                                : BindExpected<void>{};
+  return last_error.has_value()
+             ? BindExpected<void>{std::unexpected(RecordFailure(std::move(*last_error)))}
+             : BindExpected<void>{};
 }
 
 BindExpected<void> StatementBinder::BindQueryWithWithClause(const SelectStatement& select,
@@ -582,7 +583,7 @@ BindExpected<void> StatementBinder::BindQueryWithWithClause(const SelectStatemen
   if (prepared.with_cte_scope.has_value() && prepared.with_cte_parent == active_cte_scope_) {
     active_cte_scope_ = std::exchange(prepared.with_cte_scope, std::nullopt);
   } else if (auto pushed = PushCteScope(*select.with_clause); !pushed.has_value()) {
-    return std::unexpected(std::move(pushed.error()));
+    return std::unexpected(pushed.error());
   }
   return select.limit.has_value() && !validating_expression_values_
              ? BindQuery<true>(select, prepared)
@@ -779,7 +780,7 @@ BindExpected<void> StatementBinder::BindSingleRowDemand(SourceSpan span) {
     auto one = AppendExpression(span, BoundLiteralExpression{.value = SqlValue::Integer(1)}, {},
                                 ExpressionFlagSource::ExplicitProperties);
     if (!one.has_value()) {
-      return std::unexpected(std::move(one.error()));
+      return std::unexpected(one.error());
     }
     bound_limit = BoundLimit{.limit = *one};
     return {};
@@ -803,10 +804,10 @@ BindExpected<void> StatementBinder::BindSingleRowDemand(SourceSpan span) {
                                ExpressionFlagSource::ExplicitProperties);
   auto binary = InternCollation("BINARY", span);
   if (!zero.has_value()) {
-    return std::unexpected(std::move(zero.error()));
+    return std::unexpected(zero.error());
   }
   if (!binary.has_value()) {
-    return std::unexpected(std::move(binary.error()));
+    return std::unexpected(binary.error());
   }
   auto nonzero = AppendExpression(span,
                                   BoundComparisonExpression{
@@ -823,7 +824,7 @@ BindExpected<void> StatementBinder::BindSingleRowDemand(SourceSpan span) {
                                   },
                                   ExpressionFlagSource::ExplicitProperties);
   if (!nonzero.has_value()) {
-    return std::unexpected(std::move(nonzero.error()));
+    return std::unexpected(nonzero.error());
   }
   bound_limit->limit = *nonzero;
   return {};
@@ -971,7 +972,7 @@ BindExpected<void> StatementBinder::BindQueryOrdering(const SelectStatement& sel
       auto expression = BindExpressionTemplateCopy(replay.syntax, replay.definition_scope,
                                                    replay.scope, replay_span, false);
       if (!expression.has_value()) {
-        return std::unexpected(std::move(expression.error()));
+        return std::unexpected(expression.error());
       }
       const bool registered = std::ranges::any_of(
           std::span{pending_aggregates_}.subspan(pending_begin),
@@ -1217,10 +1218,10 @@ BindExpected<BoundExpressionId> StatementBinder::FinishBindSubquery(BoundQueryId
                                             .references_aggregate = references_aggregate},
                        ExpressionFlagSource::Syntax);
   if (!expression.has_value()) {
-    return std::unexpected(std::move(expression.error()));
+    return std::unexpected(expression.error());
   }
   if (auto captured = RecordQueryCaptures(*expression); !captured.has_value()) {
-    return std::unexpected(std::move(captured.error()));
+    return std::unexpected(captured.error());
   }
   return *expression;
 }
@@ -1255,7 +1256,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSubquery(const SubqueryExpr
     });
     auto bound = BindSubqueryBody(syntax.query, id, mutation_query, binding_only, scope);
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     query_bindings_[binding_index] = id;
   }
@@ -1389,7 +1390,7 @@ BindExpected<void> StatementBinder::FinishSelectQueryCore(SelectQuantifier quant
   }
   auto aggregate = FinalizeAggregateProgram();
   if (!aggregate.has_value()) {
-    return std::unexpected(std::move(aggregate.error()));
+    return std::unexpected(aggregate.error());
   }
   if (HasActiveWindows()) {
     const bool order_has_aggregate =
@@ -1438,9 +1439,10 @@ BindExpected<void> StatementBinder::FinishSelectQueryCore(SelectQuantifier quant
   return {};
 }
 
-bool StatementBinder::CheckNativeOnScope(BoundExpressionId id, bool has_right, SourceSpan span,
-                                         std::optional<BindError>& error) const {
+BindExpected<void> StatementBinder::CheckNativeOnScope(BoundExpressionId id, bool has_right,
+                                                       SourceSpan span) const {
   using Control = binder_detail::ExpressionWalkControl;
+  bool recorded = false;
   const auto check = [&](BoundExpressionId expression_id, const BoundExpression& expression) {
     const auto origin = expression.properties.on_origin;
     if (!origin.has_value()) {
@@ -1448,8 +1450,9 @@ bool StatementBinder::CheckNativeOnScope(BoundExpressionId id, bool has_right, S
     }
     const auto ordinal = origin->source_ordinal();
     if (ordinal == 0U || ordinal >= source_scope_.table_sources.size()) {
-      error = BinderError(BindErrorCode::InternalInvariant, span,
-                          "ON condition has an invalid source owner");
+      static_cast<void>(BinderError(BindErrorCode::InternalInvariant, span,
+                                    "ON condition has an invalid source owner"));
+      recorded = true;
       return Control::Abort;
     }
     const auto& owner = source_scope_.table_sources[ordinal];
@@ -1460,13 +1463,15 @@ bool StatementBinder::CheckNativeOnScope(BoundExpressionId id, bool has_right, S
       };
       if (!VisitSourceOwners(impl_->expressions, impl_->source_columns, expression_id,
                              CaptureLookup(), visitor)) {
-        error = BinderError(BindErrorCode::InternalInvariant, span,
-                            "ON condition has invalid source dependencies");
+        static_cast<void>(BinderError(BindErrorCode::InternalInvariant, span,
+                                      "ON condition has invalid source dependencies"));
+        recorded = true;
         return Control::Abort;
       }
       if (forward) {
-        error = BinderError(BindErrorCode::JoinConditionScope, span,
-                            "ON clause references tables to its right");
+        static_cast<void>(BinderError(BindErrorCode::JoinConditionScope, span,
+                                      "ON clause references tables to its right"));
+        recorded = true;
         return Control::Abort;
       }
       return Control::Prune;
@@ -1477,11 +1482,14 @@ bool StatementBinder::CheckNativeOnScope(BoundExpressionId id, bool has_right, S
   const bool valid = binder_detail::VisitQueryDependencies(
       impl_->expressions, impl_->source_columns, id, CaptureLookup(),
       BoundSourceDependency::Binding, capture, check);
-  if (!valid && !error.has_value()) {
-    error = BinderError(BindErrorCode::InternalInvariant, span,
-                        "ON condition has invalid expression children");
+  if (!valid) {
+    if (recorded) {
+      return std::unexpected(BindFailure{});
+    }
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
+                                       "ON condition has invalid expression children"));
   }
-  return valid;
+  return {};
 }
 
 BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
@@ -1527,7 +1535,7 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
       auto bound_expr = BindExpression(from_src.function_arguments[arg_i],
                                        BindScope{.source_columns = true, .result_aliases = false});
       if (!bound_expr.has_value()) {
-        arg_status = std::unexpected(std::move(bound_expr.error()));
+        arg_status = std::unexpected(bound_expr.error());
         break;
       }
       bound_args.push_back(BoundVirtualArgument{
@@ -1568,17 +1576,12 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
                                  .on_origin = BoundOnOrigin{static_cast<std::uint8_t>(index)}},
                        source_scope_.condition_height);
     if (!condition.has_value()) {
-      return std::unexpected(std::move(condition.error()));
+      return std::unexpected(condition.error());
     }
     source_scope_.table_sources[index].on = *condition;
-    std::optional<BindError> scope_error;
-    if (!CheckNativeOnScope(*condition, has_right, tree_.expression(*on).span, scope_error)) {
-      if (scope_error.has_value()) {
-        return std::unexpected(std::move(*scope_error));
-      }
-      return std::unexpected(BinderError(BindErrorCode::InternalInvariant,
-                                         tree_.expression(*on).span,
-                                         "ON scope validation failed without an error"));
+    if (auto scoped = CheckNativeOnScope(*condition, has_right, tree_.expression(*on).span);
+        !scoped.has_value()) {
+      return scoped;
     }
   }
   active_core_is_aggregate_ =
@@ -1601,7 +1604,7 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
                                          .aggregates = AggregatePermission::Allowed,
                                      });
     if (!having.has_value()) {
-      return std::unexpected(std::move(having.error()));
+      return std::unexpected(having.error());
     }
     active_having_ = *having;
   }
@@ -1611,7 +1614,7 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
         BindExpression(*core.where, BindScope{.source_columns = true, .result_aliases = true},
                        source_scope_.condition_height);
     if (!where.has_value()) {
-      return std::unexpected(std::move(where.error()));
+      return std::unexpected(where.error());
     }
     impl_->where = *where;
   }
@@ -1698,7 +1701,7 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
       const std::size_t first_query = impl_->nested_queries.size();
       BindExpected<BoundExpressionId> bound = BindExpression(expression, empty_scope);
       if (!bound.has_value()) {
-        return std::unexpected(std::move(bound.error()));
+        return std::unexpected(bound.error());
       }
       row.push_back(*bound);
       if (rows.empty()) {
@@ -1790,7 +1793,7 @@ BindExpected<void> StatementBinder::BindValuesAfterNameError(
   const BindError inherited_error = *ordinary_names_->error;
   if (!chunks.empty() && chunks.back().schedule == BoundValuesEvaluationSchedule::ProducerEager) {
     ordinary_names_->aborted = true;
-    return std::unexpected(inherited_error);
+    return std::unexpected(RecordFailure(inherited_error));
   }
   const std::size_t row = chunks.empty() ? 0U : chunks.back().row_begin;
   auto first =
@@ -1801,7 +1804,7 @@ BindExpected<void> StatementBinder::BindValuesAfterNameError(
                                                  .requires_value = false,
                                              });
   if (!first.has_value()) {
-    return std::unexpected(std::move(first.error()));
+    return std::unexpected(first.error());
   }
   return std::unexpected(BinderError(BindErrorCode::InternalInvariant, core.span,
                                      "VALUES completed names after an inherited error"));
@@ -1932,7 +1935,7 @@ BindExpected<void> StatementBinder::BindCompoundCollations(SourceSpan span) {
                                                    ? BindExpected<BoundCollationId>{*selected}
                                                    : InternCollation("BINARY", span);
     if (!collation.has_value()) {
-      return std::unexpected(std::move(collation.error()));
+      return std::unexpected(collation.error());
     }
     ActiveQuery().compound_collations.push_back(*collation);
   }
@@ -1947,7 +1950,7 @@ BindExpected<void> StatementBinder::RequireResultCollations(
         properties.collation.has_value() ? BindExpected<BoundCollationId>{*properties.collation}
                                          : InternCollation("BINARY", span);
     if (!collation.has_value()) {
-      return std::unexpected(std::move(collation.error()));
+      return std::unexpected(collation.error());
     }
     BindExpected<void> required = RequireCollation(*collation, span);
     if (!required.has_value()) {
@@ -2011,7 +2014,7 @@ BindExpected<void> StatementBinder::RequireSetCompoundCollations(SourceSpan span
           auto collation = selected.has_value() ? BindExpected<BoundCollationId>{*selected}
                                                 : InternCollation("BINARY", span);
           if (!collation.has_value()) {
-            return std::unexpected(std::move(collation.error()));
+            return std::unexpected(collation.error());
           }
           if (auto required = RequireCollation(*collation, span); !required.has_value()) {
             return required;
@@ -2065,22 +2068,26 @@ BindExpected<void> StatementBinder::BindLimit(const std::optional<LimitClause>& 
       *syntax, [this](ExpressionId id) { return ExpressionSyntaxHeight(id); });
   BindExpected<BoundExpressionId> limit = BindExpression(syntax->limit, empty_scope, height);
   if (!limit.has_value() && (ordinary_names_ == nullptr || ordinary_names_->aborted ||
-                             limit.error().code == BindErrorCode::InternalInvariant)) {
-    return std::unexpected(std::move(limit.error()));
+                             CurrentErrorCode() == BindErrorCode::InternalInvariant)) {
+    return std::unexpected(limit.error());
+  }
+  std::optional<BindError> deferred_limit_error;
+  if (!limit.has_value()) {
+    deferred_limit_error = TakeFailure();
   }
   std::optional<BoundExpressionId> offset;
   if (syntax->offset.has_value()) {
     auto bound = BindExpression(*syntax->offset, empty_scope, height);
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     offset = *bound;
   }
   if (ordinary_names_ != nullptr && ordinary_names_->error.has_value()) {
-    return std::unexpected(*ordinary_names_->error);
+    return std::unexpected(RecordFailure(*ordinary_names_->error));
   }
-  if (!limit.has_value()) {
-    return std::unexpected(std::move(limit.error()));
+  if (deferred_limit_error.has_value()) {
+    return std::unexpected(RecordFailure(std::move(*deferred_limit_error)));
   }
   ActiveQuery().limit = BoundLimit{.limit = *limit, .offset = offset};
   return {};
@@ -2109,7 +2116,7 @@ BindExpected<void> StatementBinder::BindLimitNames(const std::optional<LimitClau
       return std::unexpected(ResolutionHeightError(tree_.expression(syntax->limit).span));
     }
     ordinary_names_->aborted = true;
-    return std::unexpected(*ordinary_names_->error);
+    return std::unexpected(RecordFailure(*ordinary_names_->error));
   }
   return BindLimit(syntax, false);
 }

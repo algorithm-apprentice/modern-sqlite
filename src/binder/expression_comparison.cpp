@@ -233,7 +233,8 @@ bool IsSignedMinimumMagnitude(std::string_view token) {
   return index == magnitude.size();
 }
 
-BindExpected<SqlValue> ParseIntegerLiteral(std::string_view token, SourceSpan span, bool negative) {
+BindExpected<SqlValue> ParseIntegerLiteral(BindErrorSlot& error_slot, std::string_view token,
+                                           SourceSpan span, bool negative) {
   if (negative && IsSignedMinimumMagnitude(token)) {
     return SqlValue::Integer(std::numeric_limits<std::int64_t>::min());
   }
@@ -250,8 +251,8 @@ BindExpected<SqlValue> ParseIntegerLiteral(std::string_view token, SourceSpan sp
         detail.push_back('-');
       }
       detail.append(stripped);
-      return std::unexpected(
-          ValueBinderError(BindErrorCode::InvalidLiteral, span, std::move(detail)));
+      return std::unexpected(RecordValueBinderErrorOwned(error_slot, BindErrorCode::InvalidLiteral,
+                                                         span, std::move(detail)));
     };
     std::string_view digits{stripped};
     digits.remove_prefix(2);
@@ -265,8 +266,8 @@ BindExpected<SqlValue> ParseIntegerLiteral(std::string_view token, SourceSpan sp
     for (const char byte : digits) {
       const std::optional<std::uint8_t> digit = HexDigit(byte);
       if (!digit.has_value()) {
-        return std::unexpected(
-            BinderError(BindErrorCode::InternalInvariant, span, "malformed hexadecimal literal"));
+        return std::unexpected(RecordBinderError(error_slot, BindErrorCode::InternalInvariant, span,
+                                                 "malformed hexadecimal literal"));
       }
       value = (value << 4U) | *digit;
     }
@@ -289,11 +290,12 @@ BindExpected<SqlValue> ParseIntegerLiteral(std::string_view token, SourceSpan sp
   return SqlValue::Real(negative ? -real : real);
 }
 
-BindExpected<ByteBuffer> ParseBlobLiteral(std::string_view token, SourceSpan span) {
+BindExpected<ByteBuffer> ParseBlobLiteral(BindErrorSlot& error_slot, std::string_view token,
+                                          SourceSpan span) {
   if (token.size() < 3U || (token.front() != 'x' && token.front() != 'X') || token[1] != '\'' ||
       token.back() != '\'' || ((token.size() - 3U) % 2U) != 0U) {
-    return std::unexpected(
-        BinderError(BindErrorCode::InternalInvariant, span, "malformed blob literal"));
+    return std::unexpected(RecordBinderError(error_slot, BindErrorCode::InternalInvariant, span,
+                                             "malformed blob literal"));
   }
   ByteBuffer bytes{ByteCount{(token.size() - 3U) / 2U}};
   const MutableByteView output = bytes.mutable_view();
@@ -301,8 +303,8 @@ BindExpected<ByteBuffer> ParseBlobLiteral(std::string_view token, SourceSpan spa
     const std::optional<std::uint8_t> high = HexDigit(token[input]);
     const std::optional<std::uint8_t> low = HexDigit(token[input + 1U]);
     if (!high.has_value() || !low.has_value()) {
-      return std::unexpected(
-          BinderError(BindErrorCode::InternalInvariant, span, "malformed blob literal"));
+      return std::unexpected(RecordBinderError(error_slot, BindErrorCode::InternalInvariant, span,
+                                               "malformed blob literal"));
     }
     const auto combined = static_cast<std::uint8_t>((static_cast<std::uint32_t>(*high) << 4U) |
                                                     static_cast<std::uint32_t>(*low));
@@ -311,17 +313,18 @@ BindExpected<ByteBuffer> ParseBlobLiteral(std::string_view token, SourceSpan spa
   return bytes;
 }
 
-BindExpected<SqlValue> MaterializeLiteralValue(LiteralKind kind, std::string_view token,
-                                               SourceSpan span, bool negative) {
+BindExpected<SqlValue> MaterializeLiteralValue(BindErrorSlot& error_slot, LiteralKind kind,
+                                               std::string_view token, SourceSpan span,
+                                               bool negative) {
   if (negative && kind != LiteralKind::Integer && kind != LiteralKind::Real) {
-    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
-                                       "signed literal generation requires a numeric token"));
+    return std::unexpected(RecordBinderError(error_slot, BindErrorCode::InternalInvariant, span,
+                                             "signed literal generation requires a numeric token"));
   }
   switch (kind) {
     case LiteralKind::Null:
       return SqlValue{};
     case LiteralKind::Integer:
-      return ParseIntegerLiteral(token, span, negative);
+      return ParseIntegerLiteral(error_slot, token, span, negative);
     case LiteralKind::Real: {
       const double real = internal::ParseSqliteReal(StripNumericUnderscores(token));
       return SqlValue::Real(negative ? -real : real);
@@ -329,15 +332,15 @@ BindExpected<SqlValue> MaterializeLiteralValue(LiteralKind kind, std::string_vie
     case LiteralKind::String: {
       auto value = internal::DequoteSqlToken(token);
       if (!value.has_value()) {
-        return std::unexpected(
-            BinderError(BindErrorCode::InternalInvariant, span, "unterminated quoted token"));
+        return std::unexpected(RecordBinderError(error_slot, BindErrorCode::InternalInvariant, span,
+                                                 "unterminated quoted token"));
       }
       return SqlValue::Text(std::move(*value));
     }
     case LiteralKind::Blob: {
-      auto value = ParseBlobLiteral(token, span);
+      auto value = ParseBlobLiteral(error_slot, token, span);
       if (!value.has_value()) {
-        return std::unexpected(std::move(value.error()));
+        return std::unexpected(value.error());
       }
       return SqlValue::Blob(std::move(*value));
     }
@@ -348,11 +351,11 @@ BindExpected<SqlValue> MaterializeLiteralValue(LiteralKind kind, std::string_vie
     case LiteralKind::CurrentDate:
     case LiteralKind::CurrentTime:
     case LiteralKind::CurrentTimestamp:
-      return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, span,
-                                         "current-time literals are not supported"));
+      return std::unexpected(RecordBinderError(error_slot, BindErrorCode::UnsupportedFeature, span,
+                                               "current-time literals are not supported"));
   }
-  return std::unexpected(
-      BinderError(BindErrorCode::InternalInvariant, span, "unknown literal kind"));
+  return std::unexpected(RecordBinderError(error_slot, BindErrorCode::InternalInvariant, span,
+                                           "unknown literal kind"));
 }
 
 TypeAffinity SelectComparisonAffinity(TypeAffinity left, TypeAffinity right) noexcept {
@@ -434,29 +437,31 @@ SqlComparison ToSqlComparison(BinaryOperator operation) noexcept {
   }
 }
 
-BindExpected<std::string> DequoteSourceToken(const SyntaxTree& tree, SourceSpan span) {
+BindExpected<std::string> DequoteSourceToken(BindErrorSlot& error_slot, const SyntaxTree& tree,
+                                             SourceSpan span) {
   auto dequoted = internal::DequoteSqlToken(SourceSpanText(tree, span));
   if (!dequoted.has_value()) {
-    return std::unexpected(
-        BinderError(BindErrorCode::InternalInvariant, span, "unterminated quoted token"));
+    return std::unexpected(RecordBinderError(error_slot, BindErrorCode::InternalInvariant, span,
+                                             "unterminated quoted token"));
   }
   return std::move(*dequoted);
 }
 
-BindExpected<DecodedNameParts> DecodeQualifiedName(const SyntaxTree& tree,
+BindExpected<DecodedNameParts> DecodeQualifiedName(BindErrorSlot& error_slot,
+                                                   const SyntaxTree& tree,
                                                    const QualifiedName& name) {
   if (name.parts.size() > DecodedNameParts{}.parts.size()) {
-    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, name.span,
-                                       "qualified name has too many parts"));
+    return std::unexpected(RecordBinderError(error_slot, BindErrorCode::InternalInvariant,
+                                             name.span, "qualified name has too many parts"));
   }
   DecodedNameParts result;
   for (const SourceSpan part : name.parts) {
     const std::string_view token = SourceSpanText(tree, part);
     DecodedNamePart& output = result.parts[result.count];
     if (IsQuotedToken(token)) {
-      auto dequoted = DequoteSourceToken(tree, part);
+      auto dequoted = DequoteSourceToken(error_slot, tree, part);
       if (!dequoted.has_value()) {
-        return std::unexpected(std::move(dequoted.error()));
+        return std::unexpected(dequoted.error());
       }
       output.owned = std::move(*dequoted);
     } else {
@@ -503,10 +508,10 @@ BindExpected<bool> NativeExpressionComparison::NativeFunctionNamesEquivalent(
   BindExpected<DecodedNameParts> left_parts = DecodeQualifiedName(view_.syntax, left);
   BindExpected<DecodedNameParts> right_parts = DecodeQualifiedName(view_.syntax, right);
   if (!left_parts.has_value()) {
-    return std::unexpected(std::move(left_parts.error()));
+    return std::unexpected(left_parts.error());
   }
   if (!right_parts.has_value()) {
-    return std::unexpected(std::move(right_parts.error()));
+    return std::unexpected(right_parts.error());
   }
   if (left_parts->size() != right_parts->size()) {
     return false;
@@ -583,7 +588,7 @@ NativeExpressionComparison::NativeLiteralIdentityOf(BoundExpressionId id) const 
   }
   auto origin = ExpressionOrigin(id);
   if (!origin.has_value()) {
-    return std::unexpected(std::move(origin.error()));
+    return std::unexpected(origin.error());
   }
   if (origin->has_value()) {
     const Expression& syntax = UnparenthesizedExpression(view_.syntax, **origin);
@@ -633,7 +638,7 @@ NativeExpressionComparison::NativeLiteralIdentityOf(BoundExpressionId id) const 
 }
 
 BindExpected<bool> NativeExpressionComparison::NativeLiteralsEquivalent(
-    const NativeLiteralIdentity& left, const NativeLiteralIdentity& right) {
+    const NativeLiteralIdentity& left, const NativeLiteralIdentity& right) const {
   if (left.kind != right.kind || left.negative != right.negative) {
     return false;
   }
@@ -688,7 +693,7 @@ BindExpected<bool> NativeExpressionComparison::NativeLiteralsEquivalent(
 BindExpected<bool> NativeExpressionComparison::IsCaseExpressionOrigin(BoundExpressionId id) const {
   auto origin = ExpressionOrigin(id);
   if (!origin.has_value()) {
-    return std::unexpected(std::move(origin.error()));
+    return std::unexpected(origin.error());
   }
   return origin->has_value() && std::holds_alternative<CaseExpression>(
                                     UnparenthesizedExpression(view_.syntax, **origin).payload);
@@ -698,7 +703,7 @@ BindExpected<const FunctionCallExpression*> NativeExpressionComparison::NativeFu
     BoundExpressionId id) const {
   auto origin = ExpressionOrigin(id);
   if (!origin.has_value()) {
-    return std::unexpected(std::move(origin.error()));
+    return std::unexpected(origin.error());
   }
   if (!origin->has_value()) {
     return nullptr;
@@ -712,10 +717,10 @@ BindExpected<bool> NativeExpressionComparison::NativeFunctionIdentityEquivalent(
   auto left_call = NativeFunctionSyntax(expressions[0]);
   auto right_call = NativeFunctionSyntax(expressions[1]);
   if (!left_call.has_value()) {
-    return std::unexpected(std::move(left_call.error()));
+    return std::unexpected(left_call.error());
   }
   if (!right_call.has_value()) {
-    return std::unexpected(std::move(right_call.error()));
+    return std::unexpected(right_call.error());
   }
   if (*left_call == nullptr || *right_call == nullptr) {
     if (synthesized.empty()) {
@@ -728,7 +733,7 @@ BindExpected<bool> NativeExpressionComparison::NativeFunctionIdentityEquivalent(
     }
     auto parts = DecodeQualifiedName(view_.syntax, call->name);
     if (!parts.has_value()) {
-      return std::unexpected(std::move(parts.error()));
+      return std::unexpected(parts.error());
     }
     return !call->distinct && parts->size() == 1U && NamesEqual(parts->front(), synthesized);
   }
@@ -741,7 +746,7 @@ BindExpected<bool> NativeExpressionComparison::NativeFunctionIdentityEquivalent(
 BindExpected<NativeExpressionComparison::BoundEquivalenceStep>
 NativeExpressionComparison::CompleteEquivalence(BindExpected<bool> equivalent) {
   if (!equivalent.has_value()) {
-    return std::unexpected(std::move(equivalent.error()));
+    return std::unexpected(equivalent.error());
   }
   return *equivalent;
 }
@@ -754,7 +759,7 @@ BindExpected<bool> NativeExpressionComparison::NativeSignedLiteralEquivalent(
   }
   auto operand = NativeLiteralIdentityOf(unary->operand);
   if (!operand.has_value()) {
-    return std::unexpected(std::move(operand.error()));
+    return std::unexpected(operand.error());
   }
   if (!operand->has_value()) {
     return false;
@@ -768,7 +773,7 @@ BindExpected<bool> NativeExpressionComparison::NativeExpressionMatchesInteger(
     BoundExpressionId id, std::int32_t value) const {
   auto literal = NativeLiteralIdentityOf(id);
   if (!literal.has_value()) {
-    return std::unexpected(std::move(literal.error()));
+    return std::unexpected(literal.error());
   }
   if (!literal->has_value()) {
     return false;
@@ -830,7 +835,7 @@ BindExpected<bool> NativeExpressionComparison::CompareBoundExpressions(
   while (true) {
     auto step = CompareBoundNode(current);
     if (!step.has_value()) {
-      return std::unexpected(std::move(step.error()));
+      return std::unexpected(step.error());
     }
     if (const auto* equivalent = std::get_if<bool>(&*step); equivalent != nullptr) {
       if (!*equivalent || pending.empty()) {
@@ -932,10 +937,10 @@ NativeExpressionComparison::CompareBoundNode(BoundEquivalenceFrame& frame) const
   auto left_literal = NativeLiteralIdentityOf(frame.left);
   auto right_literal = NativeLiteralIdentityOf(frame.right);
   if (!left_literal.has_value()) {
-    return std::unexpected(std::move(left_literal.error()));
+    return std::unexpected(left_literal.error());
   }
   if (!right_literal.has_value()) {
-    return std::unexpected(std::move(right_literal.error()));
+    return std::unexpected(right_literal.error());
   }
   if (left_literal->has_value() && right_literal->has_value()) {
     return CompleteEquivalence(NativeLiteralsEquivalent(**left_literal, **right_literal));
@@ -1084,10 +1089,10 @@ NativeExpressionComparison::CompareBoundNode(BoundEquivalenceFrame& frame) const
       auto left_call = NativeFunctionSyntax(frame.left);
       auto right_call = NativeFunctionSyntax(frame.right);
       if (!left_call.has_value()) {
-        return std::unexpected(std::move(left_call.error()));
+        return std::unexpected(left_call.error());
       }
       if (!right_call.has_value()) {
-        return std::unexpected(std::move(right_call.error()));
+        return std::unexpected(right_call.error());
       }
       if (*left_call != nullptr && *right_call != nullptr) {
         if ((*left_call)->distinct != (*right_call)->distinct) {
@@ -1095,7 +1100,7 @@ NativeExpressionComparison::CompareBoundNode(BoundEquivalenceFrame& frame) const
         }
         auto identical = NativeFunctionNamesEquivalent((*left_call)->name, (*right_call)->name);
         if (!identical.has_value()) {
-          return std::unexpected(std::move(identical.error()));
+          return std::unexpected(identical.error());
         }
         if (!*identical) {
           return false;
@@ -1126,7 +1131,7 @@ NativeExpressionComparison::CompareBoundNode(BoundEquivalenceFrame& frame) const
     if (frame.next_child == 0U) {
       auto identical = NativeFunctionIdentityEquivalent({frame.left, frame.right}, "coalesce");
       if (!identical.has_value()) {
-        return std::unexpected(std::move(identical.error()));
+        return std::unexpected(identical.error());
       }
       if (!*identical) {
         return false;
@@ -1141,10 +1146,10 @@ NativeExpressionComparison::CompareBoundNode(BoundEquivalenceFrame& frame) const
       auto left_case = IsCaseExpressionOrigin(frame.left);
       auto right_case = IsCaseExpressionOrigin(frame.right);
       if (!left_case.has_value()) {
-        return std::unexpected(std::move(left_case.error()));
+        return std::unexpected(left_case.error());
       }
       if (!right_case.has_value()) {
-        return std::unexpected(std::move(right_case.error()));
+        return std::unexpected(right_case.error());
       }
       if (*left_case != *right_case) {
         return false;
@@ -1152,7 +1157,7 @@ NativeExpressionComparison::CompareBoundNode(BoundEquivalenceFrame& frame) const
       if (!*left_case) {
         auto identical = NativeFunctionIdentityEquivalent({frame.left, frame.right});
         if (!identical.has_value()) {
-          return std::unexpected(std::move(identical.error()));
+          return std::unexpected(identical.error());
         }
         if (!*identical) {
           return false;
@@ -1170,7 +1175,7 @@ NativeExpressionComparison::CompareBoundNode(BoundEquivalenceFrame& frame) const
     }
     auto identical = NativeFunctionIdentityEquivalent({frame.left, frame.right});
     if (!identical.has_value()) {
-      return std::unexpected(std::move(identical.error()));
+      return std::unexpected(identical.error());
     }
     if (!*identical) {
       return false;

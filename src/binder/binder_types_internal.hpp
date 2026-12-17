@@ -17,6 +17,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -83,8 +84,21 @@ struct ResultDefinition {
   ValuesTypeInfoRange values_type_info{};
 };
 
+struct BindFailure {};
+static_assert(sizeof(BindFailure) == 1U);
+static_assert(std::is_trivially_copyable_v<BindFailure>);
+static_assert(std::is_trivially_destructible_v<BindFailure>);
+
+struct BindErrorSlot {
+  std::optional<BindError> error{};
+};
+
+struct OwnedBindErrorSlot {
+  mutable BindErrorSlot owned_error_slot_{};
+};
+
 template <typename T>
-using BindExpected = std::expected<T, BindError>;
+using BindExpected = std::expected<T, BindFailure>;
 
 struct ExpressionProperties {
   TypeAffinity affinity = TypeAffinity::None;
@@ -612,17 +626,39 @@ struct NativeConstructionEvent {
 
 static_assert(kMaximumExpressionConstructionDepth <= std::numeric_limits<std::uint16_t>::max());
 
-[[nodiscard]] inline BindError BinderError(BindErrorCode code, SourceSpan span,
-                                           std::string detail) {
+[[nodiscard]] inline BindError MakeBindError(BindErrorCode code, SourceSpan span,
+                                             std::string detail) {
   return BindError{.code = code, .span = span, .detail = std::move(detail)};
 }
 
-[[nodiscard]] inline BindError ValueBinderError(BindErrorCode code, SourceSpan span,
-                                                std::string detail) {
-  BindError error = BinderError(code, span, std::move(detail));
+[[nodiscard]] inline BindError MakeValueBindError(BindErrorCode code, SourceSpan span,
+                                                  std::string detail) {
+  BindError error = MakeBindError(code, span, std::move(detail));
   error.value_requirement = true;
   return error;
 }
+
+[[nodiscard]] BindFailure RecordBindFailure(BindErrorSlot& slot, BindError error) noexcept;
+
+[[nodiscard]] BindFailure RecordBinderError(BindErrorSlot& slot, BindErrorCode code,
+                                            SourceSpan span, std::string_view detail);
+
+[[nodiscard]] BindFailure RecordBinderErrorOwned(BindErrorSlot& slot, BindErrorCode code,
+                                                 SourceSpan span, std::string detail);
+
+[[nodiscard]] BindFailure RecordValueBinderError(BindErrorSlot& slot, BindErrorCode code,
+                                                 SourceSpan span, std::string_view detail);
+
+[[nodiscard]] BindFailure RecordValueBinderErrorOwned(BindErrorSlot& slot, BindErrorCode code,
+                                                      SourceSpan span, std::string detail);
+
+[[nodiscard]] BindError TakeRecordedBindFailure(BindErrorSlot& slot) noexcept;
+
+[[nodiscard]] BindErrorCode CurrentBindErrorCode(const BindErrorSlot& slot) noexcept;
+
+[[nodiscard]] bool CurrentBindErrorRequiresValue(const BindErrorSlot& slot) noexcept;
+
+void MarkCurrentBindErrorValueRequirement(BindErrorSlot& slot) noexcept;
 
 [[nodiscard]] inline bool NamesEqual(std::string_view left, std::string_view right) noexcept {
   return CatalogNamesEqual(left, right);
@@ -712,12 +748,15 @@ static_assert(kMaximumExpressionConstructionDepth <= std::numeric_limits<std::ui
 
 [[nodiscard]] bool IsSignedMinimumMagnitude(std::string_view token);
 
-[[nodiscard]] BindExpected<SqlValue> ParseIntegerLiteral(std::string_view token, SourceSpan span,
+[[nodiscard]] BindExpected<SqlValue> ParseIntegerLiteral(BindErrorSlot& error_slot,
+                                                         std::string_view token, SourceSpan span,
                                                          bool negative);
 
-[[nodiscard]] BindExpected<ByteBuffer> ParseBlobLiteral(std::string_view token, SourceSpan span);
+[[nodiscard]] BindExpected<ByteBuffer> ParseBlobLiteral(BindErrorSlot& error_slot,
+                                                        std::string_view token, SourceSpan span);
 
-[[nodiscard]] BindExpected<SqlValue> MaterializeLiteralValue(LiteralKind kind,
+[[nodiscard]] BindExpected<SqlValue> MaterializeLiteralValue(BindErrorSlot& error_slot,
+                                                             LiteralKind kind,
                                                              std::string_view token,
                                                              SourceSpan span,
                                                              bool negative = false);
@@ -730,10 +769,100 @@ static_assert(kMaximumExpressionConstructionDepth <= std::numeric_limits<std::ui
 
 [[nodiscard]] SqlComparison ToSqlComparison(BinaryOperator operation) noexcept;
 
-[[nodiscard]] BindExpected<std::string> DequoteSourceToken(const SyntaxTree& tree, SourceSpan span);
+[[nodiscard]] BindExpected<std::string> DequoteSourceToken(BindErrorSlot& error_slot,
+                                                           const SyntaxTree& tree, SourceSpan span);
 
-[[nodiscard]] BindExpected<DecodedNameParts> DecodeQualifiedName(const SyntaxTree& tree,
+[[nodiscard]] BindExpected<DecodedNameParts> DecodeQualifiedName(BindErrorSlot& error_slot,
+                                                                 const SyntaxTree& tree,
                                                                  const QualifiedName& name);
+
+class BindErrorContext {
+ protected:
+  explicit BindErrorContext(BindErrorSlot& slot) noexcept : error_slot_(&slot) {}
+  ~BindErrorContext() = default;
+
+  [[nodiscard]] BindErrorSlot& error_slot() const noexcept { return *error_slot_; }
+
+  [[nodiscard]] BindFailure RecordFailure(BindError error) const noexcept {
+    return RecordBindFailure(*error_slot_, std::move(error));
+  }
+
+  [[nodiscard]] BindFailure BinderError(BindErrorCode code, SourceSpan span,
+                                        const char* detail) const {
+    return RecordBinderError(*error_slot_, code, span, std::string_view{detail});
+  }
+
+  [[nodiscard]] BindFailure BinderError(BindErrorCode code, SourceSpan span,
+                                        std::string_view detail) const {
+    return RecordBinderError(*error_slot_, code, span, detail);
+  }
+
+  [[nodiscard]] BindFailure BinderError(BindErrorCode code, SourceSpan span,
+                                        std::string detail) const {
+    return RecordBinderErrorOwned(*error_slot_, code, span, std::move(detail));
+  }
+
+  [[nodiscard]] BindFailure ValueBinderError(BindErrorCode code, SourceSpan span,
+                                             const char* detail) const {
+    return RecordValueBinderError(*error_slot_, code, span, std::string_view{detail});
+  }
+
+  [[nodiscard]] BindFailure ValueBinderError(BindErrorCode code, SourceSpan span,
+                                             std::string_view detail) const {
+    return RecordValueBinderError(*error_slot_, code, span, detail);
+  }
+
+  [[nodiscard]] BindFailure ValueBinderError(BindErrorCode code, SourceSpan span,
+                                             std::string detail) const {
+    return RecordValueBinderErrorOwned(*error_slot_, code, span, std::move(detail));
+  }
+
+  [[nodiscard]] BindError TakeFailure() const noexcept {
+    return TakeRecordedBindFailure(*error_slot_);
+  }
+
+  [[nodiscard]] BindErrorCode CurrentErrorCode() const noexcept {
+    return CurrentBindErrorCode(*error_slot_);
+  }
+
+  [[nodiscard]] bool CurrentErrorRequiresValue() const noexcept {
+    return CurrentBindErrorRequiresValue(*error_slot_);
+  }
+
+  void MarkCurrentErrorValueRequirement() const noexcept {
+    MarkCurrentBindErrorValueRequirement(*error_slot_);
+  }
+
+  [[nodiscard]] BindExpected<SqlValue> ParseIntegerLiteral(std::string_view token, SourceSpan span,
+                                                           bool negative) const {
+    return binder_detail::ParseIntegerLiteral(*error_slot_, token, span, negative);
+  }
+
+  [[nodiscard]] BindExpected<ByteBuffer> ParseBlobLiteral(std::string_view token,
+                                                          SourceSpan span) const {
+    return binder_detail::ParseBlobLiteral(*error_slot_, token, span);
+  }
+
+  [[nodiscard]] BindExpected<SqlValue> MaterializeLiteralValue(LiteralKind kind,
+                                                               std::string_view token,
+                                                               SourceSpan span,
+                                                               bool negative = false) const {
+    return binder_detail::MaterializeLiteralValue(*error_slot_, kind, token, span, negative);
+  }
+
+  [[nodiscard]] BindExpected<std::string> DequoteSourceToken(const SyntaxTree& tree,
+                                                             SourceSpan span) const {
+    return binder_detail::DequoteSourceToken(*error_slot_, tree, span);
+  }
+
+  [[nodiscard]] BindExpected<DecodedNameParts> DecodeQualifiedName(
+      const SyntaxTree& tree, const QualifiedName& name) const {
+    return binder_detail::DecodeQualifiedName(*error_slot_, tree, name);
+  }
+
+ private:
+  BindErrorSlot* error_slot_ = nullptr;
+};
 
 [[nodiscard]] const Expression& UnparenthesizedExpression(const SyntaxTree& tree,
                                                           ExpressionId id) noexcept;
@@ -752,9 +881,11 @@ struct NativeExpressionComparisonView {
   std::span<const PendingAggregateInvocation> pending_aggregates;
 };
 
-class NativeExpressionComparison final {
+class NativeExpressionComparison final : protected BindErrorContext {
  public:
-  explicit NativeExpressionComparison(NativeExpressionComparisonView view) noexcept : view_(view) {}
+  NativeExpressionComparison(BindErrorSlot& error_slot,
+                             NativeExpressionComparisonView view) noexcept
+      : BindErrorContext(error_slot), view_(view) {}
 
   [[nodiscard]] BindExpected<bool> AggregateInvocationsEquivalent(
       const BoundAggregateInvocation& left, const BoundAggregateInvocation& right) const;
@@ -799,8 +930,8 @@ class NativeExpressionComparison final {
   [[nodiscard]] BindExpected<std::optional<NativeLiteralIdentity>> NativeLiteralIdentityOf(
       BoundExpressionId id) const;
 
-  [[nodiscard]] static BindExpected<bool> NativeLiteralsEquivalent(
-      const NativeLiteralIdentity& left, const NativeLiteralIdentity& right);
+  [[nodiscard]] BindExpected<bool> NativeLiteralsEquivalent(
+      const NativeLiteralIdentity& left, const NativeLiteralIdentity& right) const;
 
   [[nodiscard]] BindExpected<bool> IsCaseExpressionOrigin(BoundExpressionId id) const;
 
@@ -1096,31 +1227,33 @@ struct BoundSelect::Impl final {
     };
   }
 
-  [[nodiscard]] binder_detail::BindExpected<void> ValidateNativeComparisonOperands(
+  [[nodiscard]] std::expected<void, BindError> ValidateNativeComparisonOperands(
       BoundExpressionId left_id, BoundExpressionId right_id) const {
     if (left_id.value() >= expressions.size() || right_id.value() >= expressions.size()) {
       return std::unexpected(
-          binder_detail::BinderError(BindErrorCode::InvalidInput, {},
-                                     "native comparison requires a valid owner and expressions"));
+          binder_detail::MakeBindError(BindErrorCode::InvalidInput, {},
+                                       "native comparison requires a valid owner and expressions"));
     }
     if (expression_origins.size() != expressions.size()) {
-      return std::unexpected(binder_detail::BinderError(
+      return std::unexpected(binder_detail::MakeBindError(
           BindErrorCode::InternalInvariant, {}, "bound expression origin arena is inconsistent"));
     }
     return {};
   }
 
   [[nodiscard]] binder_detail::NativeExpressionComparison NativeComparison(
+      binder_detail::BindErrorSlot& error_slot,
       std::span<const binder_detail::PendingAggregateInvocation> pending = {}) const noexcept {
     assert(syntax.has_value());
-    return binder_detail::NativeExpressionComparison{binder_detail::NativeExpressionComparisonView{
-        .syntax = *syntax,
-        .expressions = expressions,
-        .origins = expression_origins,
-        .source_columns = source_columns,
-        .aggregate_invocations = aggregate_invocations,
-        .pending_aggregates = pending,
-    }};
+    return binder_detail::NativeExpressionComparison{
+        error_slot, binder_detail::NativeExpressionComparisonView{
+                        .syntax = *syntax,
+                        .expressions = expressions,
+                        .origins = expression_origins,
+                        .source_columns = source_columns,
+                        .aggregate_invocations = aggregate_invocations,
+                        .pending_aggregates = pending,
+                    }};
   }
 };
 

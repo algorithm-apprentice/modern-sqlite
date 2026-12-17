@@ -60,7 +60,7 @@ BindExpected<StatementBinder::RecursiveCteAnalysis> StatementBinder::AnalyzeRecu
       }
       auto parts = NameParts(source.name);
       if (!parts.has_value()) {
-        return std::unexpected(std::move(parts.error()));
+        return std::unexpected(parts.error());
       }
       if (parts->size() == 1U && NamesEqual(parts->front(), name)) {
         ++refs;
@@ -89,7 +89,7 @@ BindExpected<std::size_t> StatementBinder::PushCteScope(const WithClause& with) 
   for (const CommonTableExpression& cte : with.expressions) {
     auto name = Dequote(cte.name);
     if (!name.has_value()) {
-      return std::unexpected(std::move(name.error()));
+      return std::unexpected(name.error());
     }
     for (const ActiveCteEntry& existing : scope.entries) {
       if (NamesEqual(existing.name, *name)) {
@@ -102,14 +102,14 @@ BindExpected<std::size_t> StatementBinder::PushCteScope(const WithClause& with) 
     for (const SourceSpan column : cte.columns) {
       auto decoded = Dequote(column);
       if (!decoded.has_value()) {
-        return std::unexpected(std::move(decoded.error()));
+        return std::unexpected(decoded.error());
       }
       explicit_columns.push_back(std::move(*decoded));
     }
     DeduplicateDerivedColumnNames(explicit_columns);
     auto recursive_analysis = AnalyzeRecursiveCteArms(tree_.select_query(cte.query), *name);
     if (!recursive_analysis.has_value()) {
-      return std::unexpected(std::move(recursive_analysis.error()));
+      return std::unexpected(recursive_analysis.error());
     }
     scope.entries.push_back(ActiveCteEntry{
         .name = std::move(*name),
@@ -322,7 +322,7 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
         const std::optional<std::size_t> prev_parent = active_cte_scope_;
         auto pushed = PushCteScope(*frame.syntax->with_clause);
         if (!pushed.has_value()) {
-          return std::unexpected(std::move(pushed.error()));
+          return std::unexpected(pushed.error());
         }
         frame.prepared->with_cte_parent = prev_parent;
         frame.prepared->with_cte_scope = *pushed;
@@ -357,7 +357,7 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
     PreparedQueryCteState& cte_state = cte_->prep_stack.back();
     if (!cte_state.recursive_table_pushed) {
       if (pending_error.has_value()) {
-        return std::unexpected(std::move(*pending_error));
+        return std::unexpected(RecordFailure(std::move(*pending_error)));
       }
       if (!frame.cte.has_value()) {
         return std::unexpected(BinderError(BindErrorCode::InternalInvariant, frame.syntax->span,
@@ -367,7 +367,7 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
       const ActiveCteEntry& entry = CteEntry(cte_ref);
       auto base_columns = PrepareDerivedTableColumns(entry.query);
       if (!base_columns.has_value()) {
-        return std::unexpected(std::move(base_columns.error()));
+        return std::unexpected(base_columns.error());
       }
       std::vector<std::string> working_columns;
       if (!entry.explicit_columns.empty()) {
@@ -403,7 +403,7 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
   if (frame.converted) {
     if (!frame.wrapper_started) {
       if (pending_error.has_value()) {
-        return std::unexpected(std::move(*pending_error));
+        return std::unexpected(RecordFailure(std::move(*pending_error)));
       }
       frame.wrapper_started = true;
     }
@@ -445,7 +445,7 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
         }
         auto parts = NameParts(source.name);
         if (!parts.has_value()) {
-          return std::unexpected(std::move(parts.error()));
+          return std::unexpected(parts.error());
         }
         if (parts->size() == 1U) {
           const RecursiveWorkingTableState* active_rec = ActiveRecursiveTable();
@@ -498,7 +498,7 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
       }
       if (auto prepared = PrepareSelectCoreSources(*select, *frame.prepared, pending_error);
           !prepared.has_value()) {
-        return std::unexpected(std::move(prepared.error()));
+        return std::unexpected(prepared.error());
       }
       frame.entered = true;
     }
@@ -539,7 +539,7 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
     const auto& row = values.rows[chunk != nullptr ? chunk->row_begin : 0U];
     if (!frame.chunk_entered) {
       if (pending_error.has_value()) {
-        return std::unexpected(std::move(*pending_error));
+        return std::unexpected(RecordFailure(std::move(*pending_error)));
       }
       if (row.size() > options_.maximum_result_columns) {
         return std::unexpected(BinderError(BindErrorCode::ResultColumnLimitExceeded, values.span,
@@ -641,7 +641,7 @@ BindExpected<void> StatementBinder::PrepareSources(SourcePreparationFrame curren
         },
         current);
     if (!next.has_value()) {
-      return std::unexpected(std::move(next.error()));
+      return std::unexpected(next.error());
     }
     if (next->has_value()) {
       pending.Push(SourcePreparationFrame{current});
@@ -650,7 +650,7 @@ BindExpected<void> StatementBinder::PrepareSources(SourcePreparationFrame curren
     }
     if (pending.empty()) {
       return pending_error.has_value()
-                 ? BindExpected<void>{std::unexpected(std::move(*pending_error))}
+                 ? BindExpected<void>{std::unexpected(RecordFailure(std::move(*pending_error)))}
                  : BindExpected<void>{};
     }
     current = pending.Pop();
@@ -738,13 +738,13 @@ BindExpected<BoundQueryId> StatementBinder::BindDerivedTableQuery(SelectQueryId 
       bound = BindQueryWithSourceTypeInfo(tree_.select_query(syntax_query), false, syntax_query);
     }
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     query_bindings_[binding_index] = id;
   }
   const BoundQueryId query_id = query_bindings_[binding_index].value_or(BoundQueryId{0});
   if (auto propagated = PropagateChildCaptures(query_id, span); !propagated.has_value()) {
-    return std::unexpected(std::move(propagated.error()));
+    return std::unexpected(propagated.error());
   }
   return query_id;
 }
@@ -818,7 +818,7 @@ BindExpected<BoundQueryId> StatementBinder::BindNonRecursiveCteQuery(CteRef cte_
     bound = BindQueryWithSourceTypeInfo(tree_.select_query(cte.query), false, cte.query);
   }
   if (!bound.has_value()) {
-    return std::unexpected(std::move(bound.error()));
+    return std::unexpected(bound.error());
   }
   if (!cte.explicit_columns.empty() &&
       Query(id).output_columns.size() != cte.explicit_columns.size()) {
@@ -828,7 +828,7 @@ BindExpected<BoundQueryId> StatementBinder::BindNonRecursiveCteQuery(CteRef cte_
             " values for " + std::to_string(cte.explicit_columns.size()) + " columns"));
   }
   if (auto propagated = PropagateChildCaptures(id, span); !propagated.has_value()) {
-    return std::unexpected(std::move(propagated.error()));
+    return std::unexpected(propagated.error());
   }
   return id;
 }
@@ -855,7 +855,7 @@ BindExpected<std::optional<BoundCollationId>> StatementBinder::ExplicitOrderByCo
   }
   auto collation = InternSyntaxCollation(*collation_span);
   if (!collation.has_value()) {
-    return std::unexpected(std::move(collation.error()));
+    return std::unexpected(collation.error());
   }
   return std::optional<BoundCollationId>{*collation};
 }
@@ -884,7 +884,7 @@ BindExpected<std::vector<BoundRecursiveOrderTerm>> StatementBinder::BindRecursiv
          ++core_index) {
       if (auto matched = MatchCompoundOrderByCore(query, matches, remaining, core_index, false);
           !matched.has_value()) {
-        return std::unexpected(std::move(matched.error()));
+        return std::unexpected(matched.error());
       }
     }
     for (const BoundQueryId step_id : step_ids) {
@@ -894,7 +894,7 @@ BindExpected<std::vector<BoundRecursiveOrderTerm>> StatementBinder::BindRecursiv
       active_query_ = step_id;
       if (auto matched = MatchCompoundOrderByCore(query, matches, remaining, 0U, false);
           !matched.has_value()) {
-        return std::unexpected(std::move(matched.error()));
+        return std::unexpected(matched.error());
       }
     }
   }
@@ -917,12 +917,12 @@ BindExpected<std::vector<BoundRecursiveOrderTerm>> StatementBinder::BindRecursiv
     }
     auto explicit_collation = ExplicitOrderByCollation(term.expression);
     if (!explicit_collation.has_value()) {
-      return std::unexpected(std::move(explicit_collation.error()));
+      return std::unexpected(explicit_collation.error());
     }
     const BoundCollationId collation =
         explicit_collation->has_value() ? **explicit_collation : column_collations[*matched_column];
     if (auto required = RequireCollation(collation, term.span); !required.has_value()) {
-      return std::unexpected(std::move(required.error()));
+      return std::unexpected(required.error());
     }
     const SortOrder order =
         term.order == SortOrder::Descending ? SortOrder::Descending : SortOrder::Ascending;
@@ -1055,7 +1055,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
     };
     if (query.with_clause.has_value()) {
       if (auto pushed = PushCteScope(*query.with_clause); !pushed.has_value()) {
-        return std::unexpected(std::move(pushed.error()));
+        return std::unexpected(pushed.error());
       }
     }
 
@@ -1146,7 +1146,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
     } else {
       auto prepared_names = PrepareDerivedTableColumns(cte.query);
       if (!prepared_names.has_value()) {
-        return std::unexpected(std::move(prepared_names.error()));
+        return std::unexpected(prepared_names.error());
       }
       working.column_names = std::move(*prepared_names);
     }
@@ -1203,7 +1203,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
         active_core_ = step_begin;
         if (auto body = BindSelectCoreBody(arm_core, cte_prepared.compounds[compound_idx]);
             !body.has_value()) {
-          return std::unexpected(std::move(body.error()));
+          return std::unexpected(body.error());
         }
         if (active_core_is_aggregate_) {
           return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, arm_core.span,
@@ -1214,16 +1214,16 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
                                              "cannot use window functions in recursive queries"));
         }
         if (auto group = BindGroupBy(arm_core); !group.has_value()) {
-          return std::unexpected(std::move(group.error()));
+          return std::unexpected(group.error());
         }
         if (arm_core.quantifier == SelectQuantifier::Distinct) {
           if (auto distinct = RequireResultCollations(arm_core.span, impl_->result_columns);
               !distinct.has_value()) {
-            return std::unexpected(std::move(distinct.error()));
+            return std::unexpected(distinct.error());
           }
         }
         if (auto finished = FinishSelectQueryCore(arm_core.quantifier); !finished.has_value()) {
-          return std::unexpected(std::move(finished.error()));
+          return std::unexpected(finished.error());
         }
         const RecursiveWorkingTableState* bound_rec = ActiveRecursiveTable();
         if (bound_rec == nullptr || bound_rec->bound_reference_count != 1U) {
@@ -1238,11 +1238,11 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
                                                  " do not have the same number of result columns"));
         }
         if (auto validated = ValidateRequiredResultDefinitions(); !validated.has_value()) {
-          return std::unexpected(std::move(validated.error()));
+          return std::unexpected(validated.error());
         }
         PublishResultColumns();
         if (auto finalized = FinalizeQueryCaptures(); !finalized.has_value()) {
-          return std::unexpected(std::move(finalized.error()));
+          return std::unexpected(finalized.error());
         }
         if (HasValuesConstructions()) {
           FinishValuesTypeInfoCore();
@@ -1258,7 +1258,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
     const std::size_t step_values_work_begin = ValuesTypeInfoWorkSize();
     auto step_begins = bind_steps_pass(working);
     if (!step_begins.has_value()) {
-      return std::unexpected(std::move(step_begins.error()));
+      return std::unexpected(step_begins.error());
     }
     {
       const auto base_span = std::span<const BoundQueryCore>{impl_->query_cores}.subspan(
@@ -1285,7 +1285,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
         working.column_affinities = std::move(combined_affinities);
         step_begins = bind_steps_pass(working);
         if (!step_begins.has_value()) {
-          return std::unexpected(std::move(step_begins.error()));
+          return std::unexpected(step_begins.error());
         }
       }
     }
@@ -1320,7 +1320,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
                                                      ? BindExpected<BoundCollationId>{*selected}
                                                      : InternCollation("BINARY", query.span);
       if (!collation.has_value()) {
-        return std::unexpected(std::move(collation.error()));
+        return std::unexpected(collation.error());
       }
       column_collations.push_back(*collation);
     }
@@ -1337,7 +1337,7 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
 
     auto order_by = BindRecursiveOrderBy(query, base_id, step_ids, column_collations);
     if (!order_by.has_value()) {
-      return std::unexpected(std::move(order_by.error()));
+      return std::unexpected(order_by.error());
     }
 
     if (auto limit = BindLimit(query.limit); !limit.has_value()) {
@@ -1382,10 +1382,10 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
     return {};
   }();
   if (!bound.has_value()) {
-    return std::unexpected(std::move(bound.error()));
+    return std::unexpected(bound.error());
   }
   if (auto propagated = PropagateChildCaptures(rec_id, span); !propagated.has_value()) {
-    return std::unexpected(std::move(propagated.error()));
+    return std::unexpected(propagated.error());
   }
   return rec_id;
 }

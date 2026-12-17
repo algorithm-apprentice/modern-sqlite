@@ -11,11 +11,12 @@
 namespace modern_sqlite::lowering_internal {
 namespace {
 
-class GlobalAggregateAccessEmitter final {
+class GlobalAggregateAccessEmitter final : private LoweringErrorContext {
  public:
   GlobalAggregateAccessEmitter(const GlobalAggregateAccessInput& input,
                                GlobalAggregateAccessServices& services) noexcept
-      : services_(services),
+      : LoweringErrorContext(input.error_slot),
+        services_(services),
         builder_(input.builder),
         bound_select_(input.bound_select),
         expressions_(input.expressions),
@@ -54,7 +55,7 @@ class GlobalAggregateAccessEmitter final {
     auto appended = ConvertProgramResult(builder_.Append(instruction),
                                          "unable to append a bytecode instruction");
     if (!appended.has_value()) {
-      return std::unexpected(std::move(appended.error()));
+      return std::unexpected(appended.error());
     }
     return {};
   }
@@ -66,7 +67,7 @@ class GlobalAggregateAccessEmitter final {
   [[nodiscard]] LoweringResult<void> BindLabel(Label label) {
     auto bound = ConvertProgramResult(builder_.BindLabel(label), "unable to bind a bytecode label");
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     return {};
   }
@@ -74,7 +75,7 @@ class GlobalAggregateAccessEmitter final {
   [[nodiscard]] LoweringResult<void> EmitJump(Label target) {
     auto emitted = ConvertProgramResult(builder_.EmitJump(target), kEmitJumpFailureDetail);
     if (!emitted.has_value()) {
-      return std::unexpected(std::move(emitted.error()));
+      return std::unexpected(emitted.error());
     }
     return {};
   }
@@ -84,7 +85,7 @@ class GlobalAggregateAccessEmitter final {
     auto emitted = ConvertProgramResult(builder_.EmitJumpIf(input, condition, target),
                                         kEmitConditionalJumpFailureDetail);
     if (!emitted.has_value()) {
-      return std::unexpected(std::move(emitted.error()));
+      return std::unexpected(emitted.error());
     }
     return {};
   }
@@ -151,7 +152,7 @@ class GlobalAggregateAccessEmitter final {
     if (limit_ != nullptr) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       preopen_completion = *label;
     }
@@ -165,7 +166,7 @@ class GlobalAggregateAccessEmitter final {
     if (filter_ != nullptr && !filter_->guards.empty()) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       guard_empty = *label;
       if (auto guards = EmitGlobalAggregateGuards(*guard_empty); !guards.has_value()) {
@@ -197,7 +198,7 @@ class GlobalAggregateAccessEmitter final {
     if (limit_ != nullptr) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       preopen_completion = *label;
     }
@@ -211,7 +212,7 @@ class GlobalAggregateAccessEmitter final {
     if (filter_ != nullptr && (!filter_->guards.empty() || !filter_->predicates.empty())) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       empty_input = *label;
       if (auto guards = EmitGlobalAggregateGuards(*empty_input); !guards.has_value()) {
@@ -252,7 +253,7 @@ class GlobalAggregateAccessEmitter final {
     if (limit_ != nullptr) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       preopen_completion = *label;
     }
@@ -266,7 +267,7 @@ class GlobalAggregateAccessEmitter final {
     if (filter_ != nullptr && !filter_->guards.empty()) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       guard_empty = *label;
       if (auto guards = EmitGlobalAggregateGuards(*guard_empty); !guards.has_value()) {
@@ -281,13 +282,13 @@ class GlobalAggregateAccessEmitter final {
     auto row = CreateLabel();
     auto advance = CreateLabel();
     if (!exhausted.has_value()) {
-      return std::unexpected(std::move(exhausted.error()));
+      return std::unexpected(exhausted.error());
     }
     if (!row.has_value()) {
-      return std::unexpected(std::move(row.error()));
+      return std::unexpected(row.error());
     }
     if (!advance.has_value()) {
-      return std::unexpected(std::move(advance.error()));
+      return std::unexpected(advance.error());
     }
     const bool reverse = table_scan_ != nullptr &&
                          table_scan_->source_kind != BoundSourceKind::VirtualTable &&
@@ -308,7 +309,7 @@ class GlobalAggregateAccessEmitter final {
       auto rewound =
           ConvertProgramResult(positioned, "unable to emit global aggregate table positioning");
       if (!rewound.has_value()) {
-        return std::unexpected(std::move(rewound.error()));
+        return std::unexpected(rewound.error());
       }
     }
     if (auto bound = BindLabel(*row); !bound.has_value()) {
@@ -328,7 +329,7 @@ class GlobalAggregateAccessEmitter final {
                 : builder_.EmitNext(AssumeValue(cursor_), *row);
     auto next = ConvertProgramResult(advanced, "unable to emit global aggregate table advance");
     if (!next.has_value()) {
-      return std::unexpected(std::move(next.error()));
+      return std::unexpected(next.error());
     }
     if (auto bound = BindLabel(*exhausted); !bound.has_value()) {
       return bound;
@@ -365,7 +366,7 @@ class GlobalAggregateAccessEmitter final {
     }
     auto resolved = ResolveRowIdTraversal(range);
     if (!resolved.has_value()) {
-      return std::unexpected(std::move(resolved.error()));
+      return std::unexpected(resolved.error());
     }
     const RowIdTraversal& traversal = *resolved;
     if (traversal.end != nullptr && !rowid_range_end_.has_value()) {
@@ -378,7 +379,7 @@ class GlobalAggregateAccessEmitter final {
     if (limit_ != nullptr) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       preopen_completion = *label;
     }
@@ -392,7 +393,7 @@ class GlobalAggregateAccessEmitter final {
     if (filter_ != nullptr && !filter_->guards.empty()) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       guard_empty = *label;
       if (auto guards = EmitGlobalAggregateGuards(*guard_empty); !guards.has_value()) {
@@ -407,23 +408,23 @@ class GlobalAggregateAccessEmitter final {
     auto unpositioned = CreateLabel();
     auto row = CreateLabel();
     if (!unpositioned.has_value()) {
-      return std::unexpected(std::move(unpositioned.error()));
+      return std::unexpected(unpositioned.error());
     }
     if (!row.has_value()) {
-      return std::unexpected(std::move(row.error()));
+      return std::unexpected(row.error());
     }
     std::optional<Label> advance;
     if (!indexed_min_max || (filter_ != nullptr && !filter_->predicates.empty())) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       advance = *label;
     }
     if (traversal.start != nullptr) {
       auto key = services_.Home(traversal.start->key);
       if (!key.has_value()) {
-        return std::unexpected(std::move(key.error()));
+        return std::unexpected(key.error());
       }
       if (auto emitted = EmitExpression(traversal.start->key, *key); !emitted.has_value()) {
         return emitted;
@@ -432,7 +433,7 @@ class GlobalAggregateAccessEmitter final {
           builder_.EmitSeekRowId(AssumeValue(cursor_), *key, *unpositioned, traversal.start_mode),
           "unable to emit global aggregate rowid range seek");
       if (!sought.has_value()) {
-        return std::unexpected(std::move(sought.error()));
+        return std::unexpected(sought.error());
       }
     } else {
       const ProgramResult<InstructionAddress> positioned =
@@ -441,7 +442,7 @@ class GlobalAggregateAccessEmitter final {
       auto rewound = ConvertProgramResult(
           positioned, "unable to emit global aggregate rowid range positioning");
       if (!rewound.has_value()) {
-        return std::unexpected(std::move(rewound.error()));
+        return std::unexpected(rewound.error());
       }
     }
 
@@ -450,7 +451,7 @@ class GlobalAggregateAccessEmitter final {
     if (traversal.end != nullptr) {
       auto key = services_.Home(traversal.end->key);
       if (!key.has_value()) {
-        return std::unexpected(std::move(key.error()));
+        return std::unexpected(key.error());
       }
       if (auto emitted = EmitExpression(traversal.end->key, *key); !emitted.has_value()) {
         return emitted;
@@ -458,7 +459,7 @@ class GlobalAggregateAccessEmitter final {
       end_key = *key;
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       positioned_end = *label;
     }
@@ -468,7 +469,7 @@ class GlobalAggregateAccessEmitter final {
     if (positioned_end.has_value()) {
       auto binary = EnsureBinarySymbol();
       if (!binary.has_value()) {
-        return std::unexpected(std::move(binary.error()));
+        return std::unexpected(binary.error());
       }
       const RowIdRangeEndRegisters& range_end = AssumeValue(rowid_range_end_);
       if (auto checked = EmitRowIdTraversalEndCheck(builder_, traversal, AssumeValue(cursor_),
@@ -505,7 +506,7 @@ class GlobalAggregateAccessEmitter final {
       auto next =
           ConvertProgramResult(advanced, "unable to emit global aggregate rowid range advance");
       if (!next.has_value()) {
-        return std::unexpected(std::move(next.error()));
+        return std::unexpected(next.error());
       }
     }
     if (auto bound = BindLabel(*unpositioned); !bound.has_value()) {
@@ -556,7 +557,7 @@ class GlobalAggregateAccessEmitter final {
     const bool reverse = index.direction == PhysicalScanDirection::Reverse;
     auto resolved_traversal = ResolveIndexTraversal(index, *bound_select_.catalog());
     if (!resolved_traversal.has_value()) {
-      return std::unexpected(std::move(resolved_traversal.error()));
+      return std::unexpected(resolved_traversal.error());
     }
     const IndexTraversal& traversal = *resolved_traversal;
     const bool has_start_key = traversal.has_start_key;
@@ -572,7 +573,7 @@ class GlobalAggregateAccessEmitter final {
     if (limit_ != nullptr) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       preopen_completion = *label;
     }
@@ -586,7 +587,7 @@ class GlobalAggregateAccessEmitter final {
     if ((filter_ != nullptr && !filter_->guards.empty()) || rejects_null) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       opened_empty = *label;
     }
@@ -606,7 +607,7 @@ class GlobalAggregateAccessEmitter final {
     if (has_start_key) {
       auto key = EmitIndexKeyBlock(index, traversal.start);
       if (!key.has_value()) {
-        return std::unexpected(std::move(key.error()));
+        return std::unexpected(key.error());
       }
       start_key_count = *key;
     }
@@ -618,13 +619,13 @@ class GlobalAggregateAccessEmitter final {
     auto row = CreateLabel();
     auto advance = CreateLabel();
     if (!unpositioned.has_value()) {
-      return std::unexpected(std::move(unpositioned.error()));
+      return std::unexpected(unpositioned.error());
     }
     if (!row.has_value()) {
-      return std::unexpected(std::move(row.error()));
+      return std::unexpected(row.error());
     }
     if (!advance.has_value()) {
-      return std::unexpected(std::move(advance.error()));
+      return std::unexpected(advance.error());
     }
     if (has_start_key) {
       auto sought = ConvertProgramResult(
@@ -632,7 +633,7 @@ class GlobalAggregateAccessEmitter final {
                                  AssumeValue(index_key_first_), start_key_count, *unpositioned),
           "unable to emit global aggregate index seek");
       if (!sought.has_value()) {
-        return std::unexpected(std::move(sought.error()));
+        return std::unexpected(sought.error());
       }
     } else {
       const ProgramResult<InstructionAddress> positioned =
@@ -641,7 +642,7 @@ class GlobalAggregateAccessEmitter final {
       auto rewound =
           ConvertProgramResult(positioned, "unable to emit global aggregate index positioning");
       if (!rewound.has_value()) {
-        return std::unexpected(std::move(rewound.error()));
+        return std::unexpected(rewound.error());
       }
     }
 
@@ -654,7 +655,7 @@ class GlobalAggregateAccessEmitter final {
       }
       auto key = EmitIndexKeyBlock(index, traversal.end, IndexKeyPhase::end);
       if (!key.has_value()) {
-        return std::unexpected(std::move(key.error()));
+        return std::unexpected(key.error());
       }
       end_key_count = *key;
     }
@@ -662,7 +663,7 @@ class GlobalAggregateAccessEmitter final {
     if (has_end_key) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       positioned_end = *label;
     }
@@ -676,7 +677,7 @@ class GlobalAggregateAccessEmitter final {
                                      AssumeValue(positioned_end)),
           "unable to emit global aggregate index end check");
       if (!checked.has_value()) {
-        return std::unexpected(std::move(checked.error()));
+        return std::unexpected(checked.error());
       }
     }
     if (auto filters = EmitFilters(*advance); !filters.has_value()) {
@@ -693,7 +694,7 @@ class GlobalAggregateAccessEmitter final {
                 : builder_.EmitNext(AssumeValue(cursor_), *row);
     auto next = ConvertProgramResult(advanced, "unable to emit global aggregate index advance");
     if (!next.has_value()) {
-      return std::unexpected(std::move(next.error()));
+      return std::unexpected(next.error());
     }
 
     if (auto bound = BindLabel(*unpositioned); !bound.has_value()) {
@@ -744,7 +745,7 @@ class GlobalAggregateAccessEmitter final {
     if (limit_ != nullptr) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       preopen_completion = *label;
     }
@@ -758,7 +759,7 @@ class GlobalAggregateAccessEmitter final {
     if (filter_ != nullptr && !filter_->guards.empty()) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       guard_empty = *label;
       if (auto guards = EmitGlobalAggregateGuards(*guard_empty); !guards.has_value()) {
@@ -767,7 +768,7 @@ class GlobalAggregateAccessEmitter final {
     }
     auto key = services_.EmitRowIdLookupKey(lookup.key);
     if (!key.has_value()) {
-      return std::unexpected(std::move(key.error()));
+      return std::unexpected(key.error());
     }
     if (auto opened = Append(OpenReadCursorInstruction{.cursor = AssumeValue(cursor_)});
         !opened.has_value()) {
@@ -775,20 +776,20 @@ class GlobalAggregateAccessEmitter final {
     }
     auto missing = CreateLabel();
     if (!missing.has_value()) {
-      return std::unexpected(std::move(missing.error()));
+      return std::unexpected(missing.error());
     }
     std::optional<Label> rejected;
     if (filter_ != nullptr && !filter_->predicates.empty()) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       rejected = *label;
     }
     auto sought = ConvertProgramResult(builder_.EmitSeekRowId(AssumeValue(cursor_), *key, *missing),
                                        "unable to emit global aggregate rowid seek");
     if (!sought.has_value()) {
-      return std::unexpected(std::move(sought.error()));
+      return std::unexpected(sought.error());
     }
     if (rejected.has_value()) {
       if (auto filters = EmitFilters(*rejected); !filters.has_value()) {
@@ -856,7 +857,7 @@ class GlobalAggregateAccessEmitter final {
     const CursorId table_cursor = AssumeValue(cursor_);
     auto resolved_traversal = ResolveIndexTraversal(index, *bound_select_.catalog());
     if (!resolved_traversal.has_value()) {
-      return std::unexpected(std::move(resolved_traversal.error()));
+      return std::unexpected(resolved_traversal.error());
     }
     const IndexTraversal& traversal = *resolved_traversal;
     const bool has_start_key = traversal.has_start_key;
@@ -872,7 +873,7 @@ class GlobalAggregateAccessEmitter final {
     if (limit_ != nullptr) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       preopen_completion = *label;
     }
@@ -886,7 +887,7 @@ class GlobalAggregateAccessEmitter final {
     if ((filter_ != nullptr && !filter_->guards.empty()) || rejects_null) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       opened_empty = *label;
     }
@@ -904,7 +905,7 @@ class GlobalAggregateAccessEmitter final {
     if (has_start_key) {
       auto key = EmitIndexKeyBlock(index, traversal.start);
       if (!key.has_value()) {
-        return std::unexpected(std::move(key.error()));
+        return std::unexpected(key.error());
       }
       start_key_count = *key;
     }
@@ -914,7 +915,7 @@ class GlobalAggregateAccessEmitter final {
     }
     auto index_missing = CreateLabel();
     if (!index_missing.has_value()) {
-      return std::unexpected(std::move(index_missing.error()));
+      return std::unexpected(index_missing.error());
     }
     if (has_start_key) {
       auto sought = ConvertProgramResult(
@@ -922,7 +923,7 @@ class GlobalAggregateAccessEmitter final {
                                  AssumeValue(index_key_first_), start_key_count, *index_missing),
           "unable to emit global aggregate noncovering seek");
       if (!sought.has_value()) {
-        return std::unexpected(std::move(sought.error()));
+        return std::unexpected(sought.error());
       }
     } else {
       const ProgramResult<InstructionAddress> positioned =
@@ -931,7 +932,7 @@ class GlobalAggregateAccessEmitter final {
       auto rewound = ConvertProgramResult(
           positioned, "unable to emit global aggregate noncovering positioning");
       if (!rewound.has_value()) {
-        return std::unexpected(std::move(rewound.error()));
+        return std::unexpected(rewound.error());
       }
     }
 
@@ -944,7 +945,7 @@ class GlobalAggregateAccessEmitter final {
       }
       auto key = EmitIndexKeyBlock(index, traversal.end, IndexKeyPhase::end);
       if (!key.has_value()) {
-        return std::unexpected(std::move(key.error()));
+        return std::unexpected(key.error());
       }
       end_key_count = *key;
     }
@@ -954,10 +955,10 @@ class GlobalAggregateAccessEmitter final {
       auto first = CreateLabel();
       auto positioned = CreateLabel();
       if (!first.has_value()) {
-        return std::unexpected(std::move(first.error()));
+        return std::unexpected(first.error());
       }
       if (!positioned.has_value()) {
-        return std::unexpected(std::move(positioned.error()));
+        return std::unexpected(positioned.error());
       }
       first_end = *first;
       positioned_end = *positioned;
@@ -967,16 +968,16 @@ class GlobalAggregateAccessEmitter final {
     auto advance = CreateLabel();
     auto exhausted = CreateLabel();
     if (!subsequent.has_value()) {
-      return std::unexpected(std::move(subsequent.error()));
+      return std::unexpected(subsequent.error());
     }
     if (!process.has_value()) {
-      return std::unexpected(std::move(process.error()));
+      return std::unexpected(process.error());
     }
     if (!advance.has_value()) {
-      return std::unexpected(std::move(advance.error()));
+      return std::unexpected(advance.error());
     }
     if (!exhausted.has_value()) {
-      return std::unexpected(std::move(exhausted.error()));
+      return std::unexpected(exhausted.error());
     }
 
     if (has_end_key) {
@@ -986,7 +987,7 @@ class GlobalAggregateAccessEmitter final {
                                                           end_key_count, AssumeValue(first_end)),
                                "unable to emit first global aggregate noncovering end check");
       if (!checked.has_value()) {
-        return std::unexpected(std::move(checked.error()));
+        return std::unexpected(checked.error());
       }
     }
     if (auto sought =
@@ -1009,7 +1010,7 @@ class GlobalAggregateAccessEmitter final {
                                      AssumeValue(positioned_end)),
           "unable to emit global aggregate noncovering end check");
       if (!checked.has_value()) {
-        return std::unexpected(std::move(checked.error()));
+        return std::unexpected(checked.error());
       }
     }
     if (auto sought =
@@ -1036,7 +1037,7 @@ class GlobalAggregateAccessEmitter final {
     auto next =
         ConvertProgramResult(advanced, "unable to emit global aggregate noncovering advance");
     if (!next.has_value()) {
-      return std::unexpected(std::move(next.error()));
+      return std::unexpected(next.error());
     }
 
     if (auto bound = BindLabel(*exhausted); !bound.has_value()) {
@@ -1245,14 +1246,14 @@ class GlobalAggregateAccessEmitter final {
     if (traversal.has_start_key) {
       auto key_count = EmitIndexKeyBlock(index, traversal.start);
       if (!key_count.has_value()) {
-        return std::unexpected(std::move(key_count.error()));
+        return std::unexpected(key_count.error());
       }
       auto sought = ConvertProgramResult(
           EmitIndexTraversalSeek(builder_, index, traversal, index_cursor,
                                  AssumeValue(index_key_first_), *key_count, missing),
           "unable to emit indexed MIN/MAX seek");
       if (!sought.has_value()) {
-        return std::unexpected(std::move(sought.error()));
+        return std::unexpected(sought.error());
       }
       return {};
     }
@@ -1260,14 +1261,14 @@ class GlobalAggregateAccessEmitter final {
       auto rewound = ConvertProgramResult(builder_.EmitRewind(index_cursor, missing),
                                           "unable to emit indexed MIN/MAX rewind");
       if (!rewound.has_value()) {
-        return std::unexpected(std::move(rewound.error()));
+        return std::unexpected(rewound.error());
       }
       return {};
     }
     auto last = ConvertProgramResult(builder_.EmitLast(index_cursor, missing),
                                      "unable to emit indexed MIN/MAX last");
     if (!last.has_value()) {
-      return std::unexpected(std::move(last.error()));
+      return std::unexpected(last.error());
     }
     return {};
   }
@@ -1280,7 +1281,7 @@ class GlobalAggregateAccessEmitter final {
     }
     if (auto keys = EmitIndexKeyExpressions(index, traversal, IndexKeyPhase::end, missing, cursor);
         !keys.has_value()) {
-      return std::unexpected(std::move(keys.error()));
+      return std::unexpected(keys.error());
     }
     return EmitIndexKeyBlock(index, traversal.end, IndexKeyPhase::end);
   }
@@ -1295,7 +1296,7 @@ class GlobalAggregateAccessEmitter final {
     if (!index.equalities.empty()) {
       auto equality_count = EmitIndexKeyBlock(index, {});
       if (!equality_count.has_value()) {
-        return std::unexpected(std::move(equality_count.error()));
+        return std::unexpected(equality_count.error());
       }
     }
     const RegisterId null_register{
@@ -1306,7 +1307,7 @@ class GlobalAggregateAccessEmitter final {
             .output = null_register,
         });
         !loaded.has_value()) {
-      return std::unexpected(std::move(loaded.error()));
+      return std::unexpected(loaded.error());
     }
     return static_cast<std::uint32_t>(count);
   }
@@ -1315,7 +1316,7 @@ class GlobalAggregateAccessEmitter final {
       const PhysicalIndexScanNode& index, CursorId index_cursor, Label missing) {
     auto key_count = EmitIndexedMinMaxNullKey(index);
     if (!key_count.has_value()) {
-      return std::unexpected(std::move(key_count.error()));
+      return std::unexpected(key_count.error());
     }
     const IndexSeekMode mode = index.direction == PhysicalScanDirection::Forward
                                    ? IndexSeekMode::GreaterOrEqual
@@ -1325,7 +1326,7 @@ class GlobalAggregateAccessEmitter final {
                                                     *key_count, missing, mode),
                              "unable to emit indexed MIN/MAX NULL seek");
     if (!sought.has_value()) {
-      return std::unexpected(std::move(sought.error()));
+      return std::unexpected(sought.error());
     }
     return *key_count;
   }
@@ -1341,7 +1342,7 @@ class GlobalAggregateAccessEmitter final {
     }
     auto key_count = EmitIndexedMinMaxNullKey(index);
     if (!key_count.has_value()) {
-      return std::unexpected(std::move(key_count.error()));
+      return std::unexpected(key_count.error());
     }
     const IndexSeekMode mode = index.direction == PhysicalScanDirection::Forward
                                    ? IndexSeekMode::Greater
@@ -1351,7 +1352,7 @@ class GlobalAggregateAccessEmitter final {
                                                     *key_count, missing, mode),
                              "unable to emit indexed MIN/MAX non-NULL seek");
     if (!sought.has_value()) {
-      return std::unexpected(std::move(sought.error()));
+      return std::unexpected(sought.error());
     }
     return {};
   }
@@ -1369,7 +1370,7 @@ class GlobalAggregateAccessEmitter final {
                                    AssumeValue(index_key_first_), key_count, end),
         "unable to emit indexed MIN/MAX end check");
     if (!checked.has_value()) {
-      return std::unexpected(std::move(checked.error()));
+      return std::unexpected(checked.error());
     }
     return {};
   }
@@ -1392,7 +1393,7 @@ class GlobalAggregateAccessEmitter final {
                                  index_cursor, AssumeValue(index_key_first_), key_count, end, mode),
                              "unable to emit indexed MIN/MAX non-NULL end check");
     if (!checked.has_value()) {
-      return std::unexpected(std::move(checked.error()));
+      return std::unexpected(checked.error());
     }
     return {};
   }
@@ -1408,7 +1409,7 @@ class GlobalAggregateAccessEmitter final {
                                  index_cursor, AssumeValue(index_key_first_), key_count, end, mode),
                              "unable to emit indexed MIN/MAX NULL end check");
     if (!checked.has_value()) {
-      return std::unexpected(std::move(checked.error()));
+      return std::unexpected(checked.error());
     }
     return {};
   }
@@ -1456,14 +1457,14 @@ class GlobalAggregateAccessEmitter final {
       auto next = ConvertProgramResult(builder_.EmitNext(cursor, candidate),
                                        "unable to emit indexed MIN/MAX next");
       if (!next.has_value()) {
-        return std::unexpected(std::move(next.error()));
+        return std::unexpected(next.error());
       }
       return {};
     }
     auto previous = ConvertProgramResult(builder_.EmitPrevious(cursor, candidate),
                                          "unable to emit indexed MIN/MAX previous");
     if (!previous.has_value()) {
-      return std::unexpected(std::move(previous.error()));
+      return std::unexpected(previous.error());
     }
     return {};
   }
@@ -1503,23 +1504,23 @@ class GlobalAggregateAccessEmitter final {
       IndexedMinMaxPassRegion region) {
     auto missing = CreateLabel();
     if (!missing.has_value()) {
-      return std::unexpected(std::move(missing.error()));
+      return std::unexpected(missing.error());
     }
     if (auto opened = Append(OpenReadCursorInstruction{.cursor = index_cursor});
         !opened.has_value()) {
-      return std::unexpected(std::move(opened.error()));
+      return std::unexpected(opened.error());
     }
     if (table_cursor.has_value()) {
       if (auto opened = Append(OpenReadCursorInstruction{.cursor = *table_cursor});
           !opened.has_value()) {
-        return std::unexpected(std::move(opened.error()));
+        return std::unexpected(opened.error());
       }
     }
     std::uint32_t end_key_count = 0;
     if (region == IndexedMinMaxPassRegion::Null) {
       auto positioned = EmitIndexedMinMaxNullPosition(index, index_cursor, *missing);
       if (!positioned.has_value()) {
-        return std::unexpected(std::move(positioned.error()));
+        return std::unexpected(positioned.error());
       }
       end_key_count = *positioned;
     } else {
@@ -1528,7 +1529,7 @@ class GlobalAggregateAccessEmitter final {
               ? EmitIndexedMinMaxNonNullPosition(index, traversal, runtime, index_cursor, *missing)
               : EmitIndexedMinMaxPosition(index, traversal, index_cursor, *missing);
       if (!positioned.has_value()) {
-        return std::unexpected(std::move(positioned.error()));
+        return std::unexpected(positioned.error());
       }
       LoweringResult<std::uint32_t> count =
           region == IndexedMinMaxPassRegion::NonNull &&
@@ -1536,7 +1537,7 @@ class GlobalAggregateAccessEmitter final {
               ? EmitIndexedMinMaxNullKey(index)
               : EmitIndexedMinMaxEndKey(index, traversal, index_cursor, *missing);
       if (!count.has_value()) {
-        return std::unexpected(std::move(count.error()));
+        return std::unexpected(count.error());
       }
       end_key_count = *count;
     }
@@ -1549,13 +1550,13 @@ class GlobalAggregateAccessEmitter final {
     if (has_end_key) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       first_end = *label;
       if (auto checked = EmitIndexedMinMaxPassEndCheck(index, traversal, runtime, index_cursor,
                                                        end_key_count, *first_end, region);
           !checked.has_value()) {
-        return std::unexpected(std::move(checked.error()));
+        return std::unexpected(checked.error());
       }
     }
 
@@ -1565,18 +1566,18 @@ class GlobalAggregateAccessEmitter final {
     std::optional<Label> positioned_end;
     if (!needs_advance) {
       if (auto lookup = EmitIndexedMinMaxLookup(index_cursor, table_cursor); !lookup.has_value()) {
-        return std::unexpected(std::move(lookup.error()));
+        return std::unexpected(lookup.error());
       }
       if (auto candidate = EmitIndexedMinMaxCandidate(runtime, std::nullopt, std::nullopt);
           !candidate.has_value()) {
-        return std::unexpected(std::move(candidate.error()));
+        return std::unexpected(candidate.error());
       }
       if (auto closed = CloseIndexedMinMaxCursors(index_cursor, table_cursor);
           !closed.has_value()) {
-        return std::unexpected(std::move(closed.error()));
+        return std::unexpected(closed.error());
       }
       if (auto completed = EmitGlobalAggregateCompletion(); !completed.has_value()) {
-        return std::unexpected(std::move(completed.error()));
+        return std::unexpected(completed.error());
       }
       return IndexedMinMaxPassExits{
           .missing = *missing,
@@ -1589,67 +1590,67 @@ class GlobalAggregateAccessEmitter final {
     auto advance = CreateLabel();
     auto scan_exhausted = CreateLabel();
     if (!next_candidate.has_value()) {
-      return std::unexpected(std::move(next_candidate.error()));
+      return std::unexpected(next_candidate.error());
     }
     if (!process.has_value()) {
-      return std::unexpected(std::move(process.error()));
+      return std::unexpected(process.error());
     }
     if (!advance.has_value()) {
-      return std::unexpected(std::move(advance.error()));
+      return std::unexpected(advance.error());
     }
     if (!scan_exhausted.has_value()) {
-      return std::unexpected(std::move(scan_exhausted.error()));
+      return std::unexpected(scan_exhausted.error());
     }
     exhausted = *scan_exhausted;
     if (has_end_key) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       positioned_end = *label;
     }
 
     if (auto lookup = EmitIndexedMinMaxLookup(index_cursor, table_cursor); !lookup.has_value()) {
-      return std::unexpected(std::move(lookup.error()));
+      return std::unexpected(lookup.error());
     }
     if (auto jumped = EmitJump(*process); !jumped.has_value()) {
-      return std::unexpected(std::move(jumped.error()));
+      return std::unexpected(jumped.error());
     }
     if (auto bound = BindLabel(*next_candidate); !bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     if (positioned_end.has_value()) {
       LoweringResult<void> checked = EmitIndexedMinMaxPassEndCheck(
           index, traversal, runtime, index_cursor, end_key_count, *positioned_end, region);
       if (!checked.has_value()) {
-        return std::unexpected(std::move(checked.error()));
+        return std::unexpected(checked.error());
       }
     }
     if (auto lookup = EmitIndexedMinMaxLookup(index_cursor, table_cursor); !lookup.has_value()) {
-      return std::unexpected(std::move(lookup.error()));
+      return std::unexpected(lookup.error());
     }
     if (auto bound = BindLabel(*process); !bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     if (auto candidate = EmitIndexedMinMaxCandidate(runtime, skipped_value, *advance);
         !candidate.has_value()) {
-      return std::unexpected(std::move(candidate.error()));
+      return std::unexpected(candidate.error());
     }
     if (auto closed = CloseIndexedMinMaxCursors(index_cursor, table_cursor); !closed.has_value()) {
-      return std::unexpected(std::move(closed.error()));
+      return std::unexpected(closed.error());
     }
     if (auto completed = EmitGlobalAggregateCompletion(); !completed.has_value()) {
-      return std::unexpected(std::move(completed.error()));
+      return std::unexpected(completed.error());
     }
     if (auto bound = BindLabel(*advance); !bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     if (auto advanced = EmitIndexedMinMaxAdvance(index, index_cursor, *next_candidate);
         !advanced.has_value()) {
-      return std::unexpected(std::move(advanced.error()));
+      return std::unexpected(advanced.error());
     }
     if (auto jumped = EmitJump(*scan_exhausted); !jumped.has_value()) {
-      return std::unexpected(std::move(jumped.error()));
+      return std::unexpected(jumped.error());
     }
     return IndexedMinMaxPassExits{
         .missing = *missing,
@@ -1718,12 +1719,12 @@ class GlobalAggregateAccessEmitter final {
         index.covering ? std::nullopt : std::optional<CursorId>{AssumeValue(cursor_)};
     auto resolved_traversal = ResolveIndexTraversal(index, *bound_select_.catalog());
     if (!resolved_traversal.has_value()) {
-      return std::unexpected(std::move(resolved_traversal.error()));
+      return std::unexpected(resolved_traversal.error());
     }
     const IndexTraversal& traversal = *resolved_traversal;
     auto runtime = ResolveIndexedMinMaxRuntime();
     if (!runtime.has_value()) {
-      return std::unexpected(std::move(runtime.error()));
+      return std::unexpected(runtime.error());
     }
     const bool rejects_null = std::ranges::any_of(index.equalities,
                                                   [](const PhysicalIndexEquality& equality) {
@@ -1736,7 +1737,7 @@ class GlobalAggregateAccessEmitter final {
     if (limit_ != nullptr) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       preopen_completion = *label;
     }
@@ -1750,7 +1751,7 @@ class GlobalAggregateAccessEmitter final {
     if ((filter_ != nullptr && !filter_->guards.empty()) || rejects_null) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       opened_empty = *label;
     }
@@ -1766,7 +1767,7 @@ class GlobalAggregateAccessEmitter final {
 
     auto null_policy = ResolveIndexedMinMaxNullPolicy(index, *runtime);
     if (!null_policy.has_value()) {
-      return std::unexpected(std::move(null_policy.error()));
+      return std::unexpected(null_policy.error());
     }
     std::optional<Label> runtime_null_pass;
     if (null_policy->kind == IndexedMinMaxNullPolicyKind::RuntimeIs) {
@@ -1775,12 +1776,12 @@ class GlobalAggregateAccessEmitter final {
       }
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       runtime_null_pass = *label;
       auto key = services_.Home(*null_policy->runtime_key);
       if (!key.has_value()) {
-        return std::unexpected(std::move(key.error()));
+        return std::unexpected(key.error());
       }
       if (auto jumped = EmitJumpIf(*key, JumpCondition::IfNull, *label); !jumped.has_value()) {
         return jumped;
@@ -1793,12 +1794,12 @@ class GlobalAggregateAccessEmitter final {
     auto first = EmitIndexedMinMaxIndexPass(index, traversal, *runtime, index_cursor, table_cursor,
                                             std::nullopt, first_region);
     if (!first.has_value()) {
-      return std::unexpected(std::move(first.error()));
+      return std::unexpected(first.error());
     }
     if (null_policy->kind == IndexedMinMaxNullPolicyKind::Unconstrained) {
       auto fallback = CreateLabel();
       if (!fallback.has_value()) {
-        return std::unexpected(std::move(fallback.error()));
+        return std::unexpected(fallback.error());
       }
       if (auto exits = EmitIndexedMinMaxPassExits(*first, index_cursor, table_cursor, *fallback);
           !exits.has_value()) {
@@ -1811,7 +1812,7 @@ class GlobalAggregateAccessEmitter final {
           EmitIndexedMinMaxIndexPass(index, traversal, *runtime, index_cursor, table_cursor,
                                      JumpCondition::IfNotNull, IndexedMinMaxPassRegion::Null);
       if (!null_pass.has_value()) {
-        return std::unexpected(std::move(null_pass.error()));
+        return std::unexpected(null_pass.error());
       }
       if (auto exits =
               EmitIndexedMinMaxPassExits(*null_pass, index_cursor, table_cursor, std::nullopt);
@@ -1832,7 +1833,7 @@ class GlobalAggregateAccessEmitter final {
           EmitIndexedMinMaxIndexPass(index, traversal, *runtime, index_cursor, table_cursor,
                                      JumpCondition::IfNotNull, IndexedMinMaxPassRegion::Selected);
       if (!null_pass.has_value()) {
-        return std::unexpected(std::move(null_pass.error()));
+        return std::unexpected(null_pass.error());
       }
       if (auto exits =
               EmitIndexedMinMaxPassExits(*null_pass, index_cursor, table_cursor, std::nullopt);
@@ -1867,7 +1868,7 @@ class GlobalAggregateAccessEmitter final {
     if (limit_ != nullptr) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       preopen_completion = *label;
     }
@@ -1881,7 +1882,7 @@ class GlobalAggregateAccessEmitter final {
     if (filter_ != nullptr && !filter_->guards.empty()) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       opened_empty = *label;
       if (auto guards = EmitGlobalAggregateGuards(*opened_empty); !guards.has_value()) {
@@ -1894,16 +1895,16 @@ class GlobalAggregateAccessEmitter final {
     auto exhausted = CreateLabel();
     auto row = CreateLabel();
     if (!exhausted.has_value()) {
-      return std::unexpected(std::move(exhausted.error()));
+      return std::unexpected(exhausted.error());
     }
     if (!row.has_value()) {
-      return std::unexpected(std::move(row.error()));
+      return std::unexpected(row.error());
     }
     std::optional<Label> advance;
     if (filter_ != nullptr && !filter_->predicates.empty()) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       advance = *label;
     }
@@ -1924,7 +1925,7 @@ class GlobalAggregateAccessEmitter final {
               : ConvertProgramResult(builder_.EmitLast(cursor, *exhausted),
                                      "unable to emit indexed MIN/MAX table last");
       if (!positioned.has_value()) {
-        return std::unexpected(std::move(positioned.error()));
+        return std::unexpected(positioned.error());
       }
     }
     if (auto bound = BindLabel(*row); !bound.has_value()) {
@@ -1956,7 +1957,7 @@ class GlobalAggregateAccessEmitter final {
               : ConvertProgramResult(builder_.EmitPrevious(cursor, *row),
                                      "unable to emit indexed MIN/MAX table previous");
       if (!advanced.has_value()) {
-        return std::unexpected(std::move(advanced.error()));
+        return std::unexpected(advanced.error());
       }
     }
     if (auto bound = BindLabel(*exhausted); !bound.has_value()) {

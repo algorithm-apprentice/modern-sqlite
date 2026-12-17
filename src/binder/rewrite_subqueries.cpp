@@ -143,7 +143,10 @@ class SmallExprSet final {
   std::vector<std::uint64_t> overflow_;
 };
 
-struct SubqueryRewriter final {
+struct SubqueryRewriter final : protected BindErrorContext {
+  SubqueryRewriter(BindErrorSlot& slot, BoundSelect::Impl* impl_ptr) noexcept
+      : BindErrorContext(slot), impl(impl_ptr) {}
+
   BoundSelect::Impl* impl = nullptr;
   SmallCountTable cte_ref_counts{};
 
@@ -559,7 +562,7 @@ struct SubqueryRewriter final {
       if (opts.on_origin_mode != OnOriginMode::Keep) {
         auto restamped = RestampOnOrigin(rep, opts, depth + 1U);
         if (!restamped.has_value()) {
-          return std::unexpected(std::move(restamped.error()));
+          return std::unexpected(restamped.error());
         }
         rep = *restamped;
       }
@@ -614,7 +617,7 @@ struct SubqueryRewriter final {
       }
       auto restamped = RestampOnOrigin(id, opts, depth + 1U);
       if (!restamped.has_value()) {
-        return std::unexpected(std::move(restamped.error()));
+        return std::unexpected(restamped.error());
       }
       cache.Insert(id.value(), *restamped);
       return *restamped;
@@ -632,7 +635,7 @@ struct SubqueryRewriter final {
     const auto rewrite_child = [&](BoundExpressionId& child) -> BindExpected<void> {
       auto next = SubstituteColumns(child, target, replacements, opts, cache, depth + 1U);
       if (!next.has_value()) {
-        return std::unexpected(std::move(next.error()));
+        return std::unexpected(next.error());
       }
       if (*next != child) {
         child = *next;
@@ -721,7 +724,7 @@ struct SubqueryRewriter final {
         },
         *cloned_payload);
     if (!status.has_value()) {
-      return std::unexpected(std::move(status.error()));
+      return std::unexpected(status.error());
     }
 
     const bool on_origin_changed =
@@ -752,7 +755,7 @@ struct SubqueryRewriter final {
     }
     auto created = AppendExpression(expr_span, std::move(*cloned_payload), new_props, std::nullopt);
     if (!created.has_value()) {
-      return std::unexpected(std::move(created.error()));
+      return std::unexpected(created.error());
     }
     cache.Insert(id.value(), *created);
     return *created;
@@ -796,7 +799,7 @@ struct SubqueryRewriter final {
     const auto restamp_child = [&](BoundExpressionId& child) -> BindExpected<void> {
       auto next = RestampOnOrigin(child, opts, depth + 1U);
       if (!next.has_value()) {
-        return std::unexpected(std::move(next.error()));
+        return std::unexpected(next.error());
       }
       if (*next != child) {
         child = *next;
@@ -876,7 +879,7 @@ struct SubqueryRewriter final {
         },
         *cloned_payload);
     if (!status.has_value()) {
-      return std::unexpected(std::move(status.error()));
+      return std::unexpected(status.error());
     }
 
     const bool self_changed =
@@ -1217,7 +1220,7 @@ struct SubqueryRewriter final {
     const auto rewrite_id = [&](BoundExpressionId& id) -> BindExpected<void> {
       auto next = SubstituteColumns(id, S, replacements.span(), keep_opts, subst_cache);
       if (!next.has_value()) {
-        return std::unexpected(std::move(next.error()));
+        return std::unexpected(next.error());
       }
       id = *next;
       return {};
@@ -1225,28 +1228,28 @@ struct SubqueryRewriter final {
     for (BoundTableSource& ts : outer_core->table_sources) {
       if (ts.on.has_value()) {
         if (auto r = rewrite_id(*ts.on); !r.has_value()) {
-          return std::unexpected(std::move(r.error()));
+          return std::unexpected(r.error());
         }
       }
       for (BoundVirtualArgument& va : ts.virtual_arguments) {
         if (auto r = rewrite_id(va.expression); !r.has_value()) {
-          return std::unexpected(std::move(r.error()));
+          return std::unexpected(r.error());
         }
       }
     }
     if (outer_core->where.has_value()) {
       if (auto r = rewrite_id(*outer_core->where); !r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
     }
     if (outer_core->pre_having_where.has_value()) {
       if (auto r = rewrite_id(*outer_core->pre_having_where); !r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
     }
     for (BoundResultColumn& rc : outer_core->result_columns) {
       if (auto r = rewrite_id(rc.expression); !r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
     }
     if (outer_core_idx == outer_q.core_begin &&
@@ -1261,28 +1264,28 @@ struct SubqueryRewriter final {
         BoundAggregateInvocation& inv = impl->aggregate_invocations[inv_id.value()];
         for (BoundExpressionId& arg : inv.arguments) {
           if (auto r = rewrite_id(arg); !r.has_value()) {
-            return std::unexpected(std::move(r.error()));
+            return std::unexpected(r.error());
           }
         }
         if (inv.filter.has_value()) {
           if (auto r = rewrite_id(*inv.filter); !r.has_value()) {
-            return std::unexpected(std::move(r.error()));
+            return std::unexpected(r.error());
           }
         }
         for (BoundOrderingTerm& ot : inv.order_by) {
           if (auto r = rewrite_id(ot.expression); !r.has_value()) {
-            return std::unexpected(std::move(r.error()));
+            return std::unexpected(r.error());
           }
         }
       }
       for (BoundGroupingTerm& gt : agg.group_by) {
         if (auto r = rewrite_id(gt.expression); !r.has_value()) {
-          return std::unexpected(std::move(r.error()));
+          return std::unexpected(r.error());
         }
       }
       if (agg.having.has_value()) {
         if (auto r = rewrite_id(*agg.having); !r.has_value()) {
-          return std::unexpected(std::move(r.error()));
+          return std::unexpected(r.error());
         }
       }
       const auto expand_leaves = [&](std::vector<BoundExpressionId>& leaves) -> BindExpected<void> {
@@ -1324,16 +1327,16 @@ struct SubqueryRewriter final {
         return {};
       };
       if (auto r = expand_leaves(agg.source_leaves); !r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
       if (auto r = expand_leaves(agg.representative_leaves); !r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
     }
     if (outer_q.core_count == 1U) {
       for (BoundOrderingTerm& ot : outer_q.order_by) {
         if (auto r = rewrite_id(ot.expression); !r.has_value()) {
-          return std::unexpected(std::move(r.error()));
+          return std::unexpected(r.error());
         }
       }
     }
@@ -1380,13 +1383,13 @@ struct SubqueryRewriter final {
           };
           auto stamped = RestampOnOrigin(*sub_core->where, stamp_opts);
           if (!stamped.has_value()) {
-            return std::unexpected(std::move(stamped.error()));
+            return std::unexpected(stamped.error());
           }
           if (combined_on.has_value()) {
             auto merged = AppendLogicalAnd(*combined_on, *stamped,
                                            BoundOnOrigin{static_cast<std::uint8_t>(pos)});
             if (!merged.has_value()) {
-              return std::unexpected(std::move(merged.error()));
+              return std::unexpected(merged.error());
             }
             combined_on = *merged;
           } else {
@@ -1405,7 +1408,7 @@ struct SubqueryRewriter final {
             auto merged = AppendLogicalAnd(*outer_on, *first_spliced.on,
                                            BoundOnOrigin{static_cast<std::uint8_t>(pos)});
             if (!merged.has_value()) {
-              return std::unexpected(std::move(merged.error()));
+              return std::unexpected(merged.error());
             }
             first_spliced.on = *merged;
           } else {
@@ -1416,7 +1419,7 @@ struct SubqueryRewriter final {
           if (outer_core->where.has_value()) {
             auto merged = AppendLogicalAnd(*outer_core->where, *sub_core->where);
             if (!merged.has_value()) {
-              return std::unexpected(std::move(merged.error()));
+              return std::unexpected(merged.error());
             }
             outer_core->where = *merged;
           } else {
@@ -1428,7 +1431,7 @@ struct SubqueryRewriter final {
             auto merged =
                 AppendLogicalAnd(*outer_core->pre_having_where, *sub_core->pre_having_where);
             if (!merged.has_value()) {
-              return std::unexpected(std::move(merged.error()));
+              return std::unexpected(merged.error());
             }
             outer_core->pre_having_where = *merged;
           } else {
@@ -1442,13 +1445,13 @@ struct SubqueryRewriter final {
     if (sub_core->table_sources.size() == 1U) {
       BoundTableSource single = std::move(sub_core->table_sources[0]);
       if (auto prep = prepare_first_spliced(single); !prep.has_value()) {
-        return std::unexpected(std::move(prep.error()));
+        return std::unexpected(prep.error());
       }
       outer_core->table_sources[pos] = std::move(single);
     } else {
       std::vector<BoundTableSource> spliced = sub_core->table_sources;
       if (auto prep = prepare_first_spliced(spliced[0]); !prep.has_value()) {
-        return std::unexpected(std::move(prep.error()));
+        return std::unexpected(prep.error());
       }
       outer_core->table_sources.erase(outer_core->table_sources.begin() +
                                       static_cast<std::ptrdiff_t>(pos));
@@ -1509,8 +1512,9 @@ struct SubqueryRewriter final {
         if (!IsBinaryCollation(gt.collation)) {
           continue;
         }
-        auto eq =
-            impl->NativeComparison().NativeExpressionsEquivalent(arm_expr, gt.expression, true);
+        BindErrorSlot probe_slot{};
+        auto eq = impl->NativeComparison(probe_slot)
+                      .NativeExpressionsEquivalent(arm_expr, gt.expression, true);
         if (eq.has_value() && *eq) {
           return true;
         }
@@ -1809,13 +1813,13 @@ struct SubqueryRewriter final {
         SmallExprMap cache{impl->expressions.size()};
         auto pushed = SubstituteColumns(conjunct, S, reps.span(), clear_opts, cache);
         if (!pushed.has_value()) {
-          return std::unexpected(std::move(pushed.error()));
+          return std::unexpected(pushed.error());
         }
         if (arm_targets[a] == ArmPushTarget::Where) {
           if (arm.where.has_value()) {
             auto merged = AppendLogicalAnd(*arm.where, *pushed);
             if (!merged.has_value()) {
-              return std::unexpected(std::move(merged.error()));
+              return std::unexpected(merged.error());
             }
             arm.where = *merged;
           } else {
@@ -1825,7 +1829,7 @@ struct SubqueryRewriter final {
             if (arm.pre_having_where.has_value()) {
               auto merged = AppendLogicalAnd(*arm.pre_having_where, *pushed);
               if (!merged.has_value()) {
-                return std::unexpected(std::move(merged.error()));
+                return std::unexpected(merged.error());
               }
               arm.pre_having_where = *merged;
             } else {
@@ -1836,7 +1840,7 @@ struct SubqueryRewriter final {
           if (arm.aggregate->having.has_value()) {
             auto merged = AppendLogicalAnd(*arm.aggregate->having, *pushed);
             if (!merged.has_value()) {
-              return std::unexpected(std::move(merged.error()));
+              return std::unexpected(merged.error());
             }
             arm.aggregate->having = *merged;
           } else {
@@ -1861,7 +1865,7 @@ struct SubqueryRewriter final {
           }
           auto ok = try_push_conjunct_to_source(conj, pos);
           if (!ok.has_value()) {
-            return std::unexpected(std::move(ok.error()));
+            return std::unexpected(ok.error());
           }
           if (*ok) {
             pushed = true;
@@ -1882,7 +1886,7 @@ struct SubqueryRewriter final {
           for (std::size_t i = 1U; i < remaining.size(); ++i) {
             auto merged = AppendLogicalAnd(rebuilt, remaining[i]);
             if (!merged.has_value()) {
-              return std::unexpected(std::move(merged.error()));
+              return std::unexpected(merged.error());
             }
             rebuilt = *merged;
           }
@@ -1903,7 +1907,7 @@ struct SubqueryRewriter final {
       for (const BoundExpressionId conj : conjuncts) {
         auto ok = try_push_conjunct_to_source(conj, pos);
         if (!ok.has_value()) {
-          return std::unexpected(std::move(ok.error()));
+          return std::unexpected(ok.error());
         }
       }
     }
@@ -1948,7 +1952,7 @@ struct SubqueryRewriter final {
                 .source_pos = pos,
             });
             if (!flattened.has_value()) {
-              return std::unexpected(std::move(flattened.error()));
+              return std::unexpected(flattened.error());
             }
             if (*flattened) {
               progress = true;
@@ -1992,7 +1996,8 @@ struct SubqueryRewriter final {
 }  // namespace binder_detail
 
 namespace binder_detail {
-[[nodiscard]] BindExpected<void> RunSubqueryDecorrelation(BoundSelect& select);
+[[nodiscard]] BindExpected<void> RunSubqueryDecorrelation(BindErrorSlot& error_slot,
+                                                          BoundSelect& select);
 }  // namespace binder_detail
 
 std::expected<void, BindError> BoundSelect::RewriteSubqueries() {
@@ -2004,16 +2009,21 @@ std::expected<void, BindError> BoundSelect::RewriteSubqueries() {
     ~RefreshGuard() noexcept { impl->RefreshHotSpans(); }
   };
   const RefreshGuard refresh_guard{impl_.get()};
-  binder_detail::SubqueryRewriter rewriter{.impl = impl_.get()};
-  if (auto rewritten = rewriter.Run(); !rewritten.has_value()) {
-    return rewritten;
+  binder_detail::BindErrorSlot error_slot{};
+  binder_detail::SubqueryRewriter rewriter{error_slot, impl_.get()};
+  if (const auto rewritten = rewriter.Run(); !rewritten.has_value()) {
+    return std::unexpected(binder_detail::TakeRecordedBindFailure(error_slot));
   }
   const bool any_non_elided_nested = std::ranges::any_of(
       impl_->nested_queries, [](const BoundQuery& q) noexcept { return !q.elided; });
   if (!any_non_elided_nested) {
     return {};
   }
-  return binder_detail::RunSubqueryDecorrelation(*this);
+  if (const auto decorrelated = binder_detail::RunSubqueryDecorrelation(error_slot, *this);
+      !decorrelated.has_value()) {
+    return std::unexpected(binder_detail::TakeRecordedBindFailure(error_slot));
+  }
+  return {};
 }
 
 }  // namespace modern_sqlite

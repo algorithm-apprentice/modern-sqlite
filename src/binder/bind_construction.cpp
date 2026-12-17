@@ -406,7 +406,7 @@ BindExpected<void> StatementBinder::NormalizeExpressionConstruction(ExpressionId
       !HasWildcardArgument(*function)) {
     auto parts = NameParts(function->name);
     if (!parts.has_value()) {
-      return std::unexpected(std::move(parts.error()));
+      return std::unexpected(parts.error());
     }
     return ValidateFunctionArgumentCount(function->arguments.size(), expression.span,
                                          parts->front());
@@ -553,7 +553,7 @@ BindExpected<void> StatementBinder::PrepareConstructionValuesRow(const ValuesCor
     if (!cached.has_value()) {
       auto bound = BindExpression(expression, scope);
       if (!bound.has_value()) {
-        return std::unexpected(std::move(bound.error()));
+        return std::unexpected(bound.error());
       }
       auto& roots = impl_->native_values_generation_roots;
       if (roots.size() == roots.max_size()) {

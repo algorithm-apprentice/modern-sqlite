@@ -81,6 +81,7 @@ class AggregateModifierServices {
 
 struct AggregateModifierInput {
   ProgramBuilder& builder;
+  LoweringErrorSlot& error_slot;
   const BoundAggregateProgram& program;
   std::span<const BoundAggregateInvocation> invocations{};
   std::span<const std::optional<AggregateId>> aggregates{};

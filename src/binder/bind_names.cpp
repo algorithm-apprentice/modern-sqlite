@@ -11,7 +11,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
       BindExpected<std::optional<BoundExpressionId>> resolved =
           ResolveSingleName(raw_token, identifier.name.span, scope);
       if (!resolved.has_value()) {
-        return std::unexpected(std::move(resolved.error()));
+        return std::unexpected(resolved.error());
       }
       if (resolved->has_value()) {
         return **resolved;
@@ -44,7 +44,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
         auto resolved =
             ResolveNameInScope(p1, identifier.name.span, qualification, current, scope.aggregates);
         if (!resolved.has_value()) {
-          return std::unexpected(std::move(resolved.error()));
+          return std::unexpected(resolved.error());
         }
         if (resolved->has_value()) {
           return **resolved;
@@ -52,7 +52,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
         auto outer = ResolveOuterSourceName(p1, identifier.name.span, qualification,
                                             VisibleOuterNames(current), scope.aggregates);
         if (!outer.has_value()) {
-          return std::unexpected(std::move(outer.error()));
+          return std::unexpected(outer.error());
         }
         if (outer->has_value()) {
           return **outer;
@@ -63,13 +63,13 @@ BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
   }
   BindExpected<DecodedNameParts> parts = NameParts(identifier.name);
   if (!parts.has_value()) {
-    return std::unexpected(std::move(parts.error()));
+    return std::unexpected(parts.error());
   }
   if (parts->size() == 1U) {
     BindExpected<std::optional<BoundExpressionId>> resolved =
         ResolveSingleName(parts->front(), identifier.name.span, scope);
     if (!resolved.has_value()) {
-      return std::unexpected(std::move(resolved.error()));
+      return std::unexpected(resolved.error());
     }
     if (resolved->has_value()) {
       return **resolved;
@@ -121,7 +121,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
     auto resolved = ResolveNameInScope(parts->back(), identifier.name.span, qualification, current,
                                        scope.aggregates);
     if (!resolved.has_value()) {
-      return std::unexpected(std::move(resolved.error()));
+      return std::unexpected(resolved.error());
     }
     if (resolved->has_value()) {
       return **resolved;
@@ -129,7 +129,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
     auto outer = ResolveOuterSourceName(parts->back(), identifier.name.span, qualification,
                                         VisibleOuterNames(current), scope.aggregates);
     if (!outer.has_value()) {
-      return std::unexpected(std::move(outer.error()));
+      return std::unexpected(outer.error());
     }
     if (outer->has_value()) {
       return **outer;
@@ -138,7 +138,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
   if ((parts->size() == 2U || parts->size() == 3U) && trigger_context_ != nullptr) {
     auto trigger_col = ResolveTriggerColumn(*parts, identifier.name.span);
     if (!trigger_col.has_value()) {
-      return std::unexpected(std::move(trigger_col.error()));
+      return std::unexpected(trigger_col.error());
     }
     if (trigger_col->has_value()) {
       return **trigger_col;
@@ -163,7 +163,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
                                                     : std::string_view{"BINARY"});
     auto collation = InternOptionalCollation(collation_name, span);
     if (!collation.has_value()) {
-      return std::unexpected(std::move(collation.error()));
+      return std::unexpected(collation.error());
     }
     const TypeAffinity affinity =
         index < row.column_affinities.size() ? row.column_affinities[index] : TypeAffinity::None;
@@ -252,7 +252,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
     if (match_count == 1U) {
       auto expr = bind_from_row(*matched_row, matched_index, true, true);
       if (!expr.has_value()) {
-        return std::unexpected(std::move(expr.error()));
+        return std::unexpected(expr.error());
       }
       return std::optional{*expr};
     }
@@ -276,7 +276,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
       if (rowid_hits == 1U) {
         auto expr = bind_rowid(*rowid_row, true);
         if (!expr.has_value()) {
-          return std::unexpected(std::move(expr.error()));
+          return std::unexpected(expr.error());
         }
         return std::optional{*expr};
       }
@@ -302,14 +302,14 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
       if (const auto idx = find_col_in_row(*special_row, column); idx.has_value()) {
         auto expr = bind_from_row(*special_row, *idx, false, false);
         if (!expr.has_value()) {
-          return std::unexpected(std::move(expr.error()));
+          return std::unexpected(expr.error());
         }
         return std::optional{*expr};
       }
       if (special_row->has_rowid && IsRowIdName(column)) {
         auto expr = bind_rowid(*special_row, false);
         if (!expr.has_value()) {
-          return std::unexpected(std::move(expr.error()));
+          return std::unexpected(expr.error());
         }
         return std::optional{*expr};
       }
@@ -358,7 +358,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
     auto expr = matched_is_rowid ? bind_rowid(*matched_row, true)
                                  : bind_from_row(*matched_row, matched_idx, true, false);
     if (!expr.has_value()) {
-      return std::unexpected(std::move(expr.error()));
+      return std::unexpected(expr.error());
     }
     return std::optional{*expr};
   }
@@ -447,7 +447,7 @@ BindExpected<void> StatementBinder::ValidateExpressionSyntax(ExpressionId syntax
   auto bound = BindExpressionTemplateCopy(syntax, definition_scope, validation_scope, span, true);
   RestoreBindingArena(checkpoint);
   if (!bound.has_value()) {
-    return std::unexpected(std::move(bound.error()));
+    return std::unexpected(bound.error());
   }
   return {};
 }
@@ -604,7 +604,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindAliasReference(
     };
     auto copied = BindResultDefinitionCopy(definition, definition_scope, copy_scope, span);
     if (!copied.has_value()) {
-      return std::unexpected(std::move(copied.error()));
+      return std::unexpected(copied.error());
     }
     auto expression =
         AppendExpression(span,
@@ -614,17 +614,17 @@ BindExpected<BoundExpressionId> StatementBinder::BindAliasReference(
                          },
                          Properties(*copied), ExpressionFlagSource::ExplicitProperties);
     if (!expression.has_value()) {
-      return std::unexpected(std::move(expression.error()));
+      return std::unexpected(expression.error());
     }
     if (auto captured = RecordQueryCaptures(*expression); !captured.has_value()) {
-      return std::unexpected(std::move(captured.error()));
+      return std::unexpected(captured.error());
     }
     return *expression;
   }
   if (active_value_required_ && !definition.value_checked) {
     if (auto validated = ValidateResultDefinition(result_index, definition_scope, span);
         !validated.has_value()) {
-      return std::unexpected(std::move(validated.error()));
+      return std::unexpected(validated.error());
     }
   }
   ExpressionProperties alias_properties = properties;
@@ -638,10 +638,10 @@ BindExpected<BoundExpressionId> StatementBinder::BindAliasReference(
                                      },
                                      alias_properties, ExpressionFlagSource::ExplicitProperties);
   if (!expression.has_value()) {
-    return std::unexpected(std::move(expression.error()));
+    return std::unexpected(expression.error());
   }
   if (auto captured = RecordQueryCaptures(*expression); !captured.has_value()) {
-    return std::unexpected(std::move(captured.error()));
+    return std::unexpected(captured.error());
   }
   return *expression;
 }
@@ -679,12 +679,12 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveNameInSco
     auto resolved =
         ResolveSourceName(name, span, qualification, scope.sources, scope.table_sources);
     if (!resolved.has_value()) {
-      return std::unexpected(std::move(resolved.error()));
+      return std::unexpected(resolved.error());
     }
     if (resolved->has_value()) {
       if (context.has_value()) {
         if (auto captured = RecordQueryCaptures(**resolved); !captured.has_value()) {
-          return std::unexpected(std::move(captured.error()));
+          return std::unexpected(captured.error());
         }
       }
       return resolved;
@@ -700,7 +700,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveNameInSco
                                            },
                                            context);
       if (!expression.has_value()) {
-        return std::unexpected(std::move(expression.error()));
+        return std::unexpected(expression.error());
       }
       return std::optional<BoundExpressionId>{*expression};
     }
@@ -867,15 +867,15 @@ BindExpected<void> StatementBinder::RecordSourceNameMatch(
                 ? BindExpected<BoundExpressionId>{*matched_value}
                 : BindColumn(*matched_column, span, ExpressionFlagSource::ExplicitProperties);
         if (!left.has_value()) {
-          return std::unexpected(std::move(left.error()));
+          return std::unexpected(left.error());
         }
         auto right = BindColumn(column, span, ExpressionFlagSource::ExplicitProperties);
         if (!right.has_value()) {
-          return std::unexpected(std::move(right.error()));
+          return std::unexpected(right.error());
         }
         auto merged = AppendJoinedCoalesce(*left, *right, span, ExpressionFlagSource::Syntax);
         if (!merged.has_value()) {
-          return std::unexpected(std::move(merged.error()));
+          return std::unexpected(merged.error());
         }
         matched_value = *merged;
         matched_column = column;
@@ -1012,7 +1012,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceNam
       if (auto ok = ResolveParenthesizedSourceName(source, name, span, qualification, table_sources,
                                                    matched_column, matched_value);
           !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
       continue;
     }
@@ -1024,7 +1024,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceNam
       if (auto ok = RecordSourceNameMatch(source, *column, name, span, qualification, table_sources,
                                           matched_column, matched_value);
           !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
     }
   }
@@ -1036,7 +1036,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceNam
                      ? BindColumn(*matched_column, span, ExpressionFlagSource::Syntax)
                      : BindJoinedValue(*matched_column, span, ExpressionFlagSource::Syntax);
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     return std::optional{*bound};
   }
@@ -1053,7 +1053,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceNam
     if (matched_rowid.has_value()) {
       auto bound = BindRowId(*matched_rowid, span, ExpressionFlagSource::Syntax);
       if (!bound.has_value()) {
-        return std::unexpected(std::move(bound.error()));
+        return std::unexpected(bound.error());
       }
       return std::optional{*bound};
     }
@@ -1089,7 +1089,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindColumn(BoundSourceColumnId 
     BindExpected<std::optional<BoundCollationId>> interned =
         InternOptionalCollation(collation_name, span);
     if (!interned.has_value()) {
-      return std::unexpected(std::move(interned.error()));
+      return std::unexpected(interned.error());
     }
     collation = *interned;
   }

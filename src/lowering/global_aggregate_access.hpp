@@ -46,6 +46,7 @@ class GlobalAggregateAccessServices {
 
 struct GlobalAggregateAccessInput {
   ProgramBuilder& builder;
+  LoweringErrorSlot& error_slot;
   const BoundQueryView& bound_select;
   std::span<const BoundExpression> expressions{};
   std::span<const BoundAggregateFunction> aggregate_functions{};

@@ -10,7 +10,7 @@ LoweringResult<void> PlanLowerer::AddBoundConstants() {
     }
     auto constant = AddConstant(literal->value.Clone());
     if (!constant.has_value()) {
-      return std::unexpected(std::move(constant.error()));
+      return std::unexpected(constant.error());
     }
     literal_constants_[index] = *constant;
   }
@@ -27,7 +27,7 @@ LoweringResult<void> PlanLowerer::AddBoundSymbols() {
   for (const BoundCollation& collation : collations_) {
     auto symbol = AddNamedSymbol(collation.name);
     if (!symbol.has_value()) {
-      return std::unexpected(std::move(symbol.error()));
+      return std::unexpected(symbol.error());
     }
     collation_symbols_.push_back(*symbol);
   }
@@ -36,7 +36,7 @@ LoweringResult<void> PlanLowerer::AddBoundSymbols() {
   for (const BoundScalarFunction& function : functions_) {
     auto symbol = AddNamedSymbol(function.name);
     if (!symbol.has_value()) {
-      return std::unexpected(std::move(symbol.error()));
+      return std::unexpected(symbol.error());
     }
     function_symbols_.push_back(*symbol);
   }
@@ -44,7 +44,7 @@ LoweringResult<void> PlanLowerer::AddBoundSymbols() {
   for (const BoundAggregateFunction& function : aggregate_functions_) {
     auto symbol = AddNamedSymbol(function.name);
     if (!symbol.has_value()) {
-      return std::unexpected(std::move(symbol.error()));
+      return std::unexpected(symbol.error());
     }
     aggregate_function_symbols_.push_back(*symbol);
   }
@@ -66,7 +66,7 @@ LoweringResult<void> PlanLowerer::AddGlobalAggregateDescriptors() {
       index_scan_ != nullptr) {
     auto constant = AddConstant(SqlValue{});
     if (!constant.has_value()) {
-      return std::unexpected(std::move(constant.error()));
+      return std::unexpected(constant.error());
     }
     indexed_min_max_null_constant_ = *constant;
   }
@@ -86,7 +86,7 @@ LoweringResult<void> PlanLowerer::AddGlobalAggregateDescriptors() {
         }),
         "unable to add aggregate descriptor");
     if (!descriptor.has_value()) {
-      return std::unexpected(std::move(descriptor.error()));
+      return std::unexpected(descriptor.error());
     }
     AssumeValue(agg_state_).descriptors[invocation_id.value()] = *descriptor;
   }
@@ -101,8 +101,8 @@ LoweringResult<OrderingRecordDescriptor> PlanLowerer::BuildAggregateDistinctDesc
   if (auto shape =
           ValidateDistinctAggregateArgumentCount(invocation.arguments.size(), invocation.span);
       !shape.has_value()) {
-    return std::unexpected(lowering_internal::BoundValueFailure(
-        PlanLoweringErrorCode::AggregateDistinctShape, std::move(shape.error())));
+    return std::unexpected(
+        BoundValueFailure(PlanLoweringErrorCode::AggregateDistinctShape, std::move(shape.error())));
   }
   OrderingRecordDescriptor descriptor{
       .field_count = 1,
@@ -160,13 +160,13 @@ LoweringResult<void> PlanLowerer::AddAggregateModifierDescriptors() {
           } else if constexpr (std::is_same_v<T, lowering_internal::DistinctAggregateModifier>) {
             auto descriptor = BuildAggregateDistinctDescriptor(invocation);
             if (!descriptor.has_value()) {
-              return std::unexpected(std::move(descriptor.error()));
+              return std::unexpected(descriptor.error());
             }
             auto relation =
                 ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(*descriptor)),
                                      "unable to add aggregate DISTINCT relation descriptor");
             if (!relation.has_value()) {
-              return std::unexpected(std::move(relation.error()));
+              return std::unexpected(relation.error());
             }
             state.relation = *relation;
             return {};
@@ -188,13 +188,13 @@ LoweringResult<void> PlanLowerer::AddAggregateModifierDescriptors() {
                                    T, lowering_internal::DistinctOrderedAggregateModifier>) {
             auto distinct_descriptor = BuildAggregateDistinctDescriptor(invocation);
             if (!distinct_descriptor.has_value()) {
-              return std::unexpected(std::move(distinct_descriptor.error()));
+              return std::unexpected(distinct_descriptor.error());
             }
             auto relation = ConvertProgramResult(
                 AssumeValue(builder_).AddRelation(std::move(*distinct_descriptor)),
                 "unable to add aggregate DISTINCT relation descriptor");
             if (!relation.has_value()) {
-              return std::unexpected(std::move(relation.error()));
+              return std::unexpected(relation.error());
             }
             state.relation = *relation;
             auto order_descriptor = BuildAggregateOrderDescriptor(invocation, state.order_key_count,
@@ -304,7 +304,7 @@ LoweringResult<void> PlanLowerer::AddGroupedAggregateDescriptors() {
       auto added = ConvertProgramResult(AssumeValue(builder_).AddHashGroup(std::move(descriptor)),
                                         "unable to add grouped hash-group descriptor");
       if (!added.has_value()) {
-        return std::unexpected(std::move(added.error()));
+        return std::unexpected(added.error());
       }
       read_registers_->grouped_hash_group = *added;
       if (HasOrdering()) {
@@ -349,7 +349,7 @@ LoweringResult<void> PlanLowerer::AddGroupedAggregateDescriptors() {
     auto sorter = ConvertProgramResult(AssumeValue(builder_).AddSorter(std::move(descriptor)),
                                        "unable to add grouped aggregate sorter descriptor");
     if (!sorter.has_value()) {
-      return std::unexpected(std::move(sorter.error()));
+      return std::unexpected(sorter.error());
     }
     read_registers_->grouped_sorter = *sorter;
   }
@@ -399,7 +399,7 @@ LoweringResult<OrderingRecordDescriptor> PlanLowerer::BuildOrderKeyDescriptor(
   };
   descriptor.key_columns.reserve(terms.size());
   if (auto appended = AppendOrderKeyColumns(terms, descriptor.key_columns); !appended.has_value()) {
-    return std::unexpected(std::move(appended.error()));
+    return std::unexpected(appended.error());
   }
   return descriptor;
 }
@@ -445,7 +445,7 @@ LoweringResult<void> PlanLowerer::AddOrderBlockComparison() {
       ConvertProgramResult(AssumeValue(builder_).AddRecordComparison(std::move(descriptor)),
                            "unable to add ordered-prefix comparison");
   if (!added.has_value()) {
-    return std::unexpected(std::move(added.error()));
+    return std::unexpected(added.error());
   }
   read_registers_->order_prefix_comparison = *added;
   return {};
@@ -461,38 +461,38 @@ LoweringResult<void> PlanLowerer::AddOrderingDescriptors() {
   if (strategy == PhysicalSortStrategy::RuntimeLimit && KnownFiniteOrderingBound().has_value()) {
     auto top_n_descriptor = BuildOrderingDescriptor();
     if (!top_n_descriptor.has_value()) {
-      return std::unexpected(std::move(top_n_descriptor.error()));
+      return std::unexpected(top_n_descriptor.error());
     }
     auto added_top_n =
         ConvertProgramResult(AssumeValue(builder_).AddTopN(std::move(*top_n_descriptor)),
                              "unable to add top-N descriptor");
     if (!added_top_n.has_value()) {
-      return std::unexpected(std::move(added_top_n.error()));
+      return std::unexpected(added_top_n.error());
     }
     read_registers_->top_n = *added_top_n;
     return AddOrderBlockComparison();
   }
   auto sorter_descriptor = BuildOrderingDescriptor();
   if (!sorter_descriptor.has_value()) {
-    return std::unexpected(std::move(sorter_descriptor.error()));
+    return std::unexpected(sorter_descriptor.error());
   }
   auto added_sorter =
       ConvertProgramResult(AssumeValue(builder_).AddSorter(std::move(*sorter_descriptor)),
                            "unable to add sorter descriptor");
   if (!added_sorter.has_value()) {
-    return std::unexpected(std::move(added_sorter.error()));
+    return std::unexpected(added_sorter.error());
   }
   read_registers_->sorter = *added_sorter;
   if (strategy == PhysicalSortStrategy::RuntimeLimit) {
     auto top_n_descriptor = BuildOrderingDescriptor();
     if (!top_n_descriptor.has_value()) {
-      return std::unexpected(std::move(top_n_descriptor.error()));
+      return std::unexpected(top_n_descriptor.error());
     }
     auto added_top_n =
         ConvertProgramResult(AssumeValue(builder_).AddTopN(std::move(*top_n_descriptor)),
                              "unable to add top-N descriptor");
     if (!added_top_n.has_value()) {
-      return std::unexpected(std::move(added_top_n.error()));
+      return std::unexpected(added_top_n.error());
     }
     read_registers_->top_n = *added_top_n;
   }
@@ -502,11 +502,11 @@ LoweringResult<void> PlanLowerer::AddOrderingDescriptors() {
 LoweringResult<void> PlanLowerer::AddNativeReadDescriptors() {
   if (streaming_aggregate_query_) {
     if (auto aggregates = AddStreamingAggregateDescriptors(); !aggregates.has_value()) {
-      return std::unexpected(std::move(aggregates.error()));
+      return std::unexpected(aggregates.error());
     }
   }
   if (auto sources = AddStreamingDescriptors(); !sources.has_value()) {
-    return std::unexpected(std::move(sources.error()));
+    return std::unexpected(sources.error());
   }
   ReadRegisterLayout* previous = read_registers_;
   const PhysicalCoreOrderPlan* previous_order = active_core_order_;
@@ -562,7 +562,7 @@ LoweringResult<void> PlanLowerer::AddNativeReadDescriptors() {
             }
             auto metadata = OrderingColumnFor(collation, order, nulls);
             if (!metadata.has_value()) {
-              return std::unexpected(std::move(metadata.error()));
+              return std::unexpected(metadata.error());
             }
             descriptor.key_columns.push_back(RecordComparisonColumnMetadata{
                 .field_index = static_cast<std::uint32_t>(field), .ordering = *metadata});
@@ -573,13 +573,13 @@ LoweringResult<void> PlanLowerer::AddNativeReadDescriptors() {
         };
         auto merge_comparison = comparison(false);
         if (!merge_comparison.has_value()) {
-          return std::unexpected(std::move(merge_comparison.error()));
+          return std::unexpected(merge_comparison.error());
         }
         read_registers_->ordered_comparison = *merge_comparison;
         if (merge.operation != CompoundOperator::UnionAll) {
           auto duplicate = comparison(true);
           if (!duplicate.has_value()) {
-            return std::unexpected(std::move(duplicate.error()));
+            return std::unexpected(duplicate.error());
           }
           read_registers_->ordered_full_comparison = *duplicate;
         }
@@ -588,10 +588,10 @@ LoweringResult<void> PlanLowerer::AddNativeReadDescriptors() {
         auto entry = CreateLabel();
         auto last = CreateLabel();
         if (!entry.has_value()) {
-          return std::unexpected(std::move(entry.error()));
+          return std::unexpected(entry.error());
         }
         if (!last.has_value()) {
-          return std::unexpected(std::move(last.error()));
+          return std::unexpected(last.error());
         }
         auto coroutine = ConvertProgramResult(
             AssumeValue(builder_).AddCoroutine(
@@ -600,7 +600,7 @@ LoweringResult<void> PlanLowerer::AddNativeReadDescriptors() {
                 CoroutineKind::Read),
             "unable to add native producer coroutine");
         if (!coroutine.has_value()) {
-          return std::unexpected(std::move(coroutine.error()));
+          return std::unexpected(coroutine.error());
         }
         producer.entry = *entry;
         producer.factoring = statement_.constant_factoring;
@@ -654,7 +654,7 @@ LoweringResult<void> PlanLowerer::AddDistinctDescriptors() {
         AssumeValue(builder_).AddRecordComparison(std::move(comparison_descriptor)),
         "unable to add DISTINCT comparison descriptor");
     if (!comparison.has_value()) {
-      return std::unexpected(std::move(comparison.error()));
+      return std::unexpected(comparison.error());
     }
     read_registers_->distinct_comparison = *comparison;
   } else {
@@ -678,7 +678,7 @@ LoweringResult<void> PlanLowerer::AddDistinctDescriptors() {
         ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation_descriptor)),
                              "unable to add DISTINCT relation descriptor");
     if (!relation.has_value()) {
-      return std::unexpected(std::move(relation.error()));
+      return std::unexpected(relation.error());
     }
     read_registers_->distinct_relation = *relation;
   }
@@ -714,7 +714,7 @@ LoweringResult<void> PlanLowerer::AddDistinctDescriptors() {
   auto sorter = ConvertProgramResult(AssumeValue(builder_).AddSorter(std::move(sorter_descriptor)),
                                      "unable to add DISTINCT ordering descriptor");
   if (!sorter.has_value()) {
-    return std::unexpected(std::move(sorter.error()));
+    return std::unexpected(sorter.error());
   }
   read_registers_->sorter = *sorter;
   return {};
@@ -768,7 +768,7 @@ LoweringResult<void> PlanLowerer::AddRightJoinDescriptor(JoinedSourcePlan& sourc
         primary == nullptr ? std::string_view{"BINARY"} : primary->terms[index].collation_name;
     auto collation = SymbolForName(name);
     if (!collation.has_value()) {
-      return std::unexpected(std::move(collation.error()));
+      return std::unexpected(collation.error());
     }
     descriptor.key_columns.push_back(OrderingColumnMetadata{
         .collation = *collation,
@@ -781,7 +781,7 @@ LoweringResult<void> PlanLowerer::AddRightJoinDescriptor(JoinedSourcePlan& sourc
   auto relation = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(descriptor)),
                                        "unable to add RIGHT matched-key relation");
   if (!relation.has_value()) {
-    return std::unexpected(std::move(relation.error()));
+    return std::unexpected(relation.error());
   }
   source.right_matches = *relation;
   return {};
@@ -865,7 +865,7 @@ LoweringResult<void> PlanLowerer::AddStreamingDescriptors() {
             ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(descriptor)),
                                  "unable to add streaming DISTINCT relation");
         if (!relation.has_value()) {
-          return std::unexpected(std::move(relation.error()));
+          return std::unexpected(relation.error());
         }
         core.relation = *relation;
       }
@@ -897,11 +897,11 @@ LoweringResult<void> PlanLowerer::AddStreamingAggregateDescriptors() {
         read_registers_ = &NativeRegisters(*core.native_scope);
       }
       if (auto context = SetStreamingAggregateCoreContext(core); !context.has_value()) {
-        return std::unexpected(std::move(context.error()));
+        return std::unexpected(context.error());
       }
       if (IsCursorAccess()) {
         if (auto cursor = AddCursorDescriptor(); !cursor.has_value()) {
-          return std::unexpected(std::move(cursor.error()));
+          return std::unexpected(cursor.error());
         }
         core.cursor = read_registers_->cursor;
         core.index_cursor = read_registers_->index_cursor;
@@ -909,14 +909,14 @@ LoweringResult<void> PlanLowerer::AddStreamingAggregateDescriptors() {
         core.in_relation = read_registers_->in_relation;
       }
       if (auto aggregates = AddGlobalAggregateDescriptors(); !aggregates.has_value()) {
-        return std::unexpected(std::move(aggregates.error()));
+        return std::unexpected(aggregates.error());
       }
       if (auto modifiers = AddAggregateModifierDescriptors(); !modifiers.has_value()) {
-        return std::unexpected(std::move(modifiers.error()));
+        return std::unexpected(modifiers.error());
       }
       if (!select->aggregate->group_by.empty()) {
         if (auto grouped = AddGroupedAggregateDescriptors(); !grouped.has_value()) {
-          return std::unexpected(std::move(grouped.error()));
+          return std::unexpected(grouped.error());
         }
         core.group_sorter = read_registers_->grouped_sorter;
         core.group_hash_group = read_registers_->grouped_hash_group;
@@ -925,7 +925,7 @@ LoweringResult<void> PlanLowerer::AddStreamingAggregateDescriptors() {
     }();
     read_registers_ = previous;
     if (!described.has_value()) {
-      return std::unexpected(std::move(described.error()));
+      return std::unexpected(described.error());
     }
   }
   ClearStreamingAggregateContext();
@@ -967,7 +967,7 @@ LoweringResult<CursorFieldSource> PlanLowerer::CatalogFieldSource(const CatalogC
   }
   auto constant = AddConstant(column.missing_record_value->Clone());
   if (!constant.has_value()) {
-    return std::unexpected(std::move(constant.error()));
+    return std::unexpected(constant.error());
   }
   source.missing_value_kind = MissingFieldValueKind::Constant;
   source.missing_value = *constant;
@@ -1027,7 +1027,7 @@ LoweringResult<RelationId> PlanLowerer::AddInKeyRelationDescriptor(
     const PhysicalInKeySource& in_source, bool descending) {
   auto collation = SymbolForName(in_source.collation_name);
   if (!collation.has_value()) {
-    return std::unexpected(std::move(collation.error()));
+    return std::unexpected(collation.error());
   }
   OrderingRecordDescriptor descriptor{
       .field_count = 1,
@@ -1080,7 +1080,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     }
     auto binary = EnsureBinarySymbol();
     if (!binary.has_value()) {
-      return std::unexpected(std::move(binary.error()));
+      return std::unexpected(binary.error());
     }
     const std::size_t term_count = idx.terms.size();
     ReadCursorDescriptor idx_desc{
@@ -1112,7 +1112,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     auto idx_cur = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(idx_desc)),
                                         "unable to add the index cursor descriptor");
     if (!idx_cur.has_value()) {
-      return std::unexpected(std::move(idx_cur.error()));
+      return std::unexpected(idx_cur.error());
     }
     read_registers_->index_lookup_pk_count = 0U;
     read_registers_->index_cursor = *idx_cur;
@@ -1209,7 +1209,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       } else {
         auto field = CatalogFieldSource(table, column_id);
         if (!field.has_value()) {
-          return std::unexpected(std::move(field.error()));
+          return std::unexpected(field.error());
         }
         fields_data[index] = *field;
       }
@@ -1221,7 +1221,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
   auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(descriptor)),
                                      "unable to add the read cursor descriptor");
   if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
+    return std::unexpected(cursor.error());
   }
   read_registers_->cursor = *cursor;
   return PublishSourceCursor(owner, *cursor, std::nullopt, false);
@@ -1232,7 +1232,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
     auto rel = AddInKeyRelationDescriptor(
         *rowid_lookup_->in_source, rowid_lookup_->direction == PhysicalScanDirection::Reverse);
     if (!rel.has_value()) {
-      return std::unexpected(std::move(rel.error()));
+      return std::unexpected(rel.error());
     }
     read_registers_->in_relation = *rel;
   } else if (index_scan_ != nullptr) {
@@ -1242,7 +1242,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
                                 (equality.order == SortOrder::Descending);
         auto rel = AddInKeyRelationDescriptor(*equality.in_source, descending);
         if (!rel.has_value()) {
-          return std::unexpected(std::move(rel.error()));
+          return std::unexpected(rel.error());
         }
         read_registers_->in_relation = *rel;
         break;
@@ -1329,7 +1329,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
     if (index.all_binary_collations) [[likely]] {
       auto bin = EnsureBinarySymbol();
       if (!bin.has_value()) {
-        return std::unexpected(std::move(bin.error()));
+        return std::unexpected(bin.error());
       }
       all_binary_sym = *bin;
     }
@@ -1345,7 +1345,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
             col != nullptr && col->value < table.columns.size()) {
           auto src = CatalogFieldSource(table.columns[col->value], field);
           if (!src.has_value()) {
-            return std::unexpected(std::move(src.error()));
+            return std::unexpected(src.error());
           }
           descriptor.fields.push_back(*src);
         } else {
@@ -1360,7 +1360,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
         auto collation = term.collation_name == "BINARY" ? EnsureBinarySymbol()
                                                          : SymbolForName(term.collation_name);
         if (!collation.has_value()) {
-          return std::unexpected(std::move(collation.error()));
+          return std::unexpected(collation.error());
         }
         coll_sym = *collation;
       }
@@ -1431,7 +1431,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
     auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(descriptor)),
                                        "unable to add the index cursor descriptor");
     if (!cursor.has_value()) {
-      return std::unexpected(std::move(cursor.error()));
+      return std::unexpected(cursor.error());
     }
     read_registers_->index_cursor = *cursor;
     if (index_scan_->covering) {
@@ -1505,7 +1505,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
       }
       auto binary = EnsureBinarySymbol();
       if (!binary.has_value()) {
-        return std::unexpected(std::move(binary.error()));
+        return std::unexpected(binary.error());
       }
       OrderingRecordDescriptor relation_desc{
           .field_count = static_cast<std::uint32_t>(active_columns.size()),
@@ -1517,7 +1517,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
           ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation_desc)),
                                "unable to add derived table relation descriptor");
       if (!relation.has_value()) {
-        return std::unexpected(std::move(relation.error()));
+        return std::unexpected(relation.error());
       }
       materialized_relation = *relation;
       descriptor.relation = *relation;
@@ -1548,11 +1548,11 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
     const PhysicalVirtualTablePlan& vplan = *table_scan_->virtual_table;
     auto table_sym = SymbolForName(vplan.table_name);
     if (!table_sym.has_value()) {
-      return std::unexpected(std::move(table_sym.error()));
+      return std::unexpected(table_sym.error());
     }
     auto mod_sym = SymbolForName(vplan.module_name);
     if (!mod_sym.has_value()) {
-      return std::unexpected(std::move(mod_sym.error()));
+      return std::unexpected(mod_sym.error());
     }
     descriptor.root_page = RootPageNumber(0);
     descriptor.storage = CursorStorageKind::VirtualTable;
@@ -1630,7 +1630,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
           } else {
             auto field = CatalogFieldSource(table, column_id);
             if (!field.has_value()) {
-              return std::unexpected(std::move(field.error()));
+              return std::unexpected(field.error());
             }
             fields_data[index] = *field;
           }
@@ -1668,7 +1668,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
         auto collation = term.collation_name == "BINARY" ? EnsureBinarySymbol()
                                                          : SymbolForName(term.collation_name);
         if (!collation.has_value()) {
-          return std::unexpected(std::move(collation.error()));
+          return std::unexpected(collation.error());
         }
         descriptor.index_columns.push_back(IndexColumnMetadata{
             .collation = *collation,
@@ -1705,7 +1705,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
         const std::optional<std::uint32_t>& record_field = field_by_column[column_id.value];
         auto field = CatalogFieldSource(table.columns[column_id.value], AssumeValue(record_field));
         if (!field.has_value()) {
-          return std::unexpected(std::move(field.error()));
+          return std::unexpected(field.error());
         }
         descriptor.fields.push_back(*field);
         source_cursor_fields_[source_index] =
@@ -1719,7 +1719,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptorSlow() {
   auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(descriptor)),
                                      "unable to add the read cursor descriptor");
   if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
+    return std::unexpected(cursor.error());
   }
   if (materialized_relation.has_value()) {
     materialized_cursors_.push_back(MaterializedCursorBinding{
@@ -1842,7 +1842,7 @@ LoweringResult<void> PlanLowerer::AddMutationReadCursorDescriptor(const BoundMut
     const ColumnId column_id = *source_column.catalog_column;
     auto field = CatalogFieldSource(table, column_id);
     if (!field.has_value()) {
-      return std::unexpected(std::move(field.error()));
+      return std::unexpected(field.error());
     }
     descriptor.fields.push_back(*field);
     source_field_real_affinity_[index] =
@@ -1852,7 +1852,7 @@ LoweringResult<void> PlanLowerer::AddMutationReadCursorDescriptor(const BoundMut
   auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(descriptor)),
                                      "unable to add the mutation read cursor descriptor");
   if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
+    return std::unexpected(cursor.error());
   }
   read_registers_->cursor = *cursor;
   return {};
@@ -1877,14 +1877,14 @@ LoweringResult<void> PlanLowerer::AddUpsertReadCursorDescriptor(const BoundMutat
   for (const BoundMutationColumn& col : target.columns) {
     auto field = CatalogFieldSource(table, col.column);
     if (!field.has_value()) {
-      return std::unexpected(std::move(field.error()));
+      return std::unexpected(field.error());
     }
     descriptor.fields.push_back(*field);
   }
   auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(descriptor)),
                                      "unable to add UPSERT read cursor descriptor");
   if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
+    return std::unexpected(cursor.error());
   }
   mut_->upsert_read_cursor = *cursor;
   return {};
@@ -1935,7 +1935,7 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
         auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
                                            "unable to mark NOT NULL failure");
         if (!marked.has_value()) {
-          return std::unexpected(std::move(marked.error()));
+          return std::unexpected(marked.error());
         }
       }
     }
@@ -1943,7 +1943,7 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
     if (default_constants != nullptr && !column.rowid_alias && column.default_value != nullptr) {
       auto constant = AddConstant(column.default_value->Clone());
       if (!constant.has_value()) {
-        return std::unexpected(std::move(constant.error()));
+        return std::unexpected(constant.error());
       }
       default_value = *constant;
       (*default_constants)[index] = *constant;
@@ -1978,7 +1978,7 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
   auto cursor = ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(descriptor)),
                                      "unable to add the mutation write cursor descriptor");
   if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
+    return std::unexpected(cursor.error());
   }
   mut_->write_cursor = *cursor;
   return {};
@@ -1997,7 +1997,7 @@ LoweringResult<void> PlanLowerer::AddMutationIndexWriteCursorDescriptors(
     if (update != nullptr) {
       auto affected = UpdateAffectsIndex(*update, index);
       if (!affected.has_value()) {
-        return std::unexpected(std::move(affected.error()));
+        return std::unexpected(affected.error());
       }
       updated_by_statement = *affected;
       if (!updated_by_statement && !include_all_for_replace) {
@@ -2024,7 +2024,7 @@ LoweringResult<void> PlanLowerer::AddMutationIndexWriteCursorDescriptors(
       auto collation = term.collation_name == "BINARY" ? EnsureBinarySymbol()
                                                        : SymbolForName(term.collation_name);
       if (!collation.has_value()) {
-        return std::unexpected(std::move(collation.error()));
+        return std::unexpected(collation.error());
       }
       descriptor.index_columns.push_back(IndexColumnMetadata{
           .collation = *collation,
@@ -2035,7 +2035,7 @@ LoweringResult<void> PlanLowerer::AddMutationIndexWriteCursorDescriptors(
     auto cursor = ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(descriptor)),
                                        "unable to add an index write cursor descriptor");
     if (!cursor.has_value()) {
-      return std::unexpected(std::move(cursor.error()));
+      return std::unexpected(cursor.error());
     }
     mut_->index_write_cursors.push_back(MutationIndexCursor{
         .target_index = index_position,
@@ -2146,7 +2146,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
       auto collation = term.collation_name == "BINARY" ? EnsureBinarySymbol()
                                                        : SymbolForName(term.collation_name);
       if (!collation.has_value()) {
-        return std::unexpected(std::move(collation.error()));
+        return std::unexpected(collation.error());
       }
       read_descriptor.index_columns.push_back(IndexColumnMetadata{
           .collation = *collation,
@@ -2173,7 +2173,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
       for (std::size_t col_idx = 0U; col_idx < table.columns.size(); ++col_idx) {
         auto field = field_for_wr_column(ColumnId{col_idx});
         if (!field.has_value()) {
-          return std::unexpected(std::move(field.error()));
+          return std::unexpected(field.error());
         }
         read_descriptor.fields.push_back(*field);
       }
@@ -2182,14 +2182,14 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
       for (const BoundCreateIndexTerm& term : terms) {
         auto field = field_for_wr_column(term.column);
         if (!field.has_value()) {
-          return std::unexpected(std::move(field.error()));
+          return std::unexpected(field.error());
         }
         read_descriptor.fields.push_back(*field);
       }
       for (const BoundCreateIndexTerm& term : suffix_terms) {
         auto field = field_for_wr_column(term.column);
         if (!field.has_value()) {
-          return std::unexpected(std::move(field.error()));
+          return std::unexpected(field.error());
         }
         read_descriptor.fields.push_back(*field);
       }
@@ -2199,7 +2199,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
     for (std::size_t col_idx = 0; col_idx < table.columns.size(); ++col_idx) {
       auto field = CatalogFieldSource(table, ColumnId{col_idx});
       if (!field.has_value()) {
-        return std::unexpected(std::move(field.error()));
+        return std::unexpected(field.error());
       }
       read_descriptor.fields.push_back(*field);
     }
@@ -2220,7 +2220,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
       } else {
         auto field = CatalogFieldSource(table, term.column);
         if (!field.has_value()) {
-          return std::unexpected(std::move(field.error()));
+          return std::unexpected(field.error());
         }
         read_descriptor.fields.push_back(*field);
       }
@@ -2230,13 +2230,13 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
       ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(read_descriptor)),
                            "unable to add the CREATE INDEX table cursor");
   if (!read_cursor.has_value()) {
-    return std::unexpected(std::move(read_cursor.error()));
+    return std::unexpected(read_cursor.error());
   }
   mut_->create_index_table_cursor = *read_cursor;
 
   auto schema_cursor = AddSchemaWriteCursorDescriptor(bound_create_index_->database_index());
   if (!schema_cursor.has_value()) {
-    return std::unexpected(std::move(schema_cursor.error()));
+    return std::unexpected(schema_cursor.error());
   }
   mut_->schema_write_cursor = *schema_cursor;
 
@@ -2264,7 +2264,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
   for (const BoundCreateIndexTerm& term : terms) {
     auto collation = SymbolForName(term.collation_name);
     if (!collation.has_value()) {
-      return std::unexpected(std::move(collation.error()));
+      return std::unexpected(collation.error());
     }
     index_descriptor.index_columns.push_back(IndexColumnMetadata{
         .collation = *collation,
@@ -2284,7 +2284,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
       auto collation = term.collation_name == "BINARY" ? EnsureBinarySymbol()
                                                        : SymbolForName(term.collation_name);
       if (!collation.has_value()) {
-        return std::unexpected(std::move(collation.error()));
+        return std::unexpected(collation.error());
       }
       index_descriptor.index_columns.push_back(IndexColumnMetadata{
           .collation = *collation,
@@ -2302,7 +2302,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
   } else {
     auto binary = SymbolForName("BINARY");
     if (!binary.has_value()) {
-      return std::unexpected(std::move(binary.error()));
+      return std::unexpected(binary.error());
     }
     index_descriptor.index_columns.push_back(IndexColumnMetadata{
         .collation = *binary,
@@ -2313,14 +2313,14 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
       ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(index_descriptor)),
                            "unable to add the created index cursor");
   if (!index_cursor.has_value()) {
-    return std::unexpected(std::move(index_cursor.error()));
+    return std::unexpected(index_cursor.error());
   }
   mut_->create_index_write_cursor = *index_cursor;
   sorter_descriptor.index_refill_cursor = *index_cursor;
   auto sorter = ConvertProgramResult(AssumeValue(builder_).AddSorter(std::move(sorter_descriptor)),
                                      "unable to add the CREATE INDEX sorter");
   if (!sorter.has_value()) {
-    return std::unexpected(std::move(sorter.error()));
+    return std::unexpected(sorter.error());
   }
   mut_->create_index_sorter = *sorter;
   return {};
@@ -2361,14 +2361,14 @@ LoweringResult<void> PlanLowerer::AddAnalyzeDescriptors(const PhysicalAnalyzeMut
       ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(stat1_descriptor)),
                            "unable to add the sqlite_stat1 write cursor");
   if (!stat1_cursor.has_value()) {
-    return std::unexpected(std::move(stat1_cursor.error()));
+    return std::unexpected(stat1_cursor.error());
   }
   mut_->stat1_write_cursor = *stat1_cursor;
 
   if (analyze.creates_stat1) {
     auto schema_cursor = AddSchemaWriteCursorDescriptor();
     if (!schema_cursor.has_value()) {
-      return std::unexpected(std::move(schema_cursor.error()));
+      return std::unexpected(schema_cursor.error());
     }
     mut_->schema_write_cursor = *schema_cursor;
   }
@@ -2393,7 +2393,7 @@ LoweringResult<void> PlanLowerer::AddAnalyzeDescriptors(const PhysicalAnalyzeMut
     for (const BoundAnalyzeIndexColumn& column : index.columns) {
       auto collation = SymbolForName(column.collation_name);
       if (!collation.has_value()) {
-        return std::unexpected(std::move(collation.error()));
+        return std::unexpected(collation.error());
       }
       descriptor.index_columns.push_back(IndexColumnMetadata{
           .collation = *collation,
@@ -2404,7 +2404,7 @@ LoweringResult<void> PlanLowerer::AddAnalyzeDescriptors(const PhysicalAnalyzeMut
     auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(descriptor)),
                                        "unable to add an ANALYZE index cursor");
     if (!cursor.has_value()) {
-      return std::unexpected(std::move(cursor.error()));
+      return std::unexpected(cursor.error());
     }
     mut_->analyze_index_cursors.push_back(*cursor);
   }
@@ -2424,7 +2424,7 @@ LoweringResult<void> PlanLowerer::AddAnalyzeDescriptors(const PhysicalAnalyzeMut
     auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(descriptor)),
                                        "unable to add an ANALYZE table cursor");
     if (!cursor.has_value()) {
-      return std::unexpected(std::move(cursor.error()));
+      return std::unexpected(cursor.error());
     }
     mut_->analyze_table_cursors.push_back(*cursor);
   }
