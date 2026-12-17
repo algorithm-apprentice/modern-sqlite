@@ -440,6 +440,8 @@ jobs:
     env:
       CC: clang-22
       CXX: clang++-22
+      CXXFLAGS: -stdlib=libc++
+      LDFLAGS: -stdlib=libc++
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -453,7 +455,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install --yes clang-22 clang-tidy-22 ninja-build python3-venv
+          sudo apt-get install --yes clang-22 clang-tidy-22 libc++-22-dev libc++abi-22-dev ninja-build python3-venv
       - name: Verify quality toolchain
         shell: bash
         run: |

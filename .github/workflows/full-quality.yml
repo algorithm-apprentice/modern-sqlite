@@ -128,13 +128,15 @@ jobs:
     env:
       CC: clang-22
       CXX: clang++-22
+      CXXFLAGS: -stdlib=libc++
+      LDFLAGS: -stdlib=libc++
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install quality compiler tools
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install --yes clang-22 clang-tidy-22 ninja-build python3-venv
+          sudo apt-get install --yes clang-22 clang-tidy-22 libc++-22-dev libc++abi-22-dev ninja-build python3-venv
       - name: Verify quality toolchain
         shell: bash
         run: |

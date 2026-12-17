@@ -167,7 +167,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
                 "Install quality compiler tools",
                 [
                     "sudo apt-get update",
-                    "sudo apt-get install --yes clang-22 clang-tidy-22 ninja-build python3-venv",
+                    "sudo apt-get install --yes clang-22 clang-tidy-22 libc++-22-dev libc++abi-22-dev ninja-build python3-venv",
                 ],
             ),
             (
@@ -505,6 +505,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             self.assertIn("runs-on: ubuntu-26.04", block)
             self.assertIn("CC: clang-22", block)
             self.assertIn("CXX: clang++-22", block)
+            self.assertIn("CXXFLAGS: -stdlib=libc++", block)
             self.assertIn("clang-tidy-22", block)
             self.assertIn("clang-format==23.1.2", block)
             self.assertIn("cmake --build --preset clang-tidy", block)
