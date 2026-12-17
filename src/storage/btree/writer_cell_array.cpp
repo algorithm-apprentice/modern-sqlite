@@ -178,7 +178,28 @@ struct LazyPointerRange {
   const auto flags_borrowed = static_cast<std::uint8_t>(CellLocatorFlags::Borrowed);
   const std::uint64_t hi_bits = (static_cast<std::uint64_t>(slot_val) << 48U) |
                                 (static_cast<std::uint64_t>(flags_borrowed) << 56U);
-  for (std::size_t i = 0U; i < count; ++i) {
+  std::size_t i = 0U;
+  if constexpr (std::endian::native == std::endian::little) {
+    for (; i + 4U <= count; i += 4U) {
+      std::uint64_t w = 0U;
+      std::memcpy(&w, ptrs + (i * 2U), sizeof(w));
+      const std::size_t o0 = std::byteswap(static_cast<std::uint16_t>(w));
+      const std::size_t o1 = std::byteswap(static_cast<std::uint16_t>(w >> 16U));
+      const std::size_t o2 = std::byteswap(static_cast<std::uint16_t>(w >> 32U));
+      const std::size_t o3 = std::byteswap(static_cast<std::uint16_t>(w >> 48U));
+      if ((static_cast<unsigned>((o0 - content_off) > span) |
+           static_cast<unsigned>((o1 - content_off) > span) |
+           static_cast<unsigned>((o2 - content_off) > span) |
+           static_cast<unsigned>((o3 - content_off) > span)) != 0U) [[unlikely]] {
+        return false;
+      }
+      out_base[i] = std::bit_cast<CellLocator>(static_cast<std::uint64_t>(o0) | hi_bits);
+      out_base[i + 1U] = std::bit_cast<CellLocator>(static_cast<std::uint64_t>(o1) | hi_bits);
+      out_base[i + 2U] = std::bit_cast<CellLocator>(static_cast<std::uint64_t>(o2) | hi_bits);
+      out_base[i + 3U] = std::bit_cast<CellLocator>(static_cast<std::uint64_t>(o3) | hi_bits);
+    }
+  }
+  for (; i < count; ++i) {
     std::uint16_t raw_off = 0U;
     std::memcpy(&raw_off, ptrs + (i * 2U), sizeof(raw_off));
     const std::size_t offset =
@@ -955,24 +976,29 @@ Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_
                                     std::span<std::int64_t> new_sizes,
                                     std::size_t& new_page_count_out) {
   CellLocator* const locs = cells_.data();
-  const ByteView* const srcs = sources_.data();
+  std::array<const std::byte*, kMaximumCellSources> src_ptr_buf{};
+  for (std::size_t s = 0U; s < kMaximumCellSources; ++s) {
+    src_ptr_buf[s] = sources_[s].data();
+  }
+  const std::byte* const* const src_ptrs = src_ptr_buf.data();
   const std::size_t total_cells = cell_count_;
   const std::size_t usable_sz = geometry_.usable_size().value();
-  const std::size_t max_idx_local = geometry_.maximum_index_local_payload().value();
+  const std::size_t fast_max_b0 =
+      std::min<std::size_t>(0x7FU, geometry_.maximum_index_local_payload().value());
   const bool is_leaf_idx = lazy_page_type_ == BtreePageType::LeafIndex;
   constexpr auto kFlagsBorrowed = static_cast<std::uint8_t>(CellLocatorFlags::Borrowed);
 
-  const auto fast_size = [locs, srcs, usable_sz, max_idx_local,
+  const auto fast_size = [locs, src_ptrs, usable_sz, fast_max_b0,
                           is_leaf_idx](std::size_t idx) noexcept -> std::uint16_t {
     CellLocator& loc = locs[idx];
     if (loc.size != 0U) [[likely]] {
       return loc.size;
     }
     if (is_leaf_idx && loc.flags == kFlagsBorrowed && loc.offset < usable_sz) [[likely]] {
-      const auto b0 = std::to_integer<std::uint8_t>(srcs[loc.source_slot].data()[loc.offset]);
-      if (b0 < 0x80U && b0 <= max_idx_local) [[likely]] {
+      const auto b0 = std::to_integer<std::uint8_t>(src_ptrs[loc.source_slot][loc.offset]);
+      if (b0 <= fast_max_b0) [[likely]] {
         const std::size_t sz = b0 < 3U ? 4U : (1U + static_cast<std::size_t>(b0));
-        if (sz <= usable_sz - loc.offset) [[likely]] {
+        if (loc.offset + sz <= usable_sz) [[likely]] {
           loc.size = static_cast<std::uint16_t>(sz);
           return loc.size;
         }
@@ -1096,7 +1122,18 @@ Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_
         rightmost_left + 1 - static_cast<std::ptrdiff_t>(req.leaf_data ? 1U : 0U);
     const std::int64_t right_end_reserve = (right_index + 1U == new_page_count) ? 0 : 2;
     std::size_t cached_d_sz = 0U;
-    bool have_cached_d = false;
+    if (!req.leaf_data && rightmost_left >= 0 && first_right >= 0 &&
+        std::cmp_less(first_right, total_cells)) {
+      const auto d_idx = static_cast<std::size_t>(first_right);
+      cached_d_sz = fast_size(d_idx);
+      if (cached_d_sz == 0U) [[unlikely]] {
+        auto sz = EnsureCellSize(d_idx);
+        if (!sz.has_value()) {
+          return std::unexpected(std::move(sz.error()));
+        }
+        cached_d_sz = *sz;
+      }
+    }
     while (rightmost_left >= 0 && first_right >= 0 && std::cmp_less(first_right, total_cells)) {
       const auto r_idx = static_cast<std::size_t>(rightmost_left);
       std::size_t r_sz = fast_size(r_idx);
@@ -1107,22 +1144,7 @@ Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_
         }
         r_sz = *sz;
       }
-      std::size_t d_sz = 0U;
-      if (req.leaf_data) {
-        d_sz = r_sz;
-      } else if (have_cached_d) [[likely]] {
-        d_sz = cached_d_sz;
-      } else {
-        const auto d_idx = static_cast<std::size_t>(first_right);
-        d_sz = fast_size(d_idx);
-        if (d_sz == 0U) [[unlikely]] {
-          auto sz = EnsureCellSize(d_idx);
-          if (!sz.has_value()) {
-            return std::unexpected(std::move(sz.error()));
-          }
-          d_sz = *sz;
-        }
-      }
+      const std::size_t d_sz = req.leaf_data ? r_sz : cached_d_sz;
       const auto rightmost_size = static_cast<std::int64_t>(r_sz);
       const auto divider_size = static_cast<std::int64_t>(d_sz);
       if (right_size != 0 &&
@@ -1134,7 +1156,6 @@ Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_
       left_size -= rightmost_size + 2;
       new_cell_ends[right_index - 1U] = r_idx;
       cached_d_sz = r_sz;
-      have_cached_d = true;
       --rightmost_left;
       --first_right;
     }

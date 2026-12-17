@@ -43,8 +43,6 @@ namespace {
   return Error::Corruption(message);
 }
 
-[[nodiscard]] Error NotFound(std::string_view message) noexcept { return Error::NotFound(message); }
-
 [[nodiscard]] Error SchemaChanged(std::string_view message) noexcept {
   return Error::SchemaChanged(message);
 }
@@ -614,6 +612,107 @@ Result<ReadPagePin> BtreeWriterCore::ReadPage1ForValidation(Pager& pager) {
   return pager.ReadPage1WithoutConcurrentSchemaMark();
 }
 
+bool BtreeWriterCore::TrySearchIndexPageFallback(const IndexFallbackSearchRequest& req,
+                                                 IndexFallbackSearchResult& out) const noexcept {
+  out = IndexFallbackSearchResult{};
+  std::optional<BtreePageView> view;
+  std::uint64_t parsed_hkey = req.hint_key;
+  if (!TryParseCachedPage(*req.peek, req.cur_page, req.geom, view, &out.cached_free,
+                          &parsed_hkey)) {
+    auto parsed = ParseCachedPage(*req.peek, req.cur_page, req.geom);
+    if (!parsed.has_value()) {
+      return false;
+    }
+    view.emplace(*parsed);
+  }
+  if (!view.has_value()) {
+    return false;
+  }
+  const BtreePageView& page_view = *view;
+  if (page_view.is_table()) {
+    return false;
+  }
+  out.is_leaf = page_view.is_leaf();
+  out.cell_count = page_view.cell_count();
+  if (out.cell_count == 0U) {
+    if (req.allow_empty_root_not_found && req.depth == 0U && out.is_leaf) {
+      out.empty_root_not_found = true;
+      return true;
+    }
+    if (!out.is_leaf || req.depth != 0U) {
+      return false;
+    }
+  }
+  if (!TrySearchIndexPagePrepared(page_view, *req.prepared_key, req.values, req.columns,
+                                  record_options_, out.search, req.peek, req.hint_key)) {
+    return false;
+  }
+  out.content_offset = page_view.cell_content_offset().value();
+  out.first_fb = page_view.first_freeblock();
+  out.fragments = page_view.fragmented_free_bytes().value();
+  out.ptr_array_off = (req.cur_page == PageNumber{1} ? 100U : 0U) + (out.is_leaf ? 8U : 12U);
+  if (const auto rm = page_view.rightmost_child(); rm.has_value()) {
+    out.has_rightmost = true;
+    out.rightmost_child = *rm;
+  } else {
+    out.has_rightmost = false;
+  }
+  return true;
+}
+
+IndexBtreeWriter::FastMutationStatus BtreeWriterCore::CheckFastIndexUniqueNeighbors(
+    const FastIndexUniqueCheckRequest& req) const noexcept {
+  using StatusKind = IndexBtreeWriter::FastMutationStatus;
+  const std::span<const SqlValue> key_prefix = req.values.first(req.unique_key_count);
+  const bool has_null = std::ranges::any_of(
+      key_prefix, [](const SqlValue& v) noexcept { return v.type() == SqlValueType::Null; });
+  if (has_null) {
+    return StatusKind::Done;
+  }
+  const bool is_root = (req.depth == 0U);
+  if (!is_root && (req.insertion_index == 0U || req.insertion_index == req.cell_count)) {
+    return StatusKind::Fallback;
+  }
+  const PageFrame::HeaderHint& h = req.peek->header_hint();
+  std::optional<BtreePageView> view;
+  if (h.key == BtreePageView::HeaderHintKey(req.cur_page, req.geom)) [[likely]] {
+    view.emplace(BtreePageView::FromCachedHeader(req.ro, req.cur_page, req.geom, h.word0, h.word1));
+  } else {
+    auto parsed = ParseCachedPage(*req.peek, req.cur_page, req.geom);
+    if (!parsed.has_value()) {
+      return StatusKind::Fallback;
+    }
+    view.emplace(*parsed);
+  }
+  const BtreePageView& page_view = *view;
+  const auto check_neighbor = [&](std::size_t idx) noexcept -> StatusKind {
+    ByteView neighbor_local{};
+    if (!page_view.TryDecodeIndexLocalCell(idx, neighbor_local)) {
+      return StatusKind::Fallback;
+    }
+    auto cmp = CompareEncodedIndexRecord(neighbor_local, key_prefix, req.columns,
+                                         EqualPrefixResult::Equivalent, record_options_);
+    if (!cmp.has_value()) {
+      return StatusKind::Fallback;
+    }
+    return cmp->ordering == std::weak_ordering::equivalent ? StatusKind::Duplicate
+                                                           : StatusKind::Done;
+  };
+  if (req.insertion_index > 0U) {
+    const StatusKind st = check_neighbor(req.insertion_index - 1U);
+    if (st != StatusKind::Done) {
+      return st;
+    }
+  }
+  if (req.insertion_index < req.cell_count) {
+    const StatusKind st = check_neighbor(req.insertion_index);
+    if (st != StatusKind::Done) {
+      return st;
+    }
+  }
+  return StatusKind::Done;
+}
+
 IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorrowOnly(
     PageNumber root_page, ByteView record, std::span<const SqlValue> values,
     const IndexComparisonInfo& info, std::optional<std::size_t> unique_key_count,
@@ -693,7 +792,6 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
     }
     const ByteView ro = peek->bytes();
     const std::uint64_t hint_key = BtreePageView::HeaderHintKey(cur_page, geom);
-    std::optional<BtreePageView> view;
     std::optional<std::size_t> cached_free;
     bool is_leaf = false;
     std::size_t cell_count = 0U;
@@ -744,42 +842,33 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
     (void)page_size;
     constexpr bool searched_raw = false;
 #endif
-    if (!searched_raw) {
-      cached_free.reset();
-      std::uint64_t parsed_hkey = hint_key;
-      if (!TryParseCachedPage(*peek, cur_page, geom, view, &cached_free, &parsed_hkey)) {
-        auto parsed = ParseCachedPage(*peek, cur_page, geom);
-        if (!parsed.has_value()) {
-          return StatusKind::Fallback;
-        }
-        view.emplace(*parsed);
-      }
-      if (!view.has_value()) {
+    if (!searched_raw) [[unlikely]] {
+      IndexFallbackSearchResult fb{};
+      if (!TrySearchIndexPageFallback(
+              IndexFallbackSearchRequest{
+                  .peek = peek,
+                  .cur_page = cur_page,
+                  .geom = geom,
+                  .hint_key = hint_key,
+                  .depth = depth,
+                  .allow_empty_root_not_found = false,
+                  .prepared_key = &prepared_key,
+                  .values = values,
+                  .columns = columns,
+              },
+              fb)) {
         return StatusKind::Fallback;
       }
-      const BtreePageView& page_view = *view;
-      if (page_view.is_table()) {
-        return StatusKind::Fallback;
-      }
-      is_leaf = page_view.is_leaf();
-      cell_count = page_view.cell_count();
-      if (cell_count == 0U && (!is_leaf || depth != 0U)) {
-        return StatusKind::Fallback;
-      }
-      if (!TrySearchIndexPagePrepared(page_view, prepared_key, values, columns, record_options_,
-                                      search, peek, hint_key)) {
-        return StatusKind::Fallback;
-      }
-      content_offset = page_view.cell_content_offset().value();
-      first_fb = page_view.first_freeblock();
-      updated_fragments = page_view.fragmented_free_bytes().value();
-      ptr_array_off = (cur_page == PageNumber{1} ? 100U : 0U) + (is_leaf ? 8U : 12U);
-      if (const auto rm = page_view.rightmost_child(); rm.has_value()) {
-        has_rightmost = true;
-        rightmost_child = *rm;
-      } else {
-        has_rightmost = false;
-      }
+      search = fb.search;
+      is_leaf = fb.is_leaf;
+      cell_count = fb.cell_count;
+      content_offset = fb.content_offset;
+      first_fb = fb.first_fb;
+      updated_fragments = fb.fragments;
+      ptr_array_off = fb.ptr_array_off;
+      has_rightmost = fb.has_rightmost;
+      rightmost_child = fb.rightmost_child;
+      cached_free = fb.cached_free;
     }
     if (!is_leaf) {
       if (search.comparison == 0) {
@@ -814,45 +903,20 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
       return StatusKind::Fallback;
     }
     if (unique_key_count.has_value()) {
-      const std::size_t kcount = *unique_key_count;
-      const std::span<const SqlValue> key_prefix = values.first(kcount);
-      const bool has_null = std::ranges::any_of(
-          key_prefix, [](const SqlValue& v) noexcept { return v.type() == SqlValueType::Null; });
-      if (!has_null) {
-        const bool is_root = (depth == 0U);
-        if (!is_root && (search.insertion_index == 0U || search.insertion_index == cell_count)) {
-          return StatusKind::Fallback;
-        }
-        if (!view.has_value()) {
-          const PageFrame::HeaderHint& h = peek->header_hint();
-          view.emplace(BtreePageView::FromCachedHeader(ro, cur_page, geom, h.word0, h.word1));
-        }
-        const BtreePageView& page_view = *view;
-        const auto check_neighbor = [&](std::size_t idx) noexcept -> StatusKind {
-          ByteView neighbor_local{};
-          if (!page_view.TryDecodeIndexLocalCell(idx, neighbor_local)) {
-            return StatusKind::Fallback;
-          }
-          auto cmp = CompareEncodedIndexRecord(neighbor_local, key_prefix, columns,
-                                               EqualPrefixResult::Equivalent, record_options_);
-          if (!cmp.has_value()) {
-            return StatusKind::Fallback;
-          }
-          return cmp->ordering == std::weak_ordering::equivalent ? StatusKind::Duplicate
-                                                                 : StatusKind::Done;
-        };
-        if (search.insertion_index > 0U) {
-          const StatusKind st = check_neighbor(search.insertion_index - 1U);
-          if (st != StatusKind::Done) {
-            return st;
-          }
-        }
-        if (search.insertion_index < cell_count) {
-          const StatusKind st = check_neighbor(search.insertion_index);
-          if (st != StatusKind::Done) {
-            return st;
-          }
-        }
+      const StatusKind ust = CheckFastIndexUniqueNeighbors(FastIndexUniqueCheckRequest{
+          .peek = peek,
+          .ro = ro,
+          .cur_page = cur_page,
+          .geom = geom,
+          .depth = depth,
+          .cell_count = cell_count,
+          .insertion_index = search.insertion_index,
+          .unique_key_count = *unique_key_count,
+          .values = values,
+          .columns = columns,
+      });
+      if (ust != StatusKind::Done) {
+        return ust;
       }
     }
 
@@ -865,15 +929,54 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
     std::size_t new_offset = 0U;
     std::size_t updated_content_offset = 0U;
     std::size_t updated_first_fb = first_fb;
-    bool direct_unallocated = false;
+    enum class FastAllocKind : std::uint8_t {
+      BumpUnallocated,
+      HeadUnlink,
+      HeadShrink,
+      Planned,
+    };
+    FastAllocKind alloc_kind = FastAllocKind::Planned;
+    std::size_t head_patch_val = 0U;
+    bool head_update_frags = false;
     LeafAllocPlan alloc{};
-    if (first_fb == 0U && content_offset >= pointer_end &&
-        cell_size + 2U <= content_offset - pointer_end) [[likely]] {
-      direct_unallocated = true;
-      new_offset = content_offset - cell_size;
-      updated_content_offset = new_offset;
-      updated_free = (content_offset - pointer_end) + updated_fragments - (cell_size + 2U);
-    } else {
+    if (first_fb == 0U) {
+      if (content_offset >= pointer_end && cell_size + 2U <= content_offset - pointer_end)
+          [[likely]] {
+        alloc_kind = FastAllocKind::BumpUnallocated;
+        new_offset = content_offset - cell_size;
+        updated_content_offset = new_offset;
+        updated_free = (content_offset - pointer_end) + updated_fragments - (cell_size + 2U);
+      }
+    } else if (content_offset >= pointer_end + 2U && first_fb >= content_offset &&
+               first_fb <= usable_size - 4U) [[likely]] {
+      std::uint32_t fb_hdr = 0U;
+      std::memcpy(&fb_hdr, ro.data() + first_fb, sizeof(fb_hdr));
+      if constexpr (std::endian::native == std::endian::little) {
+        fb_hdr = std::byteswap(fb_hdr);
+      }
+      const std::size_t fb_next = fb_hdr >> 16U;
+      const std::size_t fb_size = fb_hdr & 0xFFFFU;
+      if (fb_size >= cell_size && fb_size <= usable_size - first_fb &&
+          (fb_next == 0U || (fb_next >= first_fb + fb_size + 4U && fb_next <= usable_size - 4U)))
+          [[likely]] {
+        const std::size_t excess = fb_size - cell_size;
+        if (excess >= 4U) {
+          alloc_kind = FastAllocKind::HeadShrink;
+          new_offset = first_fb + excess;
+          updated_content_offset = content_offset;
+          head_patch_val = excess;
+        } else if (updated_fragments <= 57U) {
+          alloc_kind = FastAllocKind::HeadUnlink;
+          new_offset = first_fb;
+          updated_content_offset = content_offset;
+          updated_first_fb = fb_next;
+          updated_fragments += excess;
+          head_patch_val = fb_next;
+          head_update_frags = (excess != 0U);
+        }
+      }
+    }
+    if (alloc_kind == FastAllocKind::Planned) {
       if (!PlanLeafAllocateSpace(ro,
                                  LeafAllocRequest{
                                      .header_offset = hdr,
@@ -922,10 +1025,19 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
     if (writable.empty()) {
       return StatusKind::Fallback;
     }
-    if (direct_unallocated) [[likely]] {
+    if (alloc_kind == FastAllocKind::BumpUnallocated) {
       StoreBigEndian<std::uint16_t>(
           writable.subspan(hdr + 5U, 2U).first<2U>(),
           static_cast<std::uint16_t>(new_offset == 65536U ? 0U : new_offset));
+    } else if (alloc_kind == FastAllocKind::HeadUnlink) {
+      StoreBigEndian<std::uint16_t>(writable.subspan(hdr + 1U, 2U).first<2U>(),
+                                    static_cast<std::uint16_t>(head_patch_val));
+      if (head_update_frags) {
+        writable[hdr + 7U] = static_cast<std::byte>(updated_fragments);
+      }
+    } else if (alloc_kind == FastAllocKind::HeadShrink) {
+      StoreBigEndian<std::uint16_t>(writable.subspan(first_fb + 2U, 2U).first<2U>(),
+                                    static_cast<std::uint16_t>(head_patch_val));
     } else {
       ApplyLeafAllocateSpace(writable, hdr, alloc);
     }
@@ -1062,11 +1174,12 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
     }
     const ByteView ro = peek->bytes();
     const std::uint64_t hint_key = BtreePageView::HeaderHintKey(cur_page, geom);
-    std::optional<BtreePageView> view;
     std::optional<std::size_t> cached_free;
     bool is_leaf = false;
     std::size_t cell_count = 0U;
     std::size_t content_offset = 0U;
+    std::size_t first_fb = 0U;
+    std::size_t recorded_frags = 0U;
     std::size_t ptr_array_off = 0U;
     bool has_rightmost = false;
     PageNumber rightmost_child{};
@@ -1079,6 +1192,8 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
       const auto ptype = static_cast<BtreePageType>(static_cast<std::uint8_t>(hh.word0 & 0xFFU));
       if (ptype == BtreePageType::LeafIndex || ptype == BtreePageType::InteriorIndex) [[likely]] {
         is_leaf = (ptype == BtreePageType::LeafIndex);
+        recorded_frags = static_cast<std::size_t>((hh.word0 >> 8U) & 0xFFU);
+        first_fb = static_cast<std::size_t>((hh.word0 >> 16U) & 0xFFFFU);
         cell_count = static_cast<std::size_t>((hh.word0 >> 32U) & 0xFFFFU);
         const auto raw_content = static_cast<std::size_t>((hh.word0 >> 48U) & 0xFFFFU);
         content_offset = raw_content == 0U ? 65536U : raw_content;
@@ -1112,43 +1227,36 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
     (void)page_size;
     constexpr bool searched_raw = false;
 #endif
-    if (!searched_raw) {
-      cached_free.reset();
-      std::uint64_t parsed_hkey = hint_key;
-      if (!TryParseCachedPage(*peek, cur_page, geom, view, &cached_free, &parsed_hkey)) {
-        auto parsed = ParseCachedPage(*peek, cur_page, geom);
-        if (!parsed.has_value()) {
-          return StatusKind::Fallback;
-        }
-        view.emplace(*parsed);
-      }
-      if (!view.has_value()) {
+    if (!searched_raw) [[unlikely]] {
+      IndexFallbackSearchResult fb{};
+      if (!TrySearchIndexPageFallback(
+              IndexFallbackSearchRequest{
+                  .peek = peek,
+                  .cur_page = cur_page,
+                  .geom = geom,
+                  .hint_key = hint_key,
+                  .depth = depth,
+                  .allow_empty_root_not_found = true,
+                  .prepared_key = &prepared_key,
+                  .values = values,
+                  .columns = columns,
+              },
+              fb)) {
         return StatusKind::Fallback;
       }
-      const BtreePageView& page_view = *view;
-      if (page_view.is_table()) {
-        return StatusKind::Fallback;
+      if (fb.empty_root_not_found) {
+        return StatusKind::NotFound;
       }
-      is_leaf = page_view.is_leaf();
-      cell_count = page_view.cell_count();
-      if (cell_count == 0U) {
-        if (depth == 0U && is_leaf) {
-          return StatusKind::NotFound;
-        }
-        return StatusKind::Fallback;
-      }
-      if (!TrySearchIndexPagePrepared(page_view, prepared_key, values, columns, record_options_,
-                                      search, peek, hint_key)) {
-        return StatusKind::Fallback;
-      }
-      content_offset = page_view.cell_content_offset().value();
-      ptr_array_off = (cur_page == PageNumber{1} ? 100U : 0U) + (is_leaf ? 8U : 12U);
-      if (const auto rm = page_view.rightmost_child(); rm.has_value()) {
-        has_rightmost = true;
-        rightmost_child = *rm;
-      } else {
-        has_rightmost = false;
-      }
+      search = fb.search;
+      is_leaf = fb.is_leaf;
+      cell_count = fb.cell_count;
+      content_offset = fb.content_offset;
+      first_fb = fb.first_fb;
+      recorded_frags = fb.fragments;
+      ptr_array_off = fb.ptr_array_off;
+      has_rightmost = fb.has_rightmost;
+      rightmost_child = fb.rightmost_child;
+      cached_free = fb.cached_free;
     }
     if (!is_leaf) {
       if (search.comparison == 0) {
@@ -1204,12 +1312,14 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
       }
     }
     if (!fast_cell_ok) {
-      if (!view.has_value()) {
-        const PageFrame::HeaderHint& h = peek->header_hint();
-        view.emplace(BtreePageView::FromCachedHeader(ro, cur_page, geom, h.word0, h.word1));
+      const PageFrame::HeaderHint& h = peek->header_hint();
+      if (h.key != hint_key) [[unlikely]] {
+        return StatusKind::Fallback;
       }
+      const BtreePageView page_view =
+          BtreePageView::FromCachedHeader(ro, cur_page, geom, h.word0, h.word1);
       ByteView local_payload{};
-      if (!view->TryDecodeLeafLocalCell(search.cell_index, local_payload)) {
+      if (!page_view.TryDecodeLeafLocalCell(search.cell_index, local_payload)) {
         return StatusKind::Fallback;
       }
       std::size_t field_count = 0U;
@@ -1224,17 +1334,88 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
       cell_size = std::max<std::size_t>(4U, cell_end - cell_offset);
     }
     LeafFreeSpacePlan plan{};
-    if (!PlanLeafFreeSpace(ro,
-                           LeafFreeSpaceRequest{
-                               .header_offset = hdr,
-                               .usable_size = usable_size,
-                               .cell_offset = cell_offset,
-                               .cell_size = cell_size,
-                               .is_root = (depth == 0U),
-                               .removing_cell = true,
-                               .known_free_bytes = cached_free,
-                           },
-                           plan)) {
+    bool fast_free_ready = false;
+    const std::size_t pointer_end = hdr + 8U + (cell_count * 2U);
+    if (cached_free.has_value() && cell_count > 1U && content_offset >= pointer_end &&
+        content_offset <= usable_size && cell_size >= 4U && cell_offset >= content_offset &&
+        cell_offset <= usable_size - 4U && cell_size <= usable_size - cell_offset) [[likely]] {
+      const std::size_t new_free = *cached_free + cell_size + 2U;
+      if (depth == 0U || new_free * 3U <= usable_size * 2U) [[likely]] {
+        if (first_fb == 0U) {
+          const std::size_t end = cell_offset + cell_size;
+          const bool merges = (cell_offset == content_offset);
+          plan = LeafFreeSpacePlan{
+              .start = cell_offset,
+              .end = end,
+              .prev_link = hdr + 1U,
+              .next_link = 0U,
+              .new_fragments = recorded_frags,
+              .new_free_bytes = new_free,
+              .content_offset = content_offset,
+              .updated_content_offset = merges ? end : content_offset,
+              .updated_first_freeblock = merges ? 0U : cell_offset,
+              .cell_count = cell_count,
+              .coalesced_with_prev = false,
+              .merges_into_content = merges,
+              .empties_root = false,
+          };
+          fast_free_ready = true;
+        } else if (cell_offset + cell_size <= first_fb && first_fb >= content_offset &&
+                   first_fb <= usable_size - 4U) {
+          std::uint32_t fb_hdr = 0U;
+          std::memcpy(&fb_hdr, ro.data() + first_fb, sizeof(fb_hdr));
+          if constexpr (std::endian::native == std::endian::little) {
+            fb_hdr = std::byteswap(fb_hdr);
+          }
+          const std::size_t fb_next = fb_hdr >> 16U;
+          const std::size_t fb_size = fb_hdr & 0xFFFFU;
+          if (fb_size >= 4U && fb_size <= usable_size - first_fb &&
+              (fb_next == 0U ||
+               (fb_next >= first_fb + fb_size + 4U && fb_next <= usable_size - 4U))) [[likely]] {
+            std::size_t end = cell_offset + cell_size;
+            std::size_t frags = 0U;
+            std::size_t final_next = first_fb;
+            if (end + 3U >= first_fb) {
+              frags = first_fb - end;
+              end = first_fb + fb_size;
+              final_next = fb_next;
+            }
+            if (frags <= recorded_frags) [[likely]] {
+              const bool merges = (cell_offset == content_offset);
+              plan = LeafFreeSpacePlan{
+                  .start = cell_offset,
+                  .end = end,
+                  .prev_link = hdr + 1U,
+                  .next_link = final_next,
+                  .new_fragments = recorded_frags - frags,
+                  .new_free_bytes = new_free,
+                  .content_offset = content_offset,
+                  .updated_content_offset = merges ? end : content_offset,
+                  .updated_first_freeblock = merges ? final_next : cell_offset,
+                  .cell_count = cell_count,
+                  .coalesced_with_prev = false,
+                  .merges_into_content = merges,
+                  .empties_root = false,
+              };
+              fast_free_ready = true;
+            }
+          }
+        }
+      } else {
+        return StatusKind::Fallback;
+      }
+    }
+    if (!fast_free_ready && !PlanLeafFreeSpace(ro,
+                                               LeafFreeSpaceRequest{
+                                                   .header_offset = hdr,
+                                                   .usable_size = usable_size,
+                                                   .cell_offset = cell_offset,
+                                                   .cell_size = cell_size,
+                                                   .is_root = (depth == 0U),
+                                                   .removing_cell = true,
+                                                   .known_free_bytes = cached_free,
+                                               },
+                                               plan)) {
       return StatusKind::Fallback;
     }
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
@@ -1884,480 +2065,6 @@ Result<std::uint32_t> BtreeWriteSession::RunIncrementalVacuum(std::uint32_t max_
 
 Result<std::uint32_t> BtreeWriteSession::RunAutoVacuumOnCommit(BtreeDatabase& database) {
   return btree_internal::RunAutoVacuumOnCommitImpl(database);
-}
-
-using btree_internal::ValidateIndexWriterHandle;
-
-bool IndexBtreeWriter::requires_rollback() const noexcept {
-  return core_ != nullptr && core_->requires_rollback();
-}
-
-bool IndexBtreeWriter::TryFindPrefixRowIdFast(
-    std::span<const SqlValue> key, std::optional<std::int64_t>& rowid_out) const noexcept {
-  if (core_ == nullptr || key.empty() || key.size() >= comparison_info_.columns().size() ||
-      !core_->ValidateRootFast(
-          root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_})) {
-    return false;
-  }
-  return core_->TryFastFindIndexPrefixRowId(root_page_, key, comparison_info_, rowid_out);
-}
-
-Result<std::optional<std::int64_t>> IndexBtreeWriter::FindPrefixRowId(
-    std::span<const SqlValue> key) {
-  std::optional<std::int64_t> fast_rowid;
-  if (TryFindPrefixRowIdFast(key, fast_rowid)) {
-    return fast_rowid;
-  }
-  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
-      !valid.has_value()) {
-    return std::unexpected(std::move(valid.error()));
-  }
-  if (key.empty() || key.size() >= comparison_info_.columns().size()) {
-    return std::unexpected(Misuse("index prefix does not match comparison metadata"));
-  }
-  auto cursor = IndexBtreeCursor::Open(core_->database(), root_page_, comparison_info_);
-  if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
-  }
-  auto found = cursor->Seek(key, BtreeSeekMode::GreaterOrEqual);
-  if (!found.has_value()) {
-    return std::unexpected(std::move(found.error()));
-  }
-  if (!*found) {
-    return std::optional<std::int64_t>{};
-  }
-  auto comparison = cursor->CompareCurrent(key);
-  if (!comparison.has_value()) {
-    return std::unexpected(std::move(comparison.error()));
-  }
-  if (*comparison != std::weak_ordering::equivalent) {
-    return std::optional<std::int64_t>{};
-  }
-  auto payload = cursor->CopyPayload();
-  if (!payload.has_value()) {
-    return std::unexpected(std::move(payload.error()));
-  }
-  auto record = RecordView::Parse(payload->view(), core_->record_options());
-  if (!record.has_value()) {
-    return std::unexpected(std::move(record.error()));
-  }
-  if (record->field_count() != comparison_info_.columns().size()) {
-    return std::unexpected(Corruption("index record field count does not match metadata"));
-  }
-  auto field = record->field(record->field_count() - 1U);
-  if (!field.has_value()) {
-    return std::unexpected(std::move(field.error()));
-  }
-  const std::optional<std::int64_t> rowid = field->integer_value();
-  if (!rowid.has_value()) {
-    return std::unexpected(Corruption("index record rowid suffix is not an integer"));
-  }
-  return rowid;
-}
-
-IndexBtreeWriter::FastMutationStatus IndexBtreeWriter::TryInsertFast(
-    std::span<const SqlValue> values, std::optional<std::size_t> unique_key_count) noexcept {
-  if (core_ == nullptr || values.size() != comparison_info_.columns().size() ||
-      (unique_key_count.has_value() && *unique_key_count > values.size()) ||
-      !core_->ValidateRootFast(
-          root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_})) {
-    return FastMutationStatus::Fallback;
-  }
-  const bool allow_const = core_->record_options().schema_format >= DatabaseSchemaFormat::Four;
-  const ByteView rec_view =
-      TryEncodeIndexRecordStack(values, allow_const, core_->fast_index_record_buf());
-  if (rec_view.empty()) {
-    return FastMutationStatus::Fallback;
-  }
-  return core_->TryFastIndexLeafInsertBorrowOnly(root_page_, rec_view, values, comparison_info_,
-                                                 unique_key_count);
-}
-
-Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
-  if (core_ != nullptr && values.size() == comparison_info_.columns().size() &&
-      core_->ValidateRootFast(root_page_,
-                              {.incarnation = incarnation_, .statement_epoch = statement_epoch_})) {
-    const bool allow_const = core_->record_options().schema_format >= DatabaseSchemaFormat::Four;
-    const ByteView rec_view =
-        TryEncodeIndexRecordStack(values, allow_const, core_->fast_index_record_buf());
-    if (!rec_view.empty()) {
-      if (core_->TryFastIndexLeafInsertBorrowOnly(root_page_, rec_view, values, comparison_info_,
-                                                  std::nullopt) == FastMutationStatus::Done) {
-        return {};
-      }
-      auto scoped_owner = core_->BorrowMutationPageOwner();
-      btree_internal::MutationPageOwner& owner = scoped_owner.get();
-      auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
-      if (!cursor.has_value()) {
-        return std::unexpected(std::move(cursor.error()));
-      }
-      std::vector<std::byte> scratch;
-      return cursor->InsertIndex(rec_view, values, btree_internal::BtreeInsertMode::InsertOnly,
-                                 scratch, core_->workspace(), true);
-    }
-  }
-  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
-      !valid.has_value()) {
-    return valid;
-  }
-  if (values.size() != comparison_info_.columns().size()) {
-    return std::unexpected(Misuse("index values do not match comparison metadata"));
-  }
-  auto record = EncodeRecord(values, core_->record_options());
-  if (!record.has_value()) {
-    return std::unexpected(std::move(record.error()));
-  }
-  auto scoped_owner = core_->BorrowMutationPageOwner();
-  btree_internal::MutationPageOwner& owner = scoped_owner.get();
-  auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
-  if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
-  }
-  std::vector<std::byte> scratch;
-  return cursor->InsertIndex(record->view(), values, btree_internal::BtreeInsertMode::InsertOnly,
-                             scratch, core_->workspace(), true);
-}
-
-Status IndexBtreeWriter::InsertSlow(std::span<const SqlValue> values) {
-  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
-      !valid.has_value()) {
-    return valid;
-  }
-  if (values.size() != comparison_info_.columns().size()) {
-    return std::unexpected(Misuse("index values do not match comparison metadata"));
-  }
-  const bool allow_const = core_->record_options().schema_format >= DatabaseSchemaFormat::Four;
-  if (const ByteView rec_view =
-          TryEncodeIndexRecordStack(values, allow_const, core_->fast_index_record_buf());
-      !rec_view.empty()) {
-    auto scoped_owner = core_->BorrowMutationPageOwner();
-    btree_internal::MutationPageOwner& owner = scoped_owner.get();
-    auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
-    if (!cursor.has_value()) {
-      return std::unexpected(std::move(cursor.error()));
-    }
-    std::vector<std::byte> scratch;
-    return cursor->InsertIndex(rec_view, values, btree_internal::BtreeInsertMode::InsertOnly,
-                               scratch, core_->workspace(), true);
-  }
-  auto record = EncodeRecord(values, core_->record_options());
-  if (!record.has_value()) {
-    return std::unexpected(std::move(record.error()));
-  }
-  auto scoped_owner = core_->BorrowMutationPageOwner();
-  btree_internal::MutationPageOwner& owner = scoped_owner.get();
-  auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
-  if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
-  }
-  std::vector<std::byte> scratch;
-  return cursor->InsertIndex(record->view(), values, btree_internal::BtreeInsertMode::InsertOnly,
-                             scratch, core_->workspace(), true);
-}
-
-Status IndexBtreeWriter::InsertEncoded(ByteView record) {
-  auto inserted = InsertEncodedRecord(record, btree_internal::BtreeInsertMode::InsertOnly);
-  return inserted.has_value() ? Status{} : Status{std::unexpected(std::move(inserted.error()))};
-}
-
-Result<bool> IndexBtreeWriter::InsertOrReplaceEncoded(ByteView record) {
-  return InsertEncodedRecord(record, btree_internal::BtreeInsertMode::Replace);
-}
-
-Result<bool> IndexBtreeWriter::InsertIfAbsentEncoded(ByteView record) {
-  return InsertEncodedRecord(record, btree_internal::BtreeInsertMode::KeepExisting);
-}
-
-Result<bool> IndexBtreeWriter::InsertEncodedRecord(ByteView record,
-                                                   btree_internal::BtreeInsertMode mode) {
-  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
-      !valid.has_value()) {
-    return std::unexpected(std::move(valid.error()));
-  }
-  auto scoped_owner = core_->BorrowMutationPageOwner();
-  btree_internal::MutationPageOwner& owner = scoped_owner.get();
-  auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
-  if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
-  }
-  std::vector<std::byte> scratch;  // BYTE_VECTOR_RESIZABLE_SCRATCH
-  return cursor->InsertIndexRecord(record, mode, scratch, core_->workspace());
-}
-
-class IndexBtreeAppendCursor::Impl final : public btree_internal::RetainedMutationCursorState {
- public:
-  using RetainedMutationCursorState::RetainedMutationCursorState;
-
-  [[nodiscard]] static Result<std::unique_ptr<Impl>> Create(
-      std::shared_ptr<btree_internal::BtreeWriterCore> core, PageNumber root_page,
-      btree_internal::BtreeWriterCore::RootValidation validation,
-      IndexComparisonInfo comparison_info) {
-    auto impl = RetainedMutationCursorState::Create<Impl>(std::move(core), root_page, validation,
-                                                          std::move(comparison_info));
-    if (!impl.has_value()) {
-      return std::unexpected(std::move(impl.error()));
-    }
-    auto& cursor = (*impl)->cursor_;
-    if (!cursor.has_value()) {
-      return std::unexpected(Misuse("retained append cursor was not initialized"));
-    }
-    auto prepared = cursor->BeginIndexAppend();
-    if (!prepared.has_value()) {
-      return std::unexpected(std::move(prepared.error()));
-    }
-    return impl;
-  }
-};
-
-Result<IndexBtreeAppendCursor> IndexBtreeWriter::OpenAppendCursor() {
-  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
-      !valid.has_value()) {
-    return std::unexpected(std::move(valid.error()));
-  }
-  auto impl = IndexBtreeAppendCursor::Impl::Create(
-      core_, root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_},
-      comparison_info_);
-  if (!impl.has_value()) {
-    return std::unexpected(std::move(impl.error()));
-  }
-  return IndexBtreeAppendCursor{std::move(*impl)};
-}
-
-IndexBtreeAppendCursor::IndexBtreeAppendCursor(std::unique_ptr<Impl> impl) noexcept
-    : impl_(std::move(impl)) {}
-IndexBtreeAppendCursor::IndexBtreeAppendCursor(IndexBtreeAppendCursor&&) noexcept = default;
-IndexBtreeAppendCursor& IndexBtreeAppendCursor::operator=(IndexBtreeAppendCursor&&) noexcept =
-    default;
-IndexBtreeAppendCursor::~IndexBtreeAppendCursor() = default;
-
-Status IndexBtreeAppendCursor::AppendSorted(const RecordView& record) {
-  if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("index append cursor is moved from"));
-  }
-  auto valid = impl_->Validate();
-  if (!valid.has_value()) {
-    return valid;
-  }
-  if (impl_->core_->record_options().schema_format == RecordSchemaFormat::Four) {
-    if (record.field_count() != impl_->cursor_->IndexColumns().size()) {
-      return std::unexpected(Misuse("index append record does not match its physical metadata"));
-    }
-    auto fast = impl_->cursor_->TryFastAppendIndexLeaf(record.encoded());
-    if (!fast.has_value()) {
-      return std::unexpected(std::move(fast.error()));
-    }
-    if (*fast) {
-      return {};
-    }
-    return impl_->ApplyMutation([this, &record] {
-      return impl_->cursor_->AppendIndexRecord(record, impl_->core_->workspace());
-    });
-  }
-  auto checked = RecordView::Parse(record.encoded(), impl_->core_->record_options());
-  if (!checked.has_value()) {
-    return std::unexpected(std::move(checked.error()));
-  }
-  if (checked->field_count() != impl_->cursor_->IndexColumns().size()) {
-    return std::unexpected(Misuse("index append record does not match its physical metadata"));
-  }
-  auto fast = impl_->cursor_->TryFastAppendIndexLeaf(checked->encoded());
-  if (!fast.has_value()) {
-    return std::unexpected(std::move(fast.error()));
-  }
-  if (*fast) {
-    return {};
-  }
-  return impl_->ApplyMutation([this, &checked] {
-    return impl_->cursor_->AppendIndexRecord(*checked, impl_->core_->workspace());
-  });
-}
-
-Status IndexBtreeAppendCursor::AppendSortedEncoded(ByteView encoded,
-                                                   std::size_t expected_field_count) {
-  if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("index append cursor is moved from"));
-  }
-  auto valid = impl_->Validate();
-  if (!valid.has_value()) {
-    return valid;
-  }
-  if (impl_->core_->record_options().schema_format == RecordSchemaFormat::Four &&
-      expected_field_count == impl_->cursor_->IndexColumns().size()) {
-    auto fast = impl_->cursor_->TryFastAppendIndexLeaf(encoded);
-    if (!fast.has_value()) {
-      return std::unexpected(std::move(fast.error()));
-    }
-    if (*fast) {
-      return {};
-    }
-  }
-  auto parsed = RecordView::Parse(encoded, impl_->core_->record_options());
-  if (!parsed.has_value()) {
-    return std::unexpected(std::move(parsed.error()));
-  }
-  return AppendSorted(*parsed);
-}
-
-Result<bool> IndexBtreeWriter::ContainsEncoded(ByteView key) {
-  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
-      !valid.has_value()) {
-    return std::unexpected(std::move(valid.error()));
-  }
-  auto key_view = RecordView::Parse(key, core_->record_options());
-  if (!key_view.has_value()) {
-    return std::unexpected(std::move(key_view.error()));
-  }
-  if (key_view->field_count() < comparison_info_.columns().size()) {
-    return std::unexpected(
-        Misuse("encoded index key has fewer fields than its comparison metadata"));
-  }
-  auto scoped_owner = core_->BorrowMutationPageOwner();
-  btree_internal::MutationPageOwner& owner = scoped_owner.get();
-  auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
-  if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
-  }
-  std::vector<std::byte> scratch;
-  auto seek = cursor->SeekIndexRecord(*key_view, scratch);
-  if (!seek.has_value()) {
-    return std::unexpected(std::move(seek.error()));
-  }
-  return seek->exact;
-}
-
-Status IndexBtreeWriter::ReplaceEncoded(ByteView record) {
-  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
-      !valid.has_value()) {
-    return valid;
-  }
-  auto record_view = RecordView::Parse(record, core_->record_options());
-  if (!record_view.has_value()) {
-    return std::unexpected(std::move(record_view.error()));
-  }
-  if (record_view->field_count() < comparison_info_.columns().size()) {
-    return std::unexpected(Misuse("encoded index record has fewer fields than its comparison key"));
-  }
-  auto scoped_owner = core_->BorrowMutationPageOwner();
-  btree_internal::MutationPageOwner& owner = scoped_owner.get();
-  auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
-  if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
-  }
-  std::vector<std::byte> scratch;
-  auto seek = cursor->SeekIndexRecord(*record_view, scratch);
-  if (!seek.has_value()) {
-    return std::unexpected(std::move(seek.error()));
-  }
-  if (!seek->exact) {
-    return std::unexpected(NotFound("encoded index key does not exist"));
-  }
-  auto replaced = cursor->InsertIndexRecord(record, btree_internal::BtreeInsertMode::Replace,
-                                            scratch, core_->workspace());
-  return replaced.has_value() ? Status{} : Status{std::unexpected(std::move(replaced.error()))};
-}
-
-IndexBtreeWriter::FastMutationStatus IndexBtreeWriter::TryDeleteFast(
-    std::span<const SqlValue> values) noexcept {
-  if (core_ == nullptr || values.size() != comparison_info_.columns().size() ||
-      !core_->ValidateRootFast(
-          root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_})) {
-    return FastMutationStatus::Fallback;
-  }
-  return core_->TryFastIndexLeafDeleteBorrowOnly(root_page_, values, comparison_info_);
-}
-
-Result<bool> IndexBtreeWriter::Delete(std::span<const SqlValue> values) {
-  const FastMutationStatus fast = TryDeleteFast(values);
-  if (fast == FastMutationStatus::Done) {
-    return true;
-  }
-  if (fast == FastMutationStatus::NotFound) {
-    return false;
-  }
-  return DeleteSlow(values);
-}
-
-Result<bool> IndexBtreeWriter::DeleteSlow(std::span<const SqlValue> values) {
-  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
-      !valid.has_value()) {
-    return std::unexpected(std::move(valid.error()));
-  }
-  if (values.size() != comparison_info_.columns().size()) {
-    return std::unexpected(Misuse("index values do not match comparison metadata"));
-  }
-  auto scoped_owner = core_->BorrowMutationPageOwner();
-  btree_internal::MutationPageOwner& owner = scoped_owner.get();
-  auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
-  if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
-  }
-  std::vector<std::byte> scratch;
-  auto deleted = cursor->DeleteIndex(values, scratch, core_->workspace());
-  if (!deleted.has_value()) {
-    return deleted.error().code() == ErrorCode::NotFound
-               ? Result<bool>{false}
-               : Result<bool>{std::unexpected(std::move(deleted.error()))};
-  }
-  return true;
-}
-
-Result<bool> IndexBtreeWriter::DeleteEncoded(ByteView record) {
-  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
-      !valid.has_value()) {
-    return std::unexpected(std::move(valid.error()));
-  }
-  auto scoped_owner = core_->BorrowMutationPageOwner();
-  btree_internal::MutationPageOwner& owner = scoped_owner.get();
-  auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
-  if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
-  }
-  std::vector<std::byte> scratch;
-  auto deleted = cursor->DeleteIndexRecord(record, scratch, core_->workspace());
-  if (!deleted.has_value()) {
-    return deleted.error().code() == ErrorCode::NotFound
-               ? Result<bool>{false}
-               : Result<bool>{std::unexpected(std::move(deleted.error()))};
-  }
-  return true;
-}
-
-Result<bool> IndexBtreeWriter::DeleteLast() {
-  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
-      !valid.has_value()) {
-    return std::unexpected(std::move(valid.error()));
-  }
-  auto scoped_owner = core_->BorrowMutationPageOwner();
-  btree_internal::MutationPageOwner& owner = scoped_owner.get();
-  auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
-  if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
-  }
-  return cursor->DeleteLastIndex(core_->workspace());
-}
-
-Result<std::uint64_t> IndexBtreeWriter::Clear() {
-  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
-      !valid.has_value()) {
-    return std::unexpected(std::move(valid.error()));
-  }
-  auto geometry = core_->geometry();
-  if (!geometry.has_value()) {
-    return std::unexpected(std::move(geometry.error()));
-  }
-  return core_->ClearRoot(root_page_, *geometry);
-}
-
-Status IndexBtreeWriter::Drop() {
-  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
-      !valid.has_value()) {
-    return valid;
-  }
-  auto geometry = core_->geometry();
-  if (!geometry.has_value()) {
-    return std::unexpected(std::move(geometry.error()));
-  }
-  return core_->DropRoot(root_page_, *geometry);
 }
 
 }  // namespace modern_sqlite

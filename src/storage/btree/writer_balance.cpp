@@ -1314,7 +1314,20 @@ Status MutableBtreePage::EditImpl(const CellArray& cells, std::size_t old_first,
   const std::size_t new_end = new_first + count;
   const bool disjoint_verified =
       verified_cells && old_count > 0U && (new_end <= old_first || new_first >= old_end);
-  if (verified_cells && old_count > 0U && !disjoint_verified) {
+  const auto rebuild_no_snapshot = [this, &cells, mutable_cells, new_first, count, target_copy,
+                                    verified_cells, total_size, &fail]() -> Status {
+    auto rebuilt = RebuildFromSnapshot(
+        cells, new_first, count, target_copy, verified_cells,
+        verified_cells ? std::optional<std::size_t>{total_size} : std::nullopt, mutable_cells);
+    if (!rebuilt.has_value()) {
+      return fail(std::move(rebuilt.error()));
+    }
+    return {};
+  };
+  if (verified_cells && (old_count == 0U || disjoint_verified)) {
+    return rebuild_no_snapshot();
+  }
+  if (verified_cells && old_count > 0U) {
     const std::size_t prefix_freed = old_first < new_first ? (new_first - old_first) : 0U;
     const std::size_t suffix_freed = new_end < old_end ? (old_end - new_end) : 0U;
     // Rebuilding when freeing >24 scattered cells avoids fragmenting the page
@@ -1485,14 +1498,7 @@ Status MutableBtreePage::EditImpl(const CellArray& cells, std::size_t old_first,
   };
 
   std::size_t stored_cells = cell_count_;
-  if (disjoint_verified) {
-    owner_->NoteMutation();
-    Store16(dst, BigEndian16{.offset = header_offset_ + 1U, .value = 0U});
-    Store16(dst, BigEndian16{.offset = header_offset_ + 5U, .value = usable_size});
-    dst[header_offset_ + 7U] = std::byte{0};
-    stored_cells = 0U;
-  } else if (verified_cells && mutable_cells != nullptr &&
-             (old_first < new_first || new_end < old_end)) {
+  if (verified_cells && mutable_cells != nullptr && (old_first < new_first || new_end < old_end)) {
     const FreeSortedRanges ranges{
         .prefix_first = old_first,
         .prefix_count = old_first < new_first ? (new_first - old_first) : 0U,
@@ -1558,7 +1564,7 @@ Status MutableBtreePage::EditImpl(const CellArray& cells, std::size_t old_first,
     return rebuild();
   }
 
-  if (new_first < old_first && !disjoint_verified) {
+  if (new_first < old_first) {
     const std::size_t add = std::min(count, old_first - new_first);
     if (stored_cells > count || add > count - stored_cells) {
       return fail(Corruption("edited B-tree prefix insertion is inconsistent"));
@@ -1579,38 +1585,36 @@ Status MutableBtreePage::EditImpl(const CellArray& cells, std::size_t old_first,
     }
   }
 
-  if (!disjoint_verified) {
-    for (std::size_t index = 0U; index < staged_count_; ++index) {
-      const std::optional<StagedCell>& staged_cell = staged_cells_[index];
-      if (!staged_cell.has_value()) {
-        return fail(Corruption("staged B-tree cell state is inconsistent"));
-      }
-      const std::size_t global = old_first + staged_cell->index;
-      if (global < new_first || global >= new_end) {
-        continue;
-      }
-      const std::size_t destination_index = global - new_first;
-      if (destination_index > stored_cells || stored_cells >= count) {
-        return fail(Corruption("staged B-tree cell destination is inconsistent"));
-      }
-      if (stored_cells > destination_index) {
-        owner_->NoteMutation();
-        std::memmove(
-            dst.data() +
-                static_cast<std::ptrdiff_t>(cell_pointer_offset_ + (destination_index + 1U) * 2U),
-            dst.data() + static_cast<std::ptrdiff_t>(cell_pointer_offset_ + destination_index * 2U),
-            (stored_cells - destination_index) * 2U);
-      }
-      auto inserted =
-          insert_range(cell_pointer_offset_ + destination_index * 2U, global, 1U, content);
-      if (!inserted.has_value()) {
-        return fail(std::move(inserted.error()));
-      }
-      if (!*inserted) {
-        return rebuild();
-      }
-      ++stored_cells;
+  for (std::size_t index = 0U; index < staged_count_; ++index) {
+    const std::optional<StagedCell>& staged_cell = staged_cells_[index];
+    if (!staged_cell.has_value()) {
+      return fail(Corruption("staged B-tree cell state is inconsistent"));
     }
+    const std::size_t global = old_first + staged_cell->index;
+    if (global < new_first || global >= new_end) {
+      continue;
+    }
+    const std::size_t destination_index = global - new_first;
+    if (destination_index > stored_cells || stored_cells >= count) {
+      return fail(Corruption("staged B-tree cell destination is inconsistent"));
+    }
+    if (stored_cells > destination_index) {
+      owner_->NoteMutation();
+      std::memmove(
+          dst.data() +
+              static_cast<std::ptrdiff_t>(cell_pointer_offset_ + (destination_index + 1U) * 2U),
+          dst.data() + static_cast<std::ptrdiff_t>(cell_pointer_offset_ + destination_index * 2U),
+          (stored_cells - destination_index) * 2U);
+    }
+    auto inserted =
+        insert_range(cell_pointer_offset_ + destination_index * 2U, global, 1U, content);
+    if (!inserted.has_value()) {
+      return fail(std::move(inserted.error()));
+    }
+    if (!*inserted) {
+      return rebuild();
+    }
+    ++stored_cells;
   }
 
   if (stored_cells > count) {

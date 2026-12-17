@@ -5538,5 +5538,110 @@ TEST(BtreeWriterInternal, MutationPageOwnerReleaseAllPreservesRootMruAndResetsFo
   RequireStatus(pager->Rollback());
 }
 
+TEST(BtreeLifecycle, FreeBtreePageRejectsDuplicateAndCorruptTrunkLeafEntries) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<Pager> pager = OpenInitialized(vfs);
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginWrite());
+  const BtreePageGeometry geometry = TakeValue(
+      BtreePageGeometry::Create(pager->header()->page_size(), pager->header()->usable_size()));
+
+  PageNumber trunk_page{};
+  PageNumber leaf_page{};
+  PageNumber spare_page{};
+  {
+    MutationPageOwner owner{*pager};
+    trunk_page = TakeValue(AllocateBtreePage(owner, geometry)).page_number;
+    leaf_page = TakeValue(AllocateBtreePage(owner, geometry)).page_number;
+    spare_page = TakeValue(AllocateBtreePage(owner, geometry)).page_number;
+    RequireStatus(FreeBtreePage(owner, geometry, trunk_page));
+    RequireStatus(FreeBtreePage(owner, geometry, leaf_page));
+
+    const Status dup = FreeBtreePage(owner, geometry, leaf_page);
+    ASSERT_FALSE(dup.has_value());
+    EXPECT_EQ(ErrorCode::Corruption, dup.error().code());
+  }
+  RequireStatus(pager->Rollback());
+
+  RequireStatus(pager->BeginWrite());
+  {
+    MutationPageOwner owner{*pager};
+    trunk_page = TakeValue(AllocateBtreePage(owner, geometry)).page_number;
+    leaf_page = TakeValue(AllocateBtreePage(owner, geometry)).page_number;
+    spare_page = TakeValue(AllocateBtreePage(owner, geometry)).page_number;
+    RequireStatus(FreeBtreePage(owner, geometry, trunk_page));
+    RequireStatus(FreeBtreePage(owner, geometry, leaf_page));
+  }
+  {
+    MutationPageOwner owner{*pager};
+    const std::size_t trunk_slot = TakeValue(owner.AcquireWrite(trunk_page));
+    MutableByteView trunk_bytes = TakeValue(owner.MutableBytes(trunk_slot));
+    StoreBigEndian<std::uint32_t>(trunk_bytes.subspan<8U, 4U>(), 0xFFFFFFFFU);
+  }
+  {
+    MutationPageOwner owner{*pager};
+    const Status bad_leaf = FreeBtreePage(owner, geometry, spare_page);
+    ASSERT_FALSE(bad_leaf.has_value());
+    EXPECT_EQ(ErrorCode::Corruption, bad_leaf.error().code());
+  }
+  RequireStatus(pager->Rollback());
+}
+
+TEST(BtreeLifecycle, ClearBtreeFastLeafScanFreesOverflowAndRejectsCorruptCell) {
+  test::WritePagerFixedVfs vfs{false};
+  auto database = OpenInitialized<BtreeDatabase>(vfs);
+  Pager* const pager = database == nullptr ? nullptr : &database->pager();
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginWrite());
+  const BtreePageGeometry geometry = TakeValue(
+      BtreePageGeometry::Create(pager->header()->page_size(), pager->header()->usable_size()));
+  ByteBuffer scratch{geometry.page_size()};
+  BtreeWriteWorkspace workspace =
+      TakeValue(BtreeWriteWorkspace::Create(geometry.page_size(), scratch.mutable_view()));
+
+  PageNumber root_page{};
+  const std::array<std::int64_t, 6> rowids{1, 200, 30'000, 3'000'000, 500'000'000LL, 500'000'001LL};
+  {
+    MutationPageOwner owner{*pager};
+    root_page = TakeValue(CreateBtreeRoot(owner, geometry, true));
+    WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, root_page));
+    for (std::size_t i = 0U; i < rowids.size(); ++i) {
+      const std::size_t len = (i == 2U) ? 140U : (i == 4U ? 1'600U : 24U);
+      const ByteBuffer payload =
+          FilledBuffer(len, static_cast<std::byte>(static_cast<std::uint8_t>(0x30U + i)));
+      RequireStatus(
+          cursor.InsertTable(rowids[i], payload.view(), BtreeInsertMode::InsertOnly, workspace));
+    }
+  }
+  {
+    MutationPageOwner owner{*pager};
+    const std::uint64_t cleared = TakeValue(ClearBtree(owner, geometry, root_page));
+    EXPECT_EQ(rowids.size(), cleared);
+  }
+  const ByteBuffer p1 = SnapshotPage(*pager, PageNumber{1});
+  EXPECT_GT(LoadBigEndian<std::uint32_t>(p1.view().subspan<36U, 4U>()), 0U);
+  RequireStatus(pager->Rollback());
+
+  RequireStatus(pager->BeginWrite());
+  {
+    MutationPageOwner owner{*pager};
+    root_page = TakeValue(CreateBtreeRoot(owner, geometry, true));
+    WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, root_page));
+    const ByteBuffer payload = FilledBuffer(20U, std::byte{0x41});
+    RequireStatus(cursor.InsertTable(1, payload.view(), BtreeInsertMode::InsertOnly, workspace));
+  }
+  {
+    MutationPageOwner owner{*pager};
+    const std::size_t slot = TakeValue(owner.AcquireWrite(root_page));
+    MutableByteView bytes = TakeValue(owner.MutableBytes(slot));
+    const std::uint16_t off = LoadBigEndian<std::uint16_t>(bytes.subspan<8U, 2U>());
+    bytes[off] = static_cast<std::byte>(0x7FU);
+    const auto cleared = ClearBtree(owner, geometry, root_page);
+    ASSERT_FALSE(cleared.has_value());
+    EXPECT_EQ(ErrorCode::Corruption, cleared.error().code());
+  }
+  RequireStatus(pager->Rollback());
+}
+
 }  // namespace
 }  // namespace modern_sqlite::btree_internal

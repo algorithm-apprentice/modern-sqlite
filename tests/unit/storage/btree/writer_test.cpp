@@ -4185,5 +4185,83 @@ TEST(BtreeWriter, TextBinaryLeafBoundsHandlesEmbeddedNulsPrefixShiftsAndDescOrde
   }
 }
 
+TEST(BtreeWriter, FastIndexLeafHeadFreeblockReuseAndHeadDeletePreserveIntegrity) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<BtreeDatabase> db = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+  ASSERT_NE(nullptr, db);
+  Pager& pager = db->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*db));
+  RequireStatus(session.InitializeDatabase());
+
+  const IndexComparisonInfo info =
+      TakeValue(IndexComparisonInfo::CopyOf(std::array{IndexColumnOrder{}, IndexColumnOrder{}}));
+  IndexBtreeWriter idx = TakeValue(session.CreateIndexBtree(info));
+  FastWriteRootHandle handle{};
+  ASSERT_TRUE(session.TryOpenFastWriteRoot(idx.root_page(), false, handle));
+
+  std::vector<std::pair<std::string, std::int64_t>> live;
+  auto do_insert = [&](const std::string& k, std::int64_t id) {
+    const std::array vals{SqlValue::Text(k), SqlValue::Integer(id)};
+    if (session.TryInsertIndexFast(handle, vals, info) == IndexFastMutationStatus::Fallback) {
+      RequireStatus(idx.Insert(vals));
+    }
+    live.emplace_back(k, id);
+  };
+  auto do_delete = [&](std::size_t pos) {
+    const auto [k, id] = live[pos];
+    const std::array vals{SqlValue::Text(k), SqlValue::Integer(id)};
+    if (session.TryDeleteIndexFast(handle, vals, info) == IndexFastMutationStatus::Fallback) {
+      ASSERT_TRUE(TakeValue(idx.Delete(vals)));
+    }
+    live.erase(live.begin() + static_cast<std::ptrdiff_t>(pos));
+  };
+
+  // Seed a leaf with varying cell sizes (8..32 bytes).
+  for (int i = 0; i < 60; ++i) {
+    const std::size_t pad = static_cast<std::size_t>((i % 5) * 4);
+    do_insert("k_" + std::to_string(100 + i) + std::string(pad, 'x'), i);
+  }
+  // Delete cells in varied order to exercise:
+  // (a) first_fb == 0 non-merge & merge,
+  // (b) cell_offset < first_fb non-coalesce & adjacent coalesce,
+  // (c) cell_offset > first_fb fallback to PlanLeafFreeSpace.
+  do_delete(10U);
+  do_delete(40U);
+  do_delete(41U);
+  do_delete(2U);
+  do_delete(55U);
+
+  // Re-insert sizes that hit:
+  // (a) HeadUnlink exact fit,
+  // (b) HeadUnlink 1..3 byte fragment excess,
+  // (c) HeadShrink >= 4 byte tail carve,
+  // (d) Planned fallback when head freeblock is smaller than the inserted cell.
+  do_insert("k_exact_001", 200);
+  do_insert("k_frag_02", 201);
+  do_insert("k_sm", 202);
+  do_insert("k_large_payload_forcing_plan_" + std::string(24U, 'z'), 203);
+  do_insert("k_exact_002", 204);
+
+  // Commit and verify exact sorted order and clean page parse.
+  RequireStatus(pager.Commit());
+  std::ranges::sort(live);
+  {
+    IndexBtreeCursor cur = TakeValue(IndexBtreeCursor::Open(*db, idx.root_page(), info));
+    std::size_t seen = 0U;
+    for (bool ok = TakeValue(cur.First()); ok; ok = TakeValue(cur.Next()), ++seen) {
+      ASSERT_LT(seen, live.size());
+      const ByteBuffer payload = TakeValue(cur.CopyPayload());
+      const RecordView rec = TakeValue(RecordView::Parse(payload.view()));
+      ASSERT_TRUE(TakeValue(rec.field(0U)).text_value().has_value());
+      EXPECT_EQ(live[seen].first, TakeValue(rec.field(0U)).text_value()->bytes());
+      EXPECT_EQ(live[seen].second, TakeValue(rec.field(1U)).integer_value());
+    }
+    EXPECT_EQ(live.size(), seen);
+  }
+  RequireStatus(pager.EndRead());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

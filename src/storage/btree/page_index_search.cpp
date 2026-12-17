@@ -1381,7 +1381,8 @@ template <bool kLeaf, bool kDesc0, bool kShortTarget>
             wa0 = std::byteswap(wa0);
           }
           if constexpr (kShortTarget) {
-            const std::uint64_t masked_wa0 = wa0 & kTopByteMasks[text_len < 8U ? text_len : 8U];
+            const std::uint64_t masked_wa0 =
+                wa0 & kTopByteMasks.data()[text_len < 8U ? text_len : 8U];
             if (masked_wa0 != target_w0) [[likely]] {
               const bool go_right = kDesc0 ? (masked_wa0 > target_w0) : (masked_wa0 < target_w0);
               base = go_right ? (mid + 1U) : base;
@@ -1397,7 +1398,7 @@ template <bool kLeaf, bool kDesc0, bool kShortTarget>
             if (fast_two_col) [[likely]] {
               const auto st1 = std::to_integer<std::uint8_t>(rec[2]);
               if (st1 < 10U && ((valid_st_mask >> st1) & 1U) != 0U) [[likely]] {
-                const std::uint32_t sz1 = kIntSizes[st1];
+                const std::uint32_t sz1 = kIntSizes.data()[st1];
                 if (3U + text_len + sz1 == payload_size) [[likely]] {
                   const std::int64_t v1 =
                       sz1 == 0U ? static_cast<std::int64_t>(st1 - 8U)

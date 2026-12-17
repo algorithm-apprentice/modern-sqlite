@@ -334,9 +334,11 @@ inline void NarrowTextLeafWithSamples(const PageFrame::IndexPivotHint& hint, std
   if (packed_lo == 0U) {
     return;
   }
-  const auto packed_hi = std::bit_cast<std::uint64_t>(hint.pivots[10]);
-  const auto pw = [&hint](std::size_t k) noexcept -> std::uint64_t {
-    return std::bit_cast<std::uint64_t>(hint.pivots[2U + k]);
+  static_assert(std::tuple_size_v<decltype(hint.pivots)> == 15U);
+  const std::int64_t* const piv = hint.pivots.data();
+  const auto packed_hi = std::bit_cast<std::uint64_t>(piv[10]);
+  const auto pw = [piv](std::size_t k) noexcept -> std::uint64_t {
+    return std::bit_cast<std::uint64_t>(piv[2U + k]);
   };
   const auto is_less = [desc0, tw](std::uint64_t w) noexcept -> bool {
     return desc0 ? (w > tw) : (w < tw);
@@ -615,11 +617,13 @@ inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame*
     }
   }
   if (hint.state == 2U) [[likely]] {
+    static_assert(std::tuple_size_v<decltype(hint.pivots)> == 15U);
+    const std::int64_t* const piv = hint.pivots.data();
     std::uint32_t k_lo = 1U;
     std::uint32_t k_hi = 1U;
     for (int step = 0; step < 4; ++step) {
-      const std::int64_t p_lo = hint.pivots[k_lo - 1U];
-      const std::int64_t p_hi = hint.pivots[k_hi - 1U];
+      const std::int64_t p_lo = piv[k_lo - 1U];
+      const std::int64_t p_hi = piv[k_hi - 1U];
       k_lo = (k_lo << 1U) +
              static_cast<std::uint32_t>(pk.desc0 ? (p_lo > pk.target0) : (p_lo < pk.target0));
       k_hi = (k_hi << 1U) +
@@ -843,12 +847,14 @@ inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame*
         const bool pref_ok = hint.prefix_len == 0U ||
                              (pk.text_w0 >> ((8U - hint.prefix_len) * 8U)) == hint.prefix_word;
         if (pref_ok) {
+          static_assert(std::tuple_size_v<decltype(hint.pivots)> == 15U);
+          const std::int64_t* const piv = hint.pivots.data();
           const std::uint64_t tw = PreparedTextWordAt(pk, hint.prefix_len);
           std::uint32_t k_lo = 1U;
           std::uint32_t k_hi = 1U;
           for (int step = 0; step < 4; ++step) {
-            const auto p_lo = std::bit_cast<std::uint64_t>(hint.pivots[k_lo - 1U]);
-            const auto p_hi = std::bit_cast<std::uint64_t>(hint.pivots[k_hi - 1U]);
+            const auto p_lo = std::bit_cast<std::uint64_t>(piv[k_lo - 1U]);
+            const auto p_hi = std::bit_cast<std::uint64_t>(piv[k_hi - 1U]);
             k_lo = (k_lo << 1U) + static_cast<std::uint32_t>(pk.desc0 ? (p_lo > tw) : (p_lo < tw));
             k_hi =
                 (k_hi << 1U) + static_cast<std::uint32_t>(pk.desc0 ? (p_hi >= tw) : (p_hi <= tw));
@@ -1006,11 +1012,13 @@ inline bool BtreeWriterCore::TrySearchCachedIndexPageRaw(
       const std::uint64_t pkey =
           hint_key ^ (pk.desc0 ? 0x2000000000000001ULL : 0x2000000000000000ULL);
       if (hint.state == 2U && hint.key == pkey && hint.cell_count == n) [[likely]] {
+        static_assert(std::tuple_size_v<decltype(hint.pivots)> == 15U);
+        const std::int64_t* const piv = hint.pivots.data();
         std::uint32_t k_lo = 1U;
         std::uint32_t k_hi = 1U;
         for (int step = 0; step < 4; ++step) {
-          const std::int64_t p_lo = hint.pivots[k_lo - 1U];
-          const std::int64_t p_hi = hint.pivots[k_hi - 1U];
+          const std::int64_t p_lo = piv[k_lo - 1U];
+          const std::int64_t p_hi = piv[k_hi - 1U];
           k_lo = (k_lo << 1U) +
                  static_cast<std::uint32_t>(pk.desc0 ? (p_lo > pk.target0) : (p_lo < pk.target0));
           k_hi = (k_hi << 1U) +
@@ -1121,12 +1129,14 @@ inline bool BtreeWriterCore::TrySearchCachedIndexPageRaw(
           const bool pref_ok = hint.prefix_len == 0U ||
                                (pk.text_w0 >> ((8U - hint.prefix_len) * 8U)) == hint.prefix_word;
           if (pref_ok) {
+            static_assert(std::tuple_size_v<decltype(hint.pivots)> == 15U);
+            const std::int64_t* const piv = hint.pivots.data();
             const std::uint64_t tw = PreparedTextWordAt(pk, hint.prefix_len);
             std::uint32_t k_lo = 1U;
             std::uint32_t k_hi = 1U;
             for (int step = 0; step < 4; ++step) {
-              const auto p_lo = std::bit_cast<std::uint64_t>(hint.pivots[k_lo - 1U]);
-              const auto p_hi = std::bit_cast<std::uint64_t>(hint.pivots[k_hi - 1U]);
+              const auto p_lo = std::bit_cast<std::uint64_t>(piv[k_lo - 1U]);
+              const auto p_hi = std::bit_cast<std::uint64_t>(piv[k_hi - 1U]);
               k_lo =
                   (k_lo << 1U) + static_cast<std::uint32_t>(pk.desc0 ? (p_lo > tw) : (p_lo < tw));
               k_hi =
