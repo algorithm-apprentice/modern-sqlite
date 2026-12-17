@@ -468,9 +468,7 @@ Result<WalConcurrentGroupCommitResult> Wal::CommitConcurrentGrouped(
     const std::scoped_lock lock{queue->mu};
     batch.reserve(1U + queue->pending.size());
     batch.push_back(&self);
-    for (PendingEntry* const follower : queue->pending) {
-      batch.push_back(follower);
-    }
+    batch.insert(batch.end(), queue->pending.begin(), queue->pending.end());
     queue->pending.clear();
   }
 
