@@ -2500,10 +2500,12 @@ TEST(Binder, PublishesDistinctOccurrenceOwnersAcrossCompoundSourceScopes) {
       "UNION ALL VALUES(0,0) "
       "UNION ALL SELECT b.id,b._rowid_ FROM Items AS b",
       TestCatalog());
-  ASSERT_EQ(3U, select.query_cores().size());
-  const auto* left = std::get_if<BoundSelectCore>(&select.query_cores()[0]);
-  const auto* right = std::get_if<BoundSelectCore>(&select.query_cores()[2]);
+  const std::span<const BoundQueryCore> cores = select.query_cores();
+  ASSERT_EQ(3U, cores.size());
+  ASSERT_NE(nullptr, cores.data());
+  const auto* left = std::get_if<BoundSelectCore>(&cores[0]);
   ASSERT_NE(nullptr, left);
+  const auto* right = std::get_if<BoundSelectCore>(&cores[2]);
   ASSERT_NE(nullptr, right);
   ASSERT_EQ(1U, left->table_sources.size());
   ASSERT_EQ(1U, right->table_sources.size());
