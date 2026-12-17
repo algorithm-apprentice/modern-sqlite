@@ -342,11 +342,108 @@ template <bool kOrdered, std::size_t MaxPaths, std::size_t InlineSequenceSlots,
   return {};
 }
 
+template <bool kOrdered, typename OrderEvaluator, typename SortCost>
+[[nodiscard]] std::expected<void, OptimizerError> SolveSingleSourceWherePath(
+    WhereLoopPlan& plan, const BoundQueryView& bound, LogEst outer_loops,
+    std::span<const BoundOrderingTerm> requested_order, OrderEvaluator& evaluate_order,
+    SortCost& sort_cost) {
+  const std::size_t raw_loop_count = plan.loops.size();
+  if (raw_loop_count > std::numeric_limits<std::uint16_t>::max()) {
+    return std::unexpected(InvariantFailure("optimizer loop count exceeds solver index capacity"));
+  }
+  const LogEst init_rows = std::min(outer_loops, kMaximumOuterLoopEstimate);
+  const std::size_t order_terms = kOrdered ? requested_order.size() : 0U;
+  std::conditional_t<kOrdered, std::array<LogEst, kMaximumOrderedTerms>, const int> sorting_costs{};
+  if constexpr (kOrdered) {
+    std::fill_n(sorting_costs.begin(), order_terms, LogEst{0});
+  } else {
+    (void)requested_order;
+    (void)evaluate_order;
+    (void)sort_cost;
+    (void)sorting_costs;
+  }
+  bool has_best = false;
+  LogEst best_cost = 0;
+  LogEst best_rows = 0;
+  LogEst best_unsorted = 0;
+  WherePathOrder best_order{};
+  std::uint16_t best_choice = 0U;
+  for (std::size_t i = 0U; i < raw_loop_count; ++i) {
+    const ReadAccessCandidate& candidate = plan.loops[i];
+    if (candidate.prerequisites != 0U) {
+      continue;
+    }
+    if (candidate.published.kind == PhysicalAccessKind::AutomaticIndex && init_rows < 3) {
+      continue;
+    }
+    LogEst unsorted = candidate.published.cost.run_log_est + init_rows;
+    if (candidate.published.cost.setup_log_est != 0) {
+      unsorted = AddLogEst(candidate.published.cost.setup_log_est, unsorted);
+    }
+    unsorted = AddLogEst(unsorted, 0);
+    if (has_best && unsorted > best_cost) {
+      continue;
+    }
+    const auto [order, cost] = [&]() -> std::pair<WherePathOrder, LogEst> {
+      if constexpr (kOrdered) {
+        const WherePathOrder ord = evaluate_order(std::span<const std::uint16_t>{}, i);
+        if (ord.prefix.has_value() && *ord.prefix < order_terms) {
+          const std::size_t sorted_prefix = *ord.prefix;
+          if (sorting_costs[sorted_prefix] == 0) {
+            sorting_costs[sorted_prefix] = sort_cost(sorted_prefix);
+          }
+          return {ord, AddLogEst(unsorted, sorting_costs[sorted_prefix]) + 3};
+        }
+        const LogEst base_cost = unsorted;
+        unsorted -= 2;
+        return {ord, base_cost};
+      } else {
+        const LogEst base_cost = unsorted;
+        unsorted -= 2;
+        return {WherePathOrder{}, base_cost};
+      }
+    }();
+    const LogEst rows = init_rows + candidate.published.cost.output_log_est;
+    if (has_best) {
+      if (best_cost < cost || (best_cost == cost && best_rows < rows) ||
+          (best_cost == cost && best_rows == rows && best_unsorted < unsorted) ||
+          (best_cost == cost && best_rows == rows && best_unsorted == unsorted &&
+           LoopIsNoBetter(bound, candidate, plan.loops[best_choice]))) {
+        continue;
+      }
+    }
+    has_best = true;
+    best_cost = cost;
+    best_rows = rows;
+    best_unsorted = unsorted;
+    best_order = order;
+    best_choice = static_cast<std::uint16_t>(i);
+  }
+  if (!has_best) {
+    return std::unexpected(InvariantFailure("optimizer found no query solution"));
+  }
+  plan.level_count = 1U;
+  plan.output_log_est = best_rows;
+  plan.ordered_prefix = best_order.prefix.value_or(0);
+  plan.reverse_mask = best_order.reverse_mask;
+  plan.null_order_mask = best_order.null_order_mask;
+  plan.selected[0] = best_choice;
+  return {};
+}
+
 template <typename OrderEvaluator, typename SortCost>
 [[nodiscard]] std::expected<void, OptimizerError> SolveWherePath(
     WhereLoopPlan& plan, const BoundQueryView& bound, const BoundSelectCore& core,
     LogEst outer_loops, std::span<const BoundOrderingTerm> requested_order, std::size_t width,
     OrderEvaluator& evaluate_order, SortCost& sort_cost, bool* pruned_out = nullptr) {
+  if (core.table_sources.size() == 1U) {
+    if (requested_order.empty()) {
+      return SolveSingleSourceWherePath<false>(plan, bound, outer_loops, requested_order,
+                                               evaluate_order, sort_cost);
+    }
+    return SolveSingleSourceWherePath<true>(plan, bound, outer_loops, requested_order,
+                                            evaluate_order, sort_cost);
+  }
   if (requested_order.empty()) {
     if (width <= 6U) [[likely]] {
       return SolveWherePathImpl<false, 6U, 72U, 24U>(plan, bound, core, outer_loops,

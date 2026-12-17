@@ -2030,5 +2030,145 @@ TEST(BtreePageView, SearchesThreeColumnInt64AndTextCompositeIndexCells) {
   }
 }
 
+TEST(BtreePageView, BuildsTextLeafSamplePivotsAcrossDirectionsDuplicatesAndEmbeddedNul) {
+  const BtreePageGeometry geometry = Geometry(4096, 4096);
+  const auto make_text_int_cell = [](std::string_view text, std::int64_t rowid) {
+    std::vector<std::byte> hdr;
+    std::vector<std::byte> body;
+    const std::size_t st = 13U + (text.size() * 2U);
+    if (st < 0x80U) {
+      hdr.push_back(static_cast<std::byte>(st));
+    } else {
+      hdr.push_back(static_cast<std::byte>(0x80U | ((st >> 7U) & 0x7FU)));
+      hdr.push_back(static_cast<std::byte>(st & 0x7FU));
+    }
+    for (const char ch : text) {
+      body.push_back(static_cast<std::byte>(ch));
+    }
+    hdr.push_back(std::byte{2});
+    const auto u = static_cast<unsigned>(static_cast<std::uint16_t>(rowid));
+    body.push_back(static_cast<std::byte>((u >> 8U) & 0xFFU));
+    body.push_back(static_cast<std::byte>(u & 0xFFU));
+    const std::size_t hdr_size = 1U + hdr.size();
+    std::vector<std::byte> cell;
+    cell.push_back(static_cast<std::byte>(hdr_size + body.size()));
+    cell.push_back(static_cast<std::byte>(hdr_size));
+    cell.insert(cell.end(), hdr.begin(), hdr.end());
+    cell.insert(cell.end(), body.begin(), body.end());
+    while (cell.size() < 4U) {
+      cell.push_back(std::byte{0});
+    }
+    return cell;
+  };
+  const auto load_be8 = [](std::string_view sv, std::size_t off) -> std::uint64_t {
+    std::uint64_t w = 0U;
+    for (std::size_t i = 0U; i < 8U && off + i < sv.size(); ++i) {
+      w |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(sv[off + i])) << ((7U - i) * 8U);
+    }
+    return w;
+  };
+
+  for (const bool desc : {false, true}) {
+    std::vector<std::pair<std::string, std::int64_t>> keys;
+    keys.reserve(48U);
+    for (int i = 0; i < 16; ++i) {
+      const std::string tag = std::string(i < 10 ? "tag_0" : "tag_") + std::to_string(i);
+      keys.emplace_back(tag, static_cast<std::int64_t>(i * 10 + 1));
+      keys.emplace_back(tag, static_cast<std::int64_t>(i * 10 + 2));
+    }
+    // Include embedded-NUL ordering ('tag_05' < 'tag_05\0' < 'tag_05\0b') and >16B long strings.
+    keys.emplace_back(std::string("tag_05\0", 7U), 501);
+    keys.emplace_back(std::string("tag_05\0b", 8U), 502);
+    keys.emplace_back("tag_long_prefix_exceeding_16_bytes_a", 601);
+    keys.emplace_back("tag_long_prefix_exceeding_16_bytes_b", 602);
+    for (int i = 16; i < 24; ++i) {
+      keys.emplace_back("tag_" + std::to_string(i), static_cast<std::int64_t>(i * 10));
+    }
+    std::ranges::sort(keys, [&](const auto& lhs, const auto& rhs) {
+      if (lhs.first != rhs.first) {
+        return desc ? (lhs.first > rhs.first) : (lhs.first < rhs.first);
+      }
+      return lhs.second < rhs.second;
+    });
+
+    std::vector<std::vector<std::byte>> cells;
+    cells.reserve(keys.size());
+    for (const auto& [text, rid] : keys) {
+      cells.push_back(make_text_int_cell(text, rid));
+    }
+    const auto page_bytes =
+        MakeBtreePage(geometry, PageNumber{16}, BtreePageType::LeafIndex, cells);
+    const auto page = BtreePageView::Parse(page_bytes, PageNumber{16}, geometry);
+    ASSERT_TRUE(page.has_value());
+
+    IndexLeafTextBounds bounds{};
+    ASSERT_TRUE(page->TryBuildIndexTextLeafBounds(true, desc, bounds));
+    EXPECT_EQ(4U, bounds.prefix_len);
+    EXPECT_FALSE(bounds.same_text_int64);
+    ASSERT_TRUE(bounds.has_samples);
+    for (std::size_t k = 0U; k < 7U; ++k) {
+      EXPECT_GT(bounds.sample_indices[k], 0U);
+      EXPECT_LT(bounds.sample_indices[k], keys.size());
+      if (k > 0U) {
+        EXPECT_GT(bounds.sample_indices[k], bounds.sample_indices[k - 1U]);
+        if (!desc) {
+          EXPECT_GE(bounds.sample_words[k], bounds.sample_words[k - 1U]);
+        } else {
+          EXPECT_LE(bounds.sample_words[k], bounds.sample_words[k - 1U]);
+        }
+      }
+    }
+
+    // Verify sample-narrowed range search matches full-page search on hits, misses, ties, and NULs.
+    std::vector<std::pair<std::string, std::int64_t>> probes = keys;
+    probes.emplace_back("tag_00", 0);
+    probes.emplace_back("tag_05", 55);
+    probes.emplace_back(std::string("tag_05\0a", 8U), 500);
+    probes.emplace_back("tag_07a", 1);
+    probes.emplace_back("tag_15z", 1);
+    probes.emplace_back("tag_long_prefix_exceeding_16_bytes_ab", 1);
+    probes.emplace_back("tag_99", 999);
+    for (const auto& [probe_text, probe_rid] : probes) {
+      const std::uint64_t tw = load_be8(probe_text, bounds.prefix_len);
+      std::uint32_t lo = 0U;
+      std::uint32_t hi = static_cast<std::uint32_t>(keys.size());
+      for (std::size_t k = 0U; k < 7U; ++k) {
+        if (!desc ? (bounds.sample_words[k] < tw) : (bounds.sample_words[k] > tw)) {
+          lo = static_cast<std::uint32_t>(bounds.sample_indices[k]) + 1U;
+        } else if (!desc ? (bounds.sample_words[k] > tw) : (bounds.sample_words[k] < tw)) {
+          hi = static_cast<std::uint32_t>(bounds.sample_indices[k]);
+          break;
+        }
+      }
+      ASSERT_LE(lo, hi);
+      const IndexTextProbeOptions opts{
+          .target = probe_text,
+          .prefix_bias = 0,
+          .descending = desc,
+          .allow_const_ints = true,
+          .has_second_int64 = true,
+          .target1 = probe_rid,
+          .descending1 = false,
+          .has_precomputed_words = true,
+          .target_w0 = load_be8(probe_text, 0U),
+          .target_w1 = probe_text.size() > 8U ? load_be8(probe_text, 8U) : 0U,
+      };
+      BtreePageSearchResult full{};
+      BtreePageSearchResult narrowed{};
+      ASSERT_TRUE(page->TrySearchIndexTextBinary(opts, full));
+      ASSERT_TRUE(page->TrySearchIndexTextBinaryRange(opts, lo, hi, narrowed));
+      EXPECT_EQ(full.comparison == 0, narrowed.comparison == 0);
+      EXPECT_EQ(full.insertion_index, narrowed.insertion_index);
+      if (full.comparison == 0) {
+        EXPECT_EQ(full.cell_index, narrowed.cell_index);
+      } else if (narrowed.comparison < 0) {
+        EXPECT_EQ(narrowed.cell_index + 1U, narrowed.insertion_index);
+      } else {
+        EXPECT_EQ(narrowed.cell_index, narrowed.insertion_index);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

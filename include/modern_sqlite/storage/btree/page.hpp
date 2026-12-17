@@ -214,6 +214,9 @@ struct IndexTextProbeOptions {
   bool has_third_int64 = false;
   std::int64_t target2 = 0;
   bool descending2 = false;
+  bool has_precomputed_words = false;
+  std::uint64_t target_w0 = 0;
+  std::uint64_t target_w1 = 0;
 };
 
 struct IndexTextPivotBuildResult {
@@ -233,9 +236,12 @@ struct IndexLeafTextBounds {
   std::uint64_t w_last = 0;
   std::uint8_t prefix_len = 0;
   bool same_text_int64 = false;
+  bool has_samples = false;
   std::uint16_t same_text_len = 0;
   std::int64_t second_first = 0;
   std::int64_t second_last = 0;
+  std::array<std::uint64_t, 7> sample_words{};
+  std::array<std::uint16_t, 7> sample_indices{};
 };
 
 struct TableLeafRowidBounds {

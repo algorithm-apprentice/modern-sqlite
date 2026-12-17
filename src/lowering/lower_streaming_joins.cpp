@@ -944,14 +944,8 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
                 !source.right_matches.has_value() || !source.right_key_first.has_value())) {
     return std::unexpected(InternalFailure("RIGHT source has no replay state"));
   }
-  const bool has_on = std::ranges::any_of(core.source_nodes, [&](const PhysicalNode& node) {
-    const auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&node.payload);
-    return join != nullptr && std::ranges::any_of(join->predicates, [&](const auto& predicate) {
-             return predicate.source == source.source && !predicate.consumed_by_access;
-           });
-  });
-  const bool has_predicate = core.filter != nullptr &&
-                             std::ranges::contains(core.filter->predicate_sources, source.source);
+  const bool has_on = source.has_unconsumed_on;
+  const bool has_predicate = source.has_filter_predicate;
   const bool direct_working_row =
       depth == 0U && !left && !right && recursive_working_row_base_.has_value() &&
       source.declaration != nullptr &&
@@ -968,12 +962,10 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
   }
   std::optional<Label> ordered_rejected;
   if (ordered_top_n.has_value() && !has_inner && !right) {
-    const auto access = std::ranges::find(read_plan_->core_access_plans(), core.core_index,
-                                          &PhysicalCoreAccessPlan::core_index);
-    if (access == read_plan_->core_access_plans().end()) {
+    if (core.access_plan == nullptr) {
       return std::unexpected(InternalFailure("joined inner loop has no access publication"));
     }
-    if (access->ordered_inner_loop) {
+    if (core.access_plan->ordered_inner_loop) {
       auto label = CreateLabel();
       if (!label.has_value()) {
         return std::unexpected(std::move(label.error()));
@@ -1479,7 +1471,7 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
       return bound;
     }
   }
-  if (core.filter != nullptr) {
+  if (has_predicate && core.filter != nullptr) {
     for (std::size_t index = 0; index < core.filter->predicates.size(); ++index) {
       if (core.filter->predicate_sources[index] == source.source) {
         if (auto filtered = EmitPredicate(core.filter->predicates[index], advance.value_or(*done));
@@ -1489,15 +1481,17 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
       }
     }
   }
-  for (const PhysicalNode& node : core.source_nodes) {
-    const auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&node.payload);
-    if (join != nullptr) {
-      for (const PhysicalJoinPredicatePlacement& predicate : join->predicates) {
-        if (!predicate.outer_on && predicate.source == source.source &&
-            !predicate.consumed_by_access) {
-          if (auto on = EmitPredicate(predicate.predicate, advance.value_or(*done));
-              !on.has_value()) {
-            return on;
+  if (source.has_unconsumed_inner_on) {
+    for (const PhysicalNode& node : core.source_nodes) {
+      const auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&node.payload);
+      if (join != nullptr) {
+        for (const PhysicalJoinPredicatePlacement& predicate : join->predicates) {
+          if (!predicate.outer_on && predicate.source == source.source &&
+              !predicate.consumed_by_access) {
+            if (auto on = EmitPredicate(predicate.predicate, advance.value_or(*done));
+                !on.has_value()) {
+              return on;
+            }
           }
         }
       }

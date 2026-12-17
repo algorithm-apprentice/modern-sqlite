@@ -156,13 +156,25 @@ struct AutomaticSubqueryAffinities {
 template <typename Visitor>
 bool WhereLoopBuilder::VisitIndexes(TableId table, Visitor&& visitor) {
   const auto indexes = catalog_->table_indexes(table);
-  if (indexes.size() <= 1U) {
-    return indexes.empty() || visitor(indexes.front());
+  const std::size_t n = indexes.size();
+  if (n <= 1U) {
+    return n == 0U || visitor(indexes.front());
   }
-  for (const bool replacements : {false, true}) {
-    for (const IndexId id : std::views::reverse(indexes)) {
-      const auto& index = catalog_->index(id);
-      if ((index.conflict_action == ConflictAction::Replace) == replacements && !visitor(id)) {
+  bool saw_replace = false;
+  for (std::size_t i = n; i > 0U;) {
+    const IndexId id = indexes[--i];
+    if (catalog_->index(id).conflict_action == ConflictAction::Replace) [[unlikely]] {
+      saw_replace = true;
+      continue;
+    }
+    if (!visitor(id)) {
+      return false;
+    }
+  }
+  if (saw_replace) [[unlikely]] {
+    for (std::size_t i = n; i > 0U;) {
+      const IndexId id = indexes[--i];
+      if (catalog_->index(id).conflict_action == ConflictAction::Replace && !visitor(id)) {
         return false;
       }
     }
@@ -1568,11 +1580,13 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
     auto& candidate = std::get<IndexCandidatePlan>(loop.payload);
     SetCovering(candidate, source, precomputed_required);
     const bool is_wr_pk = table.without_rowid && index.origin == IndexOrigin::PrimaryKey;
-    const LogEst index_width =
-        ToLogEst(index.statistics.average_row_size.value_or(DerivedIndexRowSize(*catalog_, index)));
-    if (!index.statistics.unordered && (order_candidates_ || index.partial_predicate.has_value() ||
-                                        (!is_wr_pk && candidate.node.covering &&
-                                         index_width < ToLogEst(source.estimated_row_size)))) {
+    if (!index.statistics.unordered &&
+        (order_candidates_ || index.partial_predicate.has_value() ||
+         (!is_wr_pk && candidate.node.covering &&
+          ToLogEst(index.statistics.average_row_size.value_or(
+              index.derived_row_size != 0U ? index.derived_row_size
+                                           : DerivedIndexRowSize(*catalog_, index))) <
+              ToLogEst(source.estimated_row_size)))) {
       loop.published = PublishIndexCandidate(bound_, source, candidate);
       AdjustOutput(loop, ToLogEst(source.estimated_rows));
       if (!InsertWhereLoop(plan_, loop, budget_)) {

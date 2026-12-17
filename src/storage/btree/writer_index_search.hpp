@@ -231,6 +231,46 @@ namespace modern_sqlite::btree_internal {
   return true;
 }
 
+[[nodiscard]] inline std::uint64_t LoadBe8TextWord(std::string_view s, std::size_t off) noexcept {
+  if (off >= s.size()) {
+    return 0U;
+  }
+  const std::size_t rem = s.size() - off;
+  const char* const p = s.data() + off;
+  if (rem >= 8U) {
+    std::uint64_t w = 0U;
+    std::memcpy(&w, p, 8U);
+    if constexpr (std::endian::native == std::endian::little) {
+      w = std::byteswap(w);
+    }
+    return w;
+  }
+  std::uint64_t w = 0U;
+  std::size_t pos = 0U;
+  if (rem >= 4U) {
+    std::uint32_t v4 = 0U;
+    std::memcpy(&v4, p, 4U);
+    if constexpr (std::endian::native == std::endian::little) {
+      v4 = std::byteswap(v4);
+    }
+    w = static_cast<std::uint64_t>(v4) << 32U;
+    pos = 4U;
+  }
+  if (rem - pos >= 2U) {
+    std::uint16_t v2 = 0U;
+    std::memcpy(&v2, p + pos, 2U);
+    if constexpr (std::endian::native == std::endian::little) {
+      v2 = std::byteswap(v2);
+    }
+    w |= static_cast<std::uint64_t>(v2) << ((6U - pos) * 8U);
+    pos += 2U;
+  }
+  if (pos < rem) {
+    w |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[pos])) << ((7U - pos) * 8U);
+  }
+  return w;
+}
+
 struct PreparedIndexKey {
   enum class Kind : std::uint8_t { Generic, OneInt64, TwoInt64, TextBinary };
   Kind kind = Kind::Generic;
@@ -245,7 +285,151 @@ struct PreparedIndexKey {
   std::int64_t target1 = 0;
   std::int64_t target2 = 0;
   std::string_view text{};
+  std::uint64_t text_w0 = 0U;
+  std::uint64_t text_w1 = 0U;
 };
+
+[[nodiscard]] inline std::uint64_t PreparedTextWordAt(const PreparedIndexKey& pk,
+                                                      std::size_t off) noexcept {
+  if (off == 0U) {
+    return pk.text_w0;
+  }
+  if (off < 8U) [[likely]] {
+    const std::size_t sh = off * 8U;
+    if (pk.text.size() <= 8U) [[likely]] {
+      return pk.text_w0 << sh;
+    }
+    return (pk.text_w0 << sh) | (pk.text_w1 >> (64U - sh));
+  }
+  if (off == 8U) {
+    return pk.text_w1;
+  }
+  return LoadBe8TextWord(pk.text, off);
+}
+
+inline void StoreTextLeafSamples(PageFrame::IndexPivotHint& hint,
+                                 const IndexLeafTextBounds& bounds) noexcept {
+  for (std::size_t k = 0U; k < 7U; ++k) {
+    hint.pivots[2U + k] = std::bit_cast<std::int64_t>(bounds.sample_words[k]);
+  }
+  const std::uint64_t packed_lo = static_cast<std::uint64_t>(bounds.sample_indices[0]) |
+                                  (static_cast<std::uint64_t>(bounds.sample_indices[1]) << 16U) |
+                                  (static_cast<std::uint64_t>(bounds.sample_indices[2]) << 32U) |
+                                  (static_cast<std::uint64_t>(bounds.sample_indices[3]) << 48U);
+  const std::uint64_t packed_hi = static_cast<std::uint64_t>(bounds.sample_indices[4]) |
+                                  (static_cast<std::uint64_t>(bounds.sample_indices[5]) << 16U) |
+                                  (static_cast<std::uint64_t>(bounds.sample_indices[6]) << 32U);
+  hint.pivots[9] = std::bit_cast<std::int64_t>(packed_lo);
+  hint.pivots[10] = std::bit_cast<std::int64_t>(packed_hi);
+}
+
+struct TextLeafSearchRange {
+  std::uint32_t lo = 0U;
+  std::uint32_t hi = 0U;
+};
+
+inline void NarrowTextLeafWithSamples(const PageFrame::IndexPivotHint& hint, std::uint64_t tw,
+                                      bool desc0, TextLeafSearchRange& range) noexcept {
+  const auto packed_lo = std::bit_cast<std::uint64_t>(hint.pivots[9]);
+  if (packed_lo == 0U) {
+    return;
+  }
+  const auto packed_hi = std::bit_cast<std::uint64_t>(hint.pivots[10]);
+  const auto pw = [&hint](std::size_t k) noexcept -> std::uint64_t {
+    return std::bit_cast<std::uint64_t>(hint.pivots[2U + k]);
+  };
+  const auto is_less = [desc0, tw](std::uint64_t w) noexcept -> bool {
+    return desc0 ? (w > tw) : (w < tw);
+  };
+  const auto is_le = [desc0, tw](std::uint64_t w) noexcept -> bool {
+    return desc0 ? (w >= tw) : (w <= tw);
+  };
+  std::size_t lo_k = is_less(pw(3U)) ? 4U : 0U;
+  lo_k += is_less(pw(lo_k + 1U)) ? 2U : 0U;
+  lo_k += is_less(pw(lo_k)) ? 1U : 0U;
+  std::size_t hi_k = is_le(pw(3U)) ? 4U : 0U;
+  hi_k += is_le(pw(hi_k + 1U)) ? 2U : 0U;
+  hi_k += is_le(pw(hi_k)) ? 1U : 0U;
+  const auto idx_at = [packed_lo, packed_hi](std::size_t k) noexcept -> std::uint32_t {
+    const std::uint64_t word = k < 4U ? packed_lo : packed_hi;
+    return static_cast<std::uint32_t>((word >> ((k & 3U) * 16U)) & 0xFFFFU);
+  };
+  if (lo_k > 0U) {
+    range.lo = idx_at(lo_k - 1U) + 1U;
+  }
+  if (hi_k < 7U) {
+    range.hi = idx_at(hi_k);
+  }
+}
+
+inline void UpdateTextLeafSamplesOnInsert(PageFrame::IndexPivotHint& hint,
+                                          std::size_t ins_idx) noexcept {
+  if (hint.pivots[9] == 0) {
+    return;
+  }
+  if (hint.cell_count >= 65535U) [[unlikely]] {
+    hint.pivots[4] = 0;
+    hint.pivots[9] = 0;
+    return;
+  }
+  const auto packed_lo = std::bit_cast<std::uint64_t>(hint.pivots[9]);
+  const auto packed_hi = std::bit_cast<std::uint64_t>(hint.pivots[10]);
+  std::uint64_t upd_lo = 0U;
+  for (std::size_t k = 0U; k < 4U; ++k) {
+    auto idx = static_cast<std::uint32_t>((packed_lo >> (k * 16U)) & 0xFFFFU);
+    if (ins_idx <= idx) {
+      ++idx;
+    }
+    upd_lo |= static_cast<std::uint64_t>(idx) << (k * 16U);
+  }
+  std::uint64_t upd_hi = 0U;
+  for (std::size_t k = 0U; k < 3U; ++k) {
+    auto idx = static_cast<std::uint32_t>((packed_hi >> (k * 16U)) & 0xFFFFU);
+    if (ins_idx <= idx) {
+      ++idx;
+    }
+    upd_hi |= static_cast<std::uint64_t>(idx) << (k * 16U);
+  }
+  hint.pivots[9] = std::bit_cast<std::int64_t>(upd_lo);
+  hint.pivots[10] = std::bit_cast<std::int64_t>(upd_hi);
+}
+
+inline void UpdateTextLeafSamplesOnDelete(PageFrame::IndexPivotHint& hint,
+                                          std::size_t del_idx) noexcept {
+  if (hint.pivots[9] == 0) {
+    return;
+  }
+  const auto packed_lo = std::bit_cast<std::uint64_t>(hint.pivots[9]);
+  const auto packed_hi = std::bit_cast<std::uint64_t>(hint.pivots[10]);
+  std::uint64_t upd_lo = 0U;
+  for (std::size_t k = 0U; k < 4U; ++k) {
+    auto idx = static_cast<std::uint32_t>((packed_lo >> (k * 16U)) & 0xFFFFU);
+    if (del_idx == idx) {
+      hint.pivots[4] = 0;
+      hint.pivots[9] = 0;
+      return;
+    }
+    if (del_idx < idx) {
+      --idx;
+    }
+    upd_lo |= static_cast<std::uint64_t>(idx) << (k * 16U);
+  }
+  std::uint64_t upd_hi = 0U;
+  for (std::size_t k = 0U; k < 3U; ++k) {
+    auto idx = static_cast<std::uint32_t>((packed_hi >> (k * 16U)) & 0xFFFFU);
+    if (del_idx == idx) {
+      hint.pivots[4] = 0;
+      hint.pivots[9] = 0;
+      return;
+    }
+    if (del_idx < idx) {
+      --idx;
+    }
+    upd_hi |= static_cast<std::uint64_t>(idx) << (k * 16U);
+  }
+  hint.pivots[9] = std::bit_cast<std::int64_t>(upd_lo);
+  hint.pivots[10] = std::bit_cast<std::int64_t>(upd_hi);
+}
 
 [[nodiscard]] inline PreparedIndexKey PrepareIndexKey(std::span<const SqlValue> key,
                                                       const IndexComparisonInfo& info,
@@ -301,6 +485,7 @@ struct PreparedIndexKey {
          key[2].type() == SqlValueType::Integer);
     if (ok) [[likely]] {
       if (const auto text_val = key[0].text_value(); text_val.has_value()) {
+        const std::string_view sv = text_val->bytes();
         return PreparedIndexKey{
             .kind = PreparedIndexKey::Kind::TextBinary,
             .allow_const = allow_const,
@@ -312,7 +497,9 @@ struct PreparedIndexKey {
             .prefix_bias = prefix_bias,
             .target1 = n >= 2U ? key[1].integer_value().value_or(0) : 0,
             .target2 = n == 3U ? key[2].integer_value().value_or(0) : 0,
-            .text = text_val->bytes(),
+            .text = sv,
+            .text_w0 = LoadBe8TextWord(sv, 0U),
+            .text_w1 = sv.size() > 8U ? LoadBe8TextWord(sv, 8U) : 0U,
         };
       }
     }
@@ -369,6 +556,7 @@ struct PreparedIndexKey {
       key[0].type() == SqlValueType::Text && &columns[0].collation() == &BinaryCollation() &&
       has_default_null_placement(columns[0]) && valid_dir(columns[0])) {
     if (const auto text_val = key[0].text_value(); text_val.has_value()) {
+      const std::string_view sv = text_val->bytes();
       return PreparedIndexKey{
           .kind = PreparedIndexKey::Kind::TextBinary,
           .allow_const = allow_const,
@@ -380,7 +568,9 @@ struct PreparedIndexKey {
           .prefix_bias = prefix_bias,
           .target1 = key.size() >= 2U ? key[1].integer_value().value_or(0) : 0,
           .target2 = key.size() == 3U ? key[2].integer_value().value_or(0) : 0,
-          .text = text_val->bytes(),
+          .text = sv,
+          .text_w0 = LoadBe8TextWord(sv, 0U),
+          .text_w1 = sv.size() > 8U ? LoadBe8TextWord(sv, 8U) : 0U,
       };
     }
   }
@@ -399,46 +589,6 @@ struct PreparedIndexKey {
   return PreparedIndexKey{.kind = PreparedIndexKey::Kind::Generic,
                           .allow_const = allow_const,
                           .prefix_bias = prefix_bias};
-}
-
-[[nodiscard]] inline std::uint64_t LoadBe8TextWord(std::string_view s, std::size_t off) noexcept {
-  if (off >= s.size()) {
-    return 0U;
-  }
-  const std::size_t rem = s.size() - off;
-  const char* const p = s.data() + off;
-  if (rem >= 8U) {
-    std::uint64_t w = 0U;
-    std::memcpy(&w, p, 8U);
-    if constexpr (std::endian::native == std::endian::little) {
-      w = std::byteswap(w);
-    }
-    return w;
-  }
-  std::uint64_t w = 0U;
-  std::size_t pos = 0U;
-  if (rem >= 4U) {
-    std::uint32_t v4 = 0U;
-    std::memcpy(&v4, p, 4U);
-    if constexpr (std::endian::native == std::endian::little) {
-      v4 = std::byteswap(v4);
-    }
-    w = static_cast<std::uint64_t>(v4) << 32U;
-    pos = 4U;
-  }
-  if (rem - pos >= 2U) {
-    std::uint16_t v2 = 0U;
-    std::memcpy(&v2, p + pos, 2U);
-    if constexpr (std::endian::native == std::endian::little) {
-      v2 = std::byteswap(v2);
-    }
-    w |= static_cast<std::uint64_t>(v2) << ((6U - pos) * 8U);
-    pos += 2U;
-  }
-  if (pos < rem) {
-    w |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[pos])) << ((7U - pos) * 8U);
-  }
-  return w;
 }
 
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
@@ -593,6 +743,9 @@ inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame*
         .has_third_int64 = pk.has_third_int64,
         .target2 = pk.target2,
         .descending2 = pk.desc2,
+        .has_precomputed_words = true,
+        .target_w0 = pk.text_w0,
+        .target_w1 = pk.text_w1,
     };
     std::uint32_t lo = 0U;
     std::uint32_t hi = n;
@@ -614,8 +767,12 @@ inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame*
               hint.pivots[3] = bounds.second_last;
               hint.pivots[4] = static_cast<std::int64_t>(
                   0x10000ULL | static_cast<std::uint64_t>(bounds.same_text_len));
+              hint.pivots[9] = 0;
+            } else if (bounds.has_samples) {
+              StoreTextLeafSamples(hint, bounds);
             } else {
               hint.pivots[4] = 0;
+              hint.pivots[9] = 0;
             }
             hint.cell_count = static_cast<std::uint16_t>(n);
             hint.prefix_len = bounds.prefix_len;
@@ -629,7 +786,7 @@ inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame*
       }
       if (hint.state == 8U && sv.size() >= hint.prefix_len) [[likely]] {
         const std::uint64_t tp =
-            hint.prefix_len == 0U ? 0U : (LoadBe8TextWord(sv, 0U) >> ((8U - hint.prefix_len) * 8U));
+            hint.prefix_len == 0U ? 0U : (pk.text_w0 >> ((8U - hint.prefix_len) * 8U));
         if (tp != hint.prefix_word) {
           if (!pk.desc0 ? (tp < hint.prefix_word) : (tp > hint.prefix_word)) {
             result_out =
@@ -640,7 +797,7 @@ inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame*
           }
           return true;
         }
-        const std::uint64_t tw = LoadBe8TextWord(sv, hint.prefix_len);
+        const std::uint64_t tw = PreparedTextWordAt(pk, hint.prefix_len);
         const auto wf = std::bit_cast<std::uint64_t>(hint.pivots[0]);
         const auto wl = std::bit_cast<std::uint64_t>(hint.pivots[1]);
         if (!pk.desc0 ? (tw < wf) : (tw > wf)) {
@@ -652,6 +809,12 @@ inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame*
           result_out =
               BtreePageSearchResult{.cell_index = n - 1U, .insertion_index = n, .comparison = -1};
           return true;
+        }
+        if (wf != wl && hint.pivots[9] != 0) [[likely]] {
+          TextLeafSearchRange range{.lo = lo, .hi = hi};
+          NarrowTextLeafWithSamples(hint, tw, pk.desc0, range);
+          lo = range.lo;
+          hi = range.hi;
         }
       }
     }
@@ -677,11 +840,10 @@ inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame*
         }
       }
       if (hint.state == 4U && sv.size() >= hint.prefix_len) [[likely]] {
-        const bool pref_ok =
-            hint.prefix_len == 0U ||
-            (LoadBe8TextWord(sv, 0U) >> ((8U - hint.prefix_len) * 8U)) == hint.prefix_word;
+        const bool pref_ok = hint.prefix_len == 0U ||
+                             (pk.text_w0 >> ((8U - hint.prefix_len) * 8U)) == hint.prefix_word;
         if (pref_ok) {
-          const std::uint64_t tw = LoadBe8TextWord(sv, hint.prefix_len);
+          const std::uint64_t tw = PreparedTextWordAt(pk, hint.prefix_len);
           std::uint32_t k_lo = 1U;
           std::uint32_t k_hi = 1U;
           for (int step = 0; step < 4; ++step) {
@@ -877,8 +1039,13 @@ inline bool BtreeWriterCore::TrySearchCachedIndexPageRaw(
         .has_third_int64 = pk.has_third_int64,
         .target2 = pk.target2,
         .descending2 = pk.desc2,
+        .has_precomputed_words = true,
+        .target_w0 = pk.text_w0,
+        .target_w1 = pk.text_w1,
     };
     if (raw_page.is_leaf) {
+      std::uint32_t lo = 0U;
+      std::uint32_t hi = n;
       if (n >= 8U) [[likely]] {
         const PageFrame::IndexPivotHint& hint = frame.index_pivot_hint();
         const std::uint64_t pkey =
@@ -886,8 +1053,7 @@ inline bool BtreeWriterCore::TrySearchCachedIndexPageRaw(
         if (hint.state == 8U && hint.key == pkey && hint.cell_count == n) [[likely]] {
           if (sv.size() >= hint.prefix_len) [[likely]] {
             const std::uint64_t tp =
-                hint.prefix_len == 0U ? 0U
-                                      : (LoadBe8TextWord(sv, 0U) >> ((8U - hint.prefix_len) * 8U));
+                hint.prefix_len == 0U ? 0U : (pk.text_w0 >> ((8U - hint.prefix_len) * 8U));
             if (tp != hint.prefix_word) {
               if (!pk.desc0 ? (tp < hint.prefix_word) : (tp > hint.prefix_word)) {
                 result_out =
@@ -898,7 +1064,7 @@ inline bool BtreeWriterCore::TrySearchCachedIndexPageRaw(
               }
               return true;
             }
-            const std::uint64_t tw = LoadBe8TextWord(sv, hint.prefix_len);
+            const std::uint64_t tw = PreparedTextWordAt(pk, hint.prefix_len);
             const auto wf = std::bit_cast<std::uint64_t>(hint.pivots[0]);
             const auto wl = std::bit_cast<std::uint64_t>(hint.pivots[1]);
             if (!pk.desc0 ? (tw < wf) : (tw > wf)) {
@@ -911,7 +1077,13 @@ inline bool BtreeWriterCore::TrySearchCachedIndexPageRaw(
                   .cell_index = n - 1U, .insertion_index = n, .comparison = -1};
               return true;
             }
-            if (wf == wl && pk.has_second_int64 && !pk.has_third_int64 && hint.pivots[4] != 0) {
+            if (wf != wl && hint.pivots[9] != 0) [[likely]] {
+              TextLeafSearchRange range{.lo = lo, .hi = hi};
+              NarrowTextLeafWithSamples(hint, tw, pk.desc0, range);
+              lo = range.lo;
+              hi = range.hi;
+            } else if (wf == wl && pk.has_second_int64 && !pk.has_third_int64 &&
+                       hint.pivots[9] == 0 && hint.pivots[4] != 0) {
               const auto hlen =
                   static_cast<std::size_t>(static_cast<std::uint64_t>(hint.pivots[4]) & 0xFFFFU);
               if (sv.size() == hlen) [[likely]] {
@@ -936,7 +1108,7 @@ inline bool BtreeWriterCore::TrySearchCachedIndexPageRaw(
           return false;
         }
       }
-      return BtreePageView::TrySearchRawIndexTextBinaryRange(raw_page, opts, 0U, n, result_out);
+      return BtreePageView::TrySearchRawIndexTextBinaryRange(raw_page, opts, lo, hi, result_out);
     }
     std::uint32_t lo = 0U;
     std::uint32_t hi = n;
@@ -946,11 +1118,10 @@ inline bool BtreeWriterCore::TrySearchCachedIndexPageRaw(
           hint_key ^ (pk.desc0 ? 0x4000000000000001ULL : 0x4000000000000000ULL);
       if (hint.state == 4U && hint.key == pkey && hint.cell_count == n) [[likely]] {
         if (sv.size() >= hint.prefix_len) [[likely]] {
-          const bool pref_ok =
-              hint.prefix_len == 0U ||
-              (LoadBe8TextWord(sv, 0U) >> ((8U - hint.prefix_len) * 8U)) == hint.prefix_word;
+          const bool pref_ok = hint.prefix_len == 0U ||
+                               (pk.text_w0 >> ((8U - hint.prefix_len) * 8U)) == hint.prefix_word;
           if (pref_ok) {
-            const std::uint64_t tw = LoadBe8TextWord(sv, hint.prefix_len);
+            const std::uint64_t tw = PreparedTextWordAt(pk, hint.prefix_len);
             std::uint32_t k_lo = 1U;
             std::uint32_t k_hi = 1U;
             for (int step = 0; step < 4; ++step) {
@@ -1115,11 +1286,11 @@ inline bool BtreeWriterCore::TryMatchLastIndexLeaf(
     if (pk.text.size() < plen) {
       return false;
     }
-    if (plen != 0U && (LoadBe8TextWord(pk.text, 0U) >> ((8U - plen) * 8U)) !=
-                          entry->last_index_prefix_word) [[likely]] {
+    if (plen != 0U && (pk.text_w0 >> ((8U - plen) * 8U)) != entry->last_index_prefix_word)
+        [[likely]] {
       return false;
     }
-    const std::uint64_t tw = LoadBe8TextWord(pk.text, plen);
+    const std::uint64_t tw = PreparedTextWordAt(pk, plen);
     const auto wf = std::bit_cast<std::uint64_t>(entry->last_index_k_first);
     const auto wl = std::bit_cast<std::uint64_t>(entry->last_index_k_last);
     if (!pk.desc0 ? !(tw > wf && tw < wl) : !(tw < wf && tw > wl)) [[likely]] {

@@ -665,6 +665,34 @@ class CatalogBuilder final {
       if (input.database_index != kMainDatabaseIndex) {
         has_extra_db_objects_ = true;
       }
+      const auto affinity_units = [](TypeAffinity aff) noexcept -> std::uint64_t {
+        switch (aff) {
+          case TypeAffinity::Integer:
+          case TypeAffinity::Real:
+          case TypeAffinity::Numeric:
+            return 1U;
+          case TypeAffinity::None:
+          case TypeAffinity::Text:
+          case TypeAffinity::Blob:
+            return 5U;
+        }
+        return 5U;
+      };
+      std::uint64_t table_units = 0U;
+      for (const CatalogColumn& col : columns) {
+        const std::uint64_t add = affinity_units(col.affinity);
+        table_units = (add > std::numeric_limits<std::uint64_t>::max() - table_units)
+                          ? std::numeric_limits<std::uint64_t>::max()
+                          : table_units + add;
+      }
+      if (!input.rowid_alias.has_value() &&
+          table_units < std::numeric_limits<std::uint64_t>::max()) {
+        ++table_units;
+      }
+      const std::uint64_t table_derived_row_size =
+          table_units > std::numeric_limits<std::uint64_t>::max() / 4U
+              ? std::numeric_limits<std::uint64_t>::max()
+              : table_units * 4U;
       tables_.push_back(CatalogTable{
           .definition = input.definition,
           .name = std::move(input.name),
@@ -682,6 +710,7 @@ class CatalogBuilder final {
           .has_generated_columns = has_generated_columns,
           .has_virtual_columns = has_virtual_columns,
           .stored_column_count = next_storage_index,
+          .derived_row_size = table_derived_row_size,
           .statistics = input.statistics,
       });
       column_lookups_.push_back(std::move(column_lookup));
@@ -1534,6 +1563,26 @@ class CatalogBuilder final {
     }
     catalog_index.standard_builtin_shape = standard_shape;
     catalog_index.all_binary_collations = all_binary;
+    std::uint64_t idx_units = 0U;
+    for (const CatalogIndexTerm& term : catalog_index.terms) {
+      std::uint64_t add = 5U;
+      if (const auto* col = std::get_if<ColumnId>(&term.target);
+          col != nullptr && col->value < table.columns.size()) {
+        const TypeAffinity aff = table.columns[col->value].affinity;
+        add = (aff == TypeAffinity::Integer || aff == TypeAffinity::Real ||
+               aff == TypeAffinity::Numeric)
+                  ? 1U
+                  : 5U;
+      } else if (std::holds_alternative<RowIdIndexTerm>(term.target)) {
+        add = 1U;
+      }
+      idx_units = (add > std::numeric_limits<std::uint64_t>::max() - idx_units)
+                      ? std::numeric_limits<std::uint64_t>::max()
+                      : idx_units + add;
+    }
+    catalog_index.derived_row_size = idx_units > std::numeric_limits<std::uint64_t>::max() / 4U
+                                         ? std::numeric_limits<std::uint64_t>::max()
+                                         : idx_units * 4U;
     return Success();
   }
 

@@ -272,6 +272,7 @@ struct CatalogTable {
   bool has_generated_columns = false;
   bool has_virtual_columns = false;
   std::uint32_t stored_column_count = 0;
+  std::uint64_t derived_row_size = 0;
   TableStatistics statistics{};
 };
 
@@ -291,6 +292,7 @@ struct CatalogIndex {
   std::size_t key_term_count = 0;
   std::vector<CatalogIndexTerm> terms{};
   std::optional<SchemaExpression> partial_predicate{};
+  std::uint64_t derived_row_size = 0;
   IndexStatistics statistics{};
 };
 

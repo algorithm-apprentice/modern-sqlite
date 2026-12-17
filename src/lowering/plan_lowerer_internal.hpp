@@ -419,6 +419,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<RegisterId> right_key_first{};
     std::uint32_t right_key_count = 0;
     std::optional<RelationId> right_matches{};
+    bool has_unconsumed_on = false;
+    bool has_unconsumed_inner_on = false;
+    bool has_filter_predicate = false;
   };
 
   struct RightJoinContinuation {

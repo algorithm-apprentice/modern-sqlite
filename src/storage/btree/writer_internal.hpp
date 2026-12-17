@@ -150,28 +150,7 @@ inline constexpr std::uint64_t kLeafFreeBytesMask = 0x1FFFFULL;
 // Overlap-safe for len <= 16 (stages bytes in registers before storing); requires disjoint
 // buffers for len > 16.
 inline void CopySmallCellBytes(std::byte* dst, const std::byte* src, std::size_t len) noexcept {
-  if (len == 0U) {
-    return;
-  }
-  if (len <= 3U) {
-    const std::byte b0 = src[0];
-    const std::byte b1 = src[len >> 1U];
-    const std::byte b2 = src[len - 1U];
-    dst[0] = b0;
-    dst[len >> 1U] = b1;
-    dst[len - 1U] = b2;
-    return;
-  }
-  if (len <= 8U) {
-    std::uint32_t lo = 0U;
-    std::uint32_t hi = 0U;
-    std::memcpy(&lo, src, 4U);
-    std::memcpy(&hi, src + (len - 4U), 4U);
-    std::memcpy(dst, &lo, 4U);
-    std::memcpy(dst + (len - 4U), &hi, 4U);
-    return;
-  }
-  if (len <= 16U) {
+  if (len >= 8U && len <= 16U) [[likely]] {
     std::uint64_t lo = 0U;
     std::uint64_t hi = 0U;
     std::memcpy(&lo, src, 8U);
@@ -180,7 +159,27 @@ inline void CopySmallCellBytes(std::byte* dst, const std::byte* src, std::size_t
     std::memcpy(dst + (len - 8U), &hi, 8U);
     return;
   }
-  std::memcpy(dst, src, len);
+  if (len >= 4U && len < 8U) [[likely]] {
+    std::uint32_t lo = 0U;
+    std::uint32_t hi = 0U;
+    std::memcpy(&lo, src, 4U);
+    std::memcpy(&hi, src + (len - 4U), 4U);
+    std::memcpy(dst, &lo, 4U);
+    std::memcpy(dst + (len - 4U), &hi, 4U);
+    return;
+  }
+  if (len > 16U) {
+    std::memcpy(dst, src, len);
+    return;
+  }
+  if (len != 0U) {
+    const std::byte b0 = src[0];
+    const std::byte b1 = src[len >> 1U];
+    const std::byte b2 = src[len - 1U];
+    dst[0] = b0;
+    dst[len >> 1U] = b1;
+    dst[len - 1U] = b2;
+  }
 }
 
 [[nodiscard]] inline std::optional<std::size_t> TryGetCachedLeafFreeBytes(

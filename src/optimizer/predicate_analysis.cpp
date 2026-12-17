@@ -1465,6 +1465,8 @@ SourceInfo ResolveTableSource(const BoundQueryView& bound_select, const BoundTab
           })) {
     estimated_rows = kMinimumDefaultIndexRows;
   }
+  const std::uint64_t row_size = table.statistics.average_row_size.value_or(
+      table.derived_row_size != 0U ? table.derived_row_size : DerivedTableRowSize(table));
   return SourceInfo{
       .single_row = false,
       .id = source.id,
@@ -1472,7 +1474,8 @@ SourceInfo ResolveTableSource(const BoundQueryView& bound_select, const BoundTab
       .table = table_id,
       .root_page = table.root_page,
       .estimated_rows = estimated_rows,
-      .estimated_row_size = table.statistics.average_row_size.value_or(DerivedTableRowSize(table)),
+      .estimated_row_size = row_size,
+      .estimated_row_size_log_est = std::max<LogEst>(ToLogEst(row_size), 1),
       .rowid_eligible = !table.without_rowid,
   };
 }
@@ -1628,6 +1631,9 @@ ReadPredicateAnalysis AnalyzeReadPredicate(const BoundQueryView& bound_select,
 }
 
 std::uint64_t DerivedTableRowSize(const CatalogTable& table) noexcept {
+  if (table.derived_row_size != 0U) [[likely]] {
+    return table.derived_row_size;
+  }
   std::uint64_t units = 0;
   for (const CatalogColumn& column : table.columns) {
     units = SaturatingAdd(units, AffinityWidthUnits(column.affinity));
@@ -1640,6 +1646,9 @@ std::uint64_t DerivedTableRowSize(const CatalogTable& table) noexcept {
 
 std::uint64_t DerivedIndexRowSize(const CatalogSnapshot& catalog,
                                   const CatalogIndex& index) noexcept {
+  if (index.derived_row_size != 0U) [[likely]] {
+    return index.derived_row_size;
+  }
   const CatalogTable& table = catalog.table(index.table);
   std::uint64_t units = 0;
   for (const CatalogIndexTerm& term : index.terms) {
@@ -1934,8 +1943,8 @@ AccessPathCandidate PublishIndexCandidate(const BoundQueryView& bound_select,
   const CatalogSnapshot& catalog = *bound_select.catalog();
   const CatalogIndex& index = catalog.index(plan.node.index);
   const std::uint64_t index_rows = IndexCardinality(index, source.estimated_rows);
-  const std::uint64_t row_size =
-      index.statistics.average_row_size.value_or(DerivedIndexRowSize(catalog, index));
+  const std::uint64_t row_size = index.statistics.average_row_size.value_or(
+      index.derived_row_size != 0U ? index.derived_row_size : DerivedIndexRowSize(catalog, index));
   LogEst output = output_estimate.has_value()
                       ? *output_estimate
                       : EstimateIndexOutputLogEst(bound_select, index, plan.node, index_rows);
@@ -1948,16 +1957,18 @@ AccessPathCandidate PublishIndexCandidate(const BoundQueryView& bound_select,
       break;
     }
   }
-  if (has_in_source && !output_estimate.has_value()) {
-    output = std::min(ToLogEst(index_rows), output + in_keys_log);
-  }
   const bool constrained = !plan.node.equalities.empty() || plan.node.range.has_value();
-  const LogEst table_width = std::max<LogEst>(ToLogEst(source.estimated_row_size), 1);
+  const LogEst index_rows_log =
+      (constrained || (has_in_source && !output_estimate.has_value())) ? ToLogEst(index_rows) : 0;
+  if (has_in_source && !output_estimate.has_value()) {
+    output = std::min(index_rows_log, output + in_keys_log);
+  }
+  const LogEst table_width = source.estimated_row_size_log_est;
   LogEst setup = has_in_source ? (in_keys_log + kLogEstScale) : 0;
   LogEst run =
       output + kIndexScanCostBase + (kIndexWidthCostScale * ToLogEst(row_size)) / table_width;
   if (constrained) {
-    run = AddLogEst(LogEstLogarithm(ToLogEst(index_rows)) + in_keys_log, run);
+    run = AddLogEst(LogEstLogarithm(index_rows_log) + in_keys_log, run);
   }
   if (plan.node.like_blob_fallback) {
     run += 3;
@@ -2153,8 +2164,9 @@ bool LoopIsNoBetter(const BoundQueryView& bound, const ReadAccessCandidate& cand
   }
   const auto width = [&](const ReadAccessCandidate& loop) {
     const auto& index = bound.catalog()->index(*loop.published.index);
-    return ToLogEst(
-        index.statistics.average_row_size.value_or(DerivedIndexRowSize(*bound.catalog(), index)));
+    return ToLogEst(index.statistics.average_row_size.value_or(
+        index.derived_row_size != 0U ? index.derived_row_size
+                                     : DerivedIndexRowSize(*bound.catalog(), index)));
   };
   return width(candidate) >= width(baseline);
 }

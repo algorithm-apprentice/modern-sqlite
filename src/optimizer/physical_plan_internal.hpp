@@ -145,6 +145,7 @@ struct SourceInfo {
   RootPageId root_page{};
   std::uint64_t estimated_rows = 0;
   std::uint64_t estimated_row_size = 1;
+  LogEst estimated_row_size_log_est = 1;
   bool rowid_eligible = false;
 };
 

@@ -34,7 +34,9 @@ class PageFrame final {
     // 0 = empty, 1 = warmed, 2 = int64 interior, 3 = ineligible, 4 = text interior,
     // 5 = table leaf bounds (pivots[0..1], prefix_len=dense), 6 = table interior pivots[0..14],
     // 7 = int64 index leaf fence bounds (pivots[0..1]),
-    // 8 = text index leaf fence bounds (pivots[0..1], optional homog rowid bounds in pivots[2..4]).
+    // 8 = text index leaf fence bounds (pivots[0..1], optional homog rowid bounds in pivots[2..4]
+    //     when pivots[9]==0, or 7 sample words in pivots[2..8] with packed indices in
+    //     pivots[9..10]).
     std::uint8_t state = 0;
     std::uint8_t prefix_len = 0;
     std::uint64_t prefix_word = 0;

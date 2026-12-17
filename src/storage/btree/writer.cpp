@@ -908,8 +908,8 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
         keep_leaf_bounds =
             interior_insert || (prepared_key.text.size() >= leaf_hint.prefix_len &&
                                 (leaf_hint.prefix_len == 0U ||
-                                 (LoadBe8TextWord(prepared_key.text, 0U) >>
-                                  ((8U - leaf_hint.prefix_len) * 8U)) == leaf_hint.prefix_word));
+                                 (prepared_key.text_w0 >> ((8U - leaf_hint.prefix_len) * 8U)) ==
+                                     leaf_hint.prefix_word));
       }
     }
 #else
@@ -963,21 +963,23 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
         RecordLastIndexLeaf(root_page, cur_page, leaf_hint.pivots[0], leaf_hint.pivots[1],
                             prepared_key.desc0, known_entry);
       } else if (leaf_hint.state == 8U) {
-        const std::uint64_t inserted_w = LoadBe8TextWord(prepared_key.text, leaf_hint.prefix_len);
+        const std::uint64_t inserted_w = PreparedTextWordAt(prepared_key, leaf_hint.prefix_len);
         if (search.insertion_index == 0U) {
           leaf_hint.pivots[0] = std::bit_cast<std::int64_t>(inserted_w);
         } else if (search.insertion_index == cell_count) {
           leaf_hint.pivots[1] = std::bit_cast<std::int64_t>(inserted_w);
         }
-        if (leaf_hint.pivots[4] != 0) {
+        if (leaf_hint.pivots[9] != 0) [[likely]] {
+          UpdateTextLeafSamplesOnInsert(leaf_hint, search.insertion_index);
+        } else if (leaf_hint.pivots[4] != 0) {
           const auto hlen =
               static_cast<std::size_t>(static_cast<std::uint64_t>(leaf_hint.pivots[4]) & 0xFFFFU);
           const bool same_text = prepared_key.has_second_int64 && !prepared_key.has_third_int64 &&
                                  prepared_key.text.size() == hlen &&
                                  inserted_w == std::bit_cast<std::uint64_t>(leaf_hint.pivots[0]) &&
                                  (leaf_hint.prefix_len == 0U ||
-                                  (LoadBe8TextWord(prepared_key.text, 0U) >>
-                                   ((8U - leaf_hint.prefix_len) * 8U)) == leaf_hint.prefix_word);
+                                  (prepared_key.text_w0 >> ((8U - leaf_hint.prefix_len) * 8U)) ==
+                                      leaf_hint.prefix_word);
           if (!same_text) {
             leaf_hint.pivots[4] = 0;
           } else if (search.insertion_index == 0U) {
@@ -1289,6 +1291,7 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
           RecordLastIndexLeaf(root_page, cur_page, leaf_hint.pivots[0], leaf_hint.pivots[1],
                               prepared_key.desc0, known_entry);
         } else if (leaf_hint.state == 8U) {
+          UpdateTextLeafSamplesOnDelete(leaf_hint, search.cell_index);
           RecordLastIndexLeafText(root_page, cur_page, leaf_hint.prefix_len, leaf_hint.prefix_word,
                                   std::bit_cast<std::uint64_t>(leaf_hint.pivots[0]),
                                   std::bit_cast<std::uint64_t>(leaf_hint.pivots[1]),
