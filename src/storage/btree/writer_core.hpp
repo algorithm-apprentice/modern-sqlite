@@ -148,10 +148,13 @@ struct LeafFreeSpacePlan {
       if (cur < content_offset || cur > max_fb) [[unlikely]] {
         return false;
       }
+      std::size_t prev_size = 0U;
       while (cur < cell_offset) {
         prev_link = cur;
         has_prev = true;
-        const std::size_t fb_next = load16(cur);
+        const std::uint32_t fb_hdr = load32(cur);
+        const std::size_t fb_next = fb_hdr >> 16U;
+        prev_size = fb_hdr & 0xFFFFU;
         if (fb_next == 0U) {
           cur = 0U;
           break;
@@ -162,7 +165,6 @@ struct LeafFreeSpacePlan {
         cur = fb_next;
       }
       if (has_prev) {
-        const std::size_t prev_size = load16(prev_link + 2U);
         if (prev_size < 4U || prev_size > usable - prev_link) [[unlikely]] {
           return false;
         }
@@ -329,6 +331,11 @@ struct LeafAllocPlan {
     std::memcpy(&raw, base + off, sizeof(raw));
     return std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
   };
+  const auto load32 = [base](std::size_t off) noexcept -> std::uint32_t {
+    std::uint32_t raw = 0U;
+    std::memcpy(&raw, base + off, sizeof(raw));
+    return std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
+  };
   const std::size_t first_fb = load16(hdr + 1U);
   std::size_t content_offset = load16(hdr + 5U);
   if (content_offset == 0U && usable == 65536U) {
@@ -353,8 +360,9 @@ struct LeafAllocPlan {
           block < pointer_end + ptr_delta) {
         return false;
       }
-      const std::size_t next = load16(block);
-      const std::size_t block_size = load16(block + 2U);
+      const std::uint32_t fb_hdr = load32(block);
+      const std::size_t next = fb_hdr >> 16U;
+      const std::size_t block_size = fb_hdr & 0xFFFFU;
       if (block_size < 4U || block_size > usable - block) {
         return false;
       }

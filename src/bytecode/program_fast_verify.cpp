@@ -1635,6 +1635,9 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
       .has_relation_borrowers = has_relation_borrowers,
       .relation_borrower_cursor = relation_borrower_cursor,
   };
+  if (n <= 32U) [[likely]] {
+    return RunSinglePassVerifyAndDataflowFast<32U>(input, limits, cfg);
+  }
   if (n <= 64U) [[likely]] {
     return RunSinglePassVerifyAndDataflowFast<64U>(input, limits, cfg);
   }

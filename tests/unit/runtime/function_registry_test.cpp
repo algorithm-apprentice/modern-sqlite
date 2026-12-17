@@ -1558,5 +1558,131 @@ TEST(FunctionRegistryTest, LookupIndexAndFindScalarAggregatePreservePrecedenceAn
   EXPECT_TRUE(found);
 }
 
+TEST(FunctionRegistryTest, AggregateFastStepCountStarAndFinalizeMatchCanonicalSemantics) {
+  const FunctionRegistry& core = CoreFunctionRegistry();
+  const auto count_star_res = core.ResolveAggregate("count", 0U);
+  const auto count_one_res = core.ResolveAggregate("count", 1U);
+  const auto sum_res = core.ResolveAggregate("sum", 1U);
+  const auto total_res = core.ResolveAggregate("total", 1U);
+  const auto avg_res = core.ResolveAggregate("avg", 1U);
+  const auto min_res = core.ResolveAggregate("min", 1U);
+  const auto max_res = core.ResolveAggregate("max", 1U);
+  const auto gc_res = core.ResolveAggregate("group_concat", 1U);
+  ASSERT_TRUE(count_star_res.has_value() && count_one_res.has_value() && sum_res.has_value() &&
+              total_res.has_value() && avg_res.has_value() && min_res.has_value() &&
+              max_res.has_value() && gc_res.has_value());
+
+  const AggregateFunction& count_star = **count_star_res;
+  const AggregateFunction& count_one = **count_one_res;
+  const AggregateFunction& sum_fn = **sum_res;
+  const AggregateFunction& total_fn = **total_res;
+  const AggregateFunction& avg_fn = **avg_res;
+  const AggregateFunction& min_fn = **min_res;
+  const AggregateFunction& max_fn = **max_res;
+  const AggregateFunction& gc_fn = **gc_res;
+
+  // Empty-group defaults via TryFinalizeFast match canonical Finalize.
+  {
+    SqlValue out = SqlValue::Integer(999);
+    AggregateState st = count_star.CreateState();
+    ASSERT_TRUE(count_star.TryFinalizeFast(st, out));
+    EXPECT_EQ(SqlValueType::Integer, out.type());
+    EXPECT_EQ(0, *out.integer_value());
+    EXPECT_TRUE(st.finalized());
+    EXPECT_FALSE(st.initialized());
+    EXPECT_FALSE(count_star.TryFinalizeFast(st, out));
+    EXPECT_FALSE(count_star.TryStepCountStarFast(st));
+  }
+  {
+    SqlValue out = SqlValue::Integer(999);
+    AggregateState st = total_fn.CreateState();
+    ASSERT_TRUE(total_fn.TryFinalizeFast(st, out));
+    EXPECT_EQ(SqlValueType::Real, out.type());
+    EXPECT_EQ(0.0, *out.real_value());
+    EXPECT_TRUE(st.finalized());
+  }
+  for (const AggregateFunction* fn : {&sum_fn, &avg_fn, &min_fn, &max_fn}) {
+    SqlValue out = SqlValue::Integer(1);
+    AggregateState st = fn->CreateState();
+    ASSERT_TRUE(fn->TryFinalizeFast(st, out));
+    EXPECT_EQ(SqlValueType::Null, out.type());
+    EXPECT_TRUE(st.finalized());
+  }
+
+  // COUNT(*) inline stepping + guards against wrong arity/function.
+  {
+    AggregateState st = count_star.CreateState();
+    EXPECT_FALSE(count_one.TryStepCountStarFast(st));
+    EXPECT_FALSE(sum_fn.TryStepCountStarFast(st));
+    ASSERT_TRUE(count_star.TryStepCountStarFast(st));
+    ASSERT_TRUE(count_star.TryStepCountStarFast(st));
+    ASSERT_TRUE(count_star.TryStepCountStarFast(st));
+    EXPECT_TRUE(st.initialized());
+    SqlValue out;
+    ASSERT_TRUE(count_star.TryFinalizeFast(st, out));
+    EXPECT_EQ(3, *out.integer_value());
+    EXPECT_FALSE(st.initialized());
+    EXPECT_TRUE(st.finalized());
+  }
+  {
+    AggregateState st = count_one.CreateState();
+    EXPECT_FALSE(count_one.TryStepCountStarFast(st));
+  }
+
+  // Active integer + approximate real sums/totals/averages/min/max.
+  {
+    AggregateState sum_st = sum_fn.CreateState();
+    AggregateState tot_st = total_fn.CreateState();
+    AggregateState avg_st = avg_fn.CreateState();
+    AggregateState min_st = min_fn.CreateState();
+    AggregateState max_st = max_fn.CreateState();
+    AggregateStepEffect eff = AggregateStepEffect::NoRepresentativePreference;
+    const std::array vals{SqlValue::Integer(10), SqlValue::Integer(-4), SqlValue::Integer(6)};
+    for (const SqlValue& v : vals) {
+      const std::span<const SqlValue> args{&v, 1U};
+      ASSERT_TRUE(sum_fn.TryStepFast(sum_st, args, eff));
+      ASSERT_TRUE(total_fn.TryStepFast(tot_st, args, eff));
+      ASSERT_TRUE(avg_fn.TryStepFast(avg_st, args, eff));
+      ASSERT_TRUE(min_fn.TryStepFast(min_st, args, eff));
+      ASSERT_TRUE(max_fn.TryStepFast(max_st, args, eff));
+    }
+    SqlValue out;
+    ASSERT_TRUE(sum_fn.TryFinalizeFast(sum_st, out));
+    EXPECT_EQ(12, *out.integer_value());
+    ASSERT_TRUE(total_fn.TryFinalizeFast(tot_st, out));
+    EXPECT_DOUBLE_EQ(12.0, *out.real_value());
+    ASSERT_TRUE(avg_fn.TryFinalizeFast(avg_st, out));
+    EXPECT_DOUBLE_EQ(4.0, *out.real_value());
+    ASSERT_TRUE(min_fn.TryFinalizeFast(min_st, out));
+    EXPECT_EQ(-4, *out.integer_value());
+    ASSERT_TRUE(max_fn.TryFinalizeFast(max_st, out));
+    EXPECT_EQ(10, *out.integer_value());
+  }
+  {
+    AggregateState sum_st = sum_fn.CreateState();
+    AggregateState avg_st = avg_fn.CreateState();
+    AggregateStepEffect eff = AggregateStepEffect::NoRepresentativePreference;
+    const std::array vals{SqlValue::Integer(2), SqlValue::Real(0.5)};
+    for (const SqlValue& v : vals) {
+      const std::span<const SqlValue> args{&v, 1U};
+      ASSERT_TRUE(sum_fn.TryStepFast(sum_st, args, eff));
+      ASSERT_TRUE(avg_fn.TryStepFast(avg_st, args, eff));
+    }
+    SqlValue out;
+    ASSERT_TRUE(sum_fn.TryFinalizeFast(sum_st, out));
+    EXPECT_DOUBLE_EQ(2.5, *out.real_value());
+    ASSERT_TRUE(avg_fn.TryFinalizeFast(avg_st, out));
+    EXPECT_DOUBLE_EQ(1.25, *out.real_value());
+  }
+
+  // Non-numeric builtin (group_concat) declines TryFinalizeFast cleanly.
+  {
+    AggregateState gc_st = gc_fn.CreateState();
+    SqlValue out;
+    EXPECT_FALSE(gc_fn.TryFinalizeFast(gc_st, out));
+    EXPECT_FALSE(gc_st.finalized());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

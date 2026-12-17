@@ -683,10 +683,6 @@ LoweringResult<RegisterId> PlanLowerer::ExpressionRegister(BoundExpressionId id,
   return EnsureExpressionRegister(destination, *count);
 }
 
-LoweringResult<RegisterId> PlanLowerer::Home(BoundExpressionId id) {
-  return ExpressionRegister(id, ExpressionRegisterUse::Home);
-}
-
 LoweringResult<RegisterId> PlanLowerer::ArgumentBlock(BoundExpressionId id) {
   return ExpressionRegister(id, ExpressionRegisterUse::Arguments);
 }

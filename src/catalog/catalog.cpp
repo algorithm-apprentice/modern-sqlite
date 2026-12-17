@@ -1491,6 +1491,41 @@ class CatalogBuilder final {
       unique_not_null = true;
     }
     catalog_index.unique_not_null = unique_not_null;
+    bool standard_shape =
+        catalog_index.key_term_count != 0U &&
+        catalog_index.key_term_count <= std::numeric_limits<std::uint32_t>::max() &&
+        catalog_index.terms.size() <= std::numeric_limits<std::uint32_t>::max() &&
+        (table.without_rowid
+             ? (catalog_index.key_term_count <= catalog_index.terms.size())
+             : (catalog_index.key_term_count < catalog_index.terms.size() &&
+                catalog_index.terms.size() == catalog_index.key_term_count + 1U &&
+                std::holds_alternative<RowIdIndexTerm>(catalog_index.terms.back().target)));
+    for (std::size_t ti = 0U; standard_shape && ti < catalog_index.terms.size(); ++ti) {
+      const CatalogIndexTerm& term = catalog_index.terms[ti];
+      const bool core_coll = CatalogNamesEqual(term.collation_name, "BINARY") ||
+                             CatalogNamesEqual(term.collation_name, "NOCASE") ||
+                             CatalogNamesEqual(term.collation_name, "RTRIM");
+      if (!core_coll) {
+        standard_shape = false;
+        break;
+      }
+      if (ti < catalog_index.key_term_count) {
+        if (const auto* col = std::get_if<ColumnId>(&term.target); col != nullptr) {
+          if (col->value >= table.columns.size() || table.columns[col->value].is_virtual()) {
+            standard_shape = false;
+          }
+        } else if (!std::holds_alternative<SchemaExpression>(term.target)) {
+          standard_shape = false;
+        }
+      } else if (table.without_rowid) {
+        const auto* col = std::get_if<ColumnId>(&term.target);
+        if (col == nullptr || col->value >= table.columns.size() ||
+            table.columns[col->value].is_virtual()) {
+          standard_shape = false;
+        }
+      }
+    }
+    catalog_index.standard_builtin_shape = standard_shape;
     return Success();
   }
 

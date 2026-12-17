@@ -740,5 +740,25 @@ TEST(CatalogValidation, FindColumnMatchesCaseInsensitivelyForSmallAndWideTables)
   }
 }
 
+TEST(CatalogValidation, PrecomputesStandardBuiltinShapeForCoreAndCustomCollationIndexes) {
+  CatalogInput rowid_input = MakeRowidCatalog();
+  const CatalogSnapshotPtr rowid_snap = Build(std::move(rowid_input));
+  for (const CatalogIndex& idx : rowid_snap->indexes()) {
+    EXPECT_TRUE(idx.standard_builtin_shape) << idx.name;
+  }
+
+  CatalogInput custom_input = MakeRowidCatalog();
+  custom_input.indexes[0].terms[0].collation_name = "custom_coll";
+  const CatalogSnapshotPtr custom_snap = Build(std::move(custom_input));
+  EXPECT_FALSE(custom_snap->index(IndexId{0}).standard_builtin_shape);
+  EXPECT_TRUE(custom_snap->index(IndexId{1}).standard_builtin_shape);
+
+  CatalogInput wr_input = MakeWithoutRowidCatalog();
+  const CatalogSnapshotPtr wr_snap = Build(std::move(wr_input));
+  for (const CatalogIndex& idx : wr_snap->indexes()) {
+    EXPECT_TRUE(idx.standard_builtin_shape) << idx.name;
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

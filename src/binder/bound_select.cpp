@@ -471,16 +471,29 @@ BoundSelect::RecycledStorage::~RecycledStorage() = default;
 
 void BoundSelect::RecycledStorage::Reset() noexcept { impl_.reset(); }
 
-BoundSelect::BoundSelect(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+BoundSelect::BoundSelect(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {
+  if (impl_ != nullptr) {
+    impl_->RefreshHotSpans();
+    hot_spans_ = &impl_->hot_spans;
+  }
+}
 
-BoundSelect::BoundSelect(BoundSelect&&) noexcept = default;
+BoundSelect::BoundSelect(BoundSelect&& other) noexcept
+    : impl_(std::move(other.impl_)), hot_spans_(std::exchange(other.hot_spans_, &kEmptyHotSpans)) {}
 
-BoundSelect& BoundSelect::operator=(BoundSelect&&) noexcept = default;
+BoundSelect& BoundSelect::operator=(BoundSelect&& other) noexcept {
+  if (this != &other) {
+    impl_ = std::move(other.impl_);
+    hot_spans_ = std::exchange(other.hot_spans_, &kEmptyHotSpans);
+  }
+  return *this;
+}
 
 BoundSelect::~BoundSelect() = default;
 
 BoundSelect::RecycledStorage BoundSelect::ReleaseStorageForReuse(
     SyntaxTree::RecycledStorage* syntax_storage) && noexcept {
+  hot_spans_ = &kEmptyHotSpans;
   if (impl_ != nullptr) {
     impl_->ResetForPool(syntax_storage);
   }
@@ -519,10 +532,6 @@ std::expected<bool, BindError> NativeBoundExpressionMatchesInteger(const BoundSe
   return owner.impl_->NativeComparison().NativeExpressionMatchesInteger(id, value);
 }
 
-const CatalogSnapshot* BoundSelect::catalog() const noexcept {
-  return impl_ != nullptr ? impl_->catalog.get() : nullptr;
-}
-
 std::uint64_t BoundSelect::registration_generation() const noexcept {
   return impl_ != nullptr ? impl_->registration_generation : 0;
 }
@@ -536,11 +545,6 @@ std::span<const BoundTableSource> BoundSelect::table_sources() const noexcept {
                          : std::span<const BoundTableSource>{};
 }
 
-std::span<const BoundSourceColumn> BoundSelect::source_columns() const noexcept {
-  return impl_ != nullptr ? std::span<const BoundSourceColumn>{impl_->source_columns}
-                          : std::span<const BoundSourceColumn>{};
-}
-
 std::span<const std::string> BoundSelect::registered_collations() const noexcept {
   if (impl_ == nullptr) {
     return {};
@@ -551,24 +555,9 @@ std::span<const std::string> BoundSelect::registered_collations() const noexcept
   return std::span<const std::string>{impl_->registered_collations};
 }
 
-std::span<const BoundCollation> BoundSelect::collations() const noexcept {
-  return impl_ != nullptr ? std::span<const BoundCollation>{impl_->collations}
-                          : std::span<const BoundCollation>{};
-}
-
 std::span<const BoundScalarFunction> BoundSelect::functions() const noexcept {
   return impl_ != nullptr ? std::span<const BoundScalarFunction>{impl_->functions}
                           : std::span<const BoundScalarFunction>{};
-}
-
-std::span<const BoundAggregateFunction> BoundSelect::aggregate_functions() const noexcept {
-  return impl_ != nullptr ? std::span<const BoundAggregateFunction>{impl_->aggregate_functions}
-                          : std::span<const BoundAggregateFunction>{};
-}
-
-std::span<const BoundAggregateInvocation> BoundSelect::aggregate_invocations() const noexcept {
-  return impl_ != nullptr ? std::span<const BoundAggregateInvocation>{impl_->aggregate_invocations}
-                          : std::span<const BoundAggregateInvocation>{};
 }
 
 std::span<const BoundParameter> BoundSelect::parameters() const noexcept {
@@ -576,20 +565,11 @@ std::span<const BoundParameter> BoundSelect::parameters() const noexcept {
                           : std::span<const BoundParameter>{};
 }
 
-std::span<const BoundExpression> BoundSelect::expressions() const noexcept {
-  return impl_ != nullptr ? std::span<const BoundExpression>{impl_->expressions}
-                          : std::span<const BoundExpression>{};
-}
-
 std::span<const BoundValuesGenerationRoot> BoundSelect::native_values_generation_roots()
     const noexcept {
   return impl_ != nullptr
              ? std::span<const BoundValuesGenerationRoot>{impl_->native_values_generation_roots}
              : std::span<const BoundValuesGenerationRoot>{};
-}
-
-const BoundExpression& BoundSelect::expression(BoundExpressionId id) const noexcept {
-  return impl_->expressions[id.value()];
 }
 
 void BoundSelect::MaskColumnExpressionToNull(BoundExpressionId id) noexcept {
@@ -613,11 +593,6 @@ const BoundQuery& BoundSelect::query(BoundQueryId id) const noexcept {
 
 std::size_t BoundSelect::query_count() const noexcept {
   return impl_ != nullptr ? impl_->nested_queries.size() + 1U : 0U;
-}
-
-std::span<const BoundQueryCore> BoundSelect::query_cores() const noexcept {
-  return impl_ != nullptr ? std::span<const BoundQueryCore>{impl_->query_cores}
-                          : std::span<const BoundQueryCore>{};
 }
 
 std::span<const CompoundOperator> BoundSelect::compound_operators() const noexcept {

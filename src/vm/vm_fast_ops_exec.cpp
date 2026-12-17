@@ -47,6 +47,50 @@ using vm_detail::TruthValue;
 using vm_detail::ValueByteSize;
 using vm_detail::VmError;
 
+[[nodiscard]] inline bool TryReadInlineInt64Field0(ByteView row, bool allow_format4_ints,
+                                                   std::int64_t& out) noexcept {
+  const std::size_t n = row.size();
+  if (n < 2U) [[unlikely]] {
+    return false;
+  }
+  const std::byte* const p = row.data();
+  const std::size_t hdr = std::to_integer<std::uint8_t>(p[0]);
+  if (hdr < 2U || hdr >= 0x80U || hdr > n) [[unlikely]] {
+    return false;
+  }
+  const std::uint32_t st = std::to_integer<std::uint8_t>(p[1]);
+  if (st >= 1U && st <= 6U) [[likely]] {
+    const std::size_t sz = st <= 4U ? st : static_cast<std::size_t>((st - 2U) << 1U);
+    if (hdr == 2U) {
+      if (2U + sz != n) [[unlikely]] {
+        return false;
+      }
+    } else if (hdr == 3U) {
+      const std::uint32_t st1 = std::to_integer<std::uint8_t>(p[2]);
+      if (st1 >= 1U && st1 <= 6U) {
+        const std::size_t sz1 = st1 <= 4U ? st1 : static_cast<std::size_t>((st1 - 2U) << 1U);
+        if (3U + sz + sz1 != n) [[unlikely]] {
+          return false;
+        }
+      } else if (3U + sz > n) [[unlikely]] {
+        return false;
+      }
+    } else if (hdr + sz > n) [[unlikely]] {
+      return false;
+    }
+    out = DecodeRecordSignedIntFast(ByteView{p + hdr, n - hdr}, static_cast<std::uint8_t>(st));
+    return true;
+  }
+  if (allow_format4_ints && (st == 8U || st == 9U)) {
+    if (hdr == 2U && n != 2U) [[unlikely]] {
+      return false;
+    }
+    out = static_cast<std::int64_t>(st - 8U);
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
@@ -1602,6 +1646,10 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
       case FastOpCode::StepAggregate: {
         RuntimeAggregate& rt = aggregates_[op.a];
         AggregateState& state = vm_detail::VerifiedOpen(rt.state);
+        if (op.c == 0U && rt.function->TryStepCountStarFast(state)) [[likely]] {
+          MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Step);
+          continue;
+        }
         const std::span<const SqlValue> args =
             op.c == 0U ? std::span<const SqlValue>{} : std::span<const SqlValue>{regs + op.b, op.c};
         AggregateStepEffect effect = AggregateStepEffect::NoRepresentativePreference;
@@ -2004,10 +2052,8 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         if (rt.row_state == RuntimeCursor::RowState::Ordinary && rt.has_fast_local_row &&
             rt.fast_row_counter == fast_row_epoch_ && kv.type() == SqlValueType::Integer)
             [[likely]] {
-          const FastRecordScalar col =
-              TryReadInlineRecordField(rt.row_bytes, 0U, allow_format4_ints);
-          if (col.kind == FastRecordScalarKind::Integer) [[likely]] {
-            const std::int64_t lv = col.integer_value;
+          std::int64_t lv = 0;
+          if (TryReadInlineInt64Field0(rt.row_bytes, allow_format4_ints, lv)) [[likely]] {
             const std::int64_t rv = SqlValueAccess::Integer(kv);
             int cmp = lv < rv ? -1 : (lv > rv ? 1 : 0);
             if ((op.flags & vm_detail::kFastOpFlagIndexDesc) != 0U) {

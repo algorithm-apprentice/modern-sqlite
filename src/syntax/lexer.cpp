@@ -523,20 +523,19 @@ static_assert(kKeywords.size() == 147U);
 static_assert(static_cast<std::size_t>(TokenKind::Without) <
               static_cast<std::size_t>(std::numeric_limits<std::uint8_t>::max()));
 
-[[nodiscard]] inline Token ScanOneToken(Utf8View source, ByteOffset& position, std::size_t start,
-                                        std::uint8_t first, CharacterClass cls) noexcept {
-  const char* const data = source.data();
-  const std::size_t size = source.size_bytes();
+[[nodiscard]] inline Token ScanOneToken(const char* data, std::size_t size, std::size_t& pos,
+                                        std::size_t start, std::uint8_t first,
+                                        CharacterClass cls) noexcept {
   const auto byte_at = [data, size](std::size_t off) noexcept -> std::uint8_t {
     return off < size ? static_cast<std::uint8_t>(static_cast<unsigned char>(data[off]))
                       : std::uint8_t{0U};
   };
   if (first == 0U) [[unlikely]] {
-    position = ByteOffset{start};
+    pos = start;
     return MakeToken(TokenKind::EndOfInput, start, start);
   }
-  const auto emit = [&position, start](TokenKind kind, std::size_t end) noexcept {
-    position = ByteOffset{end};
+  const auto emit = [&pos, start](TokenKind kind, std::size_t end) noexcept {
+    pos = end;
     return MakeToken(kind, start, end);
   };
   switch (cls) {
@@ -642,9 +641,10 @@ Lexer::SignificantBatchResult Lexer::NextSignificantBatch(std::span<Token> out,
   const char* const data = source_.data();
   const std::size_t size = source_.size_bytes();
   Token* const dst = out.data();
+  std::size_t pos = position_.value();
   std::size_t count = 0U;
   while (count < limit) {
-    std::size_t start = position_.value();
+    std::size_t start = pos;
     std::uint8_t first = 0U;
     CharacterClass cls{};
     while (start < size) {
@@ -656,21 +656,24 @@ Lexer::SignificantBatchResult Lexer::NextSignificantBatch(std::span<Token> out,
       ++start;
     }
     if (start >= size) {
-      position_ = ByteOffset{start};
+      pos = start;
       dst[count++] = MakeToken(TokenKind::EndOfInput, start, start);
       result.hit_eof = true;
       break;
     }
-    Token tok = ScanOneToken(source_, position_, start, first, cls);
+    Token tok = ScanOneToken(data, size, pos, start, first, cls);
     if (tok.kind == TokenKind::Illegal && tok.span.length().value() == 0U) [[unlikely]] {
       position_ = ByteOffset{start};
       tok = Next();
+      pos = position_.value();
       if (IsTrivia(tok.kind)) {
         continue;
       }
     }
-    if (tok.kind == TokenKind::Window || tok.kind == TokenKind::Over ||
-        tok.kind == TokenKind::Filter) [[unlikely]] {
+    static_assert(TokenKind::Filter <= TokenKind::Over && TokenKind::Filter <= TokenKind::Window);
+    if (tok.kind >= TokenKind::Filter &&
+        (tok.kind == TokenKind::Window || tok.kind == TokenKind::Over ||
+         tok.kind == TokenKind::Filter)) [[unlikely]] {
       result.has_contextual_keyword = true;
     }
     dst[count++] = tok;
@@ -682,6 +685,7 @@ Lexer::SignificantBatchResult Lexer::NextSignificantBatch(std::span<Token> out,
       break;
     }
   }
+  position_ = ByteOffset{pos};
   result.count = count;
   return result;
 }

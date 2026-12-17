@@ -791,11 +791,16 @@ TEST_F(BtreeCursorOwnership, PeekLeafCacheHandlesDenseNonDenseMultiLeafAndInvali
     ASSERT_EQ(FastRecordScalarKind::Integer, col0.kind);
     EXPECT_EQ(rowid * 10, col0.integer_value);
   }
-  {
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+  EXPECT_TRUE(leaf_cache.valid);
+  EXPECT_GT(leaf_cache.page_size, 0U);
+  EXPECT_EQ(leaf_cache.page_size, leaf_cache.usable_size);
+#endif
+  for (const std::int64_t missing : {std::int64_t{-5}, std::int64_t{0}, std::int64_t{99999}}) {
     bool found = true;
     ByteView payload{};
-    ASSERT_TRUE(database_->TryPeekTableRowFast(root, 99999, found, payload, &leaf_cache));
-    EXPECT_FALSE(found);
+    ASSERT_TRUE(database_->TryPeekTableRowFast(root, missing, found, payload, &leaf_cache));
+    EXPECT_FALSE(found) << "missing=" << missing;
   }
 
   // Mutate table: delete a middle row (makes leaf non-dense) and replace row 250.

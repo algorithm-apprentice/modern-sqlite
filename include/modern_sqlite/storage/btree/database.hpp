@@ -33,7 +33,9 @@ struct TablePeekLeafCache {
   PageNumber root_page{};
   PageNumber leaf_page{};
   std::uint32_t page_count = 0U;
+  std::uint32_t page_size = 0U;
   std::uint32_t usable_size = 0U;
+  std::uint32_t locking_page = 0U;
   std::uint32_t cell_content_offset = 0U;
   std::uint16_t cell_ptr_offset = 0U;
   std::uint16_t leaf_cell_count = 0U;

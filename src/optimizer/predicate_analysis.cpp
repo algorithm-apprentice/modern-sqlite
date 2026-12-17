@@ -276,6 +276,11 @@ class NativeNonNullRowProof final {
 
 [[nodiscard]] bool IsRegisteredCollation(const BoundQueryView& bound_select,
                                          std::string_view name) noexcept {
+  if (bound_select.has_all_core_collations() &&
+      (CatalogNamesEqual(name, "BINARY") || CatalogNamesEqual(name, "NOCASE") ||
+       CatalogNamesEqual(name, "RTRIM"))) [[likely]] {
+    return true;
+  }
   return std::ranges::any_of(
       bound_select.registered_collations(),
       [name](const std::string& registered) { return CatalogNamesEqual(registered, name); });
@@ -1652,6 +1657,9 @@ std::uint64_t DerivedIndexRowSize(const CatalogSnapshot& catalog,
 
 bool IsSupportedIndexShape(const BoundQueryView& bound_select, const CatalogTable& table,
                            const CatalogIndex& index) noexcept {
+  if (index.standard_builtin_shape && bound_select.has_all_core_collations()) [[likely]] {
+    return true;
+  }
   if (index.key_term_count == 0U ||
       index.key_term_count > std::numeric_limits<std::uint32_t>::max() ||
       index.terms.size() > std::numeric_limits<std::uint32_t>::max()) {

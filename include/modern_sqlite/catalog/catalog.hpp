@@ -285,6 +285,7 @@ struct CatalogIndex {
   IndexOrigin origin = IndexOrigin::CreateIndex;
   bool unique = false;
   bool unique_not_null = false;
+  bool standard_builtin_shape = false;
   std::optional<ConflictAction> conflict_action{};
   std::size_t key_term_count = 0;
   std::vector<CatalogIndexTerm> terms{};

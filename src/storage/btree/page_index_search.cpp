@@ -389,8 +389,9 @@ template <bool kLeaf, bool kDesc, bool kPositiveBias>
   std::memcpy(&raw, ptr, sizeof(raw));
   const std::uint64_t be = std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
   const std::uint32_t shift = 64U - (sz << 3U);
-  const std::uint64_t m = std::uint64_t{0} - (be >> 63U);
-  return std::bit_cast<std::int64_t>(((be ^ m) >> shift) ^ m);
+  // C++23 guarantees two's-complement arithmetic right shift on std::int64_t.
+  // NOLINTNEXTLINE(bugprone-signed-bitwise,hicpp-signed-bitwise)
+  return std::bit_cast<std::int64_t>(be) >> shift;
 }
 
 struct IndexTwoInt64Target {

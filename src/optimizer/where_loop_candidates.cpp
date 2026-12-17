@@ -1156,8 +1156,7 @@ bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& sour
       source.source_kind == BoundSourceKind::Subquery && source.subquery.has_value();
   if (!options_.allow_file_backed_automatic_indexes || core_.table_sources.size() < 2U ||
       (!eligible_catalog && !eligible_subquery) || decl.not_indexed ||
-      decl.indexed_by.has_value() ||
-      std::ranges::any_of(plan_.JoinKinds(core_.table_sources.size()), SourceJoinPreservesRight)) {
+      decl.indexed_by.has_value() || any_join_preserves_right_) {
     return true;
   }
   if (!VisitAutomaticDrivers(
@@ -1219,7 +1218,7 @@ bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& sour
           })) {
     return false;
   }
-  if (!eligible_catalog) {
+  if (!eligible_catalog || (!has_range_comparison_terms_ && !has_between_terms_)) {
     return true;
   }
   // Consider an automatic ordered covering index for two-sided range join predicates
@@ -1227,7 +1226,7 @@ bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& sour
   // depend on an outer source.
   const CatalogTable& table = catalog_->table(*source.table);
   const SourceMask other_sources = AllSources(core_.table_sources.size()) & ~SourceBit(position);
-  const auto joins = plan_.JoinKinds(core_.table_sources.size());
+  const auto joins = joins_;
   const LogEst rows = ToLogEst(source.estimated_rows);
   const LogEst setup_cost =
       std::max<LogEst>(0, LogEstLogarithm(rows) + rows + kAutomaticIndexSetupBias);
@@ -1287,65 +1286,70 @@ bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& sour
     return InsertWhereLoop(plan_, std::move(loop), budget_);
   };
 
-  struct RangeMatchEntry {
-    ColumnId column{0};
-    std::string_view collation_name{};
-    TypeAffinity affinity = TypeAffinity::None;
-    Match match{};
-  };
-  std::vector<RangeMatchEntry> lowers;
-  std::vector<RangeMatchEntry> uppers;
-  VisitComparisons([&](std::size_t term_index, bool commuted) {
-    const auto& term = terms_[term_index];
-    const auto column = commuted ? term.right_column : term.left_column;
-    if (!column.has_value() || column->source_position != position || !column->column.has_value() ||
-        table.rowid_alias == column->column ||
-        !ConstraintCompatibleWithSource(core_, position, joins, term)) {
-      return true;
-    }
-    auto match = ComparisonMatch(term_index, commuted);
-    if (!match.has_value() ||
-        (match->constraint.kind != IndexConstraintKind::Lower &&
-         match->constraint.kind != IndexConstraintKind::Upper) ||
-        (match->prerequisites & ~other_sources) != 0U) {
-      return true;
-    }
-    const TypeAffinity col_aff = table.columns[column->column->value].affinity;
-    if (!IndexAffinityMatches(term.comparison->affinity, col_aff) ||
-        !GoodAutomaticColumn(source, *column->column)) {
-      return true;
-    }
-    const RangeMatchEntry entry{
-        .column = *column->column,
-        .collation_name = collations_[term.comparison->collation.value()].name,
-        .affinity = col_aff,
-        .match = *match,
+  if (has_range_comparison_terms_) {
+    struct RangeMatchEntry {
+      ColumnId column{0};
+      std::string_view collation_name{};
+      TypeAffinity affinity = TypeAffinity::None;
+      Match match{};
     };
-    if (match->constraint.kind == IndexConstraintKind::Lower) {
-      lowers.push_back(entry);
-    } else {
-      uppers.push_back(entry);
+    std::vector<RangeMatchEntry> lowers;
+    std::vector<RangeMatchEntry> uppers;
+    VisitComparisons([&](std::size_t term_index, bool commuted) {
+      const auto& term = terms_[term_index];
+      const auto column = commuted ? term.right_column : term.left_column;
+      if (!column.has_value() || column->source_position != position ||
+          !column->column.has_value() || table.rowid_alias == column->column ||
+          !ConstraintCompatibleWithSource(core_, position, joins, term)) {
+        return true;
+      }
+      auto match = ComparisonMatch(term_index, commuted);
+      if (!match.has_value() ||
+          (match->constraint.kind != IndexConstraintKind::Lower &&
+           match->constraint.kind != IndexConstraintKind::Upper) ||
+          (match->prerequisites & ~other_sources) != 0U) {
+        return true;
+      }
+      const TypeAffinity col_aff = table.columns[column->column->value].affinity;
+      if (!IndexAffinityMatches(term.comparison->affinity, col_aff) ||
+          !GoodAutomaticColumn(source, *column->column)) {
+        return true;
+      }
+      const RangeMatchEntry entry{
+          .column = *column->column,
+          .collation_name = collations_[term.comparison->collation.value()].name,
+          .affinity = col_aff,
+          .match = *match,
+      };
+      if (match->constraint.kind == IndexConstraintKind::Lower) {
+        lowers.push_back(entry);
+      } else {
+        uppers.push_back(entry);
+      }
+      return true;
+    });
+    for (const RangeMatchEntry& lo : lowers) {
+      for (const RangeMatchEntry& hi : uppers) {
+        if (lo.column != hi.column || !CatalogNamesEqual(lo.collation_name, hi.collation_name)) {
+          continue;
+        }
+        if (!add_range_loop(RangeLoopCandidateSpec{
+                .column = lo.column,
+                .collation_name = lo.collation_name,
+                .affinity = lo.affinity,
+                .lower_bound = RangeBound(lo.match, lo.affinity),
+                .upper_bound = RangeBound(hi.match, hi.affinity),
+                .lower_term = lo.match.term,
+                .upper_term = hi.match.term,
+                .bound_prereqs = lo.match.prerequisites | hi.match.prerequisites,
+            })) {
+          return false;
+        }
+      }
     }
+  }
+  if (!has_between_terms_) {
     return true;
-  });
-  for (const RangeMatchEntry& lo : lowers) {
-    for (const RangeMatchEntry& hi : uppers) {
-      if (lo.column != hi.column || !CatalogNamesEqual(lo.collation_name, hi.collation_name)) {
-        continue;
-      }
-      if (!add_range_loop(RangeLoopCandidateSpec{
-              .column = lo.column,
-              .collation_name = lo.collation_name,
-              .affinity = lo.affinity,
-              .lower_bound = RangeBound(lo.match, lo.affinity),
-              .upper_bound = RangeBound(hi.match, hi.affinity),
-              .lower_term = lo.match.term,
-              .upper_term = hi.match.term,
-              .bound_prereqs = lo.match.prerequisites | hi.match.prerequisites,
-          })) {
-        return false;
-      }
-    }
   }
   for (std::size_t term_index = 0; term_index < terms_.size(); ++term_index) {
     const auto& term = terms_[term_index];

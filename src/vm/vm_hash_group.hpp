@@ -114,7 +114,8 @@ class RuntimeHashGroup final {
               agg.arg_count == 0U ? std::span<const SqlValue>{}
                                   : values.subspan(agg.arg_offset, agg.arg_count);
           AggregateStepEffect effect = AggregateStepEffect::NoRepresentativePreference;
-          if (!agg.function->TryStepFast(agg_states_[base + i], args, effect)) {
+          if (!(agg.arg_count == 0U && agg.function->TryStepCountStarFast(agg_states_[base + i])) &&
+              !agg.function->TryStepFast(agg_states_[base + i], args, effect)) {
             status_out = StepAggregatesAt(
                 std::span<AggregateState>{agg_states_}.subspan(base, agg_count), values, i);
             return true;
@@ -150,7 +151,8 @@ class RuntimeHashGroup final {
                                                    ? std::span<const SqlValue>{}
                                                    : values.subspan(agg.arg_offset, agg.arg_count);
         AggregateStepEffect effect = AggregateStepEffect::NoRepresentativePreference;
-        if (!agg.function->TryStepFast(agg_states_[base + i], args, effect)) {
+        if (!(agg.arg_count == 0U && agg.function->TryStepCountStarFast(agg_states_[base + i])) &&
+            !agg.function->TryStepFast(agg_states_[base + i], args, effect)) {
           status_out = StepAggregatesAt(
               std::span<AggregateState>{agg_states_}.subspan(base, agg_count), values, i);
           return true;

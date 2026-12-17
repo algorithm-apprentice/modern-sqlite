@@ -1978,6 +1978,13 @@ class ProgramBuilder final {
     return true;
   }
   [[nodiscard]] ProgramResult<InstructionAddress> Append(Instruction instruction);
+  [[nodiscard]] bool CanFastAppendInsn() const noexcept {
+    return owner_ != 0U && input_ != nullptr &&
+           input_->instructions.size() < input_->instructions.capacity() &&
+           input_->instructions.size() < limits_.maximum_instructions &&
+           input_->instructions.size() < std::numeric_limits<std::uint32_t>::max() &&
+           sizeof(Instruction) <= limits_.maximum_owned_bytes - owned_bytes_;
+  }
   template <typename Op>
     requires(!std::is_same_v<std::decay_t<Op>, Instruction> &&
              !(
@@ -1996,11 +2003,7 @@ class ProgramBuilder final {
                  requires(const std::decay_t<Op>& x) { x.no_conflict_target; } ||
                  requires(const std::decay_t<Op>& x) { x.already_seen_target; }))
   [[nodiscard]] bool TryAppendSimpleFast(Op&& op) noexcept {
-    if (owner_ == 0U || input_ == nullptr ||
-        input_->instructions.size() >= input_->instructions.capacity() ||
-        input_->instructions.size() >= limits_.maximum_instructions ||
-        input_->instructions.size() >= std::numeric_limits<std::uint32_t>::max() ||
-        sizeof(Instruction) > limits_.maximum_owned_bytes - owned_bytes_) [[unlikely]] {
+    if (!CanFastAppendInsn()) [[unlikely]] {
       return false;
     }
     owned_bytes_ += sizeof(Instruction);
@@ -2009,13 +2012,8 @@ class ProgramBuilder final {
   }
   template <typename Op>
   [[nodiscard]] bool TryAppendPatchedFast(Op&& op, Label target) noexcept {
-    if (owner_ == 0U || input_ == nullptr || target.owner_ != owner_ ||
-        target.index_ >= label_address_count_ || label_patches_on_heap_ ||
-        label_patch_count_ >= kInlineLabelPatches ||
-        input_->instructions.size() >= input_->instructions.capacity() ||
-        input_->instructions.size() >= limits_.maximum_instructions ||
-        input_->instructions.size() >= std::numeric_limits<std::uint32_t>::max() ||
-        sizeof(Instruction) > limits_.maximum_owned_bytes - owned_bytes_) [[unlikely]] {
+    if (!CanFastAppendInsn() || target.owner_ != owner_ || target.index_ >= label_address_count_ ||
+        label_patches_on_heap_ || label_patch_count_ >= kInlineLabelPatches) [[unlikely]] {
       return false;
     }
     const auto idx = static_cast<std::uint32_t>(input_->instructions.size());
