@@ -2,71 +2,74 @@
 
 namespace modern_sqlite::binder_detail {
 
-[[nodiscard]] BindExpected<double> ParseSchemaLikelihoodProbability(const SyntaxTree& tree,
+[[nodiscard]] BindExpected<double> ParseSchemaLikelihoodProbability(BindErrorSlot& error_slot,
+                                                                    const SyntaxTree& tree,
                                                                     ExpressionId id,
                                                                     SourceSpan error_span) {
   const Expression& expr = UnparenthesizedExpression(tree, id);
   const auto* literal = std::get_if<LiteralExpression>(&expr.payload);
   if (literal == nullptr || literal->kind != LiteralKind::Real) {
-    return std::unexpected(
-        BinderError(BindErrorCode::InvalidLiteral, error_span,
-                    "second argument to likelihood() must be a constant between 0.0 and 1.0"));
+    return std::unexpected(RecordBinderError(
+        error_slot, BindErrorCode::InvalidLiteral, error_span,
+        "second argument to likelihood() must be a constant between 0.0 and 1.0"));
   }
   const std::string_view token = Slice(tree.source(), literal->token).value_or(Utf8View{}).bytes();
   const double parsed = internal::ParseSqliteReal(StripNumericUnderscores(token));
   if (parsed < 0.0 || parsed > 1.0) {
-    return std::unexpected(
-        BinderError(BindErrorCode::InvalidLiteral, error_span,
-                    "second argument to likelihood() must be a constant between 0.0 and 1.0"));
+    return std::unexpected(RecordBinderError(
+        error_slot, BindErrorCode::InvalidLiteral, error_span,
+        "second argument to likelihood() must be a constant between 0.0 and 1.0"));
   }
   return parsed;
 }
 
 namespace {
 
-[[nodiscard]] BindExpected<void> ValidateSpecialSchemaFunctionCall(const SyntaxTree& tree,
+[[nodiscard]] BindExpected<void> ValidateSpecialSchemaFunctionCall(BindErrorSlot& error_slot,
+                                                                   const SyntaxTree& tree,
                                                                    const FunctionCallExpression& fn,
                                                                    std::string_view fn_name,
                                                                    SourceSpan span) {
   const std::size_t argc = fn.arguments.size();
   if (NamesEqual(fn_name, "coalesce")) {
     if (argc < 2U) {
-      return std::unexpected(BinderError(BindErrorCode::WrongFunctionArity, span,
-                                         "wrong number of arguments to function coalesce()"));
+      return std::unexpected(RecordBinderError(error_slot, BindErrorCode::WrongFunctionArity, span,
+                                               "wrong number of arguments to function coalesce()"));
     }
     return {};
   }
   if (NamesEqual(fn_name, "ifnull")) {
     if (argc != 2U) {
-      return std::unexpected(BinderError(BindErrorCode::WrongFunctionArity, span,
-                                         "wrong number of arguments to function ifnull()"));
+      return std::unexpected(RecordBinderError(error_slot, BindErrorCode::WrongFunctionArity, span,
+                                               "wrong number of arguments to function ifnull()"));
     }
     return {};
   }
   if (NamesEqual(fn_name, "iif") || NamesEqual(fn_name, "if")) {
     if (argc < 2U) {
-      return std::unexpected(
-          BinderError(BindErrorCode::WrongFunctionArity, span,
-                      "wrong number of arguments to function " + std::string{fn_name} + "()"));
+      return std::unexpected(RecordBinderErrorOwned(
+          error_slot, BindErrorCode::WrongFunctionArity, span,
+          "wrong number of arguments to function " + std::string{fn_name} + "()"));
     }
     return {};
   }
   if (NamesEqual(fn_name, "likely") || NamesEqual(fn_name, "unlikely")) {
     if (argc != 1U) {
-      return std::unexpected(
-          BinderError(BindErrorCode::WrongFunctionArity, span,
-                      "wrong number of arguments to function " + std::string{fn_name} + "()"));
+      return std::unexpected(RecordBinderErrorOwned(
+          error_slot, BindErrorCode::WrongFunctionArity, span,
+          "wrong number of arguments to function " + std::string{fn_name} + "()"));
     }
     return {};
   }
   if (NamesEqual(fn_name, "likelihood")) {
     if (argc != 2U) {
-      return std::unexpected(BinderError(BindErrorCode::WrongFunctionArity, span,
-                                         "wrong number of arguments to function likelihood()"));
+      return std::unexpected(
+          RecordBinderError(error_slot, BindErrorCode::WrongFunctionArity, span,
+                            "wrong number of arguments to function likelihood()"));
     }
-    auto prob = ParseSchemaLikelihoodProbability(tree, fn.arguments[1], span);
+    auto prob = ParseSchemaLikelihoodProbability(error_slot, tree, fn.arguments[1], span);
     if (!prob.has_value()) {
-      return std::unexpected(std::move(prob.error()));
+      return std::unexpected(prob.error());
     }
     return {};
   }
@@ -93,7 +96,7 @@ BindExpected<void> StatementBinder::ValidateCreateDefault(ExpressionId id,
     if (const auto* literal = std::get_if<LiteralExpression>(&expr.payload); literal != nullptr) {
       auto validated = ValidateLiteralToken(*literal, true);
       if (!validated.has_value()) {
-        return std::unexpected(std::move(validated.error()));
+        return std::unexpected(validated.error());
       }
       if (parenthesized_root && literal->kind == LiteralKind::String) {
         const std::string_view token = SpanText(literal->token);
@@ -141,7 +144,7 @@ BindExpected<void> StatementBinder::ValidateCreateDefault(ExpressionId id,
                collate != nullptr) {
       auto name = Dequote(collate->collation);
       if (!name.has_value()) {
-        return std::unexpected(std::move(name.error()));
+        return std::unexpected(name.error());
       }
       pending.push_back(collate->operand);
     } else if (std::holds_alternative<CastExpression>(expr.payload) ||
@@ -159,14 +162,14 @@ BindExpected<void> StatementBinder::ValidateCreateDefault(ExpressionId id,
       }
       auto fn_name = Dequote(fn->name.parts.front());
       if (!fn_name.has_value()) {
-        return std::unexpected(std::move(fn_name.error()));
+        return std::unexpected(fn_name.error());
       }
       const bool is_special = NamesEqual(*fn_name, "coalesce") || NamesEqual(*fn_name, "ifnull") ||
                               NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "if") ||
                               NamesEqual(*fn_name, "likely") || NamesEqual(*fn_name, "unlikely") ||
                               NamesEqual(*fn_name, "likelihood");
       if (is_special) {
-        if (auto ok = ValidateSpecialSchemaFunctionCall(tree_, *fn, *fn_name, span);
+        if (auto ok = ValidateSpecialSchemaFunctionCall(error_slot(), tree_, *fn, *fn_name, span);
             !ok.has_value()) {
           return ok;
         }
@@ -211,7 +214,7 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
     if (const auto* literal = std::get_if<LiteralExpression>(&expr.payload); literal != nullptr) {
       auto validated = ValidateLiteralToken(*literal, false);
       if (!validated.has_value()) {
-        return std::unexpected(std::move(validated.error()));
+        return std::unexpected(validated.error());
       }
       continue;
     }
@@ -234,7 +237,7 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
       }
       auto col_name = Dequote(ident->name.parts.front());
       if (!col_name.has_value()) {
-        return std::unexpected(std::move(col_name.error()));
+        return std::unexpected(col_name.error());
       }
       const bool exists =
           std::ranges::any_of(column_names,
@@ -266,7 +269,7 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
                collate != nullptr) {
       auto name = Dequote(collate->collation);
       if (!name.has_value()) {
-        return std::unexpected(std::move(name.error()));
+        return std::unexpected(name.error());
       }
       pending.push_back(collate->operand);
     } else if (std::holds_alternative<CastExpression>(expr.payload) ||
@@ -283,14 +286,14 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
       }
       auto fn_name = Dequote(fn->name.parts.front());
       if (!fn_name.has_value()) {
-        return std::unexpected(std::move(fn_name.error()));
+        return std::unexpected(fn_name.error());
       }
       const bool is_special = NamesEqual(*fn_name, "coalesce") || NamesEqual(*fn_name, "ifnull") ||
                               NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "if") ||
                               NamesEqual(*fn_name, "likely") || NamesEqual(*fn_name, "unlikely") ||
                               NamesEqual(*fn_name, "likelihood");
       if (is_special) {
-        if (auto ok = ValidateSpecialSchemaFunctionCall(tree_, *fn, *fn_name, span);
+        if (auto ok = ValidateSpecialSchemaFunctionCall(error_slot(), tree_, *fn, *fn_name, span);
             !ok.has_value()) {
           return ok;
         }
@@ -338,13 +341,13 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
                         "non-deterministic functions prohibited in generated columns"));
       }
       if (auto valid_lit = ValidateLiteralToken(*lit, false); !valid_lit.has_value()) {
-        return std::unexpected(std::move(valid_lit.error()));
+        return std::unexpected(valid_lit.error());
       }
       const std::string_view token = SpanText(lit->token);
       if (lit->kind == LiteralKind::String && !token.empty() && token.front() == '"') {
         auto decoded = Dequote(lit->token);
         if (!decoded.has_value()) {
-          return std::unexpected(std::move(decoded.error()));
+          return std::unexpected(decoded.error());
         }
         const bool exists = std::ranges::any_of(
             column_names, [&](const std::string& col) { return NamesEqual(col, *decoded); });
@@ -379,7 +382,7 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
       }
       auto col_name = Dequote(ident->name.parts.front());
       if (!col_name.has_value()) {
-        return std::unexpected(std::move(col_name.error()));
+        return std::unexpected(col_name.error());
       }
       const bool exists = std::ranges::any_of(
           column_names, [&](const std::string& col) { return NamesEqual(col, *col_name); });
@@ -412,7 +415,7 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
                collate != nullptr) {
       auto name = Dequote(collate->collation);
       if (!name.has_value()) {
-        return std::unexpected(std::move(name.error()));
+        return std::unexpected(name.error());
       }
       if (FindRegisteredCollation(*name) == nullptr) {
         return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, collate->collation,
@@ -433,14 +436,14 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
       }
       auto fn_name = Dequote(fn->name.parts.front());
       if (!fn_name.has_value()) {
-        return std::unexpected(std::move(fn_name.error()));
+        return std::unexpected(fn_name.error());
       }
       const bool is_special = NamesEqual(*fn_name, "coalesce") || NamesEqual(*fn_name, "ifnull") ||
                               NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "if") ||
                               NamesEqual(*fn_name, "likely") || NamesEqual(*fn_name, "unlikely") ||
                               NamesEqual(*fn_name, "likelihood");
       if (is_special) {
-        if (auto ok = ValidateSpecialSchemaFunctionCall(tree_, *fn, *fn_name, span);
+        if (auto ok = ValidateSpecialSchemaFunctionCall(error_slot(), tree_, *fn, *fn_name, span);
             !ok.has_value()) {
           return ok;
         }
@@ -495,7 +498,7 @@ BindExpected<void> StatementBinder::ValidateCreatePartialIndexWhere(
                         "non-deterministic functions prohibited in partial index WHERE clauses"));
       }
       if (auto valid_lit = ValidateLiteralToken(*lit, false); !valid_lit.has_value()) {
-        return std::unexpected(std::move(valid_lit.error()));
+        return std::unexpected(valid_lit.error());
       }
       continue;
     }
@@ -522,7 +525,7 @@ BindExpected<void> StatementBinder::ValidateCreatePartialIndexWhere(
       } else if (ident->name.parts.size() == 2U) {
         auto qual = Dequote(ident->name.parts[0]);
         if (!qual.has_value()) {
-          return std::unexpected(std::move(qual.error()));
+          return std::unexpected(qual.error());
         }
         if (!NamesEqual(*qual, table_name)) {
           return std::unexpected(BinderError(
@@ -536,7 +539,7 @@ BindExpected<void> StatementBinder::ValidateCreatePartialIndexWhere(
       }
       auto col_name = Dequote(col_span);
       if (!col_name.has_value()) {
-        return std::unexpected(std::move(col_name.error()));
+        return std::unexpected(col_name.error());
       }
       const bool exists = std::ranges::any_of(
           column_names, [&](const std::string& col) { return NamesEqual(col, *col_name); });
@@ -575,7 +578,7 @@ BindExpected<void> StatementBinder::ValidateCreatePartialIndexWhere(
                collate != nullptr) {
       auto name = Dequote(collate->collation);
       if (!name.has_value()) {
-        return std::unexpected(std::move(name.error()));
+        return std::unexpected(name.error());
       }
       if (FindRegisteredCollation(*name) == nullptr) {
         return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, collate->collation,
@@ -596,14 +599,14 @@ BindExpected<void> StatementBinder::ValidateCreatePartialIndexWhere(
       }
       auto fn_name = Dequote(fn->name.parts.front());
       if (!fn_name.has_value()) {
-        return std::unexpected(std::move(fn_name.error()));
+        return std::unexpected(fn_name.error());
       }
       const bool is_special = NamesEqual(*fn_name, "coalesce") || NamesEqual(*fn_name, "ifnull") ||
                               NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "if") ||
                               NamesEqual(*fn_name, "likely") || NamesEqual(*fn_name, "unlikely") ||
                               NamesEqual(*fn_name, "likelihood");
       if (is_special) {
-        if (auto ok = ValidateSpecialSchemaFunctionCall(tree_, *fn, *fn_name, span);
+        if (auto ok = ValidateSpecialSchemaFunctionCall(error_slot(), tree_, *fn, *fn_name, span);
             !ok.has_value()) {
           return ok;
         }
@@ -646,7 +649,7 @@ BindExpected<void> StatementBinder::BindTargetGeneratedColumns(BoundMutationTarg
   if (publish_source && !target.check_source_id.has_value()) {
     auto id = AllocateSourceId(target.span);
     if (!id.has_value()) {
-      return std::unexpected(std::move(id.error()));
+      return std::unexpected(id.error());
     }
     target.check_source_id = *id;
     target.check_source_column_begin = impl_->source_columns.size();
@@ -685,7 +688,7 @@ BindExpected<void> StatementBinder::BindTargetGeneratedColumns(BoundMutationTarg
                                       col.generated_expression->expression, target.span, &target,
                                       true, &refs, nullptr, false, true);
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     pending.push_back(PendingGen{
         .column = ColumnId{col_idx},
@@ -752,7 +755,7 @@ BindExpected<void> StatementBinder::BindTargetCheckConstraints(BoundMutationTarg
   if (publish_source && !target.check_source_id.has_value()) {
     auto id = AllocateSourceId(target.span);
     if (!id.has_value()) {
-      return std::unexpected(std::move(id.error()));
+      return std::unexpected(id.error());
     }
     target.check_source_id = *id;
     target.check_source_column_begin = impl_->source_columns.size();
@@ -777,7 +780,7 @@ BindExpected<void> StatementBinder::BindTargetCheckConstraints(BoundMutationTarg
         BindSchemaExpression(catalog_->definition(check_expr.definition), check_expr.expression,
                              target.span, &target, true, &refs_col, &refs_rowid);
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     target.check_constraints.push_back(BoundCheckConstraint{
         .expression = *bound,
@@ -810,7 +813,7 @@ BindExpected<void> StatementBinder::BindTargetPartialIndexPredicates(BoundMutati
   if (publish_source && !target.check_source_id.has_value()) {
     auto id = AllocateSourceId(target.span);
     if (!id.has_value()) {
-      return std::unexpected(std::move(id.error()));
+      return std::unexpected(id.error());
     }
     target.check_source_id = *id;
     target.check_source_column_begin = impl_->source_columns.size();
@@ -843,7 +846,7 @@ BindExpected<void> StatementBinder::BindTargetPartialIndexPredicates(BoundMutati
           /*expand_virtual_columns=*/false, ExpressionFlagSource::ExplicitProperties,
           /*allow_table_qualified=*/false);
       if (!bound.has_value()) {
-        return std::unexpected(std::move(bound.error()));
+        return std::unexpected(bound.error());
       }
       maintenance.terms[t].expression = *bound;
       maintenance.terms[t].references_column = std::move(refs_col);
@@ -861,7 +864,7 @@ BindExpected<void> StatementBinder::BindTargetPartialIndexPredicates(BoundMutati
         /*expand_virtual_columns=*/false, ExpressionFlagSource::ExplicitProperties,
         /*allow_table_qualified=*/true);
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     maintenance.partial_predicate = *bound;
     maintenance.partial_references_column = std::move(refs_col);
@@ -874,7 +877,7 @@ BindExpected<void> StatementBinder::BindCreateIndexTargetAndPartial(
     const CreateIndexStatement& index, TableId table_id,
     std::span<const std::uint8_t> expression_terms, BoundCreateIndex::Impl& output) {
   if (auto init = InitializeCommon(); !init.has_value()) {
-    return std::unexpected(std::move(init.error()));
+    return std::unexpected(init.error());
   }
   const CatalogTable& table = catalog_->table(table_id);
   BoundMutationTarget target{
@@ -911,14 +914,14 @@ BindExpected<void> StatementBinder::BindCreateIndexTargetAndPartial(
     });
   }
   if (auto gen = BindTargetGeneratedColumns(target, true); !gen.has_value()) {
-    return std::unexpected(std::move(gen.error()));
+    return std::unexpected(gen.error());
   }
   const bool has_expr_term =
       std::ranges::any_of(expression_terms, [](std::uint8_t v) { return v != 0U; });
   if ((index.where.has_value() || has_expr_term) && !target.check_source_id.has_value()) {
     auto id = AllocateSourceId(target.span);
     if (!id.has_value()) {
-      return std::unexpected(std::move(id.error()));
+      return std::unexpected(id.error());
     }
     target.check_source_id = *id;
     target.check_source_column_begin = impl_->source_columns.size();
@@ -945,7 +948,7 @@ BindExpected<void> StatementBinder::BindCreateIndexTargetAndPartial(
         /*expand_virtual_columns=*/false, ExpressionFlagSource::ExplicitProperties,
         /*allow_table_qualified=*/false);
     if (!bound_term.has_value()) {
-      return std::unexpected(std::move(bound_term.error()));
+      return std::unexpected(bound_term.error());
     }
     output.terms[t].expression = *bound_term;
   }
@@ -956,7 +959,7 @@ BindExpected<void> StatementBinder::BindCreateIndexTargetAndPartial(
         /*expand_virtual_columns=*/false, ExpressionFlagSource::ExplicitProperties,
         /*allow_table_qualified=*/true);
     if (!bound_where.has_value()) {
-      return std::unexpected(std::move(bound_where.error()));
+      return std::unexpected(bound_where.error());
     }
     output.partial_predicate = *bound_where;
   }
@@ -1000,7 +1003,7 @@ BindExpected<void> StatementBinder::BindUpdateNotNullDefaults(BoundUpdate::Impl&
         catalog_->definition(catalog_col.default_expression->definition),
         catalog_col.default_expression->expression, update.target.span, nullptr, false);
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     column.default_expression = *bound;
   }
@@ -1046,10 +1049,10 @@ BindExpected<void> StatementBinder::MaterializeInsertDefaults(BoundInsert::Impl&
                                                      expression->expression, column.affinity,
                                                      ConstantSyntaxOrigin::Schema);
       if (!materialized.has_value()) {
-        BindError error = std::move(materialized.error());
+        BindError error = TakeFailure();
         error.span = insert.target.span;
         if (!error.value_requirement) {
-          return std::unexpected(std::move(error));
+          return std::unexpected(RecordFailure(std::move(error)));
         }
         value_error = std::move(error);
         continue;
@@ -1060,19 +1063,18 @@ BindExpected<void> StatementBinder::MaterializeInsertDefaults(BoundInsert::Impl&
     auto bound = BindSchemaExpression(catalog_->definition(expression->definition),
                                       expression->expression, insert.target.span, nullptr, false);
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     column.default_expression = *bound;
   }
   if (value_error.has_value()) {
-    return std::unexpected(std::move(*value_error));
+    return std::unexpected(RecordFailure(std::move(*value_error)));
   }
   return {};
 }
 
-BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstant(const SyntaxTree& tree,
-                                                                  ExpressionId id,
-                                                                  ConstantSyntaxOrigin origin) {
+BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstant(
+    const SyntaxTree& tree, ExpressionId id, ConstantSyntaxOrigin origin) const {
   compiler_detail::ContinuationStack<ExpressionId> negations;
   std::optional<SqlValue> signed_literal;
   while (true) {
@@ -1092,13 +1094,12 @@ BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstant(const SyntaxTr
       if (literal != nullptr &&
           (literal->kind == LiteralKind::Integer || literal->kind == LiteralKind::Real)) {
         if (auto validated = ValidateLiteralToken(tree, *literal, true); !validated.has_value()) {
-          return std::unexpected(std::move(validated.error()));
+          return std::unexpected(validated.error());
         }
-        auto materialized = MaterializeBoundLiteral(
-            {.kind = literal->kind, .token = Utf8View{SpanText(tree, literal->token)}},
-            literal->token, true);
+        auto materialized = MaterializeLiteralValue(literal->kind, SpanText(tree, literal->token),
+                                                    literal->token, true);
         if (!materialized.has_value()) {
-          return std::unexpected(std::move(materialized.error()));
+          return std::unexpected(materialized.error());
         }
         signed_literal.emplace(std::move(*materialized));
         break;
@@ -1111,7 +1112,7 @@ BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstant(const SyntaxTr
                                      ? std::move(*signed_literal)
                                      : MaterializeSyntaxConstantLeaf(tree, id, origin);
   if (!value.has_value()) {
-    return std::unexpected(std::move(value.error()));
+    return std::unexpected(value.error());
   }
   if (!negations.empty()) {
     const SqlValue zero = SqlValue::Integer(0);
@@ -1125,9 +1126,8 @@ BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstant(const SyntaxTr
   return value;
 }
 
-BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstantLeaf(const SyntaxTree& tree,
-                                                                      ExpressionId id,
-                                                                      ConstantSyntaxOrigin origin) {
+BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstantLeaf(
+    const SyntaxTree& tree, ExpressionId id, ConstantSyntaxOrigin origin) const {
   const Expression& expression = tree.expression(id);
   if (const auto* literal = std::get_if<LiteralExpression>(&expression.payload);
       literal != nullptr) {
@@ -1138,7 +1138,7 @@ BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstantLeaf(const Synt
     }
     BindExpected<void> validated = ValidateLiteralToken(tree, *literal, true);
     if (!validated.has_value()) {
-      return std::unexpected(std::move(validated.error()));
+      return std::unexpected(validated.error());
     }
     if (literal->kind == LiteralKind::CurrentDate || literal->kind == LiteralKind::CurrentTime ||
         literal->kind == LiteralKind::CurrentTimestamp) {
@@ -1157,7 +1157,7 @@ BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstantLeaf(const Synt
   if (const auto* cast = std::get_if<CastExpression>(&expression.payload); cast != nullptr) {
     auto inner = MaterializeSyntaxConstant(tree, cast->operand, origin);
     if (!inner.has_value()) {
-      return std::unexpected(std::move(inner.error()));
+      return std::unexpected(inner.error());
     }
     const TypeAffinity target_aff = DetermineTypeAffinity(SpanText(tree, cast->type_name));
     CastTarget cast_target = CastTarget::Numeric;
@@ -1186,10 +1186,11 @@ BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstantLeaf(const Synt
 }
 
 BindExpected<std::shared_ptr<const SqlValue>> StatementBinder::MaterializeConstantDefault(
-    const SyntaxTree& tree, ExpressionId id, TypeAffinity affinity, ConstantSyntaxOrigin origin) {
+    const SyntaxTree& tree, ExpressionId id, TypeAffinity affinity,
+    ConstantSyntaxOrigin origin) const {
   BindExpected<SqlValue> value = MaterializeSyntaxConstant(tree, id, origin);
   if (!value.has_value()) {
-    return std::unexpected(std::move(value.error()));
+    return std::unexpected(value.error());
   }
   return std::make_shared<const SqlValue>(ApplyAffinity(std::move(*value), affinity));
 }

@@ -24,12 +24,13 @@ enum class PathOrderScope : std::uint8_t {
 
 class WhereLoopBuilder final {
  public:
-  WhereLoopBuilder(WhereLoopPlan& plan, const BoundQueryView& bound, std::size_t core_index,
-                   std::span<ReadPredicateTerm> terms, OptimizerOptions options,
-                   LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt,
+  WhereLoopBuilder(OptimizerErrorSlot& error_slot, WhereLoopPlan& plan, const BoundQueryView& bound,
+                   std::size_t core_index, std::span<ReadPredicateTerm> terms,
+                   OptimizerOptions options, LogEst outer_loops = 0,
+                   std::optional<CoreOrderRequest> order = std::nullopt,
                    ReadAccessCandidateList* recycled_loops = nullptr);
 
-  [[nodiscard]] std::expected<void, OptimizerError> Run();
+  [[nodiscard]] OptimizerExpected<void> Run();
 
  private:
   using Match = LoopConstraintMatch;
@@ -106,14 +107,14 @@ class WhereLoopBuilder final {
 
   bool AddSource(std::size_t position, SourceMask prerequisites);
 
-  [[nodiscard]] std::expected<VirtualTableCandidatePlan, OptimizerError> ProbeVirtualTable(
+  [[nodiscard]] OptimizerExpected<VirtualTableCandidatePlan> ProbeVirtualTable(
       SourceMask ready, bool allow_order_by, std::size_t source_position);
 
-  [[nodiscard]] std::expected<void, OptimizerError> CompleteVirtualTable(ReadAccessCandidate& loop,
-                                                                         SourceMask ready);
+  [[nodiscard]] OptimizerExpected<void> CompleteVirtualTable(ReadAccessCandidate& loop,
+                                                             SourceMask ready);
 
-  [[nodiscard]] std::expected<void, OptimizerError> CompleteAutomatic(ReadAccessCandidate& loop,
-                                                                      SourceMask ready);
+  [[nodiscard]] OptimizerExpected<void> CompleteAutomatic(ReadAccessCandidate& loop,
+                                                          SourceMask ready);
 
   struct OrderTermFixedInfo {
     compiler_detail::SmallVector<SourceMask, 2U> prereqs{};
@@ -138,7 +139,7 @@ class WhereLoopBuilder final {
   bool adjust_output_;
   std::size_t budget_ = kPlannerSearchLimit;
   WhereLoopPlan& plan_;
-  std::optional<OptimizerError> error_{};
+  OptimizerErrorSlot& error_slot_;
   bool has_comparison_terms_ = false;
   bool has_range_comparison_terms_ = false;
   bool has_both_col_comparisons_ = false;

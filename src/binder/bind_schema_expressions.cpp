@@ -115,7 +115,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         }
         auto collation = InternCollation(catalog_col.collation_name, owner_span);
         if (!collation.has_value()) {
-          return std::unexpected(std::move(collation.error()));
+          return std::unexpected(collation.error());
         }
         ExpressionProperties props;
         props.affinity = target->columns[col_idx].affinity;
@@ -123,7 +123,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         auto expr = AppendExpression(owner_span, BoundColumnExpression{.column = col_id}, props,
                                      ExpressionFlagSource::ExplicitProperties);
         if (!expr.has_value()) {
-          return std::unexpected(std::move(expr.error()));
+          return std::unexpected(expr.error());
         }
         values.push_back(*expr);
         return ResolvedSchemaColumn::PushedValue;
@@ -143,7 +143,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           AppendExpression(owner_span, BoundRowIdExpression{.source = *target->check_source_id},
                            props, ExpressionFlagSource::ExplicitProperties);
       if (!expr.has_value()) {
-        return std::unexpected(std::move(expr.error()));
+        return std::unexpected(expr.error());
       }
       values.push_back(*expr);
       return ResolvedSchemaColumn::PushedValue;
@@ -176,7 +176,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       const CatalogColumn& col = tbl.columns[frame.virtual_column.value];
       auto col_coll = InternOptionalCollation(col.collation_name, owner_span);
       if (!col_coll.has_value()) {
-        return std::unexpected(std::move(col_coll.error()));
+        return std::unexpected(col_coll.error());
       }
       const bool check_strict =
           tbl.strict && col.declared_type.has_value() && !NamesEqual(*col.declared_type, "ANY");
@@ -194,7 +194,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       out_props.explicit_collation = false;
       auto wrapped = AppendExpression(owner_span, aff_expr, out_props, virtual_flag_source);
       if (!wrapped.has_value()) {
-        return std::unexpected(std::move(wrapped.error()));
+        return std::unexpected(wrapped.error());
       }
       values.push_back(*wrapped);
       continue;
@@ -232,7 +232,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           auto out = AppendExpression(owner_span, BoundCurrentTimeExpression{.kind = literal->kind},
                                       props, ExpressionFlagSource::ExplicitProperties);
           if (!out.has_value()) {
-            return std::unexpected(std::move(out.error()));
+            return std::unexpected(out.error());
           }
           values.push_back(*out);
           continue;
@@ -241,7 +241,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         if (literal->kind == LiteralKind::True || literal->kind == LiteralKind::False) {
           auto col = resolve_schema_column(token, frame.depth);
           if (!col.has_value()) {
-            return std::unexpected(std::move(col.error()));
+            return std::unexpected(col.error());
           }
           if (*col != ResolvedSchemaColumn::NotFound) {
             continue;
@@ -249,7 +249,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           auto out =
               AppendBooleanConstant(literal->kind == LiteralKind::True, owner_span, std::nullopt);
           if (!out.has_value()) {
-            return std::unexpected(std::move(out.error()));
+            return std::unexpected(out.error());
           }
           values.push_back(*out);
           continue;
@@ -257,11 +257,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         if (literal->kind == LiteralKind::String && !token.empty() && token.front() == '"') {
           auto decoded = dequote_schema(cur_tree, literal->token);
           if (!decoded.has_value()) {
-            return std::unexpected(std::move(decoded.error()));
+            return std::unexpected(decoded.error());
           }
           auto col = resolve_schema_column(*decoded, frame.depth);
           if (!col.has_value()) {
-            return std::unexpected(std::move(col.error()));
+            return std::unexpected(col.error());
           }
           if (*col != ResolvedSchemaColumn::NotFound) {
             continue;
@@ -274,7 +274,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
               owner_span, BoundLiteralExpression{.value = SqlValue::Text(std::move(*decoded))}, {},
               ExpressionFlagSource::ExplicitProperties);
           if (!out.has_value()) {
-            return std::unexpected(std::move(out.error()));
+            return std::unexpected(out.error());
           }
           values.push_back(*out);
           continue;
@@ -284,20 +284,20 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
               owner_span, BoundLiteralExpression{.value = SqlValue::Text(std::string{token})}, {},
               ExpressionFlagSource::ExplicitProperties);
           if (!out.has_value()) {
-            return std::unexpected(std::move(out.error()));
+            return std::unexpected(out.error());
           }
           values.push_back(*out);
           continue;
         }
         auto value = MaterializeLiteralValue(literal->kind, token, owner_span);
         if (!value.has_value()) {
-          return std::unexpected(std::move(value.error()));
+          return std::unexpected(value.error());
         }
         // Do not set numeric_token_kind because schema_tree spans do not index the DML source.
         auto out = AppendExpression(owner_span, BoundLiteralExpression{.value = std::move(*value)},
                                     {}, ExpressionFlagSource::ExplicitProperties);
         if (!out.has_value()) {
-          return std::unexpected(std::move(out.error()));
+          return std::unexpected(out.error());
         }
         values.push_back(*out);
         continue;
@@ -308,7 +308,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
               boolean.has_value()) {
             auto out = AppendBooleanConstant(*boolean, owner_span, std::nullopt);
             if (!out.has_value()) {
-              return std::unexpected(std::move(out.error()));
+              return std::unexpected(out.error());
             }
             values.push_back(*out);
             continue;
@@ -322,7 +322,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         } else if (allow_table_qualified && target != nullptr && ident->name.parts.size() == 2U) {
           auto qualifier = dequote_schema(cur_tree, ident->name.parts[0]);
           if (!qualifier.has_value()) {
-            return std::unexpected(std::move(qualifier.error()));
+            return std::unexpected(qualifier.error());
           }
           if (!NamesEqual(*qualifier, target->table_name)) {
             return std::unexpected(
@@ -337,11 +337,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         }
         auto col_name = dequote_schema(cur_tree, col_span);
         if (!col_name.has_value()) {
-          return std::unexpected(std::move(col_name.error()));
+          return std::unexpected(col_name.error());
         }
         auto resolved = resolve_schema_column(*col_name, frame.depth);
         if (!resolved.has_value()) {
-          return std::unexpected(std::move(resolved.error()));
+          return std::unexpected(resolved.error());
         }
         if (*resolved != ResolvedSchemaColumn::NotFound) {
           continue;
@@ -353,7 +353,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
               owner_span, BoundLiteralExpression{.value = SqlValue::Text(std::move(*col_name))}, {},
               ExpressionFlagSource::ExplicitProperties);
           if (!out.has_value()) {
-            return std::unexpected(std::move(out.error()));
+            return std::unexpected(out.error());
           }
           values.push_back(*out);
           continue;
@@ -363,7 +363,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
               boolean.has_value()) {
             auto out = AppendBooleanConstant(*boolean, owner_span, std::nullopt);
             if (!out.has_value()) {
-              return std::unexpected(std::move(out.error()));
+              return std::unexpected(out.error());
             }
             values.push_back(*out);
             continue;
@@ -381,13 +381,13 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
             auto val = MaterializeLiteralValue(lit->kind, SpanText(cur_tree, lit->token),
                                                owner_span, true);
             if (!val.has_value()) {
-              return std::unexpected(std::move(val.error()));
+              return std::unexpected(val.error());
             }
             auto out =
                 AppendExpression(owner_span, BoundLiteralExpression{.value = std::move(*val)}, {},
                                  ExpressionFlagSource::ExplicitProperties);
             if (!out.has_value()) {
-              return std::unexpected(std::move(out.error()));
+              return std::unexpected(out.error());
             }
             values.push_back(*out);
             continue;
@@ -588,15 +588,16 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         }
         auto fn_name = dequote_schema(cur_tree, fn->name.parts.front());
         if (!fn_name.has_value()) {
-          return std::unexpected(std::move(fn_name.error()));
+          return std::unexpected(fn_name.error());
         }
         if (NamesEqual(*fn_name, "likelihood")) {
           if (fn->arguments.size() != 2U) {
             return WrongArity(owner_span, *fn_name);
           }
-          auto prob = ParseSchemaLikelihoodProbability(cur_tree, fn->arguments[1], owner_span);
+          auto prob = ParseSchemaLikelihoodProbability(error_slot(), cur_tree, fn->arguments[1],
+                                                       owner_span);
           if (!prob.has_value()) {
-            return std::unexpected(std::move(prob.error()));
+            return std::unexpected(prob.error());
           }
           work.push_back(WorkFrame{
               .kind = WorkKind::Finish,
@@ -654,7 +655,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       }
       auto out = AppendBoundUnary(op, operand, owner_span, ConstructionProperties{});
       if (!out.has_value()) {
-        return std::unexpected(std::move(out.error()));
+        return std::unexpected(out.error());
       }
       values.push_back(*out);
       continue;
@@ -685,11 +686,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         }
         auto fn_id = InternFunction(**resolved, owner_span);
         if (!fn_id.has_value()) {
-          return std::unexpected(std::move(fn_id.error()));
+          return std::unexpected(fn_id.error());
         }
         auto coll = InternCollation("BINARY", owner_span);
         if (!coll.has_value()) {
-          return std::unexpected(std::move(coll.error()));
+          return std::unexpected(coll.error());
         }
         auto call = AppendExpression(owner_span,
                                      BoundScalarCallExpression{
@@ -700,7 +701,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                                      PropagatedExplicitProperties(std::array{left, right}),
                                      ExpressionFlagSource::ExplicitProperties);
         if (!call.has_value()) {
-          return std::unexpected(std::move(call.error()));
+          return std::unexpected(call.error());
         }
         values.push_back(*call);
         continue;
@@ -724,11 +725,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         }
         auto fn_id = InternFunction(**resolved, owner_span);
         if (!fn_id.has_value()) {
-          return std::unexpected(std::move(fn_id.error()));
+          return std::unexpected(fn_id.error());
         }
         auto coll = InternCollation("BINARY", owner_span);
         if (!coll.has_value()) {
-          return std::unexpected(std::move(coll.error()));
+          return std::unexpected(coll.error());
         }
         std::vector<BoundExpressionId> call_args = {right, left};
         ExpressionProperties props = PropagatedExplicitProperties(std::array{left, right});
@@ -744,7 +745,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                                      },
                                      props, ExpressionFlagSource::ExplicitProperties);
         if (!call.has_value()) {
-          return std::unexpected(std::move(call.error()));
+          return std::unexpected(call.error());
         }
         if (!negated) {
           values.push_back(*call);
@@ -753,7 +754,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         auto neg = AppendBoundUnary(BoundUnaryOperation::LogicalNot, *call, owner_span,
                                     ConstructionProperties{});
         if (!neg.has_value()) {
-          return std::unexpected(std::move(neg.error()));
+          return std::unexpected(neg.error());
         }
         values.push_back(*neg);
         continue;
@@ -770,7 +771,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
               PropagatedExplicitProperties(std::array{left, right}),
               ExpressionFlagSource::ExplicitProperties);
           if (!out.has_value()) {
-            return std::unexpected(std::move(out.error()));
+            return std::unexpected(out.error());
           }
           values.push_back(*out);
           continue;
@@ -778,7 +779,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         if (IsDirectNullLiteral(right)) {
           auto coll = InternCollation("BINARY", owner_span);
           if (!coll.has_value()) {
-            return std::unexpected(std::move(coll.error()));
+            return std::unexpected(coll.error());
           }
           auto out = AppendExpression(owner_span,
                                       BoundComparisonExpression{
@@ -791,7 +792,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                                       PropagatedExplicitProperties(std::array{left, right}),
                                       ExpressionFlagSource::ExplicitProperties);
           if (!out.has_value()) {
-            return std::unexpected(std::move(out.error()));
+            return std::unexpected(out.error());
           }
           values.push_back(*out);
           continue;
@@ -804,7 +805,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
               : AppendBoundBinary(ToBoundBinary(binary->op), left, right, owner_span,
                                   ConstructionProperties{});
       if (!out.has_value()) {
-        return std::unexpected(std::move(out.error()));
+        return std::unexpected(out.error());
       }
       values.push_back(*out);
       continue;
@@ -814,11 +815,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       values.pop_back();
       auto name = dequote_schema(cur_tree, collate->collation);
       if (!name.has_value()) {
-        return std::unexpected(std::move(name.error()));
+        return std::unexpected(name.error());
       }
       auto coll = InternCollation(*name, owner_span);
       if (!coll.has_value()) {
-        return std::unexpected(std::move(coll.error()));
+        return std::unexpected(coll.error());
       }
       ExpressionProperties props = Properties(operand);
       props.collation = *coll;
@@ -827,7 +828,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                                   BoundCollateExpression{.operand = operand, .collation = *coll},
                                   props, ExpressionFlagSource::ExplicitProperties);
       if (!out.has_value()) {
-        return std::unexpected(std::move(out.error()));
+        return std::unexpected(out.error());
       }
       values.push_back(*out);
       continue;
@@ -864,7 +865,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                                   BoundCastExpression{.operand = operand, .target = cast_target},
                                   props, ExpressionFlagSource::ExplicitProperties);
       if (!out.has_value()) {
-        return std::unexpected(std::move(out.error()));
+        return std::unexpected(out.error());
       }
       values.push_back(*out);
       continue;
@@ -876,11 +877,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       auto null_lit = AppendExpression(owner_span, BoundLiteralExpression{.value = SqlValue{}}, {},
                                        ExpressionFlagSource::ExplicitProperties);
       if (!null_lit.has_value()) {
-        return std::unexpected(std::move(null_lit.error()));
+        return std::unexpected(null_lit.error());
       }
       auto coll = InternCollation("BINARY", owner_span);
       if (!coll.has_value()) {
-        return std::unexpected(std::move(coll.error()));
+        return std::unexpected(coll.error());
       }
       auto out = AppendExpression(
           owner_span,
@@ -894,7 +895,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           PropagatedExplicitProperties(std::array{operand, *null_lit}),
           ExpressionFlagSource::ExplicitProperties);
       if (!out.has_value()) {
-        return std::unexpected(std::move(out.error()));
+        return std::unexpected(out.error());
       }
       values.push_back(*out);
       continue;
@@ -908,11 +909,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       values.pop_back();
       auto low_collation = SelectComparisonCollation(std::array{operand, low}, owner_span);
       if (!low_collation.has_value()) {
-        return std::unexpected(std::move(low_collation.error()));
+        return std::unexpected(low_collation.error());
       }
       auto high_collation = SelectComparisonCollation(std::array{operand, high}, owner_span);
       if (!high_collation.has_value()) {
-        return std::unexpected(std::move(high_collation.error()));
+        return std::unexpected(high_collation.error());
       }
       auto out = AppendExpression(owner_span,
                                   BoundBetweenExpression{
@@ -930,7 +931,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                                   PropagatedExplicitProperties(std::array{operand, low, high}),
                                   ExpressionFlagSource::ExplicitProperties);
       if (!out.has_value()) {
-        return std::unexpected(std::move(out.error()));
+        return std::unexpected(out.error());
       }
       values.push_back(*out);
       continue;
@@ -949,7 +950,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                                     BoundConditionalExpression{.arguments = std::move(children)},
                                     props, ExpressionFlagSource::ExplicitProperties);
         if (!out.has_value()) {
-          return std::unexpected(std::move(out.error()));
+          return std::unexpected(out.error());
         }
         values.push_back(*out);
         continue;
@@ -962,7 +963,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         const BoundExpressionId then = children[1U + idx * 2U + 1U];
         auto coll = SelectComparisonCollation(std::array{base, when}, owner_span);
         if (!coll.has_value()) {
-          return std::unexpected(std::move(coll.error()));
+          return std::unexpected(coll.error());
         }
         branches.push_back(BoundCaseBranch{
             .when = when,
@@ -984,7 +985,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                                   },
                                   props, ExpressionFlagSource::ExplicitProperties);
       if (!out.has_value()) {
-        return std::unexpected(std::move(out.error()));
+        return std::unexpected(out.error());
       }
       values.push_back(*out);
       continue;
@@ -1000,7 +1001,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       const InSyntaxForm form = vals.empty() ? InSyntaxForm::EmptyPreserved : InSyntaxForm::List;
       auto out = FinishInBinding(*in_expr, owner_span, form, operand, std::move(vals));
       if (!out.has_value()) {
-        return std::unexpected(std::move(out.error()));
+        return std::unexpected(out.error());
       }
       values.push_back(*out);
       continue;
@@ -1008,7 +1009,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
     if (const auto* fn = std::get_if<FunctionCallExpression>(&expr.payload); fn != nullptr) {
       auto fn_name = dequote_schema(cur_tree, fn->name.parts.front());
       if (!fn_name.has_value()) {
-        return std::unexpected(std::move(fn_name.error()));
+        return std::unexpected(fn_name.error());
       }
       if (NamesEqual(*fn_name, "likelihood")) {
         const BoundExpressionId arg0 = values.back();
@@ -1022,7 +1023,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                                     },
                                     props, ExpressionFlagSource::ExplicitProperties);
         if (!out.has_value()) {
-          return std::unexpected(std::move(out.error()));
+          return std::unexpected(out.error());
         }
         values.push_back(*out);
         continue;
@@ -1043,7 +1044,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
             AppendExpression(owner_span, BoundCoalesceExpression{.arguments = std::move(args)},
                              props, ExpressionFlagSource::ExplicitProperties);
         if (!out.has_value()) {
-          return std::unexpected(std::move(out.error()));
+          return std::unexpected(out.error());
         }
         values.push_back(*out);
         continue;
@@ -1056,7 +1057,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
             AppendExpression(owner_span, BoundConditionalExpression{.arguments = std::move(args)},
                              props, ExpressionFlagSource::ExplicitProperties);
         if (!out.has_value()) {
-          return std::unexpected(std::move(out.error()));
+          return std::unexpected(out.error());
         }
         values.push_back(*out);
         continue;
@@ -1073,7 +1074,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                              },
                              props, ExpressionFlagSource::ExplicitProperties);
         if (!out.has_value()) {
-          return std::unexpected(std::move(out.error()));
+          return std::unexpected(out.error());
         }
         values.push_back(*out);
         continue;
@@ -1092,12 +1093,12 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       }
       auto fn_id = InternFunction(**resolved, owner_span);
       if (!fn_id.has_value()) {
-        return std::unexpected(std::move(fn_id.error()));
+        return std::unexpected(fn_id.error());
       }
       auto coll = (**resolved).uses_collation() ? SelectFunctionCollation(args, owner_span)
                                                 : InternCollation("BINARY", owner_span);
       if (!coll.has_value()) {
-        return std::unexpected(std::move(coll.error()));
+        return std::unexpected(coll.error());
       }
       auto out = AppendExpression(owner_span,
                                   BoundScalarCallExpression{
@@ -1107,7 +1108,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                                   },
                                   props, ExpressionFlagSource::ExplicitProperties);
       if (!out.has_value()) {
-        return std::unexpected(std::move(out.error()));
+        return std::unexpected(out.error());
       }
       values.push_back(*out);
       continue;
@@ -1194,7 +1195,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindVirtualColumn(
       BindSchemaExpression(def_tree, col.generated_expression->expression, span, &read_target, true,
                            nullptr, nullptr, false, true, true, flag_source);
   if (!inner.has_value()) {
-    return std::unexpected(std::move(inner.error()));
+    return std::unexpected(inner.error());
   }
   const std::size_t expr_end = impl_->expressions.size();
   // Propagate active ON origin to all expressions created inside the virtual expansion.
@@ -1224,16 +1225,16 @@ BindExpected<BoundExpressionId> StatementBinder::BindVirtualColumn(
       return BindRowId(source_id, span, flag_source);
     }();
     if (!guard_operand.has_value()) {
-      return std::unexpected(std::move(guard_operand.error()));
+      return std::unexpected(guard_operand.error());
     }
     auto null_lit =
         AppendExpression(span, BoundLiteralExpression{.value = SqlValue{}}, {}, flag_source);
     if (!null_lit.has_value()) {
-      return std::unexpected(std::move(null_lit.error()));
+      return std::unexpected(null_lit.error());
     }
     auto bin_coll = InternCollation("BINARY", span);
     if (!bin_coll.has_value()) {
-      return std::unexpected(std::move(bin_coll.error()));
+      return std::unexpected(bin_coll.error());
     }
     auto is_null_cond = AppendExpression(
         span,
@@ -1246,26 +1247,26 @@ BindExpected<BoundExpressionId> StatementBinder::BindVirtualColumn(
         },
         PropagatedExplicitProperties(std::array{*guard_operand, *null_lit}), flag_source);
     if (!is_null_cond.has_value()) {
-      return std::unexpected(std::move(is_null_cond.error()));
+      return std::unexpected(is_null_cond.error());
     }
     auto null_result =
         AppendExpression(span, BoundLiteralExpression{.value = SqlValue{}}, {}, flag_source);
     if (!null_result.has_value()) {
-      return std::unexpected(std::move(null_result.error()));
+      return std::unexpected(null_result.error());
     }
     auto guarded = AppendExpression(
         span, BoundConditionalExpression{.arguments = {*is_null_cond, *null_result, value_expr}},
         PropagatedExplicitProperties(std::array{*is_null_cond, *null_result, value_expr}),
         flag_source);
     if (!guarded.has_value()) {
-      return std::unexpected(std::move(guarded.error()));
+      return std::unexpected(guarded.error());
     }
     value_expr = *guarded;
   }
 
   auto col_coll = InternOptionalCollation(col.collation_name, span);
   if (!col_coll.has_value()) {
-    return std::unexpected(std::move(col_coll.error()));
+    return std::unexpected(col_coll.error());
   }
   const bool check_strict =
       table.strict && col.declared_type.has_value() && !NamesEqual(*col.declared_type, "ANY");

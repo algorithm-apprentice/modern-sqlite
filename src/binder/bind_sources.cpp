@@ -64,7 +64,7 @@ BindExpected<void> StatementBinder::BindSource(const SelectCore& select,
     if (definition.kind == BoundSourceKind::Subquery) {
       auto query_id = BindSourceSubquery(definition, select.from[index]);
       if (!query_id.has_value()) {
-        return std::unexpected(std::move(query_id.error()));
+        return std::unexpected(query_id.error());
       }
       bound_subqueries[index] = *query_id;
     }
@@ -466,7 +466,7 @@ BindExpected<std::size_t> StatementBinder::BindUsingColumn(std::size_t source_in
       right_core ? BindColumn(left, span, ExpressionFlagSource::ExplicitProperties)
                  : BindJoinedValue(left, span, ExpressionFlagSource::ExplicitProperties);
   if (!left_expression.has_value()) {
-    return std::unexpected(std::move(left_expression.error()));
+    return std::unexpected(left_expression.error());
   }
   std::size_t equality_height = 2;
   if (!prepared.additional_left.empty()) {
@@ -477,27 +477,27 @@ BindExpected<std::size_t> StatementBinder::BindUsingColumn(std::size_t source_in
       auto argument =
           BindColumn(BoundPreparedColumn(position), span, ExpressionFlagSource::ExplicitProperties);
       if (!argument.has_value()) {
-        return std::unexpected(std::move(argument.error()));
+        return std::unexpected(argument.error());
       }
       contributors.push_back(*argument);
     }
     left_expression = AppendJoinedCoalesce(std::move(contributors), span,
                                            ExpressionFlagSource::ExplicitProperties, true);
     if (!left_expression.has_value()) {
-      return std::unexpected(std::move(left_expression.error()));
+      return std::unexpected(left_expression.error());
     }
     equality_height = 3;
   }
   auto right_expression = BindColumn(right, span, ExpressionFlagSource::ExplicitProperties);
   if (!right_expression.has_value()) {
-    return std::unexpected(std::move(right_expression.error()));
+    return std::unexpected(right_expression.error());
   }
   auto equality = AppendBoundComparison(
       SqlComparison::Equal, *left_expression, *right_expression, span,
       InputConstruction(*left_expression, *right_expression,
                         BoundOnOrigin{static_cast<std::uint8_t>(source_index)}));
   if (!equality.has_value()) {
-    return std::unexpected(std::move(equality.error()));
+    return std::unexpected(equality.error());
   }
   auto& condition = source_scope_.table_sources[source_index].on;
   if (condition.has_value()) {
@@ -505,7 +505,7 @@ BindExpected<std::size_t> StatementBinder::BindUsingColumn(std::size_t source_in
         AppendBoundBinary(BoundBinaryOperation::LogicalAnd, *condition, *equality, span,
                           InputConstruction(*condition, *equality, std::nullopt));
     if (!conjunction.has_value()) {
-      return std::unexpected(std::move(conjunction.error()));
+      return std::unexpected(conjunction.error());
     }
     condition = *conjunction;
   } else {
@@ -536,12 +536,12 @@ BindExpected<std::size_t> StatementBinder::BindUsingColumn(std::size_t source_in
   if (kind == SourceJoinKind::Full) {
     auto current = BindJoinedValue(left, span, ExpressionFlagSource::ExplicitProperties);
     if (!current.has_value()) {
-      return std::unexpected(std::move(current.error()));
+      return std::unexpected(current.error());
     }
     auto merged = AppendJoinedCoalesce(*current, *right_expression, span,
                                        ExpressionFlagSource::ExplicitProperties);
     if (!merged.has_value()) {
-      return std::unexpected(std::move(merged.error()));
+      return std::unexpected(merged.error());
     }
     impl_->source_columns[left.value()].joined_value = *merged;
   } else if (kind == SourceJoinKind::Right) {
@@ -722,26 +722,27 @@ BindExpected<void> StatementBinder::PrepareJoinedColumns(const SelectCore& core,
   const auto admit = [&](std::size_t added, SourceSpan span) {
     height = CombinedConditionHeight(height, added);
     if (height > kMaximumExpressionConstructionDepth) {
-      pending_error = ResolutionHeightError(span);
+      static_cast<void>(ResolutionHeightError(span));
+      pending_error = TakeFailure();
     }
   };
   const auto finish_using = [&](std::size_t index, std::string_view name,
                                 PreparedUsingColumn& column) {
     if (right_core && !pending_error.has_value()) {
-      auto visited =
+      const auto visited =
           VisitUsingContributors(name, column.span, sources, column.left.source + 1U, index,
                                  [&](PreparedColumnPosition position) -> BindExpected<void> {
                                    column.additional_left.push_back(position);
                                    return {};
                                  });
       if (!visited.has_value()) {
-        pending_error = std::move(visited.error());
+        pending_error = TakeFailure();
       }
       if (!column.additional_left.empty()) {
-        if (auto arguments = ValidateFunctionArgumentCount(column.additional_left.size() + 1U,
-                                                           column.span, "coalesce");
+        if (const auto arguments = ValidateFunctionArgumentCount(column.additional_left.size() + 1U,
+                                                                 column.span, "coalesce");
             !arguments.has_value()) {
-          pending_error = std::move(arguments.error());
+          pending_error = TakeFailure();
         }
       }
     }
@@ -766,7 +767,7 @@ BindExpected<void> StatementBinder::PrepareJoinedColumns(const SelectCore& core,
       for (const SourceSpan span : source.using_clause->columns) {
         auto name = Dequote(span);
         if (!name.has_value()) {
-          return std::unexpected(std::move(name.error()));
+          return std::unexpected(name.error());
         }
         const auto left_column = FindVisibleLeftColumn(*name, sources, index);
         const auto right_column = FindSourceColumn(right.definition, *name);
@@ -793,7 +794,7 @@ BindExpected<void> StatementBinder::PrepareJoinedColumns(const SelectCore& core,
         }
       }
       if (pending_error.has_value()) {
-        return std::unexpected(std::move(*pending_error));
+        return std::unexpected(RecordFailure(std::move(*pending_error)));
       }
       for (auto& column : right.using_columns) {
         finish_using(index, PreparedColumnName(right, column.right), column);
@@ -818,11 +819,11 @@ BindExpected<void> StatementBinder::PrepareSelectCoreSources(
   prepared.sources.reserve(core.from.size());
   for (const TableSource& source : core.from) {
     if (source.subquery.has_value() && pending_error.has_value()) {
-      return std::unexpected(std::move(*pending_error));
+      return std::unexpected(RecordFailure(std::move(*pending_error)));
     }
     auto definition = ResolveTableSourceDefinition(source);
     if (!definition.has_value()) {
-      return std::unexpected(std::move(definition.error()));
+      return std::unexpected(definition.error());
     }
     const CatalogTable* table = SourceCatalogTable(*definition);
     const std::size_t count =
@@ -836,7 +837,7 @@ BindExpected<void> StatementBinder::PrepareSelectCoreSources(
         PreparedTableSource{.definition = std::move(*definition), .source_column_count = count});
   }
   if (pending_error.has_value()) {
-    return std::unexpected(std::move(*pending_error));
+    return std::unexpected(RecordFailure(std::move(*pending_error)));
   }
   if (auto joined = PrepareJoinedColumns(core, prepared, pending_error); !joined.has_value()) {
     return joined;
@@ -862,7 +863,7 @@ BindExpected<void> StatementBinder::PrepareSelectCoreSources(
     if (wildcard->qualifier.has_value()) {
       auto parts = NameParts(*wildcard->qualifier);
       if (!parts.has_value()) {
-        return std::unexpected(std::move(parts.error()));
+        return std::unexpected(parts.error());
       }
       expansion.qualifier = std::move(*parts);
     }
@@ -885,11 +886,11 @@ BindExpected<void> StatementBinder::PrepareSelectCoreSources(
         const auto& parts = *expansion.qualifier;
         const std::string name = parts.empty() ? std::string{SpanText(wildcard->qualifier->span)}
                                                : std::string{parts.back()};
-        pending_error = BinderError(BindErrorCode::NoSuchTable, wildcard->qualifier->span,
-                                    "no such table: " + name);
+        pending_error = MakeBindError(BindErrorCode::NoSuchTable, wildcard->qualifier->span,
+                                      "no such table: " + name);
       } else {
         pending_error =
-            BinderError(BindErrorCode::NoTablesSpecified, expression.span, "no tables specified");
+            MakeBindError(BindErrorCode::NoTablesSpecified, expression.span, "no tables specified");
       }
     }
     prepared.column_count += added;
@@ -932,7 +933,7 @@ BindExpected<void> StatementBinder::BindJoinedColumns(const SelectCore& core,
     for (const PreparedUsingColumn& column : prepared.sources[index].using_columns) {
       auto joined = BindUsingColumn(index, column, right_core);
       if (!joined.has_value()) {
-        return std::unexpected(std::move(joined.error()));
+        return std::unexpected(joined.error());
       }
       if (auto admitted = admit(*joined, column.span); !admitted.has_value()) {
         return admitted;
@@ -1010,14 +1011,14 @@ BindExpected<std::vector<std::string>> StatementBinder::PrepareDerivedTableColum
             return {};
           });
       if (!visited.has_value()) {
-        return std::unexpected(std::move(visited.error()));
+        return std::unexpected(visited.error());
       }
       continue;
     }
     if (result.alias.has_value()) {
       auto alias = Dequote(*result.alias);
       if (!alias.has_value()) {
-        return std::unexpected(std::move(alias.error()));
+        return std::unexpected(alias.error());
       }
       names.push_back(std::move(*alias));
       continue;
@@ -1041,7 +1042,7 @@ BindExpected<std::vector<std::string>> StatementBinder::PrepareDerivedTableColum
         ident != nullptr) {
       auto parts = NameParts(ident->name);
       if (!parts.has_value()) {
-        return std::unexpected(std::move(parts.error()));
+        return std::unexpected(parts.error());
       }
       if (!parts->empty()) {
         names.emplace_back(parts->back());
@@ -1229,7 +1230,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     } else {
       BindExpected<std::string> bound_alias = Dequote(*source.alias);
       if (!bound_alias.has_value()) {
-        return std::unexpected(std::move(bound_alias.error()));
+        return std::unexpected(bound_alias.error());
       }
       alias = InternSourceString(*bound_alias);
     }
@@ -1273,7 +1274,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     }
     auto columns = PrepareDerivedTableColumns(*subquery);
     if (!columns.has_value()) {
-      return std::unexpected(std::move(columns.error()));
+      return std::unexpected(columns.error());
     }
     return TableSourceDefinition{
         .kind = BoundSourceKind::Subquery,
@@ -1294,7 +1295,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
   } else {
     BindExpected<DecodedNameParts> parts = NameParts(source.name);
     if (!parts.has_value()) {
-      return std::unexpected(std::move(parts.error()));
+      return std::unexpected(parts.error());
     }
     if (parts->empty() || parts->size() > 2U) {
       return NoSuchTable(source.name.span);
@@ -1324,7 +1325,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
                                          "view cannot reference objects in database temp"));
     }
     if (auto ok = reject_unexpected_args(); !ok.has_value()) {
-      return std::unexpected(std::move(ok.error()));
+      return std::unexpected(ok.error());
     }
     return TableSourceDefinition{
         .kind = BoundSourceKind::Subquery,
@@ -1340,11 +1341,11 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
   };
   const auto make_view_def = [&](ViewId view_id) -> BindExpected<TableSourceDefinition> {
     if (auto ok = reject_unexpected_args(); !ok.has_value()) {
-      return std::unexpected(std::move(ok.error()));
+      return std::unexpected(ok.error());
     }
     auto columns = PrepareViewColumns(view_id, source.name.span);
     if (!columns.has_value()) {
-      return std::unexpected(std::move(columns.error()));
+      return std::unexpected(columns.error());
     }
     return TableSourceDefinition{
         .kind = BoundSourceKind::Subquery,
@@ -1369,7 +1370,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     if (const auto temp_table_id = catalog_->FindTable(requested_name, kTempDatabaseIndex);
         temp_table_id.has_value()) {
       if (auto ok = reject_unexpected_args(); !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
       return TableSourceDefinition{
           .kind = BoundSourceKind::CatalogTable,
@@ -1388,7 +1389,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
   if (explicit_db.has_value() && *explicit_db > kTempDatabaseIndex) {
     if (IsSchemaTableName(requested_name)) {
       if (auto ok = reject_unexpected_args(); !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
       return TableSourceDefinition{
           .kind = BoundSourceKind::Subquery,
@@ -1405,7 +1406,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     if (const auto attached_table_id = catalog_->FindTable(requested_name, *explicit_db);
         attached_table_id.has_value()) {
       if (auto ok = reject_unexpected_args(); !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
       return TableSourceDefinition{
           .kind = BoundSourceKind::CatalogTable,
@@ -1422,7 +1423,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     if (active_rec != nullptr && active_rec->direct_from_allowed &&
         NamesEqual(requested_name, CteEntry(active_rec->cte).name)) {
       if (auto ok = reject_unexpected_args(); !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
       const ActiveCteEntry& rec_cte = CteEntry(active_rec->cte);
       return TableSourceDefinition{
@@ -1437,12 +1438,12 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     }
     if (const auto cte_ref = LookupCte(requested_name); cte_ref.has_value()) {
       if (auto ok = reject_unexpected_args(); !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
       const ActiveCteEntry& cte = CteEntry(*cte_ref);
       auto columns = PrepareDerivedTableColumns(cte.query);
       if (!columns.has_value()) {
-        return std::unexpected(std::move(columns.error()));
+        return std::unexpected(columns.error());
       }
       if (!cte.explicit_columns.empty()) {
         if (cte.explicit_columns.size() != columns->size()) {
@@ -1479,7 +1480,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
   if (requested_name.size() >= 13U && (requested_name[0] == 's' || requested_name[0] == 'S') &&
       IsSchemaTableName(requested_name)) [[unlikely]] {
     if (auto ok = reject_unexpected_args(); !ok.has_value()) {
-      return std::unexpected(std::move(ok.error()));
+      return std::unexpected(ok.error());
     }
     return TableSourceDefinition{
         .kind = BoundSourceKind::SchemaTable,
@@ -1503,7 +1504,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
                                       : catalog_->FindTable(requested_name));
   const auto make_catalog_table_def = [&](TableId tid) -> BindExpected<TableSourceDefinition> {
     if (auto ok = reject_unexpected_args(); !ok.has_value()) {
-      return std::unexpected(std::move(ok.error()));
+      return std::unexpected(ok.error());
     }
     return TableSourceDefinition{
         .kind = BoundSourceKind::CatalogTable,
@@ -1594,7 +1595,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
   const CatalogTable* table = SourceCatalogTable(definition);
   auto source_id = AllocateSourceId(source.span);
   if (!source_id.has_value()) {
-    return std::unexpected(std::move(source_id.error()));
+    return std::unexpected(source_id.error());
   }
   bool not_indexed = false;
   std::optional<IndexId> indexed_by;
@@ -1604,7 +1605,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
              source.index_hint.index_name.has_value()) {
     BindExpected<std::string> requested_index = Dequote(*source.index_hint.index_name);
     if (!requested_index.has_value()) {
-      return std::unexpected(std::move(requested_index.error()));
+      return std::unexpected(requested_index.error());
     }
     if (!definition.table.has_value()) {
       return std::unexpected(SchemaLookupError(BindErrorCode::NoSuchIndex, source.index_hint.span,
@@ -1822,8 +1823,8 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
   return {};
 }
 
-BindError StatementBinder::SchemaLookupError(BindErrorCode code, SourceSpan span,
-                                             std::string detail) const {
+BindFailure StatementBinder::SchemaLookupError(BindErrorCode code, SourceSpan span,
+                                               std::string detail) const {
   schema_check_requested_ = true;
   return BinderError(code, span, std::move(detail));
 }
@@ -1837,7 +1838,7 @@ BindExpected<void> StatementBinder::BindParenthesizedJoinResults(
     const SelectCore& select, const PreparedSelectCore& prepared) {
   if (ordinary_names_ != nullptr && ordinary_names_->error.has_value()) {
     ordinary_names_->aborted = true;
-    return std::unexpected(*ordinary_names_->error);
+    return std::unexpected(RecordFailure(*ordinary_names_->error));
   }
   for (const PreparedParenthesizedColumn& entry : prepared.parenthesized_columns) {
     const BoundSourceColumnId col_id =
@@ -1845,7 +1846,7 @@ BindExpected<void> StatementBinder::BindParenthesizedJoinResults(
     if (entry.visibility == ParenthesizedColumnVisibility::QualifiedOnly) {
       auto bound = BindColumn(col_id, select.span, ExpressionFlagSource::ExplicitProperties);
       if (!bound.has_value()) {
-        return std::unexpected(std::move(bound.error()));
+        return std::unexpected(bound.error());
       }
       BoundResultColumn output{
           .expression = *bound,
@@ -1886,12 +1887,12 @@ BindExpected<void> StatementBinder::BindResults(const SelectCore& select,
       assert(expansion.result == index);
       if (ordinary_names_ != nullptr && ordinary_names_->error.has_value()) {
         ordinary_names_->aborted = true;
-        return std::unexpected(*ordinary_names_->error);
+        return std::unexpected(RecordFailure(*ordinary_names_->error));
       }
       BindExpected<void> expanded =
           ExpandWildcard(expansion.qualifier, expression.span, select.from);
       if (!expanded.has_value()) {
-        return std::unexpected(std::move(expanded.error()));
+        return std::unexpected(expanded.error());
       }
       continue;
     }
@@ -1908,7 +1909,7 @@ BindExpected<void> StatementBinder::BindResults(const SelectCore& select,
                                               .requires_value = requires_value,
                                           });
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     std::optional<std::string_view> explicit_alias;
     if (result.alias.has_value()) {
@@ -1918,7 +1919,7 @@ BindExpected<void> StatementBinder::BindResults(const SelectCore& select,
       } else {
         BindExpected<std::string> alias = Dequote(*result.alias);
         if (!alias.has_value()) {
-          return std::unexpected(std::move(alias.error()));
+          return std::unexpected(alias.error());
         }
         explicit_alias = InternSourceString(*alias);
       }
@@ -2096,7 +2097,7 @@ BindExpected<void> StatementBinder::BindWildcardColumn(
                      ? BindJoinedValue(column_id, span, ExpressionFlagSource::ExplicitProperties)
                      : BindColumn(column_id, span, ExpressionFlagSource::ExplicitProperties);
     if (!value.has_value()) {
-      return std::unexpected(std::move(value.error()));
+      return std::unexpected(value.error());
     }
     resolved = std::optional{*value};
   } else {
@@ -2134,7 +2135,7 @@ BindExpected<void> StatementBinder::BindWildcardColumn(
                                  source_scope_.table_sources);
   }
   if (!resolved.has_value()) {
-    return std::unexpected(std::move(resolved.error()));
+    return std::unexpected(resolved.error());
   }
   if (!resolved->has_value()) {
     return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,

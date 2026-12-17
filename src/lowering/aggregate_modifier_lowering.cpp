@@ -38,7 +38,7 @@ namespace {
 class AggregateModifierEmitter final : private ProgramBuilderEmitter {
  public:
   explicit AggregateModifierEmitter(const AggregateModifierInput& input) noexcept
-      : ProgramBuilderEmitter(input.builder), input_(input) {
+      : ProgramBuilderEmitter(input.builder, input.error_slot), input_(input) {
     assert(input_.runtimes.size() == input_.invocations.size());
   }
 
@@ -246,10 +246,10 @@ class AggregateModifierEmitter final : private ProgramBuilderEmitter {
     auto first = CreateLabel();
     auto ready = CreateLabel();
     if (!first.has_value()) {
-      return std::unexpected(std::move(first.error()));
+      return std::unexpected(first.error());
     }
     if (!ready.has_value()) {
-      return std::unexpected(std::move(ready.error()));
+      return std::unexpected(ready.error());
     }
     if (auto jumped = EmitJumpIf(seen.seen_row_register, JumpCondition::IfFalse, *first);
         !jumped.has_value()) {
@@ -344,7 +344,7 @@ class AggregateModifierEmitter final : private ProgramBuilderEmitter {
     if (needs_next) {
       auto label = CreateLabel();
       if (!label.has_value()) {
-        return std::unexpected(std::move(label.error()));
+        return std::unexpected(label.error());
       }
       next = *label;
     }
@@ -469,15 +469,15 @@ class AggregateModifierEmitter final : private ProgramBuilderEmitter {
     auto empty = CreateLabel();
     auto row = CreateLabel();
     if (!empty.has_value()) {
-      return std::unexpected(std::move(empty.error()));
+      return std::unexpected(empty.error());
     }
     if (!row.has_value()) {
-      return std::unexpected(std::move(row.error()));
+      return std::unexpected(row.error());
     }
     auto rewound = ConvertProgramResult(input_.builder.EmitRewindSorter(sorter, *empty),
                                         "unable to emit aggregate ordering rewind");
     if (!rewound.has_value()) {
-      return std::unexpected(std::move(rewound.error()));
+      return std::unexpected(rewound.error());
     }
     if (auto bound = BindLabel(*row); !bound.has_value()) {
       return bound;
@@ -498,7 +498,7 @@ class AggregateModifierEmitter final : private ProgramBuilderEmitter {
     auto advanced = ConvertProgramResult(input_.builder.EmitNextSorter(sorter, *row),
                                          "unable to emit aggregate ordering advance");
     if (!advanced.has_value()) {
-      return std::unexpected(std::move(advanced.error()));
+      return std::unexpected(advanced.error());
     }
     return BindLabel(*empty);
   }
@@ -508,15 +508,15 @@ class AggregateModifierEmitter final : private ProgramBuilderEmitter {
     auto empty = CreateLabel();
     auto row = CreateLabel();
     if (!empty.has_value()) {
-      return std::unexpected(std::move(empty.error()));
+      return std::unexpected(empty.error());
     }
     if (!row.has_value()) {
-      return std::unexpected(std::move(row.error()));
+      return std::unexpected(row.error());
     }
     auto rewound = ConvertProgramResult(input_.builder.EmitRewindRelation(relation, *empty),
                                         "unable to emit unique aggregate ordering rewind");
     if (!rewound.has_value()) {
-      return std::unexpected(std::move(rewound.error()));
+      return std::unexpected(rewound.error());
     }
     if (auto bound = BindLabel(*row); !bound.has_value()) {
       return bound;
@@ -540,7 +540,7 @@ class AggregateModifierEmitter final : private ProgramBuilderEmitter {
     auto advanced = ConvertProgramResult(input_.builder.EmitNextRelation(relation, *row),
                                          "unable to emit unique aggregate ordering advance");
     if (!advanced.has_value()) {
-      return std::unexpected(std::move(advanced.error()));
+      return std::unexpected(advanced.error());
     }
     return BindLabel(*empty);
   }

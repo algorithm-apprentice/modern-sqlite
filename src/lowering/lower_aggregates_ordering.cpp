@@ -53,7 +53,7 @@ LoweringResult<void> PlanLowerer::EmitReadConstantInitialization() {
   if (read_registers_->zero_register.has_value()) {
     auto zero = EnsureZeroConstant();
     if (!zero.has_value()) {
-      return std::unexpected(std::move(zero.error()));
+      return std::unexpected(zero.error());
     }
     if (auto loaded = Append(LoadConstantInstruction{
             .constant = *zero,
@@ -66,7 +66,7 @@ LoweringResult<void> PlanLowerer::EmitReadConstantInitialization() {
   if (read_registers_->one_register.has_value()) {
     auto one = EnsureOneConstant();
     if (!one.has_value()) {
-      return std::unexpected(std::move(one.error()));
+      return std::unexpected(one.error());
     }
     if (auto loaded = Append(LoadConstantInstruction{
             .constant = *one,
@@ -142,7 +142,7 @@ LoweringResult<void> PlanLowerer::EmitLimitInitialization(std::optional<Label> c
   if (has_offset) {
     auto binary = EnsureBinarySymbol();
     if (!binary.has_value()) {
-      return std::unexpected(std::move(binary.error()));
+      return std::unexpected(binary.error());
     }
     if (auto compared = Append(CompareInstruction{
             .comparison = SqlComparison::Less,
@@ -157,7 +157,7 @@ LoweringResult<void> PlanLowerer::EmitLimitInitialization(std::optional<Label> c
     }
     auto nonnegative = CreateLabel();
     if (!nonnegative.has_value()) {
-      return std::unexpected(std::move(nonnegative.error()));
+      return std::unexpected(nonnegative.error());
     }
     if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->comparison_register),
                                  JumpCondition::IfFalse, *nonnegative);
@@ -182,7 +182,7 @@ LoweringResult<void> PlanLowerer::EmitLimitInitialization(std::optional<Label> c
     }
     auto binary = EnsureBinarySymbol();
     if (!binary.has_value()) {
-      return std::unexpected(std::move(binary.error()));
+      return std::unexpected(binary.error());
     }
     if (auto compared = Append(CompareInstruction{
             .comparison = SqlComparison::Less,
@@ -254,7 +254,7 @@ LoweringResult<void> PlanLowerer::InitializeGlobalRepresentatives() {
   }
   auto null_constant = EnsureNullConstant();
   if (!null_constant.has_value()) {
-    return std::unexpected(std::move(null_constant.error()));
+    return std::unexpected(null_constant.error());
   }
   if (read_registers_->rep_vecs.has_value()) {
     for (const RegisterId representative :
@@ -277,7 +277,7 @@ LoweringResult<void> PlanLowerer::InitializeGlobalRepresentatives() {
       auto replacement = AddConstant(SqlValue::Integer(
           static_cast<std::int64_t>(BytecodeAggregateStepEffect::ReplaceRepresentative)));
       if (!replacement.has_value()) {
-        return std::unexpected(std::move(replacement.error()));
+        return std::unexpected(replacement.error());
       }
       global_representative_replace_constant_ = *replacement;
     }
@@ -285,10 +285,10 @@ LoweringResult<void> PlanLowerer::InitializeGlobalRepresentatives() {
       auto zero = EnsureZeroConstant();
       auto one = EnsureOneConstant();
       if (!zero.has_value()) {
-        return std::unexpected(std::move(zero.error()));
+        return std::unexpected(zero.error());
       }
       if (!one.has_value()) {
-        return std::unexpected(std::move(one.error()));
+        return std::unexpected(one.error());
       }
     }
     return Append(LoadConstantInstruction{
@@ -301,7 +301,7 @@ LoweringResult<void> PlanLowerer::InitializeGlobalRepresentatives() {
   }
   auto zero = EnsureZeroConstant();
   if (!zero.has_value()) {
-    return std::unexpected(std::move(zero.error()));
+    return std::unexpected(zero.error());
   }
   return Append(LoadConstantInstruction{
       .constant = *zero,
@@ -381,7 +381,7 @@ LoweringResult<void> PlanLowerer::UpdateGlobalRepresentative() {
   }
   auto keep = CreateLabel();
   if (!keep.has_value()) {
-    return std::unexpected(std::move(keep.error()));
+    return std::unexpected(keep.error());
   }
   if (HasAggregateRepresentativeController()) {
     if (!read_registers_->global_representative_effect_register.has_value() ||
@@ -392,7 +392,7 @@ LoweringResult<void> PlanLowerer::UpdateGlobalRepresentative() {
     }
     auto binary = EnsureBinarySymbol();
     if (!binary.has_value()) {
-      return std::unexpected(std::move(binary.error()));
+      return std::unexpected(binary.error());
     }
     if (auto compared = Append(CompareInstruction{
             .comparison = SqlComparison::Equal,
@@ -428,7 +428,7 @@ LoweringResult<void> PlanLowerer::UpdateGlobalRepresentative() {
   if (!HasAggregateRepresentativeController()) {
     auto one = EnsureOneConstant();
     if (!one.has_value()) {
-      return std::unexpected(std::move(one.error()));
+      return std::unexpected(one.error());
     }
     if (auto loaded = Append(LoadConstantInstruction{
             .constant = *one,
@@ -462,7 +462,7 @@ LoweringResult<void> PlanLowerer::EmitGlobalAggregateOffset(Label rejected) {
   }
   auto project = CreateLabel();
   if (!project.has_value()) {
-    return std::unexpected(std::move(project.error()));
+    return std::unexpected(project.error());
   }
   if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->offset_register),
                                JumpCondition::IfFalse, *project);
@@ -577,7 +577,7 @@ LoweringResult<void> PlanLowerer::EmitGlobalAggregateCompletion() {
   if (has_rejection) {
     auto label = CreateLabel();
     if (!label.has_value()) {
-      return std::unexpected(std::move(label.error()));
+      return std::unexpected(label.error());
     }
     rejected = *label;
   }
@@ -688,7 +688,7 @@ LoweringResult<void> PlanLowerer::EmitCompletedGroupedAggregateBody(
   if (HasLimit()) {
     auto unlimited = CreateLabel();
     if (!unlimited.has_value()) {
-      return std::unexpected(std::move(unlimited.error()));
+      return std::unexpected(unlimited.error());
     }
     if (auto countdown = EmitLimitCountdown(
             {.continue_target = *unlimited, .exhausted_target = targets.stopped});
@@ -746,10 +746,10 @@ LoweringResult<void> PlanLowerer::EmitHashGroupAggregateInputs(RegisterId first_
       auto filter_false = CreateLabel();
       auto filter_done = CreateLabel();
       if (!filter_false.has_value()) {
-        return std::unexpected(std::move(filter_false.error()));
+        return std::unexpected(filter_false.error());
       }
       if (!filter_done.has_value()) {
-        return std::unexpected(std::move(filter_done.error()));
+        return std::unexpected(filter_done.error());
       }
       // Use conditional predicate lowering so OR/AND short-circuiting matches SQLite and
       // aggregate arguments are skipped whenever FILTER evaluates to false/NULL.
@@ -837,7 +837,7 @@ LoweringResult<void> PlanLowerer::EmitOffset(Label skipped, bool ordered_drain) 
   }
   auto project = CreateLabel();
   if (!project.has_value()) {
-    return std::unexpected(std::move(project.error()));
+    return std::unexpected(project.error());
   }
   if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->offset_register),
                                JumpCondition::IfFalse, *project);
@@ -889,10 +889,10 @@ LoweringResult<void> PlanLowerer::InitializeOrderBlock() {
   auto null = EnsureNullConstant();
   auto zero = EnsureZeroConstant();
   if (!null.has_value()) {
-    return std::unexpected(std::move(null.error()));
+    return std::unexpected(null.error());
   }
   if (!zero.has_value()) {
-    return std::unexpected(std::move(zero.error()));
+    return std::unexpected(zero.error());
   }
   const OrderBlockRegisters& block_regs = AssumeValue(read_registers_->order_block_registers);
   for (std::uint32_t field = 0; field < OrderedPrefix(); ++field) {
@@ -918,13 +918,13 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockDrain() {
   auto row = CreateLabel();
   auto advance = CreateLabel();
   if (!empty.has_value()) {
-    return std::unexpected(std::move(empty.error()));
+    return std::unexpected(empty.error());
   }
   if (!row.has_value()) {
-    return std::unexpected(std::move(row.error()));
+    return std::unexpected(row.error());
   }
   if (!advance.has_value()) {
-    return std::unexpected(std::move(advance.error()));
+    return std::unexpected(advance.error());
   }
   auto rewound =
       ConvertProgramResult(read_registers_->ordering_runtime == OrderingRuntime::Sorter
@@ -932,7 +932,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockDrain() {
                                : AssumeValue(builder_).EmitRewindTopN(BlockTopN(), *empty),
                            "unable to rewind ordered block");
   if (!rewound.has_value()) {
-    return std::unexpected(std::move(rewound.error()));
+    return std::unexpected(rewound.error());
   }
   if (auto bound = BindLabel(*row); !bound.has_value()) {
     return bound;
@@ -996,7 +996,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockDrain() {
                                        : AssumeValue(builder_).EmitNextTopN(BlockTopN(), *row),
                                    "unable to advance ordered block");
   if (!next.has_value()) {
-    return std::unexpected(std::move(next.error()));
+    return std::unexpected(next.error());
   }
   return BindLabel(*empty);
 }
@@ -1057,7 +1057,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockLimitCheck() {
   }
   auto remaining = CreateLabel();
   if (!remaining.has_value()) {
-    return std::unexpected(std::move(remaining.error()));
+    return std::unexpected(remaining.error());
   }
   if (auto unlimited = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
                                   JumpCondition::IfTrue, *remaining);
@@ -1101,10 +1101,10 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockCandidate(RegisterId record_firs
   auto install = CreateLabel();
   auto admit = CreateLabel();
   if (!install.has_value()) {
-    return std::unexpected(std::move(install.error()));
+    return std::unexpected(install.error());
   }
   if (!admit.has_value()) {
-    return std::unexpected(std::move(admit.error()));
+    return std::unexpected(admit.error());
   }
   if (auto first = EmitJumpIf(block_regs.prefix_present, JumpCondition::IfFalse, *install);
       !first.has_value()) {
@@ -1145,7 +1145,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockCandidate(RegisterId record_firs
   }
   auto one = EnsureOneConstant();
   if (!one.has_value()) {
-    return std::unexpected(std::move(one.error()));
+    return std::unexpected(one.error());
   }
   if (auto loaded = Append(LoadConstantInstruction{
           .constant = *one,
@@ -1163,7 +1163,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockCandidate(RegisterId record_firs
         AssumeValue(builder_).EmitCheckTopN(BlockTopN(), stored_first, key_count, rejected),
         "unable to admit an ordered-block candidate");
     if (!checked.has_value()) {
-      return std::unexpected(std::move(checked.error()));
+      return std::unexpected(checked.error());
     }
     return Append(InsertEncodedTopNInstruction{
         .top_n = BlockTopN(),
@@ -1185,7 +1185,7 @@ LoweringResult<void> PlanLowerer::EmitOrderingKeys() {
     const BoundExpressionId expression = sort_->terms[index].expression;
     auto home = EmitExpressionAtHome(expression);
     if (!home.has_value()) {
-      return std::unexpected(std::move(home.error()));
+      return std::unexpected(home.error());
     }
     if (auto copied = Append(CopyInstruction{
             .input = *home,
@@ -1208,7 +1208,7 @@ LoweringResult<void> PlanLowerer::EmitOrderingPayload() {
     const BoundExpressionId expression = sort_->payload_expressions[index];
     auto home = EmitExpressionAtHome(expression);
     if (!home.has_value()) {
-      return std::unexpected(std::move(home.error()));
+      return std::unexpected(home.error());
     }
     if (auto copied = Append(CopyInstruction{
             .input = *home,
@@ -1270,7 +1270,7 @@ LoweringResult<void> PlanLowerer::EmitOrderedCandidate(Label rejected) {
                                               key_count, rejected),
           "unable to emit top-N admission");
       if (!checked.has_value()) {
-        return std::unexpected(std::move(checked.error()));
+        return std::unexpected(checked.error());
       }
     }
     if (auto payload = EmitOrderingPayload(); !payload.has_value()) {
@@ -1349,7 +1349,7 @@ LoweringResult<void> PlanLowerer::EmitReadExitSites(std::span<const ReadExitSite
 
   auto shared_completion = CreateLabel();
   if (!shared_completion.has_value()) {
-    return std::unexpected(std::move(shared_completion.error()));
+    return std::unexpected(shared_completion.error());
   }
   for (std::size_t index = 0; index < sites.size(); ++index) {
     const ReadExitSite& site = sites[index];
@@ -1444,18 +1444,18 @@ LoweringResult<void> PlanLowerer::EmitOrdinaryReadCompletion() {
   auto advance = CreateLabel();
   std::optional<Label> positioned_completion;
   if (!empty.has_value()) {
-    return std::unexpected(std::move(empty.error()));
+    return std::unexpected(empty.error());
   }
   if (!row.has_value()) {
-    return std::unexpected(std::move(row.error()));
+    return std::unexpected(row.error());
   }
   if (!advance.has_value()) {
-    return std::unexpected(std::move(advance.error()));
+    return std::unexpected(advance.error());
   }
   if (HasLimit()) {
     auto label = CreateLabel();
     if (!label.has_value()) {
-      return std::unexpected(std::move(label.error()));
+      return std::unexpected(label.error());
     }
     positioned_completion = *label;
   }
@@ -1465,7 +1465,7 @@ LoweringResult<void> PlanLowerer::EmitOrdinaryReadCompletion() {
           : AssumeValue(builder_).EmitRewindTopN(AssumeValue(read_registers_->top_n), *empty);
   auto rewound = ConvertProgramResult(rewind_result, "unable to emit ordering rewind");
   if (!rewound.has_value()) {
-    return std::unexpected(std::move(rewound.error()));
+    return std::unexpected(rewound.error());
   }
   if (auto bound = BindLabel(*row); !bound.has_value()) {
     return bound;
@@ -1522,7 +1522,7 @@ LoweringResult<void> PlanLowerer::EmitOrdinaryReadCompletion() {
           : AssumeValue(builder_).EmitNextTopN(AssumeValue(read_registers_->top_n), *row);
   auto next = ConvertProgramResult(next_result, "unable to emit ordering advance");
   if (!next.has_value()) {
-    return std::unexpected(std::move(next.error()));
+    return std::unexpected(next.error());
   }
   if (auto bound = BindLabel(*empty); !bound.has_value()) {
     return bound;

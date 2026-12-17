@@ -119,7 +119,7 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
                scan != nullptr) {
       auto joined = InspectJoinedAccess(physical, scan->core_index, scan->source);
       if (!joined.has_value()) {
-        return std::unexpected(std::move(joined.error()));
+        return std::unexpected(joined.error());
       }
       StreamingCorePlan& core = streaming_cores_[scan->core_index];
       if (!*joined) {
@@ -156,7 +156,7 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
                lookup != nullptr) {
       auto joined = InspectJoinedAccess(physical, lookup->core_index, lookup->source);
       if (!joined.has_value()) {
-        return std::unexpected(std::move(joined.error()));
+        return std::unexpected(joined.error());
       }
       StreamingCorePlan& core = streaming_cores_[lookup->core_index];
       if (!*joined) {
@@ -172,7 +172,7 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
                range != nullptr) {
       auto joined = InspectJoinedAccess(physical, range->core_index, range->source);
       if (!joined.has_value()) {
-        return std::unexpected(std::move(joined.error()));
+        return std::unexpected(joined.error());
       }
       StreamingCorePlan& core = streaming_cores_[range->core_index];
       if (!*joined) {
@@ -188,7 +188,7 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
                index_scan != nullptr) {
       auto joined = InspectJoinedAccess(physical, index_scan->core_index, index_scan->source);
       if (!joined.has_value()) {
-        return std::unexpected(std::move(joined.error()));
+        return std::unexpected(joined.error());
       }
       StreamingCorePlan& core = streaming_cores_[index_scan->core_index];
       if (!*joined) {
@@ -204,7 +204,7 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
                automatic != nullptr) {
       auto joined = InspectJoinedAccess(physical, automatic->core_index, automatic->source);
       if (!joined.has_value()) {
-        return std::unexpected(std::move(joined.error()));
+        return std::unexpected(joined.error());
       }
       if (!*joined) {
         return std::unexpected(InternalFailure("automatic index is not a joined source"));

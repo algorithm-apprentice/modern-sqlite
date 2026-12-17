@@ -96,9 +96,10 @@ void DiscoverAllCatalogRequiredSourceValues(const BoundQueryView& bound_select,
 
 template <bool kOrdered, std::size_t MaxPaths, std::size_t InlineSequenceSlots,
           std::size_t InlineSolverLoops, typename OrderEvaluator, typename SortCost>
-[[nodiscard]] std::expected<void, OptimizerError> SolveWherePathImpl(
-    WhereLoopPlan& plan, const BoundQueryView& bound, const BoundSelectCore& core,
-    LogEst outer_loops, std::span<const BoundOrderingTerm> requested_order, std::size_t width,
+[[nodiscard]] OptimizerExpected<void> SolveWherePathImpl(
+    OptimizerErrorSlot& error_slot, WhereLoopPlan& plan, const BoundQueryView& bound,
+    const BoundSelectCore& core, LogEst outer_loops,
+    std::span<const BoundOrderingTerm> requested_order, std::size_t width,
     OrderEvaluator& evaluate_order, SortCost& sort_cost, bool* pruned_out = nullptr) {
   struct Path {
     SourceMask visited = 0;
@@ -153,7 +154,8 @@ template <bool kOrdered, std::size_t MaxPaths, std::size_t InlineSequenceSlots,
   std::unique_ptr<SolverLoop[]> heap_solver_loops;
   const std::size_t raw_loop_count = plan.loops.size();
   if (raw_loop_count > std::numeric_limits<std::uint16_t>::max()) {
-    return std::unexpected(InvariantFailure("optimizer loop count exceeds solver index capacity"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "optimizer loop count exceeds solver index capacity"));
   }
   std::span<SolverLoop> solver_loops;
   if (raw_loop_count <= InlineSolverLoops) {
@@ -331,7 +333,7 @@ template <bool kOrdered, std::size_t MaxPaths, std::size_t InlineSequenceSlots,
     from_count = to_count;
   }
   if (from_count != 1U) {
-    return std::unexpected(InvariantFailure("optimizer found no query solution"));
+    return std::unexpected(RecordInvariantFailure(error_slot, "optimizer found no query solution"));
   }
   plan.level_count = count;
   plan.output_log_est = from[0].rows;
@@ -343,13 +345,14 @@ template <bool kOrdered, std::size_t MaxPaths, std::size_t InlineSequenceSlots,
 }
 
 template <bool kOrdered, typename OrderEvaluator, typename SortCost>
-[[nodiscard]] std::expected<void, OptimizerError> SolveSingleSourceWherePath(
-    WhereLoopPlan& plan, const BoundQueryView& bound, LogEst outer_loops,
-    std::span<const BoundOrderingTerm> requested_order, OrderEvaluator& evaluate_order,
-    SortCost& sort_cost) {
+[[nodiscard]] OptimizerExpected<void> SolveSingleSourceWherePath(
+    OptimizerErrorSlot& error_slot, WhereLoopPlan& plan, const BoundQueryView& bound,
+    LogEst outer_loops, std::span<const BoundOrderingTerm> requested_order,
+    OrderEvaluator& evaluate_order, SortCost& sort_cost) {
   const std::size_t raw_loop_count = plan.loops.size();
   if (raw_loop_count > std::numeric_limits<std::uint16_t>::max()) {
-    return std::unexpected(InvariantFailure("optimizer loop count exceeds solver index capacity"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "optimizer loop count exceeds solver index capacity"));
   }
   const LogEst init_rows = std::min(outer_loops, kMaximumOuterLoopEstimate);
   const std::size_t order_terms = kOrdered ? requested_order.size() : 0U;
@@ -420,7 +423,7 @@ template <bool kOrdered, typename OrderEvaluator, typename SortCost>
     best_choice = static_cast<std::uint16_t>(i);
   }
   if (!has_best) {
-    return std::unexpected(InvariantFailure("optimizer found no query solution"));
+    return std::unexpected(RecordInvariantFailure(error_slot, "optimizer found no query solution"));
   }
   plan.level_count = 1U;
   plan.output_log_est = best_rows;
@@ -432,42 +435,45 @@ template <bool kOrdered, typename OrderEvaluator, typename SortCost>
 }
 
 template <typename OrderEvaluator, typename SortCost>
-[[nodiscard]] std::expected<void, OptimizerError> SolveWherePath(
-    WhereLoopPlan& plan, const BoundQueryView& bound, const BoundSelectCore& core,
-    LogEst outer_loops, std::span<const BoundOrderingTerm> requested_order, std::size_t width,
+[[nodiscard]] OptimizerExpected<void> SolveWherePath(
+    OptimizerErrorSlot& error_slot, WhereLoopPlan& plan, const BoundQueryView& bound,
+    const BoundSelectCore& core, LogEst outer_loops,
+    std::span<const BoundOrderingTerm> requested_order, std::size_t width,
     OrderEvaluator& evaluate_order, SortCost& sort_cost, bool* pruned_out = nullptr) {
   if (core.table_sources.size() == 1U) {
     if (requested_order.empty()) {
-      return SolveSingleSourceWherePath<false>(plan, bound, outer_loops, requested_order,
-                                               evaluate_order, sort_cost);
+      return SolveSingleSourceWherePath<false>(error_slot, plan, bound, outer_loops,
+                                               requested_order, evaluate_order, sort_cost);
     }
-    return SolveSingleSourceWherePath<true>(plan, bound, outer_loops, requested_order,
+    return SolveSingleSourceWherePath<true>(error_slot, plan, bound, outer_loops, requested_order,
                                             evaluate_order, sort_cost);
   }
   if (requested_order.empty()) {
     if (width <= 6U) [[likely]] {
-      return SolveWherePathImpl<false, 6U, 72U, 24U>(plan, bound, core, outer_loops,
+      return SolveWherePathImpl<false, 6U, 72U, 24U>(error_slot, plan, bound, core, outer_loops,
                                                      requested_order, width, evaluate_order,
                                                      sort_cost, pruned_out);
     }
-    return SolveWherePathImpl<false, 18U, 288U, 32U>(plan, bound, core, outer_loops,
+    return SolveWherePathImpl<false, 18U, 288U, 32U>(error_slot, plan, bound, core, outer_loops,
                                                      requested_order, width, evaluate_order,
                                                      sort_cost, pruned_out);
   }
   if (width <= 6U) [[likely]] {
-    return SolveWherePathImpl<true, 6U, 72U, 24U>(plan, bound, core, outer_loops, requested_order,
-                                                  width, evaluate_order, sort_cost, pruned_out);
+    return SolveWherePathImpl<true, 6U, 72U, 24U>(error_slot, plan, bound, core, outer_loops,
+                                                  requested_order, width, evaluate_order, sort_cost,
+                                                  pruned_out);
   }
-  return SolveWherePathImpl<true, 18U, 288U, 32U>(plan, bound, core, outer_loops, requested_order,
-                                                  width, evaluate_order, sort_cost, pruned_out);
+  return SolveWherePathImpl<true, 18U, 288U, 32U>(error_slot, plan, bound, core, outer_loops,
+                                                  requested_order, width, evaluate_order, sort_cost,
+                                                  pruned_out);
 }
 
 }  // namespace
 
-WhereLoopBuilder::WhereLoopBuilder(WhereLoopPlan& plan, const BoundQueryView& bound,
-                                   std::size_t core_index, std::span<ReadPredicateTerm> terms,
-                                   OptimizerOptions options, LogEst outer_loops,
-                                   std::optional<CoreOrderRequest> order,
+WhereLoopBuilder::WhereLoopBuilder(OptimizerErrorSlot& error_slot, WhereLoopPlan& plan,
+                                   const BoundQueryView& bound, std::size_t core_index,
+                                   std::span<ReadPredicateTerm> terms, OptimizerOptions options,
+                                   LogEst outer_loops, std::optional<CoreOrderRequest> order,
                                    ReadAccessCandidateList* recycled_loops)
     : bound_(bound),
       catalog_(bound.catalog()),
@@ -492,27 +498,31 @@ WhereLoopBuilder::WhereLoopBuilder(WhereLoopPlan& plan, const BoundQueryView& bo
           HasMinMaxOrder(bound, core_) ||
           (!order_request_.terms.empty() && order_request_.terms.size() <= kMaximumOrderedTerms)),
       adjust_output_(order_candidates_),
-      plan_(plan) {
+      plan_(plan),
+      error_slot_(error_slot) {
   if (recycled_loops != nullptr) {
     plan_.loops = std::move(*recycled_loops);
     plan_.loops.clear();
   }
 }
 
-std::expected<void, OptimizerError> WhereLoopBuilder::Run() {
+OptimizerExpected<void> WhereLoopBuilder::Run() {
   if (core_.table_sources.empty() || core_.table_sources.size() > kMaximumSelectSources) {
-    return std::unexpected(InvariantFailure("loop builder has an invalid source count"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot_, "loop builder has an invalid source count"));
   }
-  if (auto reduced = ReduceNativeJoins(
-          bound_, core_, std::span{plan_.effective_joins}.first(core_.table_sources.size()));
+  if (auto reduced =
+          ReduceNativeJoins(error_slot_, bound_, core_,
+                            std::span{plan_.effective_joins}.first(core_.table_sources.size()));
       !reduced.has_value()) {
-    return std::unexpected(std::move(reduced.error()));
+    return std::unexpected(reduced.error());
   }
   const auto joins = plan_.JoinKinds(core_.table_sources.size());
   joins_ = joins;
   any_join_preserves_right_ = std::ranges::any_of(joins, SourceJoinPreservesRight);
-  if (auto prepared = PrepareLoopTerms(bound_, core_, joins, terms_); !prepared.has_value()) {
-    return std::unexpected(std::move(prepared.error()));
+  if (auto prepared = PrepareLoopTerms(error_slot_, bound_, core_, joins, terms_);
+      !prepared.has_value()) {
+    return std::unexpected(prepared.error());
   }
   const bool cache_comparisons = terms_.size() <= std::numeric_limits<std::uint16_t>::max();
   for (std::size_t index = 0U; index < terms_.size(); ++index) {
@@ -562,8 +572,8 @@ std::expected<void, OptimizerError> WhereLoopBuilder::Run() {
     }
   }
   const bool shortcut = core_.table_sources.size() == 1U && TryShortcut();
-  if (error_.has_value()) {
-    return std::unexpected(std::move(*error_));
+  if (error_slot_.error.has_value()) {
+    return std::unexpected(OptimizeFailure{});
   }
   if (shortcut) {
     plan_.level_count = 1U;
@@ -617,8 +627,7 @@ std::expected<void, OptimizerError> WhereLoopBuilder::Run() {
         PrecomputeOrderTermFixedPrereqs(term_idx);
       }
       const auto deps = ExpressionSourceMask(bound_, core_.table_sources, expr_id);
-      order_dep_masks_.push_back(deps.has_value() ? std::optional<SourceMask>{*deps}
-                                                  : std::nullopt);
+      order_dep_masks_.push_back(deps);
       if (deps.has_value() && *deps == 0U && IsOrderingConstant(bound_, expr_id)) {
         order_const_mask_ |= SourceBit(term_idx);
       }
@@ -641,8 +650,8 @@ std::expected<void, OptimizerError> WhereLoopBuilder::Run() {
       prerequisites = 0;
     }
     static_cast<void>(AddSource(position, prerequisites));
-    if (error_.has_value()) {
-      return std::unexpected(std::move(*error_));
+    if (error_slot_.error.has_value()) {
+      return std::unexpected(OptimizeFailure{});
     }
     prior |= SourceBit(position);
   }
@@ -656,10 +665,10 @@ std::expected<void, OptimizerError> WhereLoopBuilder::Run() {
                        row_estimate);
   };
   bool pass1_pruned = false;
-  if (auto solved = SolveWherePath(plan_, bound_, core_, outer_loops_, {}, width, evaluate_order,
-                                   sorting_cost, &pass1_pruned);
+  if (auto solved = SolveWherePath(error_slot_, plan_, bound_, core_, outer_loops_, {}, width,
+                                   evaluate_order, sorting_cost, &pass1_pruned);
       !solved.has_value()) {
-    return std::unexpected(std::move(solved.error()));
+    return std::unexpected(solved.error());
   }
   if (!order_terms_.empty()) {
     bool pass1_already_ordered = false;
@@ -677,10 +686,10 @@ std::expected<void, OptimizerError> WhereLoopBuilder::Run() {
     if (!pass1_already_ordered) {
       ProtectSelectedSearches();
       row_estimate = plan_.output_log_est < 0 ? 1 : plan_.output_log_est + 1;
-      if (auto solved = SolveWherePath(plan_, bound_, core_, outer_loops_, order_terms_, width,
-                                       evaluate_order, sorting_cost);
+      if (auto solved = SolveWherePath(error_slot_, plan_, bound_, core_, outer_loops_,
+                                       order_terms_, width, evaluate_order, sorting_cost);
           !solved.has_value()) {
-        return std::unexpected(std::move(solved.error()));
+        return std::unexpected(solved.error());
       }
       if (plan_.ordered_prefix == 0U && plan_.level_count != 0U) {
         const std::size_t last = plan_.selected[plan_.level_count - 1U];
@@ -722,12 +731,12 @@ std::expected<void, OptimizerError> WhereLoopBuilder::Run() {
     }
     if (loop.published.kind == PhysicalAccessKind::AutomaticIndex) {
       if (auto finalized = CompleteAutomatic(loop, ready); !finalized.has_value()) {
-        return std::unexpected(std::move(finalized.error()));
+        return std::unexpected(finalized.error());
       }
     }
     if (core_.table_sources[loop.source_position].kind == BoundSourceKind::VirtualTable) {
       if (auto finalized = CompleteVirtualTable(loop, ready); !finalized.has_value()) {
-        return std::unexpected(std::move(finalized.error()));
+        return std::unexpected(finalized.error());
       }
       if (core_.table_sources.size() == 1U && loop.virtual_table.has_value() &&
           loop.virtual_table->order_by_consumed && !order_terms_.empty()) {
@@ -999,8 +1008,9 @@ namespace {
   return std::nullopt;
 }
 
-[[nodiscard]] std::expected<void, OptimizerError> AssignJoinedTermPhases(
-    JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound) {
+[[nodiscard]] OptimizerExpected<void> AssignJoinedTermPhases(OptimizerErrorSlot& error_slot,
+                                                             JoinedCoreAccessAnalysis& analysis,
+                                                             const BoundQueryView& bound) {
   const auto& core = std::get<BoundSelectCore>(bound.query_cores()[analysis.core_index]);
   const auto& plan = analysis.plan;
   const auto joins = plan.JoinKinds(core.table_sources.size());
@@ -1011,14 +1021,16 @@ namespace {
     if (term.constraint_owner.has_value()) {
       owner = SourcePosition(core.table_sources, *term.constraint_owner);
       if (!owner.has_value()) {
-        return std::unexpected(InvariantFailure("joined term has no native ON owner"));
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "joined term has no native ON owner"));
       }
     }
     for (std::size_t position = 0; position < core.table_sources.size(); ++position) {
       if (SourceJoinPreservesRight(joins[position]) && (!owner.has_value() || position <= *owner)) {
         const auto level = JoinedSourceLevel(analysis, position);
         if (!level.has_value()) {
-          return std::unexpected(InvariantFailure("RIGHT source is absent from selected levels"));
+          return std::unexpected(
+              RecordInvariantFailure(error_slot, "RIGHT source is absent from selected levels"));
         }
         floor = std::max(floor, *level);
       }
@@ -1034,12 +1046,13 @@ namespace {
     }
     if (!evaluation.has_value()) {
       return std::unexpected(
-          InvariantFailure("joined predicate has no available evaluation level"));
+          RecordInvariantFailure(error_slot, "joined predicate has no available evaluation level"));
     }
     if (owner.has_value()) {
       const auto owner_level = JoinedSourceLevel(analysis, *owner);
       if (!owner_level.has_value()) {
-        return std::unexpected(InvariantFailure("ON owner is absent from selected levels"));
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "ON owner is absent from selected levels"));
       }
       if (term.outer_on ||
           (SourceIsLeftOfRightJoin(joins, *owner) && *evaluation <= *owner_level)) {
@@ -1073,10 +1086,13 @@ namespace {
 
 }  // namespace
 
-std::expected<void, OptimizerError> AnalyzeNonjoinedCoreAccessInto(
-    NonjoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound_select,
-    std::size_t core_index, OptimizerOptions options, LogEst outer_loops,
-    std::optional<CoreOrderRequest> order, ReadAccessCandidateList* recycled_loops) {
+OptimizerExpected<void> AnalyzeNonjoinedCoreAccessInto(OptimizerErrorSlot& error_slot,
+                                                       NonjoinedCoreAccessAnalysis& analysis,
+                                                       const BoundQueryView& bound_select,
+                                                       std::size_t core_index,
+                                                       OptimizerOptions options, LogEst outer_loops,
+                                                       std::optional<CoreOrderRequest> order,
+                                                       ReadAccessCandidateList* recycled_loops) {
   const auto& core = std::get<BoundSelectCore>(bound_select.query_cores()[core_index]);
   analysis.core_index = core_index;
   analysis.source = ResolveCoreSource(bound_select, core_index);
@@ -1097,12 +1113,12 @@ std::expected<void, OptimizerError> AnalyzeNonjoinedCoreAccessInto(
   }
 
   WhereLoopPlan planned{};
-  if (auto ran =
-          WhereLoopBuilder{planned, bound_select, core_index, analysis.predicates.terms.span(),
-                           options, outer_loops, order, recycled_loops}
-              .Run();
+  if (auto ran = WhereLoopBuilder{error_slot, planned, bound_select, core_index,
+                                  analysis.predicates.terms.span(), options, outer_loops, order,
+                                  recycled_loops}
+                     .Run();
       !ran.has_value()) {
-    return std::unexpected(std::move(ran.error()));
+    return std::unexpected(ran.error());
   }
   analysis.selected_access = planned.selected[0];
   analysis.direction = planned.loops[analysis.selected_access].direction;
@@ -1194,21 +1210,22 @@ PhysicalNodePayload BuildNonjoinedAccessLeaf(const NonjoinedCoreAccessAnalysis& 
   };
 }
 
-std::expected<void, OptimizerError> AnalyzeJoinedCoreAccessInto(
-    JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, std::size_t core_index,
-    OptimizerOptions options, LogEst outer_loops, std::optional<CoreOrderRequest> order,
-    ReadAccessCandidateList* recycled_loops) {
+OptimizerExpected<void> AnalyzeJoinedCoreAccessInto(
+    OptimizerErrorSlot& error_slot, JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound,
+    std::size_t core_index, OptimizerOptions options, LogEst outer_loops,
+    std::optional<CoreOrderRequest> order, ReadAccessCandidateList* recycled_loops) {
   const auto& core = std::get<BoundSelectCore>(bound.query_cores()[core_index]);
   analysis.core_index = core_index;
   analysis.terms = CollectLoopTerms(bound, core);
-  if (auto ran = WhereLoopBuilder{analysis.plan, bound, core_index, analysis.terms.span(), options,
-                                  outer_loops, order, recycled_loops}
-                     .Run();
+  if (auto ran =
+          WhereLoopBuilder{error_slot, analysis.plan, bound, core_index, analysis.terms.span(),
+                           options, outer_loops, order, recycled_loops}
+              .Run();
       !ran.has_value()) {
-    return std::unexpected(std::move(ran.error()));
+    return std::unexpected(ran.error());
   }
-  if (auto assigned = AssignJoinedTermPhases(analysis, bound); !assigned.has_value()) {
-    return std::unexpected(std::move(assigned.error()));
+  if (auto assigned = AssignJoinedTermPhases(error_slot, analysis, bound); !assigned.has_value()) {
+    return std::unexpected(assigned.error());
   }
   return {};
 }
@@ -1241,14 +1258,15 @@ PhysicalCoreAccessPlan PublishJoinedCoreAccessPlan(const JoinedCoreAccessAnalysi
   return published;
 }
 
-std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
-    const JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound,
-    BoundSourceId source_id) {
+OptimizerExpected<PhysicalNodePayload> BuildJoinedAccessLeaf(
+    OptimizerErrorSlot& error_slot, const JoinedCoreAccessAnalysis& analysis,
+    const BoundQueryView& bound, BoundSourceId source_id) {
   const auto& core = std::get<BoundSelectCore>(bound.query_cores()[analysis.core_index]);
   const auto position = SourcePosition(core.table_sources, source_id);
   const auto level = position.has_value() ? JoinedSourceLevel(analysis, *position) : std::nullopt;
   if (!level.has_value()) {
-    return std::unexpected(InvariantFailure("joined leaf has no selected access"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "joined leaf has no selected access"));
   }
   const auto& selected = analysis.plan.loops[analysis.plan.selected[*level]];
   const SourceInfo source = ResolveTableSource(bound, core.table_sources[*position]);
@@ -1282,14 +1300,16 @@ std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
   if (const auto* automatic = std::get_if<AutomaticCandidatePlan>(&selected.payload);
       automatic != nullptr) {
     if (!automatic->completed.has_value()) {
-      return std::unexpected(InvariantFailure("selected automatic loop was not completed"));
+      return std::unexpected(
+          RecordInvariantFailure(error_slot, "selected automatic loop was not completed"));
     }
     PhysicalAutomaticIndexNode node = *automatic->completed;
     node.direction = selected.direction;
     return node;
   }
   if (selected.published.kind != PhysicalAccessKind::TableScan) {
-    return std::unexpected(InvariantFailure("joined selected access has an unsupported payload"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "joined selected access has an unsupported payload"));
   }
   return PhysicalTableScanNode{
       .core_index = analysis.core_index,
@@ -1303,14 +1323,17 @@ std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
   };
 }
 
-std::expected<PhysicalNodePayload, OptimizerError> TakeJoinedAccessLeaf(
-    JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, BoundSourceId source_id,
-    PhysicalPlanPool* pool) {
+OptimizerExpected<PhysicalNodePayload> TakeJoinedAccessLeaf(OptimizerErrorSlot& error_slot,
+                                                            JoinedCoreAccessAnalysis& analysis,
+                                                            const BoundQueryView& bound,
+                                                            BoundSourceId source_id,
+                                                            PhysicalPlanPool* pool) {
   const auto& core = std::get<BoundSelectCore>(bound.query_cores()[analysis.core_index]);
   const auto position = SourcePosition(core.table_sources, source_id);
   const auto level = position.has_value() ? JoinedSourceLevel(analysis, *position) : std::nullopt;
   if (!level.has_value()) {
-    return std::unexpected(InvariantFailure("joined leaf has no selected access"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "joined leaf has no selected access"));
   }
   auto& selected = analysis.plan.loops[analysis.plan.selected[*level]];
   const SourceInfo source = ResolveTableSource(bound, core.table_sources[*position]);
@@ -1344,14 +1367,16 @@ std::expected<PhysicalNodePayload, OptimizerError> TakeJoinedAccessLeaf(
   if (auto* automatic = std::get_if<AutomaticCandidatePlan>(&selected.payload);
       automatic != nullptr) {
     if (!automatic->completed.has_value()) {
-      return std::unexpected(InvariantFailure("selected automatic loop was not completed"));
+      return std::unexpected(
+          RecordInvariantFailure(error_slot, "selected automatic loop was not completed"));
     }
     PhysicalAutomaticIndexNode node = std::move(*automatic->completed);
     node.direction = selected.direction;
     return node;
   }
   if (selected.published.kind != PhysicalAccessKind::TableScan) {
-    return std::unexpected(InvariantFailure("joined selected access has an unsupported payload"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "joined selected access has an unsupported payload"));
   }
   return PhysicalTableScanNode{
       .core_index = analysis.core_index,
@@ -1395,9 +1420,11 @@ std::vector<PhysicalJoinPredicatePlacement> PublishJoinedPredicates(
   return predicates;
 }
 
-std::expected<PhysicalFilterNode, OptimizerError> PublishJoinedFilter(
-    const JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, PhysicalNodeId input,
-    PhysicalPlanPool* pool) {
+OptimizerExpected<PhysicalFilterNode> PublishJoinedFilter(OptimizerErrorSlot& error_slot,
+                                                          const JoinedCoreAccessAnalysis& analysis,
+                                                          const BoundQueryView& bound,
+                                                          PhysicalNodeId input,
+                                                          PhysicalPlanPool* pool) {
   PhysicalFilterNode filter{.input = input};
   if (pool != nullptr) {
     if (pool->filter_predicates.capacity() != 0U) {
@@ -1417,7 +1444,8 @@ std::expected<PhysicalFilterNode, OptimizerError> PublishJoinedFilter(
       filter.guards.push_back(term.predicate);
     } else if (!term.consumed_by_access) {
       if (!term.evaluation_source.has_value()) {
-        return std::unexpected(InvariantFailure("joined WHERE term has no evaluation source"));
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "joined WHERE term has no evaluation source"));
       }
       filter.predicates.push_back(term.predicate);
       filter.predicate_sources.push_back(*term.evaluation_source);
@@ -1478,6 +1506,64 @@ bool MatchesIndexScan(
          actual.direction == direction &&
          actual.two_pass_null_order == expected.two_pass_null_order &&
          actual.like_blob_fallback == expected.like_blob_fallback;
+}
+
+std::optional<std::size_t> SourcePosition(std::span<const BoundTableSource> sources,
+                                          BoundSourceId source) noexcept {
+  const auto found = std::ranges::find(sources, source, &BoundTableSource::id);
+  return found == sources.end() ? std::nullopt
+                                : std::optional{static_cast<std::size_t>(found - sources.begin())};
+}
+
+OptimizerError OptimizerFailure(OptimizerErrorCode code, std::string_view detail) {
+  return OptimizerError{.code = code, .detail = std::string{detail}};
+}
+
+OptimizerError InvariantFailure(std::string_view detail) {
+  return OptimizerFailure(OptimizerErrorCode::InternalInvariant, detail);
+}
+
+OptimizeFailure RecordOptimizerFailure(OptimizerErrorSlot& slot, OptimizerErrorCode code,
+                                       std::string_view detail) {
+  slot.error = OptimizerError{.code = code, .detail = std::string{detail}};
+  return OptimizeFailure{};
+}
+
+OptimizeFailure RecordOptimizerFailureOwned(OptimizerErrorSlot& slot, OptimizerErrorCode code,
+                                            std::string detail) {
+  slot.error = OptimizerError{.code = code, .detail = std::move(detail)};
+  return OptimizeFailure{};
+}
+
+OptimizeFailure RecordOptimizerError(OptimizerErrorSlot& slot, OptimizerError error) noexcept {
+  slot.error = std::move(error);
+  return OptimizeFailure{};
+}
+
+OptimizeFailure RecordInvariantFailure(OptimizerErrorSlot& slot, std::string_view detail) {
+  return RecordOptimizerFailure(slot, OptimizerErrorCode::InternalInvariant, detail);
+}
+
+OptimizerError TakeRecordedOptimizerFailure(OptimizerErrorSlot& slot) noexcept {
+  assert(slot.error.has_value());
+  if (slot.error.has_value()) {
+    OptimizerError out = std::move(*slot.error);
+    slot.error.reset();
+    return out;
+  }
+  return OptimizerError{.code = OptimizerErrorCode::InternalInvariant};
+}
+
+OptimizerErrorCode CurrentOptimizerErrorCode(const OptimizerErrorSlot& slot) noexcept {
+  assert(slot.error.has_value());
+  return slot.error.has_value() ? slot.error->code : OptimizerErrorCode::InternalInvariant;
+}
+
+bool OrderingTermsEqual(const BoundOrderingTerm& left, const BoundOrderingTerm& right) noexcept {
+  return left.expression == right.expression && left.collation == right.collation &&
+         left.order == right.order && left.null_placement == right.null_placement &&
+         left.result_column == right.result_column &&
+         left.explicit_collation == right.explicit_collation;
 }
 
 }  // namespace modern_sqlite::optimizer_detail

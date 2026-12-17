@@ -133,6 +133,14 @@ struct UpsertQualifierStrip {
 }  // namespace
 
 BindSelectResult StatementBinder::RunSelect() {
+  auto bound = RunSelectInternal();
+  if (!bound.has_value()) {
+    return std::unexpected(TakeFailure());
+  }
+  return std::move(*bound);
+}
+
+BindExpected<BoundSelect> StatementBinder::RunSelectInternal() {
   if (!std::holds_alternative<SelectStatement>(tree_.statement())) {
     return std::unexpected(
         BinderError(BindErrorCode::InvalidInput, {}, "syntax tree is not a SELECT statement"));
@@ -146,10 +154,10 @@ BindSelectResult StatementBinder::RunSelect() {
 #endif
   BindExpected<void> initialized = InitializeCommon();
   if (!initialized.has_value()) {
-    return std::unexpected(std::move(initialized.error()));
+    return std::unexpected(initialized.error());
   }
   if (auto bound = BindQueryWithSourceTypeInfo(select, true); !bound.has_value()) {
-    return std::unexpected(std::move(bound.error()));
+    return std::unexpected(bound.error());
   }
   std::vector<BoundTableSource>{}.swap(source_scope_.table_sources);
   for (CoreBindingMetadata& meta : core_metadata_) {
@@ -196,31 +204,39 @@ BindSelectResult StatementBinder::RunSelect() {
 }
 
 BindStatementResult StatementBinder::RunStatement() {
+  auto bound = RunStatementInternal();
+  if (!bound.has_value()) {
+    return std::unexpected(TakeFailure());
+  }
+  return std::move(*bound);
+}
+
+BindExpected<BoundStatement> StatementBinder::RunStatementInternal() {
   if (std::holds_alternative<SelectStatement>(tree_.statement())) {
-    BindSelectResult select = RunSelect();
+    BindExpected<BoundSelect> select = RunSelectInternal();
     if (!select.has_value()) {
-      return std::unexpected(std::move(select.error()));
+      return std::unexpected(select.error());
     }
     return BoundStatement{std::in_place_type<BoundSelect>, std::move(*select)};
   }
   if (std::holds_alternative<InsertStatement>(tree_.statement())) {
     BindExpected<BoundInsert> insert = RunInsert();
     if (!insert.has_value()) {
-      return std::unexpected(std::move(insert.error()));
+      return std::unexpected(insert.error());
     }
     return BoundStatement{std::in_place_type<BoundInsert>, std::move(*insert)};
   }
   if (std::holds_alternative<UpdateStatement>(tree_.statement())) {
     BindExpected<BoundUpdate> update = RunUpdate();
     if (!update.has_value()) {
-      return std::unexpected(std::move(update.error()));
+      return std::unexpected(update.error());
     }
     return BoundStatement{std::in_place_type<BoundUpdate>, std::move(*update)};
   }
   if (std::holds_alternative<DeleteStatement>(tree_.statement())) {
     BindExpected<BoundDelete> delete_statement = RunDelete();
     if (!delete_statement.has_value()) {
-      return std::unexpected(std::move(delete_statement.error()));
+      return std::unexpected(delete_statement.error());
     }
     return BoundStatement{std::in_place_type<BoundDelete>, std::move(*delete_statement)};
   }
@@ -229,41 +245,41 @@ BindStatementResult StatementBinder::RunStatement() {
     if (create_table->as_query.has_value()) {
       BindExpected<BoundCreateTableAsSelect> ctas = RunCreateTableAsSelect();
       if (!ctas.has_value()) {
-        return std::unexpected(std::move(ctas.error()));
+        return std::unexpected(ctas.error());
       }
       return BoundStatement{std::in_place_type<BoundCreateTableAsSelect>, std::move(*ctas)};
     }
     BindExpected<BoundCreateTable> create = RunCreateTable();
     if (!create.has_value()) {
-      return std::unexpected(std::move(create.error()));
+      return std::unexpected(create.error());
     }
     return BoundStatement{std::in_place_type<BoundCreateTable>, std::move(*create)};
   }
   if (std::holds_alternative<CreateIndexStatement>(tree_.statement())) {
     BindExpected<BoundCreateIndex> create = RunCreateIndex();
     if (!create.has_value()) {
-      return std::unexpected(std::move(create.error()));
+      return std::unexpected(create.error());
     }
     return BoundStatement{std::in_place_type<BoundCreateIndex>, std::move(*create)};
   }
   if (std::holds_alternative<CreateViewStatement>(tree_.statement())) {
     BindExpected<BoundSchemaDdl> view = RunCreateView();
     if (!view.has_value()) {
-      return std::unexpected(std::move(view.error()));
+      return std::unexpected(view.error());
     }
     return BoundStatement{std::in_place_type<BoundSchemaDdl>, std::move(*view)};
   }
   if (std::holds_alternative<CreateTriggerStatement>(tree_.statement())) {
     BindExpected<BoundSchemaDdl> trigger = RunCreateTrigger();
     if (!trigger.has_value()) {
-      return std::unexpected(std::move(trigger.error()));
+      return std::unexpected(trigger.error());
     }
     return BoundStatement{std::in_place_type<BoundSchemaDdl>, std::move(*trigger)};
   }
   if (std::holds_alternative<CreateVirtualTableStatement>(tree_.statement())) {
     BindExpected<BoundCreateVirtualTable> vtab = RunCreateVirtualTable();
     if (!vtab.has_value()) {
-      return std::unexpected(std::move(vtab.error()));
+      return std::unexpected(vtab.error());
     }
     return BoundStatement{std::in_place_type<BoundCreateVirtualTable>, std::move(*vtab)};
   }
@@ -272,48 +288,48 @@ BindStatementResult StatementBinder::RunStatement() {
       BindExpected<BoundDropObject> dropped =
           drop->kind == DropObjectKind::Table ? RunDropTable() : RunDropIndex();
       if (!dropped.has_value()) {
-        return std::unexpected(std::move(dropped.error()));
+        return std::unexpected(dropped.error());
       }
       return BoundStatement{std::in_place_type<BoundDropObject>, std::move(*dropped)};
     }
     BindExpected<BoundSchemaDdl> ddl =
         drop->kind == DropObjectKind::View ? RunDropView() : RunDropTrigger();
     if (!ddl.has_value()) {
-      return std::unexpected(std::move(ddl.error()));
+      return std::unexpected(ddl.error());
     }
     return BoundStatement{std::in_place_type<BoundSchemaDdl>, std::move(*ddl)};
   }
   if (std::holds_alternative<ReindexStatement>(tree_.statement())) {
     BindExpected<BoundReindex> reindex = RunReindex();
     if (!reindex.has_value()) {
-      return std::unexpected(std::move(reindex.error()));
+      return std::unexpected(reindex.error());
     }
     return BoundStatement{std::in_place_type<BoundReindex>, std::move(*reindex)};
   }
   if (std::holds_alternative<PragmaStatement>(tree_.statement())) {
     BindExpected<BoundPragma> pragma = RunPragma();
     if (!pragma.has_value()) {
-      return std::unexpected(std::move(pragma.error()));
+      return std::unexpected(pragma.error());
     }
     return BoundStatement{std::in_place_type<BoundPragma>, std::move(*pragma)};
   }
   if (std::holds_alternative<AlterTableStatement>(tree_.statement())) {
     BindExpected<BoundAlterTable> alter = RunAlterTable();
     if (!alter.has_value()) {
-      return std::unexpected(std::move(alter.error()));
+      return std::unexpected(alter.error());
     }
     return BoundStatement{std::in_place_type<BoundAlterTable>, std::move(*alter)};
   }
   if (std::holds_alternative<AnalyzeStatement>(tree_.statement())) {
     BindExpected<BoundAnalyze> analyze = RunAnalyze();
     if (!analyze.has_value()) {
-      return std::unexpected(std::move(analyze.error()));
+      return std::unexpected(analyze.error());
     }
     return BoundStatement{std::in_place_type<BoundAnalyze>, std::move(*analyze)};
   }
   BindExpected<void> environment = ValidateEnvironment();
   if (!environment.has_value()) {
-    return std::unexpected(std::move(environment.error()));
+    return std::unexpected(environment.error());
   }
   if (const auto* begin = std::get_if<BeginTransactionStatement>(&tree_.statement());
       begin != nullptr) {
@@ -330,7 +346,7 @@ BindStatementResult StatementBinder::RunStatement() {
       savepoint != nullptr) {
     BindExpected<std::string> name = Dequote(savepoint->name);
     if (!name.has_value()) {
-      return std::unexpected(std::move(name.error()));
+      return std::unexpected(name.error());
     }
     return BoundStatement{BoundSavepoint{.name = std::move(*name)}};
   }
@@ -338,7 +354,7 @@ BindStatementResult StatementBinder::RunStatement() {
       release != nullptr) {
     BindExpected<std::string> name = Dequote(release->name);
     if (!name.has_value()) {
-      return std::unexpected(std::move(name.error()));
+      return std::unexpected(name.error());
     }
     return BoundStatement{BoundReleaseSavepoint{.name = std::move(*name)}};
   }
@@ -346,7 +362,7 @@ BindStatementResult StatementBinder::RunStatement() {
       rollback != nullptr) {
     BindExpected<std::string> name = Dequote(rollback->name);
     if (!name.has_value()) {
-      return std::unexpected(std::move(name.error()));
+      return std::unexpected(name.error());
     }
     return BoundStatement{BoundRollbackToSavepoint{.name = std::move(*name)}};
   }
@@ -354,7 +370,7 @@ BindStatementResult StatementBinder::RunStatement() {
       attach != nullptr) {
     BindExpected<std::string> schema_name = Dequote(attach->schema_name);
     if (!schema_name.has_value()) {
-      return std::unexpected(std::move(schema_name.error()));
+      return std::unexpected(schema_name.error());
     }
     const Expression& expr = tree_.expression(attach->file_expression);
     if (const auto* lit = std::get_if<LiteralExpression>(&expr.payload);
@@ -378,7 +394,7 @@ BindStatementResult StatementBinder::RunStatement() {
     }
     auto bound_query = BindStatement(std::move(*parsed->tree), catalog_, environment_, options_);
     if (!bound_query.has_value()) {
-      return std::unexpected(std::move(bound_query.error()));
+      return std::unexpected(RecordFailure(std::move(bound_query.error())));
     }
     auto* sel = std::get_if<BoundSelect>(&*bound_query);
     if (sel == nullptr) {
@@ -400,7 +416,7 @@ BindStatementResult StatementBinder::RunStatement() {
       detach != nullptr) {
     BindExpected<std::string> schema_name = Dequote(detach->schema_name);
     if (!schema_name.has_value()) {
-      return std::unexpected(std::move(schema_name.error()));
+      return std::unexpected(schema_name.error());
     }
     return BoundStatement{BoundDetachDatabase{.schema_name = std::move(*schema_name)}};
   }
@@ -410,7 +426,7 @@ BindStatementResult StatementBinder::RunStatement() {
     if (vacuum->schema_name.has_value()) {
       BindExpected<std::string> decoded_schema = Dequote(*vacuum->schema_name);
       if (!decoded_schema.has_value()) {
-        return std::unexpected(std::move(decoded_schema.error()));
+        return std::unexpected(decoded_schema.error());
       }
       const auto resolved = catalog_->FindSchemaDatabaseIndex(*decoded_schema);
       if (!resolved.has_value()) {
@@ -452,7 +468,7 @@ BindStatementResult StatementBinder::RunStatement() {
     }
     auto bound_query = BindStatement(std::move(*parsed->tree), catalog_, environment_, options_);
     if (!bound_query.has_value()) {
-      return std::unexpected(std::move(bound_query.error()));
+      return std::unexpected(RecordFailure(std::move(bound_query.error())));
     }
     auto* sel = std::get_if<BoundSelect>(&*bound_query);
     if (sel == nullptr) {
@@ -482,17 +498,17 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
   const auto& insert = std::get<InsertStatement>(tree_.statement());
   BindExpected<void> initialized = InitializeCommon();
   if (!initialized.has_value()) {
-    return std::unexpected(std::move(initialized.error()));
+    return std::unexpected(initialized.error());
   }
   const ScopedCteRestore restore_cte{.active = active_cte_scope_, .previous = active_cte_scope_};
   if (insert.with_clause.has_value()) {
     if (auto pushed = PushCteScope(*insert.with_clause); !pushed.has_value()) {
-      return std::unexpected(std::move(pushed.error()));
+      return std::unexpected(pushed.error());
     }
   }
   BindExpected<BoundMutationTarget> target = ResolveMutationTarget(insert.table);
   if (!target.has_value()) {
-    return std::unexpected(std::move(target.error()));
+    return std::unexpected(target.error());
   }
   if (!insert.returning.empty()) {
     return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, insert.span,
@@ -501,7 +517,7 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
   if (insert.alias.has_value()) {
     auto decoded_alias = Dequote(*insert.alias);
     if (!decoded_alias.has_value()) {
-      return std::unexpected(std::move(decoded_alias.error()));
+      return std::unexpected(decoded_alias.error());
     }
   }
 
@@ -523,17 +539,17 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
     }
     output->default_values = true;
     if (auto defaults = MaterializeInsertDefaults(*output); !defaults.has_value()) {
-      return std::unexpected(std::move(defaults.error()));
+      return std::unexpected(defaults.error());
     }
     if (auto gen = BindTargetGeneratedColumns(output->target, true); !gen.has_value()) {
-      return std::unexpected(std::move(gen.error()));
+      return std::unexpected(gen.error());
     }
     if (auto checks = BindTargetCheckConstraints(output->target, true); !checks.has_value()) {
-      return std::unexpected(std::move(checks.error()));
+      return std::unexpected(checks.error());
     }
     if (auto partials = BindTargetPartialIndexPredicates(output->target, true);
         !partials.has_value()) {
-      return std::unexpected(std::move(partials.error()));
+      return std::unexpected(partials.error());
     }
     MoveCommon(*output);
     return BoundInsert(std::move(output));
@@ -588,7 +604,7 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
       RestoreQueryScope(std::move(saved));
     }
     if (!bound_select.has_value()) {
-      return std::unexpected(std::move(bound_select.error()));
+      return std::unexpected(bound_select.error());
     }
     const std::size_t source_column_count = Query(source_id).output_columns.size();
     const std::size_t target_count =
@@ -609,32 +625,32 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
                 }}
               : ResolveMutationField(output->target, insert.columns[index]);
       if (!field.has_value()) {
-        return std::unexpected(std::move(field.error()));
+        return std::unexpected(field.error());
       }
       if (!insert.columns.empty()) {
         if (auto ok = check_not_generated_insert(*field, insert.columns[index]); !ok.has_value()) {
-          return std::unexpected(std::move(ok.error()));
+          return std::unexpected(ok.error());
         }
       }
       output->target_fields.push_back(BoundInsertTargetField{.target = *field});
     }
     MarkInsertTargetEffectiveness(output->target_fields);
     if (auto defaults = MaterializeInsertDefaults(*output); !defaults.has_value()) {
-      return std::unexpected(std::move(defaults.error()));
+      return std::unexpected(defaults.error());
     }
     if (auto gen = BindTargetGeneratedColumns(output->target, true); !gen.has_value()) {
-      return std::unexpected(std::move(gen.error()));
+      return std::unexpected(gen.error());
     }
     if (auto checks = BindTargetCheckConstraints(output->target, true); !checks.has_value()) {
-      return std::unexpected(std::move(checks.error()));
+      return std::unexpected(checks.error());
     }
     if (auto partials = BindTargetPartialIndexPredicates(output->target, true);
         !partials.has_value()) {
-      return std::unexpected(std::move(partials.error()));
+      return std::unexpected(partials.error());
     }
     if (!insert.upserts.empty()) {
       if (auto upserts = BindInsertUpserts(insert, *output); !upserts.has_value()) {
-        return std::unexpected(std::move(upserts.error()));
+        return std::unexpected(upserts.error());
       }
     }
     MoveCommon(*output);
@@ -659,11 +675,11 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
                                  }}
                                : ResolveMutationField(output->target, insert.columns[index]);
     if (!field.has_value()) {
-      return std::unexpected(std::move(field.error()));
+      return std::unexpected(field.error());
     }
     if (!insert.columns.empty()) {
       if (auto ok = check_not_generated_insert(*field, insert.columns[index]); !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
     }
     output->values.push_back(BoundInsertValue{
@@ -678,26 +694,26 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
                                                                .result_aliases = false,
                                                                .requires_value = bound.effective});
     if (!expression.has_value()) {
-      return std::unexpected(std::move(expression.error()));
+      return std::unexpected(expression.error());
     }
     bound.expression = *expression;
   }
   if (auto defaults = MaterializeInsertDefaults(*output); !defaults.has_value()) {
-    return std::unexpected(std::move(defaults.error()));
+    return std::unexpected(defaults.error());
   }
   if (auto gen = BindTargetGeneratedColumns(output->target, true); !gen.has_value()) {
-    return std::unexpected(std::move(gen.error()));
+    return std::unexpected(gen.error());
   }
   if (auto checks = BindTargetCheckConstraints(output->target, true); !checks.has_value()) {
-    return std::unexpected(std::move(checks.error()));
+    return std::unexpected(checks.error());
   }
   if (auto partials = BindTargetPartialIndexPredicates(output->target, true);
       !partials.has_value()) {
-    return std::unexpected(std::move(partials.error()));
+    return std::unexpected(partials.error());
   }
   if (!insert.upserts.empty()) {
     if (auto upserts = BindInsertUpserts(insert, *output); !upserts.has_value()) {
-      return std::unexpected(std::move(upserts.error()));
+      return std::unexpected(upserts.error());
     }
   }
   MoveCommon(*output);
@@ -708,17 +724,17 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
   const auto& update = std::get<UpdateStatement>(tree_.statement());
   BindExpected<void> initialized = InitializeCommon();
   if (!initialized.has_value()) {
-    return std::unexpected(std::move(initialized.error()));
+    return std::unexpected(initialized.error());
   }
   const ScopedCteRestore restore_cte{.active = active_cte_scope_, .previous = active_cte_scope_};
   if (update.with_clause.has_value()) {
     if (auto pushed = PushCteScope(*update.with_clause); !pushed.has_value()) {
-      return std::unexpected(std::move(pushed.error()));
+      return std::unexpected(pushed.error());
     }
   }
   BindExpected<BoundMutationTarget> target = ResolveMutationTarget(update.table, update.index_hint);
   if (!target.has_value()) {
-    return std::unexpected(std::move(target.error()));
+    return std::unexpected(target.error());
   }
   if (!update.returning.empty()) {
     return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, update.span,
@@ -729,7 +745,7 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
                                        "UPDATE FROM requires session execution"));
   }
   if (auto source = PublishMutationSource(*target, update.alias); !source.has_value()) {
-    return std::unexpected(std::move(source.error()));
+    return std::unexpected(source.error());
   }
 
   struct FlatAssignment {
@@ -791,7 +807,7 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
   for (const FlatAssignment& assignment : flat_assignments) {
     auto field = LookupMutationField(output->target, assignment.column);
     if (!field.has_value()) {
-      return std::unexpected(std::move(field.error()));
+      return std::unexpected(field.error());
     }
     BoundMutationField resolved;
     if (field->has_value()) {
@@ -833,23 +849,24 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
     };
     const BindingArenaCheckpoint checkpoint = SaveBindingArena();
     auto expression = BindMutationRhs(assignment.expression, scope);
-    if (!expression.has_value() && expression.error().value_requirement && scope.requires_value) {
+    if (!expression.has_value() && CurrentErrorRequiresValue() && scope.requires_value) {
+      BindError err = TakeFailure();
       const std::size_t position = priority(bound.target);
       if (!value_error.has_value() || position < value_error->first) {
-        value_error.emplace(position, std::move(expression.error()));
+        value_error.emplace(position, std::move(err));
       }
       RestoreBindingArena(checkpoint);
       scope.requires_value = false;
       expression = BindMutationRhs(assignment.expression, scope);
     }
     if (!expression.has_value()) {
-      return std::unexpected(std::move(expression.error()));
+      return std::unexpected(expression.error());
     }
     bound.expression = *expression;
     if (missing_target == index) {
       auto rejected = ResolveMutationField(output->target, assignment.column);
       if (!rejected.has_value()) {
-        return std::unexpected(std::move(rejected.error()));
+        return std::unexpected(rejected.error());
       }
       return std::unexpected(BinderError(BindErrorCode::InternalInvariant, assignment.column,
                                          "UPDATE target changed during binding"));
@@ -863,25 +880,25 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
     BindExpected<BoundExpressionId> where =
         BindExpression(*update.where, BindScope{.source_columns = true, .result_aliases = false});
     if (!where.has_value()) {
-      return std::unexpected(std::move(where.error()));
+      return std::unexpected(where.error());
     }
     output->where = *where;
   }
   if (value_error.has_value()) {
-    return std::unexpected(std::move(value_error->second));
+    return std::unexpected(RecordFailure(std::move(value_error->second)));
   }
   if (auto defaults = BindUpdateNotNullDefaults(*output); !defaults.has_value()) {
-    return std::unexpected(std::move(defaults.error()));
+    return std::unexpected(defaults.error());
   }
   if (auto gen = BindTargetGeneratedColumns(output->target, false); !gen.has_value()) {
-    return std::unexpected(std::move(gen.error()));
+    return std::unexpected(gen.error());
   }
   if (auto checks = BindTargetCheckConstraints(output->target, false); !checks.has_value()) {
-    return std::unexpected(std::move(checks.error()));
+    return std::unexpected(checks.error());
   }
   if (auto partials = BindTargetPartialIndexPredicates(output->target, false);
       !partials.has_value()) {
-    return std::unexpected(std::move(partials.error()));
+    return std::unexpected(partials.error());
   }
   MoveCommon(*output);
   return BoundUpdate(std::move(output));
@@ -891,25 +908,25 @@ BindExpected<BoundDelete> StatementBinder::RunDelete() {
   const auto& delete_statement = std::get<DeleteStatement>(tree_.statement());
   BindExpected<void> initialized = InitializeCommon();
   if (!initialized.has_value()) {
-    return std::unexpected(std::move(initialized.error()));
+    return std::unexpected(initialized.error());
   }
   const ScopedCteRestore restore_cte{.active = active_cte_scope_, .previous = active_cte_scope_};
   if (delete_statement.with_clause.has_value()) {
     if (auto pushed = PushCteScope(*delete_statement.with_clause); !pushed.has_value()) {
-      return std::unexpected(std::move(pushed.error()));
+      return std::unexpected(pushed.error());
     }
   }
   BindExpected<BoundMutationTarget> target =
       ResolveMutationTarget(delete_statement.table, delete_statement.index_hint);
   if (!target.has_value()) {
-    return std::unexpected(std::move(target.error()));
+    return std::unexpected(target.error());
   }
   if (!delete_statement.returning.empty()) {
     return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, delete_statement.span,
                                        "RETURNING requires session execution"));
   }
   if (auto source = PublishMutationSource(*target, delete_statement.alias); !source.has_value()) {
-    return std::unexpected(std::move(source.error()));
+    return std::unexpected(source.error());
   }
 
   auto output = std::make_unique<BoundDelete::Impl>();
@@ -920,18 +937,18 @@ BindExpected<BoundDelete> StatementBinder::RunDelete() {
     BindExpected<BoundExpressionId> where = BindExpression(
         *delete_statement.where, BindScope{.source_columns = true, .result_aliases = false});
     if (!where.has_value()) {
-      return std::unexpected(std::move(where.error()));
+      return std::unexpected(where.error());
     }
     output->where = *where;
   }
   if (output->target.has_virtual_columns && !output->target.indexes.empty()) {
     if (auto gen = BindTargetGeneratedColumns(output->target, false); !gen.has_value()) {
-      return std::unexpected(std::move(gen.error()));
+      return std::unexpected(gen.error());
     }
   }
   if (auto partials = BindTargetPartialIndexPredicates(output->target, false);
       !partials.has_value()) {
-    return std::unexpected(std::move(partials.error()));
+    return std::unexpected(partials.error());
   }
   MoveCommon(*output);
   return BoundDelete(std::move(output));
@@ -941,7 +958,7 @@ BindExpected<BoundAnalyze> StatementBinder::RunAnalyze() {
   const auto& analyze = std::get<AnalyzeStatement>(tree_.statement());
   BindExpected<void> environment = ValidateEnvironment();
   if (!environment.has_value()) {
-    return std::unexpected(std::move(environment.error()));
+    return std::unexpected(environment.error());
   }
 
   auto output = std::make_unique<BoundAnalyze::Impl>();
@@ -961,7 +978,7 @@ BindExpected<BoundAnalyze> StatementBinder::RunAnalyze() {
   if (analyze.target.has_value()) {
     BindExpected<DecodedNameParts> parts = NameParts(*analyze.target);
     if (!parts.has_value()) {
-      return std::unexpected(std::move(parts.error()));
+      return std::unexpected(parts.error());
     }
     if (parts->empty() || parts->size() > 2U ||
         (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
@@ -1033,7 +1050,7 @@ BindExpected<BoundAnalyze> StatementBinder::RunAnalyze() {
 
   if (selected_index.has_value()) {
     if (auto appended = append_index(*selected_index); !appended.has_value()) {
-      return std::unexpected(std::move(appended.error()));
+      return std::unexpected(appended.error());
     }
     return BoundAnalyze(std::move(output));
   }
@@ -1068,14 +1085,14 @@ BindExpected<BoundAnalyze> StatementBinder::RunAnalyze() {
 
   if (selected_table.has_value()) {
     if (auto appended = append_table(*selected_table); !appended.has_value()) {
-      return std::unexpected(std::move(appended.error()));
+      return std::unexpected(appended.error());
     }
     return BoundAnalyze(std::move(output));
   }
 
   for (std::size_t table = 0; table < catalog_->tables().size(); ++table) {
     if (auto appended = append_table(TableId{table}); !appended.has_value()) {
-      return std::unexpected(std::move(appended.error()));
+      return std::unexpected(appended.error());
     }
   }
   return BoundAnalyze(std::move(output));
@@ -1117,7 +1134,7 @@ BindExpected<void> StatementBinder::ValidateWithClauseDuplicates(const WithClaus
     }
     auto name = Dequote(name_span);
     if (!name.has_value()) {
-      return std::unexpected(std::move(name.error()));
+      return std::unexpected(name.error());
     }
     return {};
   }
@@ -1126,7 +1143,7 @@ BindExpected<void> StatementBinder::ValidateWithClauseDuplicates(const WithClaus
   for (const CommonTableExpression& cte : with.expressions) {
     auto name = Dequote(cte.name);
     if (!name.has_value()) {
-      return std::unexpected(std::move(name.error()));
+      return std::unexpected(name.error());
     }
     for (const std::string& existing : seen) {
       if (NamesEqual(existing, *name)) {
@@ -1249,7 +1266,7 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
     const QualifiedName& name, const IndexHint& index_hint) {
   BindExpected<DecodedNameParts> parts = NameParts(name);
   if (!parts.has_value()) {
-    return std::unexpected(std::move(parts.error()));
+    return std::unexpected(parts.error());
   }
   if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(SchemaLookupError(BindErrorCode::NoSuchTable, name.span,
@@ -1322,7 +1339,7 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
   } else if (index_hint.kind == IndexHintKind::IndexedBy && index_hint.index_name.has_value()) {
     BindExpected<std::string> requested_index = Dequote(*index_hint.index_name);
     if (!requested_index.has_value()) {
-      return std::unexpected(std::move(requested_index.error()));
+      return std::unexpected(requested_index.error());
     }
     for (const IndexId idx_id : catalog_->table_indexes(*table_id)) {
       if (NamesEqual(catalog_->index(idx_id).name, *requested_index)) {
@@ -1447,7 +1464,7 @@ BindExpected<void> StatementBinder::PublishMutationSource(const BoundMutationTar
                                                           std::optional<SourceSpan> alias) {
   auto id = AllocateSourceId(target.span);
   if (!id.has_value()) {
-    return std::unexpected(std::move(id.error()));
+    return std::unexpected(id.error());
   }
   std::optional<std::string_view> decoded_alias;
   if (alias.has_value()) {
@@ -1457,7 +1474,7 @@ BindExpected<void> StatementBinder::PublishMutationSource(const BoundMutationTar
     } else {
       auto decoded = Dequote(*alias);
       if (!decoded.has_value()) {
-        return std::unexpected(std::move(decoded.error()));
+        return std::unexpected(decoded.error());
       }
       decoded_alias = InternSourceString(*decoded);
     }
@@ -1502,7 +1519,7 @@ BindExpected<void> StatementBinder::PublishMutationSource(const BoundMutationTar
 BindExpected<void> StatementBinder::PublishUpsertExcludedSource(const BoundMutationTarget& target) {
   auto id = AllocateSourceId(target.span);
   if (!id.has_value()) {
-    return std::unexpected(std::move(id.error()));
+    return std::unexpected(id.error());
   }
   const std::size_t col_begin = impl_->source_columns.size();
   source_scope_.states.push_back(SourceState{
@@ -1542,7 +1559,7 @@ BindExpected<void> StatementBinder::PublishUpsertExcludedSource(const BoundMutat
 BindExpected<void> StatementBinder::BindInsertUpserts(const InsertStatement& insert,
                                                       BoundInsert::Impl& output) {
   if (auto source = PublishMutationSource(output.target, insert.alias); !source.has_value()) {
-    return std::unexpected(std::move(source.error()));
+    return std::unexpected(source.error());
   }
   const SourceState target_state = source_scope_.states.back();
   output.target_source_id = target_state.id;
@@ -1564,7 +1581,7 @@ BindExpected<void> StatementBinder::BindInsertUpserts(const InsertStatement& ins
   std::optional<BoundTableSource> excluded_table_source;
   if (!NamesEqual(effective_target_qual, "excluded")) {
     if (auto excl = PublishUpsertExcludedSource(output.target); !excl.has_value()) {
-      return std::unexpected(std::move(excl.error()));
+      return std::unexpected(excl.error());
     }
     output.excluded_source_id = source_scope_.states.back().id;
     output.excluded_source_column_begin = source_scope_.states.back().source_column_begin;
@@ -1599,7 +1616,7 @@ BindExpected<void> StatementBinder::BindInsertUpserts(const InsertStatement& ins
                                               .requires_value = true,
                                           });
         if (!validated.has_value()) {
-          return std::unexpected(std::move(validated.error()));
+          return std::unexpected(validated.error());
         }
       }
 
@@ -1636,7 +1653,7 @@ BindExpected<void> StatementBinder::BindInsertUpserts(const InsertStatement& ins
             ident != nullptr && !ident->name.parts.empty() && ident->name.parts.size() <= 3U) {
           BindExpected<DecodedNameParts> parts = NameParts(ident->name);
           if (!parts.has_value()) {
-            return std::unexpected(std::move(parts.error()));
+            return std::unexpected(parts.error());
           }
           if (parts->size() >= 2U) {
             const SourceQualification qual{
@@ -1679,7 +1696,7 @@ BindExpected<void> StatementBinder::BindInsertUpserts(const InsertStatement& ins
         if (explicit_coll.has_value()) {
           auto decoded = Dequote(*explicit_coll);
           if (!decoded.has_value()) {
-            return std::unexpected(std::move(decoded.error()));
+            return std::unexpected(decoded.error());
           }
           if (FindRegisteredCollation(*decoded) == nullptr) {
             return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, *explicit_coll,
@@ -1870,7 +1887,7 @@ BindExpected<void> StatementBinder::BindInsertUpserts(const InsertStatement& ins
       for (const FlatAssignment& assignment : flat_assignments) {
         auto field = LookupMutationField(output.target, assignment.column);
         if (!field.has_value()) {
-          return std::unexpected(std::move(field.error()));
+          return std::unexpected(field.error());
         }
         BoundMutationField resolved;
         if (field->has_value()) {
@@ -1915,24 +1932,24 @@ BindExpected<void> StatementBinder::BindInsertUpserts(const InsertStatement& ins
         };
         const BindingArenaCheckpoint checkpoint = SaveBindingArena();
         auto expression = BindMutationRhs(assignment.expression, scope);
-        if (!expression.has_value() && expression.error().value_requirement &&
-            scope.requires_value) {
+        if (!expression.has_value() && CurrentErrorRequiresValue() && scope.requires_value) {
+          BindError err = TakeFailure();
           const std::size_t position = priority(bound.target);
           if (!value_error.has_value() || position < value_error->first) {
-            value_error.emplace(position, std::move(expression.error()));
+            value_error.emplace(position, std::move(err));
           }
           RestoreBindingArena(checkpoint);
           scope.requires_value = false;
           expression = BindMutationRhs(assignment.expression, scope);
         }
         if (!expression.has_value()) {
-          return std::unexpected(std::move(expression.error()));
+          return std::unexpected(expression.error());
         }
         bound.expression = *expression;
         if (missing_target == index) {
           auto rejected = ResolveMutationField(output.target, assignment.column);
           if (!rejected.has_value()) {
-            return std::unexpected(std::move(rejected.error()));
+            return std::unexpected(rejected.error());
           }
           return std::unexpected(BinderError(BindErrorCode::InternalInvariant, assignment.column,
                                              "UPSERT DO UPDATE target changed during binding"));
@@ -1951,12 +1968,12 @@ BindExpected<void> StatementBinder::BindInsertUpserts(const InsertStatement& ins
                                                      .windows = WindowPermission::Prohibited,
                                                  });
         if (!where.has_value()) {
-          return std::unexpected(std::move(where.error()));
+          return std::unexpected(where.error());
         }
         bound_clause.where = *where;
       }
       if (value_error.has_value()) {
-        return std::unexpected(std::move(value_error->second));
+        return std::unexpected(RecordFailure(std::move(value_error->second)));
       }
     }
 
@@ -1969,7 +1986,7 @@ BindExpected<std::optional<BoundMutationField>> StatementBinder::LookupMutationF
     const BoundMutationTarget& target, SourceSpan name_span) {
   BindExpected<std::string> name = Dequote(name_span);
   if (!name.has_value()) {
-    return std::unexpected(std::move(name.error()));
+    return std::unexpected(name.error());
   }
   const std::optional<ColumnId> column = catalog_->FindColumn(target.table, *name);
   if (column.has_value()) {
@@ -1991,14 +2008,14 @@ BindExpected<BoundMutationField> StatementBinder::ResolveMutationField(
     const BoundMutationTarget& target, SourceSpan name_span) {
   auto field = LookupMutationField(target, name_span);
   if (!field.has_value()) {
-    return std::unexpected(std::move(field.error()));
+    return std::unexpected(field.error());
   }
   if (field->has_value()) {
     return field->value();
   }
   auto name = Dequote(name_span);
   if (!name.has_value()) {
-    return std::unexpected(std::move(name.error()));
+    return std::unexpected(name.error());
   }
   return std::unexpected(
       SchemaLookupError(BindErrorCode::NoSuchColumn, name_span, "no such column: " + *name));
@@ -2083,7 +2100,7 @@ bool StatementBinder::IsDefaultAbort(ConflictAction conflict) noexcept {
 BindExpected<BoundReindex> StatementBinder::RunReindex() {
   const auto& reindex = std::get<ReindexStatement>(tree_.statement());
   if (auto env = ValidateEnvironment(); !env.has_value()) {
-    return std::unexpected(std::move(env.error()));
+    return std::unexpected(env.error());
   }
   const auto is_rebuildable_index = [&](IndexId id) {
     const CatalogIndex& idx = catalog_->index(id);
@@ -2114,7 +2131,7 @@ BindExpected<BoundReindex> StatementBinder::RunReindex() {
   } else {
     BindExpected<DecodedNameParts> parts = NameParts(*reindex.target);
     if (!parts.has_value()) {
-      return std::unexpected(std::move(parts.error()));
+      return std::unexpected(parts.error());
     }
     if (parts->empty() || parts->size() > 2U ||
         (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
@@ -2160,8 +2177,8 @@ BindExpected<BoundReindex> StatementBinder::RunReindex() {
 }
 
 BindError StatementBinder::UnsupportedConflict(SourceSpan span) {
-  return BinderError(BindErrorCode::UnsupportedFeature, span,
-                     "non-default conflict actions are not supported");
+  return MakeBindError(BindErrorCode::UnsupportedFeature, span,
+                       "non-default conflict actions are not supported");
 }
 
 bool StatementBinder::LimitsAreRepresentable() const noexcept {

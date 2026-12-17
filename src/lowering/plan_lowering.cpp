@@ -2,6 +2,251 @@
 
 #include "plan_lowerer_internal.hpp"
 
+namespace modern_sqlite::lowering_internal {
+
+LoweringFailure RecordFailure(LoweringErrorSlot& slot, PlanLoweringError error) {
+  slot.error = std::move(error);
+  return LoweringFailure{};
+}
+
+LoweringFailure RecordInternalFailure(LoweringErrorSlot& slot, std::string_view detail) {
+  slot.error = PlanLoweringError{
+      .code = PlanLoweringErrorCode::InternalInvariant,
+      .detail = std::string{detail},
+  };
+  return LoweringFailure{};
+}
+
+LoweringFailure RecordUnsupportedFailure(LoweringErrorSlot& slot, std::string_view detail) {
+  slot.error = PlanLoweringError{
+      .code = PlanLoweringErrorCode::UnsupportedPlan,
+      .detail = std::string{detail},
+  };
+  return LoweringFailure{};
+}
+
+LoweringFailure RecordProgramFailure(LoweringErrorSlot& slot, ProgramError error,
+                                     std::string_view detail) {
+  slot.error = PlanLoweringError{
+      .code = error.base_error_code() == ErrorCode::TooLarge
+                  ? PlanLoweringErrorCode::ResourceLimit
+                  : PlanLoweringErrorCode::InternalInvariant,
+      .cause = error,
+      .detail = std::string{detail},
+  };
+  return LoweringFailure{};
+}
+
+LoweringFailure RecordBoundValueFailure(LoweringErrorSlot& slot, PlanLoweringErrorCode code,
+                                        BindError error) {
+  std::string detail = error.detail;
+  slot.error = PlanLoweringError{
+      .code = code,
+      .cause = std::make_shared<const BindError>(std::move(error)),
+      .detail = std::move(detail),
+  };
+  return LoweringFailure{};
+}
+
+PlanLoweringError TakeRecordedFailure(LoweringErrorSlot& slot) noexcept {
+  assert(slot.error.has_value());
+  if (slot.error.has_value()) {
+    PlanLoweringError out = std::move(*slot.error);
+    slot.error.reset();
+    return out;
+  }
+  return PlanLoweringError{
+      .code = PlanLoweringErrorCode::InternalInvariant,
+  };
+}
+
+LoweringResult<RowIdTraversal> ResolveRowIdTraversal(LoweringErrorSlot& error_slot,
+                                                     const PhysicalRowIdRangeNode& range) {
+  if (!range.lower.has_value() && !range.upper.has_value()) {
+    return std::unexpected(RecordInternalFailure(error_slot, "rowid range has no bound"));
+  }
+  RowIdTraversal traversal;
+  traversal.reverse = range.direction == PhysicalScanDirection::Reverse;
+  if (!traversal.reverse) {
+    traversal.start = range.lower.has_value() ? &*range.lower : nullptr;
+    traversal.end = range.upper.has_value() ? &*range.upper : nullptr;
+    if (traversal.start != nullptr) {
+      traversal.start_mode =
+          traversal.start->inclusive ? RowIdSeekMode::GreaterOrEqual : RowIdSeekMode::Greater;
+    }
+    if (traversal.end != nullptr) {
+      traversal.end_comparison =
+          traversal.end->inclusive ? SqlComparison::Greater : SqlComparison::GreaterEqual;
+    }
+  } else {
+    traversal.start = range.upper.has_value() ? &*range.upper : nullptr;
+    traversal.end = range.lower.has_value() ? &*range.lower : nullptr;
+    if (traversal.start != nullptr) {
+      traversal.start_mode =
+          traversal.start->inclusive ? RowIdSeekMode::LessOrEqual : RowIdSeekMode::Less;
+    }
+    if (traversal.end != nullptr) {
+      traversal.end_comparison =
+          traversal.end->inclusive ? SqlComparison::Less : SqlComparison::LessEqual;
+    }
+  }
+  return traversal;
+}
+
+LoweringResult<void> EmitRowIdTraversalEndCheck(ProgramBuilder& builder,
+                                                LoweringErrorSlot& error_slot,
+                                                const RowIdTraversal& traversal, CursorId cursor,
+                                                RegisterId end_key, RegisterId rowid,
+                                                RegisterId comparison, SymbolId binary, Label end) {
+  assert(traversal.end != nullptr);
+  constexpr std::string_view kFailure = "unable to append a bytecode instruction";
+  if (auto read = builder.Append(ReadRowIdInstruction{.cursor = cursor, .output = rowid});
+      !read.has_value()) [[unlikely]] {
+    return std::unexpected(RecordProgramFailure(error_slot, read.error(), kFailure));
+  }
+  if (auto compared = builder.Append(CompareInstruction{
+          .comparison = traversal.end_comparison,
+          .affinity = TypeAffinity::Numeric,
+          .collation = binary,
+          .left = rowid,
+          .right = end_key,
+          .output = comparison,
+      });
+      !compared.has_value()) [[unlikely]] {
+    return std::unexpected(RecordProgramFailure(error_slot, compared.error(), kFailure));
+  }
+  if (auto jumped = builder.EmitJumpIf(comparison, JumpCondition::IfTrueOrNull, end);
+      !jumped.has_value()) [[unlikely]] {
+    return std::unexpected(
+        RecordProgramFailure(error_slot, jumped.error(), kEmitConditionalJumpFailureDetail));
+  }
+  return {};
+}
+
+LoweringResult<IndexTraversal> ResolveIndexTraversal(LoweringErrorSlot& error_slot,
+                                                     const PhysicalIndexScanNode& index,
+                                                     const CatalogSnapshot& catalog) {
+  if (index.two_pass_null_order) {
+    if (index.range.has_value() || index.index.value >= catalog.indexes().size()) {
+      return std::unexpected(
+          RecordInternalFailure(error_slot, "two-pass index ordering has invalid metadata"));
+    }
+    const CatalogIndex& definition = catalog.index(index.index);
+    if (index.equalities.size() >= definition.terms.size()) {
+      return std::unexpected(
+          RecordInternalFailure(error_slot, "two-pass index ordering has no unconstrained key"));
+    }
+    return IndexTraversal{
+        .start = {.implicit_null = true},
+        .end = {.implicit_null = true},
+        .has_start_key = true,
+        .has_end_key = true,
+        .nulls_first = (definition.terms[index.equalities.size()].order == SortOrder::Descending) !=
+                       (index.direction == PhysicalScanDirection::Reverse),
+    };
+  }
+  IndexTraversalBound forward_start;
+  IndexTraversalBound forward_end;
+  if (index.range.has_value()) {
+    if (index.table.value >= catalog.tables().size()) {
+      return std::unexpected(
+          RecordInternalFailure(error_slot, "index range table ID is out of range"));
+    }
+    const CatalogTable& table = catalog.table(index.table);
+    if (!index.range->is_expression && index.range->column.value >= table.columns.size()) {
+      return std::unexpected(
+          RecordInternalFailure(error_slot, "index range column ID is out of range"));
+    }
+    const bool range_nullable =
+        index.range->is_expression ||
+        (table.rowid_alias != index.range->column &&
+         !table.columns[index.range->column.value].effective_not_null_conflict.has_value());
+    const IndexTraversalBound lower{
+        .expression = index.range->lower.has_value() ? &*index.range->lower : nullptr,
+        .implicit_null =
+            !index.range->lower.has_value() && index.range->upper.has_value() && range_nullable,
+    };
+    const IndexTraversalBound upper{
+        .expression = index.range->upper.has_value() ? &*index.range->upper : nullptr,
+    };
+    if (index.range->order == SortOrder::Descending) {
+      forward_start = upper;
+      forward_end = lower;
+    } else {
+      forward_start = lower;
+      forward_end = upper;
+    }
+  }
+  const bool reverse = index.direction == PhysicalScanDirection::Reverse;
+  const IndexTraversalBound start = reverse ? forward_end : forward_start;
+  const IndexTraversalBound end = reverse ? forward_start : forward_end;
+  return IndexTraversal{
+      .start = start,
+      .end = end,
+      .has_start_key = !index.equalities.empty() || start.has_range_term(),
+      .has_end_key = !index.equalities.empty() || end.has_range_term(),
+  };
+}
+
+LoweringResult<void> EmitIndexTableLookup(ProgramBuilder& builder, LoweringErrorSlot& error_slot,
+                                          IndexTableLookupCursors cursors, RegisterId rowid,
+                                          bool open_table, std::uint32_t without_rowid_pk_count) {
+  const CursorId index_cursor = cursors.index;
+  const CursorId table_cursor = cursors.table;
+  constexpr std::string_view kFailure = "unable to append a bytecode instruction";
+  if (without_rowid_pk_count > 0U) {
+    for (std::uint32_t field = 0U; field < without_rowid_pk_count; ++field) {
+      if (auto read = builder.Append(ReadFieldInstruction{
+              .cursor = index_cursor,
+              .field = CursorFieldId{field},
+              .output = RegisterId{rowid.value() + field},
+          });
+          !read.has_value()) [[unlikely]] {
+        return std::unexpected(RecordProgramFailure(error_slot, read.error(), kFailure));
+      }
+    }
+    if (open_table) {
+      if (auto opened = builder.Append(OpenReadCursorInstruction{.cursor = table_cursor});
+          !opened.has_value()) [[unlikely]] {
+        return std::unexpected(RecordProgramFailure(error_slot, opened.error(), kFailure));
+      }
+    }
+    if (auto sought = builder.Append(SeekTableRowIdInstruction{
+            .cursor = table_cursor,
+            .key = rowid,
+            .without_rowid_pk_count = without_rowid_pk_count,
+        });
+        !sought.has_value()) [[unlikely]] {
+      return std::unexpected(RecordProgramFailure(error_slot, sought.error(), kFailure));
+    }
+    return {};
+  }
+  if (auto read = builder.Append(ReadFieldInstruction{
+          .cursor = index_cursor,
+          .field = CursorFieldId{0},
+          .output = rowid,
+      });
+      !read.has_value()) [[unlikely]] {
+    return std::unexpected(RecordProgramFailure(error_slot, read.error(), kFailure));
+  }
+  if (open_table) {
+    if (auto opened = builder.Append(OpenReadCursorInstruction{.cursor = table_cursor});
+        !opened.has_value()) [[unlikely]] {
+      return std::unexpected(RecordProgramFailure(error_slot, opened.error(), kFailure));
+    }
+  }
+  if (auto sought = builder.Append(SeekTableRowIdInstruction{
+          .cursor = table_cursor,
+          .key = rowid,
+      });
+      !sought.has_value()) [[unlikely]] {
+    return std::unexpected(RecordProgramFailure(error_slot, sought.error(), kFailure));
+  }
+  return {};
+}
+
+}  // namespace modern_sqlite::lowering_internal
+
 namespace modern_sqlite::lowering_detail {
 
 PlanLowerer::PlanLowerer(const PhysicalPlan& plan, ProgramLimits limits,
@@ -12,7 +257,8 @@ PlanLowerer::PlanLowerer(const PhysicalPlan& plan, ProgramLimits limits,
 
 PlanLowerer::PlanLowerer(PhysicalQueryView plan, ProgramLimits limits,
                          StatementLoweringState& state) noexcept
-    : read_query_(plan),
+    : LoweringErrorContext(state.error_slot),
+      read_query_(plan),
       logical_query_(plan.logical_plan()),
       bound_query_(logical_query_->bound_select()),
       read_plan_(&*read_query_),
@@ -50,7 +296,8 @@ PlanLowerer::PlanLowerer(PhysicalQueryView plan, ProgramLimits limits,
 
 PlanLowerer::PlanLowerer(const PhysicalMutationPlan& plan, ProgramLimits limits,
                          StatementLoweringState& state, MutationDdlState& mutation_state) noexcept
-    : mutation_plan_(&plan),
+    : LoweringErrorContext(state.error_slot),
+      mutation_plan_(&plan),
       limits_(limits),
       statement_(state),
       next_register_(state.next_register),
@@ -113,10 +360,11 @@ PlanLowerer::PlanLowerer(const PhysicalMutationPlan& plan, ProgramLimits limits,
 }
 
 LowerPlanResult PlanLowerer::Run() {
-  if (read_plan_ != nullptr) {
-    return RunRead();
+  auto built = read_plan_ != nullptr ? RunRead() : RunMutation();
+  if (!built.has_value()) {
+    return std::unexpected(TakeFailure());
   }
-  return RunMutation();
+  return std::move(*built);
 }
 
 LoweringResult<void> PlanLowerer::PrepareReadLayout() {
@@ -134,13 +382,13 @@ LoweringResult<void> PlanLowerer::PrepareReadLayout() {
     }
     auto row_base = AllocateRegisters(col_count);
     if (!row_base.has_value()) {
-      return std::unexpected(std::move(row_base.error()));
+      return std::unexpected(row_base.error());
     }
     RecursiveRegisters regs{.row_base = *row_base};
     if (order_count > 0U) {
       auto enqueue_base = AllocateRegisters(order_count + col_count);
       if (!enqueue_base.has_value()) {
-        return std::unexpected(std::move(enqueue_base.error()));
+        return std::unexpected(enqueue_base.error());
       }
       regs.enqueue_base = *enqueue_base;
     }
@@ -151,19 +399,19 @@ LoweringResult<void> PlanLowerer::PrepareReadLayout() {
       auto cmp_reg = AllocateRegisters(1);
       auto neg_limit_reg = AllocateRegisters(1);
       if (!limit_reg.has_value()) {
-        return std::unexpected(std::move(limit_reg.error()));
+        return std::unexpected(limit_reg.error());
       }
       if (!zero_reg.has_value()) {
-        return std::unexpected(std::move(zero_reg.error()));
+        return std::unexpected(zero_reg.error());
       }
       if (!one_reg.has_value()) {
-        return std::unexpected(std::move(one_reg.error()));
+        return std::unexpected(one_reg.error());
       }
       if (!cmp_reg.has_value()) {
-        return std::unexpected(std::move(cmp_reg.error()));
+        return std::unexpected(cmp_reg.error());
       }
       if (!neg_limit_reg.has_value()) {
-        return std::unexpected(std::move(neg_limit_reg.error()));
+        return std::unexpected(neg_limit_reg.error());
       }
       regs.limit_reg = *limit_reg;
       regs.zero_reg = *zero_reg;
@@ -173,7 +421,7 @@ LoweringResult<void> PlanLowerer::PrepareReadLayout() {
       if (recursive->limit->offset.has_value()) {
         auto offset_reg = AllocateRegisters(1);
         if (!offset_reg.has_value()) {
-          return std::unexpected(std::move(offset_reg.error()));
+          return std::unexpected(offset_reg.error());
         }
         regs.offset_reg = *offset_reg;
       }
@@ -210,7 +458,7 @@ LoweringResult<void> PlanLowerer::PrepareReadLayout() {
   LoweringResult<void> inspected =
       has_aggregate && !advanced_aggregate ? InspectAggregatePlan() : InspectPlan();
   if (!inspected.has_value()) {
-    return std::unexpected(std::move(inspected.error()));
+    return std::unexpected(inspected.error());
   }
   if (!native_compound_root_.has_value() && !streaming_cores_.empty() &&
       !bound_select_->order_by().empty()) {
@@ -242,7 +490,7 @@ LoweringResult<void> PlanLowerer::PrepareReadLayout() {
                                 : distinct_ != nullptr     ? BuildDistinctRegisterLayout()
                                                            : BuildReadRegisterLayout();
   if (!layout.has_value()) {
-    return std::unexpected(std::move(layout.error()));
+    return std::unexpected(layout.error());
   }
   return {};
 }
@@ -345,11 +593,11 @@ LoweringResult<bool> PlanLowerer::PrepareSubqueryFrames() {
         key_count + (plan.kind == BoundDecorrelationKind::Exists ? 0U : 1U);
     auto probe_keys = AllocateRegisters(key_count);
     if (!probe_keys.has_value()) {
-      return std::unexpected(std::move(probe_keys.error()));
+      return std::unexpected(probe_keys.error());
     }
     auto build_rec = AllocateRegisters(build_width);
     if (!build_rec.has_value()) {
-      return std::unexpected(std::move(build_rec.error()));
+      return std::unexpected(build_rec.error());
     }
     statement_.subqueries[id.value() - 1U].decorrelated = DecorrelatedSubqueryBinding{
         .build_query = plan.build_query,
@@ -370,7 +618,7 @@ LoweringResult<bool> PlanLowerer::PrepareSubqueryFrames() {
     if (!owner->query(id).decorrelation_helper) {
       auto registers = AllocateRegisters(1);
       if (!registers.has_value()) {
-        return std::unexpected(std::move(registers.error()));
+        return std::unexpected(registers.error());
       }
       statement_.subqueries[index].result = *registers;
     }
@@ -382,7 +630,7 @@ LoweringResult<bool> PlanLowerer::PrepareSubqueryFrames() {
                   mutation_plan_->query_plan(id), mutation_plan_->options()};
     auto child = std::make_unique<PlanLowerer>(query, limits_, statement_);
     if (auto prepared = child->PrepareReadLayout(); !prepared.has_value()) {
-      return std::unexpected(std::move(prepared.error()));
+      return std::unexpected(prepared.error());
     }
     snapshot = snapshot || child->RequiresReadSnapshot();
     children.push_back(std::move(child));
@@ -478,7 +726,7 @@ LoweringResult<bool> PlanLowerer::PrepareSubqueryFrames() {
 LoweringResult<void> PlanLowerer::PrepareMutationQueries() {
   auto prepared = PrepareSubqueryFrames();
   if (!prepared.has_value()) {
-    return std::unexpected(std::move(prepared.error()));
+    return std::unexpected(prepared.error());
   }
   return FinishRegisterLayout();
 }
@@ -562,56 +810,56 @@ LoweringResult<void> PlanLowerer::CreateStatementBuilder(CatalogVersion version)
 
 LoweringResult<std::vector<ResultColumnMetadata>> PlanLowerer::EmitReadToBuilder() {
   if (auto prepared = PrepareReadLayout(); !prepared.has_value()) {
-    return std::unexpected(std::move(prepared.error()));
+    return std::unexpected(prepared.error());
   }
   auto nested_snapshot = PrepareSubqueryFrames();
   if (!nested_snapshot.has_value()) {
-    return std::unexpected(std::move(nested_snapshot.error()));
+    return std::unexpected(nested_snapshot.error());
   }
   const bool snapshot = RequiresReadSnapshot() || *nested_snapshot;
   if (auto layout = FinishRegisterLayout(); !layout.has_value()) {
-    return std::unexpected(std::move(layout.error()));
+    return std::unexpected(layout.error());
   }
 
   const CatalogVersion version = bound_select_->catalog()->version();
   if (auto created = CreateStatementBuilder(version); !created.has_value()) {
-    return std::unexpected(std::move(created.error()));
+    return std::unexpected(created.error());
   }
 
   if (snapshot) {
     auto required = ConvertProgramResult(AssumeValue(builder_).RequireDatabaseSnapshot(),
                                          "unable to require a database snapshot");
     if (!required.has_value()) {
-      return std::unexpected(std::move(required.error()));
+      return std::unexpected(required.error());
     }
   }
   if (auto constants = AddBoundConstants(); !constants.has_value()) {
-    return std::unexpected(std::move(constants.error()));
+    return std::unexpected(constants.error());
   }
   if (auto symbols = AddBoundSymbols(); !symbols.has_value()) {
-    return std::unexpected(std::move(symbols.error()));
+    return std::unexpected(symbols.error());
   }
   if (auto descriptors = AddReadDescriptors(); !descriptors.has_value()) {
-    return std::unexpected(std::move(descriptors.error()));
+    return std::unexpected(descriptors.error());
   }
   auto initialization = BeginInvocationValueInitialization();
   if (!initialization.has_value()) {
-    return std::unexpected(std::move(initialization.error()));
+    return std::unexpected(initialization.error());
   }
   if (auto opened = EmitOpenDecorrelatedHashJoins(); !opened.has_value()) {
-    return std::unexpected(std::move(opened.error()));
+    return std::unexpected(opened.error());
   }
   if (auto emitted = EmitReadPlan(); !emitted.has_value()) {
-    return std::unexpected(std::move(emitted.error()));
+    return std::unexpected(emitted.error());
   }
   if (auto producers = EmitNativeCoroutineBodies(); !producers.has_value()) {
-    return std::unexpected(std::move(producers.error()));
+    return std::unexpected(producers.error());
   }
   if (auto bodies = EmitSubqueryBodies(); !bodies.has_value()) {
-    return std::unexpected(std::move(bodies.error()));
+    return std::unexpected(bodies.error());
   }
   if (auto caches = EmitInvocationValueInitialization(*initialization); !caches.has_value()) {
-    return std::unexpected(std::move(caches.error()));
+    return std::unexpected(caches.error());
   }
 
   std::vector<ResultColumnMetadata> result_columns =
@@ -638,15 +886,15 @@ LoweringResult<std::vector<ResultColumnMetadata>> PlanLowerer::EmitReadToBuilder
   return result_columns;
 }
 
-LowerPlanResult PlanLowerer::RunRead() {
+LoweringResult<BytecodeProgram> PlanLowerer::RunRead() {
   auto cols = EmitReadToBuilder();
   if (!cols.has_value()) {
-    return std::unexpected(std::move(cols.error()));
+    return std::unexpected(cols.error());
   }
   auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).Build(std::move(*cols)),
                                     "lowered bytecode failed verification");
   if (!built.has_value()) {
-    return std::unexpected(std::move(built.error()));
+    return std::unexpected(built.error());
   }
   return std::move(*built);
 }
@@ -654,7 +902,7 @@ LowerPlanResult PlanLowerer::RunRead() {
 LowerPlanSharedResult PlanLowerer::RunReadShared() {
   auto cols = EmitReadToBuilder();
   if (!cols.has_value()) {
-    return std::unexpected(std::move(cols.error()));
+    return std::unexpected(TakeFailure());
   }
   auto built = ConvertProgramResult(
       statement_.program_pool != nullptr
@@ -662,7 +910,7 @@ LowerPlanSharedResult PlanLowerer::RunReadShared() {
           : std::move(AssumeValue(builder_)).BuildShared(std::move(*cols)),
       "lowered bytecode failed verification");
   if (!built.has_value()) {
-    return std::unexpected(std::move(built.error()));
+    return std::unexpected(TakeFailure());
   }
   return std::move(*built);
 }
@@ -713,7 +961,7 @@ LoweringResult<void> PlanLowerer::AddDecorrelatedHashJoinDescriptors() {
     for (const BoundDecorrelatedKey& key : plan.keys) {
       auto collation = CollationSymbol(key.collation);
       if (!collation.has_value()) {
-        return std::unexpected(std::move(collation.error()));
+        return std::unexpected(collation.error());
       }
       hj.key_columns.push_back(OrderingColumnMetadata{
           .collation = *collation,
@@ -725,7 +973,7 @@ LoweringResult<void> PlanLowerer::AddDecorrelatedHashJoinDescriptors() {
     auto added_hj = ConvertProgramResult(AssumeValue(builder_).AddHashJoin(std::move(hj)),
                                          "unable to add decorrelated subquery hash-join");
     if (!added_hj.has_value()) {
-      return std::unexpected(std::move(added_hj.error()));
+      return std::unexpected(added_hj.error());
     }
     binding->hash_join = *added_hj;
     binding->hash_join_added = true;
@@ -744,7 +992,7 @@ LoweringResult<void> PlanLowerer::EmitOpenDecorrelatedHashJoins() {
         AssumeValue(builder_).Append(OpenHashJoinInstruction{.hash_join = binding->hash_join}),
         "unable to open decorrelated subquery hash-join");
     if (!opened.has_value()) {
-      return std::unexpected(std::move(opened.error()));
+      return std::unexpected(opened.error());
     }
     if (binding->eager_build) {
       if (owner == nullptr || dq.value() >= owner->query_count() ||
@@ -773,7 +1021,7 @@ LoweringResult<void> PlanLowerer::EmitOpenDecorrelatedHashJoins() {
                                        SealHashJoinInstruction{.hash_join = binding->hash_join}),
                                    "unable to seal eager decorrelated subquery hash-join");
           !sealed.has_value()) {
-        return std::unexpected(std::move(sealed.error()));
+        return std::unexpected(sealed.error());
       }
     }
   }
@@ -790,7 +1038,7 @@ LoweringResult<void> PlanLowerer::EmitCloseDecorrelatedHashJoins() {
         AssumeValue(builder_).Append(CloseHashJoinInstruction{.hash_join = binding->hash_join}),
         "unable to close decorrelated subquery hash-join");
     if (!closed.has_value()) {
-      return std::unexpected(std::move(closed.error()));
+      return std::unexpected(closed.error());
     }
   }
   return {};
@@ -802,37 +1050,37 @@ LoweringResult<void> PlanLowerer::BuildReadDescriptors() {
   }
   if (global_aggregate_query_ || grouped_aggregate_query_) {
     if (auto descriptors = AddGlobalAggregateDescriptors(); !descriptors.has_value()) {
-      return std::unexpected(std::move(descriptors.error()));
+      return std::unexpected(descriptors.error());
     }
     if (auto modifiers = AddAggregateModifierDescriptors(); !modifiers.has_value()) {
-      return std::unexpected(std::move(modifiers.error()));
+      return std::unexpected(modifiers.error());
     }
     if (grouped_aggregate_query_) {
       if (auto grouped = AddGroupedAggregateDescriptors(); !grouped.has_value()) {
-        return std::unexpected(std::move(grouped.error()));
+        return std::unexpected(grouped.error());
       }
     }
   } else {
     if (streaming_aggregate_query_) {
       if (auto descriptors = AddStreamingAggregateDescriptors(); !descriptors.has_value()) {
-        return std::unexpected(std::move(descriptors.error()));
+        return std::unexpected(descriptors.error());
       }
     }
     if (streaming_query_) {
       if (auto descriptors = AddStreamingDescriptors(); !descriptors.has_value()) {
-        return std::unexpected(std::move(descriptors.error()));
+        return std::unexpected(descriptors.error());
       }
     } else if (distinct_ != nullptr) {
       if (auto descriptors = AddDistinctDescriptors(); !descriptors.has_value()) {
-        return std::unexpected(std::move(descriptors.error()));
+        return std::unexpected(descriptors.error());
       }
     } else if (auto ordering = AddOrderingDescriptors(); !ordering.has_value()) {
-      return std::unexpected(std::move(ordering.error()));
+      return std::unexpected(ordering.error());
     }
   }
   if (!streaming_query_) {
     if (auto cursor = AddCursorDescriptor(); !cursor.has_value()) {
-      return std::unexpected(std::move(cursor.error()));
+      return std::unexpected(cursor.error());
     }
   }
   return {};
@@ -886,21 +1134,21 @@ PlanLowerer::BeginInvocationValueInitialization() {
   }
   auto null = EnsureNullConstant();
   if (!null.has_value()) {
-    return std::unexpected(std::move(null.error()));
+    return std::unexpected(null.error());
   }
   auto construction = CreateLabel();
   if (!construction.has_value()) {
-    return std::unexpected(std::move(construction.error()));
+    return std::unexpected(construction.error());
   }
   auto body = CreateLabel();
   if (!body.has_value()) {
-    return std::unexpected(std::move(body.error()));
+    return std::unexpected(body.error());
   }
   if (auto jumped = EmitJump(*construction); !jumped.has_value()) {
-    return std::unexpected(std::move(jumped.error()));
+    return std::unexpected(jumped.error());
   }
   if (auto bound = BindLabel(*body); !bound.has_value()) {
-    return std::unexpected(std::move(bound.error()));
+    return std::unexpected(bound.error());
   }
   return std::optional{EntryConstantLabels{.construction = *construction, .body = *body}};
 }
@@ -915,7 +1163,7 @@ LoweringResult<void> PlanLowerer::EmitInvocationValueInitialization(
   }
   auto null = EnsureNullConstant();
   if (!null.has_value()) {
-    return std::unexpected(std::move(null.error()));
+    return std::unexpected(null.error());
   }
   const BoundSelect* owner = QueryOwner();
   for (std::size_t idx = 0U; idx < statement_.subqueries.size(); ++idx) {
@@ -967,7 +1215,7 @@ LoweringResult<void> PlanLowerer::EmitReadSubroutine() {
       AssumeValue(builder_).EmitOnce(AssumeValue(call.once_site), AssumeValue(call.last)),
       "unable to emit a private query once gate");
   if (!ready.has_value()) {
-    return std::unexpected(std::move(ready.error()));
+    return std::unexpected(ready.error());
   }
   if (auto emitted = EmitNestedQueryBody(); !emitted.has_value()) {
     return emitted;
@@ -984,7 +1232,7 @@ LoweringResult<void> PlanLowerer::EmitSubqueryBodies() {
       continue;
     }
     if (auto emitted = child->EmitReadSubroutine(); !emitted.has_value()) {
-      return std::unexpected(std::move(emitted.error()));
+      return std::unexpected(emitted.error());
     }
     if (auto producers = child->EmitNativeCoroutineBodies(); !producers.has_value()) {
       return producers;
@@ -1012,7 +1260,7 @@ LoweringResult<void> PlanLowerer::EmitOriginalValuesOnceBody(const OnceExpressio
   auto ready = ConvertProgramResult(AssumeValue(builder_).EmitOnce(site.site, callable.last),
                                     "unable to emit an original VALUES once gate");
   if (!ready.has_value()) {
-    return std::unexpected(std::move(ready.error()));
+    return std::unexpected(ready.error());
   }
   if (auto emitted = EmitExpression(site.expression, site.result); !emitted.has_value()) {
     return emitted;
@@ -1068,7 +1316,7 @@ LoweringResult<void> PlanLowerer::EmitNestedQueryBody() {
   read_registers_->grouped_output_phase = false;
   auto completed = CreateLabel();
   if (!completed.has_value()) {
-    return std::unexpected(std::move(completed.error()));
+    return std::unexpected(completed.error());
   }
   subquery_completion_ = *completed;
   const SubqueryCallBinding& call = statement_.subqueries[bound_select_->query().id.value() - 1U];
@@ -1078,7 +1326,7 @@ LoweringResult<void> PlanLowerer::EmitNestedQueryBody() {
                        ? EnsureZeroConstant()
                        : EnsureNullConstant();
     if (!initial.has_value()) {
-      return std::unexpected(std::move(initial.error()));
+      return std::unexpected(initial.error());
     }
     if (auto initialized =
             Append(LoadConstantInstruction{.constant = *initial, .output = call.result});
@@ -1273,7 +1521,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
 
   auto binary = EnsureBinarySymbol();
   if (!binary.has_value()) {
-    return std::unexpected(std::move(binary.error()));
+    return std::unexpected(binary.error());
   }
 
   // Allocate R_queue, R_cur, and optional R_seen once per recursive frame so multi-site
@@ -1289,7 +1537,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
     for (const BoundRecursiveOrderTerm& term : rec.order_by) {
       auto symbol = CollationSymbol(term.collation);
       if (!symbol.has_value()) {
-        return std::unexpected(std::move(symbol.error()));
+        return std::unexpected(symbol.error());
       }
       queue_desc.key_columns.push_back(OrderingColumnMetadata{
           .collation = *symbol,
@@ -1309,7 +1557,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
         ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(queue_desc)),
                              "unable to add recursive work-queue relation descriptor");
     if (!added_queue.has_value()) {
-      return std::unexpected(std::move(added_queue.error()));
+      return std::unexpected(added_queue.error());
     }
 
     std::vector<RelationId> added_curs;
@@ -1324,7 +1572,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
       auto added_cur = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(cur_desc)),
                                             "unable to add recursive working relation descriptor");
       if (!added_cur.has_value()) {
-        return std::unexpected(std::move(added_cur.error()));
+        return std::unexpected(added_cur.error());
       }
       added_curs.push_back(*added_cur);
     }
@@ -1341,14 +1589,14 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
       for (const BoundCollationId collation : rec.union_collations) {
         auto symbol = CollationSymbol(collation);
         if (!symbol.has_value()) {
-          return std::unexpected(std::move(symbol.error()));
+          return std::unexpected(symbol.error());
         }
         seen_desc.key_columns.push_back(OrderingColumnMetadata{.collation = *symbol});
       }
       auto seen = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(seen_desc)),
                                        "unable to add recursive deduplication relation descriptor");
       if (!seen.has_value()) {
-        return std::unexpected(std::move(seen.error()));
+        return std::unexpected(seen.error());
       }
       added_seen = *seen;
     }
@@ -1364,7 +1612,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
 
   auto done = CreateLabel();
   if (!done.has_value()) {
-    return std::unexpected(std::move(done.error()));
+    return std::unexpected(done.error());
   }
 
   // Evaluate LIMIT / OFFSET before opening local relations so LIMIT 0 exits cleanly.
@@ -1392,10 +1640,10 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
     auto zero_const = EnsureZeroConstant();
     auto one_const = EnsureOneConstant();
     if (!zero_const.has_value()) {
-      return std::unexpected(std::move(zero_const.error()));
+      return std::unexpected(zero_const.error());
     }
     if (!one_const.has_value()) {
-      return std::unexpected(std::move(one_const.error()));
+      return std::unexpected(one_const.error());
     }
     if (auto loaded = Append(LoadConstantInstruction{.constant = *zero_const, .output = zero_reg});
         !loaded.has_value()) {
@@ -1428,7 +1676,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
       }
       auto nonnegative = CreateLabel();
       if (!nonnegative.has_value()) {
-        return std::unexpected(std::move(nonnegative.error()));
+        return std::unexpected(nonnegative.error());
       }
       if (auto jumped = EmitJumpIf(cmp_reg, JumpCondition::IfFalse, *nonnegative);
           !jumped.has_value()) {
@@ -1509,10 +1757,10 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
   auto loop_top = CreateLabel();
   auto loop_done = CreateLabel();
   if (!loop_top.has_value()) {
-    return std::unexpected(std::move(loop_top.error()));
+    return std::unexpected(loop_top.error());
   }
   if (!loop_done.has_value()) {
-    return std::unexpected(std::move(loop_done.error()));
+    return std::unexpected(loop_done.error());
   }
 
   if (auto bound = BindLabel(*loop_top); !bound.has_value()) {
@@ -1523,12 +1771,12 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
                                                 static_cast<std::uint32_t>(col_count), *loop_done),
           "unable to emit recursive queue pop");
       !popped.has_value()) {
-    return std::unexpected(std::move(popped.error()));
+    return std::unexpected(popped.error());
   }
 
   auto run_step = CreateLabel();
   if (!run_step.has_value()) {
-    return std::unexpected(std::move(run_step.error()));
+    return std::unexpected(run_step.error());
   }
 
   if (has_offset) {
@@ -1536,7 +1784,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
     const RegisterId one_reg = AssumeValue(regs.one_reg);
     auto emit_row = CreateLabel();
     if (!emit_row.has_value()) {
-      return std::unexpected(std::move(emit_row.error()));
+      return std::unexpected(emit_row.error());
     }
     if (auto jumped = EmitJumpIf(offset_reg, JumpCondition::IfFalse, *emit_row);
         !jumped.has_value()) {
@@ -1562,7 +1810,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
   // Emit popped row to output_relation.
   auto out_inserted = CreateLabel();
   if (!out_inserted.has_value()) {
-    return std::unexpected(std::move(out_inserted.error()));
+    return std::unexpected(out_inserted.error());
   }
   if (auto ins = ConvertProgramResult(
           AssumeValue(builder_).EmitInsertRelation(output_relation, regs.row_base,
@@ -1570,7 +1818,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
                                                    RelationInsertMode::KeepExisting, *out_inserted),
           "unable to emit recursive output row insertion");
       !ins.has_value()) {
-    return std::unexpected(std::move(ins.error()));
+    return std::unexpected(ins.error());
   }
   if (auto bound = BindLabel(*out_inserted); !bound.has_value()) {
     return bound;
@@ -1618,7 +1866,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
     }
     auto cur_inserted = CreateLabel();
     if (!cur_inserted.has_value()) {
-      return std::unexpected(std::move(cur_inserted.error()));
+      return std::unexpected(cur_inserted.error());
     }
     if (auto ins = ConvertProgramResult(
             AssumeValue(builder_).EmitInsertRelation(
@@ -1626,7 +1874,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
                 RelationInsertMode::KeepExisting, *cur_inserted),
             "unable to emit recursive working-row insertion");
         !ins.has_value()) {
-      return std::unexpected(std::move(ins.error()));
+      return std::unexpected(ins.error());
     }
     if (auto bound = BindLabel(*cur_inserted); !bound.has_value()) {
       return bound;
@@ -1869,21 +2117,21 @@ LoweringResult<void> PlanLowerer::EmitEphemeralSetCompound() {
   for (const BoundCollationId cid : compound.collations) {
     auto sym = CollationSymbol(cid);
     if (!sym.has_value()) {
-      return std::unexpected(std::move(sym.error()));
+      return std::unexpected(sym.error());
     }
     rel_desc.key_columns.push_back(OrderingColumnMetadata{.collation = *sym});
   }
   auto set_rel = ConvertProgramResult(AssumeValue(builder_).AddRelation(rel_desc),
                                       "unable to declare compound set relation");
   if (!set_rel.has_value()) {
-    return std::unexpected(std::move(set_rel.error()));
+    return std::unexpected(set_rel.error());
   }
   std::optional<RelationId> out_rel;
   if (compound.operation == CompoundOperator::Intersect) {
     auto added_out = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(rel_desc)),
                                           "unable to declare compound intersect output relation");
     if (!added_out.has_value()) {
-      return std::unexpected(std::move(added_out.error()));
+      return std::unexpected(added_out.error());
     }
     out_rel = *added_out;
   }
@@ -1897,7 +2145,7 @@ LoweringResult<void> PlanLowerer::EmitEphemeralSetCompound() {
     }
     auto zero = EnsureZeroConstant();
     if (!zero.has_value()) {
-      return std::unexpected(std::move(zero.error()));
+      return std::unexpected(zero.error());
     }
     if (auto init = Append(LoadConstantInstruction{
             .constant = *zero, .output = *read_registers_->ephemeral_set_has_left});
@@ -1972,7 +2220,7 @@ LoweringResult<void> PlanLowerer::EmitEphemeralSetCompound() {
     auto label = CreateLabel();
     if (!label.has_value()) {
       restore_guard();
-      return std::unexpected(std::move(label.error()));
+      return std::unexpected(label.error());
     }
     positioned_close = *label;
   }
@@ -1981,7 +2229,7 @@ LoweringResult<void> PlanLowerer::EmitEphemeralSetCompound() {
     auto label = CreateLabel();
     if (!label.has_value()) {
       restore_guard();
-      return std::unexpected(std::move(label.error()));
+      return std::unexpected(label.error());
     }
     writing_close = *label;
   }
@@ -2021,7 +2269,7 @@ LoweringResult<void> PlanLowerer::EmitEphemeralSetCompound() {
           ConvertProgramResult(AssumeValue(builder_).EmitRewindRelation(*set_rel, *exhausted_close),
                                "unable to rewind compound set relation");
       !rewound.has_value()) {
-    return std::unexpected(std::move(rewound.error()));
+    return std::unexpected(rewound.error());
   }
   if (auto bound = BindLabel(*loop); !bound.has_value()) {
     return bound;
@@ -2040,14 +2288,14 @@ LoweringResult<void> PlanLowerer::EmitEphemeralSetCompound() {
   if (out_rel.has_value()) {
     auto emit_hit = CreateLabel();
     if (!emit_hit.has_value()) {
-      return std::unexpected(std::move(emit_hit.error()));
+      return std::unexpected(emit_hit.error());
     }
     if (auto contains = ConvertProgramResult(AssumeValue(builder_).EmitContainsRelation(
                                                  *out_rel, read_registers_->result_block_first,
                                                  static_cast<std::uint32_t>(col_count), *emit_hit),
                                              "unable to filter compound intersect left row");
         !contains.has_value()) {
-      return std::unexpected(std::move(contains.error()));
+      return std::unexpected(contains.error());
     }
     if (auto skipped = EmitJump(*advance); !skipped.has_value()) {
       return skipped;
@@ -2079,7 +2327,7 @@ LoweringResult<void> PlanLowerer::EmitEphemeralSetCompound() {
   if (auto nxt = ConvertProgramResult(AssumeValue(builder_).EmitNextRelation(*set_rel, *loop),
                                       "unable to advance compound set relation");
       !nxt.has_value()) {
-    return std::unexpected(std::move(nxt.error()));
+    return std::unexpected(nxt.error());
   }
 
   const auto close_relations = [&]() -> LoweringResult<void> {

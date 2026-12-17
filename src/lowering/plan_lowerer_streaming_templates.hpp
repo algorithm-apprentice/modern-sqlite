@@ -559,7 +559,7 @@ template <typename Consume>
       index_end_key_count = *key;
     }
   } else if (core.rowid_range != nullptr) {
-    auto resolved = lowering_internal::ResolveRowIdTraversal(*core.rowid_range);
+    auto resolved = ResolveRowIdTraversal(*core.rowid_range);
     if (!resolved.has_value()) {
       return std::unexpected(std::move(resolved.error()));
     }

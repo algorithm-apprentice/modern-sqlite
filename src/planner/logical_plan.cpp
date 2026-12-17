@@ -2,15 +2,19 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <expected>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -20,12 +24,46 @@
 namespace modern_sqlite {
 namespace {
 
+struct LogicalPlanFailure {};
+static_assert(sizeof(LogicalPlanFailure) == 1U);
+static_assert(std::is_trivially_copyable_v<LogicalPlanFailure>);
+static_assert(std::is_trivially_destructible_v<LogicalPlanFailure>);
+
+struct LogicalPlanErrorSlot {
+  std::optional<LogicalPlanError> error{};
+};
+
+template <typename T>
+using LogicalExpected = std::expected<T, LogicalPlanFailure>;
+
 [[nodiscard]] LogicalPlanError PlanError(LogicalPlanErrorCode code, std::string_view detail) {
   return LogicalPlanError{.code = code, .detail = std::string{detail}};
 }
 
 [[nodiscard]] LogicalPlanError InvariantError(std::string_view detail) {
   return PlanError(LogicalPlanErrorCode::InternalInvariant, detail);
+}
+
+[[nodiscard]] LogicalPlanFailure RecordLogicalFailure(LogicalPlanErrorSlot& slot,
+                                                      LogicalPlanError error) noexcept {
+  slot.error = std::move(error);
+  return LogicalPlanFailure{};
+}
+
+[[nodiscard]] LogicalPlanFailure RecordLogicalInvariant(LogicalPlanErrorSlot& slot,
+                                                        std::string_view detail) {
+  slot.error = InvariantError(detail);
+  return LogicalPlanFailure{};
+}
+
+[[nodiscard]] LogicalPlanError TakeRecordedLogicalFailure(LogicalPlanErrorSlot& slot) noexcept {
+  assert(slot.error.has_value());
+  if (slot.error.has_value()) {
+    LogicalPlanError out = std::move(*slot.error);
+    slot.error.reset();
+    return out;
+  }
+  return LogicalPlanError{.code = LogicalPlanErrorCode::InternalInvariant};
 }
 
 [[nodiscard]] bool IsValidExpressionId(const BoundQueryView& bound_select,
@@ -65,8 +103,9 @@ namespace {
   return EqualAsciiCaseInsensitive(left, right);
 }
 
-[[nodiscard]] std::expected<std::vector<BoundCollationId>, LogicalPlanError> DistinctCollations(
-    const BoundQueryView& bound_select, const BoundSelectCore& core) {
+[[nodiscard]] LogicalExpected<std::vector<BoundCollationId>> DistinctCollations(
+    LogicalPlanErrorSlot& error_slot, const BoundQueryView& bound_select,
+    const BoundSelectCore& core) {
   std::optional<BoundCollationId> binary;
   for (std::size_t index = 0; index < bound_select.collations().size(); ++index) {
     if (EqualsAsciiCaseInsensitive(bound_select.collations()[index].name, "BINARY")) {
@@ -84,7 +123,8 @@ namespace {
     } else if (binary.has_value()) {
       collations.push_back(*binary);
     } else {
-      return std::unexpected{InvariantError("DISTINCT result has no BINARY collation")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "DISTINCT result has no BINARY collation")};
     }
   }
   return collations;
@@ -191,13 +231,15 @@ struct LogicalPlanPool {
   }
 };
 
-[[nodiscard]] std::expected<OrderLayout, LogicalPlanError> BuildOrderLayout(
-    const BoundQueryView& bound_select, LogicalPlanPool* pool = nullptr) {
+[[nodiscard]] LogicalExpected<OrderLayout> BuildOrderLayout(LogicalPlanErrorSlot& error_slot,
+                                                            const BoundQueryView& bound_select,
+                                                            LogicalPlanPool* pool = nullptr) {
   const std::span<const BoundOrderingTerm> terms = bound_select.order_by();
   const std::span<const BoundResultColumn> results = bound_select.result_columns();
   if (terms.size() > std::numeric_limits<std::uint32_t>::max() ||
       results.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected{InvariantError("ORDER BY layout exceeds plan field identities")};
+    return std::unexpected{
+        RecordLogicalInvariant(error_slot, "ORDER BY layout exceeds plan field identities")};
   }
 
   OrderLayout layout;
@@ -209,7 +251,7 @@ struct LogicalPlanPool {
   layout.payload_expressions.reserve(results.size());
   auto fields = planner_detail::BuildSortOutputFields(terms, 0U, results);
   if (!fields.has_value()) {
-    return std::unexpected(std::move(fields.error()));
+    return std::unexpected(RecordLogicalFailure(error_slot, std::move(fields.error())));
   }
   layout.output_fields = std::move(*fields);
 
@@ -222,12 +264,14 @@ struct LogicalPlanPool {
   return layout;
 }
 
-[[nodiscard]] std::expected<AdvancedOrderLayout, LogicalPlanError> BuildAdvancedOrderLayout(
-    const BoundQueryView& bound_select, LogicalPlanPool* pool = nullptr) {
+[[nodiscard]] LogicalExpected<AdvancedOrderLayout> BuildAdvancedOrderLayout(
+    LogicalPlanErrorSlot& error_slot, const BoundQueryView& bound_select,
+    LogicalPlanPool* pool = nullptr) {
   const std::span<const BoundOrderingTerm> terms = bound_select.order_by();
   const std::span<const BoundQueryCore> cores = bound_select.query_cores();
   if (terms.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected{InvariantError("advanced ORDER BY exceeds key identities")};
+    return std::unexpected{
+        RecordLogicalInvariant(error_slot, "advanced ORDER BY exceeds key identities")};
   }
 
   AdvancedOrderLayout layout{
@@ -284,8 +328,8 @@ struct LogicalPlanPool {
           continue;
         }
         if (*result_column >= results.size()) {
-          return std::unexpected(
-              InvariantError("ORDER BY term references an invalid result column"));
+          return std::unexpected(RecordLogicalInvariant(
+              error_slot, "ORDER BY term references an invalid result column"));
         }
         fields[*result_column] = SortOutputField{
             .kind = SortOutputFieldKind::Key,
@@ -318,7 +362,8 @@ struct LogicalPlanPool {
       for (const BoundOrderingTerm& term : terms) {
         if (term.result_column.has_value()) {
           if (*term.result_column >= results.size()) {
-            return std::unexpected(InvariantError("core ORDER BY references an invalid field"));
+            return std::unexpected(
+                RecordLogicalInvariant(error_slot, "core ORDER BY references an invalid field"));
           }
           core_layout.key_values.push_back(value_for_column(*term.result_column));
         } else {
@@ -340,21 +385,24 @@ struct LogicalPlanPool {
     auto core_layout =
         planner_detail::BuildCoreOrderLayout(core_index, results, terms, schedule, is_complete);
     if (!core_layout.has_value()) {
-      return std::unexpected(std::move(core_layout.error()));
+      return std::unexpected(RecordLogicalFailure(error_slot, std::move(core_layout.error())));
     }
     layout.core_layouts.push_back(std::move(*core_layout));
   }
   return layout;
 }
 
-[[nodiscard]] std::expected<void, LogicalPlanError> ValidateLogicalOrder(
-    const BoundQueryView& bound_select, const LogicalOrderNode& order, LogicalNodeId input) {
+[[nodiscard]] LogicalExpected<void> ValidateLogicalOrder(LogicalPlanErrorSlot& error_slot,
+                                                         const BoundQueryView& bound_select,
+                                                         const LogicalOrderNode& order,
+                                                         LogicalNodeId input) {
   const std::span<const BoundOrderingTerm> bound_terms = bound_select.order_by();
   const std::span<const BoundResultColumn> results = bound_select.result_columns();
   const OrderEvaluationSchedule expected_schedule = ExpectedOrderSchedule(bound_select);
   if (order.input != input || order.terms.size() != bound_terms.size() ||
       order.output_fields.size() != results.size() || order.schedule != expected_schedule) {
-    return std::unexpected{InvariantError("logical order shape does not match bound ordering")};
+    return std::unexpected{
+        RecordLogicalInvariant(error_slot, "logical order shape does not match bound ordering")};
   }
   for (std::size_t term_index = 0; term_index < bound_terms.size(); ++term_index) {
     const BoundOrderingTerm& term = order.terms[term_index];
@@ -362,7 +410,8 @@ struct LogicalPlanPool {
         !IsValidExpressionId(bound_select, term.expression) ||
         !IsValidCollationId(bound_select, term.collation) ||
         (term.result_column.has_value() && *term.result_column >= results.size())) {
-      return std::unexpected{InvariantError("logical order term does not match bound ordering")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "logical order term does not match bound ordering")};
     }
   }
 
@@ -377,7 +426,8 @@ struct LogicalPlanPool {
     const SortOutputField& field = order.output_fields[result_index];
     if (key_index.has_value()) {
       if (field.kind != SortOutputFieldKind::Key || field.field_index != *key_index) {
-        return std::unexpected{InvariantError("logical order key output mapping is invalid")};
+        return std::unexpected{
+            RecordLogicalInvariant(error_slot, "logical order key output mapping is invalid")};
       }
       continue;
     }
@@ -385,12 +435,14 @@ struct LogicalPlanPool {
         payload_index >= order.payload_expressions.size() ||
         order.payload_expressions[payload_index] != results[result_index].expression ||
         !IsValidExpressionId(bound_select, order.payload_expressions[payload_index])) {
-      return std::unexpected{InvariantError("logical order payload output mapping is invalid")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "logical order payload output mapping is invalid")};
     }
     ++payload_index;
   }
   if (payload_index != order.payload_expressions.size()) {
-    return std::unexpected{InvariantError("logical order retained unexpected payload fields")};
+    return std::unexpected{
+        RecordLogicalInvariant(error_slot, "logical order retained unexpected payload fields")};
   }
   return {};
 }
@@ -404,10 +456,13 @@ struct LogicalPlanPool {
          core->table_sources.size() > 1U;
 }
 
-[[nodiscard]] std::expected<void, LogicalPlanError> ValidateAdvancedLogicalPlan(
-    const BoundQueryView& bound_select, std::span<const LogicalNode> nodes, LogicalNodeId root) {
+[[nodiscard]] LogicalExpected<void> ValidateAdvancedLogicalPlan(LogicalPlanErrorSlot& error_slot,
+                                                                const BoundQueryView& bound_select,
+                                                                std::span<const LogicalNode> nodes,
+                                                                LogicalNodeId root) {
   if (nodes.empty() || root.value() >= nodes.size()) {
-    return std::unexpected{InvariantError("advanced logical plan root is invalid")};
+    return std::unexpected{
+        RecordLogicalInvariant(error_slot, "advanced logical plan root is invalid")};
   }
   std::size_t index = 0;
   std::vector<LogicalNodeId> core_roots;
@@ -417,11 +472,12 @@ struct LogicalPlanPool {
     const BoundQueryCore& core = bound_select.query_cores()[core_index];
     if (std::holds_alternative<BoundValuesCore>(core)) {
       if (index >= nodes.size()) {
-        return std::unexpected{InvariantError("VALUES core node is missing")};
+        return std::unexpected{RecordLogicalInvariant(error_slot, "VALUES core node is missing")};
       }
       const auto* values = std::get_if<LogicalValuesNode>(&nodes[index].payload);
       if (values == nullptr || values->core_index != core_index) {
-        return std::unexpected{InvariantError("logical VALUES node does not match bound core")};
+        return std::unexpected{
+            RecordLogicalInvariant(error_slot, "logical VALUES node does not match bound core")};
       }
       core_roots.emplace_back(static_cast<std::uint32_t>(index++));
       continue;
@@ -429,7 +485,8 @@ struct LogicalPlanPool {
 
     const auto& select = std::get<BoundSelectCore>(core);
     if (index >= nodes.size()) {
-      return std::unexpected{InvariantError("SELECT core source node is missing")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "SELECT core source node is missing")};
     }
     LogicalNodeId input{static_cast<std::uint32_t>(index)};
     if (!select.table_sources.empty()) {
@@ -437,25 +494,29 @@ struct LogicalPlanPool {
            ++source_index) {
         const BoundTableSource& source = select.table_sources[source_index];
         if (index >= nodes.size()) {
-          return std::unexpected{InvariantError("advanced logical source is missing")};
+          return std::unexpected{
+              RecordLogicalInvariant(error_slot, "advanced logical source is missing")};
         }
         const auto* scan = std::get_if<LogicalScanNode>(&nodes[index].payload);
         if (scan == nullptr || scan->core_index != core_index || scan->source != source.id ||
             scan->source_kind != source.kind || scan->table != source.table ||
             scan->subquery != source.subquery || !IsValidSource(source)) {
-          return std::unexpected{InvariantError("advanced logical scan does not match bound core")};
+          return std::unexpected{RecordLogicalInvariant(
+              error_slot, "advanced logical scan does not match bound core")};
         }
         const LogicalNodeId right{static_cast<std::uint32_t>(index++)};
         if (source_index == 0U) {
           input = right;
         } else {
           if (index >= nodes.size()) {
-            return std::unexpected{InvariantError("advanced logical join is missing")};
+            return std::unexpected{
+                RecordLogicalInvariant(error_slot, "advanced logical join is missing")};
           }
           const auto* join = std::get_if<LogicalJoinNode>(&nodes[index].payload);
           if (join == nullptr || join->core_index != core_index || join->left != input ||
               join->right != right || join->join != source.join || join->on != source.on) {
-            return std::unexpected{InvariantError("logical join does not match bound sources")};
+            return std::unexpected{
+                RecordLogicalInvariant(error_slot, "logical join does not match bound sources")};
           }
           input = LogicalNodeId{static_cast<std::uint32_t>(index++)};
         }
@@ -463,80 +524,92 @@ struct LogicalPlanPool {
     } else {
       const auto* single = std::get_if<LogicalSingleRowNode>(&nodes[index].payload);
       if (single == nullptr || single->core_index != core_index) {
-        return std::unexpected{InvariantError("advanced source-free core has no single-row input")};
+        return std::unexpected{RecordLogicalInvariant(
+            error_slot, "advanced source-free core has no single-row input")};
       }
       ++index;
     }
 
     if (select.where.has_value()) {
       if (index >= nodes.size()) {
-        return std::unexpected{InvariantError("advanced logical filter is missing")};
+        return std::unexpected{
+            RecordLogicalInvariant(error_slot, "advanced logical filter is missing")};
       }
       const auto* filter = std::get_if<LogicalFilterNode>(&nodes[index].payload);
       if (filter == nullptr || filter->input != input || filter->predicate != *select.where ||
           !IsValidExpressionId(bound_select, filter->predicate)) {
-        return std::unexpected{InvariantError("advanced logical filter is invalid")};
+        return std::unexpected{
+            RecordLogicalInvariant(error_slot, "advanced logical filter is invalid")};
       }
       input = LogicalNodeId{static_cast<std::uint32_t>(index++)};
     }
 
     if (select.aggregate.has_value()) {
       if (index >= nodes.size()) {
-        return std::unexpected{InvariantError("advanced logical aggregate node is missing")};
+        return std::unexpected{
+            RecordLogicalInvariant(error_slot, "advanced logical aggregate node is missing")};
       }
       const auto* aggregate = std::get_if<LogicalAggregateNode>(&nodes[index].payload);
       if (aggregate == nullptr || aggregate->input != input ||
           aggregate->core_index != core_index) {
-        return std::unexpected{InvariantError("advanced logical aggregate node is invalid")};
+        return std::unexpected{
+            RecordLogicalInvariant(error_slot, "advanced logical aggregate node is invalid")};
       }
       input = LogicalNodeId{static_cast<std::uint32_t>(index++)};
       if (select.aggregate->having.has_value()) {
         if (index >= nodes.size()) {
-          return std::unexpected{InvariantError("advanced logical HAVING node is missing")};
+          return std::unexpected{
+              RecordLogicalInvariant(error_slot, "advanced logical HAVING node is missing")};
         }
         const auto* having = std::get_if<LogicalHavingNode>(&nodes[index].payload);
         if (having == nullptr || having->input != input || having->core_index != core_index ||
             having->predicate != *select.aggregate->having ||
             !IsValidExpressionId(bound_select, having->predicate)) {
-          return std::unexpected{InvariantError("advanced logical HAVING node is invalid")};
+          return std::unexpected{
+              RecordLogicalInvariant(error_slot, "advanced logical HAVING node is invalid")};
         }
         input = LogicalNodeId{static_cast<std::uint32_t>(index++)};
       }
     }
 
     if (index >= nodes.size()) {
-      return std::unexpected{InvariantError("advanced logical projection is missing")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "advanced logical projection is missing")};
     }
     const auto* projection = std::get_if<LogicalProjectionNode>(&nodes[index].payload);
     if (projection == nullptr || projection->input != input ||
         projection->core_index != core_index ||
         projection->expressions.size() != select.result_columns.size()) {
-      return std::unexpected{InvariantError("advanced logical projection is invalid")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "advanced logical projection is invalid")};
     }
     for (std::size_t column = 0; column < select.result_columns.size(); ++column) {
       if (projection->expressions[column] != select.result_columns[column].expression ||
           !IsValidExpressionId(bound_select, projection->expressions[column])) {
-        return std::unexpected{InvariantError("advanced logical projection expression is invalid")};
+        return std::unexpected{RecordLogicalInvariant(
+            error_slot, "advanced logical projection expression is invalid")};
       }
     }
     input = LogicalNodeId{static_cast<std::uint32_t>(index++)};
 
     if (select.quantifier == SelectQuantifier::Distinct) {
       if (index >= nodes.size()) {
-        return std::unexpected{InvariantError("logical DISTINCT node is missing")};
+        return std::unexpected{
+            RecordLogicalInvariant(error_slot, "logical DISTINCT node is missing")};
       }
       const auto* distinct = std::get_if<LogicalDistinctNode>(&nodes[index].payload);
-      std::expected<std::vector<BoundCollationId>, LogicalPlanError> collations =
-          DistinctCollations(bound_select, select);
+      LogicalExpected<std::vector<BoundCollationId>> collations =
+          DistinctCollations(error_slot, bound_select, select);
       if (!collations.has_value()) {
-        return std::unexpected{std::move(collations.error())};
+        return std::unexpected{collations.error()};
       }
       if (distinct == nullptr || distinct->input != input || distinct->core_index != core_index ||
           distinct->collations != *collations ||
           !std::ranges::all_of(distinct->collations, [&bound_select](BoundCollationId id) {
             return IsValidCollationId(bound_select, id);
           })) {
-        return std::unexpected{InvariantError("logical DISTINCT node is invalid")};
+        return std::unexpected{
+            RecordLogicalInvariant(error_slot, "logical DISTINCT node is invalid")};
       }
       input = LogicalNodeId{static_cast<std::uint32_t>(index++)};
     }
@@ -546,7 +619,8 @@ struct LogicalPlanPool {
   LogicalNodeId input = core_roots.front();
   for (std::size_t compound = 0; compound < bound_select.compound_operators().size(); ++compound) {
     if (index >= nodes.size()) {
-      return std::unexpected{InvariantError("logical compound node is missing")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "logical compound node is missing")};
     }
     const auto* node = std::get_if<LogicalCompoundNode>(&nodes[index].payload);
     if (node == nullptr || node->left != input || node->right != core_roots[compound + 1U] ||
@@ -556,34 +630,39 @@ struct LogicalPlanPool {
         !std::ranges::all_of(node->collations, [&bound_select](BoundCollationId id) {
           return IsValidCollationId(bound_select, id);
         })) {
-      return std::unexpected{InvariantError("logical compound node is invalid")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "logical compound node is invalid")};
     }
     input = LogicalNodeId{static_cast<std::uint32_t>(index++)};
   }
 
   if (!bound_select.order_by().empty()) {
     if (index >= nodes.size()) {
-      return std::unexpected{InvariantError("advanced logical order node is missing")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "advanced logical order node is missing")};
     }
     const auto* order = std::get_if<LogicalAdvancedOrderNode>(&nodes[index].payload);
     if (order == nullptr) {
-      return std::unexpected{InvariantError("advanced logical order node is invalid")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "advanced logical order node is invalid")};
     }
-    std::expected<AdvancedOrderLayout, LogicalPlanError> expected =
-        BuildAdvancedOrderLayout(bound_select);
+    LogicalExpected<AdvancedOrderLayout> expected =
+        BuildAdvancedOrderLayout(error_slot, bound_select);
     if (!expected.has_value()) {
-      return std::unexpected{std::move(expected.error())};
+      return std::unexpected{expected.error()};
     }
     if (order->input != input || order->terms.size() != expected->terms.size() ||
         order->core_layouts != expected->core_layouts ||
         order->set_then_order != expected->set_then_order) {
-      return std::unexpected{InvariantError("advanced logical order layout is invalid")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "advanced logical order layout is invalid")};
     }
     for (std::size_t term = 0; term < order->terms.size(); ++term) {
       if (!OrderingTermsEqual(order->terms[term], expected->terms[term]) ||
           !IsValidExpressionId(bound_select, order->terms[term].expression) ||
           !IsValidCollationId(bound_select, order->terms[term].collation)) {
-        return std::unexpected{InvariantError("advanced logical order term is invalid")};
+        return std::unexpected{
+            RecordLogicalInvariant(error_slot, "advanced logical order term is invalid")};
       }
     }
     input = LogicalNodeId{static_cast<std::uint32_t>(index++)};
@@ -591,41 +670,48 @@ struct LogicalPlanPool {
 
   if (const BoundLimit* limit = bound_select.limit(); limit != nullptr) {
     if (index >= nodes.size()) {
-      return std::unexpected{InvariantError("advanced logical limit node is missing")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "advanced logical limit node is missing")};
     }
     const auto* node = std::get_if<LogicalLimitNode>(&nodes[index].payload);
     if (node == nullptr || node->input != input || node->limit != limit->limit ||
         node->offset != limit->offset || !IsValidExpressionId(bound_select, node->limit) ||
         (node->offset.has_value() && !IsValidExpressionId(bound_select, *node->offset))) {
-      return std::unexpected{InvariantError("advanced logical limit node is invalid")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "advanced logical limit node is invalid")};
     }
     input = LogicalNodeId{static_cast<std::uint32_t>(index++)};
   }
 
   if (!bound_select.order_by().empty()) {
     if (index >= nodes.size()) {
-      return std::unexpected{InvariantError("advanced logical output node is missing")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "advanced logical output node is missing")};
     }
     const auto* output = std::get_if<LogicalOutputNode>(&nodes[index].payload);
     if (output == nullptr || output->input != input) {
-      return std::unexpected{InvariantError("advanced logical output node is invalid")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "advanced logical output node is invalid")};
     }
     input = LogicalNodeId{static_cast<std::uint32_t>(index++)};
   }
 
   if (index != nodes.size() || root != input) {
-    return std::unexpected{InvariantError("advanced logical plan retained unexpected nodes")};
+    return std::unexpected{
+        RecordLogicalInvariant(error_slot, "advanced logical plan retained unexpected nodes")};
   }
   return {};
 }
 
-[[nodiscard, maybe_unused]] std::expected<void, LogicalPlanError> ValidateLogicalPlan(
-    const BoundQueryView& bound_select, std::span<const LogicalNode> nodes, LogicalNodeId root) {
+[[nodiscard, maybe_unused]] LogicalExpected<void> ValidateLogicalPlan(
+    LogicalPlanErrorSlot& error_slot, const BoundQueryView& bound_select,
+    std::span<const LogicalNode> nodes, LogicalNodeId root) {
   if (!bound_select.valid()) {
-    return std::unexpected{InvariantError("logical plan retained an invalid bound select")};
+    return std::unexpected{
+        RecordLogicalInvariant(error_slot, "logical plan retained an invalid bound select")};
   }
   if (IsAdvancedQuery(bound_select)) {
-    return ValidateAdvancedLogicalPlan(bound_select, nodes, root);
+    return ValidateAdvancedLogicalPlan(error_slot, bound_select, nodes, root);
   }
 
   const bool ordered = !bound_select.order_by().empty();
@@ -637,11 +723,12 @@ struct LogicalPlanPool {
       static_cast<std::size_t>(ordered) + static_cast<std::size_t>(aggregate != nullptr) +
       static_cast<std::size_t>(aggregate != nullptr && aggregate->having.has_value());
   if (nodes.size() != expected_node_count) {
-    return std::unexpected{
-        InvariantError("logical plan node count does not match bound statement")};
+    return std::unexpected{RecordLogicalInvariant(
+        error_slot, "logical plan node count does not match bound statement")};
   }
   if (nodes.empty() || root.value() != nodes.size() - 1U) {
-    return std::unexpected{InvariantError("logical plan root is not the final node")};
+    return std::unexpected{
+        RecordLogicalInvariant(error_slot, "logical plan root is not the final node")};
   }
 
   const auto sources = bound_select.table_sources();
@@ -649,18 +736,20 @@ struct LogicalPlanPool {
   if (source == nullptr) {
     const auto* single = std::get_if<LogicalSingleRowNode>(&nodes[0].payload);
     if (single == nullptr || single->core_index != 0U) {
-      return std::unexpected{
-          InvariantError("source-free SELECT does not begin with single-row input")};
+      return std::unexpected{RecordLogicalInvariant(
+          error_slot, "source-free SELECT does not begin with single-row input")};
     }
   } else {
     if (!IsValidSource(*source)) {
-      return std::unexpected{InvariantError("bound table source violates source-kind invariants")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "bound table source violates source-kind invariants")};
     }
     const auto* scan = std::get_if<LogicalScanNode>(&nodes[0].payload);
     if (scan == nullptr || scan->core_index != 0U || scan->source != source->id ||
         scan->source_kind != source->kind || scan->table != source->table ||
         scan->subquery != source->subquery) {
-      return std::unexpected{InvariantError("logical scan does not match the bound table source")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "logical scan does not match the bound table source")};
     }
   }
 
@@ -671,7 +760,8 @@ struct LogicalPlanPool {
     const auto* filter = std::get_if<LogicalFilterNode>(&nodes[index].payload);
     if (filter == nullptr || filter->input != input || filter->predicate != *predicate ||
         !IsValidExpressionId(bound_select, filter->predicate)) {
-      return std::unexpected{InvariantError("logical filter does not match the bound predicate")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "logical filter does not match the bound predicate")};
     }
     input = LogicalNodeId{static_cast<std::uint32_t>(index)};
     ++index;
@@ -680,8 +770,8 @@ struct LogicalPlanPool {
   if (aggregate != nullptr) {
     const auto* node = std::get_if<LogicalAggregateNode>(&nodes[index].payload);
     if (node == nullptr || node->input != input || node->core_index != 0U) {
-      return std::unexpected{
-          InvariantError("logical aggregate node does not match the bound aggregate program")};
+      return std::unexpected{RecordLogicalInvariant(
+          error_slot, "logical aggregate node does not match the bound aggregate program")};
     }
     input = LogicalNodeId{static_cast<std::uint32_t>(index++)};
     if (aggregate->having.has_value()) {
@@ -689,8 +779,8 @@ struct LogicalPlanPool {
       if (having == nullptr || having->input != input || having->core_index != 0U ||
           having->predicate != *aggregate->having ||
           !IsValidExpressionId(bound_select, having->predicate)) {
-        return std::unexpected{
-            InvariantError("logical HAVING node does not match the bound predicate")};
+        return std::unexpected{RecordLogicalInvariant(
+            error_slot, "logical HAVING node does not match the bound predicate")};
       }
       input = LogicalNodeId{static_cast<std::uint32_t>(index++)};
     }
@@ -699,10 +789,11 @@ struct LogicalPlanPool {
   if (ordered) {
     const auto* order = std::get_if<LogicalOrderNode>(&nodes[index].payload);
     if (order == nullptr) {
-      return std::unexpected{InvariantError("ordered SELECT has no logical order node")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "ordered SELECT has no logical order node")};
     }
-    if (std::expected<void, LogicalPlanError> validated =
-            ValidateLogicalOrder(bound_select, *order, input);
+    if (LogicalExpected<void> validated =
+            ValidateLogicalOrder(error_slot, bound_select, *order, input);
         !validated.has_value()) {
       return validated;
     }
@@ -715,7 +806,8 @@ struct LogicalPlanPool {
     if (limit == nullptr || limit->input != input || limit->limit != bound_limit->limit ||
         limit->offset != bound_limit->offset || !IsValidExpressionId(bound_select, limit->limit) ||
         (limit->offset.has_value() && !IsValidExpressionId(bound_select, *limit->offset))) {
-      return std::unexpected{InvariantError("logical limit does not match the bound limit")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "logical limit does not match the bound limit")};
     }
     input = LogicalNodeId{static_cast<std::uint32_t>(index)};
     ++index;
@@ -724,7 +816,8 @@ struct LogicalPlanPool {
   if (ordered) {
     const auto* output = std::get_if<LogicalOutputNode>(&nodes[index].payload);
     if (output == nullptr || output->input != input) {
-      return std::unexpected{InvariantError("logical output does not match ordered SELECT input")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "logical output does not match ordered SELECT input")};
     }
     return {};
   }
@@ -733,13 +826,14 @@ struct LogicalPlanPool {
   const std::span<const BoundResultColumn> result_columns = bound_select.result_columns();
   if (projection == nullptr || projection->input != input || projection->core_index != 0U ||
       projection->expressions.size() != result_columns.size()) {
-    return std::unexpected{InvariantError("logical projection shape does not match bound results")};
+    return std::unexpected{RecordLogicalInvariant(
+        error_slot, "logical projection shape does not match bound results")};
   }
   for (std::size_t result_index = 0; result_index < result_columns.size(); ++result_index) {
     if (projection->expressions[result_index] != result_columns[result_index].expression ||
         !IsValidExpressionId(bound_select, projection->expressions[result_index])) {
-      return std::unexpected{
-          InvariantError("logical projection expressions do not match bound results")};
+      return std::unexpected{RecordLogicalInvariant(
+          error_slot, "logical projection expressions do not match bound results")};
     }
   }
   return {};
@@ -900,6 +994,7 @@ class LogicalPlanBuilder final {
     const BoundSelect& bound = *impl->bound_select;
     const std::size_t count = bound.query_count();
     impl->nested_queries.resize(count - 1U);
+    LogicalPlanErrorSlot error_slot{};
     for (std::size_t index = 0; index < count; ++index) {
       const BoundQueryId id{static_cast<std::uint32_t>(index)};
       LogicalQueryPlan& query = index == 0U ? impl->root_query : impl->nested_queries[index - 1U];
@@ -907,60 +1002,68 @@ class LogicalPlanBuilder final {
       if (index > 0U && bound.query(id).elided) {
         continue;
       }
-      if (auto built =
-              BuildQuery(BoundQueryView{bound, id}, &query, index == 0U ? &impl->pool : nullptr);
+      if (const auto built = BuildQuery(error_slot, BoundQueryView{bound, id}, &query,
+                                        index == 0U ? &impl->pool : nullptr);
           !built.has_value()) {
         if (recycled_storage != nullptr) {
           impl->ResetForPool();
           *recycled_storage = std::move(impl);
         }
-        return std::unexpected(std::move(built.error()));
+        return std::unexpected(TakeRecordedLogicalFailure(error_slot));
       }
     }
     return LogicalPlan{std::move(impl)};
   }
 
  private:
-  [[nodiscard]] static std::expected<void, LogicalPlanError> BuildQuery(
-      const BoundQueryView& bound_select, LogicalQueryPlan* impl, LogicalPlanPool* pool = nullptr) {
+  [[nodiscard]] static LogicalExpected<void> BuildQuery(LogicalPlanErrorSlot& error_slot,
+                                                        const BoundQueryView& bound_select,
+                                                        LogicalQueryPlan* impl,
+                                                        LogicalPlanPool* pool = nullptr) {
     if (const auto& recursive = bound_select.query().recursive; recursive != nullptr) {
       const std::size_t col_count = bound_select.query().output_columns.size();
       const std::size_t query_count = bound_select.owner().query_count();
       if (col_count == 0U || recursive->base_query.value() == 0U ||
           recursive->base_query.value() >= query_count || recursive->step_queries.empty()) {
-        return std::unexpected{InvariantError("recursive query child references are invalid")};
+        return std::unexpected{
+            RecordLogicalInvariant(error_slot, "recursive query child references are invalid")};
       }
       for (std::size_t i = 0U; i < recursive->step_queries.size(); ++i) {
         const BoundQueryId step_q = recursive->step_queries[i];
         if (step_q.value() == 0U || step_q.value() >= query_count ||
             step_q == recursive->base_query) {
-          return std::unexpected{InvariantError("recursive query child references are invalid")};
+          return std::unexpected{
+              RecordLogicalInvariant(error_slot, "recursive query child references are invalid")};
         }
         for (std::size_t j = i + 1U; j < recursive->step_queries.size(); ++j) {
           if (step_q == recursive->step_queries[j]) {
-            return std::unexpected{InvariantError("recursive query step references duplicate")};
+            return std::unexpected{
+                RecordLogicalInvariant(error_slot, "recursive query step references duplicate")};
           }
         }
       }
       if (recursive->union_distinct && recursive->union_collations.size() != col_count) {
-        return std::unexpected{
-            InvariantError("recursive query union collations do not match output column count")};
+        return std::unexpected{RecordLogicalInvariant(
+            error_slot, "recursive query union collations do not match output column count")};
       }
       for (const BoundCollationId collation : recursive->union_collations) {
         if (!IsValidCollationId(bound_select, collation)) {
-          return std::unexpected{InvariantError("recursive query union collation ID is invalid")};
+          return std::unexpected{
+              RecordLogicalInvariant(error_slot, "recursive query union collation ID is invalid")};
         }
       }
       for (const BoundRecursiveOrderTerm& term : recursive->order_by) {
         if (term.column_index >= col_count || !IsValidCollationId(bound_select, term.collation)) {
-          return std::unexpected{InvariantError("recursive query ORDER BY term is invalid")};
+          return std::unexpected{
+              RecordLogicalInvariant(error_slot, "recursive query ORDER BY term is invalid")};
         }
       }
       if (recursive->limit.has_value()) {
         if (!IsValidExpressionId(bound_select, recursive->limit->limit) ||
             (recursive->limit->offset.has_value() &&
              !IsValidExpressionId(bound_select, *recursive->limit->offset))) {
-          return std::unexpected{InvariantError("recursive query LIMIT expression ID is invalid")};
+          return std::unexpected{
+              RecordLogicalInvariant(error_slot, "recursive query LIMIT expression ID is invalid")};
         }
       }
       impl->nodes.reserve(2U);
@@ -983,45 +1086,54 @@ class LogicalPlanBuilder final {
           window->input_query == bound_select.query().id || window->input_column_count == 0U ||
           window->passthrough_count > window->input_column_count || window->invocations.empty() ||
           window->passthrough_count + window->invocations.size() != col_count) {
-        return std::unexpected{InvariantError("window query child references or shape is invalid")};
+        return std::unexpected{RecordLogicalInvariant(
+            error_slot, "window query child references or shape is invalid")};
       }
       for (const BoundWindowInvocation& inv : window->invocations) {
         if (inv.kind == BoundWindowFunctionKind::Aggregate &&
             (!inv.aggregate_function.has_value() ||
              inv.aggregate_function->value() >= bound_select.aggregate_functions().size())) {
-          return std::unexpected{InvariantError("window aggregate function ID is invalid")};
+          return std::unexpected{
+              RecordLogicalInvariant(error_slot, "window aggregate function ID is invalid")};
         }
         if (!IsValidCollationId(bound_select, inv.aggregate_collation)) {
-          return std::unexpected{InvariantError("window aggregate collation ID is invalid")};
+          return std::unexpected{
+              RecordLogicalInvariant(error_slot, "window aggregate collation ID is invalid")};
         }
         for (const BoundWindowColumnKey& key : inv.partition_by) {
           if (key.field_index >= window->input_column_count ||
               !IsValidCollationId(bound_select, key.collation)) {
-            return std::unexpected{InvariantError("window PARTITION BY key is invalid")};
+            return std::unexpected{
+                RecordLogicalInvariant(error_slot, "window PARTITION BY key is invalid")};
           }
         }
         for (const BoundWindowColumnKey& key : inv.order_by) {
           if (key.field_index >= window->input_column_count ||
               !IsValidCollationId(bound_select, key.collation)) {
-            return std::unexpected{InvariantError("window ORDER BY key is invalid")};
+            return std::unexpected{
+                RecordLogicalInvariant(error_slot, "window ORDER BY key is invalid")};
           }
         }
         for (const std::uint32_t field : inv.argument_fields) {
           if (field >= window->input_column_count) {
-            return std::unexpected{InvariantError("window argument field is invalid")};
+            return std::unexpected{
+                RecordLogicalInvariant(error_slot, "window argument field is invalid")};
           }
         }
         if (const auto filter = inv.filter_field;
             filter.has_value() && *filter >= window->input_column_count) {
-          return std::unexpected{InvariantError("window FILTER field is invalid")};
+          return std::unexpected{
+              RecordLogicalInvariant(error_slot, "window FILTER field is invalid")};
         }
         if (const auto start_offset = inv.start_offset;
             start_offset.has_value() && !IsValidExpressionId(bound_select, *start_offset)) {
-          return std::unexpected{InvariantError("window frame start offset expression is invalid")};
+          return std::unexpected{RecordLogicalInvariant(
+              error_slot, "window frame start offset expression is invalid")};
         }
         if (const auto end_offset = inv.end_offset;
             end_offset.has_value() && !IsValidExpressionId(bound_select, *end_offset)) {
-          return std::unexpected{InvariantError("window frame end offset expression is invalid")};
+          return std::unexpected{
+              RecordLogicalInvariant(error_slot, "window frame end offset expression is invalid")};
         }
       }
       impl->nodes.reserve(2U);
@@ -1033,7 +1145,7 @@ class LogicalPlanBuilder final {
       return {};
     }
     if (IsAdvancedQuery(bound_select)) {
-      return BuildAdvanced(bound_select, impl, pool);
+      return BuildAdvanced(error_slot, bound_select, impl, pool);
     }
     const auto& simple_core = std::get<BoundSelectCore>(bound_select.query_cores().front());
     const BoundAggregateProgram* aggregate =
@@ -1098,9 +1210,9 @@ class LogicalPlanBuilder final {
     }
 
     if (ordered) {
-      std::expected<OrderLayout, LogicalPlanError> layout = BuildOrderLayout(bound_select, pool);
+      LogicalExpected<OrderLayout> layout = BuildOrderLayout(error_slot, bound_select, pool);
       if (!layout.has_value()) {
-        return std::unexpected{std::move(layout.error())};
+        return std::unexpected{layout.error()};
       }
       impl->nodes.push_back(LogicalNode{
           .payload =
@@ -1154,17 +1266,19 @@ class LogicalPlanBuilder final {
     impl->root = LogicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
 
 #ifndef NDEBUG
-    if (std::expected<void, LogicalPlanError> validated =
-            ValidateLogicalPlan(bound_select, impl->nodes, impl->root);
+    if (LogicalExpected<void> validated =
+            ValidateLogicalPlan(error_slot, bound_select, impl->nodes, impl->root);
         !validated.has_value()) {
-      return std::unexpected{std::move(validated.error())};
+      return std::unexpected{validated.error()};
     }
 #endif
     return {};
   }
 
-  [[nodiscard]] static std::expected<void, LogicalPlanError> BuildAdvanced(
-      const BoundQueryView& bound_select, LogicalQueryPlan* impl, LogicalPlanPool* pool = nullptr) {
+  [[nodiscard]] static LogicalExpected<void> BuildAdvanced(LogicalPlanErrorSlot& error_slot,
+                                                           const BoundQueryView& bound_select,
+                                                           LogicalQueryPlan* impl,
+                                                           LogicalPlanPool* pool = nullptr) {
     std::size_t estimated_nodes =
         bound_select.query_cores().size() * 6U + bound_select.compound_operators().size() + 3U;
     for (const BoundQueryCore& core : bound_select.query_cores()) {
@@ -1173,7 +1287,8 @@ class LogicalPlanBuilder final {
       }
     }
     if (estimated_nodes > std::numeric_limits<std::uint32_t>::max()) {
-      return std::unexpected{InvariantError("advanced logical plan exceeds node identities")};
+      return std::unexpected{
+          RecordLogicalInvariant(error_slot, "advanced logical plan exceeds node identities")};
     }
     impl->nodes.reserve(estimated_nodes);
 
@@ -1271,10 +1386,10 @@ class LogicalPlanBuilder final {
       });
 
       if (select.quantifier == SelectQuantifier::Distinct) {
-        std::expected<std::vector<BoundCollationId>, LogicalPlanError> collations =
-            DistinctCollations(bound_select, select);
+        LogicalExpected<std::vector<BoundCollationId>> collations =
+            DistinctCollations(error_slot, bound_select, select);
         if (!collations.has_value()) {
-          return std::unexpected{std::move(collations.error())};
+          return std::unexpected{collations.error()};
         }
         input = append(LogicalNode{
             .payload =
@@ -1306,10 +1421,10 @@ class LogicalPlanBuilder final {
     }
 
     if (!bound_select.order_by().empty()) {
-      std::expected<AdvancedOrderLayout, LogicalPlanError> layout =
-          BuildAdvancedOrderLayout(bound_select, pool);
+      LogicalExpected<AdvancedOrderLayout> layout =
+          BuildAdvancedOrderLayout(error_slot, bound_select, pool);
       if (!layout.has_value()) {
-        return std::unexpected{std::move(layout.error())};
+        return std::unexpected{layout.error()};
       }
       input = append(LogicalNode{
           .payload =
@@ -1339,10 +1454,10 @@ class LogicalPlanBuilder final {
     impl->root = input;
 
 #ifndef NDEBUG
-    std::expected<void, LogicalPlanError> validated =
-        ValidateLogicalPlan(bound_select, impl->nodes, impl->root);
+    LogicalExpected<void> validated =
+        ValidateLogicalPlan(error_slot, bound_select, impl->nodes, impl->root);
     if (!validated.has_value()) {
-      return std::unexpected{std::move(validated.error())};
+      return std::unexpected{validated.error()};
     }
 #endif
     return {};
@@ -1556,6 +1671,7 @@ class LogicalStatementPlanBuilder final {
         std::move(statement), LogicalMutationPayload{std::move(payload)});
     if (const BoundSelect* owner = BoundStatementQueryOwner(impl->bound_statement);
         owner != nullptr && owner->query_count() > 1U) {
+      LogicalPlanErrorSlot error_slot{};
       impl->nested_queries.resize(owner->query_count() - 1U);
       for (std::size_t index = 0; index < impl->nested_queries.size(); ++index) {
         LogicalQueryPlan& query = impl->nested_queries[index];
@@ -1563,10 +1679,10 @@ class LogicalStatementPlanBuilder final {
         if (owner->query(query.query).elided) {
           continue;
         }
-        if (auto built =
-                LogicalPlanBuilder::BuildQuery(BoundQueryView{*owner, query.query}, &query);
+        if (const auto built = LogicalPlanBuilder::BuildQuery(
+                error_slot, BoundQueryView{*owner, query.query}, &query);
             !built.has_value()) {
-          return std::unexpected(std::move(built.error()));
+          return std::unexpected(TakeRecordedLogicalFailure(error_slot));
         }
       }
     }

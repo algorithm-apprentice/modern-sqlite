@@ -822,8 +822,9 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
   return PhysicalAccessKind::Empty;
 }
 
-[[nodiscard]] std::expected<void, OptimizerError> ValidateAdvancedPhysicalPlan(
-    const LogicalQueryView& logical_plan, std::span<const PhysicalNode> nodes, PhysicalNodeId root,
+[[nodiscard]] OptimizerExpected<void> ValidateAdvancedPhysicalPlan(
+    OptimizerErrorSlot& error_slot, const LogicalQueryView& logical_plan,
+    std::span<const PhysicalNode> nodes, PhysicalNodeId root,
     std::span<const AccessPathCandidate> candidates, std::size_t selected_candidate_index,
     std::span<const PhysicalCoreAccessPlan> core_accesses,
     std::span<const std::optional<AggregateCorePlan>> aggregate_plans,
@@ -836,7 +837,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
       (!aggregate_plans.empty() && aggregate_plans.size() != core_count) ||
       (!nonjoined_plans.empty() && nonjoined_plans.size() != core_count) ||
       (!joined_plans.empty() && joined_plans.size() != core_count)) {
-    return std::unexpected{InvariantFailure("advanced physical plan arena is invalid")};
+    return std::unexpected{
+        RecordInvariantFailure(error_slot, "advanced physical plan arena is invalid")};
   }
   const auto has_agg = [&](std::size_t idx) noexcept {
     return idx < aggregate_plans.size() && aggregate_plans[idx].has_value();
@@ -844,18 +846,19 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
   const auto has_nonjoined = [&](std::size_t idx) noexcept {
     return idx < nonjoined_plans.size() && nonjoined_plans[idx].has_value();
   };
-  auto native = NativeCompoundPlan::Build(logical_plan);
+  auto native = NativeCompoundPlan::Build(error_slot, logical_plan);
   if (!native.has_value()) {
-    return std::unexpected(std::move(native.error()));
+    return std::unexpected(native.error());
   }
   if (native->has_value()) {
-    if (auto qualified = QualifyNativeCoreOrders(**native, logical_plan.bound_select(),
+    if (auto qualified = QualifyNativeCoreOrders(error_slot, **native, logical_plan.bound_select(),
                                                  aggregate_plans, nonjoined_plans, joined_plans);
         !qualified.has_value()) {
       return qualified;
     }
     if (!std::ranges::equal(core_orders, (**native).core_orders)) {
-      return std::unexpected(InvariantFailure("native core order publication is invalid"));
+      return std::unexpected(
+          RecordInvariantFailure(error_slot, "native core order publication is invalid"));
     }
   }
   std::vector<PhysicalCoreAccessPlan> expected_core_accesses;
@@ -881,7 +884,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     }
   }
   if (!std::ranges::equal(core_accesses, expected_core_accesses)) {
-    return std::unexpected{InvariantFailure("advanced core access publication is invalid")};
+    return std::unexpected{
+        RecordInvariantFailure(error_slot, "advanced core access publication is invalid")};
   }
   const std::span<const AccessPathCandidate> expected_root_candidates =
       !expected_core_accesses.empty() && expected_core_accesses.front().core_index == 0U
@@ -891,8 +895,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
       expected_root_candidates.empty() ? 0U : expected_core_accesses.front().selected_candidate;
   if (!std::ranges::equal(candidates, expected_root_candidates) ||
       selected_candidate_index != expected_selected) {
-    return std::unexpected{
-        InvariantFailure("advanced compatibility access view does not match its root core")};
+    return std::unexpected{RecordInvariantFailure(
+        error_slot, "advanced compatibility access view does not match its root core")};
   }
 
   const LogicalAdvancedOrderNode* advanced_order = nullptr;
@@ -983,7 +987,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
             if (joined_plans.empty() || !joined_plans[node.core_index].has_value()) {
               return false;
             }
-            const auto expected = BuildJoinedAccessLeaf(*joined_plans[node.core_index],
+            OptimizerErrorSlot probe_slot{};
+            const auto expected = BuildJoinedAccessLeaf(probe_slot, *joined_plans[node.core_index],
                                                         logical_plan.bound_select(), node.source);
             return expected.has_value() && MatchesJoinedAccess(nodes[index], *expected);
           } else if constexpr (std::is_same_v<Node, LogicalJoinNode>) {
@@ -1033,7 +1038,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
             }
             if (core_index.has_value() && !joined_plans.empty() &&
                 joined_plans[*core_index].has_value()) {
-              const auto expected = PublishJoinedFilter(*joined_plans[*core_index],
+              OptimizerErrorSlot probe_slot{};
+              const auto expected = PublishJoinedFilter(probe_slot, *joined_plans[*core_index],
                                                         logical_plan.bound_select(), value->input);
               return expected.has_value() && value->predicates == expected->predicates &&
                      value->guards == expected->guards &&
@@ -1134,9 +1140,10 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
                                     core >= *ordered_union_limit_one_core);
               const auto& layout = node.core_layouts[core];
               if (ordered_prefix != 0U && ordered_prefix < node.terms.size()) {
-                auto expected =
-                    BuildPhysicalOrderLayout(logical_plan.bound_select(), layout, ordered_prefix,
-                                             logical_plan.bound_select().order_by());
+                OptimizerErrorSlot probe_slot{};
+                auto expected = BuildPhysicalOrderLayout(probe_slot, logical_plan.bound_select(),
+                                                         layout, ordered_prefix,
+                                                         logical_plan.bound_select().order_by());
                 if (!expected.has_value() || core_orders[core].layout != *expected) {
                   return false;
                 }
@@ -1190,7 +1197,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
         },
         logical);
     if (!valid) {
-      return std::unexpected{InvariantFailure("advanced physical node is invalid")};
+      return std::unexpected{
+          RecordInvariantFailure(error_slot, "advanced physical node is invalid")};
     }
   }
   return {};
@@ -1198,10 +1206,10 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
 
 }  // namespace
 
-std::expected<void, OptimizerError> BuildAggregateCorePlanInto(
-    AggregateCorePlan& plan, const BoundQueryView& bound_select, std::size_t core_index,
-    OptimizerOptions options, LogEst outer_loops, std::optional<CoreOrderRequest> order,
-    ReadAccessCandidateList* recycled_loops) {
+OptimizerExpected<void> BuildAggregateCorePlanInto(
+    OptimizerErrorSlot& error_slot, AggregateCorePlan& plan, const BoundQueryView& bound_select,
+    std::size_t core_index, OptimizerOptions options, LogEst outer_loops,
+    std::optional<CoreOrderRequest> order, ReadAccessCandidateList* recycled_loops) {
   const auto& core = std::get<BoundSelectCore>(bound_select.query_cores()[core_index]);
   const BoundAggregateProgram& aggregate = AssumePresent(core.aggregate);
   if (core.table_sources.size() > 1U) {
@@ -1216,10 +1224,10 @@ std::expected<void, OptimizerError> BuildAggregateCorePlanInto(
     return {};
   }
   NonjoinedCoreAccessAnalysis access{};
-  if (auto analyzed = AnalyzeNonjoinedCoreAccessInto(access, bound_select, core_index, options,
-                                                     outer_loops, order, recycled_loops);
+  if (auto analyzed = AnalyzeNonjoinedCoreAccessInto(error_slot, access, bound_select, core_index,
+                                                     options, outer_loops, order, recycled_loops);
       !analyzed.has_value()) {
-    return std::unexpected(std::move(analyzed.error()));
+    return std::unexpected(analyzed.error());
   }
   plan.source = access.source;
   plan.predicates = std::move(access.predicates);
@@ -1482,11 +1490,14 @@ PhysicalDistinctStrategy SelectDistinctStrategy(
   return PhysicalDistinctStrategy::OrderedStream;
 }
 
-std::expected<PhysicalSortNode, OptimizerError> BuildPhysicalSortNode(
-    const LogicalOrderNode& logical, PhysicalNodeId input, const BoundQueryView& bound,
-    std::uint32_t ordered_prefix) {
+OptimizerExpected<PhysicalSortNode> BuildPhysicalSortNode(OptimizerErrorSlot& error_slot,
+                                                          const LogicalOrderNode& logical,
+                                                          PhysicalNodeId input,
+                                                          const BoundQueryView& bound,
+                                                          std::uint32_t ordered_prefix) {
   if (ordered_prefix > logical.terms.size()) {
-    return std::unexpected(InvariantFailure("ordered prefix exceeds the requested order"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "ordered prefix exceeds the requested order"));
   }
   PhysicalSortNode node{
       .input = input,
@@ -1504,7 +1515,7 @@ std::expected<PhysicalSortNode, OptimizerError> BuildPhysicalSortNode(
   const auto results = bound.result_columns();
   auto fields = planner_detail::BuildSortOutputFields(node.terms, ordered_prefix, results);
   if (!fields.has_value()) {
-    return std::unexpected(InvariantFailure(fields.error().detail));
+    return std::unexpected(RecordInvariantFailure(error_slot, fields.error().detail));
   }
   node.output_fields = std::move(*fields);
   node.payload_expressions.reserve(results.size());
@@ -1516,12 +1527,13 @@ std::expected<PhysicalSortNode, OptimizerError> BuildPhysicalSortNode(
   return node;
 }
 
-std::expected<LogicalCoreOrderLayout, OptimizerError> BuildPhysicalOrderLayout(
-    const BoundQueryView& bound, const LogicalCoreOrderLayout& logical,
-    std::uint32_t ordered_prefix, std::span<const BoundOrderingTerm> terms,
-    PhysicalPlanPool* pool) {
+OptimizerExpected<LogicalCoreOrderLayout> BuildPhysicalOrderLayout(
+    OptimizerErrorSlot& error_slot, const BoundQueryView& bound,
+    const LogicalCoreOrderLayout& logical, std::uint32_t ordered_prefix,
+    std::span<const BoundOrderingTerm> terms, PhysicalPlanPool* pool) {
   if (ordered_prefix > logical.key_values.size()) {
-    return std::unexpected(InvariantFailure("ordered prefix exceeds the core key layout"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "ordered prefix exceeds the core key layout"));
   }
   if (ordered_prefix == 0U || ordered_prefix == logical.key_values.size()) {
     if (pool != nullptr) {
@@ -1541,11 +1553,12 @@ std::expected<LogicalCoreOrderLayout, OptimizerError> BuildPhysicalOrderLayout(
   }
   const auto* core = std::get_if<BoundSelectCore>(&bound.query_cores()[logical.core_index]);
   if (core == nullptr || core->aggregate.has_value()) {
-    return std::unexpected(InvariantFailure("partial order requires an ordinary query core"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "partial order requires an ordinary query core"));
   }
   auto fields = planner_detail::BuildSortOutputFields(terms, ordered_prefix, core->result_columns);
   if (!fields.has_value()) {
-    return std::unexpected(InvariantFailure(fields.error().detail));
+    return std::unexpected(RecordInvariantFailure(error_slot, fields.error().detail));
   }
   LogicalCoreOrderLayout layout{
       .core_index = logical.core_index,
@@ -1582,8 +1595,8 @@ bool UsesEphemeralSetCompound(const BoundQueryView& bound) noexcept {
   return has_table(cores[0]) && has_table(cores[1]);
 }
 
-std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundPlan::Build(
-    const LogicalQueryView& logical) {
+OptimizerExpected<std::optional<NativeCompoundPlan>> NativeCompoundPlan::Build(
+    OptimizerErrorSlot& error_slot, const LogicalQueryView& logical) {
   const auto bound = logical.bound_select();
   const auto operations = bound.compound_operators();
   if (operations.empty() || UsesEphemeralSetCompound(bound)) {
@@ -1615,11 +1628,11 @@ std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundP
     }
   }
   if (result.first_compound == logical.nodes().size()) {
-    return std::unexpected(InvariantFailure("compound query has no logical compound nodes"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "compound query has no logical compound nodes"));
   }
   const auto local_collations =
-      [&](std::size_t first,
-          std::size_t last) -> std::expected<std::vector<BoundCollationId>, OptimizerError> {
+      [&](std::size_t first, std::size_t last) -> OptimizerExpected<std::vector<BoundCollationId>> {
     const auto local = cores.subspan(first, last - first + 1U);
     const auto results = BoundCoreResultColumns(local.front());
     std::vector<BoundCollationId> collations;
@@ -1634,7 +1647,8 @@ std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundP
         return CatalogNamesEqual(value.name, "BINARY");
       });
       if (binary == bound.collations().end()) {
-        return std::unexpected(InvariantFailure("compound comparison has no BINARY collation"));
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "compound comparison has no BINARY collation"));
       }
       collations.emplace_back(static_cast<std::uint32_t>(binary - bound.collations().begin()));
     }
@@ -1682,7 +1696,8 @@ std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundP
       const auto results = BoundCoreResultColumns(cores[core]);
       for (BoundOrderingTerm& term : plan.terms) {
         if (!term.result_column.has_value() || *term.result_column >= results.size()) {
-          return std::unexpected(InvariantFailure("compound order has no result-field identity"));
+          return std::unexpected(
+              RecordInvariantFailure(error_slot, "compound order has no result-field identity"));
         }
         term.expression = results[*term.result_column].expression;
       }
@@ -1697,7 +1712,7 @@ std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundP
                 : OrderEvaluationSchedule::PayloadThenKeys,
             complete_rows);
         if (!layout.has_value()) {
-          return std::unexpected(InvariantFailure(layout.error().detail));
+          return std::unexpected(RecordInvariantFailure(error_slot, layout.error().detail));
         }
         plan.layout = std::move(*layout);
       }
@@ -1713,7 +1728,7 @@ std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundP
       if (frame.merge && frame.operation != CompoundOperator::UnionAll) {
         auto collations = local_collations(frame.first, frame.last);
         if (!collations.has_value()) {
-          return std::unexpected(std::move(collations.error()));
+          return std::unexpected(collations.error());
         }
         frame.collations = std::move(*collations);
         const auto results = BoundCoreResultColumns(cores[frame.last]);
@@ -1731,7 +1746,8 @@ std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundP
       const auto split = BoundCompoundSplit(
           operations.subspan(frame.first, frame.last - frame.first), frame.merge);
       if (!split.has_value()) {
-        return std::unexpected(InvariantFailure("compound split lost a nonempty range"));
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "compound split lost a nonempty range"));
       }
       frame.middle = frame.first + *split;
       frame.phase = 1;
@@ -1769,13 +1785,14 @@ std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundP
     });
   }
   if (result.compounds.size() != operations.size()) {
-    return std::unexpected(InvariantFailure("native compound topology lost an operator"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "native compound topology lost an operator"));
   }
   return std::optional<NativeCompoundPlan>{std::move(result)};
 }
 
-std::expected<void, OptimizerError> QualifyNativeCoreOrders(
-    NativeCompoundPlan& native, const BoundQueryView& bound,
+OptimizerExpected<void> QualifyNativeCoreOrders(
+    OptimizerErrorSlot& error_slot, NativeCompoundPlan& native, const BoundQueryView& bound,
     std::span<const std::optional<AggregateCorePlan>> aggregates,
     std::span<const std::optional<NonjoinedCoreAccessAnalysis>> nonjoined,
     std::span<const std::optional<JoinedCoreAccessAnalysis>> joined) {
@@ -1783,7 +1800,8 @@ std::expected<void, OptimizerError> QualifyNativeCoreOrders(
       (!aggregates.empty() && aggregates.size() != native.core_orders.size()) ||
       (!nonjoined.empty() && nonjoined.size() != native.core_orders.size()) ||
       (!joined.empty() && joined.size() != native.core_orders.size())) {
-    return std::unexpected(InvariantFailure("native core ordering has invalid access ownership"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "native core ordering has invalid access ownership"));
   }
   for (std::size_t core = 0; core < native.core_orders.size(); ++core) {
     PhysicalCoreOrderPlan& order = native.core_orders[core];
@@ -1812,13 +1830,14 @@ std::expected<void, OptimizerError> QualifyNativeCoreOrders(
       }
     }
     if (prefix > order.terms.size()) {
-      return std::unexpected(InvariantFailure("native input-order proof exceeds requested keys"));
+      return std::unexpected(
+          RecordInvariantFailure(error_slot, "native input-order proof exceeds requested keys"));
     }
     order.ordered_prefix = prefix;
     if (prefix != 0U && prefix < order.terms.size()) {
-      auto layout = BuildPhysicalOrderLayout(bound, order.layout, prefix, order.terms);
+      auto layout = BuildPhysicalOrderLayout(error_slot, bound, order.layout, prefix, order.terms);
       if (!layout.has_value()) {
-        return std::unexpected(std::move(layout.error()));
+        return std::unexpected(layout.error());
       }
       order.layout = std::move(*layout);
     }
@@ -1826,8 +1845,9 @@ std::expected<void, OptimizerError> QualifyNativeCoreOrders(
   return {};
 }
 
-std::expected<void, OptimizerError> ValidatePhysicalPlan(
-    const LogicalQueryView& logical_plan, std::span<const PhysicalNode> nodes, PhysicalNodeId root,
+OptimizerExpected<void> ValidatePhysicalPlan(
+    OptimizerErrorSlot& error_slot, const LogicalQueryView& logical_plan,
+    std::span<const PhysicalNode> nodes, PhysicalNodeId root,
     std::span<const AccessPathCandidate> candidates, std::size_t selected_candidate_index,
     std::span<const PhysicalCoreAccessPlan> core_accesses,
     const NonjoinedCoreAccessAnalysis* root_analysis,
@@ -1836,24 +1856,28 @@ std::expected<void, OptimizerError> ValidatePhysicalPlan(
     std::span<const std::optional<JoinedCoreAccessAnalysis>> joined_plans,
     std::span<const PhysicalCoreOrderPlan> core_orders) {
   if (!logical_plan.valid()) {
-    return std::unexpected{InvariantFailure("physical plan retained an invalid logical plan")};
+    return std::unexpected{
+        RecordInvariantFailure(error_slot, "physical plan retained an invalid logical plan")};
   }
   if (IsAdvancedLogicalPlan(logical_plan)) {
-    return ValidateAdvancedPhysicalPlan(logical_plan, nodes, root, candidates,
+    return ValidateAdvancedPhysicalPlan(error_slot, logical_plan, nodes, root, candidates,
                                         selected_candidate_index, core_accesses, aggregate_plans,
                                         nonjoined_plans, joined_plans, core_orders);
   }
   if (nodes.size() < 2U || nodes.size() > 6U || root.value() != nodes.size() - 1U) {
-    return std::unexpected{InvariantFailure("physical plan node arena is invalid")};
+    return std::unexpected{
+        RecordInvariantFailure(error_slot, "physical plan node arena is invalid")};
   }
   if (candidates.empty() || selected_candidate_index >= candidates.size() ||
       AccessKindOf(nodes.front()) != candidates[selected_candidate_index].kind) {
-    return std::unexpected{InvariantFailure("physical access candidates are invalid")};
+    return std::unexpected{
+        RecordInvariantFailure(error_slot, "physical access candidates are invalid")};
   }
   if (core_accesses.size() != 1U || core_accesses.front().core_index != 0U ||
       core_accesses.front().selected_candidate != selected_candidate_index ||
       !std::ranges::equal(core_accesses.front().candidates, candidates)) {
-    return std::unexpected{InvariantFailure("physical core access publication is invalid")};
+    return std::unexpected{
+        RecordInvariantFailure(error_slot, "physical core access publication is invalid")};
   }
 
   const BoundQueryView& bound_select = logical_plan.bound_select();
@@ -1861,7 +1885,8 @@ std::expected<void, OptimizerError> ValidatePhysicalPlan(
       root_analysis->access_candidates.size() != candidates.size() ||
       core_accesses.front().search_limited != root_analysis->search_limited ||
       !core_accesses.front().source_order.empty()) {
-    return std::unexpected(InvariantFailure("physical validation has no matching core analysis"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "physical validation has no matching core analysis"));
   }
   const SourceInfo& source = root_analysis->source;
   const PhysicalNode& leaf = nodes.front();
@@ -1880,7 +1905,8 @@ std::expected<void, OptimizerError> ValidatePhysicalPlan(
     matches_leaf = MatchesNonjoinedAccess(leaf, BuildNonjoinedAccessLeaf(*root_analysis));
   }
   if (!std::ranges::equal(candidates, expected_candidates) || !matches_leaf) {
-    return std::unexpected(InvariantFailure("physical leaf differs from selected native loop"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "physical leaf differs from selected native loop"));
   }
 
   std::size_t index = 1;
@@ -1890,13 +1916,14 @@ std::expected<void, OptimizerError> ValidatePhysicalPlan(
   if (index < nodes.size() && std::holds_alternative<PhysicalGuardNode>(nodes[index].payload)) {
     const auto& guard = std::get<PhysicalGuardNode>(nodes[index].payload);
     if (guard.input != input || guard.predicates.empty()) {
-      return std::unexpected{InvariantFailure("physical guard shape is invalid")};
+      return std::unexpected{RecordInvariantFailure(error_slot, "physical guard shape is invalid")};
     }
     for (const BoundExpressionId predicate : guard.predicates) {
       if (!IsValidExpressionId(bound_select, predicate) ||
           (source.single_row ? ExpressionDependsOnSource(bound_select, predicate)
                              : !IsStatementGuard(bound_select, predicate))) {
-        return std::unexpected{InvariantFailure("physical guard predicate is invalid")};
+        return std::unexpected{
+            RecordInvariantFailure(error_slot, "physical guard predicate is invalid")};
       }
     }
     guard_predicates = guard.predicates;
@@ -1905,11 +1932,13 @@ std::expected<void, OptimizerError> ValidatePhysicalPlan(
   if (index < nodes.size() && std::holds_alternative<PhysicalFilterNode>(nodes[index].payload)) {
     const auto& filter = std::get<PhysicalFilterNode>(nodes[index].payload);
     if (filter.input != input || filter.predicates.empty() || !filter.guards.empty()) {
-      return std::unexpected{InvariantFailure("physical filter shape is invalid")};
+      return std::unexpected{
+          RecordInvariantFailure(error_slot, "physical filter shape is invalid")};
     }
     for (const BoundExpressionId predicate : filter.predicates) {
       if (!IsValidExpressionId(bound_select, predicate)) {
-        return std::unexpected{InvariantFailure("physical filter predicate is invalid")};
+        return std::unexpected{
+            RecordInvariantFailure(error_slot, "physical filter predicate is invalid")};
       }
     }
     filter_predicates = filter.predicates;
@@ -1919,7 +1948,7 @@ std::expected<void, OptimizerError> ValidatePhysicalPlan(
   const LogicalOrderNode* logical_order = LogicalOrderOf(logical_plan);
   if (logical_order != nullptr) {
     if (index >= nodes.size()) {
-      return std::unexpected{InvariantFailure("physical sort is missing")};
+      return std::unexpected{RecordInvariantFailure(error_slot, "physical sort is missing")};
     }
     const auto* sort = std::get_if<PhysicalSortNode>(&nodes[index].payload);
     const PhysicalSortStrategy expected_strategy = bound_select.limit() == nullptr
@@ -1929,66 +1958,73 @@ std::expected<void, OptimizerError> ValidatePhysicalPlan(
         sort->terms.size() != logical_order->terms.size() ||
         sort->schedule != logical_order->schedule || sort->strategy != expected_strategy ||
         sort->ordered_prefix != root_analysis->ordered_prefix) {
-      return std::unexpected{InvariantFailure("physical sort does not match logical ordering")};
+      return std::unexpected{
+          RecordInvariantFailure(error_slot, "physical sort does not match logical ordering")};
     }
     if (sort->ordered_prefix != 0U && !sort->input_order_satisfied()) {
-      auto expected =
-          BuildPhysicalSortNode(*logical_order, input, bound_select, sort->ordered_prefix);
+      auto expected = BuildPhysicalSortNode(error_slot, *logical_order, input, bound_select,
+                                            sort->ordered_prefix);
       if (!expected.has_value()) {
-        return std::unexpected(std::move(expected.error()));
+        return std::unexpected(expected.error());
       }
       if (sort->payload_expressions != expected->payload_expressions ||
           sort->output_fields != expected->output_fields) {
-        return std::unexpected(InvariantFailure("partial order payload mapping is invalid"));
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "partial order payload mapping is invalid"));
       }
     } else if (sort->payload_expressions != logical_order->payload_expressions ||
                sort->output_fields != logical_order->output_fields) {
-      return std::unexpected(InvariantFailure("physical sort output mapping is invalid"));
+      return std::unexpected(
+          RecordInvariantFailure(error_slot, "physical sort output mapping is invalid"));
     }
     for (std::size_t term_index = 0; term_index < sort->terms.size(); ++term_index) {
       if (!OrderingTermsEqual(sort->terms[term_index], logical_order->terms[term_index])) {
-        return std::unexpected{
-            InvariantFailure("physical sort term does not match logical ordering")};
+        return std::unexpected{RecordInvariantFailure(
+            error_slot, "physical sort term does not match logical ordering")};
       }
     }
     input = PhysicalNodeId{static_cast<std::uint32_t>(index++)};
   } else if (!bound_select.order_by().empty()) {
-    return std::unexpected{InvariantFailure("logical ordering shape is invalid")};
+    return std::unexpected{RecordInvariantFailure(error_slot, "logical ordering shape is invalid")};
   }
 
   const BoundLimit* logical_limit = bound_select.limit();
   if (logical_limit != nullptr) {
     if (index >= nodes.size()) {
-      return std::unexpected{InvariantFailure("physical limit is missing")};
+      return std::unexpected{RecordInvariantFailure(error_slot, "physical limit is missing")};
     }
     const auto* limit = std::get_if<PhysicalLimitNode>(&nodes[index].payload);
     if (limit == nullptr || limit->input != input || limit->limit != logical_limit->limit ||
         limit->offset != logical_limit->offset) {
-      return std::unexpected{InvariantFailure("physical limit does not match logical limit")};
+      return std::unexpected{
+          RecordInvariantFailure(error_slot, "physical limit does not match logical limit")};
     }
     input = PhysicalNodeId{static_cast<std::uint32_t>(index++)};
   }
 
   if (index + 1U != nodes.size()) {
-    return std::unexpected{InvariantFailure("physical plan contains unexpected nodes")};
+    return std::unexpected{
+        RecordInvariantFailure(error_slot, "physical plan contains unexpected nodes")};
   }
   if (logical_order != nullptr) {
     const auto* output = std::get_if<PhysicalOutputNode>(&nodes[index].payload);
     if (output == nullptr || output->input != input ||
         output->logical_output != logical_plan.root()) {
-      return std::unexpected{
-          InvariantFailure("physical output does not match logical ordered output")};
+      return std::unexpected{RecordInvariantFailure(
+          error_slot, "physical output does not match logical ordered output")};
     }
   } else {
     const auto* projection = std::get_if<PhysicalProjectionNode>(&nodes[index].payload);
     if (projection == nullptr || projection->input != input ||
         projection->logical_projection != logical_plan.root()) {
-      return std::unexpected{InvariantFailure("physical projection does not match logical root")};
+      return std::unexpected{
+          RecordInvariantFailure(error_slot, "physical projection does not match logical root")};
     }
   }
   if (!std::ranges::equal(guard_predicates, root_analysis->published_guards) ||
       !std::ranges::equal(filter_predicates, root_analysis->published_residuals)) {
-    return std::unexpected(InvariantFailure("physical predicates differ from native term coding"));
+    return std::unexpected(
+        RecordInvariantFailure(error_slot, "physical predicates differ from native term coding"));
   }
   return {};
 }

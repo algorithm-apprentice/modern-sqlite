@@ -44,11 +44,19 @@ struct ParsedTableOptions {
   bool strict = false;
 };
 
-using TokenResult = std::expected<Token, ParseError>;
-using NameResult = std::expected<QualifiedName, ParseError>;
-using ExpressionResult = std::expected<ExpressionId, ParseError>;
-using StatementResult = std::expected<Statement, ParseError>;
-using SelectQueryResult = std::expected<SelectStatement, ParseError>;
+struct ParseFailure {};
+static_assert(sizeof(ParseFailure) == 1U);
+static_assert(std::is_trivially_copyable_v<ParseFailure>);
+static_assert(std::is_trivially_destructible_v<ParseFailure>);
+
+template <typename T>
+using ParseExpected = std::expected<T, ParseFailure>;
+
+using TokenResult = ParseExpected<Token>;
+using NameResult = ParseExpected<QualifiedName>;
+using ExpressionResult = ParseExpected<ExpressionId>;
+using StatementResult = ParseExpected<Statement>;
+using SelectQueryResult = ParseExpected<SelectStatement>;
 
 struct ParsedQueryCore {
   QueryCore core;
@@ -76,8 +84,8 @@ struct ParsedFunctionPrefix {
   ParsedFunctionOpening opening;
 };
 
-using QueryCoreResult = std::expected<ParsedQueryCore, ParseError>;
-using CompoundOperatorResult = std::expected<ParsedCompoundOperator, ParseError>;
+using QueryCoreResult = ParseExpected<ParsedQueryCore>;
+using CompoundOperatorResult = ParseExpected<ParsedCompoundOperator>;
 
 [[nodiscard]] inline SourceSpan MakeSpan(ByteOffset begin, ByteOffset end) noexcept {
   const auto span = SourceSpan::FromBounds(begin, end);
@@ -217,12 +225,13 @@ class Parser final {
   [[nodiscard]] ByteOffset AbsoluteOffset(ByteOffset local) const noexcept;
   [[nodiscard]] SourceSpan AbsoluteSpan(SourceSpan local) const noexcept;
   [[nodiscard]] std::string_view Text(Token token) const noexcept;
-  [[nodiscard]] ParseError IllegalToken(Token token) const noexcept;
-  [[nodiscard]] ParseError Unexpected(Token token, ParseExpectation expected) const noexcept;
-  [[nodiscard]] ParseError Unsupported(Token token) const noexcept;
-  [[nodiscard]] ParseError ResourceLimit(Token token) const noexcept;
-  [[nodiscard]] ParseError ExpressionDepth(Token trigger) const noexcept;
-  [[nodiscard]] ParseError ParserDepth(Token token) const noexcept;
+  [[nodiscard]] ParseFailure IllegalToken(Token token) const noexcept;
+  [[nodiscard]] ParseFailure Unexpected(Token token, ParseExpectation expected) const noexcept;
+  [[nodiscard]] ParseFailure Unsupported(Token token) const noexcept;
+  [[nodiscard]] ParseFailure ResourceLimit(Token token) const noexcept;
+  [[nodiscard]] ParseFailure ExpressionDepth(Token trigger) const noexcept;
+  [[nodiscard]] ParseFailure ParserDepth(Token token) const noexcept;
+  [[nodiscard]] ParseError TakeFailure() const noexcept;
   static constexpr std::size_t kTokenBatchLimit = 64U;
   static constexpr std::size_t kTokenBufferSlots = kTokenBatchLimit + 4U;
 
@@ -322,9 +331,9 @@ class Parser final {
   [[nodiscard]] std::optional<LiteralKind> LiteralKindFor(Token token) const noexcept;
   [[nodiscard]] ExpressionResult ParseLiteral();
   [[nodiscard]] ExpressionResult ParseFunctionCall(std::size_t recursion_depth);
-  [[nodiscard]] std::expected<ParsedFunctionPrefix, ParseError> ParseFunctionPrefix();
-  [[nodiscard]] std::expected<ParsedFunctionOpening, ParseError> ParseFunctionOpening();
-  [[nodiscard]] std::expected<ParsedFunctionArguments, ParseError> ParseFunctionArguments(
+  [[nodiscard]] std::expected<ParsedFunctionPrefix, ParseFailure> ParseFunctionPrefix();
+  [[nodiscard]] std::expected<ParsedFunctionOpening, ParseFailure> ParseFunctionOpening();
+  [[nodiscard]] std::expected<ParsedFunctionArguments, ParseFailure> ParseFunctionArguments(
       bool quantified, std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult ParseFunctionCallTail(const Token& name_token,
                                                        std::vector<ExpressionId> arguments,
@@ -339,13 +348,13 @@ class Parser final {
       const Token& name_token, std::vector<ExpressionId> arguments, bool distinct,
       std::vector<OrderingTerm> order_by, std::optional<ExpressionId> filter,
       OptionalBox<WindowSpecification> over, ByteOffset end);
-  [[nodiscard]] std::expected<WindowFrameBound, ParseError> ParseWindowFrameBound(
+  [[nodiscard]] std::expected<WindowFrameBound, ParseFailure> ParseWindowFrameBound(
       bool is_start, std::size_t recursion_depth);
-  [[nodiscard]] std::expected<WindowFrameSpec, ParseError> ParseWindowFrameSpec(
+  [[nodiscard]] std::expected<WindowFrameSpec, ParseFailure> ParseWindowFrameSpec(
       std::size_t recursion_depth);
-  [[nodiscard]] std::expected<WindowSpecification, ParseError> ParseWindowSpecification(
+  [[nodiscard]] std::expected<WindowSpecification, ParseFailure> ParseWindowSpecification(
       std::size_t recursion_depth);
-  [[nodiscard]] std::expected<std::vector<NamedWindowDefinition>, ParseError> ParseWindowClause();
+  [[nodiscard]] std::expected<std::vector<NamedWindowDefinition>, ParseFailure> ParseWindowClause();
   [[nodiscard]] ExpressionResult ParserDepthFailure(const Token& token) const;
   [[nodiscard]] static constexpr bool IsQueryStart(TokenKind kind) noexcept {
     return kind == TokenKind::Select || kind == TokenKind::Values || kind == TokenKind::With;
@@ -376,33 +385,33 @@ class Parser final {
   [[nodiscard]] ExpressionResult ParseExpressionTail(int minimum_binding, ExpressionResult left,
                                                      std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult ParseGeneralExpression(bool allow_wildcard = false);
-  [[nodiscard]] std::expected<std::optional<SourceSpan>, ParseError> ParseOptionalAlias();
-  [[nodiscard]] std::expected<IndexHint, ParseError> ParseOptionalIndexHint();
-  [[nodiscard]] std::expected<void, ParseError> ParseOptionalJoinConstraint(
+  [[nodiscard]] std::expected<std::optional<SourceSpan>, ParseFailure> ParseOptionalAlias();
+  [[nodiscard]] std::expected<IndexHint, ParseFailure> ParseOptionalIndexHint();
+  [[nodiscard]] std::expected<void, ParseFailure> ParseOptionalJoinConstraint(
       std::optional<ExpressionId>& on, std::optional<JoinUsingClause>& using_clause,
       ByteOffset& end);
-  [[nodiscard]] std::expected<ResultColumn, ParseError> ParseResultColumn();
-  [[nodiscard]] std::expected<TableSource, ParseError> ParseTableSource();
-  [[nodiscard]] std::expected<void, ParseError> ParseFromJoinList(std::vector<TableSource>& out,
-                                                                  std::size_t depth = 0U);
-  [[nodiscard]] std::expected<LimitClause, ParseError> ParseLimitClause();
-  [[nodiscard]] std::expected<NullOrder, ParseError> ParseNullOrder();
-  [[nodiscard]] std::expected<OrderingTerm, ParseError> ParseOrderingTerm(
+  [[nodiscard]] std::expected<ResultColumn, ParseFailure> ParseResultColumn();
+  [[nodiscard]] std::expected<TableSource, ParseFailure> ParseTableSource();
+  [[nodiscard]] std::expected<void, ParseFailure> ParseFromJoinList(std::vector<TableSource>& out,
+                                                                    std::size_t depth = 0U);
+  [[nodiscard]] std::expected<LimitClause, ParseFailure> ParseLimitClause();
+  [[nodiscard]] std::expected<NullOrder, ParseFailure> ParseNullOrder();
+  [[nodiscard]] std::expected<OrderingTerm, ParseFailure> ParseOrderingTerm(
       std::size_t recursion_depth = 1U);
-  [[nodiscard]] std::expected<OrderingTerm, ParseError> FinishOrderingTerm(
+  [[nodiscard]] std::expected<OrderingTerm, ParseFailure> FinishOrderingTerm(
       ByteOffset begin, ExpressionResult expression);
-  [[nodiscard]] std::expected<std::vector<OrderingTerm>, ParseError> ParseOrderByClause(
+  [[nodiscard]] std::expected<std::vector<OrderingTerm>, ParseFailure> ParseOrderByClause(
       std::size_t recursion_depth = 1U);
-  [[nodiscard]] std::expected<std::vector<ExpressionId>, ParseError> ParseNonemptyExpressionList(
+  [[nodiscard]] std::expected<std::vector<ExpressionId>, ParseFailure> ParseNonemptyExpressionList(
       std::size_t recursion_depth = 1U);
   [[nodiscard]] QueryCoreResult ParseSimpleSelectCore();
-  [[nodiscard]] std::expected<std::vector<ExpressionId>, ParseError> ParseValuesRow();
+  [[nodiscard]] std::expected<std::vector<ExpressionId>, ParseFailure> ParseValuesRow();
   [[nodiscard]] QueryCoreResult ParseValuesCore();
   [[nodiscard]] QueryCoreResult ParseQueryCore();
   [[nodiscard]] static bool IsCompoundOperator(TokenKind kind) noexcept;
   [[nodiscard]] CompoundOperatorResult ParseCompoundOperator();
   [[nodiscard]] static SourceSpan QueryCoreSpan(const QueryCore& core);
-  [[nodiscard]] std::expected<WithClause, ParseError> ParseWithClause();
+  [[nodiscard]] std::expected<WithClause, ParseFailure> ParseWithClause();
   [[nodiscard]] SelectQueryResult ParseWithSelectQuery();
   [[nodiscard]] SelectQueryResult FinishSelectQuery(ParsedQueryCore first);
   [[nodiscard]] SelectQueryResult ParseSelectQueryWithClause(WithClause with_clause);
@@ -410,11 +419,11 @@ class Parser final {
   [[nodiscard]] StatementResult ParseSelect(std::optional<WithClause> with_clause = std::nullopt);
   [[nodiscard]] ExpressionResult ParseSubquery(SubqueryKind kind, std::size_t recursion_depth);
   [[nodiscard]] std::size_t RemainingParserDepth() const noexcept;
-  [[nodiscard]] std::expected<ConflictAction, ParseError> ParseOrConflict();
-  [[nodiscard]] std::expected<std::vector<UpdateAssignment>, ParseError>
+  [[nodiscard]] std::expected<ConflictAction, ParseFailure> ParseOrConflict();
+  [[nodiscard]] std::expected<std::vector<UpdateAssignment>, ParseFailure>
   ParseUpdateAssignmentList();
-  [[nodiscard]] std::expected<std::vector<UpsertClause>, ParseError> ParseUpsertClauses();
-  [[nodiscard]] std::expected<std::vector<ResultColumn>, ParseError> ParseReturningClause();
+  [[nodiscard]] std::expected<std::vector<UpsertClause>, ParseFailure> ParseUpsertClauses();
+  [[nodiscard]] std::expected<std::vector<ResultColumn>, ParseFailure> ParseReturningClause();
   [[nodiscard]] StatementResult ParseInsert(std::optional<WithClause> with_clause = std::nullopt);
   [[nodiscard]] StatementResult ParseUpdate(std::optional<WithClause> with_clause = std::nullopt);
   [[nodiscard]] StatementResult ParseDelete(std::optional<WithClause> with_clause = std::nullopt);
@@ -423,33 +432,33 @@ class Parser final {
   [[nodiscard]] StatementResult ParseRollback();
   [[nodiscard]] StatementResult ParseSavepoint();
   [[nodiscard]] StatementResult ParseRelease();
-  [[nodiscard]] std::expected<bool, ParseError> ParseIfNotExists();
-  [[nodiscard]] std::expected<ConflictAction, ParseError> ParseConflictClause();
+  [[nodiscard]] std::expected<bool, ParseFailure> ParseIfNotExists();
+  [[nodiscard]] std::expected<ConflictAction, ParseFailure> ParseConflictClause();
   [[nodiscard]] SortOrder ParseSortOrder() noexcept;
   [[nodiscard]] bool IsTypeNumber(TokenKind kind) const noexcept;
-  [[nodiscard]] std::expected<ByteOffset, ParseError> ParseSignedTypeNumber();
-  [[nodiscard]] std::expected<std::optional<SourceSpan>, ParseError> ParseTypeName(
+  [[nodiscard]] std::expected<ByteOffset, ParseFailure> ParseSignedTypeNumber();
+  [[nodiscard]] std::expected<std::optional<SourceSpan>, ParseFailure> ParseTypeName(
       bool stop_at_generated = false);
   [[nodiscard]] bool IsDefaultTerm(TokenKind kind) const noexcept;
   [[nodiscard]] ExpressionResult ParseDefaultValue();
   [[nodiscard]] bool IsColumnConstraintStart(TokenKind kind) const noexcept;
-  [[nodiscard]] std::expected<ForeignKeyAction, ParseError> ParseForeignKeyAction();
-  [[nodiscard]] std::expected<ForeignKeyDeferrable, ParseError> ParseDeferrableSubclause();
-  [[nodiscard]] std::expected<ForeignKeyClause, ParseError> ParseForeignKeyClause();
-  [[nodiscard]] std::expected<ColumnConstraint, ParseError> ParseColumnConstraint();
-  [[nodiscard]] std::expected<ColumnDefinition, ParseError> ParseColumnDefinition();
-  [[nodiscard]] std::expected<IndexedTerm, ParseError> ParseIndexedTerm();
-  [[nodiscard]] std::expected<std::vector<IndexedTerm>, ParseError> ParseIndexedTerms();
+  [[nodiscard]] std::expected<ForeignKeyAction, ParseFailure> ParseForeignKeyAction();
+  [[nodiscard]] std::expected<ForeignKeyDeferrable, ParseFailure> ParseDeferrableSubclause();
+  [[nodiscard]] std::expected<ForeignKeyClause, ParseFailure> ParseForeignKeyClause();
+  [[nodiscard]] std::expected<ColumnConstraint, ParseFailure> ParseColumnConstraint();
+  [[nodiscard]] std::expected<ColumnDefinition, ParseFailure> ParseColumnDefinition();
+  [[nodiscard]] std::expected<IndexedTerm, ParseFailure> ParseIndexedTerm();
+  [[nodiscard]] std::expected<std::vector<IndexedTerm>, ParseFailure> ParseIndexedTerms();
   [[nodiscard]] bool IsTableConstraintStart(TokenKind kind) const noexcept;
-  [[nodiscard]] std::expected<TableConstraint, ParseError> ParseTableConstraint();
+  [[nodiscard]] std::expected<TableConstraint, ParseFailure> ParseTableConstraint();
   [[nodiscard]] bool IsStrictToken(Token token) const noexcept;
-  [[nodiscard]] std::expected<ParsedTableOptions, ParseError> ParseTableOptions();
+  [[nodiscard]] std::expected<ParsedTableOptions, ParseFailure> ParseTableOptions();
   [[nodiscard]] StatementResult ParseCreateTable(Token create_keyword, bool temporary);
   [[nodiscard]] StatementResult ParseCreateIndex(Token create_keyword, bool unique);
   [[nodiscard]] StatementResult ParseCreateView(Token create_keyword, bool temporary);
   [[nodiscard]] StatementResult ParseCreateTrigger(Token create_keyword, bool temporary);
   [[nodiscard]] StatementResult ParseCreateVirtualTable(Token create_keyword);
-  [[nodiscard]] std::expected<bool, ParseError> ParseIfExists();
+  [[nodiscard]] std::expected<bool, ParseFailure> ParseIfExists();
   [[nodiscard]] StatementResult ParseDrop();
   [[nodiscard]] StatementResult ParseReindex();
   [[nodiscard]] StatementResult ParsePragma();
@@ -483,6 +492,7 @@ class Parser final {
   ExplainMode explain_mode_ = ExplainMode::None;
   std::uint8_t expression_flags_ = 0U;
   SyntaxTree::RecycledStorage* recycled_ = nullptr;
+  mutable std::optional<ParseError> error_slot_{};
 };
 
 }  // namespace modern_sqlite::syntax_detail

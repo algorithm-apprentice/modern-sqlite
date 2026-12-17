@@ -163,7 +163,7 @@ BindExpected<void> StatementBinder::PrepareNamedWindows(const SelectCore& core) 
   for (const NamedWindowDefinition& def : core.windows) {
     auto name = Dequote(def.name);
     if (!name.has_value()) {
-      return std::unexpected(std::move(name.error()));
+      return std::unexpected(name.error());
     }
     const WindowSpecification& spec = def.specification;
     if (spec.frame.has_value() && !IsSupportedFrameBoundOrder(*spec.frame)) {
@@ -180,7 +180,7 @@ BindExpected<void> StatementBinder::PrepareNamedWindows(const SelectCore& core) 
     if (spec.base_name.has_value()) {
       auto base_name = Dequote(*spec.base_name);
       if (!base_name.has_value()) {
-        return std::unexpected(std::move(base_name.error()));
+        return std::unexpected(base_name.error());
       }
       const ResolvedNamedWindow* base = FindResolvedWindow(named_windows, *base_name);
       if (base == nullptr) {
@@ -222,7 +222,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
   const std::size_t argument_count = has_wildcard ? 0U : call.arguments.size();
   if (auto admitted = ValidateFunctionArgumentCount(argument_count, span, name);
       !admitted.has_value()) {
-    return std::unexpected(std::move(admitted.error()));
+    return std::unexpected(admitted.error());
   }
   if (call.distinct) {
     return RejectExpression(BindErrorCode::AggregateMisuse, span,
@@ -291,7 +291,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
     const SourceSpan base_span = *over.base_name;
     auto win_name = Dequote(base_span);
     if (!win_name.has_value()) {
-      return std::unexpected(std::move(win_name.error()));
+      return std::unexpected(win_name.error());
     }
     const ResolvedNamedWindow* found =
         cold_.has_value() ? FindResolvedWindow(cold_->active_named_windows, *win_name) : nullptr;
@@ -319,7 +319,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
     if (over.base_name.has_value()) {
       auto base_name = Dequote(*over.base_name);
       if (!base_name.has_value()) {
-        return std::unexpected(std::move(base_name.error()));
+        return std::unexpected(base_name.error());
       }
       const ResolvedNamedWindow* base =
           cold_.has_value() ? FindResolvedWindow(cold_->active_named_windows, *base_name) : nullptr;
@@ -395,7 +395,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
     for (const ExpressionId arg : call.arguments) {
       auto bound = BindExpression(arg, inner_scope);
       if (!bound.has_value()) {
-        return std::unexpected(std::move(bound.error()));
+        return std::unexpected(bound.error());
       }
       absorb_aggregate_flags(*bound);
       bound_arguments.push_back(*bound);
@@ -405,18 +405,18 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
   std::optional<BoundAggregateFunctionId> bound_aggregate_fn;
   BindExpected<BoundCollationId> aggregate_collation = InternCollation("BINARY", span);
   if (!aggregate_collation.has_value()) {
-    return std::unexpected(std::move(aggregate_collation.error()));
+    return std::unexpected(aggregate_collation.error());
   }
   if (aggregate_fn != nullptr) {
     auto interned = InternAggregateFunction(*aggregate_fn, span);
     if (!interned.has_value()) {
-      return std::unexpected(std::move(interned.error()));
+      return std::unexpected(interned.error());
     }
     bound_aggregate_fn = *interned;
     if (aggregate_fn->uses_collation() && !bound_arguments.empty()) {
       aggregate_collation = SelectFunctionCollation(bound_arguments, span);
       if (!aggregate_collation.has_value()) {
-        return std::unexpected(std::move(aggregate_collation.error()));
+        return std::unexpected(aggregate_collation.error());
       }
     }
   }
@@ -426,7 +426,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
   for (const ExpressionId part_expr : partition_syntax) {
     auto bound = BindExpression(part_expr, inner_scope);
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     absorb_aggregate_flags(*bound);
     const ExpressionProperties props = Properties(*bound);
@@ -434,11 +434,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
                          ? BindExpected<BoundCollationId>{*props.collation}
                          : InternCollation("BINARY", tree_.expression(part_expr).span);
     if (!collation.has_value()) {
-      return std::unexpected(std::move(collation.error()));
+      return std::unexpected(collation.error());
     }
     if (auto required = RequireCollation(*collation, tree_.expression(part_expr).span);
         !required.has_value()) {
-      return std::unexpected(std::move(required.error()));
+      return std::unexpected(required.error());
     }
     bound_partition.push_back(PendingWindowPartitionTerm{
         .expression = *bound,
@@ -451,17 +451,17 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
   for (const OrderingTerm& term : order_syntax) {
     auto bound = BindExpression(term.expression, inner_scope);
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     absorb_aggregate_flags(*bound);
     const ExpressionProperties props = Properties(*bound);
     auto collation = props.collation.has_value() ? BindExpected<BoundCollationId>{*props.collation}
                                                  : InternCollation("BINARY", term.span);
     if (!collation.has_value()) {
-      return std::unexpected(std::move(collation.error()));
+      return std::unexpected(collation.error());
     }
     if (auto required = RequireCollation(*collation, term.span); !required.has_value()) {
-      return std::unexpected(std::move(required.error()));
+      return std::unexpected(required.error());
     }
     const SortOrder effective_order =
         term.order == SortOrder::Descending ? SortOrder::Descending : SortOrder::Ascending;
@@ -482,7 +482,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
   if (call.filter.has_value()) {
     auto bound = BindExpression(*call.filter, inner_scope);
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     absorb_aggregate_flags(*bound);
     bound_filter = *bound;
@@ -503,7 +503,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
           AppendExpression(offset_span, BoundLiteralExpression{.value = SqlValue{}},
                            ExpressionProperties{}, ExpressionFlagSource::ExplicitProperties);
       if (!null_expr.has_value()) {
-        return std::unexpected(std::move(null_expr.error()));
+        return std::unexpected(null_expr.error());
       }
       return std::optional<BoundExpressionId>{*null_expr};
     }
@@ -517,18 +517,18 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
     };
     auto bound = BindExpression(*offset_syntax, offset_scope);
     if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
+      return std::unexpected(bound.error());
     }
     return std::optional<BoundExpressionId>{*bound};
   };
 
   auto bound_start_offset = bind_frame_offset(start_offset_syntax);
   if (!bound_start_offset.has_value()) {
-    return std::unexpected(std::move(bound_start_offset.error()));
+    return std::unexpected(bound_start_offset.error());
   }
   auto bound_end_offset = bind_frame_offset(end_offset_syntax);
   if (!bound_end_offset.has_value()) {
-    return std::unexpected(std::move(bound_end_offset.error()));
+    return std::unexpected(bound_end_offset.error());
   }
 
   auto& windows = EnsureCold().active_windows;
@@ -655,14 +655,14 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
       if (!col.collation_name.empty()) {
         auto coll = InternCollation(col.collation_name, {});
         if (!coll.has_value()) {
-          return std::unexpected(std::move(coll.error()));
+          return std::unexpected(coll.error());
         }
         props.collation = *coll;
       }
       auto created = AppendExpression({}, BoundColumnExpression{.column = *identity.column}, props,
                                       ExpressionFlagSource::ExplicitProperties);
       if (!created.has_value()) {
-        return std::unexpected(std::move(created.error()));
+        return std::unexpected(created.error());
       }
       expr_id = *created;
     } else {
@@ -671,7 +671,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
       auto created = AppendExpression({}, BoundRowIdExpression{.source = identity.source},
                                       rowid_props, ExpressionFlagSource::ExplicitProperties);
       if (!created.has_value()) {
-        return std::unexpected(std::move(created.error()));
+        return std::unexpected(created.error());
       }
       expr_id = *created;
     }
@@ -710,7 +710,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
         if (OwnsActiveSource(identity->source)) {
           auto added = find_or_add_leaf(*identity, cur_id);
           if (!added.has_value()) {
-            return std::unexpected(std::move(added.error()));
+            return std::unexpected(added.error());
           }
         }
         continue;
@@ -835,7 +835,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
             if (OwnsActiveSource(leaf->identity.source)) {
               auto added = find_or_add_leaf(leaf->identity, leaf->value);
               if (!added.has_value()) {
-                return std::unexpected(std::move(added.error()));
+                return std::unexpected(added.error());
               }
             }
           } else if (const auto* agg_cap = std::get_if<BoundAggregateContextCapture>(&capture);
@@ -986,7 +986,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
     auto zero = AppendExpression({}, BoundLiteralExpression{.value = SqlValue::Integer(0)},
                                  zero_props, ExpressionFlagSource::ExplicitProperties);
     if (!zero.has_value()) {
-      return std::unexpected(std::move(zero.error()));
+      return std::unexpected(zero.error());
     }
     static_cast<void>(append_input_column(*zero));
   }
@@ -1211,7 +1211,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
 
   auto allocated_window_source = AllocateSourceId({});
   if (!allocated_window_source.has_value()) {
-    return std::unexpected(std::move(allocated_window_source.error()));
+    return std::unexpected(allocated_window_source.error());
   }
   const BoundSourceId window_source_id = *allocated_window_source;
   const std::size_t win_col_begin = impl_->source_columns.size();
@@ -1327,7 +1327,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
       auto created = AppendExpression(expr_span, BoundColumnExpression{.column = col_id}, props,
                                       ExpressionFlagSource::ExplicitProperties);
       if (!created.has_value()) {
-        return std::unexpected(std::move(created.error()));
+        return std::unexpected(created.error());
       }
       rewritten_cache.emplace(id.value(), *created);
       return *created;
@@ -1477,7 +1477,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
         },
         *cloned_payload);
     if (!child_status.has_value()) {
-      return std::unexpected(std::move(child_status.error()));
+      return std::unexpected(child_status.error());
     }
     if (!changed) {
       rewritten_cache.emplace(id.value(), id);
@@ -1490,7 +1490,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
     auto created = AppendExpression(expr_span, std::move(*cloned_payload), new_props,
                                     ExpressionFlagSource::ExplicitProperties);
     if (!created.has_value()) {
-      return std::unexpected(std::move(created.error()));
+      return std::unexpected(created.error());
     }
     rewritten_cache.emplace(id.value(), *created);
     return *created;
@@ -1499,7 +1499,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
   for (BoundResultColumn& col : impl_->result_columns) {
     auto rewritten = rewrite_expr(rewrite_expr, col.expression);
     if (!rewritten.has_value()) {
-      return std::unexpected(std::move(rewritten.error()));
+      return std::unexpected(rewritten.error());
     }
     col.expression = *rewritten;
   }
@@ -1507,7 +1507,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
     for (BoundOrderingTerm& term : ActiveQuery().order_by) {
       auto rewritten = rewrite_expr(rewrite_expr, term.expression);
       if (!rewritten.has_value()) {
-        return std::unexpected(std::move(rewritten.error()));
+        return std::unexpected(rewritten.error());
       }
       term.expression = *rewritten;
     }
@@ -1548,14 +1548,14 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
           for (BoundVirtualArgument& arg : src.virtual_arguments) {
             auto r = rewrite_expr(rewrite_expr, arg.expression);
             if (!r.has_value()) {
-              return std::unexpected(std::move(r.error()));
+              return std::unexpected(r.error());
             }
             arg.expression = *r;
           }
           if (src.on.has_value()) {
             auto r = rewrite_expr(rewrite_expr, *src.on);
             if (!r.has_value()) {
-              return std::unexpected(std::move(r.error()));
+              return std::unexpected(r.error());
             }
             src.on = *r;
           }
@@ -1563,21 +1563,21 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
         if (sel->where.has_value()) {
           auto r = rewrite_expr(rewrite_expr, *sel->where);
           if (!r.has_value()) {
-            return std::unexpected(std::move(r.error()));
+            return std::unexpected(r.error());
           }
           sel->where = *r;
         }
         if (sel->pre_having_where.has_value()) {
           auto r = rewrite_expr(rewrite_expr, *sel->pre_having_where);
           if (!r.has_value()) {
-            return std::unexpected(std::move(r.error()));
+            return std::unexpected(r.error());
           }
           sel->pre_having_where = *r;
         }
         for (BoundResultColumn& col : sel->result_columns) {
           auto r = rewrite_expr(rewrite_expr, col.expression);
           if (!r.has_value()) {
-            return std::unexpected(std::move(r.error()));
+            return std::unexpected(r.error());
           }
           col.expression = *r;
         }
@@ -1585,14 +1585,14 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
           for (BoundGroupingTerm& grp : sel->aggregate->group_by) {
             auto r = rewrite_expr(rewrite_expr, grp.expression);
             if (!r.has_value()) {
-              return std::unexpected(std::move(r.error()));
+              return std::unexpected(r.error());
             }
             grp.expression = *r;
           }
           if (sel->aggregate->having.has_value()) {
             auto r = rewrite_expr(rewrite_expr, *sel->aggregate->having);
             if (!r.has_value()) {
-              return std::unexpected(std::move(r.error()));
+              return std::unexpected(r.error());
             }
             sel->aggregate->having = *r;
           }
@@ -1601,21 +1601,21 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
             for (BoundExpressionId& arg : inv.arguments) {
               auto r = rewrite_expr(rewrite_expr, arg);
               if (!r.has_value()) {
-                return std::unexpected(std::move(r.error()));
+                return std::unexpected(r.error());
               }
               arg = *r;
             }
             for (BoundOrderingTerm& ord : inv.order_by) {
               auto r = rewrite_expr(rewrite_expr, ord.expression);
               if (!r.has_value()) {
-                return std::unexpected(std::move(r.error()));
+                return std::unexpected(r.error());
               }
               ord.expression = *r;
             }
             if (inv.filter.has_value()) {
               auto r = rewrite_expr(rewrite_expr, *inv.filter);
               if (!r.has_value()) {
-                return std::unexpected(std::move(r.error()));
+                return std::unexpected(r.error());
               }
               inv.filter = *r;
             }
@@ -1623,14 +1623,14 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
           for (BoundExpressionId& leaf : sel->aggregate->source_leaves) {
             auto r = rewrite_expr(rewrite_expr, leaf);
             if (!r.has_value()) {
-              return std::unexpected(std::move(r.error()));
+              return std::unexpected(r.error());
             }
             leaf = *r;
           }
           for (BoundExpressionId& leaf : sel->aggregate->representative_leaves) {
             auto r = rewrite_expr(rewrite_expr, leaf);
             if (!r.has_value()) {
-              return std::unexpected(std::move(r.error()));
+              return std::unexpected(r.error());
             }
             leaf = *r;
           }
@@ -1640,7 +1640,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
           for (BoundExpressionId& cell : row) {
             auto r = rewrite_expr(rewrite_expr, cell);
             if (!r.has_value()) {
-              return std::unexpected(std::move(r.error()));
+              return std::unexpected(r.error());
             }
             cell = *r;
           }
@@ -1650,20 +1650,20 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
     for (BoundOrderingTerm& ord : sub.order_by) {
       auto r = rewrite_expr(rewrite_expr, ord.expression);
       if (!r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
       ord.expression = *r;
     }
     if (sub.limit.has_value()) {
       auto r = rewrite_expr(rewrite_expr, sub.limit->limit);
       if (!r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
       sub.limit->limit = *r;
       if (sub.limit->offset.has_value()) {
         auto ro = rewrite_expr(rewrite_expr, *sub.limit->offset);
         if (!ro.has_value()) {
-          return std::unexpected(std::move(ro.error()));
+          return std::unexpected(ro.error());
         }
         sub.limit->offset = *ro;
       }
@@ -1671,7 +1671,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
     for (BoundResultColumn& col : sub.output_columns) {
       auto r = rewrite_expr(rewrite_expr, col.expression);
       if (!r.has_value()) {
-        return std::unexpected(std::move(r.error()));
+        return std::unexpected(r.error());
       }
       col.expression = *r;
     }
@@ -1688,7 +1688,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
           if (leaf->value.has_value()) {
             auto r = rewrite_expr(rewrite_expr, *leaf->value);
             if (!r.has_value()) {
-              return std::unexpected(std::move(r.error()));
+              return std::unexpected(r.error());
             }
             new_val = *r;
           }
@@ -1706,7 +1706,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
           if (col_id.has_value()) {
             auto r = rewrite_expr(rewrite_expr, agg_cap->expression);
             if (!r.has_value()) {
-              return std::unexpected(std::move(r.error()));
+              return std::unexpected(r.error());
             }
             const BoundSourceLeafIdentity new_id{.source = window_source_id, .column = col_id};
             if (FindSourceCapture(std::span{updated_captures}, new_id) == nullptr) {

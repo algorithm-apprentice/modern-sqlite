@@ -2,12 +2,84 @@
 
 namespace modern_sqlite {
 
-using binder_detail::BinderError;
+namespace binder_detail {
+
+BindFailure RecordBindFailure(BindErrorSlot& slot, BindError error) noexcept {
+  slot.error = std::move(error);
+  return BindFailure{};
+}
+
+BindFailure RecordBinderError(BindErrorSlot& slot, BindErrorCode code, SourceSpan span,
+                              std::string_view detail) {
+  slot.error = BindError{.code = code, .span = span, .detail = std::string{detail}};
+  return BindFailure{};
+}
+
+BindFailure RecordBinderErrorOwned(BindErrorSlot& slot, BindErrorCode code, SourceSpan span,
+                                   std::string detail) {
+  slot.error = BindError{.code = code, .span = span, .detail = std::move(detail)};
+  return BindFailure{};
+}
+
+BindFailure RecordValueBinderError(BindErrorSlot& slot, BindErrorCode code, SourceSpan span,
+                                   std::string_view detail) {
+  slot.error = BindError{
+      .code = code,
+      .span = span,
+      .detail = std::string{detail},
+      .value_requirement = true,
+  };
+  return BindFailure{};
+}
+
+BindFailure RecordValueBinderErrorOwned(BindErrorSlot& slot, BindErrorCode code, SourceSpan span,
+                                        std::string detail) {
+  slot.error = BindError{
+      .code = code,
+      .span = span,
+      .detail = std::move(detail),
+      .value_requirement = true,
+  };
+  return BindFailure{};
+}
+
+BindError TakeRecordedBindFailure(BindErrorSlot& slot) noexcept {
+  assert(slot.error.has_value());
+  if (slot.error.has_value()) {
+    BindError out = std::move(*slot.error);
+    slot.error.reset();
+    return out;
+  }
+  return BindError{.code = BindErrorCode::InternalInvariant};
+}
+
+BindErrorCode CurrentBindErrorCode(const BindErrorSlot& slot) noexcept {
+  assert(slot.error.has_value());
+  return slot.error.has_value() ? slot.error->code : BindErrorCode::InternalInvariant;
+}
+
+bool CurrentBindErrorRequiresValue(const BindErrorSlot& slot) noexcept {
+  assert(slot.error.has_value());
+  return slot.error.has_value() && slot.error->value_requirement;
+}
+
+void MarkCurrentBindErrorValueRequirement(BindErrorSlot& slot) noexcept {
+  assert(slot.error.has_value());
+  if (slot.error.has_value()) {
+    slot.error->value_requirement = true;
+  }
+}
+
+}  // namespace binder_detail
+
+using binder_detail::BindErrorSlot;
 using binder_detail::IsValueLiteralKind;
 using binder_detail::LiteralTokenMatchesKind;
+using binder_detail::MakeBindError;
+using binder_detail::MakeValueBindError;
 using binder_detail::MaterializeLiteralValue;
 using binder_detail::NonnegativeIntegerLiteralValue;
-using binder_detail::ValueBinderError;
+using binder_detail::TakeRecordedBindFailure;
 
 bool BoundLiteralTokenExpression::operator==(
     const BoundLiteralTokenExpression& other) const noexcept {
@@ -28,17 +100,24 @@ std::expected<SqlValue, BindError> MaterializeBoundLiteral(
     const BoundLiteralTokenExpression& literal, SourceSpan span, bool negative) {
   if (!IsValueLiteralKind(literal.kind) ||
       !LiteralTokenMatchesKind(literal.kind, literal.token.bytes())) {
-    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
-                                       "literal token does not match its bound kind"));
+    return std::unexpected(MakeBindError(BindErrorCode::InternalInvariant, span,
+                                         "literal token does not match its bound kind"));
   }
-  return MaterializeLiteralValue(literal.kind, literal.token.bytes(), span, negative);
+  BindErrorSlot error_slot{};
+  auto materialized =
+      MaterializeLiteralValue(error_slot, literal.kind, literal.token.bytes(), span, negative);
+  if (!materialized.has_value()) {
+    return std::unexpected(TakeRecordedBindFailure(error_slot));
+  }
+  return std::move(*materialized);
 }
 
 std::expected<void, BindError> ValidateDistinctAggregateArgumentCount(std::size_t argument_count,
                                                                       SourceSpan span) {
   if (argument_count != 1U) {
-    return std::unexpected(ValueBinderError(BindErrorCode::WrongFunctionArity, span,
-                                            "DISTINCT aggregates must have exactly one argument"));
+    return std::unexpected(
+        MakeValueBindError(BindErrorCode::WrongFunctionArity, span,
+                           "DISTINCT aggregates must have exactly one argument"));
   }
   return {};
 }
@@ -508,28 +587,42 @@ std::expected<bool, BindError> NativeBoundExpressionsEquivalent(const BoundSelec
                                                                 BoundExpressionId left_id,
                                                                 BoundExpressionId right_id) {
   if (owner.impl_ == nullptr) {
-    return std::unexpected(BinderError(BindErrorCode::InvalidInput, {},
-                                       "native comparison requires a valid owner and expressions"));
+    return std::unexpected(
+        MakeBindError(BindErrorCode::InvalidInput, {},
+                      "native comparison requires a valid owner and expressions"));
   }
   auto valid = owner.impl_->ValidateNativeComparisonOperands(left_id, right_id);
   if (!valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
-  return owner.impl_->NativeComparison().NativeExpressionsEquivalent(left_id, right_id);
+  BindErrorSlot error_slot{};
+  auto equivalent =
+      owner.impl_->NativeComparison(error_slot).NativeExpressionsEquivalent(left_id, right_id);
+  if (!equivalent.has_value()) {
+    return std::unexpected(TakeRecordedBindFailure(error_slot));
+  }
+  return *equivalent;
 }
 
 std::expected<bool, BindError> NativeBoundExpressionMatchesInteger(const BoundSelect& owner,
                                                                    BoundExpressionId id,
                                                                    std::int32_t value) {
   if (owner.impl_ == nullptr) {
-    return std::unexpected(BinderError(BindErrorCode::InvalidInput, {},
-                                       "native comparison requires a valid owner and expressions"));
+    return std::unexpected(
+        MakeBindError(BindErrorCode::InvalidInput, {},
+                      "native comparison requires a valid owner and expressions"));
   }
   auto valid = owner.impl_->ValidateNativeComparisonOperands(id, id);
   if (!valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
-  return owner.impl_->NativeComparison().NativeExpressionMatchesInteger(id, value);
+  BindErrorSlot error_slot{};
+  auto matched =
+      owner.impl_->NativeComparison(error_slot).NativeExpressionMatchesInteger(id, value);
+  if (!matched.has_value()) {
+    return std::unexpected(TakeRecordedBindFailure(error_slot));
+  }
+  return *matched;
 }
 
 std::uint64_t BoundSelect::registration_generation() const noexcept {

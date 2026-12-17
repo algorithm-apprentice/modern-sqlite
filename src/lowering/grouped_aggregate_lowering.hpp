@@ -62,6 +62,7 @@ class GroupedAggregateServices : public AggregateModifierServices {
 
 struct GroupedAggregateInput {
   ProgramBuilder& builder;
+  LoweringErrorSlot& error_slot;
   const BoundAggregateProgram& program;
   GroupedAggregateMode mode = OrderedGroupMode{};
   std::span<const SymbolId> collation_symbols{};

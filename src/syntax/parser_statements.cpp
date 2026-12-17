@@ -33,7 +33,7 @@ ExpressionResult Parser::ParseSubquery(SubqueryKind kind, std::size_t recursion_
 std::size_t Parser::RemainingParserDepth() const noexcept {
   return kMaximumParserRecursionDepth - query_recursion_depth_;
 }
-std::expected<ConflictAction, ParseError> Parser::ParseOrConflict() {
+std::expected<ConflictAction, ParseFailure> Parser::ParseOrConflict() {
   if (!ConsumeIf(TokenKind::Or)) {
     return ConflictAction::Default;
   }
@@ -61,7 +61,7 @@ std::expected<ConflictAction, ParseError> Parser::ParseOrConflict() {
   static_cast<void>(Consume());
   return result;
 }
-std::expected<std::vector<UpsertClause>, ParseError> Parser::ParseUpsertClauses() {
+std::expected<std::vector<UpsertClause>, ParseFailure> Parser::ParseUpsertClauses() {
   std::vector<UpsertClause> upserts;
   while (Peek().kind == TokenKind::On && Peek(1).kind == TokenKind::Conflict) {
     const Token on_kw = Consume();
@@ -133,7 +133,7 @@ std::expected<std::vector<UpsertClause>, ParseError> Parser::ParseUpsertClauses(
   return upserts;
 }
 
-std::expected<std::vector<ResultColumn>, ParseError> Parser::ParseReturningClause() {
+std::expected<std::vector<ResultColumn>, ParseFailure> Parser::ParseReturningClause() {
   std::vector<ResultColumn> returning;
   if (!ConsumeIf(TokenKind::Returning)) {
     return returning;
@@ -311,7 +311,7 @@ StatementResult Parser::ParseInsert(std::optional<WithClause> with_clause) {
       .returning = std::move(*returning),
   }};
 }
-std::expected<std::vector<UpdateAssignment>, ParseError> Parser::ParseUpdateAssignmentList() {
+std::expected<std::vector<UpdateAssignment>, ParseFailure> Parser::ParseUpdateAssignmentList() {
   std::vector<UpdateAssignment> assignments;
   std::size_t total_columns = 0U;
   while (true) {
@@ -658,7 +658,7 @@ StatementResult Parser::ParseRelease() {
       .savepoint_keyword = savepoint_keyword,
   }};
 }
-std::expected<bool, ParseError> Parser::ParseIfNotExists() {
+std::expected<bool, ParseFailure> Parser::ParseIfNotExists() {
   if (!ConsumeIf(TokenKind::If)) {
     return false;
   }
@@ -672,7 +672,7 @@ std::expected<bool, ParseError> Parser::ParseIfNotExists() {
   }
   return true;
 }
-std::expected<ConflictAction, ParseError> Parser::ParseConflictClause() {
+std::expected<ConflictAction, ParseFailure> Parser::ParseConflictClause() {
   if (!ConsumeIf(TokenKind::On)) {
     return ConflictAction::Default;
   }
@@ -716,7 +716,7 @@ SortOrder Parser::ParseSortOrder() noexcept {
 bool Parser::IsTypeNumber(TokenKind kind) const noexcept {
   return kind == TokenKind::Integer || kind == TokenKind::Float;
 }
-std::expected<ByteOffset, ParseError> Parser::ParseSignedTypeNumber() {
+std::expected<ByteOffset, ParseFailure> Parser::ParseSignedTypeNumber() {
   static_cast<void>(ConsumeIf(TokenKind::Plus) || ConsumeIf(TokenKind::Minus));
   const Token number = Peek();
   if (!IsTypeNumber(number.kind)) {
@@ -724,7 +724,8 @@ std::expected<ByteOffset, ParseError> Parser::ParseSignedTypeNumber() {
   }
   return Consume().span.end();
 }
-std::expected<std::optional<SourceSpan>, ParseError> Parser::ParseTypeName(bool stop_at_generated) {
+std::expected<std::optional<SourceSpan>, ParseFailure> Parser::ParseTypeName(
+    bool stop_at_generated) {
   const auto at_generated_constraint = [&]() noexcept {
     return stop_at_generated && Peek().kind == TokenKind::Generated &&
            Peek(1).kind == TokenKind::Always && Peek(2).kind == TokenKind::As;
@@ -838,7 +839,7 @@ bool Parser::IsColumnConstraintStart(TokenKind kind) const noexcept {
       return false;
   }
 }
-std::expected<ForeignKeyAction, ParseError> Parser::ParseForeignKeyAction() {
+std::expected<ForeignKeyAction, ParseFailure> Parser::ParseForeignKeyAction() {
   const Token first = Peek();
   if (first.kind == TokenKind::Set) {
     static_cast<void>(Consume());
@@ -869,7 +870,7 @@ std::expected<ForeignKeyAction, ParseError> Parser::ParseForeignKeyAction() {
   return std::unexpected(Unexpected(first, ParseExpectation::Constraint));
 }
 
-std::expected<ForeignKeyDeferrable, ParseError> Parser::ParseDeferrableSubclause() {
+std::expected<ForeignKeyDeferrable, ParseFailure> Parser::ParseDeferrableSubclause() {
   const bool negated = ConsumeIf(TokenKind::Not);
   TokenResult deferrable = Expect(TokenKind::Deferrable, ParseExpectation::Constraint);
   if (!deferrable.has_value()) {
@@ -892,7 +893,7 @@ std::expected<ForeignKeyDeferrable, ParseError> Parser::ParseDeferrableSubclause
                             : ForeignKeyDeferrable::DeferrableInitiallyImmediate;
 }
 
-std::expected<ForeignKeyClause, ParseError> Parser::ParseForeignKeyClause() {
+std::expected<ForeignKeyClause, ParseFailure> Parser::ParseForeignKeyClause() {
   TokenResult ref_keyword = Expect(TokenKind::References, ParseExpectation::Constraint);
   if (!ref_keyword.has_value()) {
     return std::unexpected(ref_keyword.error());
@@ -973,7 +974,7 @@ std::expected<ForeignKeyClause, ParseError> Parser::ParseForeignKeyClause() {
   };
 }
 
-std::expected<ColumnConstraint, ParseError> Parser::ParseColumnConstraint() {
+std::expected<ColumnConstraint, ParseFailure> Parser::ParseColumnConstraint() {
   const Token first = Peek();
   std::optional<SourceSpan> name;
   if (ConsumeIf(TokenKind::Constraint)) {
@@ -1137,7 +1138,7 @@ std::expected<ColumnConstraint, ParseError> Parser::ParseColumnConstraint() {
       .payload = std::move(payload),
   };
 }
-std::expected<ColumnDefinition, ParseError> Parser::ParseColumnDefinition() {
+std::expected<ColumnDefinition, ParseFailure> Parser::ParseColumnDefinition() {
   TokenResult name = ParseNameToken(NameClass::Nm);
   if (!name.has_value()) {
     return std::unexpected(name.error());
@@ -1161,7 +1162,7 @@ std::expected<ColumnDefinition, ParseError> Parser::ParseColumnDefinition() {
       .constraints = std::move(constraints),
   };
 }
-std::expected<IndexedTerm, ParseError> Parser::ParseIndexedTerm() {
+std::expected<IndexedTerm, ParseFailure> Parser::ParseIndexedTerm() {
   const Token first = Peek();
   ExpressionResult expression = ParseExpression(0, ExpressionOptions{}, 1U);
   if (!expression.has_value()) {
@@ -1186,7 +1187,7 @@ std::expected<IndexedTerm, ParseError> Parser::ParseIndexedTerm() {
       .order = order,
   };
 }
-std::expected<std::vector<IndexedTerm>, ParseError> Parser::ParseIndexedTerms() {
+std::expected<std::vector<IndexedTerm>, ParseFailure> Parser::ParseIndexedTerms() {
   std::vector<IndexedTerm> terms;
   if (options_.maximum_columns == 0) {
     return std::unexpected(ResourceLimit(Peek()));
@@ -1212,7 +1213,7 @@ bool Parser::IsTableConstraintStart(TokenKind kind) const noexcept {
   return kind == TokenKind::Constraint || kind == TokenKind::Primary || kind == TokenKind::Unique ||
          kind == TokenKind::Check || kind == TokenKind::Foreign;
 }
-std::expected<TableConstraint, ParseError> Parser::ParseTableConstraint() {
+std::expected<TableConstraint, ParseFailure> Parser::ParseTableConstraint() {
   const Token first = Peek();
   std::optional<SourceSpan> name;
   if (ConsumeIf(TokenKind::Constraint)) {
@@ -1348,7 +1349,7 @@ bool Parser::IsStrictToken(Token token) const noexcept {
   return IsNameToken(token.kind, NameClass::Nm) &&
          EqualsAsciiCaseInsensitive(Text(token), "strict");
 }
-std::expected<ParsedTableOptions, ParseError> Parser::ParseTableOptions() {
+std::expected<ParsedTableOptions, ParseFailure> Parser::ParseTableOptions() {
   ParsedTableOptions options;
   bool require_option = ConsumeIf(TokenKind::Comma);
   while (true) {

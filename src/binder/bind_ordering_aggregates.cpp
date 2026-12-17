@@ -21,7 +21,7 @@ BindExpected<bool> StatementBinder::MatchesBinaryGroupTerm(BoundExpressionId id)
     }
     auto equivalent = NativeExpressionsEquivalent(id, term.expression, true);
     if (!equivalent.has_value()) {
-      return std::unexpected(std::move(equivalent.error()));
+      return std::unexpected(equivalent.error());
     }
     if (*equivalent) {
       return true;
@@ -31,20 +31,20 @@ BindExpected<bool> StatementBinder::MatchesBinaryGroupTerm(BoundExpressionId id)
 }
 
 BindExpected<bool> StatementBinder::IsConstantOrBinaryGroupTerm(BoundExpressionId id) const {
-  std::optional<BindError> failure;
+  bool failed = false;
   const bool constant = binder_detail::InspectConstantExpression(
       impl_->expressions, impl_->functions, id, ConstantExpressionMode::BinaryGroup,
-      [this, &failure](BoundExpressionId current) {
+      [this, &failed](BoundExpressionId current) {
         using Control = binder_detail::ExpressionWalkControl;
         auto matched = MatchesBinaryGroupTerm(current);
         if (!matched.has_value()) {
-          failure = std::move(matched.error());
+          failed = true;
           return Control::Abort;
         }
         return *matched ? Control::Prune : Control::Continue;
       });
-  if (failure.has_value()) {
-    return std::unexpected(std::move(*failure));
+  if (failed) {
+    return std::unexpected(BindFailure{});
   }
   return constant;
 }
@@ -73,7 +73,7 @@ BindExpected<StatementBinder::HavingTransfer> StatementBinder::TransferHavingLea
   }
   auto movable = IsConstantOrBinaryGroupTerm(id);
   if (!movable.has_value()) {
-    return std::unexpected(std::move(movable.error()));
+    return std::unexpected(movable.error());
   }
   if (!*movable) {
     return HavingTransfer{.expression = id};
@@ -81,7 +81,7 @@ BindExpected<StatementBinder::HavingTransfer> StatementBinder::TransferHavingLea
   if (impl_->where.has_value()) {
     auto combined = AppendLogicalAnd(*impl_->where, id);
     if (!combined.has_value()) {
-      return std::unexpected(std::move(combined.error()));
+      return std::unexpected(combined.error());
     }
     impl_->where = *combined;
   } else {
@@ -89,7 +89,7 @@ BindExpected<StatementBinder::HavingTransfer> StatementBinder::TransferHavingLea
   }
   auto one = AppendParserConstant(ParserConstant::TrueInteger, span, std::nullopt);
   if (!one.has_value()) {
-    return std::unexpected(std::move(one.error()));
+    return std::unexpected(one.error());
   }
   return HavingTransfer{.expression = *one, .replaced_with_one = true};
 }
@@ -119,7 +119,7 @@ BindExpected<StatementBinder::HavingTransfer> StatementBinder::TransferHavingExp
       }
       auto leaf = TransferHavingLeaf(id);
       if (!leaf.has_value()) {
-        return std::unexpected(std::move(leaf.error()));
+        return std::unexpected(leaf.error());
       }
       transferred = *leaf;
     }
@@ -140,7 +140,7 @@ BindExpected<StatementBinder::HavingTransfer> StatementBinder::TransferHavingExp
         auto retained =
             AppendExpression(span, copied, properties, ExpressionFlagSource::ExplicitProperties);
         if (!retained.has_value()) {
-          return std::unexpected(std::move(retained.error()));
+          return std::unexpected(retained.error());
         }
         impl_->expression_origins[retained->value()] = impl_->expression_origins[original.value()];
         transferred = HavingTransfer{.expression = *retained};
@@ -166,7 +166,7 @@ BindExpected<StatementBinder::HavingTransfer> StatementBinder::TransferHavingExp
       auto retained =
           AppendExpression(span, copied, properties, ExpressionFlagSource::ExplicitProperties);
       if (!retained.has_value()) {
-        return std::unexpected(std::move(retained.error()));
+        return std::unexpected(retained.error());
       }
       impl_->expression_origins[retained->value()] = impl_->expression_origins[original.value()];
       transferred = HavingTransfer{.expression = *retained};
@@ -181,7 +181,7 @@ BindExpected<void> StatementBinder::TransferHavingToWhere() {
   }
   auto transferred = TransferHavingExpression(*active_having_);
   if (!transferred.has_value()) {
-    return std::unexpected(std::move(transferred.error()));
+    return std::unexpected(transferred.error());
   }
   active_having_ = transferred->expression;
   return {};
@@ -200,7 +200,7 @@ BindExpected<void> StatementBinder::PublishAggregateLeaves(
             ? BindColumn(*leaf.identity.column, {}, ExpressionFlagSource::ExplicitProperties)
             : BindRowId(leaf.identity.source, {}, ExpressionFlagSource::ExplicitProperties);
     if (!value.has_value()) {
-      return std::unexpected(std::move(value.error()));
+      return std::unexpected(value.error());
     }
     output.push_back(*value);
   }
@@ -412,7 +412,7 @@ BindExpected<void> StatementBinder::FinalizeAggregatePhase(BoundAggregateProgram
       }
       auto equivalent = AggregateInvocationsEquivalent(existing, pending.invocation);
       if (!equivalent.has_value()) {
-        return std::unexpected(std::move(equivalent.error()));
+        return std::unexpected(equivalent.error());
       }
       if (*equivalent) {
         selected_index = index;
@@ -483,16 +483,16 @@ BindExpected<std::optional<BoundAggregateProgram>> StatementBinder::FinalizeAggr
   impl_->aggregate_invocations.reserve(impl_->aggregate_invocations.size() + pending_count);
   if (auto finalized = FinalizeAggregatePhase(program, AggregateOccurrencePhase::Result);
       !finalized.has_value()) {
-    return std::unexpected(std::move(finalized.error()));
+    return std::unexpected(finalized.error());
   }
   program.having_invocation_begin = program.invocations.size();
   if (auto finalized = FinalizeAggregatePhase(program, AggregateOccurrencePhase::OrderBy);
       !finalized.has_value()) {
-    return std::unexpected(std::move(finalized.error()));
+    return std::unexpected(finalized.error());
   }
   if (auto finalized = FinalizeAggregatePhase(program, AggregateOccurrencePhase::Having);
       !finalized.has_value()) {
-    return std::unexpected(std::move(finalized.error()));
+    return std::unexpected(finalized.error());
   }
   program.group_by = std::move(active_group_by_);
   program.having = active_having_;
@@ -506,7 +506,7 @@ BindExpected<std::optional<std::string>> StatementBinder::OrderByName(Expression
       identifier != nullptr) {
     BindExpected<DecodedNameParts> parts = NameParts(identifier->name);
     if (!parts.has_value()) {
-      return std::unexpected(std::move(parts.error()));
+      return std::unexpected(parts.error());
     }
     if (parts->size() == 1U) {
       return std::optional<std::string>{std::string{parts->front()}};
@@ -516,7 +516,7 @@ BindExpected<std::optional<std::string>> StatementBinder::OrderByName(Expression
              SpanText(literal->token).starts_with('"')) {
     BindExpected<std::string> name = Dequote(literal->token);
     if (!name.has_value()) {
-      return std::unexpected(std::move(name.error()));
+      return std::unexpected(name.error());
     }
     return std::optional<std::string>{std::move(*name)};
   }
@@ -591,7 +591,7 @@ BindExpected<void> StatementBinder::BindDirectOrderingCopy(std::size_t result_co
   const NameScopeView names = CurrentNameScope(copy_scope);
   auto copied = BindResultDefinitionCopy(definition, names, copy_scope, span);
   if (!copied.has_value()) {
-    return std::unexpected(std::move(copied.error()));
+    return std::unexpected(copied.error());
   }
   return {};
 }
@@ -659,9 +659,8 @@ BindExpected<void> StatementBinder::BindCompoundAggregateOrderingCopies() {
         const std::size_t pending_begin = pending_aggregates_.size();
         auto copied = BindResultDefinitionCopy(definition, names, copy_scope, span);
         if (!copied.has_value()) {
-          BindError error = std::move(copied.error());
           RestoreBindingArena(checkpoint);
-          return std::unexpected(std::move(error));
+          return std::unexpected(copied.error());
         }
         std::vector<ExpressionId> local_calls;
         std::optional<SourceSpan> replay_error;
@@ -711,7 +710,7 @@ BindExpected<void> StatementBinder::BindCompoundAggregateOrderingCopies() {
           auto replayed =
               BindExpressionTemplateCopy(local_call, names, copy_scope, call_span, true);
           if (!replayed.has_value()) {
-            return std::unexpected(std::move(replayed.error()));
+            return std::unexpected(replayed.error());
           }
           copied_definition = true;
         }
@@ -788,9 +787,10 @@ BindExpected<std::optional<std::size_t>> StatementBinder::MatchCompoundOrderByEx
   auto matched = [&]() -> BindExpected<std::optional<std::size_t>> {
     auto bound = BindExpression<BindingPurpose::ComparisonNames>(comparable, names.scope);
     if (!bound.has_value()) {
-      if (bound.error().code == BindErrorCode::InternalInvariant) {
-        return std::unexpected(std::move(bound.error()));
+      if (CurrentErrorCode() == BindErrorCode::InternalInvariant) {
+        return std::unexpected(bound.error());
       }
+      static_cast<void>(TakeFailure());
       return std::optional<std::size_t>{};
     }
     const auto* expression = std::get_if<BoundExpressionId>(&*bound);
@@ -801,7 +801,7 @@ BindExpected<std::optional<std::size_t>> StatementBinder::MatchCompoundOrderByEx
     for (const BoundExpressionId result : results) {
       auto equivalent = NativeExpressionsEquivalent(*expression, result, true);
       if (!equivalent.has_value()) {
-        return std::unexpected(std::move(equivalent.error()));
+        return std::unexpected(equivalent.error());
       }
       if (*equivalent) {
         return std::optional<std::size_t>{column};
@@ -846,7 +846,7 @@ BindExpected<void> StatementBinder::MatchCompoundOrderByCore(const SelectStateme
       if (!match.classified) {
         auto ordinal = OrderByOrdinal(term.expression);
         if (!ordinal.has_value()) {
-          return std::unexpected(std::move(ordinal.error()));
+          return std::unexpected(ordinal.error());
         }
         if (ordinal->has_value()) {
           if (**ordinal < 1 || std::cmp_greater(**ordinal, results.size())) {
@@ -862,7 +862,7 @@ BindExpected<void> StatementBinder::MatchCompoundOrderByCore(const SelectStateme
         }
         auto requested = OrderByName(term.expression);
         if (!requested.has_value()) {
-          return std::unexpected(std::move(requested.error()));
+          return std::unexpected(requested.error());
         }
         match.requested_name = std::move(*requested);
         match.classified = true;
@@ -924,7 +924,7 @@ BindExpected<void> StatementBinder::MatchCompoundOrderByCore(const SelectStateme
               const SourceSpan span = tree_.expression(comparable).span;
               auto source = AllocateSourceId(span);
               if (!source.has_value()) {
-                return std::unexpected(std::move(source.error()));
+                return std::unexpected(source.error());
               }
               const std::size_t column_begin = impl_->source_columns.size();
               constexpr std::size_t maximum = std::numeric_limits<std::uint32_t>::max();
@@ -956,7 +956,7 @@ BindExpected<void> StatementBinder::MatchCompoundOrderByCore(const SelectStateme
                     BoundSourceColumnId{static_cast<std::uint32_t>(column_begin + column)}, span,
                     ExpressionFlagSource::ExplicitProperties);
                 if (!expression.has_value()) {
-                  return std::unexpected(std::move(expression.error()));
+                  return std::unexpected(expression.error());
                 }
                 assert(expression->value() == expression_begin + column);
               }
@@ -1033,7 +1033,7 @@ BindExpected<void> StatementBinder::BindCompoundOrderBy(const SelectStatement& s
     BindExpected<BoundExpressionId> expression =
         BindOrderByResultReference(term.expression, target);
     if (!expression.has_value()) {
-      return std::unexpected(std::move(expression.error()));
+      return std::unexpected(expression.error());
     }
     const ExpressionProperties properties = Properties(*expression);
     const BoundCollationId collation =
@@ -1083,7 +1083,7 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
     bool ordinal_window_reference = false;
     BindExpected<std::optional<std::int64_t>> ordinal = ClassifyOrderByInteger(syntax, true);
     if (!ordinal.has_value()) {
-      return std::unexpected(std::move(ordinal.error()));
+      return std::unexpected(ordinal.error());
     }
 
     BindExpected<BoundExpressionId> expression = [&]() -> BindExpected<BoundExpressionId> {
@@ -1115,13 +1115,13 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
         if (definition.has_subqueries) {
           auto copied = BindResultDefinitionCopy(definition, names, copy_scope, span);
           if (!copied.has_value()) {
-            return std::unexpected(std::move(copied.error()));
+            return std::unexpected(copied.error());
           }
           return BindOrderByResultReference(syntax, *copied);
         }
         if (auto validated = ValidateResultDefinition(*result_column, names, span);
             !validated.has_value()) {
-          return std::unexpected(std::move(validated.error()));
+          return std::unexpected(validated.error());
         }
         return BindOrderByResultReference(syntax, *result_column);
       }
@@ -1132,7 +1132,7 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
                                     });
     }();
     if (!expression.has_value()) {
-      return std::unexpected(std::move(expression.error()));
+      return std::unexpected(expression.error());
     }
     if (Properties(*expression).contains_window || ordinal_window_reference) {
       return std::unexpected(
@@ -1169,7 +1169,7 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
         }
         auto equivalent = NativeExpressionsEquivalent(*expression, res_expr_id);
         if (!equivalent.has_value()) {
-          return std::unexpected(std::move(equivalent.error()));
+          return std::unexpected(equivalent.error());
         }
         if (*equivalent) {
           result_column = index - 1U;
@@ -1183,7 +1183,7 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
         properties.collation.has_value() ? BindExpected<BoundCollationId>{*properties.collation}
                                          : InternCollation("BINARY", span);
     if (!collation.has_value()) {
-      return std::unexpected(std::move(collation.error()));
+      return std::unexpected(collation.error());
     }
     BindExpected<void> required = RequireCollation(*collation, span);
     if (!required.has_value()) {
@@ -1219,7 +1219,7 @@ ExpressionId StatementBinder::OrderByCore(ExpressionId id) const noexcept {
 BindExpected<std::optional<std::size_t>> StatementBinder::OrderByAlias(ExpressionId id) {
   auto requested = OrderByName(id);
   if (!requested.has_value()) {
-    return std::unexpected(std::move(requested.error()));
+    return std::unexpected(requested.error());
   }
   if (!requested->has_value()) {
     return std::optional<std::size_t>{};
@@ -1268,7 +1268,7 @@ BindExpected<std::optional<std::int64_t>> StatementBinder::ClassifyOrderByIntege
       return std::optional<std::int64_t>{};
     }
     if (auto validated = ValidateLiteralToken(*literal); !validated.has_value()) {
-      return std::unexpected(std::move(validated.error()));
+      return std::unexpected(validated.error());
     }
     const auto value = NonnegativeIntegerLiteralValue(SpanText(literal->token));
     if (!value.has_value()) {
@@ -1303,14 +1303,14 @@ BindExpected<BoundExpressionId> StatementBinder::BindOrderByResultReference(
       AppendExpression(tree_.expression(id).span, BoundAliasReferenceExpression{.target = target},
                        Properties(target), ExpressionFlagSource::ExplicitProperties);
   if (!operand.has_value()) {
-    return std::unexpected(std::move(operand.error()));
+    return std::unexpected(operand.error());
   }
   while (!pending.empty()) {
     const Expression& expression = tree_.expression(pending.Pop());
     const auto& collate = std::get<CollateExpression>(expression.payload);
     BindExpected<BoundCollationId> collation = InternSyntaxCollation(collate.collation);
     if (!collation.has_value()) {
-      return std::unexpected(std::move(collation.error()));
+      return std::unexpected(collation.error());
     }
     ExpressionProperties properties = Properties(*operand);
     properties.has_subquery_flag = false;
@@ -1321,21 +1321,22 @@ BindExpected<BoundExpressionId> StatementBinder::BindOrderByResultReference(
                                BoundCollateExpression{.operand = *operand, .collation = *collation},
                                properties, ExpressionFlagSource::ExplicitProperties);
     if (!operand.has_value()) {
-      return std::unexpected(std::move(operand.error()));
+      return std::unexpected(operand.error());
     }
   }
   return operand;
 }
 
 NativeExpressionComparison StatementBinder::NativeComparison() const noexcept {
-  return NativeExpressionComparison{NativeExpressionComparisonView{
-      .syntax = tree_,
-      .expressions = impl_->expressions,
-      .origins = impl_->expression_origins,
-      .source_columns = impl_->source_columns,
-      .aggregate_invocations = impl_->aggregate_invocations,
-      .pending_aggregates = pending_aggregates_,
-  }};
+  return NativeExpressionComparison{error_slot(),
+                                    NativeExpressionComparisonView{
+                                        .syntax = tree_,
+                                        .expressions = impl_->expressions,
+                                        .origins = impl_->expression_origins,
+                                        .source_columns = impl_->source_columns,
+                                        .aggregate_invocations = impl_->aggregate_invocations,
+                                        .pending_aggregates = pending_aggregates_,
+                                    }};
 }
 
 BindExpected<bool> StatementBinder::NativeExpressionsEquivalent(BoundExpressionId left_id,
@@ -1351,13 +1352,13 @@ BindExpected<void> StatementBinder::BindOrderBy(const SelectStatement& select) {
     const OrderingTerm& term = select.order_by[term_index];
     BindExpected<std::optional<std::size_t>> alias = OrderByAlias(term.expression);
     if (!alias.has_value()) {
-      return std::unexpected(std::move(alias.error()));
+      return std::unexpected(alias.error());
     }
     std::optional<std::size_t> result_column = *alias;
     if (!result_column.has_value()) {
       BindExpected<std::optional<std::int64_t>> ordinal = OrderByOrdinal(term.expression);
       if (!ordinal.has_value()) {
-        return std::unexpected(std::move(ordinal.error()));
+        return std::unexpected(ordinal.error());
       }
       if (ordinal->has_value()) {
         if (**ordinal < 1 || std::cmp_greater(**ordinal, impl_->result_columns.size())) {
@@ -1397,14 +1398,14 @@ BindExpected<void> StatementBinder::BindOrderBy(const SelectStatement& select) {
                       .requires_value = ActiveQuery().destination != BoundQueryDestination::Exists,
                   });
     if (!expression.has_value()) {
-      return std::unexpected(std::move(expression.error()));
+      return std::unexpected(expression.error());
     }
     if (!result_column.has_value()) {
       for (std::size_t index = impl_->result_columns.size(); index > 0U; --index) {
         const BoundExpressionId result_expression = impl_->result_columns[index - 1U].expression;
         auto equivalent = NativeExpressionsEquivalent(*expression, result_expression);
         if (!equivalent.has_value()) {
-          return std::unexpected(std::move(equivalent.error()));
+          return std::unexpected(equivalent.error());
         }
         if (*equivalent) {
           result_column = index - 1U;
@@ -1419,12 +1420,12 @@ BindExpected<void> StatementBinder::BindOrderBy(const SelectStatement& select) {
         properties.collation.has_value() ? BindExpected<BoundCollationId>{*properties.collation}
                                          : InternCollation("BINARY", term.span);
     if (!collation.has_value()) {
-      return std::unexpected(std::move(collation.error()));
+      return std::unexpected(collation.error());
     }
     if (ActiveQuery().destination != BoundQueryDestination::Exists) {
       BindExpected<void> required = RequireCollation(*collation, term.span);
       if (!required.has_value()) {
-        return std::unexpected(std::move(required.error()));
+        return std::unexpected(required.error());
       }
     }
     const SortOrder order =
@@ -1471,7 +1472,7 @@ StatementBinder::BindingStepResult StatementBinder::ResumeAggregateBinding(
       auto term = FinishAggregateOrderingTerm(call.order_by[frame.next_argument],
                                               work.modifier_scope, *child);
       if (!term.has_value()) {
-        return std::unexpected(std::move(term.error()));
+        return std::unexpected(term.error());
       }
       work.order_by.push_back(*term);
     }
@@ -1494,7 +1495,7 @@ StatementBinder::BindingStepResult StatementBinder::BeginAggregateBinding(
       frame.scope.aggregates == AggregatePermission::Prohibited) {
     if (auto recorded = RecordOrdinaryNameDiagnostic(RejectAggregateMisuse(*frame.aggregate, span));
         !recorded.has_value()) {
-      return std::unexpected(std::move(recorded.error()));
+      return std::unexpected(recorded.error());
     }
   }
   auto& work = frame.aggregate_work.emplace(AggregateBindingWork{});
@@ -1587,12 +1588,12 @@ BindExpected<BoundOrderingTerm> StatementBinder::FinishAggregateOrderingTerm(
       properties.collation.has_value() ? BindExpected<BoundCollationId>{*properties.collation}
                                        : InternCollation("BINARY", term.span);
   if (!collation.has_value()) {
-    return std::unexpected(std::move(collation.error()));
+    return std::unexpected(collation.error());
   }
   if (scope.requires_value) {
     BindExpected<void> required = RequireCollation(*collation, term.span);
     if (!required.has_value()) {
-      return std::unexpected(std::move(required.error()));
+      return std::unexpected(required.error());
     }
   }
   const SortOrder order =
@@ -1620,7 +1621,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
   if (call.distinct && scope.purpose == BindingPurpose::Executable && !binding_only_) {
     if (auto shape = ValidateDistinctAggregateArgumentCount(arguments.size(), span);
         !shape.has_value()) {
-      return std::unexpected(std::move(shape.error()));
+      return std::unexpected(RecordFailure(std::move(shape.error())));
     }
   }
   compiler_detail::SmallBuffer<BoundSourceId, 8U> source_dependencies;
@@ -1867,14 +1868,14 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
   if (arguments.size() == 1U && order_by.size() == 1U) {
     auto equivalent = NativeExpressionsEquivalent(arguments.front(), order_by.front().expression);
     if (!equivalent.has_value()) {
-      return std::unexpected(std::move(equivalent.error()));
+      return std::unexpected(equivalent.error());
     }
     argument_reuses_single_order_key = *equivalent;
   }
 
   BindExpected<BoundAggregateFunctionId> bound_function = InternAggregateFunction(function, span);
   if (!bound_function.has_value()) {
-    return std::unexpected(std::move(bound_function.error()));
+    return std::unexpected(bound_function.error());
   }
   const bool requires_argument_collation =
       (function.uses_collation() || call.distinct) && !arguments.empty();
@@ -1882,12 +1883,12 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
                                                  ? SelectFunctionCollation(arguments, span)
                                                  : InternCollation("BINARY", span);
   if (!collation.has_value()) {
-    return std::unexpected(std::move(collation.error()));
+    return std::unexpected(collation.error());
   }
   if (requires_argument_collation) {
     BindExpected<void> required = RequireCollation(*collation, span);
     if (!required.has_value()) {
-      return std::unexpected(std::move(required.error()));
+      return std::unexpected(required.error());
     }
   }
   if (scope.aggregates == AggregatePermission::DiscardedLocalOrder &&
@@ -1915,7 +1916,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
                        },
                        properties, ExpressionFlagSource::Syntax);
   if (!expression.has_value()) {
-    return std::unexpected(std::move(expression.error()));
+    return std::unexpected(expression.error());
   }
   if (pending_aggregates_.capacity() == 0U) {
     pending_aggregates_.reserve(4U);
@@ -1951,7 +1952,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
                                                          .expression = *expression,
                                                      });
           !merged.has_value()) {
-        return std::unexpected(std::move(merged.error()));
+        return std::unexpected(merged.error());
       }
     }
   }

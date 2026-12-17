@@ -482,9 +482,39 @@ struct ReadAccessCandidate {
 
 [[nodiscard]] bool IsNullLiteral(const BoundQueryView& bound_select, BoundExpressionId id) noexcept;
 
+struct OptimizeFailure {};
+static_assert(sizeof(OptimizeFailure) == 1U);
+static_assert(std::is_trivially_copyable_v<OptimizeFailure>);
+static_assert(std::is_trivially_destructible_v<OptimizeFailure>);
+
+struct OptimizerErrorSlot {
+  std::optional<OptimizerError> error{};
+};
+
+template <typename T>
+using OptimizerExpected = std::expected<T, OptimizeFailure>;
+
 [[nodiscard]] OptimizerError OptimizerFailure(OptimizerErrorCode code, std::string_view detail);
 
 [[nodiscard]] OptimizerError InvariantFailure(std::string_view detail);
+
+[[nodiscard]] OptimizeFailure RecordOptimizerFailure(OptimizerErrorSlot& slot,
+                                                     OptimizerErrorCode code,
+                                                     std::string_view detail);
+
+[[nodiscard]] OptimizeFailure RecordOptimizerFailureOwned(OptimizerErrorSlot& slot,
+                                                          OptimizerErrorCode code,
+                                                          std::string detail);
+
+[[nodiscard]] OptimizeFailure RecordOptimizerError(OptimizerErrorSlot& slot,
+                                                   OptimizerError error) noexcept;
+
+[[nodiscard]] OptimizeFailure RecordInvariantFailure(OptimizerErrorSlot& slot,
+                                                     std::string_view detail);
+
+[[nodiscard]] OptimizerError TakeRecordedOptimizerFailure(OptimizerErrorSlot& slot) noexcept;
+
+[[nodiscard]] OptimizerErrorCode CurrentOptimizerErrorCode(const OptimizerErrorSlot& slot) noexcept;
 
 template <typename T>
 [[nodiscard]] T& AssumePresent(std::optional<T>& value) noexcept {
@@ -733,7 +763,7 @@ template <typename Bound>
 }
 
 template <typename Bound>
-[[nodiscard]] std::expected<SourceMask, OptimizerError> ExpressionSourceMask(
+[[nodiscard]] std::optional<SourceMask> ExpressionSourceMask(
     const Bound& bound_select, std::span<const BoundTableSource> sources, BoundExpressionId id) {
   const auto expressions = bound_select.expressions();
   if (id.value() < expressions.size()) {
@@ -754,7 +784,7 @@ template <typename Bound>
         }
         const auto position = SourcePosition(sources, source);
         if (!position.has_value()) {
-          return std::unexpected(InvariantFailure("expression has invalid source dependencies"));
+          return std::nullopt;
         }
         return SourceBit(*position);
       }
@@ -764,7 +794,7 @@ template <typename Bound>
       }
       const auto position = SourcePosition(sources, rowid->source);
       if (!position.has_value()) {
-        return std::unexpected(InvariantFailure("expression has invalid source dependencies"));
+        return std::nullopt;
       }
       return SourceBit(*position);
     }
@@ -783,7 +813,7 @@ template <typename Bound>
     }
   };
   if (!VisitExpressionSources(bound_select, id, visitor) || !valid) {
-    return std::unexpected(InvariantFailure("expression has invalid source dependencies"));
+    return std::nullopt;
   }
   return mask;
 }
@@ -794,8 +824,10 @@ template <typename Bound>
 [[nodiscard]] bool SourceIsLeftOfRightJoin(std::span<const SourceJoinKind> joins,
                                            std::size_t position) noexcept;
 
-[[nodiscard]] std::expected<void, OptimizerError> ReduceNativeJoins(
-    const BoundQueryView& bound, const BoundSelectCore& core, std::span<SourceJoinKind> joins);
+[[nodiscard]] OptimizerExpected<void> ReduceNativeJoins(OptimizerErrorSlot& error_slot,
+                                                        const BoundQueryView& bound,
+                                                        const BoundSelectCore& core,
+                                                        std::span<SourceJoinKind> joins);
 
 [[nodiscard]] bool ConstraintCompatibleWithSource(const BoundSelectCore& core, std::size_t position,
                                                   std::span<const SourceJoinKind> joins,
@@ -805,9 +837,11 @@ template <typename Bound>
                                                               const BoundSelectCore& core,
                                                               BoundExpressionId expression);
 
-[[nodiscard]] std::expected<void, OptimizerError> PrepareLoopTerms(
-    const BoundQueryView& bound, const BoundSelectCore& core, std::span<const SourceJoinKind> joins,
-    std::span<ReadPredicateTerm> terms);
+[[nodiscard]] OptimizerExpected<void> PrepareLoopTerms(OptimizerErrorSlot& error_slot,
+                                                       const BoundQueryView& bound,
+                                                       const BoundSelectCore& core,
+                                                       std::span<const SourceJoinKind> joins,
+                                                       std::span<ReadPredicateTerm> terms);
 
 [[nodiscard]] ReadPredicateTermList CollectLoopTerms(const BoundQueryView& bound,
                                                      const BoundSelectCore& core);
@@ -1393,10 +1427,10 @@ struct NonjoinedCoreAccessAnalysis {
   std::span<const PhysicalCoveringIndexExpression> published_covering_expressions{};
 };
 
-[[nodiscard]] std::expected<void, OptimizerError> AnalyzeNonjoinedCoreAccessInto(
-    NonjoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound_select,
-    std::size_t core_index, OptimizerOptions options = {}, LogEst outer_loops = 0,
-    std::optional<CoreOrderRequest> order = std::nullopt,
+[[nodiscard]] OptimizerExpected<void> AnalyzeNonjoinedCoreAccessInto(
+    OptimizerErrorSlot& error_slot, NonjoinedCoreAccessAnalysis& analysis,
+    const BoundQueryView& bound_select, std::size_t core_index, OptimizerOptions options = {},
+    LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt,
     ReadAccessCandidateList* recycled_loops = nullptr);
 
 [[nodiscard]] PhysicalCoreAccessPlan PublishCoreAccessPlan(
@@ -1411,9 +1445,9 @@ struct JoinedCoreAccessAnalysis {
   WhereLoopPlan plan{};
 };
 
-[[nodiscard]] std::expected<void, OptimizerError> AnalyzeJoinedCoreAccessInto(
-    JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, std::size_t core_index,
-    OptimizerOptions options, LogEst outer_loops = 0,
+[[nodiscard]] OptimizerExpected<void> AnalyzeJoinedCoreAccessInto(
+    OptimizerErrorSlot& error_slot, JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound,
+    std::size_t core_index, OptimizerOptions options, LogEst outer_loops = 0,
     std::optional<CoreOrderRequest> order = std::nullopt,
     ReadAccessCandidateList* recycled_loops = nullptr);
 
@@ -1529,20 +1563,21 @@ struct PhysicalPlanPool {
     const JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound,
     PhysicalPlanPool* pool = nullptr);
 
-[[nodiscard]] std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
-    const JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, BoundSourceId source_id);
+[[nodiscard]] OptimizerExpected<PhysicalNodePayload> BuildJoinedAccessLeaf(
+    OptimizerErrorSlot& error_slot, const JoinedCoreAccessAnalysis& analysis,
+    const BoundQueryView& bound, BoundSourceId source_id);
 
-[[nodiscard]] std::expected<PhysicalNodePayload, OptimizerError> TakeJoinedAccessLeaf(
-    JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, BoundSourceId source_id,
-    PhysicalPlanPool* pool = nullptr);
+[[nodiscard]] OptimizerExpected<PhysicalNodePayload> TakeJoinedAccessLeaf(
+    OptimizerErrorSlot& error_slot, JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound,
+    BoundSourceId source_id, PhysicalPlanPool* pool = nullptr);
 
 [[nodiscard]] std::vector<PhysicalJoinPredicatePlacement> PublishJoinedPredicates(
     const JoinedCoreAccessAnalysis& analysis, BoundSourceId owner,
     PhysicalPlanPool* pool = nullptr);
 
-[[nodiscard]] std::expected<PhysicalFilterNode, OptimizerError> PublishJoinedFilter(
-    const JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, PhysicalNodeId input,
-    PhysicalPlanPool* pool = nullptr);
+[[nodiscard]] OptimizerExpected<PhysicalFilterNode> PublishJoinedFilter(
+    OptimizerErrorSlot& error_slot, const JoinedCoreAccessAnalysis& analysis,
+    const BoundQueryView& bound, PhysicalNodeId input, PhysicalPlanPool* pool = nullptr);
 
 [[nodiscard]] bool MatchesJoinedAccess(const PhysicalNode& actual,
                                        const PhysicalNodePayload& expected);
@@ -1572,9 +1607,9 @@ struct AggregateCorePlan {
   bool search_limited = false;
 };
 
-[[nodiscard]] std::expected<void, OptimizerError> BuildAggregateCorePlanInto(
-    AggregateCorePlan& plan, const BoundQueryView& bound_select, std::size_t core_index,
-    OptimizerOptions options = {}, LogEst outer_loops = 0,
+[[nodiscard]] OptimizerExpected<void> BuildAggregateCorePlanInto(
+    OptimizerErrorSlot& error_slot, AggregateCorePlan& plan, const BoundQueryView& bound_select,
+    std::size_t core_index, OptimizerOptions options = {}, LogEst outer_loops = 0,
     std::optional<CoreOrderRequest> order = std::nullopt,
     ReadAccessCandidateList* recycled_loops = nullptr);
 
@@ -1587,32 +1622,33 @@ struct AggregateCorePlan {
     std::span<const std::optional<AggregateCorePlan>> aggregate_plans,
     std::span<const std::optional<NonjoinedCoreAccessAnalysis>> nonjoined_plans);
 
-[[nodiscard]] std::expected<PhysicalSortNode, OptimizerError> BuildPhysicalSortNode(
-    const LogicalOrderNode& logical, PhysicalNodeId input, const BoundQueryView& bound,
-    std::uint32_t ordered_prefix);
+[[nodiscard]] OptimizerExpected<PhysicalSortNode> BuildPhysicalSortNode(
+    OptimizerErrorSlot& error_slot, const LogicalOrderNode& logical, PhysicalNodeId input,
+    const BoundQueryView& bound, std::uint32_t ordered_prefix);
 
-[[nodiscard]] std::expected<LogicalCoreOrderLayout, OptimizerError> BuildPhysicalOrderLayout(
-    const BoundQueryView& bound, const LogicalCoreOrderLayout& logical,
-    std::uint32_t ordered_prefix, std::span<const BoundOrderingTerm> terms,
-    PhysicalPlanPool* pool = nullptr);
+[[nodiscard]] OptimizerExpected<LogicalCoreOrderLayout> BuildPhysicalOrderLayout(
+    OptimizerErrorSlot& error_slot, const BoundQueryView& bound,
+    const LogicalCoreOrderLayout& logical, std::uint32_t ordered_prefix,
+    std::span<const BoundOrderingTerm> terms, PhysicalPlanPool* pool = nullptr);
 
 struct NativeCompoundPlan {
   std::size_t first_compound = 0;
   std::vector<PhysicalCompoundNode> compounds;
   std::vector<PhysicalCoreOrderPlan> core_orders;
 
-  [[nodiscard]] static std::expected<std::optional<NativeCompoundPlan>, OptimizerError> Build(
-      const LogicalQueryView& logical);
+  [[nodiscard]] static OptimizerExpected<std::optional<NativeCompoundPlan>> Build(
+      OptimizerErrorSlot& error_slot, const LogicalQueryView& logical);
 };
 
-[[nodiscard]] std::expected<void, OptimizerError> QualifyNativeCoreOrders(
-    NativeCompoundPlan& native, const BoundQueryView& bound,
+[[nodiscard]] OptimizerExpected<void> QualifyNativeCoreOrders(
+    OptimizerErrorSlot& error_slot, NativeCompoundPlan& native, const BoundQueryView& bound,
     std::span<const std::optional<AggregateCorePlan>> aggregates,
     std::span<const std::optional<NonjoinedCoreAccessAnalysis>> nonjoined,
     std::span<const std::optional<JoinedCoreAccessAnalysis>> joined);
 
-[[nodiscard]] std::expected<void, OptimizerError> ValidatePhysicalPlan(
-    const LogicalQueryView& logical_plan, std::span<const PhysicalNode> nodes, PhysicalNodeId root,
+[[nodiscard]] OptimizerExpected<void> ValidatePhysicalPlan(
+    OptimizerErrorSlot& error_slot, const LogicalQueryView& logical_plan,
+    std::span<const PhysicalNode> nodes, PhysicalNodeId root,
     std::span<const AccessPathCandidate> candidates, std::size_t selected_candidate_index,
     std::span<const PhysicalCoreAccessPlan> core_accesses,
     const NonjoinedCoreAccessAnalysis* root_analysis,

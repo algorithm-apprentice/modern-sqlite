@@ -11,8 +11,8 @@ LoweringResult<ConstantId> PlanLowerer::MaterializeLiteralConstant(
     const BoundLiteralTokenExpression& literal, SourceSpan span, bool negative) {
   auto value = MaterializeBoundLiteral(literal, span, negative);
   if (!value.has_value()) {
-    return std::unexpected(lowering_internal::BoundValueFailure(
-        PlanLoweringErrorCode::LiteralMaterialization, std::move(value.error())));
+    return std::unexpected(
+        BoundValueFailure(PlanLoweringErrorCode::LiteralMaterialization, std::move(value.error())));
   }
   return AddConstant(std::move(*value));
 }
@@ -21,7 +21,7 @@ LoweringResult<ConstantId> PlanLowerer::EnsureNullConstant() {
   if (!null_constant_.has_value()) {
     auto constant = AddConstant(SqlValue{});
     if (!constant.has_value()) {
-      return std::unexpected(std::move(constant.error()));
+      return std::unexpected(constant.error());
     }
     null_constant_ = *constant;
   }
@@ -32,7 +32,7 @@ LoweringResult<ConstantId> PlanLowerer::EnsureZeroConstant() {
   if (!zero_constant_.has_value()) {
     auto constant = AddConstant(SqlValue::Integer(0));
     if (!constant.has_value()) {
-      return std::unexpected(std::move(constant.error()));
+      return std::unexpected(constant.error());
     }
     zero_constant_ = *constant;
   }
@@ -43,7 +43,7 @@ LoweringResult<ConstantId> PlanLowerer::EnsureOneConstant() {
   if (!one_constant_.has_value()) {
     auto constant = AddConstant(SqlValue::Integer(1));
     if (!constant.has_value()) {
-      return std::unexpected(std::move(constant.error()));
+      return std::unexpected(constant.error());
     }
     one_constant_ = *constant;
   }
@@ -54,7 +54,7 @@ LoweringResult<ConstantId> PlanLowerer::EnsureMaximumIntegerConstant() {
   if (!maximum_integer_constant_.has_value()) {
     auto constant = AddConstant(SqlValue::Integer(std::numeric_limits<std::int64_t>::max()));
     if (!constant.has_value()) {
-      return std::unexpected(std::move(constant.error()));
+      return std::unexpected(constant.error());
     }
     maximum_integer_constant_ = *constant;
   }
@@ -65,7 +65,7 @@ LoweringResult<SymbolId> PlanLowerer::EnsureBinarySymbol() {
   if (!binary_symbol_.has_value()) {
     auto symbol = SymbolForName("BINARY");
     if (!symbol.has_value()) {
-      return std::unexpected(std::move(symbol.error()));
+      return std::unexpected(symbol.error());
     }
     binary_symbol_ = *symbol;
   }
@@ -101,7 +101,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                                          OpenRelationInstruction{.relation = binding->relation}),
                                      "unable to open materialized derived-table relation");
             !opened.has_value()) {
-          return std::unexpected(std::move(opened.error()));
+          return std::unexpected(opened.error());
         }
         if (auto populated =
                 statement_.query_frames[binding->query.value() - 1U]->EmitMaterializedQuery(
@@ -114,7 +114,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                                          SealRelationInstruction{.relation = binding->relation}),
                                      "unable to seal materialized derived-table relation");
             !sealed.has_value()) {
-          return std::unexpected(std::move(sealed.error()));
+          return std::unexpected(sealed.error());
         }
       }
     } else if (const auto* close = InstructionAs<CloseCursorInstruction>(&instruction);
@@ -123,14 +123,14 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
         if (auto closed = ConvertProgramResult(AssumeValue(builder_).Append(instruction),
                                                "unable to append materialized cursor close");
             !closed.has_value()) {
-          return std::unexpected(std::move(closed.error()));
+          return std::unexpected(closed.error());
         }
         if (auto closed_rel =
                 ConvertProgramResult(AssumeValue(builder_).Append(
                                          CloseRelationInstruction{.relation = binding->relation}),
                                      "unable to close materialized derived-table relation");
             !closed_rel.has_value()) {
-          return std::unexpected(std::move(closed_rel.error()));
+          return std::unexpected(closed_rel.error());
         }
         return {};
       }
@@ -144,7 +144,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
     auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
                                        "unable to mark abortable mutation");
     if (!marked.has_value()) {
-      return std::unexpected(std::move(marked.error()));
+      return std::unexpected(marked.error());
     }
   }
   if (read_registers_->row_destination.has_value()) {
@@ -164,25 +164,25 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                                        }),
                                        "unable to emit compound set deletion");
               !del.has_value()) {
-            return std::unexpected(std::move(del.error()));
+            return std::unexpected(del.error());
           }
           return {};
         }
         auto done = CreateLabel();
         if (!done.has_value()) {
-          return std::unexpected(std::move(done.error()));
+          return std::unexpected(done.error());
         }
         if (set_sink->intersect_probe.has_value()) {
           auto matched = CreateLabel();
           if (!matched.has_value()) {
-            return std::unexpected(std::move(matched.error()));
+            return std::unexpected(matched.error());
           }
           if (auto contains = ConvertProgramResult(
                   AssumeValue(builder_).EmitContainsRelation(*set_sink->intersect_probe, row->first,
                                                              row->count, *matched),
                   "unable to emit compound intersect probe");
               !contains.has_value()) {
-            return std::unexpected(std::move(contains.error()));
+            return std::unexpected(contains.error());
           }
           if (auto skipped = EmitJump(*done); !skipped.has_value()) {
             return skipped;
@@ -194,14 +194,14 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
         if (set_sink->mark_nonempty.has_value()) {
           auto one = EnsureOneConstant();
           if (!one.has_value()) {
-            return std::unexpected(std::move(one.error()));
+            return std::unexpected(one.error());
           }
           if (auto marked =
                   ConvertProgramResult(AssumeValue(builder_).Append(LoadConstantInstruction{
                                            .constant = *one, .output = *set_sink->mark_nonempty}),
                                        "unable to mark compound set left arm nonempty");
               !marked.has_value()) {
-            return std::unexpected(std::move(marked.error()));
+            return std::unexpected(marked.error());
           }
         }
         if (auto ins = ConvertProgramResult(
@@ -209,7 +209,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                                                          RelationInsertMode::KeepExisting, *done),
                 "unable to emit compound set insertion");
             !ins.has_value()) {
-          return std::unexpected(std::move(ins.error()));
+          return std::unexpected(ins.error());
         }
         return BindLabel(*done);
       }
@@ -227,7 +227,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                  ordered != nullptr) {
         auto rejected = CreateLabel();
         if (!rejected.has_value()) {
-          return std::unexpected(std::move(rejected.error()));
+          return std::unexpected(rejected.error());
         }
         if (auto candidate = EmitOrderedCandidate(*ordered->layout, ordered->sorter, ordered->top_n,
                                                   ordered->record_first, *rejected);
@@ -266,20 +266,20 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                   .input = row->first, .affinity = target.affinity, .output = call.result}),
               "unable to emit membership key affinity");
           if (!applied.has_value()) {
-            return std::unexpected(std::move(applied.error()));
+            return std::unexpected(applied.error());
           }
           key_reg = call.result;
         }
         auto inserted = CreateLabel();
         if (!inserted.has_value()) {
-          return std::unexpected(std::move(inserted.error()));
+          return std::unexpected(inserted.error());
         }
         auto insertion = ConvertProgramResult(
             AssumeValue(builder_).EmitInsertRelation(target.relation, key_reg, 1,
                                                      RelationInsertMode::KeepExisting, *inserted),
             "unable to emit membership subquery key insertion");
         if (!insertion.has_value()) {
-          return std::unexpected(std::move(insertion.error()));
+          return std::unexpected(insertion.error());
         }
         return BindLabel(*inserted);
       } else if (bound_select_->query().destination == BoundQueryDestination::Materialized) {
@@ -293,7 +293,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
           if (target.seen_relation.has_value()) {
             auto skip = CreateLabel();
             if (!skip.has_value()) {
-              return std::unexpected(std::move(skip.error()));
+              return std::unexpected(skip.error());
             }
             dup_skip = *skip;
             auto inserted =
@@ -302,7 +302,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                                          RelationInsertMode::KeepExisting, *skip),
                                      "unable to emit recursive deduplication insertion");
             if (!inserted.has_value()) {
-              return std::unexpected(std::move(inserted.error()));
+              return std::unexpected(inserted.error());
             }
           }
           RegisterId insert_first = row->first;
@@ -322,7 +322,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                   }),
                   "unable to copy recursive order key");
               if (!copied.has_value()) {
-                return std::unexpected(std::move(copied.error()));
+                return std::unexpected(copied.error());
               }
             }
             for (std::uint32_t index = 0; index < row->count; ++index) {
@@ -333,7 +333,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                                        }),
                                        "unable to copy recursive payload field");
               if (!copied.has_value()) {
-                return std::unexpected(std::move(copied.error()));
+                return std::unexpected(copied.error());
               }
             }
             insert_first = base;
@@ -341,7 +341,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
           }
           auto enq_done = CreateLabel();
           if (!enq_done.has_value()) {
-            return std::unexpected(std::move(enq_done.error()));
+            return std::unexpected(enq_done.error());
           }
           auto enqueued =
               ConvertProgramResult(AssumeValue(builder_).EmitInsertRelation(
@@ -349,7 +349,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                                        RelationInsertMode::KeepExisting, *enq_done),
                                    "unable to emit recursive queue insertion");
           if (!enqueued.has_value()) {
-            return std::unexpected(std::move(enqueued.error()));
+            return std::unexpected(enqueued.error());
           }
           if (auto bound = BindLabel(*enq_done); !bound.has_value()) {
             return bound;
@@ -369,7 +369,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
           if (!target.automatic->construction_predicates.empty()) {
             auto skip_label = CreateLabel();
             if (!skip_label.has_value()) {
-              return std::unexpected(std::move(skip_label.error()));
+              return std::unexpected(skip_label.error());
             }
             skip = *skip_label;
             struct RestoreSnapshots {
@@ -406,7 +406,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                     AssumeValue(builder_).Append(CopyInstruction{.input = src, .output = dst}),
                     "unable to copy direct hash-join build field");
                 !copied.has_value()) {
-              return std::unexpected(std::move(copied.error()));
+              return std::unexpected(copied.error());
             }
             const std::size_t source_index = target.source_column_begin + col.value;
             if (source_index < target.parent->source_field_real_affinity_.size() &&
@@ -416,7 +416,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                           RealAffinityInstruction{.input = dst, .output = dst}),
                       "unable to apply real affinity to direct hash-join build field");
                   !real.has_value()) {
-                return std::unexpected(std::move(real.error()));
+                return std::unexpected(real.error());
               }
             }
             if (build_affinity != TypeAffinity::None && build_affinity != TypeAffinity::Blob) {
@@ -430,7 +430,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                       }),
                       "unable to apply build key affinity to direct hash-join field");
                   !aff.has_value()) {
-                return std::unexpected(std::move(aff.error()));
+                return std::unexpected(aff.error());
               }
             }
             return {};
@@ -454,7 +454,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                                        }),
                                        "unable to emit direct hash-join build row");
               !built.has_value()) {
-            return std::unexpected(std::move(built.error()));
+            return std::unexpected(built.error());
           }
           if (skip.has_value()) {
             return BindLabel(*skip);
@@ -481,7 +481,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                     AssumeValue(builder_).Append(CopyInstruction{.input = src, .output = dst}),
                     "unable to copy decorrelated hash-join build field");
                 !copied.has_value()) {
-              return std::unexpected(std::move(copied.error()));
+              return std::unexpected(copied.error());
             }
             if (i < key_count) {
               const TypeAffinity aff = target.plan->keys[i].build_affinity;
@@ -496,7 +496,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                         }),
                         "unable to apply build affinity to decorrelated hash-join key");
                     !applied.has_value()) {
-                  return std::unexpected(std::move(applied.error()));
+                  return std::unexpected(applied.error());
                 }
               }
             }
@@ -509,7 +509,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
                   }),
                   "unable to emit decorrelated hash-join build row");
               !built.has_value()) {
-            return std::unexpected(std::move(built.error()));
+            return std::unexpected(built.error());
           }
           return {};
         }
@@ -520,20 +520,20 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
         const RelationId target = *materialized_target_;
         auto inserted = CreateLabel();
         if (!inserted.has_value()) {
-          return std::unexpected(std::move(inserted.error()));
+          return std::unexpected(inserted.error());
         }
         auto insertion = ConvertProgramResult(
             AssumeValue(builder_).EmitInsertRelation(target, row->first, row->count,
                                                      RelationInsertMode::KeepExisting, *inserted),
             "unable to emit materialized derived-table row insertion");
         if (!insertion.has_value()) {
-          return std::unexpected(std::move(insertion.error()));
+          return std::unexpected(insertion.error());
         }
         return BindLabel(*inserted);
       } else {
         auto one = EnsureOneConstant();
         if (!one.has_value()) {
-          return std::unexpected(std::move(one.error()));
+          return std::unexpected(one.error());
         }
         instruction = LoadConstantInstruction{.constant = *one, .output = call.result};
       }
@@ -554,7 +554,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
   auto appended = ConvertProgramResult(AssumeValue(builder_).Append(instruction),
                                        "unable to append a bytecode instruction");
   if (!appended.has_value()) {
-    return std::unexpected(std::move(appended.error()));
+    return std::unexpected(appended.error());
   }
   return {};
 }
@@ -568,7 +568,7 @@ LoweringResult<void> PlanLowerer::BindLabelSlow(Label label) {
   auto bound = ConvertProgramResult(AssumeValue(builder_).BindLabel(label),
                                     "unable to bind a bytecode label");
   if (!bound.has_value()) {
-    return std::unexpected(std::move(bound.error()));
+    return std::unexpected(bound.error());
   }
   return {};
 }
@@ -621,7 +621,7 @@ LoweringResult<RegisterId> PlanLowerer::EnsureExpressionRegister(
   if (!destination.has_value()) {
     auto allocated = AllocateExpressionRegisters(count);
     if (!allocated.has_value()) {
-      return std::unexpected(std::move(allocated.error()));
+      return std::unexpected(allocated.error());
     }
     destination = *allocated;
   }
@@ -727,21 +727,21 @@ LoweringResult<void> PlanLowerer::EmitSubqueryValue(BoundQueryId query, Register
     auto entry = CreateLabel();
     auto last = CreateLabel();
     if (!entry.has_value()) {
-      return std::unexpected(std::move(entry.error()));
+      return std::unexpected(entry.error());
     }
     if (!last.has_value()) {
-      return std::unexpected(std::move(last.error()));
+      return std::unexpected(last.error());
     }
     auto subroutine = ConvertProgramResult(
         AssumeValue(builder_).AddSubroutine(*entry, *last, SubroutineKind::Read),
         "unable to register a private query subroutine");
     if (!subroutine.has_value()) {
-      return std::unexpected(std::move(subroutine.error()));
+      return std::unexpected(subroutine.error());
     }
     auto once_site = ConvertProgramResult(AssumeValue(builder_).AddOnceSite(),
                                           "unable to allocate a private query once site");
     if (!once_site.has_value()) {
-      return std::unexpected(std::move(once_site.error()));
+      return std::unexpected(once_site.error());
     }
     call.entry = *entry;
     call.last = *last;
@@ -788,7 +788,7 @@ LoweringResult<void> PlanLowerer::EmitDecorrelatedSubqueryLookup(
             AssumeValue(builder_).EmitCheckHashJoin(binding.hash_join, *ready, *miss),
             "unable to check decorrelated hash-join readiness");
         !checked.has_value()) {
-      return std::unexpected(std::move(checked.error()));
+      return std::unexpected(checked.error());
     }
     const DecorrelatedBuildTarget build_target{
         .hash_join = binding.hash_join,
@@ -814,7 +814,7 @@ LoweringResult<void> PlanLowerer::EmitDecorrelatedSubqueryLookup(
             AssumeValue(builder_).EmitCheckHashJoin(binding.hash_join, *ready, *miss),
             "unable to check eager decorrelated hash-join emptiness");
         !checked.has_value()) {
-      return std::unexpected(std::move(checked.error()));
+      return std::unexpected(checked.error());
     }
   }
   if (auto bound = BindLabel(*ready); !bound.has_value()) {
@@ -846,12 +846,12 @@ LoweringResult<void> PlanLowerer::EmitDecorrelatedSubqueryLookup(
                                    binding.hash_join, binding.probe_key_first, key_count, *miss),
                                "unable to probe decorrelated hash-join");
       !probed.has_value()) {
-    return std::unexpected(std::move(probed.error()));
+    return std::unexpected(probed.error());
   }
   if (plan.kind == BoundDecorrelationKind::Exists) {
     auto one = EnsureOneConstant();
     if (!one.has_value()) {
-      return std::unexpected(std::move(one.error()));
+      return std::unexpected(one.error());
     }
     if (auto loaded = Append(LoadConstantInstruction{.constant = *one, .output = destination});
         !loaded.has_value()) {
@@ -885,7 +885,7 @@ LoweringResult<void> PlanLowerer::EmitDecorrelatedSubqueryLookup(
   if (plan.kind == BoundDecorrelationKind::Exists) {
     auto zero = EnsureZeroConstant();
     if (!zero.has_value()) {
-      return std::unexpected(std::move(zero.error()));
+      return std::unexpected(zero.error());
     }
     if (auto loaded = Append(LoadConstantInstruction{.constant = *zero, .output = destination});
         !loaded.has_value()) {
@@ -894,7 +894,7 @@ LoweringResult<void> PlanLowerer::EmitDecorrelatedSubqueryLookup(
   } else if (plan.kind == BoundDecorrelationKind::ScalarFirstRow) {
     auto null = EnsureNullConstant();
     if (!null.has_value()) {
-      return std::unexpected(std::move(null.error()));
+      return std::unexpected(null.error());
     }
     if (auto loaded = Append(LoadConstantInstruction{.constant = *null, .output = destination});
         !loaded.has_value()) {
@@ -908,7 +908,7 @@ LoweringResult<void> PlanLowerer::EmitDecorrelatedSubqueryLookup(
     if (plan.empty_group_having.has_value()) {
       auto miss_null = CreateLabel();
       if (!miss_null.has_value()) {
-        return std::unexpected(std::move(miss_null.error()));
+        return std::unexpected(miss_null.error());
       }
       if (auto filtered = EmitPredicate(*plan.empty_group_having, *miss_null);
           !filtered.has_value()) {
@@ -926,7 +926,7 @@ LoweringResult<void> PlanLowerer::EmitDecorrelatedSubqueryLookup(
       }
       auto null = EnsureNullConstant();
       if (!null.has_value()) {
-        return std::unexpected(std::move(null.error()));
+        return std::unexpected(null.error());
       }
       if (auto loaded = Append(LoadConstantInstruction{.constant = *null, .output = destination});
           !loaded.has_value()) {
@@ -1069,8 +1069,8 @@ std::expected<bool, PlanLoweringErrorCode> PlanLowerer::IsConstantNotJoin(
 }
 
 LoweringResult<void> PlanLowerer::NativeOriginFailure(PlanLoweringErrorCode code) {
-  return std::unexpected(
-      PlanLoweringError{.code = code, .detail = "expression ON origin has no valid core metadata"});
+  return std::unexpected(RecordFailure(PlanLoweringError{
+      .code = code, .detail = "expression ON origin has no valid core metadata"}));
 }
 
 std::expected<std::optional<BoundExpressionId>, PlanLoweringErrorCode>
@@ -1222,18 +1222,18 @@ LoweringResult<void> PlanLowerer::FinishTruthTest(RegisterId operand,
   auto matching_constant = matching == 0 ? EnsureZeroConstant() : EnsureOneConstant();
   auto nonmatching_constant = nonmatching == 0 ? EnsureZeroConstant() : EnsureOneConstant();
   if (!matching_constant.has_value()) {
-    return std::unexpected(std::move(matching_constant.error()));
+    return std::unexpected(matching_constant.error());
   }
   if (!nonmatching_constant.has_value()) {
-    return std::unexpected(std::move(nonmatching_constant.error()));
+    return std::unexpected(nonmatching_constant.error());
   }
   auto match = CreateLabel();
   auto end = CreateLabel();
   if (!match.has_value()) {
-    return std::unexpected(std::move(match.error()));
+    return std::unexpected(match.error());
   }
   if (!end.has_value()) {
-    return std::unexpected(std::move(end.error()));
+    return std::unexpected(end.error());
   }
   if (auto loaded = Append(LoadConstantInstruction{
           .constant = *nonmatching_constant,
@@ -1267,8 +1267,9 @@ LoweringResult<void> PlanLowerer::RejectConditionalValue() {
   return std::unexpected(InternalFailure("conditional expression has too few arguments"));
 }
 
-LoweringResult<void> PlanLowerer::PropagateEmissionFailure(PlanLoweringError&& error) {
-  return std::unexpected(std::move(error));
+LoweringResult<void> PlanLowerer::PropagateEmissionFailure(
+    lowering_internal::LoweringFailure error) noexcept {
+  return std::unexpected(error);
 }
 
 LoweringResult<void> PlanLowerer::FinishConditionalArm(Label end, Label next) {
@@ -1281,7 +1282,7 @@ LoweringResult<void> PlanLowerer::FinishConditionalArm(Label end, Label next) {
 LoweringResult<void> PlanLowerer::FinishConditionalNull(RegisterId destination, Label end) {
   auto null_constant = EnsureNullConstant();
   if (!null_constant.has_value()) {
-    return PropagateEmissionFailure(std::move(null_constant.error()));
+    return PropagateEmissionFailure(null_constant.error());
   }
   if (auto loaded =
           Append(LoadConstantInstruction{.constant = *null_constant, .output = destination});
@@ -1352,7 +1353,7 @@ LoweringResult<std::optional<PlanLowerer::DirectColumnSource>> PlanLowerer::Find
     };
     auto owner = SourceFrame(identity);
     if (!owner.has_value()) {
-      return std::unexpected(std::move(owner.error()));
+      return std::unexpected(owner.error());
     }
     if (*owner != this) {
       return (*owner)->FindDirectColumnSource(column);
@@ -1371,7 +1372,7 @@ LoweringResult<std::optional<PlanLowerer::DirectColumnSource>> PlanLowerer::Find
   }
   auto binding = SourceCursor(src_col.source);
   if (!binding.has_value()) {
-    return std::unexpected(std::move(binding.error()));
+    return std::unexpected(binding.error());
   }
   if (binding->hash_join.has_value() ||
       (binding->is_recursive_working && recursive_working_row_base_.has_value())) {
@@ -1454,7 +1455,7 @@ LoweringResult<void> PlanLowerer::EmitColumnValue(const BoundColumnExpression& c
     };
     auto owner = SourceFrame(identity);
     if (!owner.has_value()) {
-      return std::unexpected(std::move(owner.error()));
+      return std::unexpected(owner.error());
     }
     if (*owner != this) {
       return (*owner)->EmitColumnValue(column, destination);
@@ -1491,7 +1492,7 @@ LoweringResult<void> PlanLowerer::EmitColumnValue(const BoundColumnExpression& c
       column.column.value() < source_field_real_affinity_.size()) [[likely]] {
     auto binding = SourceCursor(source_columns_[column.column.value()].source);
     if (!binding.has_value()) {
-      return std::unexpected(std::move(binding.error()));
+      return std::unexpected(binding.error());
     }
     const CursorFieldId field_id = AssumeValue(source_cursor_fields_[column.column.value()]);
     const bool real_aff = source_field_real_affinity_[column.column.value()] != 0U;
@@ -1526,7 +1527,7 @@ LoweringResult<void> PlanLowerer::EmitColumnValue(const BoundColumnExpression& c
   }
   auto direct = FindDirectColumnSource(column);
   if (!direct.has_value()) {
-    return std::unexpected(std::move(direct.error()));
+    return std::unexpected(direct.error());
   }
   if (!direct->has_value()) {
     return std::unexpected(InternalFailure("bound column has no direct source"));
@@ -1539,7 +1540,7 @@ LoweringResult<void> PlanLowerer::EmitCursorRowIdValue(BoundSourceId source,
                                                        RegisterId destination) {
   auto binding = SourceCursor(source);
   if (!binding.has_value()) {
-    return std::unexpected(std::move(binding.error()));
+    return std::unexpected(binding.error());
   }
   if (binding->hash_join.has_value()) {
     if (!binding->rowid_field.has_value()) {
@@ -1588,7 +1589,7 @@ LoweringResult<void> PlanLowerer::EmitRowIdValue(const BoundRowIdExpression& row
   }
   auto owner = SourceFrame(BoundSourceLeafIdentity{.source = rowid.source});
   if (!owner.has_value()) {
-    return std::unexpected(std::move(owner.error()));
+    return std::unexpected(owner.error());
   }
   if (*owner != this) {
     return (*owner)->EmitRowIdValue(rowid, destination);
@@ -1651,7 +1652,7 @@ LoweringResult<void> PlanLowerer::EmitAggregateResult(const BoundAggregateCallEx
   if (invocation.owner != bound_select_->query().id) {
     auto owner = QueryFrame(invocation.owner);
     if (!owner.has_value()) {
-      return std::unexpected(std::move(owner.error()));
+      return std::unexpected(owner.error());
     }
     return (*owner)->EmitAggregateResult(call, destination);
   }
@@ -1691,7 +1692,7 @@ LoweringResult<void> PlanLowerer::EmitComparisonResult(const BoundComparisonExpr
                                                        RegisterId destination) {
   auto collation = CollationSymbol(comparison.collation);
   if (!collation.has_value()) {
-    return std::unexpected(std::move(collation.error()));
+    return std::unexpected(collation.error());
   }
   return Append(CompareInstruction{
       .comparison = comparison.comparison,

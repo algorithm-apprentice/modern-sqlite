@@ -54,7 +54,7 @@ ParseResult Parser::Parse() {
   StatementResult statement = ParseStatement();
   if (!statement.has_value()) {
     return_on_error();
-    return std::unexpected(statement.error());
+    return std::unexpected(TakeFailure());
   }
 
   const Token terminator = Peek();
@@ -71,10 +71,12 @@ ParseResult Parser::Parse() {
     next_offset = AbsoluteOffset(terminator.span.begin());
   } else if (terminator.kind == TokenKind::Illegal) {
     return_on_error();
-    return std::unexpected(IllegalToken(terminator));
+    static_cast<void>(IllegalToken(terminator));
+    return std::unexpected(TakeFailure());
   } else {
     return_on_error();
-    return std::unexpected(Unexpected(terminator, ParseExpectation::EndOfStatement));
+    static_cast<void>(Unexpected(terminator, ParseExpectation::EndOfStatement));
+    return std::unexpected(TakeFailure());
   }
 
   std::string owned_source;
@@ -121,75 +123,90 @@ std::string_view Parser::Text(Token token) const noexcept {
   assert(token.span.end().value() <= source_.size_bytes());
   return std::string_view{source_.data() + token.span.begin().value(), token.span.length().value()};
 }
-ParseError Parser::IllegalToken(Token token) const noexcept {
-  return ParseError{
+ParseFailure Parser::IllegalToken(Token token) const noexcept {
+  error_slot_ = ParseError{
       .code = ParseErrorCode::IllegalToken,
       .span = AbsoluteSpan(token.span),
       .actual = TokenKind::Illegal,
       .expected = ParseExpectation::None,
       .next_offset = AbsoluteOffset(token.span.begin()),
   };
+  return ParseFailure{};
 }
-ParseError Parser::Unexpected(Token token, ParseExpectation expected) const noexcept {
+ParseFailure Parser::Unexpected(Token token, ParseExpectation expected) const noexcept {
   if (token.kind == TokenKind::Illegal) {
     return IllegalToken(token);
   }
   const ByteOffset next =
       token.kind == TokenKind::EndOfInput ? token.span.begin() : token.span.end();
-  return ParseError{
+  error_slot_ = ParseError{
       .code = ParseErrorCode::UnexpectedToken,
       .span = AbsoluteSpan(token.span),
       .actual = token.kind,
       .expected = expected,
       .next_offset = AbsoluteOffset(next),
   };
+  return ParseFailure{};
 }
-ParseError Parser::Unsupported(Token token) const noexcept {
+ParseFailure Parser::Unsupported(Token token) const noexcept {
   if (token.kind == TokenKind::Illegal) {
     return IllegalToken(token);
   }
   const ByteOffset next =
       token.kind == TokenKind::EndOfInput ? token.span.begin() : token.span.end();
-  return ParseError{
+  error_slot_ = ParseError{
       .code = ParseErrorCode::UnsupportedSyntax,
       .span = AbsoluteSpan(token.span),
       .actual = token.kind,
       .expected = ParseExpectation::None,
       .next_offset = AbsoluteOffset(next),
   };
+  return ParseFailure{};
 }
-ParseError Parser::ResourceLimit(Token token) const noexcept {
+ParseFailure Parser::ResourceLimit(Token token) const noexcept {
   const ByteOffset next =
       token.kind == TokenKind::EndOfInput ? token.span.begin() : token.span.end();
-  return ParseError{
+  error_slot_ = ParseError{
       .code = ParseErrorCode::ResourceLimitExceeded,
       .span = AbsoluteSpan(token.span),
       .actual = token.kind,
       .expected = ParseExpectation::None,
       .next_offset = AbsoluteOffset(next),
   };
+  return ParseFailure{};
 }
-ParseError Parser::ExpressionDepth(Token trigger) const noexcept {
+ParseFailure Parser::ExpressionDepth(Token trigger) const noexcept {
   const std::size_t consumed_end = std::max(last_consumed_end_.value(), trigger.span.end().value());
-  return ParseError{
+  error_slot_ = ParseError{
       .code = ParseErrorCode::ExpressionDepthExceeded,
       .span = AbsoluteSpan(trigger.span),
       .actual = trigger.kind,
       .expected = ParseExpectation::None,
       .next_offset = AbsoluteOffset(ByteOffset{consumed_end}),
   };
+  return ParseFailure{};
 }
-ParseError Parser::ParserDepth(Token token) const noexcept {
+ParseFailure Parser::ParserDepth(Token token) const noexcept {
   if (token.kind == TokenKind::Illegal) {
     return IllegalToken(token);
   }
-  return ParseError{
+  error_slot_ = ParseError{
       .code = ParseErrorCode::ParserDepthExceeded,
       .span = AbsoluteSpan(token.span),
       .actual = token.kind,
       .expected = ParseExpectation::Expression,
       .next_offset = AbsoluteOffset(token.span.begin()),
   };
+  return ParseFailure{};
+}
+ParseError Parser::TakeFailure() const noexcept {
+  assert(error_slot_.has_value());
+  if (error_slot_.has_value()) {
+    const ParseError out = *error_slot_;
+    error_slot_.reset();
+    return out;
+  }
+  return ParseError{.code = ParseErrorCode::InternalInvariant};
 }
 Token Parser::RefillTokens(std::size_t index) noexcept {
   assert(index < 4U);
@@ -409,7 +426,7 @@ ExpressionResult Parser::ParseFunctionCall(std::size_t recursion_depth) {
   return ParseFunctionCallTail(prefix->token, std::move(arguments->values),
                                prefix->opening.distinct, arguments->bare_star, recursion_depth);
 }
-std::expected<ParsedFunctionPrefix, ParseError> Parser::ParseFunctionPrefix() {
+std::expected<ParsedFunctionPrefix, ParseFailure> Parser::ParseFunctionPrefix() {
   const Token name_token = Consume();
   auto opening = ParseFunctionOpening();
   if (!opening.has_value()) {
@@ -420,7 +437,7 @@ std::expected<ParsedFunctionPrefix, ParseError> Parser::ParseFunctionPrefix() {
       .opening = *opening,
   };
 }
-std::expected<ParsedFunctionOpening, ParseError> Parser::ParseFunctionOpening() {
+std::expected<ParsedFunctionOpening, ParseFailure> Parser::ParseFunctionOpening() {
   TokenResult left_parenthesis = Expect(TokenKind::LeftParenthesis, ParseExpectation::Expression);
   if (!left_parenthesis.has_value()) {
     return std::unexpected(left_parenthesis.error());
@@ -434,7 +451,7 @@ std::expected<ParsedFunctionOpening, ParseError> Parser::ParseFunctionOpening() 
   }
   return opening;
 }
-std::expected<ParsedFunctionArguments, ParseError> Parser::ParseFunctionArguments(
+std::expected<ParsedFunctionArguments, ParseFailure> Parser::ParseFunctionArguments(
     bool quantified, std::size_t recursion_depth) {
   ParsedFunctionArguments parsed;
   if (recycled_ != nullptr && recycled_->expr_lists_count_ > 0U) {
@@ -542,7 +559,7 @@ ExpressionResult Parser::ParseFunctionCallSuffix(const Token& name_token,
   return FinishFunctionCall(name_token, std::move(arguments), distinct, std::move(order_by), filter,
                             std::move(over), end);
 }
-std::expected<WindowFrameBound, ParseError> Parser::ParseWindowFrameBound(
+std::expected<WindowFrameBound, ParseFailure> Parser::ParseWindowFrameBound(
     bool is_start, std::size_t recursion_depth) {
   if (Peek().kind == TokenKind::Unbounded) {
     const Token unbounded = Consume();
@@ -596,7 +613,7 @@ std::expected<WindowFrameBound, ParseError> Parser::ParseWindowFrameBound(
   }
   return std::unexpected(Unexpected(Peek(), ParseExpectation::Expression));
 }
-std::expected<WindowFrameSpec, ParseError> Parser::ParseWindowFrameSpec(
+std::expected<WindowFrameSpec, ParseFailure> Parser::ParseWindowFrameSpec(
     std::size_t recursion_depth) {
   const Token units_token = Consume();
   const WindowFrameUnits units = units_token.kind == TokenKind::Rows     ? WindowFrameUnits::Rows
@@ -660,7 +677,7 @@ std::expected<WindowFrameSpec, ParseError> Parser::ParseWindowFrameSpec(
       .exclude = exclude,
   };
 }
-std::expected<WindowSpecification, ParseError> Parser::ParseWindowSpecification(
+std::expected<WindowSpecification, ParseFailure> Parser::ParseWindowSpecification(
     std::size_t recursion_depth) {
   TokenResult left = Expect(TokenKind::LeftParenthesis, ParseExpectation::Expression);
   if (!left.has_value()) {
@@ -1699,7 +1716,7 @@ ExpressionResult Parser::ParseGeneralExpression(bool allow_wildcard) {
                          },
                          1U);
 }
-std::expected<std::optional<SourceSpan>, ParseError> Parser::ParseOptionalAlias() {
+std::expected<std::optional<SourceSpan>, ParseFailure> Parser::ParseOptionalAlias() {
   if (ConsumeIf(TokenKind::As)) {
     TokenResult alias = ParseNameToken(NameClass::Nm);
     if (!alias.has_value()) {

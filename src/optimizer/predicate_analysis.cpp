@@ -6,11 +6,17 @@ namespace {
 
 class NativeNonNullRowProof final {
  public:
-  NativeNonNullRowProof(const BoundQueryView& bound, const BoundSelectCore& core,
-                        std::span<const SourceJoinKind> joins, BoundSourceId source, bool right)
-      : bound_(bound), core_(core), joins_(joins), source_(source), right_(right) {}
+  NativeNonNullRowProof(OptimizerErrorSlot& error_slot, const BoundQueryView& bound,
+                        const BoundSelectCore& core, std::span<const SourceJoinKind> joins,
+                        BoundSourceId source, bool right)
+      : error_slot_(error_slot),
+        bound_(bound),
+        core_(core),
+        joins_(joins),
+        source_(source),
+        right_(right) {}
 
-  [[nodiscard]] std::expected<bool, OptimizerError> Run() {
+  [[nodiscard]] OptimizerExpected<bool> Run() {
     // Native append is left-associated; later roots enter walker state.
     bool first = true;
     const auto test = [&](BoundExpressionId id) {
@@ -20,15 +26,15 @@ class NativeNonNullRowProof final {
     };
     bool proved = core_.pre_having_where.has_value() && test(*core_.pre_having_where);
     for (const auto& source : core_.table_sources) {
-      if (proved || error_.has_value()) {
+      if (proved || error_slot_.error.has_value()) {
         break;
       }
       if (source.on.has_value()) {
         proved = test(*source.on);
       }
     }
-    if (error_.has_value()) {
-      return std::unexpected(std::move(*error_));
+    if (error_slot_.error.has_value()) {
+      return std::unexpected(OptimizeFailure{});
     }
     return proved;
   }
@@ -44,7 +50,8 @@ class NativeNonNullRowProof final {
 
   [[nodiscard]] const BoundExpression* Get(BoundExpressionId id) {
     if (!IsValidExpressionId(bound_, id)) {
-      error_ = InvariantFailure("native null-row proof has an invalid expression");
+      static_cast<void>(
+          RecordInvariantFailure(error_slot_, "native null-row proof has an invalid expression"));
       return nullptr;
     }
     return &bound_.expression(id);
@@ -113,7 +120,8 @@ class NativeNonNullRowProof final {
         if (const auto origin = expression->properties.on_origin; origin.has_value()) {
           const auto ordinal = origin->source_ordinal();
           if (ordinal == 0U || ordinal >= joins_.size()) {
-            error_ = InvariantFailure("native null-row proof has an invalid ON owner");
+            static_cast<void>(RecordInvariantFailure(
+                error_slot_, "native null-row proof has an invalid ON owner"));
             return false;
           }
           const auto declared = core_.table_sources[ordinal].join;
@@ -192,15 +200,18 @@ class NativeNonNullRowProof final {
           }
         } else if (std::holds_alternative<BoundColumnExpression>(payload) ||
                    std::holds_alternative<BoundRowIdExpression>(payload)) {
-          error_ = InvariantFailure("native null-row proof has an invalid source leaf");
+          static_cast<void>(RecordInvariantFailure(
+              error_slot_, "native null-row proof has an invalid source leaf"));
           return false;
         } else {
-          error_ = InvariantFailure("native null-row proof has an unmapped expression");
+          static_cast<void>(RecordInvariantFailure(
+              error_slot_, "native null-row proof has an unmapped expression"));
           return false;
         }
       }
       if (!result.has_value()) {
-        error_ = InvariantFailure("native null-row proof has no continuation result");
+        static_cast<void>(RecordInvariantFailure(
+            error_slot_, "native null-row proof has no continuation result"));
         return false;
       }
       if (continuations_.empty()) {
@@ -217,13 +228,13 @@ class NativeNonNullRowProof final {
     }
   }
 
+  OptimizerErrorSlot& error_slot_;
   const BoundQueryView& bound_;
   const BoundSelectCore& core_;
   std::span<const SourceJoinKind> joins_;
   BoundSourceId source_;
   bool right_;
   std::vector<Continuation> continuations_{};
-  std::optional<OptimizerError> error_{};
 };
 
 [[nodiscard]] bool TermIsEquivalence(const BoundQueryView& bound, const BoundSelectCore& core,
@@ -817,9 +828,9 @@ void AdjustLoopSubsetCost(std::span<const ReadAccessCandidate> loops,
   };
 }
 
-[[nodiscard]] std::expected<std::optional<InListConstraint>, OptimizerError>
-ExtractInListConstraint(const BoundQueryView& bound, const BoundSelectCore& core,
-                        BoundExpressionId transparent) {
+[[nodiscard]] OptimizerExpected<std::optional<InListConstraint>> ExtractInListConstraint(
+    OptimizerErrorSlot& error_slot, const BoundQueryView& bound, const BoundSelectCore& core,
+    BoundExpressionId transparent) {
   const auto& payload = bound.expression(transparent).payload;
   if (const auto* in = std::get_if<BoundInExpression>(&payload); in != nullptr && !in->negated) {
     const auto col = LoopColumnOf(bound, core, in->operand);
@@ -874,7 +885,8 @@ ExtractInListConstraint(const BoundQueryView& bound, const BoundSelectCore& core
       }
       auto mask = ExpressionSourceMask(bound, core.table_sources, val_id);
       if (!mask.has_value()) {
-        return std::unexpected(std::move(mask.error()));
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "expression has invalid source dependencies"));
       }
       if ((*mask & self_bit) != 0U) {
         return std::optional<InListConstraint>{};
@@ -961,7 +973,8 @@ ExtractInListConstraint(const BoundQueryView& bound, const BoundSelectCore& core
       }
       auto mask = ExpressionSourceMask(bound, core.table_sources, rhs);
       if (!mask.has_value()) {
-        return std::unexpected(std::move(mask.error()));
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "expression has invalid source dependencies"));
       }
       if ((*mask & SourceBit(target_col->source_position)) != 0U) {
         return std::optional<InListConstraint>{};
@@ -1079,28 +1092,6 @@ LogEst EstimateInKeyCountLogEst(const BoundQueryView& bound_select,
   return ToLogEst(std::max<std::size_t>(in_source.values.size(), 1U));
 }
 
-std::optional<std::size_t> SourcePosition(std::span<const BoundTableSource> sources,
-                                          BoundSourceId source) noexcept {
-  const auto found = std::ranges::find(sources, source, &BoundTableSource::id);
-  return found == sources.end() ? std::nullopt
-                                : std::optional{static_cast<std::size_t>(found - sources.begin())};
-}
-
-OptimizerError OptimizerFailure(OptimizerErrorCode code, std::string_view detail) {
-  return OptimizerError{.code = code, .detail = std::string{detail}};
-}
-
-OptimizerError InvariantFailure(std::string_view detail) {
-  return OptimizerFailure(OptimizerErrorCode::InternalInvariant, detail);
-}
-
-bool OrderingTermsEqual(const BoundOrderingTerm& left, const BoundOrderingTerm& right) noexcept {
-  return left.expression == right.expression && left.collation == right.collation &&
-         left.order == right.order && left.null_placement == right.null_placement &&
-         left.result_column == right.result_column &&
-         left.explicit_collation == right.explicit_collation;
-}
-
 SqlTruthValue LogicalNot(SqlTruthValue value) noexcept {
   switch (value) {
     case SqlTruthValue::False:
@@ -1161,9 +1152,9 @@ bool SourceIsLeftOfRightJoin(std::span<const SourceJoinKind> joins, std::size_t 
   return std::ranges::any_of(joins.subspan(position + 1U), SourceJoinPreservesRight);
 }
 
-std::expected<void, OptimizerError> ReduceNativeJoins(const BoundQueryView& bound,
-                                                      const BoundSelectCore& core,
-                                                      std::span<SourceJoinKind> joins) {
+OptimizerExpected<void> ReduceNativeJoins(OptimizerErrorSlot& error_slot,
+                                          const BoundQueryView& bound, const BoundSelectCore& core,
+                                          std::span<SourceJoinKind> joins) {
   for (std::size_t position = 0; position < joins.size(); ++position) {
     joins[position] = core.table_sources[position].join;
   }
@@ -1174,9 +1165,11 @@ std::expected<void, OptimizerError> ReduceNativeJoins(const BoundQueryView& boun
       continue;
     }
     auto proved =
-        NativeNonNullRowProof{bound, core, joins, core.table_sources[position].id, right}.Run();
+        NativeNonNullRowProof{error_slot, bound, core, joins, core.table_sources[position].id,
+                              right}
+            .Run();
     if (!proved.has_value()) {
-      return std::unexpected(std::move(proved.error()));
+      return std::unexpected(proved.error());
     }
     if (!*proved) {
       continue;
@@ -1209,18 +1202,19 @@ bool ConstraintCompatibleWithSource(const BoundSelectCore& core, std::size_t pos
   return term.constraint_owner == source.id && (!outer || term.outer_on);
 }
 
-std::expected<void, OptimizerError> PrepareLoopTerms(const BoundQueryView& bound,
-                                                     const BoundSelectCore& core,
-                                                     std::span<const SourceJoinKind> joins,
-                                                     std::span<ReadPredicateTerm> terms) {
+OptimizerExpected<void> PrepareLoopTerms(OptimizerErrorSlot& error_slot,
+                                         const BoundQueryView& bound, const BoundSelectCore& core,
+                                         std::span<const SourceJoinKind> joins,
+                                         std::span<ReadPredicateTerm> terms) {
   for (ReadPredicateTerm& term : terms) {
     const auto transparent = TransparentPredicateId(bound, term.predicate);
     if (!IsValidExpressionId(bound, transparent)) {
-      return std::unexpected(InvariantFailure("loop term has an invalid expression"));
+      return std::unexpected(
+          RecordInvariantFailure(error_slot, "loop term has an invalid expression"));
     }
     const auto analyze_operand = [&](BoundExpressionId operand, SourceMask& mask_out,
                                      std::optional<LoopColumnReference>& col_out,
-                                     bool& is_col_out) -> std::expected<void, OptimizerError> {
+                                     bool& is_col_out) -> OptimizerExpected<void> {
       const auto expressions = bound.expressions();
       if (operand.value() < expressions.size()) {
         const auto& payload = expressions[operand.value()].payload;
@@ -1247,7 +1241,7 @@ std::expected<void, OptimizerError> PrepareLoopTerms(const BoundQueryView& bound
             const auto source_pos = SourcePosition(core.table_sources, identity->source);
             if (!source_pos.has_value()) {
               return std::unexpected(
-                  InvariantFailure("expression has invalid source dependencies"));
+                  RecordInvariantFailure(error_slot, "expression has invalid source dependencies"));
             }
             mask_out = SourceBit(*source_pos);
             std::optional<ColumnId> column;
@@ -1273,7 +1267,8 @@ std::expected<void, OptimizerError> PrepareLoopTerms(const BoundQueryView& bound
       }
       auto mask = ExpressionSourceMask(bound, core.table_sources, operand);
       if (!mask.has_value()) {
-        return std::unexpected(std::move(mask.error()));
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "expression has invalid source dependencies"));
       }
       mask_out = *mask;
       const auto identity = LoopOperandIdentity(bound, operand);
@@ -1306,11 +1301,9 @@ std::expected<void, OptimizerError> PrepareLoopTerms(const BoundQueryView& bound
       }
       auto low = ExpressionSourceMask(bound, core.table_sources, between->low);
       auto high = ExpressionSourceMask(bound, core.table_sources, between->high);
-      if (!low.has_value()) {
-        return std::unexpected(std::move(low.error()));
-      }
-      if (!high.has_value()) {
-        return std::unexpected(std::move(high.error()));
+      if (!low.has_value() || !high.has_value()) {
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "expression has invalid source dependencies"));
       }
       term.between = between;
       term.left_prerequisites = *low;
@@ -1319,14 +1312,15 @@ std::expected<void, OptimizerError> PrepareLoopTerms(const BoundQueryView& bound
     } else {
       auto prerequisites = ExpressionSourceMask(bound, core.table_sources, term.predicate);
       if (!prerequisites.has_value()) {
-        return std::unexpected(std::move(prerequisites.error()));
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "expression has invalid source dependencies"));
       }
       term.prerequisites = *prerequisites;
       term.like_prefix = ExtractLikePrefixConstraint(bound, core, transparent);
       if (!term.like_prefix.has_value()) {
-        auto in_list = ExtractInListConstraint(bound, core, transparent);
+        auto in_list = ExtractInListConstraint(error_slot, bound, core, transparent);
         if (!in_list.has_value()) {
-          return std::unexpected(std::move(in_list.error()));
+          return std::unexpected(in_list.error());
         }
         term.in_list = std::move(*in_list);
       }
@@ -1336,7 +1330,8 @@ std::expected<void, OptimizerError> PrepareLoopTerms(const BoundQueryView& bound
         origin.has_value()) {
       const auto position = origin->source_ordinal();
       if (position == 0U || position >= core.table_sources.size()) {
-        return std::unexpected(InvariantFailure("ON term has an invalid native source owner"));
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "ON term has an invalid native source owner"));
       }
       const auto native_owner = core.table_sources[position].id;
       const auto declared = core.table_sources[position].join;

@@ -85,8 +85,9 @@ class PhysicalPlanBuilder final {
   friend class PhysicalStatementPlanBuilder;
 
  public:
-  [[nodiscard]] static std::expected<std::optional<std::vector<std::size_t>>, OptimizerError>
-  ComputeTopologicalQueryOrder(const BoundSelect& bound, std::size_t first_index) {
+  [[nodiscard]] static OptimizerExpected<std::optional<std::vector<std::size_t>>>
+  ComputeTopologicalQueryOrder(OptimizerErrorSlot& error_slot, const BoundSelect& bound,
+                               std::size_t first_index) {
     const std::size_t count = bound.query_count();
     if (first_index >= count) {
       return std::optional<std::vector<std::size_t>>{};
@@ -95,12 +96,14 @@ class PhysicalPlanBuilder final {
     for (std::size_t index = first_index; index < count; ++index) {
       const BoundQuery& declaration = bound.query(BoundQueryId{static_cast<std::uint32_t>(index)});
       if (first_index > 0U && !declaration.parent.has_value()) {
-        return std::unexpected(InvariantFailure("mutation query has an invalid lexical parent"));
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "mutation query has an invalid lexical parent"));
       }
       if (declaration.parent.has_value()) {
         const std::size_t parent = declaration.parent->value();
         if (parent >= count || parent == index) {
-          return std::unexpected(InvariantFailure("query parent is out of range"));
+          return std::unexpected(
+              RecordInvariantFailure(error_slot, "query parent is out of range"));
         }
         if (parent >= index) {
           needs_reorder = true;
@@ -132,7 +135,8 @@ class PhysicalPlanBuilder final {
       }
     }
     if (order.size() != needed) {
-      return std::unexpected(InvariantFailure("query parent hierarchy contains a cycle"));
+      return std::unexpected(
+          RecordInvariantFailure(error_slot, "query parent hierarchy contains a cycle"));
     }
     return std::optional<std::vector<std::size_t>>{std::move(order)};
   }
@@ -151,20 +155,21 @@ class PhysicalPlanBuilder final {
     } else {
       impl = std::make_unique<PhysicalPlan::Impl>(std::move(logical_plan), options);
     }
-    const auto fail = [&](OptimizerError err) -> OptimizeLogicalPlanResult {
+    OptimizerErrorSlot error_slot{};
+    const auto fail = [&]() -> OptimizeLogicalPlanResult {
       if (recycled_storage != nullptr) {
         impl->ResetForPool();
         *recycled_storage = std::move(impl);
       }
-      return std::unexpected(std::move(err));
+      return std::unexpected(TakeRecordedOptimizerFailure(error_slot));
     };
     const LogicalPlan& logical_ref = AssumePresent(impl->logical_plan);
     const BoundSelect& bound = logical_ref.bound_select();
     const std::size_t count = bound.query_count();
     impl->nested_queries.resize(count - 1U);
-    auto plan_order = ComputeTopologicalQueryOrder(bound, 0U);
+    auto plan_order = ComputeTopologicalQueryOrder(error_slot, bound, 0U);
     if (!plan_order.has_value()) {
-      return fail(std::move(plan_order.error()));
+      return fail();
     }
     std::vector<std::optional<LogEst>> invocation_estimates;
     bool has_live_nested = false;
@@ -177,7 +182,7 @@ class PhysicalPlanBuilder final {
     if (has_live_nested) {
       invocation_estimates.resize(count);
     }
-    const auto build_one = [&](std::size_t index) -> std::expected<void, OptimizerError> {
+    const auto build_one = [&](std::size_t index) -> OptimizerExpected<void> {
       const BoundQueryId id{static_cast<std::uint32_t>(index)};
       PhysicalQueryPlan& query = index == 0U ? impl->root_query : impl->nested_queries[index - 1U];
       query.query = id;
@@ -187,20 +192,20 @@ class PhysicalPlanBuilder final {
       // Unemitted binding-only owners retain the native initial context.
       const LogEst outer_loops =
           invocation_estimates.empty() ? 0 : invocation_estimates[index].value_or(0);
-      return BuildQuery(LogicalQueryView{logical_ref, id}, &query, impl->options, outer_loops,
-                        invocation_estimates, &impl->recycled_where_loops,
+      return BuildQuery(error_slot, LogicalQueryView{logical_ref, id}, &query, impl->options,
+                        outer_loops, invocation_estimates, &impl->recycled_where_loops,
                         index == 0U ? &impl->pool : nullptr);
     };
     if (plan_order->has_value()) {
       for (const std::size_t index : **plan_order) {
-        if (auto built = build_one(index); !built.has_value()) {
-          return fail(std::move(built.error()));
+        if (const auto built = build_one(index); !built.has_value()) {
+          return fail();
         }
       }
     } else {
       for (std::size_t index = 0; index < count; ++index) {
-        if (auto built = build_one(index); !built.has_value()) {
-          return fail(std::move(built.error()));
+        if (const auto built = build_one(index); !built.has_value()) {
+          return fail();
         }
       }
     }
@@ -293,8 +298,8 @@ class PhysicalPlanBuilder final {
                                                  dependency);
   }
 
-  [[nodiscard]] static std::expected<void, OptimizerError> RecordCoreLoops(
-      const BoundQueryView& bound, std::size_t core_index,
+  [[nodiscard]] static OptimizerExpected<void> RecordCoreLoops(
+      OptimizerErrorSlot& error_slot, const BoundQueryView& bound, std::size_t core_index,
       std::optional<PhysicalAggregateStrategy> strategy, LogEst outer_loops, LogEst output,
       std::span<std::optional<LogEst>> invocations) {
     if (invocations.empty()) {
@@ -374,14 +379,15 @@ class PhysicalPlanBuilder final {
       }
     }
     if (!valid) {
-      return std::unexpected(InvariantFailure("nested query context has invalid dependencies"));
+      return std::unexpected(
+          RecordInvariantFailure(error_slot, "nested query context has invalid dependencies"));
     }
     return {};
   }
 
-  [[nodiscard]] static std::expected<void, OptimizerError> BuildQuery(
-      const LogicalQueryView& logical_plan, PhysicalQueryPlan* impl, OptimizerOptions options,
-      LogEst outer_loops, std::span<std::optional<LogEst>> invocations,
+  [[nodiscard]] static OptimizerExpected<void> BuildQuery(
+      OptimizerErrorSlot& error_slot, const LogicalQueryView& logical_plan, PhysicalQueryPlan* impl,
+      OptimizerOptions options, LogEst outer_loops, std::span<std::optional<LogEst>> invocations,
       ReadAccessCandidateList* recycled_loops = nullptr, PhysicalPlanPool* pool = nullptr) {
     if (const auto& recursive = logical_plan.bound_select().query().recursive;
         recursive != nullptr) {
@@ -403,8 +409,8 @@ class PhysicalPlanBuilder final {
            (recursive->limit->offset.has_value() &&
             !RecordExpressionLoops(logical_plan.bound_select(), *recursive->limit->offset,
                                    outer_loops, invocations)))) {
-        return std::unexpected(
-            InvariantFailure("recursive query limit has invalid nested dependencies"));
+        return std::unexpected(RecordInvariantFailure(
+            error_slot, "recursive query limit has invalid nested dependencies"));
       }
       impl->nodes.reserve(2U);
       impl->nodes.push_back(PhysicalNode{
@@ -433,8 +439,8 @@ class PhysicalPlanBuilder final {
             (inv.end_offset.has_value() &&
              !RecordExpressionLoops(logical_plan.bound_select(), *inv.end_offset, outer_loops,
                                     invocations))) {
-          return std::unexpected(
-              InvariantFailure("window frame offset has invalid nested dependencies"));
+          return std::unexpected(RecordInvariantFailure(
+              error_slot, "window frame offset has invalid nested dependencies"));
         }
       }
       impl->nodes.reserve(2U);
@@ -454,22 +460,23 @@ class PhysicalPlanBuilder final {
                              (limit->offset.has_value() &&
                               !RecordExpressionLoops(logical_plan.bound_select(), *limit->offset,
                                                      outer_loops, invocations)))) {
-      return std::unexpected(InvariantFailure("query limit has invalid nested dependencies"));
+      return std::unexpected(
+          RecordInvariantFailure(error_slot, "query limit has invalid nested dependencies"));
     }
     if (IsAdvancedLogicalPlan(logical_plan)) {
-      return BuildAdvanced(logical_plan, impl, options, outer_loops, invocations, recycled_loops,
-                           pool);
+      return BuildAdvanced(error_slot, logical_plan, impl, options, outer_loops, invocations,
+                           recycled_loops, pool);
     }
 
     NonjoinedCoreAccessAnalysis access{};
     if (auto analyzed =
-            AnalyzeNonjoinedCoreAccessInto(access, logical_plan.bound_select(), 0U, options,
-                                           outer_loops, std::nullopt, recycled_loops);
+            AnalyzeNonjoinedCoreAccessInto(error_slot, access, logical_plan.bound_select(), 0U,
+                                           options, outer_loops, std::nullopt, recycled_loops);
         !analyzed.has_value()) {
-      return std::unexpected(std::move(analyzed.error()));
+      return std::unexpected(analyzed.error());
     }
-    if (auto recorded = RecordCoreLoops(logical_plan.bound_select(), 0U, std::nullopt, outer_loops,
-                                        access.output_log_est, invocations);
+    if (auto recorded = RecordCoreLoops(error_slot, logical_plan.bound_select(), 0U, std::nullopt,
+                                        outer_loops, access.output_log_est, invocations);
         !recorded.has_value()) {
       return recorded;
     }
@@ -546,12 +553,13 @@ class PhysicalPlanBuilder final {
     if (ordered) {
       const LogicalOrderNode* logical_order = LogicalOrderOf(logical_plan);
       if (logical_order == nullptr) {
-        return std::unexpected{InvariantFailure("ordered logical plan has no order node")};
+        return std::unexpected{
+            RecordInvariantFailure(error_slot, "ordered logical plan has no order node")};
       }
       auto physical_order = BuildPhysicalSortNode(
-          *logical_order, input, logical_plan.bound_select(), access.ordered_prefix);
+          error_slot, *logical_order, input, logical_plan.bound_select(), access.ordered_prefix);
       if (!physical_order.has_value()) {
-        return std::unexpected(std::move(physical_order.error()));
+        return std::unexpected(physical_order.error());
       }
       impl->nodes.push_back(PhysicalNode{.payload = std::move(*physical_order)});
       input = PhysicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
@@ -590,11 +598,11 @@ class PhysicalPlanBuilder final {
       const PhysicalCoreAccessPlan& root_access = AssumePresent(impl->root_core_access);
       const std::span<const AccessPathCandidate> candidates{root_access.candidates};
       const std::span<const PhysicalCoreAccessPlan> core_accesses = CoreAccessPlans(*impl);
-      if (std::expected<void, OptimizerError> validated =
-              ValidatePhysicalPlan(logical_plan, impl->nodes, impl->root, candidates,
+      if (OptimizerExpected<void> validated =
+              ValidatePhysicalPlan(error_slot, logical_plan, impl->nodes, impl->root, candidates,
                                    root_access.selected_candidate, core_accesses, &access);
           !validated.has_value()) {
-        return std::unexpected{std::move(validated.error())};
+        return std::unexpected{validated.error()};
       }
     }
 #endif
@@ -608,14 +616,14 @@ class PhysicalPlanBuilder final {
     return {};
   }
 
-  [[nodiscard]] static std::expected<void, OptimizerError> BuildAdvanced(
-      const LogicalQueryView& logical_plan, PhysicalQueryPlan* impl, OptimizerOptions options,
-      LogEst outer_loops, std::span<std::optional<LogEst>> invocations,
+  [[nodiscard]] static OptimizerExpected<void> BuildAdvanced(
+      OptimizerErrorSlot& error_slot, const LogicalQueryView& logical_plan, PhysicalQueryPlan* impl,
+      OptimizerOptions options, LogEst outer_loops, std::span<std::optional<LogEst>> invocations,
       ReadAccessCandidateList* recycled_loops = nullptr, PhysicalPlanPool* pool = nullptr) {
     const auto cores = logical_plan.bound_select().query_cores();
-    auto native = NativeCompoundPlan::Build(logical_plan);
+    auto native = NativeCompoundPlan::Build(error_slot, logical_plan);
     if (!native.has_value()) {
-      return std::unexpected(std::move(native.error()));
+      return std::unexpected(native.error());
     }
     impl->nodes.reserve(logical_plan.nodes().size());
     constexpr std::size_t kInlineMapped = 32U;
@@ -699,26 +707,26 @@ class PhysicalPlanBuilder final {
         };
       }
       if (select != nullptr && select->aggregate.has_value()) {
-        if (auto aggregate = BuildAggregateCorePlanInto(aggregate_plans[core].emplace(),
+        if (auto aggregate = BuildAggregateCorePlanInto(error_slot, aggregate_plans[core].emplace(),
                                                         logical_plan.bound_select(), core, options,
                                                         outer_loops, order, recycled_loops);
             !aggregate.has_value()) {
-          return std::unexpected(std::move(aggregate.error()));
+          return std::unexpected(aggregate.error());
         }
       } else if (select != nullptr && select->table_sources.size() <= 1U) {
-        if (auto access = AnalyzeNonjoinedCoreAccessInto(nonjoined_plans[core].emplace(),
-                                                         logical_plan.bound_select(), core, options,
-                                                         outer_loops, order, recycled_loops);
+        if (auto access = AnalyzeNonjoinedCoreAccessInto(
+                error_slot, nonjoined_plans[core].emplace(), logical_plan.bound_select(), core,
+                options, outer_loops, order, recycled_loops);
             !access.has_value()) {
-          return std::unexpected(std::move(access.error()));
+          return std::unexpected(access.error());
         }
       }
       if (select != nullptr && select->table_sources.size() > 1U) {
-        if (auto joined = AnalyzeJoinedCoreAccessInto(joined_plans[core].emplace(),
+        if (auto joined = AnalyzeJoinedCoreAccessInto(error_slot, joined_plans[core].emplace(),
                                                       logical_plan.bound_select(), core, options,
                                                       outer_loops, order, recycled_loops);
             !joined.has_value()) {
-          return std::unexpected(std::move(joined.error()));
+          return std::unexpected(joined.error());
         }
       }
       LogEst output = 0;
@@ -730,7 +738,7 @@ class PhysicalPlanBuilder final {
         output = AssumePresent(nonjoined_plans[core]).output_log_est;
       }
       if (auto recorded = RecordCoreLoops(
-              logical_plan.bound_select(), core,
+              error_slot, logical_plan.bound_select(), core,
               has_agg(core) ? std::optional{AssumePresent(aggregate_plans[core]).strategy}
                             : std::nullopt,
               outer_loops, output, invocations);
@@ -740,8 +748,9 @@ class PhysicalPlanBuilder final {
     }
 
     if (native->has_value()) {
-      if (auto qualified = QualifyNativeCoreOrders(**native, logical_plan.bound_select(),
-                                                   aggregate_plans, nonjoined_plans, joined_plans);
+      if (auto qualified =
+              QualifyNativeCoreOrders(error_slot, **native, logical_plan.bound_select(),
+                                      aggregate_plans, nonjoined_plans, joined_plans);
           !qualified.has_value()) {
         return qualified;
       }
@@ -768,14 +777,14 @@ class PhysicalPlanBuilder final {
         InputOrderedPrefix(logical_plan.bound_select(), aggregate_plans, joined_plans);
     std::size_t compound_index = 0;
     const auto logical_nodes = logical_plan.nodes();
-    const auto push_node = [&](PhysicalNodePayload payload) -> std::expected<void, OptimizerError> {
+    const auto push_node = [&](PhysicalNodePayload payload) -> OptimizerExpected<void> {
       impl->nodes.push_back(PhysicalNode{.payload = std::move(payload)});
       return {};
     };
     for (std::size_t logical_index = 0; logical_index < logical_nodes.size(); ++logical_index) {
       const LogicalNode& logical = logical_nodes[logical_index];
       auto emitted = std::visit(
-          [&](const auto& node) -> std::expected<void, OptimizerError> {
+          [&](const auto& node) -> OptimizerExpected<void> {
             using Node = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<Node, LogicalSingleRowNode>) {
               if (has_nonjoined(node.core_index)) {
@@ -869,17 +878,18 @@ class PhysicalPlanBuilder final {
                     BuildNonjoinedAccessLeaf(AssumePresent(nonjoined_plans[node.core_index])));
               }
               if (!has_joined(node.core_index)) {
-                return std::unexpected(InvariantFailure("joined scan has no core access analysis"));
+                return std::unexpected(
+                    RecordInvariantFailure(error_slot, "joined scan has no core access analysis"));
               }
 #ifdef NDEBUG
-              auto selected = TakeJoinedAccessLeaf(*joined_plans[node.core_index],
+              auto selected = TakeJoinedAccessLeaf(error_slot, *joined_plans[node.core_index],
                                                    logical_plan.bound_select(), node.source, pool);
 #else
-              auto selected = BuildJoinedAccessLeaf(*joined_plans[node.core_index],
+              auto selected = BuildJoinedAccessLeaf(error_slot, *joined_plans[node.core_index],
                                                     logical_plan.bound_select(), node.source);
 #endif
               if (!selected.has_value()) {
-                return std::unexpected(std::move(selected.error()));
+                return std::unexpected(selected.error());
               }
               return push_node(std::move(*selected));
             } else if constexpr (std::is_same_v<Node, LogicalJoinNode>) {
@@ -887,14 +897,16 @@ class PhysicalPlanBuilder final {
                   std::get_if<LogicalScanNode>(&logical_nodes[node.right.value()].payload);
               if (right == nullptr || joined_plans.empty() ||
                   !joined_plans[node.core_index].has_value()) {
-                return std::unexpected(InvariantFailure("join has no selected source analysis"));
+                return std::unexpected(
+                    RecordInvariantFailure(error_slot, "join has no selected source analysis"));
               }
               std::vector<PhysicalJoinPredicatePlacement> join_predicates =
                   PublishJoinedPredicates(*joined_plans[node.core_index], right->source, pool);
               const auto& core = std::get<BoundSelectCore>(cores[node.core_index]);
               const auto position = SourcePosition(core.table_sources, right->source);
               if (!position.has_value()) {
-                return std::unexpected(InvariantFailure("join has no declared right source"));
+                return std::unexpected(
+                    RecordInvariantFailure(error_slot, "join has no declared right source"));
               }
               return push_node(PhysicalNestedLoopJoinNode{
                   .left = mapped[node.left.value()],
@@ -907,11 +919,11 @@ class PhysicalPlanBuilder final {
             } else if constexpr (std::is_same_v<Node, LogicalFilterNode>) {
               const LogicalNodePayload& source = logical_nodes[node.input.value()].payload;
               if (const auto* join = std::get_if<LogicalJoinNode>(&source); join != nullptr) {
-                auto published = PublishJoinedFilter(*joined_plans[join->core_index],
+                auto published = PublishJoinedFilter(error_slot, *joined_plans[join->core_index],
                                                      logical_plan.bound_select(),
                                                      mapped[node.input.value()], pool);
                 if (!published.has_value()) {
-                  return std::unexpected(std::move(published.error()));
+                  return std::unexpected(published.error());
                 }
                 return push_node(std::move(*published));
               }
@@ -954,10 +966,10 @@ class PhysicalPlanBuilder final {
                   .core_index = node.core_index,
               });
             } else if constexpr (std::is_same_v<Node, LogicalOrderNode>) {
-              auto selected = BuildPhysicalSortNode(node, mapped[node.input.value()],
+              auto selected = BuildPhysicalSortNode(error_slot, node, mapped[node.input.value()],
                                                     logical_plan.bound_select(), ordered_prefix);
               if (!selected.has_value()) {
-                return std::unexpected(std::move(selected.error()));
+                return std::unexpected(selected.error());
               }
               return push_node(std::move(*selected));
             } else if constexpr (std::is_same_v<Node, LogicalOutputNode>) {
@@ -999,10 +1011,10 @@ class PhysicalPlanBuilder final {
                 for (std::size_t core = 0; core < node.core_layouts.size(); ++core) {
                   const auto& layout = node.core_layouts[core];
                   auto selected = BuildPhysicalOrderLayout(
-                      logical_plan.bound_select(), layout, ordered_prefix,
+                      error_slot, logical_plan.bound_select(), layout, ordered_prefix,
                       logical_plan.bound_select().order_by(), core == 0U ? pool : nullptr);
                   if (!selected.has_value()) {
-                    return std::unexpected(std::move(selected.error()));
+                    return std::unexpected(selected.error());
                   }
                   const bool bounded =
                       ordered_union_all_runtime_limit ||
@@ -1059,7 +1071,7 @@ class PhysicalPlanBuilder final {
           },
           logical.payload);
       if (!emitted.has_value()) {
-        return std::unexpected(std::move(emitted.error()));
+        return std::unexpected(emitted.error());
       }
       mapped_raw[logical_index] = static_cast<std::uint32_t>(impl->nodes.size() - 1U);
     }
@@ -1118,11 +1130,12 @@ class PhysicalPlanBuilder final {
         candidates = core_accesses.front().candidates;
         selected_candidate = core_accesses.front().selected_candidate;
       }
-      std::expected<void, OptimizerError> validated = ValidatePhysicalPlan(
-          logical_plan, impl->nodes, impl->root, candidates, selected_candidate, core_accesses,
-          nullptr, aggregate_plans, nonjoined_plans, joined_plans, impl->core_orders);
+      OptimizerExpected<void> validated =
+          ValidatePhysicalPlan(error_slot, logical_plan, impl->nodes, impl->root, candidates,
+                               selected_candidate, core_accesses, nullptr, aggregate_plans,
+                               nonjoined_plans, joined_plans, impl->core_orders);
       if (!validated.has_value()) {
-        return std::unexpected{std::move(validated.error())};
+        return std::unexpected{validated.error()};
       }
     }
 #endif
@@ -1440,8 +1453,9 @@ class PhysicalStatementPlanBuilder final {
 
     auto impl = std::make_unique<PhysicalMutationPlan::Impl>(std::move(logical_plan),
                                                              std::move(payload), options);
-    if (auto queries = BuildMutationQueries(*impl); !queries.has_value()) {
-      return std::unexpected(std::move(queries.error()));
+    OptimizerErrorSlot error_slot{};
+    if (const auto queries = BuildMutationQueries(error_slot, *impl); !queries.has_value()) {
+      return std::unexpected(TakeRecordedOptimizerFailure(error_slot));
     }
     MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PlannerWork, 1U);
     return PhysicalStatementPlan{
@@ -1450,8 +1464,8 @@ class PhysicalStatementPlanBuilder final {
     };
   }
 
-  [[nodiscard]] static std::expected<void, OptimizerError> BuildMutationQueries(
-      PhysicalMutationPlan::Impl& impl) {
+  [[nodiscard]] static OptimizerExpected<void> BuildMutationQueries(
+      OptimizerErrorSlot& error_slot, PhysicalMutationPlan::Impl& impl) {
     const BoundSelect* owner = impl.logical_plan.query_owner();
     if (owner == nullptr || owner->query_count() <= 1U) {
       return {};
@@ -1514,14 +1528,15 @@ class PhysicalStatementPlanBuilder final {
       }
     }
     if (!valid) {
-      return std::unexpected(InvariantFailure("mutation has invalid nested query dependencies"));
+      return std::unexpected(
+          RecordInvariantFailure(error_slot, "mutation has invalid nested query dependencies"));
     }
     impl.nested_queries.resize(owner->query_count() - 1U);
-    auto plan_order = PhysicalPlanBuilder::ComputeTopologicalQueryOrder(*owner, 1U);
+    auto plan_order = PhysicalPlanBuilder::ComputeTopologicalQueryOrder(error_slot, *owner, 1U);
     if (!plan_order.has_value()) {
-      return std::unexpected(std::move(plan_order.error()));
+      return std::unexpected(plan_order.error());
     }
-    const auto build_nested = [&](std::size_t query_index) -> std::expected<void, OptimizerError> {
+    const auto build_nested = [&](std::size_t query_index) -> OptimizerExpected<void> {
       const BoundQueryId id{static_cast<std::uint32_t>(query_index)};
       PhysicalQueryPlan& query = impl.nested_queries[query_index - 1U];
       query.query = id;
@@ -1529,8 +1544,8 @@ class PhysicalStatementPlanBuilder final {
         return {};
       }
       return PhysicalPlanBuilder::BuildQuery(
-          LogicalQueryView{*owner, impl.logical_plan.query_plan(id)}, &query, impl.options,
-          invocations[id.value()].value_or(0), invocations);
+          error_slot, LogicalQueryView{*owner, impl.logical_plan.query_plan(id)}, &query,
+          impl.options, invocations[id.value()].value_or(0), invocations);
     };
     if (plan_order->has_value()) {
       for (const std::size_t query_index : **plan_order) {

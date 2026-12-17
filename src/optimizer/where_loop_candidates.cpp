@@ -1425,8 +1425,9 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
   if (declaration.kind == BoundSourceKind::VirtualTable) {
     const auto joins = plan_.JoinKinds(core_.table_sources.size());
     if (SourceJoinPreservesRight(joins[position]) && declaration.virtual_without_rowid) {
-      error_ = OptimizerFailure(OptimizerErrorCode::InvalidInput,
-                                "RIGHT JOIN is not supported on WITHOUT ROWID virtual tables");
+      static_cast<void>(
+          RecordOptimizerFailure(error_slot_, OptimizerErrorCode::InvalidInput,
+                                 "RIGHT JOIN is not supported on WITHOUT ROWID virtual tables"));
       return false;
     }
     auto visitor = [&](BoundSourceId dep) {
@@ -1469,11 +1470,10 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
     for (const SourceMask cand_prereqs : candidate_masks) {
       auto probed = ProbeVirtualTable(cand_prereqs, core_.table_sources.size() == 1U, position);
       if (!probed.has_value()) {
-        if (probed.error().code == OptimizerErrorCode::InvalidInput) {
-          last_vtab_err = probed.error();
+        if (CurrentOptimizerErrorCode(error_slot_) == OptimizerErrorCode::InvalidInput) {
+          last_vtab_err = TakeRecordedOptimizerFailure(error_slot_);
           continue;
         }
-        error_ = std::move(probed.error());
         return false;
       }
       const auto est_rows = probed->plan->estimated_rows > 0
@@ -1500,8 +1500,12 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
       inserted_any = true;
     }
     if (!inserted_any) {
-      error_ = last_vtab_err.value_or(OptimizerFailure(
-          OptimizerErrorCode::InvalidInput, "virtual table BestIndex found no usable plan"));
+      if (last_vtab_err.has_value()) {
+        static_cast<void>(RecordOptimizerError(error_slot_, std::move(*last_vtab_err)));
+      } else {
+        static_cast<void>(RecordOptimizerFailure(error_slot_, OptimizerErrorCode::InvalidInput,
+                                                 "virtual table BestIndex found no usable plan"));
+      }
       return false;
     }
     return true;
@@ -1510,8 +1514,8 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
   if (decl.indexed_by.has_value()) {
     if (!source.table.has_value()) {
       const auto& index = catalog_->index(*decl.indexed_by);
-      error_ =
-          OptimizerFailure(OptimizerErrorCode::InvalidInput, "cannot use index: " + index.name);
+      static_cast<void>(RecordOptimizerFailureOwned(error_slot_, OptimizerErrorCode::InvalidInput,
+                                                    "cannot use index: " + index.name));
       return false;
     }
     const auto& table = catalog_->table(*source.table);
@@ -1521,8 +1525,8 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
         (index.partial_predicate.has_value() &&
          !PartialIndexImpliedByTerms(bound_, core_, position,
                                      plan_.JoinKinds(core_.table_sources.size()), terms_, index))) {
-      error_ =
-          OptimizerFailure(OptimizerErrorCode::InvalidInput, "cannot use index: " + index.name);
+      static_cast<void>(RecordOptimizerFailureOwned(error_slot_, OptimizerErrorCode::InvalidInput,
+                                                    "cannot use index: " + index.name));
       return false;
     }
     ReadAccessCandidate loop{
@@ -1597,7 +1601,7 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
   });
 }
 
-std::expected<VirtualTableCandidatePlan, OptimizerError> WhereLoopBuilder::ProbeVirtualTable(
+OptimizerExpected<VirtualTableCandidatePlan> WhereLoopBuilder::ProbeVirtualTable(
     SourceMask ready, bool allow_order_by, std::size_t source_position) {
   const BoundTableSource& decl = core_.table_sources[source_position];
   const auto joins = plan_.JoinKinds(core_.table_sources.size());
@@ -1607,8 +1611,9 @@ std::expected<VirtualTableCandidatePlan, OptimizerError> WhereLoopBuilder::Probe
                                                  ? reg->FindEponymousTable(decl.virtual_module_name)
                                                  : reg->FindConnectedTable(decl.virtual_table_name);
   if (vtab == nullptr) {
-    return std::unexpected(OptimizerFailure(
-        OptimizerErrorCode::InvalidInput, "virtual table instance is unavailable during planning"));
+    return std::unexpected(
+        RecordOptimizerFailure(error_slot_, OptimizerErrorCode::InvalidInput,
+                               "virtual table instance is unavailable during planning"));
   }
 
   VirtualTableIndexInfo info;
@@ -1802,8 +1807,8 @@ std::expected<VirtualTableCandidatePlan, OptimizerError> WhereLoopBuilder::Probe
 
   info.constraint_usage.resize(info.constraints.size());
   if (auto st = vtab->BestIndex(info); !st.has_value()) {
-    return std::unexpected(
-        OptimizerFailure(OptimizerErrorCode::InvalidInput, st.error().message()));
+    return std::unexpected(RecordOptimizerFailure(error_slot_, OptimizerErrorCode::InvalidInput,
+                                                  st.error().message()));
   }
   // If a residual WHERE term was not omitted, never allow LIMIT/OFFSET pushdown to truncate
   // unfiltered output prematurely (retry BestIndex once without LIMIT/OFFSET). Note: per SQLite
@@ -1844,8 +1849,8 @@ std::expected<VirtualTableCandidatePlan, OptimizerError> WhereLoopBuilder::Probe
         info.estimated_rows = 1'000'000;
         info.idx_flags = 0U;
         if (auto st = vtab->BestIndex(info); !st.has_value()) {
-          return std::unexpected(
-              OptimizerFailure(OptimizerErrorCode::InvalidInput, st.error().message()));
+          return std::unexpected(RecordOptimizerFailure(
+              error_slot_, OptimizerErrorCode::InvalidInput, st.error().message()));
         }
       }
     }
@@ -1857,8 +1862,8 @@ std::expected<VirtualTableCandidatePlan, OptimizerError> WhereLoopBuilder::Probe
     const int argv_idx = info.constraint_usage[i].argv_index;
     if (argv_idx < 0 || argv_idx > max_allowed) {
       return std::unexpected(
-          OptimizerFailure(OptimizerErrorCode::InvalidInput,
-                           "virtual table BestIndex returned out-of-range argvIndex"));
+          RecordOptimizerFailure(error_slot_, OptimizerErrorCode::InvalidInput,
+                                 "virtual table BestIndex returned out-of-range argvIndex"));
     }
     if (argv_idx > max_argv) {
       max_argv = argv_idx;
@@ -1874,14 +1879,14 @@ std::expected<VirtualTableCandidatePlan, OptimizerError> WhereLoopBuilder::Probe
       const auto& bound_expr = bindings[i].expr;
       if (!info.constraints[i].usable || !bound_expr.has_value()) {
         return std::unexpected(
-            OptimizerFailure(OptimizerErrorCode::InvalidInput,
-                             "virtual table BestIndex selected an unusable constraint"));
+            RecordOptimizerFailure(error_slot_, OptimizerErrorCode::InvalidInput,
+                                   "virtual table BestIndex selected an unusable constraint"));
       }
       const auto slot = static_cast<std::size_t>(usage.argv_index - 1);
       if (assigned[slot]) {
         return std::unexpected(
-            OptimizerFailure(OptimizerErrorCode::InvalidInput,
-                             "virtual table BestIndex assigned duplicate argvIndex slots"));
+            RecordOptimizerFailure(error_slot_, OptimizerErrorCode::InvalidInput,
+                                   "virtual table BestIndex assigned duplicate argvIndex slots"));
       }
       filter_args[slot] = *bound_expr;
       assigned[slot] = true;
@@ -1895,9 +1900,9 @@ std::expected<VirtualTableCandidatePlan, OptimizerError> WhereLoopBuilder::Probe
   }
   for (const bool ok : assigned) {
     if (!ok) {
-      return std::unexpected(
-          OptimizerFailure(OptimizerErrorCode::InvalidInput,
-                           "virtual table BestIndex produced non-contiguous argvIndex slots"));
+      return std::unexpected(RecordOptimizerFailure(
+          error_slot_, OptimizerErrorCode::InvalidInput,
+          "virtual table BestIndex produced non-contiguous argvIndex slots"));
     }
   }
 
@@ -1919,19 +1924,19 @@ std::expected<VirtualTableCandidatePlan, OptimizerError> WhereLoopBuilder::Probe
   };
 }
 
-std::expected<void, OptimizerError> WhereLoopBuilder::CompleteVirtualTable(
-    ReadAccessCandidate& loop, SourceMask ready) {
+OptimizerExpected<void> WhereLoopBuilder::CompleteVirtualTable(ReadAccessCandidate& loop,
+                                                               SourceMask ready) {
   auto probed = ProbeVirtualTable(ready, core_.table_sources.size() == 1U, loop.source_position);
   if (!probed.has_value()) {
-    return std::unexpected(std::move(probed.error()));
+    return std::unexpected(probed.error());
   }
   loop.virtual_table = probed->plan;
   loop.payload = std::move(*probed);
   return {};
 }
 
-std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAccessCandidate& loop,
-                                                                        SourceMask ready) {
+OptimizerExpected<void> WhereLoopBuilder::CompleteAutomatic(ReadAccessCandidate& loop,
+                                                            SourceMask ready) {
   auto& automatic = std::get<AutomaticCandidatePlan>(loop.payload);
   if (!automatic.completed.has_value()) {
     automatic.completed.emplace(PhysicalAutomaticIndexNode{
@@ -1992,7 +1997,8 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAcce
           return true;
         });
     if (auto_node.equalities.empty()) {
-      return std::unexpected(InvariantFailure("selected automatic loop has no available key"));
+      return std::unexpected(
+          RecordInvariantFailure(error_slot_, "selected automatic loop has no available key"));
     }
   }
   if (table == nullptr) {
@@ -2010,8 +2016,9 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAcce
     }
     if (auto_node.equalities.size() + auto_node.covering_columns.size() >
         kMaximumRecordFieldCount) {
-      return std::unexpected(OptimizerFailure(OptimizerErrorCode::UnsupportedFeature,
-                                              "automatic index exceeds record field limit"));
+      return std::unexpected(RecordOptimizerFailure(error_slot_,
+                                                    OptimizerErrorCode::UnsupportedFeature,
+                                                    "automatic index exceeds record field limit"));
     }
   } else {
     auto required = DiscoverRequiredSourceValues(bound_, source.id, *table, terms_, {}, &core_);
@@ -2038,8 +2045,9 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAcce
     }
     const std::size_t key_cols = auto_node.range.has_value() ? 1U : auto_node.equalities.size();
     if (key_cols + auto_node.covering_columns.size() + 1U > kMaximumRecordFieldCount) {
-      return std::unexpected(OptimizerFailure(OptimizerErrorCode::UnsupportedFeature,
-                                              "automatic index exceeds record field limit"));
+      return std::unexpected(RecordOptimizerFailure(error_slot_,
+                                                    OptimizerErrorCode::UnsupportedFeature,
+                                                    "automatic index exceeds record field limit"));
     }
   }
   loop.published.equality_term_count = static_cast<std::uint32_t>(auto_node.equalities.size());

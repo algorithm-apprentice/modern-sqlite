@@ -27,17 +27,17 @@ BindExpected<std::vector<std::string>> StatementBinder::PrepareViewColumns(ViewI
   const ActiveViewGuard guard{.stack = active_views_};
 
   StatementBinder child(view_tree, impl_, catalog_, environment_, options_, next_source_id_,
-                        active_views_, next_values_producer_id_);
+                        active_views_, next_values_producer_id_, &error_slot());
   child.restrict_to_main_schema_ = restrict_to_main_schema_ || view.scope == SchemaScope::Main;
   child.parameter_bindings_.resize(view_tree.expressions().size());
   child.query_source_preparations_.resize(view_tree.select_queries().size());
   child.query_bindings_.resize(view_tree.select_queries().size());
   if (auto with_ok = child.ValidateAllWithClauseDuplicates(); !with_ok.has_value()) {
-    return std::unexpected(std::move(with_ok.error()));
+    return std::unexpected(with_ok.error());
   }
   if (child.NeedsConstructionNormalization()) {
     if (auto norm = child.NormalizeConstruction(); !norm.has_value()) {
-      return std::unexpected(std::move(norm.error()));
+      return std::unexpected(norm.error());
     }
   }
   const SelectStatement& query = view_tree.select_query(create_view->query);
@@ -45,11 +45,11 @@ BindExpected<std::vector<std::string>> StatementBinder::PrepareViewColumns(ViewI
   if (auto expanded =
           child.PrepareSources(SourceQueryPreparation{.syntax = &query, .prepared = &prepared});
       !expanded.has_value()) {
-    return std::unexpected(std::move(expanded.error()));
+    return std::unexpected(expanded.error());
   }
   auto columns = child.PrepareDerivedTableColumns(create_view->query);
   if (!columns.has_value()) {
-    return std::unexpected(std::move(columns.error()));
+    return std::unexpected(columns.error());
   }
   if (!view.column_names.empty()) {
     if (view.column_names.size() != columns->size()) {
@@ -84,11 +84,11 @@ BindExpected<BoundQueryId> StatementBinder::BindViewSubquery(ViewId view_id, Sou
   const ActiveViewGuard guard{.stack = active_views_};
 
   StatementBinder child(view_tree, impl_, catalog_, environment_, options_, next_source_id_,
-                        active_views_, next_values_producer_id_);
+                        active_views_, next_values_producer_id_, &error_slot());
   child.restrict_to_main_schema_ = restrict_to_main_schema_ || view.scope == SchemaScope::Main;
   auto bound = child.BindViewRootAsNestedQuery(create_view->query, active_query_, span);
   if (!bound.has_value()) {
-    return std::unexpected(std::move(bound.error()));
+    return std::unexpected(bound.error());
   }
   core_metadata_.resize(impl_->query_cores.size());
   return *bound;
@@ -229,7 +229,7 @@ BindExpected<BoundQueryId> StatementBinder::BindTempSchemaSubquery(SourceSpan sp
     for (std::size_t i = 0; i < 5U; ++i) {
       auto null_expr = append_lit(SqlValue{}, kColAffinities[i]);
       if (!null_expr.has_value()) {
-        return std::unexpected(std::move(null_expr.error()));
+        return std::unexpected(null_expr.error());
       }
       results.push_back(BoundResultColumn{
           .expression = *null_expr,
@@ -239,7 +239,7 @@ BindExpected<BoundQueryId> StatementBinder::BindTempSchemaSubquery(SourceSpan sp
     }
     auto where_false = append_lit(SqlValue::Integer(0), TypeAffinity::Integer);
     if (!where_false.has_value()) {
-      return std::unexpected(std::move(where_false.error()));
+      return std::unexpected(where_false.error());
     }
     impl_->query_cores.emplace_back(BoundSelectCore{
         .result_columns = results,
@@ -279,7 +279,7 @@ BindExpected<BoundQueryId> StatementBinder::BindViewRootAsNestedQuery(SelectQuer
         BinderError(BindErrorCode::InternalInvariant, span, "bound query identity overflow"));
   }
   if (auto with_ok = ValidateAllWithClauseDuplicates(); !with_ok.has_value()) {
-    return std::unexpected(std::move(with_ok.error()));
+    return std::unexpected(with_ok.error());
   }
   for (const Expression& expr : tree_.expressions()) {
     if (std::holds_alternative<VariableExpression>(expr.payload)) {
@@ -308,13 +308,13 @@ BindExpected<BoundQueryId> StatementBinder::BindViewRootAsNestedQuery(SelectQuer
 
   if (NeedsConstructionNormalization()) {
     if (auto norm = NormalizeConstruction(); !norm.has_value()) {
-      return std::unexpected(std::move(norm.error()));
+      return std::unexpected(norm.error());
     }
   }
 
   if (auto bound = BindQueryWithSourceTypeInfo(tree_.select_query(view_query), false, view_query);
       !bound.has_value()) {
-    return std::unexpected(std::move(bound.error()));
+    return std::unexpected(bound.error());
   }
   for (std::size_t idx = expr_begin; idx < impl_->expression_origins.size(); ++idx) {
     impl_->expression_origins[idx].reset();
@@ -325,7 +325,7 @@ BindExpected<BoundQueryId> StatementBinder::BindViewRootAsNestedQuery(SelectQuer
 BindExpected<BoundSchemaDdl> StatementBinder::RunCreateView() {
   const auto& view = std::get<CreateViewStatement>(tree_.statement());
   if (auto env = ValidateEnvironment(); !env.has_value()) {
-    return std::unexpected(std::move(env.error()));
+    return std::unexpected(env.error());
   }
   for (const Expression& expr : tree_.expressions()) {
     if (std::holds_alternative<VariableExpression>(expr.payload)) {
@@ -335,7 +335,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateView() {
   }
   BindExpected<DecodedNameParts> parts = NameParts(view.name);
   if (!parts.has_value()) {
-    return std::unexpected(std::move(parts.error()));
+    return std::unexpected(parts.error());
   }
   if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, view.name.span,
@@ -390,11 +390,11 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateView() {
     };
     for (const SelectStatement& sq : tree_.select_queries()) {
       if (auto ok = check_core_for_temp_ref(sq.first); !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
       for (const CompoundTerm& term : sq.compounds) {
         if (auto ok = check_core_for_temp_ref(term.core); !ok.has_value()) {
-          return std::unexpected(std::move(ok.error()));
+          return std::unexpected(ok.error());
         }
       }
     }
@@ -442,7 +442,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateView() {
     }
   }
   if (auto with_ok = ValidateAllWithClauseDuplicates(); !with_ok.has_value()) {
-    return std::unexpected(std::move(with_ok.error()));
+    return std::unexpected(with_ok.error());
   }
   const std::size_t retained_begin = view.name.parts.back().begin().value();
   const std::size_t retained_end = view.span.end().value();
@@ -465,11 +465,11 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateView() {
 BindExpected<BoundSchemaDdl> StatementBinder::RunDropView() {
   const auto& drop = std::get<DropStatement>(tree_.statement());
   if (auto env = ValidateEnvironment(); !env.has_value()) {
-    return std::unexpected(std::move(env.error()));
+    return std::unexpected(env.error());
   }
   BindExpected<DecodedNameParts> parts = NameParts(drop.name);
   if (!parts.has_value()) {
-    return std::unexpected(std::move(parts.error()));
+    return std::unexpected(parts.error());
   }
   if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, drop.name.span,
@@ -551,7 +551,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunDropView() {
 BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
   const auto& trigger = std::get<CreateTriggerStatement>(tree_.statement());
   if (auto env = ValidateEnvironment(); !env.has_value()) {
-    return std::unexpected(std::move(env.error()));
+    return std::unexpected(env.error());
   }
   for (const Expression& expr : tree_.expressions()) {
     if (std::holds_alternative<VariableExpression>(expr.payload)) {
@@ -561,7 +561,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
   }
   BindExpected<DecodedNameParts> name_parts = NameParts(trigger.name);
   if (!name_parts.has_value()) {
-    return std::unexpected(std::move(name_parts.error()));
+    return std::unexpected(name_parts.error());
   }
   if (name_parts->empty() || name_parts->size() > 2U) {
     return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, trigger.name.span,
@@ -608,7 +608,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
   }
   BindExpected<DecodedNameParts> target_parts = NameParts(trigger.target);
   if (!target_parts.has_value()) {
-    return std::unexpected(std::move(target_parts.error()));
+    return std::unexpected(target_parts.error());
   }
   if (target_parts->empty() || target_parts->size() > 2U) {
     return std::unexpected(
@@ -685,7 +685,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
     }
   }
   for (const TriggerBodyStatement& body_stmt : trigger.body) {
-    const auto check_unqualified = [](const QualifiedName& qname) -> BindExpected<void> {
+    const auto check_unqualified = [this](const QualifiedName& qname) -> BindExpected<void> {
       if (qname.parts.size() != 1U) {
         return std::unexpected(BinderError(
             BindErrorCode::UnsupportedFeature, qname.span,
@@ -700,7 +700,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
                                            "cannot use RETURNING in a trigger"));
       }
       if (auto ok = check_unqualified(ins->table); !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
     } else if (const auto* upd = std::get_if<UpdateStatement>(&body_stmt); upd != nullptr) {
       if (!upd->returning.empty()) {
@@ -708,7 +708,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
                                            "cannot use RETURNING in a trigger"));
       }
       if (auto ok = check_unqualified(upd->table); !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
     } else if (const auto* del = std::get_if<DeleteStatement>(&body_stmt); del != nullptr) {
       if (!del->returning.empty()) {
@@ -716,12 +716,12 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
                                            "cannot use RETURNING in a trigger"));
       }
       if (auto ok = check_unqualified(del->table); !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
     }
   }
   if (auto with_ok = ValidateAllWithClauseDuplicates(); !with_ok.has_value()) {
-    return std::unexpected(std::move(with_ok.error()));
+    return std::unexpected(with_ok.error());
   }
   const std::string canonical_target = target_table.has_value()
                                            ? catalog_->table(*target_table).name
@@ -748,11 +748,11 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
 BindExpected<BoundSchemaDdl> StatementBinder::RunDropTrigger() {
   const auto& drop = std::get<DropStatement>(tree_.statement());
   if (auto env = ValidateEnvironment(); !env.has_value()) {
-    return std::unexpected(std::move(env.error()));
+    return std::unexpected(env.error());
   }
   BindExpected<DecodedNameParts> parts = NameParts(drop.name);
   if (!parts.has_value()) {
-    return std::unexpected(std::move(parts.error()));
+    return std::unexpected(parts.error());
   }
   if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, drop.name.span,

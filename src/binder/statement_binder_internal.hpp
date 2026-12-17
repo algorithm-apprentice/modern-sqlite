@@ -5,12 +5,14 @@
 
 namespace modern_sqlite::binder_detail {
 
-class StatementBinder final {
+class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorContext {
  public:
   StatementBinder(SyntaxTree tree, CatalogSnapshotPtr catalog, BindEnvironment environment,
                   BindOptions options, const TriggerBindContext* trigger_context = nullptr,
                   std::unique_ptr<BoundSelect::Impl> recycled_impl = nullptr)
-      : owned_impl_(recycled_impl != nullptr
+      : OwnedBindErrorSlot(),
+        BindErrorContext(OwnedBindErrorSlot::owned_error_slot_),
+        owned_impl_(recycled_impl != nullptr
                         ? (recycled_impl->Reinitialize(std::move(tree)), std::move(recycled_impl))
                         : std::make_unique<BoundSelect::Impl>(std::move(tree))),
         impl_(owned_impl_.get()),
@@ -71,8 +73,10 @@ class StatementBinder final {
   StatementBinder(const SyntaxTree& view_tree, BoundSelect::Impl* shared_impl,
                   CatalogSnapshotPtr catalog, BindEnvironment environment, BindOptions options,
                   std::uint32_t* shared_next_source_id, std::vector<ViewId>* shared_active_views,
-                  std::uint32_t* shared_next_values_producer_id)
-      : impl_(shared_impl),
+                  std::uint32_t* shared_next_values_producer_id, BindErrorSlot* shared_error_slot)
+      : OwnedBindErrorSlot(),
+        BindErrorContext(*shared_error_slot),
+        impl_(shared_impl),
         tree_(view_tree),
         catalog_(std::move(catalog)),
         environment_(environment),
@@ -81,6 +85,10 @@ class StatementBinder final {
         next_source_id_(shared_next_source_id),
         active_views_(shared_active_views),
         next_values_producer_id_(shared_next_values_producer_id) {}
+
+  [[nodiscard]] BindExpected<BoundSelect> RunSelectInternal();
+
+  [[nodiscard]] BindExpected<BoundStatement> RunStatementInternal();
 
   [[nodiscard]] BindExpected<std::vector<std::string>> PrepareViewColumns(ViewId view_id,
                                                                           SourceSpan span);
@@ -188,14 +196,16 @@ class StatementBinder final {
 
   [[nodiscard]] BindExpected<void> MaterializeInsertDefaults(BoundInsert::Impl& insert);
 
-  [[nodiscard]] static BindExpected<SqlValue> MaterializeSyntaxConstant(
-      const SyntaxTree& tree, ExpressionId id, ConstantSyntaxOrigin origin);
+  [[nodiscard]] BindExpected<SqlValue> MaterializeSyntaxConstant(const SyntaxTree& tree,
+                                                                 ExpressionId id,
+                                                                 ConstantSyntaxOrigin origin) const;
 
-  [[nodiscard]] static BindExpected<SqlValue> MaterializeSyntaxConstantLeaf(
-      const SyntaxTree& tree, ExpressionId id, ConstantSyntaxOrigin origin);
+  [[nodiscard]] BindExpected<SqlValue> MaterializeSyntaxConstantLeaf(
+      const SyntaxTree& tree, ExpressionId id, ConstantSyntaxOrigin origin) const;
 
-  [[nodiscard]] static BindExpected<std::shared_ptr<const SqlValue>> MaterializeConstantDefault(
-      const SyntaxTree& tree, ExpressionId id, TypeAffinity affinity, ConstantSyntaxOrigin origin);
+  [[nodiscard]] BindExpected<std::shared_ptr<const SqlValue>> MaterializeConstantDefault(
+      const SyntaxTree& tree, ExpressionId id, TypeAffinity affinity,
+      ConstantSyntaxOrigin origin) const;
 
   [[nodiscard]] bool LimitsAreRepresentable() const noexcept;
 
@@ -515,8 +525,8 @@ class StatementBinder final {
 
   [[nodiscard]] BindExpected<void> FinishSelectQueryCore(SelectQuantifier quantifier);
 
-  [[nodiscard]] bool CheckNativeOnScope(BoundExpressionId id, bool has_right, SourceSpan span,
-                                        std::optional<BindError>& error) const;
+  [[nodiscard]] BindExpected<void> CheckNativeOnScope(BoundExpressionId id, bool has_right,
+                                                      SourceSpan span) const;
 
   [[nodiscard]] BindExpected<void> BindSelectCoreBody(const SelectCore& core,
                                                       const PreparedSelectCore& prepared);
@@ -626,7 +636,7 @@ class StatementBinder final {
     return SourceSpanText(tree_, span);
   }
 
-  [[nodiscard]] static BindExpected<std::string> Dequote(const SyntaxTree& tree, SourceSpan span) {
+  [[nodiscard]] BindExpected<std::string> Dequote(const SyntaxTree& tree, SourceSpan span) const {
     return DequoteSourceToken(tree, span);
   }
 
@@ -945,8 +955,8 @@ class StatementBinder final {
       const TableSource& source, const TableSourceDefinition& definition,
       std::optional<BoundQueryId> bound_subquery = std::nullopt);
 
-  [[nodiscard]] BindError SchemaLookupError(BindErrorCode code, SourceSpan span,
-                                            std::string detail) const;
+  [[nodiscard]] BindFailure SchemaLookupError(BindErrorCode code, SourceSpan span,
+                                              std::string detail) const;
 
   [[nodiscard]] BindExpected<TableSourceDefinition> NoSuchTable(SourceSpan span) const;
 
@@ -1120,14 +1130,14 @@ class StatementBinder final {
 
   [[nodiscard]] bool ResolutionHeightAllowed(std::size_t height) const noexcept;
 
-  [[nodiscard]] BindError ResolutionHeightError(SourceSpan span) const;
+  [[nodiscard]] BindFailure ResolutionHeightError(SourceSpan span) const;
 
   [[nodiscard]] BindExpected<void> ValidateResolutionHeight(std::size_t height,
                                                             SourceSpan span) const;
 
-  [[nodiscard]] static BindExpected<BoundExpressionId> RejectExpression(BindErrorCode code,
-                                                                        const SourceSpan& span,
-                                                                        std::string_view message);
+  [[nodiscard]] BindExpected<BoundExpressionId> RejectExpression(BindErrorCode code,
+                                                                 const SourceSpan& span,
+                                                                 std::string_view message) const;
 
   [[nodiscard]] BindExpected<BoundExpressionId> RejectResolutionHeight(
       const SourceSpan& span) const;
@@ -1225,8 +1235,8 @@ class StatementBinder final {
 
   [[nodiscard]] BindingStep CompleteNameBindingWithoutValue() const;
 
-  [[nodiscard]] static BindExpected<BoundExpressionId> RequireBindingValue(
-      BindExpected<BindingCompletion> completion, SourceSpan span);
+  [[nodiscard]] BindExpected<BoundExpressionId> RequireBindingValue(
+      BindExpected<BindingCompletion> completion, SourceSpan span) const;
 
   template <BindingPurpose purpose = BindingPurpose::Executable>
   [[nodiscard]] BindExpected<BindingOutput<purpose>> BindExpression(ExpressionId id,
@@ -1301,16 +1311,15 @@ class StatementBinder final {
     if (result.has_value()) {
       return {};
     }
-    if (result.error().code == BindErrorCode::InternalInvariant ||
-        result.error().value_requirement) {
-      return std::unexpected(std::move(result.error()));
+    if (CurrentErrorCode() == BindErrorCode::InternalInvariant || CurrentErrorRequiresValue()) {
+      return std::unexpected(result.error());
     }
-    ordinary_names_->error = std::move(result.error());
+    ordinary_names_->error = TakeFailure();
     return {};
   }
 
-  [[nodiscard]] static BindExpected<BoundExpressionId> RejectAggregateMisuse(
-      const AggregateFunction& function, SourceSpan span);
+  [[nodiscard]] BindExpected<BoundExpressionId> RejectAggregateMisuse(
+      const AggregateFunction& function, SourceSpan span) const;
 
   [[nodiscard]] BindingStepResult BeginFunctionBinding(BindingFrame& frame,
                                                        const FunctionCallExpression& call,
@@ -1363,9 +1372,9 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<void> ValidateLiteralToken(const LiteralExpression& literal,
                                                         bool allow_default_name = false) const;
 
-  [[nodiscard]] static BindExpected<void> ValidateLiteralToken(const SyntaxTree& tree,
-                                                               const LiteralExpression& literal,
-                                                               bool allow_default_name);
+  [[nodiscard]] BindExpected<void> ValidateLiteralToken(const SyntaxTree& tree,
+                                                        const LiteralExpression& literal,
+                                                        bool allow_default_name) const;
 
   [[nodiscard]] BindExpected<BoundExpressionId> BindVariable(ExpressionId id,
                                                              const VariableExpression&,
@@ -1537,7 +1546,8 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<BoundExpressionId> NoSuchFunction(SourceSpan span,
                                                                const std::string_view& name) const;
 
-  [[nodiscard]] BindError NoSuchFunctionError(SourceSpan span, const std::string_view& name) const;
+  [[nodiscard]] BindFailure NoSuchFunctionError(SourceSpan span,
+                                                const std::string_view& name) const;
 
   [[nodiscard]] bool FunctionNameExists(const std::string_view& name) const noexcept;
 
@@ -1789,7 +1799,8 @@ extern template BindExpected<StatementBinder::BindingOutput<BindingPurpose::Comp
 StatementBinder::BindExpression<BindingPurpose::ComparisonNames>(ExpressionId, BindScope,
                                                                  std::size_t);
 
-[[nodiscard]] BindExpected<double> ParseSchemaLikelihoodProbability(const SyntaxTree& tree,
+[[nodiscard]] BindExpected<double> ParseSchemaLikelihoodProbability(BindErrorSlot& error_slot,
+                                                                    const SyntaxTree& tree,
                                                                     ExpressionId id,
                                                                     SourceSpan error_span);
 

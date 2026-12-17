@@ -2,7 +2,7 @@
 
 namespace modern_sqlite::syntax_detail {
 
-std::expected<ResultColumn, ParseError> Parser::ParseResultColumn() {
+std::expected<ResultColumn, ParseFailure> Parser::ParseResultColumn() {
   const bool wildcard = Peek().kind == TokenKind::Asterisk ||
                         (IsNameToken(Peek().kind, NameClass::Nm) &&
                          Peek(1).kind == TokenKind::Dot && Peek(2).kind == TokenKind::Asterisk);
@@ -35,7 +35,7 @@ std::expected<ResultColumn, ParseError> Parser::ParseResultColumn() {
       .alias = *alias,
   };
 }
-std::expected<IndexHint, ParseError> Parser::ParseOptionalIndexHint() {
+std::expected<IndexHint, ParseFailure> Parser::ParseOptionalIndexHint() {
   if (Peek().kind == TokenKind::Not && Peek(1).kind == TokenKind::Indexed) {
     const Token not_tok = Consume();
     const Token idx_tok = Consume();
@@ -63,7 +63,7 @@ std::expected<IndexHint, ParseError> Parser::ParseOptionalIndexHint() {
   return IndexHint{};
 }
 
-std::expected<void, ParseError> Parser::ParseOptionalJoinConstraint(
+std::expected<void, ParseFailure> Parser::ParseOptionalJoinConstraint(
     std::optional<ExpressionId>& on, std::optional<JoinUsingClause>& using_clause,
     ByteOffset& end) {
   if (ConsumeIf(TokenKind::On)) {
@@ -106,7 +106,7 @@ std::expected<void, ParseError> Parser::ParseOptionalJoinConstraint(
   return {};
 }
 
-std::expected<TableSource, ParseError> Parser::ParseTableSource() {
+std::expected<TableSource, ParseFailure> Parser::ParseTableSource() {
   QualifiedName name;
   std::optional<SelectQueryId> subquery;
   std::optional<SourceSpan> subquery_span;
@@ -207,8 +207,8 @@ std::expected<TableSource, ParseError> Parser::ParseTableSource() {
   };
 }
 
-std::expected<void, ParseError> Parser::ParseFromJoinList(std::vector<TableSource>& out,
-                                                          std::size_t depth) {
+std::expected<void, ParseFailure> Parser::ParseFromJoinList(std::vector<TableSource>& out,
+                                                            std::size_t depth) {
   const auto is_join_continuation = [&]() noexcept -> bool {
     return Peek().kind == TokenKind::Comma || Peek().kind == TokenKind::Join ||
            (Peek().kind == TokenKind::JoinKeyword &&
@@ -220,7 +220,7 @@ std::expected<void, ParseError> Parser::ParseFromJoinList(std::vector<TableSourc
              EqualsAsciiCaseInsensitive(Text(Peek()), "natural")));
   };
   const auto parse_item = [&](SourceJoinKind join_kind, std::optional<SourceSpan> join_span,
-                              bool natural) -> std::expected<void, ParseError> {
+                              bool natural) -> std::expected<void, ParseFailure> {
     if (Peek().kind == TokenKind::LeftParenthesis && !IsQueryStart(Peek(1).kind)) {
       const Token left = Peek();
       if (depth + 1U >= RemainingParserDepth()) {
@@ -386,7 +386,7 @@ std::expected<void, ParseError> Parser::ParseFromJoinList(std::vector<TableSourc
   }
   return {};
 }
-std::expected<LimitClause, ParseError> Parser::ParseLimitClause() {
+std::expected<LimitClause, ParseFailure> Parser::ParseLimitClause() {
   const Token limit_keyword = Consume();
   ExpressionResult first = ParseGeneralExpression();
   if (!first.has_value()) {
@@ -422,7 +422,7 @@ std::expected<LimitClause, ParseError> Parser::ParseLimitClause() {
       .syntax = syntax,
   };
 }
-std::expected<NullOrder, ParseError> Parser::ParseNullOrder() {
+std::expected<NullOrder, ParseFailure> Parser::ParseNullOrder() {
   if (!ConsumeIf(TokenKind::Nulls)) {
     return NullOrder::Default;
   }
@@ -434,12 +434,12 @@ std::expected<NullOrder, ParseError> Parser::ParseNullOrder() {
   }
   return std::unexpected(Unexpected(Peek(), ParseExpectation::Expression));
 }
-std::expected<OrderingTerm, ParseError> Parser::ParseOrderingTerm(std::size_t recursion_depth) {
+std::expected<OrderingTerm, ParseFailure> Parser::ParseOrderingTerm(std::size_t recursion_depth) {
   const ByteOffset begin = Peek().span.begin();
   return FinishOrderingTerm(begin, ParseExpression(0, ExpressionOptions{}, recursion_depth));
 }
-std::expected<OrderingTerm, ParseError> Parser::FinishOrderingTerm(ByteOffset begin,
-                                                                   ExpressionResult expression) {
+std::expected<OrderingTerm, ParseFailure> Parser::FinishOrderingTerm(ByteOffset begin,
+                                                                     ExpressionResult expression) {
   if (!expression.has_value()) {
     return std::unexpected(expression.error());
   }
@@ -455,7 +455,7 @@ std::expected<OrderingTerm, ParseError> Parser::FinishOrderingTerm(ByteOffset be
       .null_order = *null_order,
   };
 }
-std::expected<std::vector<OrderingTerm>, ParseError> Parser::ParseOrderByClause(
+std::expected<std::vector<OrderingTerm>, ParseFailure> Parser::ParseOrderByClause(
     std::size_t recursion_depth) {
   static_cast<void>(Consume());
   TokenResult by = Expect(TokenKind::By, ParseExpectation::Expression);
@@ -479,7 +479,7 @@ std::expected<std::vector<OrderingTerm>, ParseError> Parser::ParseOrderByClause(
   } while (ConsumeIf(TokenKind::Comma));
   return terms;
 }
-std::expected<std::vector<ExpressionId>, ParseError> Parser::ParseNonemptyExpressionList(
+std::expected<std::vector<ExpressionId>, ParseFailure> Parser::ParseNonemptyExpressionList(
     std::size_t recursion_depth) {
   if (options_.maximum_columns == 0U) {
     return std::unexpected(ResourceLimit(Peek()));
@@ -506,7 +506,7 @@ std::expected<std::vector<ExpressionId>, ParseError> Parser::ParseNonemptyExpres
   }
   return expressions;
 }
-std::expected<std::vector<NamedWindowDefinition>, ParseError> Parser::ParseWindowClause() {
+std::expected<std::vector<NamedWindowDefinition>, ParseFailure> Parser::ParseWindowClause() {
   static_cast<void>(Consume());
   std::vector<NamedWindowDefinition> windows;
   do {
@@ -663,7 +663,7 @@ QueryCoreResult Parser::ParseSimpleSelectCore() {
       .limit = limit,
   };
 }
-std::expected<std::vector<ExpressionId>, ParseError> Parser::ParseValuesRow() {
+std::expected<std::vector<ExpressionId>, ParseFailure> Parser::ParseValuesRow() {
   TokenResult left = Expect(TokenKind::LeftParenthesis, ParseExpectation::Expression);
   if (!left.has_value()) {
     return std::unexpected(left.error());
@@ -751,7 +751,7 @@ CompoundOperatorResult Parser::ParseCompoundOperator() {
 SourceSpan Parser::QueryCoreSpan(const QueryCore& core) {
   return std::visit([](const auto& value) { return value.span; }, core);
 }
-std::expected<WithClause, ParseError> Parser::ParseWithClause() {
+std::expected<WithClause, ParseFailure> Parser::ParseWithClause() {
   const Token with_keyword = Consume();
   const bool recursive = ConsumeIf(TokenKind::Recursive);
   std::vector<CommonTableExpression> expressions;

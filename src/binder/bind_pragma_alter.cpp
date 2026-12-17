@@ -9,11 +9,11 @@ namespace modern_sqlite::binder_detail {
 BindExpected<BoundPragma> StatementBinder::RunPragma() {
   const auto& pragma = std::get<PragmaStatement>(tree_.statement());
   if (auto env = ValidateEnvironment(); !env.has_value()) {
-    return std::unexpected(std::move(env.error()));
+    return std::unexpected(env.error());
   }
   BindExpected<DecodedNameParts> parts = NameParts(pragma.name);
   if (!parts.has_value()) {
-    return std::unexpected(std::move(parts.error()));
+    return std::unexpected(parts.error());
   }
   if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(
@@ -352,7 +352,7 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
 BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
   const auto& alter = std::get<AlterTableStatement>(tree_.statement());
   if (auto env = ValidateEnvironment(); !env.has_value()) {
-    return std::unexpected(std::move(env.error()));
+    return std::unexpected(env.error());
   }
   for (const Expression& expr : tree_.expressions()) {
     if (std::holds_alternative<VariableExpression>(expr.payload)) {
@@ -362,7 +362,7 @@ BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
   }
   BindExpected<DecodedNameParts> parts = NameParts(alter.table);
   if (!parts.has_value()) {
-    return std::unexpected(std::move(parts.error()));
+    return std::unexpected(parts.error());
   }
   if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(
@@ -414,7 +414,7 @@ BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
       rename_tbl != nullptr) {
     auto new_name = Dequote(rename_tbl->new_name);
     if (!new_name.has_value()) {
-      return std::unexpected(std::move(new_name.error()));
+      return std::unexpected(new_name.error());
     }
     if (HasSqlitePrefix(*new_name)) {
       return std::unexpected(
@@ -450,11 +450,11 @@ BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
       rename_col != nullptr) {
     auto old_name = Dequote(rename_col->old_name);
     if (!old_name.has_value()) {
-      return std::unexpected(std::move(old_name.error()));
+      return std::unexpected(old_name.error());
     }
     auto new_name = Dequote(rename_col->new_name);
     if (!new_name.has_value()) {
-      return std::unexpected(std::move(new_name.error()));
+      return std::unexpected(new_name.error());
     }
     const std::optional<ColumnId> col_id = catalog_->FindColumn(*table_id, *old_name);
     if (!col_id.has_value()) {
@@ -497,7 +497,7 @@ BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
     const ColumnDefinition& column = add_col->column;
     auto col_name = Dequote(column.name);
     if (!col_name.has_value()) {
-      return std::unexpected(std::move(col_name.error()));
+      return std::unexpected(col_name.error());
     }
     if (catalog_->FindColumn(*table_id, *col_name).has_value()) {
       return std::unexpected(SchemaLookupError(BindErrorCode::DuplicateColumn, column.name,
@@ -556,15 +556,15 @@ BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
                  collate != nullptr) {
         auto coll_name = Dequote(collate->collation);
         if (!coll_name.has_value()) {
-          return std::unexpected(std::move(coll_name.error()));
+          return std::unexpected(coll_name.error());
         }
         if (auto coll = InternCollation(*coll_name, collate->collation); !coll.has_value()) {
-          return std::unexpected(std::move(coll.error()));
+          return std::unexpected(coll.error());
         }
       } else if (const auto* def = std::get_if<DefaultColumnConstraint>(&constraint.payload);
                  def != nullptr) {
         if (auto ok = ValidateCreateDefault(def->expression, *col_name); !ok.has_value()) {
-          return std::unexpected(std::move(ok.error()));
+          return std::unexpected(ok.error());
         }
         default_expr = def->expression;
       } else if (const auto* check = std::get_if<CheckColumnConstraint>(&constraint.payload);
@@ -572,7 +572,7 @@ BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
         if (auto ok = ValidateCreateCheckExpression(check->expression, all_column_names,
                                                     !table.without_rowid);
             !ok.has_value()) {
-          return std::unexpected(std::move(ok.error()));
+          return std::unexpected(ok.error());
         }
         has_check = true;
       } else if (const auto* gen = std::get_if<GeneratedColumnConstraint>(&constraint.payload);
@@ -601,7 +601,7 @@ BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
       }
       if (auto ok = ValidateCreateGeneratedExpression(*generated_expr, all_column_names);
           !ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(ok.error());
       }
       // Check for direct self-reference to the newly added column.
       std::vector<ExpressionId> worklist{*generated_expr};
@@ -696,7 +696,7 @@ BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
   const auto& drop_col = std::get<AlterTableDropColumn>(alter.action);
   auto col_name = Dequote(drop_col.column_name);
   if (!col_name.has_value()) {
-    return std::unexpected(std::move(col_name.error()));
+    return std::unexpected(col_name.error());
   }
   const std::optional<ColumnId> col_id = catalog_->FindColumn(*table_id, *col_name);
   if (!col_id.has_value()) {

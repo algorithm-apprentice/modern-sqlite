@@ -81,7 +81,10 @@ enum class EmptyGroupAggregateDefault : std::uint8_t {
 
 }  // namespace
 
-struct SubqueryDecorrelator final {
+struct SubqueryDecorrelator final : protected BindErrorContext {
+  SubqueryDecorrelator(BindErrorSlot& slot, BoundSelect::Impl* impl_ptr) noexcept
+      : BindErrorContext(slot), impl(impl_ptr) {}
+
   BoundSelect::Impl* impl = nullptr;
 
   [[nodiscard]] BoundQuery& Query(BoundQueryId id) noexcept {
@@ -176,7 +179,7 @@ struct SubqueryDecorrelator final {
     auto null_lit =
         AppendExpression(op_span, BoundLiteralExpression{}, BoundExpressionProperties{});
     if (!null_lit.has_value()) {
-      return std::unexpected(std::move(null_lit.error()));
+      return std::unexpected(null_lit.error());
     }
     const BoundExpressionProperties props{
         .affinity = TypeAffinity::None,
@@ -570,7 +573,7 @@ struct SubqueryDecorrelator final {
       auto next = CloneWithAggregateRemap(child, agg_remap, clear_aggregate_flags, alias_context,
                                           cache, depth + 1U);
       if (!next.has_value()) {
-        return std::unexpected(std::move(next.error()));
+        return std::unexpected(next.error());
       }
       if (*next != child) {
         child = *next;
@@ -653,7 +656,7 @@ struct SubqueryDecorrelator final {
         },
         *cloned_payload);
     if (!status.has_value()) {
-      return std::unexpected(std::move(status.error()));
+      return std::unexpected(status.error());
     }
     if (!changed && !clear_aggregate_flags) {
       cache.emplace(id.value(), id);
@@ -668,7 +671,7 @@ struct SubqueryDecorrelator final {
     new_props.on_origin.reset();
     auto created = AppendExpression(expr_span, std::move(*cloned_payload), new_props, std::nullopt);
     if (!created.has_value()) {
-      return std::unexpected(std::move(created.error()));
+      return std::unexpected(created.error());
     }
     cache.emplace(id.value(), *created);
     return *created;
@@ -972,24 +975,24 @@ struct SubqueryDecorrelator final {
       }
       auto merged = AppendLogicalAnd(*build_where, cond);
       if (!merged.has_value()) {
-        return std::unexpected(std::move(merged.error()));
+        return std::unexpected(merged.error());
       }
       build_where = *merged;
       return {};
     };
     for (const BoundExpressionId r : residual_where) {
       if (auto added = append_where(r); !added.has_value()) {
-        return std::unexpected(std::move(added.error()));
+        return std::unexpected(added.error());
       }
     }
     for (const ExtractedKey& k : extracted_keys) {
       if (k.reject_null) {
         auto nn = AppendIsNotNull(k.inner_expr, k.collation);
         if (!nn.has_value()) {
-          return std::unexpected(std::move(nn.error()));
+          return std::unexpected(nn.error());
         }
         if (auto added = append_where(*nn); !added.has_value()) {
-          return std::unexpected(std::move(added.error()));
+          return std::unexpected(added.error());
         }
       }
     }
@@ -1029,7 +1032,7 @@ struct SubqueryDecorrelator final {
                                         },
                                         aff_props);
         if (!wrapped.has_value()) {
-          return std::unexpected(std::move(wrapped.error()));
+          return std::unexpected(wrapped.error());
         }
         key_out_expr = *wrapped;
         runtime_build_aff = TypeAffinity::None;
@@ -1095,7 +1098,7 @@ struct SubqueryDecorrelator final {
             inv_span, BoundAggregateCallExpression{.invocation = new_inv_id, .owner = build_qid},
             call_props);
         if (!call_expr.has_value()) {
-          return std::unexpected(std::move(call_expr.error()));
+          return std::unexpected(call_expr.error());
         }
         new_agg_calls.emplace(old_inv_id.value(), *call_expr);
 
@@ -1112,7 +1115,7 @@ struct SubqueryDecorrelator final {
             AppendExpression(inv_span, BoundLiteralExpression{.value = std::move(empty_val)},
                              BoundExpressionProperties{.affinity = empty_aff});
         if (!lit_expr.has_value()) {
-          return std::unexpected(std::move(lit_expr.error()));
+          return std::unexpected(lit_expr.error());
         }
         empty_agg_lits.emplace(old_inv_id.value(), *lit_expr);
       }
@@ -1121,14 +1124,14 @@ struct SubqueryDecorrelator final {
       auto remapped_res = CloneWithAggregateRemap(inner_copy.result_columns[0].expression,
                                                   new_agg_calls, false, build_qid, remap_cache);
       if (!remapped_res.has_value()) {
-        return std::unexpected(std::move(remapped_res.error()));
+        return std::unexpected(remapped_res.error());
       }
       std::optional<BoundExpressionId> remapped_having;
       if (old_agg.having.has_value()) {
         auto rh =
             CloneWithAggregateRemap(*old_agg.having, new_agg_calls, false, build_qid, remap_cache);
         if (!rh.has_value()) {
-          return std::unexpected(std::move(rh.error()));
+          return std::unexpected(rh.error());
         }
         remapped_having = *rh;
       }
@@ -1162,7 +1165,7 @@ struct SubqueryDecorrelator final {
             res_span, BoundConditionalExpression{.arguments = {*remapped_having, *remapped_res}},
             cond_props);
         if (!guarded.has_value()) {
-          return std::unexpected(std::move(guarded.error()));
+          return std::unexpected(guarded.error());
         }
         val_col.expression = *guarded;
       } else {
@@ -1174,7 +1177,7 @@ struct SubqueryDecorrelator final {
       auto eg_expr = CloneWithAggregateRemap(inner_copy.result_columns[0].expression,
                                              empty_agg_lits, true, std::nullopt, empty_cache);
       if (!eg_expr.has_value()) {
-        return std::unexpected(std::move(eg_expr.error()));
+        return std::unexpected(eg_expr.error());
       }
       const auto is_pure_constant = [&](BoundExpressionId e) -> bool {
         const ExprInspect info = InspectExpr(e, inner_sources, parent_sources, qid, parent_qid);
@@ -1190,7 +1193,7 @@ struct SubqueryDecorrelator final {
         auto eg_hav = CloneWithAggregateRemap(*old_agg.having, empty_agg_lits, true, std::nullopt,
                                               empty_cache);
         if (!eg_hav.has_value()) {
-          return std::unexpected(std::move(eg_hav.error()));
+          return std::unexpected(eg_hav.error());
         }
         if (!is_pure_constant(*eg_hav)) {
           return false;
@@ -1282,12 +1285,12 @@ struct SubqueryDecorrelator final {
       const BoundQueryId qid{static_cast<std::uint32_t>(qi)};
       auto dec = TryDecorrelateQuery(qid, recursive_step_queries);
       if (!dec.has_value()) {
-        return std::unexpected(std::move(dec.error()));
+        return std::unexpected(dec.error());
       }
     }
     return {};
   }
-  [[nodiscard]] static BindExpected<void> RunFor(BoundSelect& select) {
+  [[nodiscard]] static BindExpected<void> RunFor(BindErrorSlot& error_slot, BoundSelect& select) {
     if (select.impl_ == nullptr || select.impl_->nested_queries.empty()) {
       return {};
     }
@@ -1299,13 +1302,13 @@ struct SubqueryDecorrelator final {
     if (!any_candidate) {
       return {};
     }
-    SubqueryDecorrelator decorrelator{.impl = select.impl_.get()};
+    SubqueryDecorrelator decorrelator{error_slot, select.impl_.get()};
     return decorrelator.Run();
   }
 };
 
-BindExpected<void> RunSubqueryDecorrelation(BoundSelect& select) {
-  return SubqueryDecorrelator::RunFor(select);
+BindExpected<void> RunSubqueryDecorrelation(BindErrorSlot& error_slot, BoundSelect& select) {
+  return SubqueryDecorrelator::RunFor(error_slot, select);
 }
 
 }  // namespace modern_sqlite::binder_detail
