@@ -6,6 +6,79 @@
 
 namespace modern_sqlite::lowering_detail {
 
+template <typename Emitter>
+inline LoweringResult<void> PlanLowerer::EmitOnceGeneration(std::vector<OnceExpressionSite>& sites,
+                                                            bool replay, OnceEmissionForm form,
+                                                            Emitter&& emit) {
+  for (auto* active = statement_.once_generation; active != nullptr; active = active->parent) {
+    if (&active->sites == &sites) {
+      return std::unexpected(InternalFailure("once definition is recursively emitted"));
+    }
+  }
+  OnceGenerationTraversal traversal{
+      .sites = sites, .parent = statement_.once_generation, .replay = replay, .form = form};
+  struct RestoreTraversal {
+    OnceGenerationTraversal*& current;
+    OnceGenerationTraversal* previous;
+    ~RestoreTraversal() { current = previous; }
+  };
+  const RestoreTraversal restore{
+      .current = statement_.once_generation,
+      .previous = std::exchange(statement_.once_generation, &traversal),
+  };
+  if (auto emitted = emit(); !emitted.has_value()) {
+    return emitted;
+  }
+  if (traversal.next_site != traversal.sites.size()) {
+    return std::unexpected(InternalFailure("once generation count differs"));
+  }
+  return {};
+}
+
+template <NonBranchInstructionOp Op>
+inline LoweringResult<void> PlanLowerer::Append(Op&& op) {
+  using Decayed = std::decay_t<Op>;
+  const bool needs_slow = [&]() noexcept -> bool {
+    if constexpr (std::is_same_v<Decayed, OpenReadCursorInstruction> ||
+                  std::is_same_v<Decayed, CloseCursorInstruction>) {
+      return !materialized_cursors_.empty();
+    } else if constexpr (std::is_same_v<Decayed, ResultRowInstruction>) {
+      return read_registers_->row_destination.has_value() ||
+             (bound_select_ != nullptr &&
+              bound_select_->query().destination != BoundQueryDestination::Client);
+    } else if constexpr (std::is_same_v<Decayed, HaltInstruction>) {
+      return read_registers_->row_destination.has_value() ||
+             (bound_select_ != nullptr &&
+              bound_select_->query().destination != BoundQueryDestination::Client) ||
+             !owned_decorrelated_queries_.empty();
+    } else if constexpr (std::is_same_v<Decayed, CallScalarInstruction> ||
+                         std::is_same_v<Decayed, CallColumnScalarInstruction> ||
+                         std::is_same_v<Decayed, CheckInsertRowIdInstruction> ||
+                         std::is_same_v<Decayed, CheckUniqueIndexInstruction> ||
+                         std::is_same_v<Decayed, EvaluateWindowInstruction>) {
+      return statement_.write_statement;
+    } else {
+      return false;
+    }
+  }();
+  if (!needs_slow && builder_.has_value() && builder_->CanFastAppendInsn()) [[likely]] {
+    const bool appended = builder_->TryAppendSimpleFast(std::forward<Op>(op));
+    assert(appended);
+    (void)appended;
+    return {};
+  }
+  return Append(Instruction{std::forward<Op>(op)});
+}
+
+inline LoweringResult<Label> PlanLowerer::CreateLabel() {
+  if (builder_.has_value()) [[likely]] {
+    if (auto fast = builder_->TryCreateLabelFast(); fast.has_value()) [[likely]] {
+      return *fast;
+    }
+  }
+  return CreateLabelSlow();
+}
+
 inline LoweringResult<void> PlanLowerer::BindLabel(Label label) {
   if (builder_.has_value() && builder_->TryBindLabelFast(label)) [[likely]] {
     return {};
@@ -32,6 +105,15 @@ inline LoweringResult<void> PlanLowerer::EmitJumpIf(RegisterId input, JumpCondit
     return {};
   }
   return EmitJumpIfSlow(input, condition, target);
+}
+
+inline LoweringResult<RegisterId> PlanLowerer::Home(BoundExpressionId id) {
+  if (id.value() < expressions_.size() &&
+      expression_register_blocks_.size() == expressions_.size() &&
+      std::holds_alternative<std::monostate>(statement_.expression_register_owner)) [[likely]] {
+    return RegisterId{id.value()};
+  }
+  return ExpressionRegister(id, ExpressionRegisterUse::Home);
 }
 
 inline std::optional<std::size_t> PlanLowerer::ExpressionArgumentCount(

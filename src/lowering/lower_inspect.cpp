@@ -36,7 +36,7 @@ LoweringResult<void> PlanLowerer::EmitProjectionValue(BoundExpressionId expressi
   return EmitExpression(expression, destination);
 }
 
-PlanLowerer::ReadEmissionBinding PlanLowerer::CurrentReadEmissionBinding() noexcept {
+ReadEmissionBinding PlanLowerer::CurrentReadEmissionBinding() noexcept {
   return ReadEmissionBinding{
       .frame = this,
       .registers = read_registers_,

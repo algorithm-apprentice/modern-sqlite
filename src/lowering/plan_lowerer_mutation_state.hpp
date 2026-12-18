@@ -1,9 +1,12 @@
 #ifndef MODERN_SQLITE_SRC_LOWERING_PLAN_LOWERER_MUTATION_STATE_HPP_
 #define MODERN_SQLITE_SRC_LOWERING_PLAN_LOWERER_MUTATION_STATE_HPP_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <vector>
 
 #include "modern_sqlite/binder/bound_statement.hpp"
@@ -11,6 +14,22 @@
 #include "modern_sqlite/catalog/catalog.hpp"
 
 namespace modern_sqlite::lowering_detail {
+
+enum class PointMutationKind : std::uint8_t {
+  Delete,
+  Update,
+};
+
+struct UpsertHandlerLabels {
+  Label entry;
+  Label skip_row;
+  bool insert_preapply_affinity = false;
+};
+
+struct MutationIndexValueRegisters {
+  std::optional<RegisterId> first_values{};
+  RegisterId rowid;
+};
 
 struct MutationIndexCursor {
   std::size_t target_index;
@@ -30,6 +49,14 @@ struct CheckRegisterBinding {
   std::size_t column_count = 0;
   std::optional<ColumnId> rowid_alias{};
 };
+
+template <typename Input>
+[[nodiscard]] inline std::optional<BoundExpressionId> EffectiveMutationExpression(
+    std::span<const Input> inputs, BoundMutationField field) noexcept {
+  const auto found = std::ranges::find_if(
+      inputs, [&](const Input& input) { return input.effective && input.target == field; });
+  return found != inputs.end() ? std::optional{found->expression} : std::nullopt;
+}
 
 // Outlined mutation/DDL lowering state so SELECT lowering frames neither construct nor destroy
 // these 36 fields.

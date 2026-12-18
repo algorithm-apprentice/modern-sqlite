@@ -1,5 +1,6 @@
 #include <ranges>
 
+#include "modern_sqlite/base/compiler_continuation.hpp"
 #include "plan_lowerer_internal.hpp"
 
 namespace modern_sqlite::lowering_internal {
@@ -1102,7 +1103,7 @@ bool PlanLowerer::IsReachedFunctionRoot(const BoundExpression& expression) noexc
           std::holds_alternative<BoundLikelihoodExpression>(expression.payload));
 }
 
-LoweringResult<std::optional<PlanLowerer::EntryConstantLabels>>
+LoweringResult<std::optional<EntryConstantLabels>>
 PlanLowerer::BeginInvocationValueInitialization() {
   statement_.has_function_once_candidates =
       std::ranges::any_of(expressions_, IsReachedFunctionRoot);

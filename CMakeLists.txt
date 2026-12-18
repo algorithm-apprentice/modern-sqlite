@@ -1595,6 +1595,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_window.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/native_truth.hpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowerer_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowerer_mutation_state.hpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowerer_state.hpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowerer_streaming_templates.hpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering_internal.hpp"
