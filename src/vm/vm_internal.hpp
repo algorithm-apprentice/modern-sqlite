@@ -1452,15 +1452,23 @@ struct Vm::Impl {
   [[nodiscard]] vm_detail::DispatchResult SetRecordField(RegisterId destination,
                                                          const RecordFieldView& field);
 
-  [[nodiscard]] const SqlValue& Register(RegisterId register_id) const noexcept;
+  [[nodiscard]] const SqlValue& Register(RegisterId register_id) const noexcept {
+    return registers_[register_id.value()];
+  }
 
-  [[nodiscard]] vm_detail::RuntimeCursor& Cursor(CursorId cursor_id) noexcept;
+  [[nodiscard]] vm_detail::RuntimeCursor& Cursor(CursorId cursor_id) noexcept {
+    return cursors_[cursor_id.value()];
+  }
 
-  [[nodiscard]] EphemeralRelation& Relation(RelationId id) noexcept;
+  [[nodiscard]] EphemeralRelation& Relation(RelationId id) noexcept {
+    return vm_detail::VerifiedOpen(relations_[id.value()]);
+  }
 
   void InvalidateRelationBorrower(RelationId id) noexcept;
 
-  [[nodiscard]] vm_detail::RuntimeWriteCursor& WriteCursor(WriteCursorId cursor_id) noexcept;
+  [[nodiscard]] vm_detail::RuntimeWriteCursor& WriteCursor(WriteCursorId cursor_id) noexcept {
+    return write_cursors_[cursor_id.value()];
+  }
   void DeactivatePeekSingleRowCursor(vm_detail::RuntimeCursor& rt) noexcept {
     if (rt.peek_single_row_active) {
       rt.peek_single_row_active = false;
@@ -1478,6 +1486,9 @@ struct Vm::Impl {
   [[nodiscard]] Result<IndexBtreeWriter*> RequireIndexWriter(WriteCursorId cursor_id);
   [[nodiscard]] Status MaterializePeekSingleRowCursor(CursorId cursor_id,
                                                       std::optional<std::int64_t> seek_rowid);
+  [[nodiscard]] Status OpenReadCursorMaterialized(CursorId cursor_id);
+  [[nodiscard]] vm_detail::DispatchResult ExecuteReadFieldSlow(
+      const ReadFieldInstruction& operation, vm_detail::ColumnFunctionConsumer* consumer);
 
   [[nodiscard]] static bool HasPhysicalNeighbor(const vm_detail::RuntimeCursor& runtime) noexcept;
 
@@ -1611,16 +1622,6 @@ struct Vm::Impl {
                                                std::uint64_t step_count, bool& matched_out);
   [[nodiscard]] bool ExecFastNextHashJoinSlow(const vm_detail::FastOp& op, std::uint64_t step_count,
                                               bool& matched_out);
-  [[nodiscard]] FastHandledOutcome ExecStepOpenRead(const OpenReadCursorInstruction& op,
-                                                    std::uint32_t next_pc,
-                                                    std::uint64_t step_count);
-  [[nodiscard]] FastHandledOutcome ExecStepNullRow(const NullRowInstruction& op, FastStepLoc loc);
-  [[nodiscard]] FastHandledOutcome ExecStepSeekRowIdSlow(const SeekRowIdInstruction& op,
-                                                         std::int64_t key_int, FastStepLoc loc,
-                                                         bool& found_out);
-  [[nodiscard]] bool ExecStepDispatchFallback(std::uint32_t next_pc, std::uint64_t step_count,
-                                              const Instruction& instruction, InstructionKind kind,
-                                              bool& returned_step_out, VmStep& step_out);
   [[nodiscard]] bool ExecFastOrigDispatch(const vm_detail::FastOp& op, std::uint64_t step_count);
   [[nodiscard]] bool ExecFastPatchedBinary(const vm_detail::FastOp& op, std::uint64_t step_count);
   [[nodiscard]] bool ExecFastPatchedUnary(const vm_detail::FastOp& op, std::uint64_t step_count);
@@ -1901,6 +1902,7 @@ struct Vm::Impl {
   bool execution_dirty_ = false;
   bool has_any_aux_capabilities_ = false;
   bool has_cold_rebind_state_ = false;
+  bool last_execute_was_pure_fast_ = false;
   PageNumber last_table_root_{};
   PageNumber last_table_leaf_{};
   std::size_t last_table_cell_index_ = 0;

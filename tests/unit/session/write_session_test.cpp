@@ -4447,5 +4447,213 @@ TEST(WriteSession, Phase30FusedIndexAndSingleStatementDmlIntegrity) {
   EXPECT_EQ("ok", ic[0][0].text_value()->bytes());
 }
 
+TEST(WriteSession, CanonicalStepExecutePathsCoverPeekCoroutineRangeCompareAndSubtype) {
+  WriteSession db = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(db,
+              "CREATE TABLE items(id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, "
+              "cat TEXT NOT NULL, val INTEGER, note TEXT)");
+  ExecuteDone(db, "CREATE INDEX idx_items_grp_asc ON items(grp ASC, id ASC)");
+  ExecuteDone(db, "CREATE INDEX idx_items_grp_desc ON items(grp DESC, id DESC)");
+  ExecuteDone(db,
+              "CREATE VIEW v_ok_items AS SELECT id, grp, cat, val FROM items WHERE note = 'ok'");
+  ExecuteDone(db, "CREATE TABLE lookup(id INTEGER PRIMARY KEY, label TEXT NOT NULL)");
+  ExecuteDone(db, "INSERT INTO lookup VALUES (7, 'seven'), (8, 'eight')");
+
+  ExecuteDone(db, "BEGIN");
+  for (int i = 1; i <= 300; ++i) {
+    const std::string cat = "cat_" + std::to_string(i % 5);
+    const std::string note = (i % 3 == 0) ? "skip" : "ok";
+    const std::string val = (i % 11 == 0) ? "NULL" : std::to_string(i * 2);
+    ExecuteDone(db, "INSERT INTO items VALUES (" + std::to_string(i) + ", " +
+                        std::to_string(i % 20) + ", '" + cat + "', " + val + ", '" + note + "')");
+  }
+  ExecuteDone(db, "COMMIT");
+
+  // 1. Coroutine view with TEXT GROUP BY exercises canonical StepHashGroup TryStepFastTextHit,
+  //    SeekIndex, CheckIndexRange, Next leaf-boundary advance, SeekTableRowId peek, and
+  //    Compare binary-text + NULL semantics (coroutines stay on canonical StepFast).
+  const auto view_agg = QueryRows(db,
+                                  "SELECT cat, COUNT(*), SUM(val) FROM v_ok_items "
+                                  "WHERE grp >= 2 AND grp <= 15 GROUP BY cat ORDER BY cat");
+  const auto direct_agg =
+      QueryRows(db,
+                "SELECT cat, COUNT(*), SUM(val) FROM items "
+                "WHERE note = 'ok' AND +grp >= 2 AND +grp <= 15 GROUP BY cat ORDER BY cat");
+  ASSERT_EQ(direct_agg.size(), view_agg.size());
+  for (std::size_t i = 0U; i < direct_agg.size(); ++i) {
+    EXPECT_EQ(direct_agg[i][0].text_value()->bytes(), view_agg[i][0].text_value()->bytes());
+    EXPECT_EQ(direct_agg[i][1].integer_value(), view_agg[i][1].integer_value());
+    EXPECT_EQ(direct_agg[i][2].integer_value(), view_agg[i][2].integer_value());
+  }
+
+  // 2. Descending integer index scan + Previous leaf traversal + concurrent peek-single-row JOIN.
+  const auto desc_join = QueryRows(db,
+                                   "SELECT i.id, l.label FROM items i JOIN lookup l ON l.id = 7 "
+                                   "WHERE i.grp <= 10 ORDER BY i.grp DESC, i.id DESC LIMIT 25");
+  ASSERT_EQ(25U, desc_join.size());
+  for (std::size_t i = 0U; i < desc_join.size(); ++i) {
+    EXPECT_EQ("seven", desc_join[i][1].text_value()->bytes());
+    if (i > 0U) {
+      EXPECT_NE(desc_join[i - 1U][0].integer_value(), desc_join[i][0].integer_value());
+    }
+  }
+
+  // 3. Compare NULL IS / IS NOT, BINARY vs NOCASE text, and JSON subtype preservation across Copy.
+  const auto cmp_rows =
+      QueryRows(db,
+                "SELECT (NULL IS NULL), (NULL IS NOT NULL), ('Abc' = 'abc' COLLATE BINARY), "
+                "('Abc' = 'abc' COLLATE NOCASE), json_array(json('[1,2]'))");
+  ASSERT_EQ(1U, cmp_rows.size());
+  EXPECT_EQ(1, cmp_rows[0][0].integer_value());
+  EXPECT_EQ(0, cmp_rows[0][1].integer_value());
+  EXPECT_EQ(0, cmp_rows[0][2].integer_value());
+  EXPECT_EQ(1, cmp_rows[0][3].integer_value());
+  EXPECT_EQ("[[1,2]]", cmp_rows[0][4].text_value()->bytes());
+
+  // 4. ALTER TABLE ADD COLUMN DEFAULT exercises ExecuteReadFieldSlow missing-field default path.
+  ExecuteDone(db, "ALTER TABLE lookup ADD COLUMN def_num INTEGER DEFAULT '42'");
+  const auto def_rows = QueryRows(db, "SELECT id, label, def_num FROM lookup WHERE id = 7");
+  ASSERT_EQ(1U, def_rows.size());
+  EXPECT_EQ(7, def_rows[0][0].integer_value());
+  EXPECT_EQ("seven", def_rows[0][1].text_value()->bytes());
+  EXPECT_EQ(42, def_rows[0][2].integer_value());
+}
+
+TEST(WriteSession, CanonicalStepFailClosedInvalidationPointerCopyAndWriteSessionReuse) {
+  WriteSession db = TakeValue(WriteSession::Open(":memory:"));
+
+  // 1. CopyInstruction fast path in StepFast must preserve SQLite pointer attachments.
+  int marker = 12345;
+  ASSERT_TRUE(
+      db.RegisterScalarFunction(
+            "has_stage1_ptr", FunctionArity::Exact(1U), FunctionDeterminism::Deterministic,
+            [](const ScalarFunctionContext&, std::span<const SqlValue> args,
+               void*) -> Result<SqlValue> {
+              return SqlValue::Integer(
+                  args[0].has_pointer() && args[0].pointer_value("stage1_ptr") != nullptr ? 1 : 0);
+            })
+          .has_value());
+  {
+    auto prep = TakeValue(db.Prepare(Utf8View{"SELECT has_stage1_ptr(CASE WHEN 1 THEN ?1 END)"}));
+    ASSERT_TRUE(prep.statement.has_value());
+    RequireStatus(prep.statement->Bind(1, SqlValue::Pointer(&marker, "stage1_ptr", nullptr)));
+    ASSERT_EQ(WriteStep::Row, TakeValue(prep.statement->Step()));
+    EXPECT_EQ(1, prep.statement->row()[0].integer_value());
+    ASSERT_EQ(WriteStep::Done, TakeValue(prep.statement->Step()));
+    RequireStatus(prep.statement->Finalize());
+  }
+
+  // 2. Deleted peek_single_row_active cursor returns NULL for both ReadRowId (non-alias rowid)
+  //    and RecordField ReadField.
+  ExecuteDone(db, "CREATE TABLE no_ipk(tag TEXT NOT NULL)");
+  ExecuteDone(db, "CREATE TABLE probe(id INTEGER PRIMARY KEY)");
+  ExecuteDone(db, "INSERT INTO no_ipk(rowid, tag) VALUES (42, 'alive')");
+  ExecuteDone(db, "INSERT INTO probe VALUES (1), (2)");
+  {
+    ExecuteDone(db, "BEGIN");
+    auto paused = TakeValue(db.Prepare(Utf8View{
+        "SELECT t.rowid, t.tag, p.id FROM no_ipk t CROSS JOIN probe p WHERE t.rowid = 42"}));
+    ASSERT_TRUE(paused.statement.has_value());
+    ASSERT_EQ(WriteStep::Row, TakeValue(paused.statement->Step()));
+    EXPECT_EQ(42, paused.statement->row()[0].integer_value());
+    EXPECT_EQ("alive", paused.statement->row()[1].text_value()->bytes());
+    ExecuteDone(db, "DELETE FROM no_ipk WHERE rowid = 42");
+    ASSERT_EQ(WriteStep::Row, TakeValue(paused.statement->Step()));
+    EXPECT_EQ(SqlValueType::Null, paused.statement->row()[0].type());
+    EXPECT_EQ(SqlValueType::Null, paused.statement->row()[1].type());
+    EXPECT_EQ(2, paused.statement->row()[2].integer_value());
+    RequireStatus(paused.statement->Finalize());
+    ExecuteDone(db, "ROLLBACK");
+  }
+
+  // 3. Tiny cache_size + active peek_single_row_active cursor combined with overflow ReadField,
+  //    range SeekRowId, WITHOUT ROWID SeekTableRowId, and a CallColumnScalar UDF that churns
+  //    pager frames via re-entrant reads.
+  ExecuteDone(db, "PRAGMA cache_size = 4");
+  ExecuteDone(db, "CREATE TABLE peek_src(id INTEGER PRIMARY KEY, label TEXT NOT NULL)");
+  ExecuteDone(db, "CREATE TABLE big_ovf(id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
+  ExecuteDone(db, "CREATE TABLE wr(k TEXT PRIMARY KEY, tag TEXT NOT NULL) WITHOUT ROWID");
+  ExecuteDone(db, "CREATE INDEX idx_wr_tag ON wr(tag)");
+  ExecuteDone(db, "BEGIN");
+  for (int i = 1; i <= 40; ++i) {
+    ExecuteDone(db, "INSERT INTO peek_src VALUES (" + std::to_string(i) + ", 'lbl_" +
+                        std::to_string(i) + "')");
+    const std::string payload(5000U, static_cast<char>('a' + (i % 26)));
+    ExecuteDone(db, "INSERT INTO big_ovf VALUES (" + std::to_string(i) + ", '" + payload + "')");
+    ExecuteDone(db, "INSERT INTO wr VALUES ('k_" + std::to_string(i) + "', 'tag_" +
+                        std::to_string(i % 10) + "')");
+  }
+  ExecuteDone(db, "COMMIT");
+
+  ASSERT_TRUE(db.RegisterScalarFunction(
+                    "churn_and_len", FunctionArity::Exact(1U),
+                    FunctionDeterminism::NonDeterministic,
+                    [](const ScalarFunctionContext&, std::span<const SqlValue> args,
+                       void* user_data) -> Result<SqlValue> {
+                      auto* session = static_cast<WriteSession*>(user_data);
+                      const auto churn =
+                          QueryRows(*session, "SELECT COUNT(*), SUM(LENGTH(body)) FROM big_ovf");
+                      (void)churn;
+                      if (const auto tv = args[0].text_value(); tv.has_value()) {
+                        return SqlValue::Integer(static_cast<std::int64_t>(tv->size_bytes()));
+                      }
+                      return SqlValue::Integer(0);
+                    },
+                    std::shared_ptr<void>(&db, [](void*) {}))
+                  .has_value());
+
+  const auto ovf_join =
+      QueryRows(db,
+                "SELECT p.label, LENGTH(b.body), churn_and_len(b.body), p.label "
+                "FROM peek_src p JOIN big_ovf b ON b.id >= 35 WHERE p.id = 7 ORDER BY b.id");
+  ASSERT_EQ(6U, ovf_join.size());
+  for (const auto& row : ovf_join) {
+    EXPECT_EQ("lbl_7", row[0].text_value()->bytes());
+    EXPECT_EQ(5000, row[1].integer_value());
+    EXPECT_EQ(5000, row[2].integer_value());
+    EXPECT_EQ("lbl_7", row[3].text_value()->bytes());
+  }
+
+  const auto wr_join =
+      QueryRows(db,
+                "SELECT p.label, w.k, p.label FROM peek_src p JOIN wr w ON w.tag = 'tag_3' "
+                "WHERE p.id = 12 ORDER BY w.k");
+  ASSERT_EQ(4U, wr_join.size());
+  for (const auto& row : wr_join) {
+    EXPECT_EQ("lbl_12", row[0].text_value()->bytes());
+    EXPECT_EQ("lbl_12", row[2].text_value()->bytes());
+  }
+
+  // 4. Write statement reuse across COMMIT / ROLLBACK / autocommit must never read a stale
+  //    active_write_session_ pointer.
+  ExecuteDone(db, "CREATE TABLE reuse_w(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+  {
+    auto ins = TakeValue(db.Prepare(Utf8View{"INSERT INTO reuse_w VALUES (?1, ?2)"}));
+    ASSERT_TRUE(ins.statement.has_value());
+    ExecuteDone(db, "BEGIN");
+    RequireStatus(ins.statement->Bind(1, SqlValue::Integer(1)));
+    RequireStatus(ins.statement->Bind(2, SqlValue::Integer(10)));
+    ASSERT_EQ(WriteStep::Done, TakeValue(ins.statement->Step()));
+    ExecuteDone(db, "COMMIT");
+
+    RequireStatus(ins.statement->Reset());
+    ExecuteDone(db, "BEGIN");
+    RequireStatus(ins.statement->Bind(1, SqlValue::Integer(2)));
+    RequireStatus(ins.statement->Bind(2, SqlValue::Integer(20)));
+    ASSERT_EQ(WriteStep::Done, TakeValue(ins.statement->Step()));
+    ExecuteDone(db, "ROLLBACK");
+
+    RequireStatus(ins.statement->Reset());
+    RequireStatus(ins.statement->Bind(1, SqlValue::Integer(3)));
+    RequireStatus(ins.statement->Bind(2, SqlValue::Integer(30)));
+    ASSERT_EQ(WriteStep::Done, TakeValue(ins.statement->Step()));
+    RequireStatus(ins.statement->Finalize());
+  }
+  const auto wrows = QueryRows(db, "SELECT id, v FROM reuse_w ORDER BY id");
+  ASSERT_EQ(2U, wrows.size());
+  EXPECT_EQ(1, wrows[0][0].integer_value());
+  EXPECT_EQ(3, wrows[1][0].integer_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite
