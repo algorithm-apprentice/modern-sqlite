@@ -363,21 +363,26 @@ inline constexpr std::array<std::uint64_t, 9U> kUpperKeywordMasks{
   }
 }
 
-[[nodiscard]] inline TokenKind LookupKeywordSpan(std::string_view remaining,
-                                                 std::size_t len) noexcept {
+struct KeywordSpanView {
+  std::string_view token;
+  bool has_8_readable_bytes = false;
+};
+
+[[nodiscard]] inline TokenKind LookupKeywordSpan(KeywordSpanView span) noexcept {
+  const std::string_view source = span.token;
+  const std::size_t len = source.size();
   if (len < 2U || len > kMaxKeywordLength) {
     return TokenKind::Identifier;
   }
-  const std::string_view source = remaining.substr(0U, len);
   std::size_t slot = KeywordHash(source);
   if constexpr (std::endian::native == std::endian::little) {
     if (len <= 8U) [[likely]] {
       std::uint64_t word = 0ULL;
-      if (remaining.size() >= 8U) [[likely]] {
-        std::memcpy(&word, remaining.data(), 8U);
+      if (span.has_8_readable_bytes) [[likely]] {
+        std::memcpy(&word, source.data(), 8U);
         word &= kUpperKeywordMasks.data()[len];
       } else {
-        std::memcpy(&word, remaining.data(), len);
+        std::memcpy(&word, source.data(), len);
         word &= 0xDFDFDFDFDFDFDFDFULL;
       }
       const KeywordHashSlot* const table = kKeywordHashTable.data();
@@ -397,7 +402,8 @@ inline constexpr std::array<std::uint64_t, 9U> kUpperKeywordMasks{
 }
 
 [[nodiscard]] inline TokenKind LookupKeyword(std::string_view source) noexcept {
-  return LookupKeywordSpan(source, source.size());
+  return LookupKeywordSpan(
+      KeywordSpanView{.token = source, .has_8_readable_bytes = source.size() >= 8U});
 }
 
 [[nodiscard]] Token MakeToken(TokenKind kind, std::size_t begin, std::size_t end) noexcept {
@@ -606,7 +612,10 @@ static_assert(static_cast<std::size_t>(TokenKind::Without) <
                                static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
         ++end;
       }
-      return emit(LookupKeywordSpan(std::string_view{data + start, size - start}, end - start),
+      return emit(LookupKeywordSpan(KeywordSpanView{
+                      .token = std::string_view{data + start, end - start},
+                      .has_8_readable_bytes = (size - start) >= 8U,
+                  }),
                   end);
     }
     case CharacterClass::Identifier: {
