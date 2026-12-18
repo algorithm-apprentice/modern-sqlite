@@ -24,6 +24,7 @@
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "modern_sqlite/storage/page_number.hpp"
 #include "storage/btree/cursor_search.hpp"
+#include "storage/btree/writer_index_search.hpp"
 #include "tests/unit/pager/write_pager_test_support.hpp"
 #include "tests/unit/storage/btree/database_test_support.hpp"
 
@@ -5641,6 +5642,87 @@ TEST(BtreeLifecycle, ClearBtreeFastLeafScanFreesOverflowAndRejectsCorruptCell) {
     EXPECT_EQ(ErrorCode::Corruption, cleared.error().code());
   }
   RequireStatus(pager->Rollback());
+}
+
+TEST(WriterInternalTest, SwarTextLeafSampleUpdatesMatchScalarReference) {
+  auto pack7 = [](const std::array<std::uint16_t, 7>& v) {
+    const std::uint64_t lo =
+        static_cast<std::uint64_t>(v[0]) | (static_cast<std::uint64_t>(v[1]) << 16U) |
+        (static_cast<std::uint64_t>(v[2]) << 32U) | (static_cast<std::uint64_t>(v[3]) << 48U);
+    const std::uint64_t hi = static_cast<std::uint64_t>(v[4]) |
+                             (static_cast<std::uint64_t>(v[5]) << 16U) |
+                             (static_cast<std::uint64_t>(v[6]) << 32U);
+    PageFrame::IndexPivotHint hint{};
+    hint.cell_count = static_cast<std::uint16_t>(v[6] + 1U);
+    hint.pivots[4] = 42;
+    hint.pivots[9] = std::bit_cast<std::int64_t>(lo);
+    hint.pivots[10] = std::bit_cast<std::int64_t>(hi);
+    return hint;
+  };
+  const std::array<std::array<std::uint16_t, 7>, 3> kSampleSets = {{
+      {1U, 2U, 3U, 4U, 5U, 6U, 7U},
+      {10U, 25U, 40U, 55U, 70U, 85U, 100U},
+      {1U, 512U, 2048U, 4096U, 6144U, 8192U, 10920U},
+  }};
+  for (const auto& samples : kSampleSets) {
+    std::vector<std::size_t> probes = {0U,    1U,    2U,    3U,     4U,     5U,    6U,   7U,
+                                       8U,    9U,    10U,   54U,    55U,    56U,   100U, 101U,
+                                       4095U, 4096U, 4097U, 10919U, 10920U, 10921U};
+    for (const std::uint16_t s : samples) {
+      probes.push_back(s);
+      if (s > 0U) {
+        probes.push_back(s - 1U);
+      }
+      probes.push_back(s + 1U);
+    }
+    for (const std::size_t pos : probes) {
+      // Insert reference vs SWAR
+      PageFrame::IndexPivotHint ins_hint = pack7(samples);
+      UpdateTextLeafSamplesOnInsert(ins_hint, pos);
+      std::array<std::uint16_t, 7> exp_ins = samples;
+      for (std::uint16_t& idx : exp_ins) {
+        if (pos <= idx) {
+          ++idx;
+        }
+      }
+      const PageFrame::IndexPivotHint ref_ins = pack7(exp_ins);
+      EXPECT_EQ(ref_ins.pivots[9], ins_hint.pivots[9]) << "insert pos=" << pos;
+      EXPECT_EQ(ref_ins.pivots[10], ins_hint.pivots[10]) << "insert pos=" << pos;
+
+      // Delete reference vs SWAR
+      PageFrame::IndexPivotHint del_hint = pack7(samples);
+      UpdateTextLeafSamplesOnDelete(del_hint, pos);
+      bool hit_sample = false;
+      std::array<std::uint16_t, 7> exp_del = samples;
+      for (std::uint16_t& idx : exp_del) {
+        if (pos == idx) {
+          hit_sample = true;
+          break;
+        }
+        if (pos < idx) {
+          --idx;
+        }
+      }
+      if (hit_sample) {
+        EXPECT_EQ(0, del_hint.pivots[4]) << "delete hit pos=" << pos;
+        EXPECT_EQ(0, del_hint.pivots[9]) << "delete hit pos=" << pos;
+      } else {
+        const PageFrame::IndexPivotHint ref_del = pack7(exp_del);
+        EXPECT_EQ(42, del_hint.pivots[4]) << "delete pos=" << pos;
+        EXPECT_EQ(ref_del.pivots[9], del_hint.pivots[9]) << "delete pos=" << pos;
+        EXPECT_EQ(ref_del.pivots[10], del_hint.pivots[10]) << "delete pos=" << pos;
+      }
+    }
+  }
+  // Exercise UpdateTextLeafSamplesOnInsert scalar fallback boundary (cell_count >= 32767).
+  {
+    PageFrame::IndexPivotHint hi_hint = pack7({10U, 20U, 30U, 40U, 50U, 32765U, 32766U});
+    hi_hint.cell_count = 32767U;
+    UpdateTextLeafSamplesOnInsert(hi_hint, 30U);
+    const PageFrame::IndexPivotHint ref_hi = pack7({10U, 20U, 31U, 41U, 51U, 32766U, 32767U});
+    EXPECT_EQ(ref_hi.pivots[9], hi_hint.pivots[9]);
+    EXPECT_EQ(ref_hi.pivots[10], hi_hint.pivots[10]);
+  }
 }
 
 }  // namespace

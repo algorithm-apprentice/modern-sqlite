@@ -345,5 +345,74 @@ TEST(LexerTest, NextSignificantBatchMatchesSingleTokenAcrossChunkBoundariesAndEm
   EXPECT_TRUE(nul_batch.finished());
 }
 
+TEST(LexerTest, PackedKeywordHashAndLongKeywordEdges) {
+  // Exercise 2..8-byte packed hash keywords, >=9-byte LookupLongKeyword entries (including '_'),
+  // mixed casing, end-of-buffer slices (no trailing byte), and near-miss identifiers.
+  struct Case {
+    std::string_view input;
+    TokenKind expected;
+  };
+  constexpr std::array<Case, 26> kCases = {{
+      {"aS", TokenKind::As},
+      {"By", TokenKind::By},
+      {"oR", TokenKind::Or},
+      {"AnD", TokenKind::And},
+      {"nOt", TokenKind::Not},
+      {"fRoM", TokenKind::From},
+      {"jOiN", TokenKind::Join},
+      {"wHeRe", TokenKind::Where},
+      {"sElEcT", TokenKind::Select},
+      {"bEtWeEn", TokenKind::Between},
+      {"dIsTiNcT", TokenKind::Distinct},
+      {"cOnFlIcT", TokenKind::Conflict},
+      {"aUtOiNcReMeNt", TokenKind::Autoincrement},
+      {"cUrReNt_tImEsTaMp", TokenKind::CurrentTimeKeyword},
+      {"cUrReNt_dAtE", TokenKind::CurrentTimeKeyword},
+      {"tRaNsAcTiOn", TokenKind::Transaction},
+      {"mAtErIaLiZeD", TokenKind::Materialized},
+      {"uNbOuNdEd", TokenKind::Unbounded},
+      {"a", TokenKind::Identifier},
+      {"as_", TokenKind::Identifier},
+      {"selects", TokenKind::Identifier},
+      {"distinctx", TokenKind::Identifier},
+      {"current_timex", TokenKind::Identifier},
+      {"materialized_extra", TokenKind::Identifier},
+      {"\xC1S", TokenKind::Identifier},
+      {"\xE1S", TokenKind::Identifier},
+  }};
+  for (const Case& tc : kCases) {
+    Lexer lex{Utf8View{tc.input}};
+    const Token tok = lex.NextSignificant();
+    EXPECT_EQ(tc.expected, tok.kind) << "input=" << tc.input;
+    EXPECT_EQ(tc.input.size(), tok.span.end().value() - tok.span.begin().value())
+        << "input=" << tc.input;
+    EXPECT_EQ(TokenKind::EndOfInput, lex.NextSignificant().kind) << "input=" << tc.input;
+  }
+
+  // Exercise NextSignificantBatch single-space fast path interleaved with tabs, newlines,
+  // comments, and end-of-buffer keyword.
+  constexpr std::string_view kSql = "SELECT a, b FROM t\tWHERE\n-- cmt\nid = 1 ORDER BY id DESC";
+  Lexer batch_lex{Utf8View{kSql}};
+  std::array<Token, 32> batch{};
+  const auto res = batch_lex.NextSignificantBatch(batch, false);
+  ASSERT_EQ(15U, res.count);
+  EXPECT_TRUE(res.hit_eof);
+  EXPECT_EQ(TokenKind::Select, batch[0].kind);
+  EXPECT_EQ(TokenKind::Identifier, batch[1].kind);
+  EXPECT_EQ(TokenKind::Comma, batch[2].kind);
+  EXPECT_EQ(TokenKind::Identifier, batch[3].kind);
+  EXPECT_EQ(TokenKind::From, batch[4].kind);
+  EXPECT_EQ(TokenKind::Identifier, batch[5].kind);
+  EXPECT_EQ(TokenKind::Where, batch[6].kind);
+  EXPECT_EQ(TokenKind::Identifier, batch[7].kind);
+  EXPECT_EQ(TokenKind::Equality, batch[8].kind);
+  EXPECT_EQ(TokenKind::Integer, batch[9].kind);
+  EXPECT_EQ(TokenKind::Order, batch[10].kind);
+  EXPECT_EQ(TokenKind::By, batch[11].kind);
+  EXPECT_EQ(TokenKind::Identifier, batch[12].kind);
+  EXPECT_EQ(TokenKind::Desc, batch[13].kind);
+  EXPECT_EQ(TokenKind::EndOfInput, batch[14].kind);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

@@ -56,9 +56,9 @@ struct FastDataflowConfig {
 };
 
 struct FastPackedState {
-  std::uint64_t regs = 0ULL;
-  std::uint64_t curs = 0ULL;
-  std::uint64_t caps = 0ULL;
+  std::uint64_t regs;
+  std::uint64_t curs;
+  std::uint64_t caps;
 };
 
 // Single-pass operand validation + 3-register {regs, curs, caps} dataflow analysis.
@@ -71,9 +71,18 @@ struct FastPackedState {
     std::span<FastPackedState> states, std::span<std::uint16_t> worklist) {
   const Instruction* const insns = input.instructions.data();
   const std::size_t n = input.instructions.size();
-  if (states.size() < n || worklist.size() < n) [[unlikely]] {
+  if (n > kMaxFastInstructions || states.size() < n || worklist.size() < n) [[unlikely]] {
     return std::nullopt;
   }
+  FastPackedState* const state_ptr = states.data();
+  std::uint16_t* const wl_ptr = worklist.data();
+  const ReadCursorDescriptor* const cursors_ptr = input.cursors.data();
+  const OrderingRecordDescriptor* const sorters_ptr = input.sorters.data();
+  const OrderingRecordDescriptor* const top_ns_ptr = input.top_ns.data();
+  const OrderingRecordDescriptor* const relations_ptr = input.relations.data();
+  const HashGroupDescriptor* const hash_groups_ptr = input.hash_groups.data();
+  const RecordComparisonDescriptor* const cmps_ptr = input.record_comparisons.data();
+  const AggregateDescriptor* const aggs_ptr = input.aggregates.data();
   const std::uint32_t reg_count = input.register_count;
   const std::uint32_t param_count = input.parameter_count;
   const std::size_t const_count = input.constants.size();
@@ -101,7 +110,7 @@ struct FastPackedState {
     if (!cfg.has_relation_borrowers) {
       return true;
     }
-    const std::uint8_t b = cfg.relation_borrower_cursor[r];
+    const std::uint8_t b = cfg.relation_borrower_cursor.data()[r];
     if (b == FastDataflowConfig::kNoBorrower) {
       return true;
     }
@@ -122,22 +131,22 @@ struct FastPackedState {
 
   const auto test_bit = [](const std::array<std::uint64_t, kWords>& bits,
                            std::size_t idx) noexcept -> bool {
-    return (bits[idx >> 6U] & (std::uint64_t{1} << (idx & 63U))) != 0ULL;
+    return (bits.data()[idx >> 6U] & (std::uint64_t{1} << (idx & 63U))) != 0ULL;
   };
   const auto set_bit = [](std::array<std::uint64_t, kWords>& bits, std::size_t idx) noexcept {
-    bits[idx >> 6U] |= (std::uint64_t{1} << (idx & 63U));
+    bits.data()[idx >> 6U] |= (std::uint64_t{1} << (idx & 63U));
   };
   const auto clear_bit = [](std::array<std::uint64_t, kWords>& bits, std::size_t idx) noexcept {
-    bits[idx >> 6U] &= ~(std::uint64_t{1} << (idx & 63U));
+    bits.data()[idx >> 6U] &= ~(std::uint64_t{1} << (idx & 63U));
   };
 
-  states[0] = FastPackedState{};
+  state_ptr[0] = FastPackedState{.regs = 0ULL, .curs = 0ULL, .caps = 0ULL};
   set_bit(reachable, 0U);
   set_bit(queued, 0U);
   set_bit(jump_targets, 0U);
   std::size_t reachable_count = 1U;
   std::size_t worklist_size = 1U;
-  worklist[0] = 0U;
+  wl_ptr[0] = 0U;
 
   const std::size_t edge_words = std::max<std::size_t>(cfg.state_words, 1U);
   std::size_t remaining_edge_words = limits.maximum_analysis_edge_words;
@@ -148,8 +157,8 @@ struct FastPackedState {
   if (read_cursor_count != 0U &&
       (!peek_is_write || (read_cursor_count == 1U && !input.write_cursors.empty()))) {
     for (std::size_t i = 0U; i < read_cursor_count; ++i) {
-      if (input.cursors[i].database_index == 0U &&
-          input.cursors[i].storage == CursorStorageKind::RowIdTable) {
+      if (cursors_ptr[i].database_index == 0U &&
+          cursors_ptr[i].storage == CursorStorageKind::RowIdTable) {
         peek_mask |= (std::uint64_t{1} << i);
       }
     }
@@ -173,12 +182,12 @@ struct FastPackedState {
     if (!test_bit(reachable, target)) {
       set_bit(reachable, target);
       ++reachable_count;
-      states[target] = incoming;
+      state_ptr[target] = incoming;
       set_bit(queued, target);
-      worklist[worklist_size++] = static_cast<std::uint16_t>(target);
+      wl_ptr[worklist_size++] = static_cast<std::uint16_t>(target);
       return true;
     }
-    FastPackedState& existing = states[target];
+    FastPackedState& existing = state_ptr[target];
     if (existing.curs != incoming.curs || existing.caps != incoming.caps) [[unlikely]] {
       return false;
     }
@@ -187,7 +196,7 @@ struct FastPackedState {
       existing.regs = merged_regs;
       if (!test_bit(queued, target)) {
         set_bit(queued, target);
-        worklist[worklist_size++] = static_cast<std::uint16_t>(target);
+        wl_ptr[worklist_size++] = static_cast<std::uint16_t>(target);
       }
     }
     return true;
@@ -197,11 +206,11 @@ struct FastPackedState {
   };
 
   while (worklist_size > 0U) {
-    std::size_t pc = worklist[--worklist_size];
+    std::size_t pc = wl_ptr[--worklist_size];
     clear_bit(queued, pc);
-    std::uint64_t regs = states[pc].regs;
-    std::uint64_t curs = states[pc].curs;
-    std::uint64_t caps = states[pc].caps;
+    std::uint64_t regs = state_ptr[pc].regs;
+    std::uint64_t curs = state_ptr[pc].curs;
+    std::uint64_t caps = state_ptr[pc].caps;
 
     const auto jump_or_merge = [&](std::size_t target) noexcept -> int {
       if (target >= n || edge_words > remaining_edge_words) [[unlikely]] {
@@ -212,7 +221,7 @@ struct FastPackedState {
         remaining_edge_words -= edge_words;
         set_bit(reachable, target);
         ++reachable_count;
-        states[target] = FastPackedState{.regs = regs, .curs = curs, .caps = caps};
+        state_ptr[target] = FastPackedState{.regs = regs, .curs = curs, .caps = caps};
         pc = target;
         return 1;
       }
@@ -369,8 +378,7 @@ struct FastPackedState {
           if (op.comparison.value() >= cmp_count) [[unlikely]] {
             return std::nullopt;
           }
-          const RecordComparisonDescriptor& cmp_desc =
-              input.record_comparisons[op.comparison.value()];
+          const RecordComparisonDescriptor& cmp_desc = cmps_ptr[op.comparison.value()];
           if (!range_ok(op.left_first, cmp_desc.field_count) ||
               !range_ok(op.right_first, cmp_desc.field_count) || !reg_ok(op.output)) [[unlikely]] {
             return std::nullopt;
@@ -408,7 +416,7 @@ struct FastPackedState {
         case InstructionKind::CallColumnScalar: {
           const auto& op = InstructionGet<CallColumnScalarInstruction>(inst);
           if (op.cursor.value() >= read_cursor_count ||
-              op.field.value() >= input.cursors[op.cursor.value()].fields.size() ||
+              op.field.value() >= cursors_ptr[op.cursor.value()].fields.size() ||
               op.function.value() >= sym_count || !reg_ok(op.argument) || !reg_ok(op.output) ||
               GetCur2(curs, op.cursor.value()) != CursorState::Positioned) [[unlikely]] {
             return std::nullopt;
@@ -480,7 +488,7 @@ struct FastPackedState {
           if (c >= read_cursor_count || GetCur2(curs, c) != CursorState::Closed) [[unlikely]] {
             return std::nullopt;
           }
-          if (const auto rel = input.cursors[c].relation; rel.has_value()) {
+          if (const auto rel = cursors_ptr[c].relation; rel.has_value()) {
             if (!rel_open(caps, rel->value())) [[unlikely]] {
               return std::nullopt;
             }
@@ -508,14 +516,13 @@ struct FastPackedState {
         case InstructionKind::Rewind: {
           const auto& op = InstructionGet<RewindInstruction>(inst);
           const std::size_t c = op.cursor.value();
-          if (c >= read_cursor_count ||
-              input.cursors[c].storage == CursorStorageKind::VirtualTable ||
-              input.cursors[c].storage == CursorStorageKind::EphemeralIndex ||
+          if (c >= read_cursor_count || cursors_ptr[c].storage == CursorStorageKind::VirtualTable ||
+              cursors_ptr[c].storage == CursorStorageKind::EphemeralIndex ||
               GetCur2(curs, c) == CursorState::Closed || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
-          if (input.cursors[c].storage == CursorStorageKind::EphemeralTable) {
-            if (const auto rel = input.cursors[c].relation;
+          if (cursors_ptr[c].storage == CursorStorageKind::EphemeralTable) {
+            if (const auto rel = cursors_ptr[c].relation;
                 rel.has_value() && GetCap4(caps, relation_base + rel->value()) !=
                                        static_cast<std::uint8_t>(CapabilityState::LookupReady))
                 [[unlikely]] {
@@ -543,14 +550,13 @@ struct FastPackedState {
         case InstructionKind::Last: {
           const auto& op = InstructionGet<LastInstruction>(inst);
           const std::size_t c = op.cursor.value();
-          if (c >= read_cursor_count ||
-              input.cursors[c].storage == CursorStorageKind::VirtualTable ||
-              input.cursors[c].storage == CursorStorageKind::EphemeralIndex ||
+          if (c >= read_cursor_count || cursors_ptr[c].storage == CursorStorageKind::VirtualTable ||
+              cursors_ptr[c].storage == CursorStorageKind::EphemeralIndex ||
               GetCur2(curs, c) == CursorState::Closed || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
-          if (input.cursors[c].storage == CursorStorageKind::EphemeralTable) {
-            if (const auto rel = input.cursors[c].relation;
+          if (cursors_ptr[c].storage == CursorStorageKind::EphemeralTable) {
+            if (const auto rel = cursors_ptr[c].relation;
                 rel.has_value() && GetCap4(caps, relation_base + rel->value()) !=
                                        static_cast<std::uint8_t>(CapabilityState::LookupReady))
                 [[unlikely]] {
@@ -581,10 +587,10 @@ struct FastPackedState {
           if (c >= read_cursor_count || GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
             return std::nullopt;
           }
-          const ReadCursorDescriptor& cdesc = input.cursors[c];
+          const ReadCursorDescriptor& cdesc = cursors_ptr[c];
           if (cdesc.storage == CursorStorageKind::EphemeralIndex) {
             if (!cdesc.relation.has_value() ||
-                input.relations[cdesc.relation->value()].relation_purpose !=
+                relations_ptr[cdesc.relation->value()].relation_purpose !=
                     RelationPurpose::OrderedLookup ||
                 GetCap4(caps, relation_base + cdesc.relation->value()) !=
                     static_cast<std::uint8_t>(CapabilityState::LookupReady)) [[unlikely]] {
@@ -607,14 +613,13 @@ struct FastPackedState {
         case InstructionKind::Previous: {
           const auto& op = InstructionGet<PreviousInstruction>(inst);
           const std::size_t c = op.cursor.value();
-          if (c >= read_cursor_count ||
-              input.cursors[c].storage == CursorStorageKind::VirtualTable ||
-              input.cursors[c].storage == CursorStorageKind::EphemeralIndex ||
+          if (c >= read_cursor_count || cursors_ptr[c].storage == CursorStorageKind::VirtualTable ||
+              cursors_ptr[c].storage == CursorStorageKind::EphemeralIndex ||
               GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
             return std::nullopt;
           }
-          if (input.cursors[c].storage == CursorStorageKind::EphemeralTable) {
-            if (const auto rel = input.cursors[c].relation;
+          if (cursors_ptr[c].storage == CursorStorageKind::EphemeralTable) {
+            if (const auto rel = cursors_ptr[c].relation;
                 rel.has_value() && GetCap4(caps, relation_base + rel->value()) !=
                                        static_cast<std::uint8_t>(CapabilityState::LookupReady))
                 [[unlikely]] {
@@ -633,7 +638,7 @@ struct FastPackedState {
           const auto& op = InstructionGet<SeekRowIdInstruction>(inst);
           const std::size_t c = op.cursor.value();
           if (c >= read_cursor_count || !IsValid(op.mode) ||
-              input.cursors[c].storage != CursorStorageKind::RowIdTable || !reg_ok(op.key) ||
+              cursors_ptr[c].storage != CursorStorageKind::RowIdTable || !reg_ok(op.key) ||
               GetCur2(curs, c) == CursorState::Closed ||
               (regs & (std::uint64_t{1} << op.key.value())) == 0ULL || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
@@ -667,7 +672,7 @@ struct FastPackedState {
           if (peek_is_write || op.without_rowid_pk_count != 0U) {
             peek_mask &= ~(std::uint64_t{1} << c);
           }
-          const ReadCursorDescriptor& desc = input.cursors[c];
+          const ReadCursorDescriptor& desc = cursors_ptr[c];
           if (op.without_rowid_pk_count > 0U) {
             if (desc.storage != CursorStorageKind::Index ||
                 op.without_rowid_pk_count != desc.index_key_field_count ||
@@ -693,10 +698,10 @@ struct FastPackedState {
           if (c >= read_cursor_count || !IsValid(op.mode) || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
-          const ReadCursorDescriptor& desc = input.cursors[c];
+          const ReadCursorDescriptor& desc = cursors_ptr[c];
           const bool ordered_ephemeral = desc.storage == CursorStorageKind::EphemeralIndex &&
                                          desc.relation.has_value() &&
-                                         input.relations[desc.relation->value()].relation_purpose ==
+                                         relations_ptr[desc.relation->value()].relation_purpose ==
                                              RelationPurpose::OrderedLookup;
           const std::size_t key_limit = ordered_ephemeral ? 1U : desc.index_columns.size();
           if ((desc.storage != CursorStorageKind::Index && !ordered_ephemeral) ||
@@ -737,10 +742,10 @@ struct FastPackedState {
           if (c >= read_cursor_count || !IsValid(op.mode) || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
-          const ReadCursorDescriptor& desc = input.cursors[c];
+          const ReadCursorDescriptor& desc = cursors_ptr[c];
           const bool ordered_ephemeral = desc.storage == CursorStorageKind::EphemeralIndex &&
                                          desc.relation.has_value() &&
-                                         input.relations[desc.relation->value()].relation_purpose ==
+                                         relations_ptr[desc.relation->value()].relation_purpose ==
                                              RelationPurpose::OrderedLookup;
           const std::size_t key_limit = ordered_ephemeral ? 1U : desc.index_columns.size();
           if ((desc.storage != CursorStorageKind::Index && !ordered_ephemeral) ||
@@ -777,13 +782,13 @@ struct FastPackedState {
           if (c >= read_cursor_count || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
-          const ReadCursorDescriptor& desc = input.cursors[c];
+          const ReadCursorDescriptor& desc = cursors_ptr[c];
           if (desc.storage != CursorStorageKind::EphemeralIndex || !desc.relation.has_value())
               [[unlikely]] {
             return std::nullopt;
           }
           const std::size_t r = desc.relation->value();
-          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          const OrderingRecordDescriptor& rdesc = relations_ptr[r];
           if (rdesc.relation_purpose == RelationPurpose::OrderedLookup || op.key_count == 0U ||
               op.key_count > rdesc.key_field_count || !range_ok(op.first_key, op.key_count) ||
               GetCap4(caps, relation_base + r) !=
@@ -818,13 +823,13 @@ struct FastPackedState {
           if (c >= read_cursor_count) [[unlikely]] {
             return std::nullopt;
           }
-          const ReadCursorDescriptor& desc = input.cursors[c];
+          const ReadCursorDescriptor& desc = cursors_ptr[c];
           if (desc.storage != CursorStorageKind::EphemeralIndex || !desc.relation.has_value())
               [[unlikely]] {
             return std::nullopt;
           }
           const std::size_t r = desc.relation->value();
-          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          const OrderingRecordDescriptor& rdesc = relations_ptr[r];
           if (rdesc.relation_purpose == RelationPurpose::OrderedLookup || op.key_count == 0U ||
               op.key_count > rdesc.key_field_count || !range_ok(op.first_key, op.key_count) ||
               GetCap4(caps, relation_base + r) !=
@@ -844,7 +849,7 @@ struct FastPackedState {
         case InstructionKind::ReadField: {
           const auto& op = InstructionGet<ReadFieldInstruction>(inst);
           const std::size_t c = op.cursor.value();
-          if (c >= read_cursor_count || op.field.value() >= input.cursors[c].fields.size() ||
+          if (c >= read_cursor_count || op.field.value() >= cursors_ptr[c].fields.size() ||
               (op.missing_value_affinity.has_value() && !IsValid(*op.missing_value_affinity)) ||
               !reg_ok(op.output) || GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
             return std::nullopt;
@@ -859,7 +864,7 @@ struct FastPackedState {
               GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
             return std::nullopt;
           }
-          const CursorStorageKind st = input.cursors[c].storage;
+          const CursorStorageKind st = cursors_ptr[c].storage;
           if (st != CursorStorageKind::RowIdTable && st != CursorStorageKind::EphemeralTable &&
               st != CursorStorageKind::VirtualTable) [[unlikely]] {
             return std::nullopt;
@@ -879,7 +884,7 @@ struct FastPackedState {
         case InstructionKind::InsertSorter: {
           const auto& op = InstructionGet<InsertSorterInstruction>(inst);
           const std::size_t s = op.sorter.value();
-          if (s >= sorter_count || op.value_count != input.sorters[s].field_count ||
+          if (s >= sorter_count || op.value_count != sorters_ptr[s].field_count ||
               !range_ok(op.first_value, op.value_count) ||
               GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Writing))
               [[unlikely]] {
@@ -904,7 +909,7 @@ struct FastPackedState {
         case InstructionKind::RewindSorter: {
           const auto& op = InstructionGet<RewindSorterInstruction>(inst);
           const std::size_t s = op.sorter.value();
-          if (s >= sorter_count || input.sorters[s].index_refill_cursor.has_value() ||
+          if (s >= sorter_count || sorters_ptr[s].index_refill_cursor.has_value() ||
               GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Writing) ||
               pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
@@ -929,7 +934,7 @@ struct FastPackedState {
         case InstructionKind::ReadSorterField: {
           const auto& op = InstructionGet<ReadSorterFieldInstruction>(inst);
           const std::size_t s = op.sorter.value();
-          if (s >= sorter_count || op.field >= input.sorters[s].field_count || !reg_ok(op.output) ||
+          if (s >= sorter_count || op.field >= sorters_ptr[s].field_count || !reg_ok(op.output) ||
               GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Positioned))
               [[unlikely]] {
             return std::nullopt;
@@ -951,7 +956,7 @@ struct FastPackedState {
         }
         case InstructionKind::ResetSorter: {
           const std::size_t s = InstructionGet<ResetSorterInstruction>(inst).sorter.value();
-          if (s >= sorter_count || input.sorters[s].index_refill_cursor.has_value() ||
+          if (s >= sorter_count || sorters_ptr[s].index_refill_cursor.has_value() ||
               GetCap4(caps, s) == static_cast<std::uint8_t>(CapabilityState::Closed)) [[unlikely]] {
             return std::nullopt;
           }
@@ -983,7 +988,7 @@ struct FastPackedState {
         case InstructionKind::CheckTopN: {
           const auto& op = InstructionGet<CheckTopNInstruction>(inst);
           if (op.top_n.value() >= top_n_count ||
-              op.key_count != input.top_ns[op.top_n.value()].key_field_count ||
+              op.key_count != top_ns_ptr[op.top_n.value()].key_field_count ||
               !range_ok(op.first_key, op.key_count) || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
@@ -1012,7 +1017,7 @@ struct FastPackedState {
         case InstructionKind::InsertTopN: {
           const auto& op = InstructionGet<InsertTopNInstruction>(inst);
           if (op.top_n.value() >= top_n_count ||
-              op.value_count != input.top_ns[op.top_n.value()].field_count ||
+              op.value_count != top_ns_ptr[op.top_n.value()].field_count ||
               !range_ok(op.first_value, op.value_count)) [[unlikely]] {
             return std::nullopt;
           }
@@ -1068,7 +1073,7 @@ struct FastPackedState {
         case InstructionKind::ReadTopNField: {
           const auto& op = InstructionGet<ReadTopNFieldInstruction>(inst);
           if (op.top_n.value() >= top_n_count ||
-              op.field >= input.top_ns[op.top_n.value()].field_count || !reg_ok(op.output) ||
+              op.field >= top_ns_ptr[op.top_n.value()].field_count || !reg_ok(op.output) ||
               GetCap4(caps, top_n_base + op.top_n.value()) !=
                   static_cast<std::uint8_t>(CapabilityState::Positioned)) [[unlikely]] {
             return std::nullopt;
@@ -1132,7 +1137,7 @@ struct FastPackedState {
         case InstructionKind::StepHashGroup: {
           const auto& op = InstructionGet<StepHashGroupInstruction>(inst);
           if (op.hash_group.value() >= hash_group_count ||
-              op.value_count != input.hash_groups[op.hash_group.value()].step_value_count ||
+              op.value_count != hash_groups_ptr[op.hash_group.value()].step_value_count ||
               !range_ok(op.first_value, op.value_count)) [[unlikely]] {
             return std::nullopt;
           }
@@ -1174,7 +1179,7 @@ struct FastPackedState {
         case InstructionKind::ReadHashGroupField: {
           const auto& op = InstructionGet<ReadHashGroupFieldInstruction>(inst);
           if (op.hash_group.value() >= hash_group_count ||
-              op.field >= input.hash_groups[op.hash_group.value()].output_field_count() ||
+              op.field >= hash_groups_ptr[op.hash_group.value()].output_field_count() ||
               !reg_ok(op.output) ||
               GetCap4(caps, hash_group_base + op.hash_group.value()) !=
                   static_cast<std::uint8_t>(CapabilityState::Positioned)) [[unlikely]] {
@@ -1225,7 +1230,7 @@ struct FastPackedState {
           if (r >= relation_count || !IsValid(op.mode) || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
-          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          const OrderingRecordDescriptor& rdesc = relations_ptr[r];
           if (((rdesc.relation_purpose == RelationPurpose::Materialized ||
                 rdesc.relation_purpose == RelationPurpose::Queue ||
                 rdesc.relation_purpose == RelationPurpose::OrderedLookup) &&
@@ -1258,7 +1263,7 @@ struct FastPackedState {
           if (r >= relation_count || pc + 1U >= n) [[unlikely]] {
             return std::nullopt;
           }
-          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          const OrderingRecordDescriptor& rdesc = relations_ptr[r];
           if (rdesc.relation_purpose == RelationPurpose::Materialized ||
               rdesc.relation_purpose == RelationPurpose::Queue ||
               rdesc.relation_purpose == RelationPurpose::OrderedLookup ||
@@ -1289,7 +1294,7 @@ struct FastPackedState {
           if (r >= relation_count) [[unlikely]] {
             return std::nullopt;
           }
-          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          const OrderingRecordDescriptor& rdesc = relations_ptr[r];
           if (rdesc.relation_purpose == RelationPurpose::Materialized ||
               rdesc.relation_purpose == RelationPurpose::Queue ||
               rdesc.relation_purpose == RelationPurpose::OrderedLookup ||
@@ -1308,7 +1313,7 @@ struct FastPackedState {
           const auto& op = InstructionGet<RewindRelationInstruction>(inst);
           const std::size_t r = op.relation.value();
           if (r >= relation_count ||
-              input.relations[r].relation_purpose != RelationPurpose::Membership ||
+              relations_ptr[r].relation_purpose != RelationPurpose::Membership ||
               GetCap4(caps, relation_base + r) !=
                   static_cast<std::uint8_t>(CapabilityState::Writing) ||
               pc + 1U >= n) [[unlikely]] {
@@ -1335,8 +1340,8 @@ struct FastPackedState {
           const auto& op = InstructionGet<ReadRelationFieldInstruction>(inst);
           const std::size_t r = op.relation.value();
           if (r >= relation_count ||
-              input.relations[r].relation_purpose != RelationPurpose::Membership ||
-              op.field >= input.relations[r].field_count || !reg_ok(op.output) ||
+              relations_ptr[r].relation_purpose != RelationPurpose::Membership ||
+              op.field >= relations_ptr[r].field_count || !reg_ok(op.output) ||
               GetCap4(caps, relation_base + r) !=
                   static_cast<std::uint8_t>(CapabilityState::Positioned)) [[unlikely]] {
             return std::nullopt;
@@ -1348,7 +1353,7 @@ struct FastPackedState {
           const auto& op = InstructionGet<NextRelationInstruction>(inst);
           const std::size_t r = op.relation.value();
           if (r >= relation_count ||
-              input.relations[r].relation_purpose != RelationPurpose::Membership ||
+              relations_ptr[r].relation_purpose != RelationPurpose::Membership ||
               GetCap4(caps, relation_base + r) !=
                   static_cast<std::uint8_t>(CapabilityState::Positioned) ||
               !merge_edge(op.next_target.value(),
@@ -1364,7 +1369,7 @@ struct FastPackedState {
           if (r >= relation_count) [[unlikely]] {
             return std::nullopt;
           }
-          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          const OrderingRecordDescriptor& rdesc = relations_ptr[r];
           if (rdesc.relation_purpose != RelationPurpose::Queue ||
               op.output_count != rdesc.field_count + 1U - rdesc.key_field_count ||
               !range_ok(op.first_output, op.output_count) ||
@@ -1382,7 +1387,7 @@ struct FastPackedState {
           if (r >= relation_count) [[unlikely]] {
             return std::nullopt;
           }
-          const auto purpose = input.relations[r].relation_purpose;
+          const auto purpose = relations_ptr[r].relation_purpose;
           if ((purpose != RelationPurpose::Lookup && purpose != RelationPurpose::OrderedLookup &&
                purpose != RelationPurpose::ReusableMembership &&
                purpose != RelationPurpose::ScopedMembership &&
@@ -1400,7 +1405,7 @@ struct FastPackedState {
           if (r >= relation_count) [[unlikely]] {
             return std::nullopt;
           }
-          const auto purpose = input.relations[r].relation_purpose;
+          const auto purpose = relations_ptr[r].relation_purpose;
           if ((purpose == RelationPurpose::ReusableMembership ||
                purpose == RelationPurpose::ScopedMembership) &&
               GetCap4(caps, relation_base + r) !=
@@ -1428,7 +1433,7 @@ struct FastPackedState {
           if (r >= relation_count) [[unlikely]] {
             return std::nullopt;
           }
-          const OrderingRecordDescriptor& rdesc = input.relations[r];
+          const OrderingRecordDescriptor& rdesc = relations_ptr[r];
           if ((rdesc.relation_purpose != RelationPurpose::ReusableMembership &&
                rdesc.relation_purpose != RelationPurpose::ScopedMembership) ||
               (!rdesc.track_nulls && op.missing_target != op.null_target) || !reg_ok(op.key) ||
@@ -1464,7 +1469,7 @@ struct FastPackedState {
           if (op.aggregate.value() >= agg_count) [[unlikely]] {
             return std::nullopt;
           }
-          const std::uint32_t arg_cnt = input.aggregates[op.aggregate.value()].argument_count;
+          const std::uint32_t arg_cnt = aggs_ptr[op.aggregate.value()].argument_count;
           if (!range_ok(op.first_argument, arg_cnt) ||
               (op.effect_output.has_value() && !reg_ok(*op.effect_output))) [[unlikely]] {
             return std::nullopt;
@@ -1539,12 +1544,12 @@ struct FastPackedState {
         remaining_edge_words -= edge_words;
         set_bit(reachable, next_pc);
         ++reachable_count;
-        states[next_pc] = FastPackedState{.regs = regs, .curs = curs, .caps = caps};
+        state_ptr[next_pc] = FastPackedState{.regs = regs, .curs = curs, .caps = caps};
         pc = next_pc;
         continue;
       }
       if (!test_bit(jump_targets, next_pc)) {
-        FastPackedState& existing = states[next_pc];
+        FastPackedState& existing = state_ptr[next_pc];
         if (edge_words > remaining_edge_words || existing.curs != curs || existing.caps != caps)
             [[unlikely]] {
           return std::nullopt;
@@ -1634,15 +1639,18 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
   }
   bool has_relation_borrowers = false;
   std::array<std::uint8_t, 16U> relation_borrower_cursor{};
-  relation_borrower_cursor.fill(FastDataflowConfig::kNoBorrower);
+  if (relation_count != 0U) {
+    relation_borrower_cursor.fill(FastDataflowConfig::kNoBorrower);
+  }
+  const ReadCursorDescriptor* const cursors_ptr = input.cursors.data();
   for (std::size_t i = 0U; i < read_cursor_count; ++i) {
-    const ReadCursorDescriptor& cursor = input.cursors[i];
+    const ReadCursorDescriptor& cursor = cursors_ptr[i];
     if (IsEphemeralCursor(cursor.storage)) {
       has_relation_borrowers = true;
       if (!cursor.relation.has_value() || cursor.relation->value() >= relation_count) {
         return std::nullopt;
       }
-      std::uint8_t& slot = relation_borrower_cursor[cursor.relation->value()];
+      std::uint8_t& slot = relation_borrower_cursor.data()[cursor.relation->value()];
       if (slot != FastDataflowConfig::kNoBorrower) {
         return std::nullopt;
       }

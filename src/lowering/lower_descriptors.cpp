@@ -1104,9 +1104,11 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     idx_desc.index_columns.resize(
         term_count,
         IndexColumnMetadata{.collation = *binary, .order = BytecodeSortOrder::Ascending});
+    IndexColumnMetadata* const idx_cols_ptr = idx_desc.index_columns.data();
+    const CatalogIndexTerm* const idx_terms_ptr = idx.terms.data();
     for (std::size_t ti = 0U; ti < term_count; ++ti) {
-      if (idx.terms[ti].order == SortOrder::Descending) [[unlikely]] {
-        idx_desc.index_columns[ti].order = BytecodeSortOrder::Descending;
+      if (idx_terms_ptr[ti].order == SortOrder::Descending) [[unlikely]] {
+        idx_cols_ptr[ti].order = BytecodeSortOrder::Descending;
       }
     }
     auto idx_cur = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(idx_desc)),
@@ -1187,8 +1189,11 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       source_field_real_affinity_.data() + (direct_append ? 0U : active_source_column_begin_);
   auto* const cursor_fields_data =
       source_cursor_fields_.data() + (direct_append ? 0U : active_source_column_begin_);
+  const BoundSourceColumn* const active_ptr = active_columns.data();
+  const bool has_rowid_col = rowid_col.has_value();
+  const std::size_t rowid_col_val = has_rowid_col ? rowid_col->value : 0U;
   for (std::size_t index = 0; index < col_count; ++index) {
-    const BoundSourceColumn& source_column = active_columns[index];
+    const BoundSourceColumn& source_column = active_ptr[index];
     if (source_column.source != owner) [[unlikely]] {
       return std::unexpected(
           InternalFailure("cursor source ownership does not match bound columns"));
@@ -1198,7 +1203,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       return std::unexpected(InternalFailure("bound source column is not a table column"));
     }
     const ColumnId column_id = *source_column.catalog_column;
-    if (rowid_col.has_value() && *rowid_col == column_id) {
+    if (has_rowid_col && rowid_col_val == column_id.value) {
       fields_data[index] = {.kind = CursorFieldSourceKind::RowId, .record_field = 0};
     } else {
       const CatalogColumn& col = table_cols[column_id.value];

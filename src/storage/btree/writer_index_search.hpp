@@ -12,6 +12,7 @@
 #include <span>
 #include <string_view>
 
+#include "../../runtime/sql_value_access.hpp"
 #include "modern_sqlite/format/record_codec.hpp"
 #include "modern_sqlite/instrumentation/counters.hpp"
 #include "modern_sqlite/runtime/collation.hpp"
@@ -23,49 +24,9 @@
 
 namespace modern_sqlite::btree_internal {
 
-[[nodiscard]] inline ByteView TryEncodeIndexRecordStack(std::span<const SqlValue> values,
-                                                        bool allow_const,
-                                                        std::array<std::byte, 256>& buf) noexcept {
+[[nodiscard]] inline ByteView TryEncodeIndexRecordStackSlow(
+    std::span<const SqlValue> values, bool allow_const, std::array<std::byte, 256>& buf) noexcept {
   const std::size_t n = values.size();
-  if (n == 0U || n > 16U) {
-    return {};
-  }
-  if (n == 2U && values[1].type() == SqlValueType::Integer) [[likely]] {
-    const SqlValue& v0 = values[0];
-    const SqlValueType t0 = v0.type();
-    const std::int64_t i1 = values[1].integer_value().value_or(0);
-    const RecordIntSpec s1 = SelectRecordIntSpec(i1, allow_const);
-    if (t0 == SqlValueType::Integer) {
-      const std::int64_t i0 = v0.integer_value().value_or(0);
-      const RecordIntSpec s0 = SelectRecordIntSpec(i0, allow_const);
-      std::byte* const dst = buf.data();
-      dst[0] = std::byte{3};
-      dst[1] = static_cast<std::byte>(s0.serial_type);
-      dst[2] = static_cast<std::byte>(s1.serial_type);
-      EncodeRecordSignedInt(dst + 3U, i0, s0.byte_len);
-      EncodeRecordSignedInt(dst + 3U + s0.byte_len, i1, s1.byte_len);
-      return ByteView{dst, 3U + s0.byte_len + s1.byte_len};
-    }
-    if (t0 == SqlValueType::Text) {
-      const auto tv = v0.text_value();
-      if (!tv.has_value()) {
-        return {};
-      }
-      const std::string_view sv = tv->bytes();
-      const std::size_t len = sv.size();
-      if (len <= 57U) [[likely]] {
-        std::byte* const dst = buf.data();
-        dst[0] = std::byte{3};
-        dst[1] = static_cast<std::byte>(13U + (2U * len));
-        dst[2] = static_cast<std::byte>(s1.serial_type);
-        if (len != 0U) {
-          CopySmallCellBytes(dst + 3U, reinterpret_cast<const std::byte*>(sv.data()), len);
-        }
-        EncodeRecordSignedInt(dst + 3U + len, i1, s1.byte_len);
-        return ByteView{dst, 3U + len + s1.byte_len};
-      }
-    }
-  }
   std::array<std::uint64_t, 16> serial_types;  // NOLINT(cppcoreguidelines-pro-type-member-init)
   std::array<std::uint8_t, 16> st_vlens;       // NOLINT(cppcoreguidelines-pro-type-member-init)
   std::array<std::uint8_t, 16> int_lens;       // NOLINT(cppcoreguidelines-pro-type-member-init)
@@ -203,23 +164,68 @@ namespace modern_sqlite::btree_internal {
   return ByteView{buf.data(), total_size};
 }
 
+[[nodiscard]] inline ByteView TryEncodeIndexRecordStack(std::span<const SqlValue> values,
+                                                        bool allow_const,
+                                                        std::array<std::byte, 256>& buf) noexcept {
+  const std::size_t n = values.size();
+  if (n == 0U || n > 16U) {
+    return {};
+  }
+  const SqlValue* const vp = values.data();
+  if (n == 2U && vp[1].type() == SqlValueType::Integer) [[likely]] {
+    const SqlValue& v0 = vp[0];
+    const SqlValueType t0 = v0.type();
+    const std::int64_t i1 = SqlValueAccess::Integer(vp[1]);
+    const RecordIntSpec s1 = SelectRecordIntSpec(i1, allow_const);
+    if (t0 == SqlValueType::Integer) {
+      const std::int64_t i0 = SqlValueAccess::Integer(v0);
+      const RecordIntSpec s0 = SelectRecordIntSpec(i0, allow_const);
+      std::byte* const dst = buf.data();
+      dst[0] = std::byte{3};
+      dst[1] = static_cast<std::byte>(s0.serial_type);
+      dst[2] = static_cast<std::byte>(s1.serial_type);
+      EncodeRecordSignedInt(dst + 3U, i0, s0.byte_len);
+      EncodeRecordSignedInt(dst + 3U + s0.byte_len, i1, s1.byte_len);
+      return ByteView{dst, 3U + s0.byte_len + s1.byte_len};
+    }
+    if (t0 == SqlValueType::Text) {
+      const std::string_view sv = SqlValueAccess::Text(v0).bytes();
+      const std::size_t len = sv.size();
+      if (len <= 57U) [[likely]] {
+        std::byte* const dst = buf.data();
+        dst[0] = std::byte{3};
+        dst[1] = static_cast<std::byte>(13U + (2U * len));
+        dst[2] = static_cast<std::byte>(s1.serial_type);
+        if (len != 0U) {
+          CopySmallCellBytes(dst + 3U, reinterpret_cast<const std::byte*>(sv.data()), len);
+        }
+        EncodeRecordSignedInt(dst + 3U + len, i1, s1.byte_len);
+        return ByteView{dst, 3U + len + s1.byte_len};
+      }
+    }
+  }
+  return TryEncodeIndexRecordStackSlow(values, allow_const, buf);
+}
+
 [[nodiscard]] inline bool TryCountLocalRecordFields(ByteView payload,
                                                     std::size_t& count_out) noexcept {
-  if (payload.empty()) {
+  const std::size_t payload_size = payload.size();
+  if (payload_size == 0U) {
     return false;
   }
-  const auto hdr_b0 = std::to_integer<std::uint8_t>(payload[0]);
-  if (hdr_b0 >= 0x80U || hdr_b0 < 1U || hdr_b0 > payload.size()) {
+  const std::byte* const p = payload.data();
+  const auto hdr_b0 = std::to_integer<std::uint8_t>(p[0]);
+  if (hdr_b0 >= 0x80U || hdr_b0 < 1U || hdr_b0 > payload_size) {
     return false;
   }
   std::size_t pos = 1U;
   std::size_t count = 0U;
   while (pos < hdr_b0) {
-    const auto b = std::to_integer<std::uint8_t>(payload[pos]);
+    const auto b = std::to_integer<std::uint8_t>(p[pos]);
     if (b < 0x80U) {
       ++pos;
     } else {
-      auto decoded = DecodeSqliteVarint(payload.subspan(pos, hdr_b0 - pos));
+      auto decoded = DecodeSqliteVarint(ByteView{p + pos, hdr_b0 - pos});
       if (!decoded.has_value()) {
         return false;
       }
@@ -376,6 +382,17 @@ inline void UpdateTextLeafSamplesOnInsert(PageFrame::IndexPivotHint& hint,
   }
   const auto packed_lo = std::bit_cast<std::uint64_t>(hint.pivots[9]);
   const auto packed_hi = std::bit_cast<std::uint64_t>(hint.pivots[10]);
+  if (hint.cell_count < 32767U && ins_idx < 32768U) [[likely]] {
+    const std::uint64_t ins4 = static_cast<std::uint64_t>(ins_idx) * 0x0001000100010001ULL;
+    const std::uint64_t inc_lo =
+        (((packed_lo | 0x8000800080008000ULL) - ins4) >> 15U) & 0x0001000100010001ULL;
+    const std::uint64_t ins3 = static_cast<std::uint64_t>(ins_idx) * 0x0000000100010001ULL;
+    const std::uint64_t inc_hi =
+        (((packed_hi | 0x0000800080008000ULL) - ins3) >> 15U) & 0x0000000100010001ULL;
+    hint.pivots[9] = std::bit_cast<std::int64_t>(packed_lo + inc_lo);
+    hint.pivots[10] = std::bit_cast<std::int64_t>(packed_hi + inc_hi);
+    return;
+  }
   std::uint64_t upd_lo = 0U;
   for (std::size_t k = 0U; k < 4U; ++k) {
     auto idx = static_cast<std::uint32_t>((packed_lo >> (k * 16U)) & 0xFFFFU);
@@ -403,34 +420,26 @@ inline void UpdateTextLeafSamplesOnDelete(PageFrame::IndexPivotHint& hint,
   }
   const auto packed_lo = std::bit_cast<std::uint64_t>(hint.pivots[9]);
   const auto packed_hi = std::bit_cast<std::uint64_t>(hint.pivots[10]);
-  std::uint64_t upd_lo = 0U;
-  for (std::size_t k = 0U; k < 4U; ++k) {
-    auto idx = static_cast<std::uint32_t>((packed_lo >> (k * 16U)) & 0xFFFFU);
-    if (del_idx == idx) {
-      hint.pivots[4] = 0;
-      hint.pivots[9] = 0;
-      return;
-    }
-    if (del_idx < idx) {
-      --idx;
-    }
-    upd_lo |= static_cast<std::uint64_t>(idx) << (k * 16U);
+  constexpr std::uint64_t kOnes = 0x0001000100010001ULL;
+  constexpr std::uint64_t kMsb4 = 0x8000800080008000ULL;
+  constexpr std::uint64_t kMsb3 = 0x0000800080008000ULL;
+  // All SQLite B-tree leaf cell indices satisfy idx <= (65536 - 8) / 6 = 10921 < 0x8000.
+  assert(del_idx < 0x8000U);
+  const std::uint64_t d4 = static_cast<std::uint64_t>(del_idx) * kOnes;
+  const std::uint64_t eq_lo = packed_lo ^ d4;
+  const std::uint64_t eq_hi = packed_hi ^ d4;
+  if ((((eq_lo - kOnes) & ~eq_lo & kMsb4) | ((eq_hi - kOnes) & ~eq_hi & kMsb3)) != 0U) {
+    hint.pivots[4] = 0;
+    hint.pivots[9] = 0;
+    return;
   }
-  std::uint64_t upd_hi = 0U;
-  for (std::size_t k = 0U; k < 3U; ++k) {
-    auto idx = static_cast<std::uint32_t>((packed_hi >> (k * 16U)) & 0xFFFFU);
-    if (del_idx == idx) {
-      hint.pivots[4] = 0;
-      hint.pivots[9] = 0;
-      return;
-    }
-    if (del_idx < idx) {
-      --idx;
-    }
-    upd_hi |= static_cast<std::uint64_t>(idx) << (k * 16U);
-  }
-  hint.pivots[9] = std::bit_cast<std::int64_t>(upd_lo);
-  hint.pivots[10] = std::bit_cast<std::int64_t>(upd_hi);
+  // No lane equals del_idx; for 0 <= idx, del_idx < 0x8000:
+  // (0x8000 + del_idx) - idx has MSB 0 iff idx > del_idx, with zero cross-lane borrow/carry.
+  const std::uint64_t base_d = d4 | kMsb4;
+  const std::uint64_t dec_lo = (~(base_d - packed_lo) & kMsb4) >> 15U;
+  const std::uint64_t dec_hi = (~(base_d - packed_hi) & kMsb3) >> 15U;
+  hint.pivots[9] = std::bit_cast<std::int64_t>(packed_lo - dec_lo);
+  hint.pivots[10] = std::bit_cast<std::int64_t>(packed_hi - dec_hi);
 }
 
 [[nodiscard]] inline PreparedIndexKey PrepareIndexKey(std::span<const SqlValue> key,
@@ -448,11 +457,12 @@ inline void UpdateTextLeafSamplesOnDelete(PageFrame::IndexPivotHint& hint,
   constexpr std::uint16_t kTwoOk =
       IndexComparisonInfo::kFastCol0Ok | IndexComparisonInfo::kFastCol1Ok;
   constexpr std::uint16_t kThreeOk = kTwoOk | IndexComparisonInfo::kFastCol2Ok;
-  const SqlValueType t0 = key[0].type();
+  const SqlValue* const kp = key.data();
+  const SqlValueType t0 = kp[0].type();
   if (t0 == SqlValueType::Integer) {
-    if ((n == 2U && (flags & kTwoOk) == kTwoOk && key[1].type() == SqlValueType::Integer) ||
-        (n == 3U && (flags & kThreeOk) == kThreeOk && key[1].type() == SqlValueType::Integer &&
-         key[2].type() == SqlValueType::Integer)) [[likely]] {
+    if ((n == 2U && (flags & kTwoOk) == kTwoOk && kp[1].type() == SqlValueType::Integer) ||
+        (n == 3U && (flags & kThreeOk) == kThreeOk && kp[1].type() == SqlValueType::Integer &&
+         kp[2].type() == SqlValueType::Integer)) [[likely]] {
       const bool has_third = n == 3U;
       return PreparedIndexKey{
           .kind = PreparedIndexKey::Kind::TwoInt64,
@@ -462,9 +472,9 @@ inline void UpdateTextLeafSamplesOnDelete(PageFrame::IndexPivotHint& hint,
           .desc2 = has_third && (flags & IndexComparisonInfo::kFastCol2Desc) != 0U,
           .has_third_int64 = has_third,
           .prefix_bias = prefix_bias,
-          .target0 = key[0].integer_value().value_or(0),
-          .target1 = key[1].integer_value().value_or(0),
-          .target2 = has_third ? key[2].integer_value().value_or(0) : 0,
+          .target0 = SqlValueAccess::Integer(kp[0]),
+          .target1 = SqlValueAccess::Integer(kp[1]),
+          .target2 = has_third ? SqlValueAccess::Integer(kp[2]) : 0,
       };
     }
     if (n == 1U && (flags & IndexComparisonInfo::kFastCol0Ok) != 0U) {
@@ -473,7 +483,7 @@ inline void UpdateTextLeafSamplesOnDelete(PageFrame::IndexPivotHint& hint,
           .allow_const = allow_const,
           .desc0 = (flags & IndexComparisonInfo::kFastCol0Desc) != 0U,
           .prefix_bias = prefix_bias,
-          .target0 = key[0].integer_value().value_or(0),
+          .target0 = SqlValueAccess::Integer(kp[0]),
       };
     }
   } else if (t0 == SqlValueType::Text &&
@@ -482,33 +492,64 @@ inline void UpdateTextLeafSamplesOnDelete(PageFrame::IndexPivotHint& hint,
     const bool ok =
         n == 1U ||
         (n == 2U && (flags & IndexComparisonInfo::kFastCol1Ok) != 0U &&
-         key[1].type() == SqlValueType::Integer) ||
-        (n == 3U && (flags & kThreeOk) == kThreeOk && key[1].type() == SqlValueType::Integer &&
-         key[2].type() == SqlValueType::Integer);
+         kp[1].type() == SqlValueType::Integer) ||
+        (n == 3U && (flags & kThreeOk) == kThreeOk && kp[1].type() == SqlValueType::Integer &&
+         kp[2].type() == SqlValueType::Integer);
     if (ok) [[likely]] {
-      if (const auto text_val = key[0].text_value(); text_val.has_value()) {
-        const std::string_view sv = text_val->bytes();
-        return PreparedIndexKey{
-            .kind = PreparedIndexKey::Kind::TextBinary,
-            .allow_const = allow_const,
-            .desc0 = (flags & IndexComparisonInfo::kFastCol0Desc) != 0U,
-            .desc1 = n >= 2U && (flags & IndexComparisonInfo::kFastCol1Desc) != 0U,
-            .desc2 = n == 3U && (flags & IndexComparisonInfo::kFastCol2Desc) != 0U,
-            .has_second_int64 = n >= 2U,
-            .has_third_int64 = n == 3U,
-            .prefix_bias = prefix_bias,
-            .target1 = n >= 2U ? key[1].integer_value().value_or(0) : 0,
-            .target2 = n == 3U ? key[2].integer_value().value_or(0) : 0,
-            .text = sv,
-            .text_w0 = LoadBe8TextWord(sv, 0U),
-            .text_w1 = sv.size() > 8U ? LoadBe8TextWord(sv, 8U) : 0U,
-        };
-      }
+      const std::string_view sv = SqlValueAccess::Text(kp[0]).bytes();
+      return PreparedIndexKey{
+          .kind = PreparedIndexKey::Kind::TextBinary,
+          .allow_const = allow_const,
+          .desc0 = (flags & IndexComparisonInfo::kFastCol0Desc) != 0U,
+          .desc1 = n >= 2U && (flags & IndexComparisonInfo::kFastCol1Desc) != 0U,
+          .desc2 = n == 3U && (flags & IndexComparisonInfo::kFastCol2Desc) != 0U,
+          .has_second_int64 = n >= 2U,
+          .has_third_int64 = n == 3U,
+          .prefix_bias = prefix_bias,
+          .target1 = n >= 2U ? SqlValueAccess::Integer(kp[1]) : 0,
+          .target2 = n == 3U ? SqlValueAccess::Integer(kp[2]) : 0,
+          .text = sv,
+          .text_w0 = LoadBe8TextWord(sv, 0U),
+          .text_w1 = sv.size() > 8U ? LoadBe8TextWord(sv, 8U) : 0U,
+      };
     }
   }
   return PreparedIndexKey{.kind = PreparedIndexKey::Kind::Generic,
                           .allow_const = allow_const,
                           .prefix_bias = prefix_bias};
+}
+
+[[nodiscard]] inline ByteView TryEncodePreparedIndexRecord(
+    const PreparedIndexKey& pk, std::span<const SqlValue> values,
+    std::array<std::byte, 256>& buf) noexcept {
+  if (values.size() == 2U) [[likely]] {
+    if (pk.kind == PreparedIndexKey::Kind::TwoInt64 && !pk.has_third_int64) {
+      const RecordIntSpec s0 = SelectRecordIntSpec(pk.target0, pk.allow_const);
+      const RecordIntSpec s1 = SelectRecordIntSpec(pk.target1, pk.allow_const);
+      std::byte* const dst = buf.data();
+      dst[0] = std::byte{3};
+      dst[1] = static_cast<std::byte>(s0.serial_type);
+      dst[2] = static_cast<std::byte>(s1.serial_type);
+      EncodeRecordSignedInt(dst + 3U, pk.target0, s0.byte_len);
+      EncodeRecordSignedInt(dst + 3U + s0.byte_len, pk.target1, s1.byte_len);
+      return ByteView{dst, 3U + s0.byte_len + s1.byte_len};
+    }
+    if (pk.kind == PreparedIndexKey::Kind::TextBinary && pk.has_second_int64 &&
+        !pk.has_third_int64 && pk.text.size() <= 57U) {
+      const std::size_t len = pk.text.size();
+      const RecordIntSpec s1 = SelectRecordIntSpec(pk.target1, pk.allow_const);
+      std::byte* const dst = buf.data();
+      dst[0] = std::byte{3};
+      dst[1] = static_cast<std::byte>(13U + (2U * len));
+      dst[2] = static_cast<std::byte>(s1.serial_type);
+      if (len != 0U) {
+        CopySmallCellBytes(dst + 3U, reinterpret_cast<const std::byte*>(pk.text.data()), len);
+      }
+      EncodeRecordSignedInt(dst + 3U + len, pk.target1, s1.byte_len);
+      return ByteView{dst, 3U + len + s1.byte_len};
+    }
+  }
+  return TryEncodeIndexRecordStack(values, pk.allow_const, buf);
 }
 
 [[nodiscard]] inline PreparedIndexKey PrepareIndexKey(std::span<const SqlValue> key,

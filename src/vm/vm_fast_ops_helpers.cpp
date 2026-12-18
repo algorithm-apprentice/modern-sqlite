@@ -771,10 +771,12 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
     return FastHandledOutcome::Failed;
   };
   SqlValue* const regs = registers_.data();
+  const WriteCursorDescriptor* const write_descs = program_->write_cursors().data();
+  vm_detail::RuntimeWriteCursor* const wcurs = write_cursors_.data();
   switch (op.op) {
     case vm_detail::FastOpCode::OpenWrite: {
-      const WriteCursorDescriptor& desc = program_->write_cursor(WriteCursorId{op.a});
-      auto& rt = write_cursors_[op.a];
+      const WriteCursorDescriptor& desc = write_descs[op.a];
+      auto& rt = wcurs[op.a];
       if (desc.database_index == 0U && !desc.pending_root) {
         const PageNumber root_page(desc.root_page.value());
         const bool is_table = desc.storage == WriteCursorStorageKind::RowIdTable;
@@ -795,7 +797,7 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
       return FastHandledOutcome::NeedFallback;
     }
     case vm_detail::FastOpCode::CloseWrite: {
-      auto& rt = write_cursors_[op.a];
+      auto& rt = wcurs[op.a];
       rt.fast_open = false;
       if (rt.index_refill.has_value()) {
         rt.index_refill.reset();
@@ -818,9 +820,8 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
     }
     case vm_detail::FastOpCode::BuildTableRecord: {
       const auto st = vm_detail::TryBuildSmallTableRecord(
-          program_->write_cursor(WriteCursorId{op.a}), regs + op.b,
-          static_cast<TableRecordAffinityMode>(op.flags), allow_format4_ints,
-          limits_.maximum_value_bytes, record_build_buffer_, regs[op.c]);
+          write_descs[op.a], regs + op.b, static_cast<TableRecordAffinityMode>(op.flags),
+          allow_format4_ints, limits_.maximum_value_bytes, record_build_buffer_, regs[op.c]);
       if (st == vm_detail::FastBuildRecordStatus::Built) [[likely]] {
         return FastHandledOutcome::Handled;
       }
@@ -837,7 +838,7 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
       if (rid.type() != SqlValueType::Integer) {
         return FastHandledOutcome::NeedFallback;
       }
-      auto& runtime = write_cursors_[op.a];
+      auto& runtime = wcurs[op.a];
       if (runtime.fast_open && active_write_session_ != nullptr) [[likely]] {
         bool found_fast = false;
         if (active_write_session_->TryContainsTableRowIdFast(
@@ -848,7 +849,7 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
           return FastHandledOutcome::Handled;
         }
       } else if (runtime.fast_open && writer_ != nullptr) {
-        const PageNumber root_page(program_->write_cursor(WriteCursorId{op.a}).root_page.value());
+        const PageNumber root_page(write_descs[op.a].root_page.value());
         bool found_fast = false;
         if (writer_->TryContainsTableRowIdFast(root_page, SqlValueAccess::Integer(rid),
                                                found_fast)) {
@@ -869,7 +870,7 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
       return FastHandledOutcome::NeedFallback;
     }
     case vm_detail::FastOpCode::InsertTable: {
-      auto& rt = write_cursors_[op.a];
+      auto& rt = wcurs[op.a];
       const SqlValue& rid_reg = regs[op.b];
       const SqlValue& rec_reg = regs[op.c];
       if (rid_reg.type() != SqlValueType::Integer || rec_reg.type() != SqlValueType::Blob) {
@@ -877,7 +878,7 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
       }
       const std::int64_t rid_val = SqlValueAccess::Integer(rid_reg);
       const ByteView rec_val = SqlValueAccess::Blob(rec_reg);
-      const WriteCursorDescriptor& desc = program_->write_cursor(WriteCursorId{op.a});
+      const WriteCursorDescriptor& desc = write_descs[op.a];
       const bool inserted_fast =
           (rt.fast_open && active_write_session_ != nullptr &&
            active_write_session_->TryInsertTableRightmostFast(rt.fast_root, rid_val, rec_val)) ||
@@ -903,11 +904,13 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
         RefreshActiveWriteSession();
       }
       fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-      SyncExternalCursorInvalidation();
+      if (!cursors_.empty()) {
+        SyncExternalCursorInvalidation();
+      }
       return FastHandledOutcome::Handled;
     }
     case vm_detail::FastOpCode::UpdateTable: {
-      auto& rt = write_cursors_[op.a];
+      auto& rt = wcurs[op.a];
       const SqlValue& old_reg = regs[op.b];
       const SqlValue& new_reg = regs[op.d];
       const SqlValue& rec_reg = regs[op.c];
@@ -921,7 +924,7 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
       if (SqlValueAccess::Integer(new_reg) != old_id) {
         return FastHandledOutcome::NeedFallback;
       }
-      const WriteCursorDescriptor& desc = program_->write_cursor(WriteCursorId{op.a});
+      const WriteCursorDescriptor& desc = write_descs[op.a];
       const PageNumber root_page(desc.root_page.value());
       const std::optional<TableLeafHint> leaf_hint =
           desc.database_index == 0U ? TryMatchTableLeafHint(root_page, old_id) : std::nullopt;
@@ -947,7 +950,9 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
         RefreshActiveWriteSession();
       }
       fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-      SyncExternalCursorInvalidation();
+      if (!cursors_.empty()) {
+        SyncExternalCursorInvalidation();
+      }
       return FastHandledOutcome::Handled;
     }
     case vm_detail::FastOpCode::UpdateCurrentTable: {
@@ -971,14 +976,14 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
       return FastHandledOutcome::NeedFallback;
     }
     case vm_detail::FastOpCode::DeleteTable: {
-      auto& rt = write_cursors_[op.a];
+      auto& rt = wcurs[op.a];
       const SqlValue& rid_reg = regs[op.b];
       if (!((rt.fast_open && (active_write_session_ != nullptr || writer_ != nullptr)) ||
             rt.table.has_value()) ||
           rid_reg.type() != SqlValueType::Integer) {
         return FastHandledOutcome::NeedFallback;
       }
-      const WriteCursorDescriptor& desc = program_->write_cursor(WriteCursorId{op.a});
+      const WriteCursorDescriptor& desc = write_descs[op.a];
       const PageNumber root_page(desc.root_page.value());
       const std::int64_t rid = SqlValueAccess::Integer(rid_reg);
       const std::optional<TableLeafHint> leaf_hint =
@@ -1004,19 +1009,21 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
           RefreshActiveWriteSession();
         }
         fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-        SyncExternalCursorInvalidation();
+        if (!cursors_.empty()) {
+          SyncExternalCursorInvalidation();
+        }
       }
       return FastHandledOutcome::Handled;
     }
     case vm_detail::FastOpCode::InsertIndex:
     case vm_detail::FastOpCode::DeleteIndex: {
-      auto& rt = write_cursors_[op.a];
+      auto& rt = wcurs[op.a];
       if (!((rt.fast_open && (active_write_session_ != nullptr || writer_ != nullptr) &&
              rt.cached_index_info.has_value()) ||
             rt.index.has_value())) {
         return FastHandledOutcome::NeedFallback;
       }
-      const WriteCursorDescriptor& desc = program_->write_cursor(WriteCursorId{op.a});
+      const WriteCursorDescriptor& desc = write_descs[op.a];
       const std::span<const SqlValue> values{regs + op.b, op.c};
       IndexFastMutationStatus fast = IndexFastMutationStatus::Fallback;
       if (op.op == vm_detail::FastOpCode::InsertIndex) {
@@ -1050,7 +1057,9 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
       }
       if (fast == IndexFastMutationStatus::Done) {
         fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-        SyncExternalCursorInvalidation();
+        if (!cursors_.empty()) {
+          SyncExternalCursorInvalidation();
+        }
         return FastHandledOutcome::Handled;
       }
       return FastHandledOutcome::NeedFallback;
@@ -1063,13 +1072,13 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op, bool
 Vm::Impl::FastJumpWriteOutcome Vm::Impl::ExecFastJumpWriteAndFallback(const FastOp& op,
                                                                       std::uint64_t step_count) {
   if (op.op == vm_detail::FastOpCode::CheckRowIdExists) {
-    const SqlValue& rid_reg = registers_[op.b];
-    auto& rt = write_cursors_[op.a];
+    const SqlValue& rid_reg = registers_.data()[op.b];
+    auto& rt = write_cursors_.data()[op.a];
     if (((rt.fast_open && (active_write_session_ != nullptr || writer_ != nullptr)) ||
          rt.table.has_value()) &&
         rid_reg.type() == SqlValueType::Integer) [[likely]] {
       const std::int64_t rid = SqlValueAccess::Integer(rid_reg);
-      const WriteCursorDescriptor& desc = program_->write_cursor(WriteCursorId{op.a});
+      const WriteCursorDescriptor& desc = program_->write_cursors().data()[op.a];
       const PageNumber root_page(desc.root_page.value());
       bool found = false;
       TableLeafHint found_hint{};

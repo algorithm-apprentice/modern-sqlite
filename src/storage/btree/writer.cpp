@@ -716,7 +716,7 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::CheckFastIndexUniqueNeighb
 IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorrowOnly(
     PageNumber root_page, ByteView record, std::span<const SqlValue> values,
     const IndexComparisonInfo& info, std::optional<std::size_t> unique_key_count,
-    const FastRootEntry* known_entry) noexcept {
+    const FastRootEntry* known_entry, const PreparedIndexKey* precomputed_key) noexcept {
   using StatusKind = IndexBtreeWriter::FastMutationStatus;
   if (!geometry_.has_value() || database_->HasCursorsFast(root_page) ||
       (info.fast_key_flags() & IndexComparisonInfo::kFastAllBuiltinCollations) == 0U) {
@@ -729,22 +729,19 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
   if (record.size() > max_index_local) {
     return StatusKind::Fallback;
   }
-  std::array<std::byte, 9> payload_vbuf;  // NOLINT(cppcoreguidelines-pro-type-member-init)
-  std::size_t payload_vlen = 1U;
-  if (record.size() < 0x80U) [[likely]] {
-    payload_vbuf[0] = static_cast<std::byte>(record.size());
-  } else {
-    const auto payload_vlen_res = EncodeSqliteVarint(record.size(), MutableByteView{payload_vbuf});
-    if (!payload_vlen_res.has_value()) {
-      return StatusKind::Fallback;
-    }
-    payload_vlen = payload_vlen_res->value();
-  }
-  const std::size_t unpadded = payload_vlen + record.size();
+  const std::size_t rec_size = record.size();
+  const std::size_t payload_vlen =
+      rec_size < 0x80U ? 1U : (rec_size < 0x4000U ? 2U : (rec_size < 0x200000U ? 3U : 4U));
+  const std::size_t unpadded = payload_vlen + rec_size;
   const std::size_t cell_size = unpadded < 4U ? 4U : unpadded;
 
   const auto columns = info.columns();
-  const PreparedIndexKey prepared_key = PrepareIndexKey(values, info, record_options_, 0);
+  PreparedIndexKey local_prepared_key{};
+  const PreparedIndexKey& prepared_key =
+      precomputed_key != nullptr
+          ? *precomputed_key
+          : (local_prepared_key = PrepareIndexKey(values, info, record_options_, 0),
+             local_prepared_key);
   const PageCache* const fast_cache = pager_->TryFastWriteCacheForPeek();
   const std::uint32_t page_count = pager_->page_count();
   const std::uint32_t locking_page = geom.locking_page().value();
@@ -1025,29 +1022,29 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
     if (writable.empty()) {
       return StatusKind::Fallback;
     }
+    std::byte* const dst = writable.data();
     if (alloc_kind == FastAllocKind::BumpUnallocated) {
-      StoreBigEndian<std::uint16_t>(
-          writable.subspan(hdr + 5U, 2U).first<2U>(),
-          static_cast<std::uint16_t>(new_offset == 65536U ? 0U : new_offset));
+      StoreBe16Unchecked(dst + hdr + 5U,
+                         static_cast<std::uint16_t>(new_offset == 65536U ? 0U : new_offset));
     } else if (alloc_kind == FastAllocKind::HeadUnlink) {
-      StoreBigEndian<std::uint16_t>(writable.subspan(hdr + 1U, 2U).first<2U>(),
-                                    static_cast<std::uint16_t>(head_patch_val));
+      StoreBe16Unchecked(dst + hdr + 1U, static_cast<std::uint16_t>(head_patch_val));
       if (head_update_frags) {
-        writable[hdr + 7U] = static_cast<std::byte>(updated_fragments);
+        dst[hdr + 7U] = static_cast<std::byte>(updated_fragments);
       }
     } else if (alloc_kind == FastAllocKind::HeadShrink) {
-      StoreBigEndian<std::uint16_t>(writable.subspan(first_fb + 2U, 2U).first<2U>(),
-                                    static_cast<std::uint16_t>(head_patch_val));
+      StoreBe16Unchecked(dst + first_fb + 2U, static_cast<std::uint16_t>(head_patch_val));
     } else {
       ApplyLeafAllocateSpace(writable, hdr, alloc);
     }
-    std::byte* const dst = writable.data();
     if (payload_vlen == 1U) [[likely]] {
-      dst[new_offset] = payload_vbuf[0];
+      dst[new_offset] = static_cast<std::byte>(rec_size);
     } else {
-      CopySmallCellBytes(dst + new_offset, payload_vbuf.data(), payload_vlen);
+      const auto enc =
+          EncodeSqliteVarint(rec_size, MutableByteView{dst + new_offset, payload_vlen});
+      assert(enc.has_value() && enc->value() == payload_vlen);
+      (void)enc;
     }
-    CopySmallCellBytes(dst + new_offset + payload_vlen, record.data(), record.size());
+    CopySmallCellBytes(dst + new_offset + payload_vlen, record.data(), rec_size);
     if (unpadded < cell_size) {
       std::memset(dst + new_offset + unpadded, 0, cell_size - unpadded);
     }
@@ -1057,10 +1054,8 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
                    dst + static_cast<std::ptrdiff_t>(ptr_off),
                    2U * (cell_count - search.insertion_index));
     }
-    StoreBigEndian<std::uint16_t>(writable.subspan(ptr_off, 2U).first<2U>(),
-                                  static_cast<std::uint16_t>(new_offset));
-    StoreBigEndian<std::uint16_t>(writable.subspan(hdr + 3U, 2U).first<2U>(),
-                                  static_cast<std::uint16_t>(cell_count + 1U));
+    StoreBe16Unchecked(dst + ptr_off, static_cast<std::uint16_t>(new_offset));
+    StoreBe16Unchecked(dst + hdr + 3U, static_cast<std::uint16_t>(cell_count + 1U));
     UpdateLeafHeaderHintWithKey(*peek, hint_key, BtreePageType::LeafIndex, hdr, cell_count + 1U,
                                 updated_content_offset, updated_first_fb, updated_fragments,
                                 updated_free);
@@ -1112,6 +1107,48 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafInsertBorr
   }
   return StatusKind::Fallback;
 }
+
+namespace {
+
+struct DeleteIndexLeafCellSizeRequest {
+  const PageFrame* peek = nullptr;
+  ByteView ro{};
+  PageNumber cur_page{};
+  const BtreePageGeometry* geom = nullptr;
+  std::uint64_t hint_key = 0U;
+  std::size_t cell_index = 0U;
+  std::size_t cell_offset = 0U;
+  std::size_t expected_fields = 0U;
+};
+
+[[nodiscard]] bool TryDeleteIndexLeafCellSizeFallback(const DeleteIndexLeafCellSizeRequest& req,
+                                                      std::size_t& cell_size_out) noexcept {
+  const PageFrame::HeaderHint& h = req.peek->header_hint();
+  if (h.key != req.hint_key) [[unlikely]] {
+    return false;
+  }
+  const BtreePageView page_view =
+      BtreePageView::FromCachedHeader(req.ro, req.cur_page, *req.geom, h.word0, h.word1);
+  ByteView local_payload{};
+  if (!page_view.TryDecodeLeafLocalCell(req.cell_index, local_payload)) {
+    return false;
+  }
+  std::size_t field_count = 0U;
+  if (!TryCountLocalRecordFields(local_payload, field_count) ||
+      field_count != req.expected_fields) {
+    return false;
+  }
+  const std::size_t usable_size = req.geom->usable_size().value();
+  const std::size_t cell_end =
+      static_cast<std::size_t>(local_payload.data() - req.ro.data()) + local_payload.size();
+  if (cell_end < req.cell_offset || cell_end > usable_size) {
+    return false;
+  }
+  cell_size_out = std::max<std::size_t>(4U, cell_end - req.cell_offset);
+  return true;
+}
+
+}  // namespace
 
 IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorrowOnly(
     PageNumber root_page, std::span<const SqlValue> values, const IndexComparisonInfo& info,
@@ -1295,8 +1332,7 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
     if (ptr_off + 2U > ro.size()) {
       return StatusKind::Fallback;
     }
-    const std::size_t cell_offset =
-        LoadBigEndian<std::uint16_t>(ro.subspan(ptr_off, 2U).first<2U>());
+    const std::size_t cell_offset = LoadBe16Unchecked(ro.data() + ptr_off);
     std::size_t cell_size = 0U;
     bool fast_cell_ok = false;
     if (values.size() == 2U && cell_offset >= content_offset && cell_offset + 4U <= usable_size)
@@ -1311,27 +1347,19 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
         fast_cell_ok = true;
       }
     }
-    if (!fast_cell_ok) {
-      const PageFrame::HeaderHint& h = peek->header_hint();
-      if (h.key != hint_key) [[unlikely]] {
-        return StatusKind::Fallback;
-      }
-      const BtreePageView page_view =
-          BtreePageView::FromCachedHeader(ro, cur_page, geom, h.word0, h.word1);
-      ByteView local_payload{};
-      if (!page_view.TryDecodeLeafLocalCell(search.cell_index, local_payload)) {
-        return StatusKind::Fallback;
-      }
-      std::size_t field_count = 0U;
-      if (!TryCountLocalRecordFields(local_payload, field_count) || field_count != values.size()) {
-        return StatusKind::Fallback;
-      }
-      const std::size_t cell_end =
-          static_cast<std::size_t>(local_payload.data() - ro.data()) + local_payload.size();
-      if (cell_end < cell_offset || cell_end > usable_size) {
-        return StatusKind::Fallback;
-      }
-      cell_size = std::max<std::size_t>(4U, cell_end - cell_offset);
+    if (!fast_cell_ok && !TryDeleteIndexLeafCellSizeFallback(
+                             DeleteIndexLeafCellSizeRequest{
+                                 .peek = peek,
+                                 .ro = ro,
+                                 .cur_page = cur_page,
+                                 .geom = &geom,
+                                 .hint_key = hint_key,
+                                 .cell_index = search.cell_index,
+                                 .cell_offset = cell_offset,
+                                 .expected_fields = values.size(),
+                             },
+                             cell_size)) {
+      return StatusKind::Fallback;
     }
     LeafFreeSpacePlan plan{};
     bool fast_free_ready = false;
@@ -1444,24 +1472,23 @@ IndexBtreeWriter::FastMutationStatus BtreeWriterCore::TryFastIndexLeafDeleteBorr
     if (writable.empty()) {
       return StatusKind::Fallback;
     }
+    std::byte* const dst = writable.data();
     if (plan.empties_root) {
-      std::memset(writable.data() + static_cast<std::ptrdiff_t>(hdr + 1U), 0, 4U);
-      writable[hdr + 7U] = std::byte{0};
-      StoreBigEndian<std::uint16_t>(
-          writable.subspan(hdr + 5U, 2U).first<2U>(),
-          static_cast<std::uint16_t>(usable_size == 65536U ? 0U : usable_size));
+      std::memset(dst + static_cast<std::ptrdiff_t>(hdr + 1U), 0, 4U);
+      dst[hdr + 7U] = std::byte{0};
+      StoreBe16Unchecked(dst + hdr + 5U,
+                         static_cast<std::uint16_t>(usable_size == 65536U ? 0U : usable_size));
       UpdateLeafHeaderHintWithKey(*peek, hint_key, BtreePageType::LeafIndex, hdr, 0U, usable_size,
                                   0U, 0U, usable_size - (hdr + 8U));
     } else {
       ApplyLeafFreeSpace(writable, hdr, plan);
       const std::size_t new_count = plan.cell_count - 1U;
       if (search.cell_index < new_count) {
-        std::memmove(writable.data() + static_cast<std::ptrdiff_t>(ptr_off),
-                     writable.data() + static_cast<std::ptrdiff_t>(ptr_off + 2U),
+        std::memmove(dst + static_cast<std::ptrdiff_t>(ptr_off),
+                     dst + static_cast<std::ptrdiff_t>(ptr_off + 2U),
                      2U * (new_count - search.cell_index));
       }
-      StoreBigEndian<std::uint16_t>(writable.subspan(hdr + 3U, 2U).first<2U>(),
-                                    static_cast<std::uint16_t>(new_count));
+      StoreBe16Unchecked(dst + hdr + 3U, static_cast<std::uint16_t>(new_count));
       UpdateLeafHeaderHintWithKey(*peek, hint_key, BtreePageType::LeafIndex, hdr, new_count,
                                   plan.updated_content_offset, plan.updated_first_freeblock,
                                   plan.new_fragments, plan.new_free_bytes);
@@ -1869,14 +1896,15 @@ IndexFastMutationStatus BtreeWriteSession::TryInsertIndexFast(
       !core_->TryValidateFastWriteRoot(handle, false)) {
     return IndexFastMutationStatus::Fallback;
   }
-  const bool allow_const = core_->record_options().schema_format >= DatabaseSchemaFormat::Four;
-  const ByteView rec_view =
-      TryEncodeIndexRecordStack(values, allow_const, core_->fast_index_record_buf());
+  const btree_internal::PreparedIndexKey prepared_key =
+      btree_internal::PrepareIndexKey(values, info, core_->record_options(), 0);
+  const ByteView rec_view = btree_internal::TryEncodePreparedIndexRecord(
+      prepared_key, values, core_->fast_index_record_buf());
   if (rec_view.empty()) {
     return IndexFastMutationStatus::Fallback;
   }
   return core_->TryFastIndexLeafInsertBorrowOnly(handle.root_page_, rec_view, values, info,
-                                                 unique_key_count, handle.entry_);
+                                                 unique_key_count, handle.entry_, &prepared_key);
 }
 
 IndexFastMutationStatus BtreeWriteSession::TryDeleteIndexFast(
@@ -1945,14 +1973,15 @@ IndexFastMutationStatus BtreeWriteSession::TryInsertIndexFast(
   if (!core_->TryOpenRootFast(root_page, false, incarnation)) {
     return IndexFastMutationStatus::Fallback;
   }
-  const bool allow_const = core_->record_options().schema_format >= DatabaseSchemaFormat::Four;
-  const ByteView rec_view =
-      TryEncodeIndexRecordStack(values, allow_const, core_->fast_index_record_buf());
+  const btree_internal::PreparedIndexKey prepared_key =
+      btree_internal::PrepareIndexKey(values, info, core_->record_options(), 0);
+  const ByteView rec_view = btree_internal::TryEncodePreparedIndexRecord(
+      prepared_key, values, core_->fast_index_record_buf());
   if (rec_view.empty()) {
     return IndexFastMutationStatus::Fallback;
   }
   return core_->TryFastIndexLeafInsertBorrowOnly(root_page, rec_view, values, info,
-                                                 unique_key_count);
+                                                 unique_key_count, nullptr, &prepared_key);
 }
 
 IndexFastMutationStatus BtreeWriteSession::TryDeleteIndexFast(

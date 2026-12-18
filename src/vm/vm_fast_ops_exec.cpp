@@ -13,6 +13,7 @@
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "vm_fast_ops.hpp"
 #include "vm_internal.hpp"
+#include "vm_record_fast.hpp"
 
 namespace modern_sqlite {
 namespace {
@@ -44,52 +45,9 @@ using vm_detail::ShiftArguments;
 using vm_detail::ShiftInteger;
 using vm_detail::SliceSqliteSubstrPositive;
 using vm_detail::TruthValue;
+using vm_detail::TryReadInlineInt64Field0;
 using vm_detail::ValueByteSize;
 using vm_detail::VmError;
-
-[[nodiscard]] inline bool TryReadInlineInt64Field0(ByteView row, bool allow_format4_ints,
-                                                   std::int64_t& out) noexcept {
-  const std::size_t n = row.size();
-  if (n < 2U) [[unlikely]] {
-    return false;
-  }
-  const std::byte* const p = row.data();
-  const std::size_t hdr = std::to_integer<std::uint8_t>(p[0]);
-  if (hdr < 2U || hdr >= 0x80U || hdr > n) [[unlikely]] {
-    return false;
-  }
-  const std::uint32_t st = std::to_integer<std::uint8_t>(p[1]);
-  if (st >= 1U && st <= 6U) [[likely]] {
-    const std::size_t sz = st <= 4U ? st : static_cast<std::size_t>((st - 2U) << 1U);
-    if (hdr == 2U) {
-      if (2U + sz != n) [[unlikely]] {
-        return false;
-      }
-    } else if (hdr == 3U) {
-      const std::uint32_t st1 = std::to_integer<std::uint8_t>(p[2]);
-      if (st1 >= 1U && st1 <= 6U) {
-        const std::size_t sz1 = st1 <= 4U ? st1 : static_cast<std::size_t>((st1 - 2U) << 1U);
-        if (3U + sz + sz1 != n) [[unlikely]] {
-          return false;
-        }
-      } else if (3U + sz > n) [[unlikely]] {
-        return false;
-      }
-    } else if (hdr + sz > n) [[unlikely]] {
-      return false;
-    }
-    out = DecodeRecordSignedIntFast(ByteView{p + hdr, n - hdr}, static_cast<std::uint8_t>(st));
-    return true;
-  }
-  if (allow_format4_ints && (st == 8U || st == 9U)) {
-    if (hdr == 2U && n != 2U) [[unlikely]] {
-      return false;
-    }
-    out = static_cast<std::int64_t>(st - 8U);
-    return true;
-  }
-  return false;
-}
 
 }  // namespace
 
@@ -98,6 +56,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
   const Instruction* const orig_insns = program_->instructions().data();
   const std::uint32_t* const orig_to_fast = fast_ops_.orig_to_fast_pc.data();
   SqlValue* const regs = registers_.data();
+  const WriteCursorDescriptor* const write_descs = program_->write_cursors().data();
   const bool allow_format4_ints = record_options_.schema_format >= RecordSchemaFormat::Four;
 
   if (!fast_ops_constants_loaded_) {
@@ -2356,34 +2315,98 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         continue;
       }
       case FastOpCode::CloseWrite:
-        write_cursors_[op.a].CloseFast();
+        write_cursors_.data()[op.a].CloseFast();
         continue;
+      case FastOpCode::OpenWrite: {
+        const WriteCursorDescriptor& desc = write_descs[op.a];
+        auto& rt = write_cursors_.data()[op.a];
+        if (desc.database_index == 0U && !desc.pending_root && active_write_session_ != nullptr)
+            [[likely]] {
+          const bool is_table = desc.storage == WriteCursorStorageKind::RowIdTable;
+          if ((is_table || rt.cached_index_info.has_value()) &&
+              active_write_session_->TryOpenFastWriteRoot(PageNumber(desc.root_page.value()),
+                                                          is_table, rt.fast_root)) [[likely]] {
+            rt.fast_open = true;
+            continue;
+          }
+        }
+        [[fallthrough]];
+      }
       case FastOpCode::ResolveInsertRowId:
-        if (regs[op.a].type() == SqlValueType::Integer) [[likely]] {
+        if (op.op == FastOpCode::ResolveInsertRowId && regs[op.a].type() == SqlValueType::Integer)
+            [[likely]] {
           SqlValueAccess::SetInteger(regs[op.c], SqlValueAccess::Integer(regs[op.a]));
           continue;
         }
         [[fallthrough]];
-      case FastOpCode::OpenWrite:
-      case FastOpCode::CheckInsertRowId:
       case FastOpCode::BuildTableRecord:
+      case FastOpCode::InsertIndex:
+      case FastOpCode::DeleteIndex:
+      case FastOpCode::CheckInsertRowId:
       case FastOpCode::InsertTable:
       case FastOpCode::UpdateTable:
       case FastOpCode::UpdateCurrentTable:
-      case FastOpCode::DeleteTable:
-      case FastOpCode::InsertIndex:
-      case FastOpCode::DeleteIndex: {
-        if (op.op != FastOpCode::BuildTableRecord && op.op != FastOpCode::OpenWrite &&
-            op.op != FastOpCode::CheckInsertRowId) {
+      case FastOpCode::DeleteTable: {
+        FastHandledOutcome outcome = FastHandledOutcome::NeedFallback;
+        if (op.op == FastOpCode::BuildTableRecord) {
+          const auto st = vm_detail::TryBuildSmallTableRecord(
+              write_descs[op.a], regs + op.b, static_cast<TableRecordAffinityMode>(op.flags),
+              allow_format4_ints, limits_.maximum_value_bytes, record_build_buffer_, regs[op.c]);
+          if (st == vm_detail::FastBuildRecordStatus::Built) [[likely]] {
+            continue;
+          }
+          if (st != vm_detail::FastBuildRecordStatus::Fallback) {
+            return FailStepCode(op.orig_pc + 1U,
+                                st == vm_detail::FastBuildRecordStatus::NotNullViolation
+                                    ? ErrorCode::Constraint
+                                    : ErrorCode::TooLarge,
+                                step_instruction_count,
+                                st == vm_detail::FastBuildRecordStatus::NotNullViolation
+                                    ? "NOT NULL constraint failed"
+                                    : "encoded record exceeds value limit");
+          }
+        } else if ((op.op == FastOpCode::InsertIndex || op.op == FastOpCode::DeleteIndex) &&
+                   active_write_session_ != nullptr && write_cursors_.data()[op.a].fast_open &&
+                   write_cursors_.data()[op.a].cached_index_info.has_value()) [[likely]] {
           flush_active_batch();
-        }
-        const FastHandledOutcome outcome =
-            ExecFastTryWriteOp(op, allow_format4_ints, step_instruction_count);
-        if (outcome == FastHandledOutcome::Handled) [[likely]] {
-          continue;
-        }
-        if (outcome == FastHandledOutcome::Failed) {
-          return false;
+          auto& rt = write_cursors_.data()[op.a];
+          const std::span<const SqlValue> vals{regs + op.b, op.c};
+          const auto& desc = write_descs[op.a];
+          const IndexFastMutationStatus st =
+              op.op == FastOpCode::InsertIndex
+                  ? active_write_session_->TryInsertIndexFast(
+                        rt.fast_root, vals, *rt.cached_index_info,
+                        desc.unique ? std::optional<std::size_t>{desc.key_term_count}
+                                    : std::nullopt)
+                  : active_write_session_->TryDeleteIndexFast(rt.fast_root, vals,
+                                                              *rt.cached_index_info);
+          if (st == IndexFastMutationStatus::Done) [[likely]] {
+            fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+            if (!cursors_.empty()) {
+              SyncExternalCursorInvalidation();
+            }
+            continue;
+          }
+          if (st == IndexFastMutationStatus::Duplicate || st == IndexFastMutationStatus::NotFound) {
+            return FailStepCode(op.orig_pc + 1U,
+                                st == IndexFastMutationStatus::Duplicate ? ErrorCode::Constraint
+                                                                         : ErrorCode::Corruption,
+                                step_instruction_count,
+                                st == IndexFastMutationStatus::Duplicate
+                                    ? "UNIQUE constraint failed"
+                                    : "old index key does not exist");
+          }
+        } else {
+          if (op.op != FastOpCode::OpenWrite && op.op != FastOpCode::CheckInsertRowId) {
+            flush_active_batch();
+          }
+          outcome = ExecFastTryWriteOp(op, allow_format4_ints, step_instruction_count);
+          if (outcome == FastHandledOutcome::Handled) [[likely]] {
+            continue;
+          }
+          if (outcome == FastHandledOutcome::Failed) {
+            return false;
+          }
         }
         flush_active_batch();
         if (!ExecFastWriteFallback(op, step_instruction_count)) {

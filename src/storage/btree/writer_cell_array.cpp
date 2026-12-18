@@ -183,10 +183,11 @@ struct LazyPointerRange {
     for (; i + 4U <= count; i += 4U) {
       std::uint64_t w = 0U;
       std::memcpy(&w, ptrs + (i * 2U), sizeof(w));
-      const std::size_t o0 = std::byteswap(static_cast<std::uint16_t>(w));
-      const std::size_t o1 = std::byteswap(static_cast<std::uint16_t>(w >> 16U));
-      const std::size_t o2 = std::byteswap(static_cast<std::uint16_t>(w >> 32U));
-      const std::size_t o3 = std::byteswap(static_cast<std::uint16_t>(w >> 48U));
+      const std::uint64_t sw = std::byteswap(w);
+      const auto o0 = static_cast<std::size_t>(sw >> 48U);
+      const auto o1 = static_cast<std::size_t>((sw >> 32U) & 0xFFFFU);
+      const auto o2 = static_cast<std::size_t>((sw >> 16U) & 0xFFFFU);
+      const auto o3 = static_cast<std::size_t>(sw & 0xFFFFU);
       if ((static_cast<unsigned>((o0 - content_off) > span) |
            static_cast<unsigned>((o1 - content_off) > span) |
            static_cast<unsigned>((o2 - content_off) > span) |
@@ -975,6 +976,12 @@ Result<ByteView> CellArray::ResolveForTarget(std::size_t index, ByteView target,
 Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_t> new_cell_ends,
                                     std::span<std::int64_t> new_sizes,
                                     std::size_t& new_page_count_out) {
+  if (new_cell_ends.size() < req.maximum_new_pages || new_sizes.size() < req.maximum_new_pages)
+      [[unlikely]] {
+    return std::unexpected(Misuse("non-root balance pack buffers are too small"));
+  }
+  std::size_t* const ends = new_cell_ends.data();
+  std::int64_t* const sizes = new_sizes.data();
   CellLocator* const locs = cells_.data();
   std::array<const std::byte*, kMaximumCellSources> src_ptr_buf{};
   for (std::size_t s = 0U; s < kMaximumCellSources; ++s) {
@@ -1009,8 +1016,8 @@ Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_
 
   std::size_t new_page_count = req.old_page_count;
   for (std::size_t index = 0U; index < new_page_count; ++index) {
-    while (new_sizes[index] > req.signed_usable_space) {
-      if (new_cell_ends[index] == 0U) {
+    while (sizes[index] > req.signed_usable_space) {
+      if (ends[index] == 0U) {
         return std::unexpected(
             Corruption("non-root balance cannot move a cell from an empty page"));
       }
@@ -1018,11 +1025,11 @@ Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_
         if (new_page_count >= req.maximum_new_pages) {
           return std::unexpected(Corruption("non-root balance requires too many output pages"));
         }
-        new_sizes[new_page_count] = 0;
-        new_cell_ends[new_page_count] = total_cells;
+        sizes[new_page_count] = 0;
+        ends[new_page_count] = total_cells;
         ++new_page_count;
       }
-      const std::size_t rem_idx = new_cell_ends[index] - 1U;
+      const std::size_t rem_idx = ends[index] - 1U;
       std::size_t removed_val = fast_size(rem_idx);
       if (removed_val != 0U) [[likely]] {
         removed_val += 2U;
@@ -1034,14 +1041,14 @@ Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_
         removed_val = *sz + 2U;
       }
       const auto removed_size = static_cast<std::int64_t>(removed_val);
-      if (removed_size > new_sizes[index]) {
+      if (removed_size > sizes[index]) {
         return std::unexpected(Corruption("non-root balance page size accounting underflows"));
       }
-      new_sizes[index] -= removed_size;
+      sizes[index] -= removed_size;
       std::size_t transferred = removed_val;
       if (!req.leaf_data) {
-        if (new_cell_ends[index] < total_cells) {
-          const std::size_t div_idx = new_cell_ends[index];
+        if (ends[index] < total_cells) {
+          const std::size_t div_idx = ends[index];
           std::size_t div_val = fast_size(div_idx);
           if (div_val != 0U) [[likely]] {
             div_val += 2U;
@@ -1057,12 +1064,12 @@ Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_
           transferred = 0U;
         }
       }
-      new_sizes[index + 1U] += static_cast<std::int64_t>(transferred);
-      --new_cell_ends[index];
+      sizes[index + 1U] += static_cast<std::int64_t>(transferred);
+      --ends[index];
     }
 
-    while (new_cell_ends[index] < total_cells) {
-      const std::size_t add_idx = new_cell_ends[index];
+    while (ends[index] < total_cells) {
+      const std::size_t add_idx = ends[index];
       std::size_t added_val = fast_size(add_idx);
       if (added_val != 0U) [[likely]] {
         added_val += 2U;
@@ -1074,15 +1081,15 @@ Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_
         added_val = *sz + 2U;
       }
       const auto added_size = static_cast<std::int64_t>(added_val);
-      if (new_sizes[index] + added_size > req.signed_usable_space) {
+      if (sizes[index] + added_size > req.signed_usable_space) {
         break;
       }
-      new_sizes[index] += added_size;
-      ++new_cell_ends[index];
+      sizes[index] += added_size;
+      ++ends[index];
       std::size_t transferred = added_val;
       if (!req.leaf_data) {
-        if (new_cell_ends[index] < total_cells) {
-          const std::size_t div_idx = new_cell_ends[index];
+        if (ends[index] < total_cells) {
+          const std::size_t div_idx = ends[index];
           std::size_t div_val = fast_size(div_idx);
           if (div_val != 0U) [[likely]] {
             div_val += 2U;
@@ -1098,11 +1105,11 @@ Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_
           transferred = 0U;
         }
       }
-      new_sizes[index + 1U] -= static_cast<std::int64_t>(transferred);
+      sizes[index + 1U] -= static_cast<std::int64_t>(transferred);
     }
-    if (new_cell_ends[index] >= total_cells) {
+    if (ends[index] >= total_cells) {
       new_page_count = index + 1U;
-    } else if (new_cell_ends[index] <= (index == 0U ? 0U : new_cell_ends[index - 1U])) {
+    } else if (ends[index] <= (index == 0U ? 0U : ends[index - 1U])) {
       return std::unexpected(Corruption("non-root balance produced an empty interior sibling"));
     }
   }
@@ -1111,13 +1118,12 @@ Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_
   // may be empty even though the initial packing fits.
   for (std::size_t index = new_page_count; index > 1U; --index) {
     const std::size_t right_index = index - 1U;
-    std::int64_t right_size = new_sizes[right_index];
-    std::int64_t left_size = new_sizes[right_index - 1U];
-    if (new_cell_ends[right_index - 1U] == 0U) {
+    std::int64_t right_size = sizes[right_index];
+    std::int64_t left_size = sizes[right_index - 1U];
+    if (ends[right_index - 1U] == 0U) {
       return std::unexpected(Corruption("non-root balance left sibling has no boundary cell"));
     }
-    std::ptrdiff_t rightmost_left =
-        static_cast<std::ptrdiff_t>(new_cell_ends[right_index - 1U]) - 1;
+    std::ptrdiff_t rightmost_left = static_cast<std::ptrdiff_t>(ends[right_index - 1U]) - 1;
     std::ptrdiff_t first_right =
         rightmost_left + 1 - static_cast<std::ptrdiff_t>(req.leaf_data ? 1U : 0U);
     const std::int64_t right_end_reserve = (right_index + 1U == new_page_count) ? 0 : 2;
@@ -1154,18 +1160,17 @@ Status CellArray::PackBalanceRanges(BalancePackRequest req, std::span<std::size_
       }
       right_size += divider_size + 2;
       left_size -= rightmost_size + 2;
-      new_cell_ends[right_index - 1U] = r_idx;
+      ends[right_index - 1U] = r_idx;
       cached_d_sz = r_sz;
       --rightmost_left;
       --first_right;
     }
-    new_sizes[right_index] = right_size;
-    new_sizes[right_index - 1U] = left_size;
+    sizes[right_index] = right_size;
+    sizes[right_index - 1U] = left_size;
     if (right_size < 0 || left_size < 0) {
       return std::unexpected(Corruption("non-root balance produced a negative page size"));
     }
-    if (new_cell_ends[right_index - 1U] <=
-        (right_index > 1U ? new_cell_ends[right_index - 2U] : 0U)) {
+    if (ends[right_index - 1U] <= (right_index > 1U ? ends[right_index - 2U] : 0U)) {
       return std::unexpected(Corruption("non-root balance right adjustment emptied a sibling"));
     }
   }

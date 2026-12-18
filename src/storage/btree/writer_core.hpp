@@ -3,8 +3,11 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
@@ -69,109 +72,9 @@ struct LeafFreeSpaceUnknownCtx {
   std::size_t pointer_end = 0;
 };
 
-[[nodiscard]] inline bool PlanLeafFreeSpaceUnknownFree(ByteView ro, LeafFreeSpaceRequest req,
-                                                       LeafFreeSpaceUnknownCtx ctx,
-                                                       LeafFreeSpacePlan& out) noexcept {
-  const std::byte* const base = ro.data();
-  const auto load32 = [base](std::size_t off) noexcept -> std::uint32_t {
-    std::uint32_t raw = 0U;
-    std::memcpy(&raw, base + off, sizeof(raw));
-    return std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-  };
-  const std::size_t max_fb = ctx.usable - 4U;
-  std::size_t prev_link = ctx.hdr + 1U;
-  std::size_t prev_end = 0U;
-  bool has_prev = false;
-  std::size_t next_after = 0U;
-  std::size_t next_after_size = 0U;
-  std::size_t next_after_next = 0U;
-  std::size_t total_fb_bytes = 0U;
-  bool found_insert = false;
-  std::size_t cur = ctx.first_fb;
-  if (cur != 0U && (cur < ctx.content_offset || cur > max_fb)) {
-    return false;
-  }
-  while (cur != 0U) {
-    const std::uint32_t fb_hdr = load32(cur);
-    const std::size_t fb_next = fb_hdr >> 16U;
-    const std::size_t fb_size = fb_hdr & 0xFFFFU;
-    if (fb_size < 4U || fb_size > ctx.usable - cur) {
-      return false;
-    }
-    if (fb_next != 0U && (fb_next < cur + fb_size + 4U || fb_next > max_fb)) {
-      return false;
-    }
-    total_fb_bytes += fb_size;
-    if (!found_insert) {
-      if (cur < req.cell_offset) {
-        prev_link = cur;
-        prev_end = cur + fb_size;
-        has_prev = true;
-      } else {
-        next_after = cur;
-        next_after_size = fb_size;
-        next_after_next = fb_next;
-        found_insert = true;
-      }
-    }
-    cur = fb_next;
-  }
-  if (has_prev && prev_end > req.cell_offset) {
-    return false;
-  }
-  if (next_after != 0U && req.cell_offset + req.cell_size > next_after) {
-    return false;
-  }
-  std::size_t start = req.cell_offset;
-  std::size_t end = req.cell_offset + req.cell_size;
-  std::size_t frags = 0U;
-  std::size_t final_next = next_after;
-  bool coalesced_with_prev = false;
-  if (next_after != 0U && end + 3U >= next_after) {
-    frags += next_after - end;
-    end = next_after + next_after_size;
-    final_next = next_after_next;
-  }
-  if (has_prev && prev_end + 3U >= start) {
-    frags += start - prev_end;
-    start = prev_link;
-    coalesced_with_prev = true;
-  }
-  if (frags > ctx.recorded_frags || start < ctx.content_offset) {
-    return false;
-  }
-  const bool merges = (start == ctx.content_offset);
-  if (merges && prev_link != ctx.hdr + 1U) {
-    return false;
-  }
-  const std::size_t new_free_bytes = (ctx.content_offset - ctx.pointer_end) + total_fb_bytes +
-                                     ctx.recorded_frags + req.cell_size +
-                                     (req.removing_cell ? 2U : 0U);
-  if (req.removing_cell && !req.is_root) {
-    if (ctx.cell_count < 2U || new_free_bytes * 3U > ctx.usable * 2U) {
-      return false;
-    }
-  }
-  const std::size_t updated_first_fb =
-      merges ? final_next
-             : ((!coalesced_with_prev && prev_link == ctx.hdr + 1U) ? start : ctx.first_fb);
-  out = LeafFreeSpacePlan{
-      .start = start,
-      .end = end,
-      .prev_link = prev_link,
-      .next_link = final_next,
-      .new_fragments = ctx.recorded_frags - frags,
-      .new_free_bytes = new_free_bytes,
-      .content_offset = ctx.content_offset,
-      .updated_content_offset = merges ? end : ctx.content_offset,
-      .updated_first_freeblock = updated_first_fb,
-      .cell_count = ctx.cell_count,
-      .coalesced_with_prev = coalesced_with_prev,
-      .merges_into_content = merges,
-      .empties_root = false,
-  };
-  return true;
-}
+[[nodiscard]] bool PlanLeafFreeSpaceUnknownFree(ByteView ro, LeafFreeSpaceRequest req,
+                                                LeafFreeSpaceUnknownCtx ctx,
+                                                LeafFreeSpacePlan& out) noexcept;
 
 [[nodiscard]] inline bool PlanLeafFreeSpace(ByteView ro, LeafFreeSpaceRequest req,
                                             LeafFreeSpacePlan& out) noexcept {
@@ -349,13 +252,28 @@ struct LeafFreeSpaceUnknownCtx {
   return true;
 }
 
+inline void StoreBe16Unchecked(std::byte* ptr, std::uint16_t value) noexcept {
+  const std::uint16_t be =
+      std::endian::native == std::endian::little ? std::byteswap(value) : value;
+  std::memcpy(ptr, &be, sizeof(be));
+}
+
+[[nodiscard]] inline std::uint16_t LoadBe16Unchecked(const std::byte* ptr) noexcept {
+  std::uint16_t raw = 0U;
+  std::memcpy(&raw, ptr, sizeof(raw));
+  return std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
+}
+
 inline void ApplyLeafFreeSpace(MutableByteView writable, std::size_t header_offset,
                                const LeafFreeSpacePlan& plan) noexcept {
-  const auto store16 = [&](std::size_t off, std::size_t value) noexcept {
-    StoreBigEndian<std::uint16_t>(writable.subspan(off, 2U).first<2U>(),
-                                  static_cast<std::uint16_t>(value == 65536U ? 0U : value));
+  std::byte* const dst = writable.data();
+  const auto store16 = [dst, sz = writable.size()](std::size_t off, std::size_t value) noexcept {
+    assert(off + 2U <= sz);
+    (void)sz;
+    StoreBe16Unchecked(dst + off, static_cast<std::uint16_t>(value == 65536U ? 0U : value));
   };
-  writable[header_offset + 7U] = static_cast<std::byte>(plan.new_fragments);
+  assert(header_offset + 8U <= writable.size());
+  dst[header_offset + 7U] = static_cast<std::byte>(plan.new_fragments);
   if (plan.merges_into_content) {
     store16(header_offset + 1U, plan.next_link);
     store16(header_offset + 5U, plan.end);
@@ -389,124 +307,23 @@ struct LeafAllocPlan {
   bool update_fragments = false;
 };
 
-[[nodiscard]] inline bool PlanLeafAllocateSpace(ByteView ro, LeafAllocRequest req,
-                                                LeafAllocPlan& out) noexcept {
-  const std::size_t hdr = req.header_offset;
-  const std::size_t usable = req.usable_size;
-  if (usable < hdr + 8U || ro.size() < usable || req.cell_size < 4U ||
-      req.cell_size >= usable - 8U) {
-    return false;
-  }
-  const std::byte* const base = ro.data();
-  const auto load16 = [base](std::size_t off) noexcept -> std::size_t {
-    std::uint16_t raw = 0U;
-    std::memcpy(&raw, base + off, sizeof(raw));
-    return std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-  };
-  const auto load32 = [base](std::size_t off) noexcept -> std::uint32_t {
-    std::uint32_t raw = 0U;
-    std::memcpy(&raw, base + off, sizeof(raw));
-    return std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-  };
-  const std::size_t first_fb = load16(hdr + 1U);
-  std::size_t content_offset = load16(hdr + 5U);
-  if (content_offset == 0U && usable == 65536U) {
-    content_offset = 65536U;
-  }
-  const std::size_t recorded_frags = std::to_integer<std::uint8_t>(ro[hdr + 7U]);
-  const std::size_t pointer_end = hdr + 8U + (req.cell_count * 2U);
-  const std::size_t ptr_delta = req.adding_cell ? 2U : 0U;
-  if (content_offset < pointer_end || content_offset > usable ||
-      content_offset - pointer_end < ptr_delta) {
-    return false;
-  }
-
-  if (first_fb != 0U) {
-    const std::size_t max_fb = usable - 4U;
-    if (first_fb < content_offset || first_fb > max_fb || first_fb < pointer_end + ptr_delta)
-        [[unlikely]] {
-      return false;
-    }
-    std::size_t prev_link = hdr + 1U;
-    std::size_t block = first_fb;
-    const std::size_t max_start = usable - req.cell_size;
-    while (block != 0U && block <= max_start) {
-      const std::uint32_t fb_hdr = load32(block);
-      const std::size_t next = fb_hdr >> 16U;
-      const std::size_t block_size = fb_hdr & 0xFFFFU;
-      if (block_size < 4U || block_size > usable - block) [[unlikely]] {
-        return false;
-      }
-      if (next != 0U && (next < block + block_size + 4U || next > max_fb)) [[unlikely]] {
-        return false;
-      }
-      if (block_size >= req.cell_size) {
-        const std::size_t excess = block_size - req.cell_size;
-        if (excess < 4U) {
-          if (recorded_frags <= 57U) {
-            out = LeafAllocPlan{
-                .alloc_offset = block,
-                .updated_content_offset = content_offset,
-                .updated_first_freeblock = (prev_link == hdr + 1U) ? next : first_fb,
-                .updated_fragments = recorded_frags + excess,
-                .patch_offset = prev_link,
-                .patch_value = next,
-                .source_fb_offset = block,
-                .source_fb_size = block_size,
-                .from_freeblock = true,
-                .update_fragments = excess != 0U,
-            };
-            return true;
-          }
-          break;
-        }
-        out = LeafAllocPlan{
-            .alloc_offset = block + excess,
-            .updated_content_offset = content_offset,
-            .updated_first_freeblock = first_fb,
-            .updated_fragments = recorded_frags,
-            .patch_offset = block + 2U,
-            .patch_value = excess,
-            .source_fb_offset = block,
-            .source_fb_size = block_size,
-            .from_freeblock = true,
-            .update_fragments = false,
-        };
-        return true;
-      }
-      prev_link = block;
-      block = next;
-    }
-  }
-
-  if (req.cell_size + ptr_delta > content_offset - pointer_end) {
-    return false;
-  }
-  const std::size_t new_offset = content_offset - req.cell_size;
-  out = LeafAllocPlan{
-      .alloc_offset = new_offset,
-      .updated_content_offset = new_offset,
-      .updated_first_freeblock = first_fb,
-      .updated_fragments = recorded_frags,
-      .patch_offset = hdr + 5U,
-      .patch_value = new_offset,
-      .source_fb_offset = 0U,
-      .source_fb_size = 0U,
-      .from_freeblock = false,
-      .update_fragments = false,
-  };
-  return true;
-}
+[[nodiscard]] bool PlanLeafAllocateSpace(ByteView ro, LeafAllocRequest req,
+                                         LeafAllocPlan& out) noexcept;
 
 inline void ApplyLeafAllocateSpace(MutableByteView writable, std::size_t header_offset,
                                    const LeafAllocPlan& plan) noexcept {
-  StoreBigEndian<std::uint16_t>(
-      writable.subspan(plan.patch_offset, 2U).first<2U>(),
+  std::byte* const dst = writable.data();
+  assert(plan.patch_offset + 2U <= writable.size());
+  StoreBe16Unchecked(
+      dst + plan.patch_offset,
       static_cast<std::uint16_t>(plan.patch_value == 65536U ? 0U : plan.patch_value));
   if (plan.update_fragments) {
-    writable[header_offset + 7U] = static_cast<std::byte>(plan.updated_fragments);
+    assert(header_offset + 8U <= writable.size());
+    dst[header_offset + 7U] = static_cast<std::byte>(plan.updated_fragments);
   }
 }
+
+struct PreparedIndexKey;
 
 struct FastRootEntry {
   std::uint64_t incarnation = 0;
@@ -665,16 +482,18 @@ class BtreeWriterCore final {
            !pager_->write_failure_code().has_value() && HasActiveStatement();
   }
 
+  [[nodiscard]] const FastRootEntry* FindValidatedRootFast(
+      PageNumber root_page, RootValidation validation) const noexcept {
+    if (!IsActiveFast() || !IsEpochActive(validation.statement_epoch)) {
+      return nullptr;
+    }
+    const FastRootEntry* const found = FindRootEntry(root_page);
+    return (found != nullptr && found->incarnation == validation.incarnation) ? found : nullptr;
+  }
+
   [[nodiscard]] bool ValidateRootFast(PageNumber root_page,
                                       RootValidation validation) const noexcept {
-    if (!IsActiveFast()) {
-      return false;
-    }
-    if (!IsEpochActive(validation.statement_epoch)) {
-      return false;
-    }
-    const RootEntry* const found = FindRootEntry(root_page);
-    return found != nullptr && found->incarnation == validation.incarnation;
+    return FindValidatedRootFast(root_page, validation) != nullptr;
   }
 
   [[nodiscard]] Status CheckActive() const;
@@ -737,7 +556,8 @@ class BtreeWriterCore final {
   [[nodiscard]] IndexBtreeWriter::FastMutationStatus TryFastIndexLeafInsertBorrowOnly(
       PageNumber root_page, ByteView record, std::span<const SqlValue> values,
       const IndexComparisonInfo& info, std::optional<std::size_t> unique_key_count,
-      const FastRootEntry* known_entry = nullptr) noexcept;
+      const FastRootEntry* known_entry = nullptr,
+      const PreparedIndexKey* precomputed_key = nullptr) noexcept;
   [[nodiscard]] IndexBtreeWriter::FastMutationStatus TryFastIndexLeafDeleteBorrowOnly(
       PageNumber root_page, std::span<const SqlValue> values, const IndexComparisonInfo& info,
       const FastRootEntry* known_entry = nullptr) noexcept;

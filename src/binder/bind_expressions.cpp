@@ -451,10 +451,9 @@ bool StatementBinder::RecoverFunctionNameAbort(BindingFrame& frame) const {
   }
 }
 
-template <BindingPurpose purpose>
-BindExpected<StatementBinder::BindingOutput<purpose>> StatementBinder::BindExpressionLoop(
+BindExpected<StatementBinder::BindingCompletion> StatementBinder::BindExpressionLoopCore(
     ExpressionId id, BindScope scope) {
-  assert(scope.purpose == purpose);
+  const BindingPurpose purpose = scope.purpose;
   compiler_detail::ContinuationStack<BindingFrame, 4U> pending;
   BindingFrame current{.syntax = id, .scope = scope};
   std::optional<BindingCompletion> child_result;
@@ -464,37 +463,35 @@ BindExpected<StatementBinder::BindingOutput<purpose>> StatementBinder::BindExpre
         child_result.has_value() ? ResumeBinding(current, *child_result) : BeginBinding(current);
     child_result.reset();
     if (!step.has_value()) {
-      if constexpr (purpose == BindingPurpose::Executable) {
+      if (purpose == BindingPurpose::Executable) {
         return std::unexpected(step.error());
+      }
+      if (CurrentErrorCode() == BindErrorCode::InternalInvariant) {
+        return std::unexpected(step.error());
+      }
+      if (purpose == BindingPurpose::ComparisonNames) {
+        static_cast<void>(TakeFailure());
+        comparison_names_->failed = true;
       } else {
-        if (CurrentErrorCode() == BindErrorCode::InternalInvariant) {
-          return std::unexpected(step.error());
-        }
-        if constexpr (purpose == BindingPurpose::ComparisonNames) {
-          static_cast<void>(TakeFailure());
-          comparison_names_->failed = true;
-        } else {
-          ordinary_names_->error = TakeFailure();
-        }
-        if (std::holds_alternative<FunctionCallExpression>(
-                tree_.expression(current.syntax).payload)) {
-          step = BindingStep{SuppressedNameFailure{}};
-        } else {
-          step = BindingStep{AbortedNameWalk{}};
-        }
+        ordinary_names_->error = TakeFailure();
+      }
+      if (std::holds_alternative<FunctionCallExpression>(
+              tree_.expression(current.syntax).payload)) {
+        step = BindingStep{SuppressedNameFailure{}};
+      } else {
+        step = BindingStep{AbortedNameWalk{}};
       }
     }
     if (std::holds_alternative<AbortedNameWalk>(*step)) {
       bool recovered = false;
       while (!pending.empty()) {
         current = pending.Pop();
-        if constexpr (purpose == BindingPurpose::OrdinaryNames) {
-          if (current.phase == BindingPhase::NameNullOperand) {
-            current.nonvalue_child = true;
-            child_result = SuppressedNameFailure{};
-            recovered = true;
-            break;
-          }
+        if (purpose == BindingPurpose::OrdinaryNames &&
+            current.phase == BindingPhase::NameNullOperand) {
+          current.nonvalue_child = true;
+          child_result = SuppressedNameFailure{};
+          recovered = true;
+          break;
         }
         if (std::holds_alternative<FunctionCallExpression>(
                 tree_.expression(current.syntax).payload)) {
@@ -511,16 +508,16 @@ BindExpected<StatementBinder::BindingOutput<purpose>> StatementBinder::BindExpre
       if (recovered) {
         continue;
       }
-      if constexpr (purpose == BindingPurpose::OrdinaryNames) {
+      if (purpose == BindingPurpose::OrdinaryNames) {
         ordinary_names_->aborted = true;
         return BindingCompletion{AbortedNameWalk{}};
-      } else if constexpr (purpose == BindingPurpose::ComparisonNames) {
-        return BindingCompletion{SuppressedNameFailure{}};
-      } else {
-        return std::unexpected(BinderError(BindErrorCode::InternalInvariant,
-                                           tree_.expression(id).span,
-                                           "name abort escaped executable binding"));
       }
+      if (purpose == BindingPurpose::ComparisonNames) {
+        return BindingCompletion{SuppressedNameFailure{}};
+      }
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant,
+                                         tree_.expression(id).span,
+                                         "name abort escaped executable binding"));
     }
     if (const auto* child = std::get_if<BindingChild>(&*step); child != nullptr) {
       const BindingChild next = *child;
@@ -528,8 +525,7 @@ BindExpected<StatementBinder::BindingOutput<purpose>> StatementBinder::BindExpre
                           syntax_normalization_[next.syntax.value].construction_binding.has_value();
       const auto bind =
           cached ? &StatementBinder::BindExpressionLoop<> : SelectBindingRoot(next.syntax);
-      if (scope.purpose == BindingPurpose::Executable &&
-          bind != &StatementBinder::BindExpressionLoop<>) {
+      if (purpose == BindingPurpose::Executable && bind != &StatementBinder::BindExpressionLoop<>) {
         ActivateBindingExpression(next.syntax, next.scope);
         auto bound = (this->*bind)(next.syntax, next.scope);
         if (!bound.has_value()) {
@@ -560,21 +556,28 @@ BindExpected<StatementBinder::BindingOutput<purpose>> StatementBinder::BindExpre
       completed = SuppressedNameFailure{};
     }
     if (pending.empty()) {
-      if constexpr (purpose == BindingPurpose::Executable) {
-        return RequireBindingValue(BindExpected<BindingCompletion>{completed},
-                                   tree_.expression(id).span);
-      } else {
-        if constexpr (purpose == BindingPurpose::OrdinaryNames) {
-          ordinary_names_->aborted = false;
-        }
-        return completed;
+      if (purpose == BindingPurpose::OrdinaryNames) {
+        ordinary_names_->aborted = false;
       }
+      return completed;
     }
     const bool child_has_function =
         ConstructionHasFunction(current.syntax, current.children_have_function);
     current = pending.Pop();
     current.children_have_function = current.children_have_function || child_has_function;
     child_result = completed;
+  }
+}
+
+template <BindingPurpose purpose>
+BindExpected<StatementBinder::BindingOutput<purpose>> StatementBinder::BindExpressionLoop(
+    ExpressionId id, BindScope scope) {
+  assert(scope.purpose == purpose);
+  const auto completed = BindExpressionLoopCore(id, scope);
+  if constexpr (purpose == BindingPurpose::Executable) {
+    return RequireBindingValue(completed, tree_.expression(id).span);
+  } else {
+    return completed;
   }
 }
 

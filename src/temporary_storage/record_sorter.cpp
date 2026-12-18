@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -224,7 +225,8 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     const std::uint64_t packed = LoadBulkField(offset, BulkHeaderField::SizeAndHeaderOffset);
     const auto record_size = static_cast<std::size_t>(packed >> 8U);
     const std::size_t start = static_cast<std::size_t>(offset) + kBulkHeaderSize;
-    return bulk_view.subspan(start, record_size);
+    assert(start <= bulk_view.size() && record_size <= bulk_view.size() - start);
+    return ByteView{bulk_view.data() + start, record_size};
   }
 
   [[nodiscard]] RecordView BulkView(std::uint64_t offset) const noexcept {
@@ -466,140 +468,127 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
   [[nodiscard]] bool TryInsertSmallBulk(std::span<const SqlValue> values) noexcept {
     constexpr std::size_t kMaxFastFields = 8U;
     const std::size_t n = values.size();
-    if (n == 0U || n > kMaxFastFields || bulk_memory.size().value() <= bulk_used) {
+    const std::size_t bulk_cap = bulk_memory.size().value();
+    if (n == 0U || n > kMaxFastFields || bulk_cap <= bulk_used) {
+      return false;
+    }
+    const std::size_t header_end = 1U + n;
+    const std::size_t max_cell_bound =
+        (kBulkHeaderSize + header_end + (n * 57U) + kBulkAlignment - 1U) & ~(kBulkAlignment - 1U);
+    const std::size_t thresh = memory_threshold.value();
+    if (max_cell_bound > thresh || bulk_used > thresh - max_cell_bound ||
+        max_cell_bound > bulk_cap - bulk_used) [[unlikely]] {
       return false;
     }
     const bool allow_const = descriptor.record_options.schema_format >= RecordSchemaFormat::Four;
-    std::array<std::uint8_t, kMaxFastFields> serial_types{};
-    std::array<std::uint8_t, kMaxFastFields> field_sizes{};
-    std::array<const void*, kMaxFastFields> byte_ptrs{};
-    std::size_t body_size = 0U;
+    const std::uint64_t offset = bulk_used;
+    const MutableByteView arena = bulk_memory.mutable_view();
+    std::byte* const dst = arena.data() + bulk_used + kBulkHeaderSize;
+    const SqlValue* const vp = values.data();
+    dst[0] = static_cast<std::byte>(header_end);
+    std::size_t pos = header_end;
     for (std::size_t i = 0U; i < n; ++i) {
-      const SqlValue& src = values[i];
+      const SqlValue& src = vp[i];
       switch (src.type()) {
         case SqlValueType::Null:
-          serial_types[i] = 0U;
-          field_sizes[i] = 0U;
+          dst[1U + i] = std::byte{0};
           break;
         case SqlValueType::Integer: {
-          const RecordIntSpec spec = SelectRecordIntSpec(SqlValueAccess::Integer(src), allow_const);
-          serial_types[i] = spec.serial_type;
-          field_sizes[i] = spec.byte_len;
-          body_size += spec.byte_len;
+          const std::int64_t iv = SqlValueAccess::Integer(src);
+          const RecordIntSpec spec = SelectRecordIntSpec(iv, allow_const);
+          dst[1U + i] = static_cast<std::byte>(spec.serial_type);
+          if (spec.byte_len != 0U) {
+            EncodeRecordSignedInt(dst + pos, iv, spec.byte_len);
+            pos += spec.byte_len;
+          }
           break;
         }
-        case SqlValueType::Real:
-          serial_types[i] = 7U;
-          field_sizes[i] = 8U;
-          body_size += 8U;
+        case SqlValueType::Real: {
+          dst[1U + i] = std::byte{7};
+          const auto bits = std::bit_cast<std::uint64_t>(SqlValueAccess::Real(src));
+          const std::uint64_t be =
+              std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
+          std::memcpy(dst + pos, &be, sizeof(be));
+          pos += 8U;
           break;
+        }
         case SqlValueType::Text: {
           const std::string_view sv = SqlValueAccess::Text(src).bytes();
-          if (sv.size() > 57U) {
+          const std::size_t len = sv.size();
+          if (len > 57U) [[unlikely]] {
             return false;
           }
-          const std::size_t len = sv.size();
-          serial_types[i] = static_cast<std::uint8_t>(13U + (len * 2U));
-          field_sizes[i] = static_cast<std::uint8_t>(len);
-          byte_ptrs[i] = sv.data();
-          body_size += len;
+          dst[1U + i] = static_cast<std::byte>(13U + (len * 2U));
+          if (len != 0U) {
+            const auto* src_bytes = reinterpret_cast<const std::byte*>(sv.data());
+            std::byte* const out_bytes = dst + pos;
+            if (len <= 3U) {
+              out_bytes[0] = src_bytes[0];
+              out_bytes[len >> 1U] = src_bytes[len >> 1U];
+              out_bytes[len - 1U] = src_bytes[len - 1U];
+            } else if (len <= 8U) {
+              std::uint32_t lo = 0U;
+              std::uint32_t hi = 0U;
+              std::memcpy(&lo, src_bytes, 4U);
+              std::memcpy(&hi, src_bytes + (len - 4U), 4U);
+              std::memcpy(out_bytes, &lo, 4U);
+              std::memcpy(out_bytes + (len - 4U), &hi, 4U);
+            } else if (len <= 16U) {
+              std::uint64_t lo = 0U;
+              std::uint64_t hi = 0U;
+              std::memcpy(&lo, src_bytes, 8U);
+              std::memcpy(&hi, src_bytes + (len - 8U), 8U);
+              std::memcpy(out_bytes, &lo, 8U);
+              std::memcpy(out_bytes + (len - 8U), &hi, 8U);
+            } else {
+              std::memcpy(out_bytes, src_bytes, len);
+            }
+            pos += len;
+          }
           break;
         }
         case SqlValueType::Blob: {
           const ByteView bv = SqlValueAccess::Blob(src);
-          if (bv.size() > 57U) {
+          const std::size_t len = bv.size();
+          if (len > 57U) [[unlikely]] {
             return false;
           }
-          const std::size_t len = bv.size();
-          serial_types[i] = static_cast<std::uint8_t>(12U + (len * 2U));
-          field_sizes[i] = static_cast<std::uint8_t>(len);
-          byte_ptrs[i] = bv.data();
-          body_size += len;
+          dst[1U + i] = static_cast<std::byte>(12U + (len * 2U));
+          if (len != 0U) {
+            std::memcpy(dst + pos, bv.data(), len);
+            pos += len;
+          }
           break;
         }
       }
     }
-    const std::size_t header_end = 1U + n;
-    const std::size_t encoded_size = header_end + body_size;
+    const std::size_t encoded_size = pos;
     const std::size_t unaligned = kBulkHeaderSize + encoded_size;
     const std::size_t cell_size = (unaligned + kBulkAlignment - 1U) & ~(kBulkAlignment - 1U);
-    if (cell_size > memory_threshold.value() || bulk_used > memory_threshold.value() - cell_size ||
-        cell_size > bulk_memory.size().value() - bulk_used) {
-      return false;
-    }
-
-    const std::uint64_t offset = bulk_used;
-    const MutableByteView arena = bulk_memory.mutable_view();
-    std::byte* const dst = arena.data() + bulk_used + kBulkHeaderSize;
-    dst[0] = static_cast<std::byte>(header_end);
-    for (std::size_t i = 0U; i < n; ++i) {
-      dst[1U + i] = static_cast<std::byte>(serial_types[i]);
-    }
-    std::size_t pos = header_end;
-    for (std::size_t i = 0U; i < n; ++i) {
-      const std::uint8_t sz = field_sizes[i];
-      if (sz == 0U) {
-        continue;
-      }
-      const std::uint8_t st = serial_types[i];
-      const SqlValue& src = values[i];
-      if (st <= 6U) {
-        EncodeRecordSignedInt(dst + pos, SqlValueAccess::Integer(src), sz);
-      } else if (st == 7U) {
-        const auto bits = std::bit_cast<std::uint64_t>(SqlValueAccess::Real(src));
-        const std::uint64_t be =
-            std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
-        std::memcpy(dst + pos, &be, sizeof(be));
-      } else {
-        const auto* src_bytes = static_cast<const std::byte*>(byte_ptrs[i]);
-        std::byte* const out_bytes = dst + pos;
-        if (sz <= 3U) {
-          out_bytes[0] = src_bytes[0];
-          out_bytes[sz >> 1U] = src_bytes[sz >> 1U];
-          out_bytes[sz - 1U] = src_bytes[sz - 1U];
-        } else if (sz <= 8U) {
-          std::uint32_t lo = 0U;
-          std::uint32_t hi = 0U;
-          std::memcpy(&lo, src_bytes, 4U);
-          std::memcpy(&hi, src_bytes + (sz - 4U), 4U);
-          std::memcpy(out_bytes, &lo, 4U);
-          std::memcpy(out_bytes + (sz - 4U), &hi, 4U);
-        } else if (sz <= 16U) {
-          std::uint64_t lo = 0U;
-          std::uint64_t hi = 0U;
-          std::memcpy(&lo, src_bytes, 8U);
-          std::memcpy(&hi, src_bytes + (sz - 8U), 8U);
-          std::memcpy(out_bytes, &lo, 8U);
-          std::memcpy(out_bytes + (sz - 8U), &hi, 8U);
-        } else {
-          std::memcpy(out_bytes, src_bytes, sz);
-        }
-      }
-      pos += sz;
-    }
 
     constexpr auto kExactIntLimit = static_cast<std::int64_t>(std::uint64_t{1} << 50U);
+    const auto* const key_cols = descriptor.key_columns.data();
     std::uint64_t key0 = 0U;
     bool exact0 = false;
-    if (values[0].type() == SqlValueType::Integer) [[likely]] {
-      const std::int64_t v0 = SqlValueAccess::Integer(values[0]);
-      key0 = SortablePrefixInt64(v0, descriptor.key_columns[0]);
+    if (vp[0].type() == SqlValueType::Integer) [[likely]] {
+      const std::int64_t v0 = SqlValueAccess::Integer(vp[0]);
+      key0 = SortablePrefixInt64(v0, key_cols[0]);
       exact0 = v0 > -kExactIntLimit && v0 < kExactIntLimit;
     } else {
-      key0 = ComputeSortablePrefix64(values[0], descriptor.key_columns[0], key0_is_binary);
-      exact0 = IsExactSortableKey(values[0]);
+      key0 = ComputeSortablePrefix64(vp[0], key_cols[0], key0_is_binary);
+      exact0 = IsExactSortableKey(vp[0]);
     }
     const std::uint64_t exact_flag = exact0 ? 0x10U : 0U;
     std::uint64_t key1 = 0U;
     bool exact1 = false;
     if (descriptor.key_field_count >= 2U) {
-      if (values[1].type() == SqlValueType::Integer) [[likely]] {
-        const std::int64_t v1 = SqlValueAccess::Integer(values[1]);
-        key1 = SortablePrefixInt64(v1, descriptor.key_columns[1]);
+      if (vp[1].type() == SqlValueType::Integer) [[likely]] {
+        const std::int64_t v1 = SqlValueAccess::Integer(vp[1]);
+        key1 = SortablePrefixInt64(v1, key_cols[1]);
         exact1 = v1 > -kExactIntLimit && v1 < kExactIntLimit;
       } else {
-        key1 = ComputeSortablePrefix64(values[1], descriptor.key_columns[1], key1_is_binary);
-        exact1 = IsExactSortableKey(values[1]);
+        key1 = ComputeSortablePrefix64(vp[1], key_cols[1], key1_is_binary);
+        exact1 = IsExactSortableKey(vp[1]);
       }
     }
     RecordBulkSortKey(key0, exact0, key1, exact1);

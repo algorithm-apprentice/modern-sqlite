@@ -141,7 +141,16 @@ template <typename T>
     return false;
   }
   const char* const p = text.data();
-  for (std::size_t i = 0U; i < n; ++i) {
+  std::size_t i = 0U;
+  while (i + 8U <= n) {
+    std::uint64_t w = 0ULL;
+    std::memcpy(&w, p + i, sizeof(w));
+    if ((((w - 0x0101010101010101ULL) | w) & 0x8080808080808080ULL) != 0ULL) [[unlikely]] {
+      break;
+    }
+    i += 8U;
+  }
+  for (; i < n; ++i) {
     const auto c = static_cast<unsigned char>(p[i]);
     if (static_cast<unsigned char>(c - 1U) >= 0x7FU) [[unlikely]] {
       if (c == 0U) {
@@ -730,7 +739,8 @@ void ResetProgramInputForPool(ProgramInput& input) noexcept;
 [[nodiscard]] ProgramResult<void> CheckCounts(const ProgramInput& input,
                                               const ProgramLimits& limits);
 [[nodiscard]] ProgramResult<void> CheckExecutionMetadata(const ProgramInput& input);
-[[nodiscard]] ProgramResult<void> CheckDescriptors(const ProgramInput& input);
+[[nodiscard]] ProgramResult<void> CheckDescriptors(const ProgramInput& input,
+                                                   bool* uses_extra_databases_out = nullptr);
 [[nodiscard]] ProgramResult<void> CheckResultColumnsTextAndMetadata(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckTextAndMetadata(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckInstructions(
