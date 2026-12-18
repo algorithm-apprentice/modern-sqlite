@@ -277,6 +277,7 @@ set(
     src/catalog/catalog.cpp
     src/catalog/catalog_loader.cpp
     src/optimizer/aggregate_compound_validation.cpp
+    src/optimizer/index_analysis.cpp
     src/optimizer/partial_index_implication.cpp
     src/optimizer/physical_plan.cpp
     src/optimizer/predicate_analysis.cpp
@@ -1602,6 +1603,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/aggregate_compound_validation.cpp"
+  "${PROJECT_SOURCE_DIR}/src/optimizer/index_analysis.cpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/partial_index_implication.cpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/physical_plan.cpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/physical_plan_internal.hpp"

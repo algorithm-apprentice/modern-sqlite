@@ -136,6 +136,27 @@ inline constexpr std::string_view kTwoPassNullOrderExplanation = " TWO-PASS NULL
   return value <= kLogEstScale ? 0 : ToLogEst(static_cast<std::uint64_t>(value)) - 33;
 }
 
+[[nodiscard]] inline constexpr std::uint64_t SaturatingAdd(std::uint64_t left,
+                                                           std::uint64_t right) noexcept {
+  if (right > std::numeric_limits<std::uint64_t>::max() - left) {
+    return std::numeric_limits<std::uint64_t>::max();
+  }
+  return left + right;
+}
+
+[[nodiscard]] inline constexpr std::uint64_t SaturatingMultiply(std::uint64_t left,
+                                                                std::uint64_t right) noexcept {
+  if (left != 0U && right > std::numeric_limits<std::uint64_t>::max() / left) {
+    return std::numeric_limits<std::uint64_t>::max();
+  }
+  return left * right;
+}
+
+[[nodiscard]] inline constexpr bool IsNumericIndexAffinity(TypeAffinity affinity) noexcept {
+  return affinity == TypeAffinity::Numeric || affinity == TypeAffinity::Integer ||
+         affinity == TypeAffinity::Real;
+}
+
 struct SourceInfo {
   bool single_row = false;
   BoundSourceId id{0};
@@ -853,6 +874,10 @@ template <typename Bound>
 
 [[nodiscard]] ReadPredicateTermList CollectLoopTerms(const BoundQueryView& bound,
                                                      const BoundSelectCore& core);
+
+[[nodiscard]] OptimizerExpected<std::optional<InListConstraint>> BuildInListConstraintFromBoundIn(
+    OptimizerErrorSlot* error_slot, const BoundQueryView& bound, const BoundSelectCore& core,
+    LoopColumnReference column, const BoundInExpression& in);
 
 template <typename Bound>
 [[nodiscard]] bool ExpressionIsDeterministic(const Bound& bound_select, BoundExpressionId id) {
