@@ -655,6 +655,13 @@ struct RuntimeCursor {
     has_deferred_peek_rowid = false;
   }
 
+  void ClearRecordCacheAndBytes() noexcept {
+    ClearRecordCache();
+    if (column_cache.bytes) {
+      column_cache.bytes.reset();
+    }
+  }
+
   [[nodiscard]] bool IsClosed() const noexcept {
     return closed_reusable || std::holds_alternative<std::monostate>(storage);
   }
@@ -1540,6 +1547,7 @@ struct Vm::Impl {
 
   void BuildFastOps();
   [[nodiscard]] bool TryRunFastOps(VmStep& step_out);
+  [[nodiscard]] Status InsertTopNValues(TopNId top_n, std::span<const SqlValue> values);
   [[nodiscard]] Status ExecFastApplyAffinity(const vm_detail::FastOp& op);
   [[nodiscard]] Status ExecFastInsertTopN(const vm_detail::FastOp& op);
   [[nodiscard]] Result<bool> ExecFastCheckTopN(const vm_detail::FastOp& op);
@@ -1557,6 +1565,19 @@ struct Vm::Impl {
                                                       bool allow_format4_ints);
   [[nodiscard]] Result<bool> ExecFastCallScalarCold(const vm_detail::FastOp& op,
                                                     BuiltinScalarKind bkind);
+  enum class FastStepOutcome : std::uint8_t {
+    Jumped,
+    Exhausted,
+    NeedFallback,
+  };
+
+  struct FastNonBatchStepResult {
+    FastStepOutcome outcome = FastStepOutcome::NeedFallback;
+    bool borrowed_batch = false;
+    bool is_table = false;
+    BtreeLeafBatch batch{};
+  };
+
   enum class FastHandledOutcome : std::uint8_t {
     Handled,
     NeedFallback,
@@ -1582,16 +1603,51 @@ struct Vm::Impl {
     FastStepLoc loc;
   };
 
+  struct FastTableMutationFinish {
+    bool publish_change = true;
+    std::optional<std::int64_t> last_insert_rowid{};
+    int update_hook_op = 0;
+    std::int64_t hook_rowid = 0;
+  };
+
+  void FlushInstructionCounters(std::uint64_t step_count) noexcept {
+    if (step_count != 0U) {
+      constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+      if (step_count >= kMaxU64 - executed_instruction_count_) {
+        executed_instruction_count_ = kMaxU64;
+      } else {
+        executed_instruction_count_ += step_count;
+      }
+      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VmInstructions, step_count);
+    }
+  }
+
+  [[nodiscard]] bool IsBackwardInterrupted(const vm_detail::FastOp& op) const noexcept {
+    return (op.flags & vm_detail::kFastOpFlagBackward) != 0U && interrupt_flag_ != nullptr &&
+           interrupt_flag_->load(std::memory_order_relaxed);
+  }
+
   [[nodiscard]] bool FailFastStep(std::uint32_t orig_pc, Error&& error,
                                   std::uint64_t step_count) noexcept;
   [[nodiscard]] bool FailStepCode(std::uint32_t next_pc, ErrorCode code, std::uint64_t step_count,
                                   const char* message);
+  [[nodiscard]] bool FailFastInterrupted(std::uint32_t orig_pc, std::uint64_t step_count);
+  [[nodiscard]] bool ExecFastReadRowIdSlow(const vm_detail::FastOp& op, std::uint64_t step_count,
+                                           bool& handled_out);
+  [[nodiscard]] bool ExecFastOrigJumpFallback(const vm_detail::FastOp& op, std::uint64_t step_count,
+                                              bool& jumped_out);
+  [[nodiscard]] bool ExecFastOrigCursorStepFallback(const vm_detail::FastOp& op,
+                                                    std::uint64_t step_count);
+  [[nodiscard]] FastNonBatchStepResult ExecFastNextNonBatch(const vm_detail::FastOp& op,
+                                                            bool borrow_batch) noexcept;
+  [[nodiscard]] FastNonBatchStepResult ExecFastPreviousNonBatch(
+      const vm_detail::FastOp& op) noexcept;
+  [[nodiscard]] bool ExecFastRewindRelation(const vm_detail::FastOp& op, bool& jumped_out) noexcept;
+  [[nodiscard]] bool ExecFastClose(const vm_detail::FastOp& op, std::uint64_t step_count);
   [[nodiscard]] bool ExecFastMaterializeDeferredPeek(vm_detail::RuntimeCursor& crt,
                                                      FastStepLoc loc);
   [[nodiscard]] bool ExecFastInvokePureScalar(const vm_detail::ResolvedCall& call,
                                               PureScalarCallArgs args);
-  [[nodiscard]] bool ExecFastCopyTextOrBlob(SqlValue& dst, ByteView bytes, bool is_text,
-                                            FastStepLoc loc);
   [[nodiscard]] bool ExecFastCopyFlatValue(const vm_detail::FastOp& op,
                                            std::uint64_t step_instruction_count, SqlValue& dst,
                                            const SqlValue& src);
@@ -1619,8 +1675,9 @@ struct Vm::Impl {
   [[nodiscard]] bool ExecFastInsertSorterSlow(const vm_detail::FastOp& op, std::uint64_t step_count,
                                               RecordSorter& runtime,
                                               std::span<const SqlValue> values);
+  [[nodiscard]] bool FinishFastTableMutation(const vm_detail::FastOp& op, std::uint64_t step_count,
+                                             const FastTableMutationFinish& info);
   [[nodiscard]] FastHandledOutcome ExecFastTryWriteOp(const vm_detail::FastOp& op,
-                                                      bool allow_format4_ints,
                                                       std::uint64_t step_count);
   [[nodiscard]] bool ExecFastWriteFallback(const vm_detail::FastOp& op, std::uint64_t step_count);
   [[nodiscard]] FastJumpWriteOutcome ExecFastJumpWriteAndFallback(const vm_detail::FastOp& op,
@@ -1804,11 +1861,11 @@ struct Vm::Impl {
 
   void PrimeFastLocalRow(vm_detail::RuntimeCursor& rt, ByteView local,
                          std::optional<std::int64_t> rowid) noexcept {
-    if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+    if (rt.column_cache_status != 0U) {
       rt.columns.Invalidate();
+      rt.column_cache_status = 0U;
     }
     rt.row_bytes = local;
-    rt.column_cache_status = 0;
     rt.fast_row_counter = fast_row_epoch_;
     rt.has_fast_local_row = true;
     rt.has_fast_rowid = rowid.has_value();

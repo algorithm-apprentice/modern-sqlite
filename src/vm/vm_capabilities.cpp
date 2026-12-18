@@ -226,10 +226,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckTopNInstruction& oper
   }
   return std::nullopt;
 }
-DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTopNInstruction& operation) {
-  BoundedTopN& runtime = VerifiedOpen(top_ns_[operation.top_n.value()]);
-  const auto values = std::span<const SqlValue>{registers_}.subspan(operation.first_value.value(),
-                                                                    operation.value_count);
+Status Vm::Impl::InsertTopNValues(TopNId top_n, std::span<const SqlValue> values) {
+  BoundedTopN& runtime = VerifiedOpen(top_ns_[top_n.value()]);
   std::array<std::byte, 256> stack_buffer{};
   auto encoded_size = EncodedRecordSize(values, record_options_);
   if (!encoded_size.has_value()) {
@@ -241,17 +239,18 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTopNInstruction& ope
     if (!written.has_value()) {
       return std::unexpected(std::move(written.error()));
     }
-    auto inserted = runtime.InsertEncoded(ByteView{stack_buffer}.first(written->value()));
-    if (!inserted.has_value()) {
-      return std::unexpected(std::move(inserted.error()));
-    }
-    return std::nullopt;
+    return runtime.InsertEncoded(ByteView{stack_buffer}.first(written->value()));
   }
   auto encoded = EncodeRecord(values, record_options_);
   if (!encoded.has_value()) {
     return std::unexpected(std::move(encoded.error()));
   }
-  auto inserted = runtime.Insert(std::move(*encoded));
+  return runtime.Insert(std::move(*encoded));
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTopNInstruction& operation) {
+  const auto values = std::span<const SqlValue>{registers_}.subspan(operation.first_value.value(),
+                                                                    operation.value_count);
+  auto inserted = InsertTopNValues(operation.top_n, values);
   if (!inserted.has_value()) {
     return std::unexpected(std::move(inserted.error()));
   }
@@ -1819,47 +1818,6 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CancelCoroutineInstruction
     }
   }
   return std::nullopt;
-}
-
-bool Vm::Impl::ExecFastAggregateControl(const vm_detail::FastOp& op, std::uint64_t step_count) {
-  RuntimeAggregate& rt = aggregates_[op.a];
-  if (op.flags == vm_detail::kFastOpFlagAggOpen) {
-    rt.state.emplace(rt.function->CreateState());
-    MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Open);
-    return true;
-  }
-  if (op.flags == vm_detail::kFastOpFlagAggFinalize) {
-    AggregateState& state = VerifiedOpen(rt.state);
-    if (rt.function->TryFinalizeFast(state, registers_[op.c])) [[likely]] {
-      MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Finalize);
-      return true;
-    }
-    bool overflowed = false;
-    auto res = rt.function->Finalize(state, rt.defer_integer_overflow ? &overflowed : nullptr);
-    if (!res.has_value()) [[unlikely]] {
-      static_cast<void>(FailFastStep(op.orig_pc, std::move(res.error()), step_count));
-      return false;
-    }
-    if (overflowed) {
-      deferred_sum_overflow_ = true;
-    }
-    MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Finalize);
-    if (res->type() == SqlValueType::Integer && res->subtype() == 0U) [[likely]] {
-      SqlValueAccess::SetInteger(registers_[op.c], SqlValueAccess::Integer(*res));
-    } else if (auto st = SetRegister(RegisterId{op.c}, std::move(*res)); !st.has_value()) {
-      static_cast<void>(FailFastStep(op.orig_pc, std::move(st.error()), step_count));
-      return false;
-    }
-    return true;
-  }
-  if (op.flags == vm_detail::kFastOpFlagAggReset) {
-    VerifiedOpen(rt.state).Reset();
-    MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Reset);
-    return true;
-  }
-  rt.state.reset();
-  MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Close);
-  return true;
 }
 
 Status Vm::Bind(ParameterId parameter, const SqlValue& value) {
