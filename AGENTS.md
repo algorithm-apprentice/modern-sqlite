@@ -69,6 +69,16 @@ node progress for P1/P2 divergences.
   only for explicitly documented resizable scratch).
 - Keep translation units modular and readable (target under ~2,500 lines per
   `.cpp` file; split before a file becomes a god class).
+- **Parse, don't validate:** Convert raw or untrusted inputs (SQL, on-disk
+  pages/records, bytecode, PRAGMA/config values) into strongly typed,
+  invariant-bearing representations at module boundaries; internal layers
+  consume those proven types directly instead of re-validating defensively at
+  every call site.
+- **Simplicity & single source of truth:** Keep code simple, shallow, and
+  easy for humans and LLMs to reason about. Prefer one clean canonical
+  implementation over duplicated fast/slow tracks or stacked micro-fast-paths;
+  retain a specialized fast path only when empirical profiling proves a
+  material win that cannot be expressed cleanly in the canonical path.
 
 ## Testing & Verification
 
