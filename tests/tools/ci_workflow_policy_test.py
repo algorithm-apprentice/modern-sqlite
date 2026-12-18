@@ -469,8 +469,8 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             [
                 ("ubuntu-latest", "dev-debug", "false"),
                 ("ubuntu-latest", "release", "true"),
-                ("macos-15", "dev-debug", "true"),
-                ("macos-15", "release", "true"),
+                ("macos-26", "dev-debug", "true"),
+                ("macos-26", "release", "true"),
             ],
             re.findall(
                 r"^\s+- os: (\S+)\n\s+preset: (\S+)\n\s+run_on_pr: (true|false)$",
@@ -478,7 +478,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            [("ubuntu-latest", "true"), ("macos-15", "false")],
+            [("ubuntu-latest", "true"), ("macos-26", "false")],
             re.findall(r"^\s+- os: (\S+)\n\s+run_on_pr: (true|false)$",
                        native, re.MULTILINE),
         )
