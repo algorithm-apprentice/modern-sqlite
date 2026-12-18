@@ -248,6 +248,7 @@ set(
     src/temporary_storage/record_sorter_pma.cpp
     src/temporary_storage/temporary_storage.cpp
     src/transaction/transaction_coordinator.cpp
+    src/transaction/transaction_statement.cpp
 )
 set(
   MODERN_SQLITE_DIAGNOSTICS_SOURCES
@@ -1753,6 +1754,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/syntax/token_text.hpp"
   "${PROJECT_SOURCE_DIR}/src/text/text.cpp"
   "${PROJECT_SOURCE_DIR}/src/transaction/transaction_coordinator.cpp"
+  "${PROJECT_SOURCE_DIR}/src/transaction/transaction_coordinator_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/transaction/transaction_statement.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/invocation_epoch.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_capabilities.cpp"
