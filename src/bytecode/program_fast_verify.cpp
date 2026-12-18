@@ -66,12 +66,14 @@ struct FastPackedState {
 // unreachable instruction, or post-execution register-set shrink falls back to the canonical
 // CheckInstructions + AnalyzeProgram path so error diagnostics and processed_edge_words remain
 // bit-for-bit identical.
+template <std::size_t kBitWords>
 [[nodiscard]] std::optional<ProgramAnalysis> RunSinglePassVerifyAndDataflowFast(
     const ProgramInput& input, const ProgramLimits& limits, const FastDataflowConfig& cfg,
     std::span<FastPackedState> states, std::span<std::uint16_t> worklist) {
+  static_assert(kBitWords == 1U || kBitWords == (kMaxFastInstructions + 63U) / 64U);
   const Instruction* const insns = input.instructions.data();
   const std::size_t n = input.instructions.size();
-  if (n > kMaxFastInstructions || states.size() < n || worklist.size() < n) [[unlikely]] {
+  if (n > kBitWords * 64U || states.size() < n || worklist.size() < n) [[unlikely]] {
     return std::nullopt;
   }
   FastPackedState* const state_ptr = states.data();
@@ -123,28 +125,39 @@ struct FastPackedState {
     return first.value() <= reg_count && count <= reg_count - first.value();
   };
 
-  constexpr std::size_t kWords = (kMaxFastInstructions + 63U) / 64U;
-  std::array<std::uint64_t, kWords> reachable{};
-  std::array<std::uint64_t, kWords> queued{};
-  std::array<std::uint64_t, kWords> jump_targets{};
-  std::array<std::uint64_t, kWords> revisited{};
+  using BitSet =
+      std::conditional_t<kBitWords == 1U, std::uint64_t, std::array<std::uint64_t, kBitWords>>;
+  BitSet reachable{};
+  BitSet queued{};
+  BitSet jump_targets{};
+  BitSet revisited{};
 
-  const auto test_bit = [](const std::array<std::uint64_t, kWords>& bits,
-                           std::size_t idx) noexcept -> bool {
-    return (bits.data()[idx >> 6U] & (std::uint64_t{1} << (idx & 63U))) != 0ULL;
+  const auto test_bit = [](const BitSet& bits, std::size_t idx) noexcept -> bool {
+    if constexpr (kBitWords == 1U) {
+      return (bits & (std::uint64_t{1} << idx)) != 0ULL;
+    } else {
+      return (bits.data()[idx >> 6U] & (std::uint64_t{1} << (idx & 63U))) != 0ULL;
+    }
   };
-  const auto set_bit = [](std::array<std::uint64_t, kWords>& bits, std::size_t idx) noexcept {
-    bits.data()[idx >> 6U] |= (std::uint64_t{1} << (idx & 63U));
+  const auto set_bit = [](BitSet& bits, std::size_t idx) noexcept {
+    if constexpr (kBitWords == 1U) {
+      bits |= (std::uint64_t{1} << idx);
+    } else {
+      bits.data()[idx >> 6U] |= (std::uint64_t{1} << (idx & 63U));
+    }
   };
-  const auto clear_bit = [](std::array<std::uint64_t, kWords>& bits, std::size_t idx) noexcept {
-    bits.data()[idx >> 6U] &= ~(std::uint64_t{1} << (idx & 63U));
+  const auto clear_bit = [](BitSet& bits, std::size_t idx) noexcept {
+    if constexpr (kBitWords == 1U) {
+      bits &= ~(std::uint64_t{1} << idx);
+    } else {
+      bits.data()[idx >> 6U] &= ~(std::uint64_t{1} << (idx & 63U));
+    }
   };
 
   state_ptr[0] = FastPackedState{.regs = 0ULL, .curs = 0ULL, .caps = 0ULL};
   set_bit(reachable, 0U);
   set_bit(queued, 0U);
   set_bit(jump_targets, 0U);
-  std::size_t reachable_count = 1U;
   std::size_t worklist_size = 1U;
   wl_ptr[0] = 0U;
 
@@ -181,7 +194,6 @@ struct FastPackedState {
     remaining_edge_words -= edge_words;
     if (!test_bit(reachable, target)) {
       set_bit(reachable, target);
-      ++reachable_count;
       state_ptr[target] = incoming;
       set_bit(queued, target);
       wl_ptr[worklist_size++] = static_cast<std::uint16_t>(target);
@@ -220,7 +232,6 @@ struct FastPackedState {
         set_bit(jump_targets, target);
         remaining_edge_words -= edge_words;
         set_bit(reachable, target);
-        ++reachable_count;
         state_ptr[target] = FastPackedState{.regs = regs, .curs = curs, .caps = caps};
         pc = target;
         return 1;
@@ -1543,7 +1554,6 @@ struct FastPackedState {
         }
         remaining_edge_words -= edge_words;
         set_bit(reachable, next_pc);
-        ++reachable_count;
         state_ptr[next_pc] = FastPackedState{.regs = regs, .curs = curs, .caps = caps};
         pc = next_pc;
         continue;
@@ -1568,6 +1578,14 @@ struct FastPackedState {
     }
   }
 
+  std::size_t reachable_count = 0U;
+  if constexpr (kBitWords == 1U) {
+    reachable_count = static_cast<std::size_t>(std::popcount(reachable));
+  } else {
+    for (const std::uint64_t word : reachable) {
+      reachable_count += static_cast<std::size_t>(std::popcount(word));
+    }
+  }
   if (reachable_count != n) [[unlikely]] {
     return std::nullopt;
   }
@@ -1690,25 +1708,26 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
       .has_relation_borrowers = has_relation_borrowers,
       .relation_borrower_cursor = relation_borrower_cursor,
   };
+  constexpr std::size_t kFullWords = (kMaxFastInstructions + 63U) / 64U;
   if (n <= 64U) [[likely]] {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
     std::array<FastPackedState, 64U> states;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
     std::array<std::uint16_t, 64U> worklist;
-    return RunSinglePassVerifyAndDataflowFast(input, limits, cfg, states, worklist);
+    return RunSinglePassVerifyAndDataflowFast<1U>(input, limits, cfg, states, worklist);
   }
   if (n <= 128U) {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
     std::array<FastPackedState, 128U> states;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
     std::array<std::uint16_t, 128U> worklist;
-    return RunSinglePassVerifyAndDataflowFast(input, limits, cfg, states, worklist);
+    return RunSinglePassVerifyAndDataflowFast<kFullWords>(input, limits, cfg, states, worklist);
   }
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   std::array<FastPackedState, kMaxFastInstructions> states;
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   std::array<std::uint16_t, kMaxFastInstructions> worklist;
-  return RunSinglePassVerifyAndDataflowFast(input, limits, cfg, states, worklist);
+  return RunSinglePassVerifyAndDataflowFast<kFullWords>(input, limits, cfg, states, worklist);
 }
 
 }  // namespace modern_sqlite::bytecode_detail

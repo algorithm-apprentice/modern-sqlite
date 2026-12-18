@@ -7521,5 +7521,77 @@ TEST(BytecodeProgramTest, SwarIsValidTextAndExtraDatabasesSummary) {
   }
 }
 
+TEST(BytecodeProgramTest, FastVerifierBitSetMatchesAcross64InstructionBoundaryAndUnreachableCheck) {
+  for (const std::size_t total_insns : std::array<std::size_t, 3>{63U, 64U, 65U}) {
+    const std::size_t halt_pc = total_insns - 1U;
+    const auto make_input = [&](bool make_unreachable) {
+      ProgramInput input;
+      input.register_count = 4;
+      input.constants.push_back(SqlValue::Integer(1));
+      input.symbols.emplace_back("BINARY");
+      input.record_comparisons.push_back(RecordComparisonDescriptor{
+          .field_count = 1,
+          .key_columns = {RecordComparisonColumnMetadata{
+              .field_index = 0,
+              .ordering =
+                  OrderingColumnMetadata{
+                      .collation = Symbol(0),
+                      .order = BytecodeSortOrder::Ascending,
+                      .null_placement = BytecodeNullPlacement::First,
+                  },
+          }},
+      });
+      // Populate straight-line loads + CompareRecords + forward branch + straight-line tail + Halt
+      // to hit exact 63, 64 (1-word BitSet max), and 65 (4-word BitSet min) instruction counts.
+      input.instructions.push_back(
+          LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)});
+      input.instructions.push_back(
+          LoadConstantInstruction{.constant = Constant(0), .output = Reg(1)});
+      input.instructions.push_back(CompareRecordsInstruction{
+          .comparison = RecordComparisonId{0},
+          .left_first = Reg(0),
+          .right_first = Reg(1),
+          .output = Reg(2),
+      });
+      input.instructions.push_back(JumpIfInstruction{
+          .condition = JumpCondition::IfTrue,
+          .input = Reg(2),
+          .target = Address(static_cast<std::uint32_t>(halt_pc)),
+      });
+      while (input.instructions.size() < halt_pc) {
+        input.instructions.push_back(CopyInstruction{.input = Reg(0), .output = Reg(3)});
+      }
+      input.instructions.push_back(HaltInstruction{});
+      if (make_unreachable) {
+        input.instructions[4] = JumpInstruction{
+            .target = Address(static_cast<std::uint32_t>(halt_pc)),
+        };
+      }
+      return input;
+    };
+
+    const ProgramInput input = make_input(false);
+    ASSERT_EQ(total_insns, input.instructions.size());
+
+    const auto verified = VerifyProgram(input);
+    ASSERT_TRUE(verified.has_value()) << "total_insns=" << total_insns;
+    EXPECT_EQ(total_insns, verified->reachable_instruction_count);
+
+    // Exact work-limit boundary must match between BitSet<1U> and BitSet<4U>.
+    ProgramLimits tight_work;
+    tight_work.maximum_analysis_edge_words = verified->processed_edge_words;
+    EXPECT_TRUE(VerifyProgram(input, tight_work).has_value()) << "total_insns=" << total_insns;
+    --tight_work.maximum_analysis_edge_words;
+    EXPECT_EQ(ProgramErrorCode::AnalysisWorkLimitExceeded, VerifyError(input, tight_work))
+        << "total_insns=" << total_insns;
+
+    // Replacing an interior instruction with an unconditional jump over its successor must reject
+    // unreachable code on both sides of the 64-instruction boundary.
+    const ProgramInput unreachable = make_input(true);
+    EXPECT_EQ(ProgramErrorCode::UnreachableInstruction, VerifyError(unreachable))
+        << "total_insns=" << total_insns;
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

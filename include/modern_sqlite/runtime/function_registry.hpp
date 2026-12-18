@@ -600,6 +600,11 @@ class FunctionLookupIndex final {
   std::vector<std::uint16_t> next_;
 };
 
+struct FunctionCallMatch {
+  const ScalarFunction* scalar = nullptr;
+  const AggregateFunction* aggregate = nullptr;
+};
+
 class FunctionRegistry final {
  public:
   constexpr explicit FunctionRegistry(std::span<const ScalarFunction> functions,
@@ -623,6 +628,8 @@ class FunctionRegistry final {
   [[nodiscard]] const AggregateFunction* FindAggregate(
       std::string_view name, std::size_t argument_count,
       bool* name_found_out = nullptr) const noexcept;
+  [[nodiscard]] FunctionCallMatch ResolveCall(std::string_view name,
+                                              std::size_t argument_count) const noexcept;
   [[nodiscard]] Result<const ScalarFunction*> Resolve(std::string_view name,
                                                       std::size_t argument_count) const;
   [[nodiscard]] Result<const AggregateFunction*> ResolveAggregate(std::string_view name,
@@ -639,11 +646,30 @@ class FunctionRegistry final {
   }
 
  private:
+  friend const FunctionRegistry& CoreFunctionRegistry() noexcept;
+
+  struct CoreTag {};
+  constexpr FunctionRegistry(CoreTag, std::span<const ScalarFunction> functions,
+                             std::span<const AggregateFunction> aggregate_functions) noexcept
+      : functions_(functions), aggregate_functions_(aggregate_functions), is_core_(true) {}
+
+  struct LookupKey {
+    std::string_view name;
+    std::size_t argument_count;
+    std::uint32_t hash;
+  };
+
+  [[nodiscard]] const ScalarFunction* FindScalarWithHash(LookupKey key,
+                                                         bool* name_found_out) const noexcept;
+  [[nodiscard]] const AggregateFunction* FindAggregateWithHash(LookupKey key,
+                                                               bool* name_found_out) const noexcept;
+
   std::span<const ScalarFunction> functions_;
   std::span<const AggregateFunction> aggregate_functions_;
   std::span<const AggregateFunction* const> aggregate_pointers_;
   const FunctionLookupIndex* scalar_index_ = nullptr;
   const FunctionLookupIndex* aggregate_index_ = nullptr;
+  bool is_core_ = false;
 };
 
 [[nodiscard]] const FunctionRegistry& CoreFunctionRegistry() noexcept;

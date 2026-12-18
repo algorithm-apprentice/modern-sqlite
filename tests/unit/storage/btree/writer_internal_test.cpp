@@ -5725,5 +5725,66 @@ TEST(WriterInternalTest, SwarTextLeafSampleUpdatesMatchScalarReference) {
   }
 }
 
+TEST(CellArrayLazyBoundsTest, AcceptsExactBoundsAndRejectsEveryLaneAndTailOutOfRange) {
+  const BtreePageGeometry geometry =
+      TakeValue(BtreePageGeometry::Create(ByteCount{512}, ByteCount{512}));
+  const std::size_t usable = geometry.usable_size().value();
+  const std::size_t max_off = usable - 4U;
+
+  const auto make_leaf_page = [&](std::size_t cell_count, std::size_t content_off,
+                                  std::span<const std::uint16_t> offsets) {
+    ByteBuffer buf{ByteCount{512}};
+    const MutableByteView bytes = buf.mutable_view();
+    bytes[0] = static_cast<std::byte>(BtreePageType::LeafIndex);
+    Store16(bytes, 1U, 0U);
+    Store16(bytes, 3U, static_cast<std::uint16_t>(cell_count));
+    Store16(bytes, 5U, static_cast<std::uint16_t>(content_off));
+    bytes[7] = std::byte{0};
+    for (std::size_t i = 0U; i < offsets.size(); ++i) {
+      Store16(bytes, 8U + (i * 2U), offsets[i]);
+    }
+    return buf;
+  };
+
+  // Valid counts spanning empty, tail-only, exact 4-wide, and multi-chunk + tail, including
+  // exact content_offset and exact max_offset boundaries.
+  for (const std::size_t count : std::array<std::size_t, 7>{0U, 1U, 3U, 4U, 5U, 8U, 9U}) {
+    const std::size_t content_off = count == 0U ? usable : 400U;
+    std::vector<std::uint16_t> offsets(count);
+    for (std::size_t i = 0U; i < count; ++i) {
+      offsets[i] = i == 0U ? static_cast<std::uint16_t>(content_off)
+                           : (i + 1U == count ? static_cast<std::uint16_t>(max_off)
+                                              : static_cast<std::uint16_t>(content_off + (i * 8U)));
+    }
+    const ByteBuffer page = make_leaf_page(count, content_off, offsets);
+    const BtreePageView view =
+        TakeValue(BtreePageView::Parse(page.view(), PageNumber{2}, geometry));
+    CellArray cells = TakeValue(CellArray::Create(geometry));
+    RequireStatus(cells.AppendPageLazy(page.view(), PageNumber{2}, view));
+    ASSERT_EQ(count, cells.size());
+    for (std::size_t i = 0U; i < count; ++i) {
+      EXPECT_EQ(offsets[i], cells.locator(i).offset) << "count=" << count << " i=" << i;
+    }
+  }
+
+  // Corrupting any single lane (0..3 in 4-wide vector loop) or tail slot (4) below content_off or
+  // above max_off must return Corruption.
+  for (const std::size_t bad_pos : std::array<std::size_t, 5>{0U, 1U, 2U, 3U, 4U}) {
+    for (const std::uint16_t bad_off : std::array<std::uint16_t, 3>{
+             std::uint16_t{0U}, std::uint16_t{399U}, static_cast<std::uint16_t>(max_off + 1U)}) {
+      std::array<std::uint16_t, 5> offsets{400U, 412U, 424U, 436U, 448U};
+      offsets[bad_pos] = bad_off;
+      const ByteBuffer page = make_leaf_page(offsets.size(), 400U, offsets);
+      const BtreePageView view =
+          TakeValue(BtreePageView::Parse(page.view(), PageNumber{2}, geometry));
+      CellArray cells = TakeValue(CellArray::Create(geometry));
+      const Status st = cells.AppendPageLazy(page.view(), PageNumber{2}, view);
+      ASSERT_FALSE(st.has_value()) << "bad_pos=" << bad_pos << " bad_off=" << bad_off;
+      EXPECT_EQ(ErrorCode::Corruption, st.error().code());
+      EXPECT_EQ(0U, cells.size());
+    }
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite::btree_internal

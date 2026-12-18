@@ -844,27 +844,23 @@ StatementBinder::BindingStepResult StatementBinder::BeginFunctionBinding(
   if (call.over.has_value()) {
     return CompleteBinding(BindWindowFunctionCall(call, span, name, frame.scope));
   }
-  frame.special = SelectSpecialScalar(name);
   const bool has_wildcard = HasWildcardArgument(call);
   const std::size_t argument_count = has_wildcard ? 0U : call.arguments.size();
   if (auto admitted = ValidateFunctionArgumentCount(argument_count, span, name);
       !admitted.has_value()) {
     return std::unexpected(admitted.error());
   }
-  frame.scalar = FindRegisteredScalar(name, argument_count);
-  const AggregateFunction* const resolved_agg =
-      (frame.scalar == nullptr || !frame.scalar->arity().is_exact())
-          ? FindRegisteredAggregate(name, argument_count)
-          : nullptr;
-  if (resolved_agg != nullptr && (frame.scalar == nullptr || (!frame.scalar->arity().is_exact() &&
-                                                              resolved_agg->arity().is_exact()))) {
+  const FunctionCallMatch match = environment_.functions().ResolveCall(name, argument_count);
+  if (match.aggregate != nullptr) {
     frame.scalar = nullptr;
-    frame.aggregate = resolved_agg;
+    frame.aggregate = match.aggregate;
     return BeginAggregateBinding(frame, call, span, has_wildcard);
   }
+  frame.scalar = match.scalar;
   if (frame.scalar != nullptr) {
     frame.phase = BindingPhase::ScalarArguments;
-  } else if (frame.special == SpecialScalarKind::Coalesce ||
+  } else if (frame.special = SelectSpecialScalar(name);
+             frame.special == SpecialScalarKind::Coalesce ||
              frame.special == SpecialScalarKind::Conditional) {
     const bool valid =
         SpecialScalarAcceptsArgumentCount(frame.special, name, call.arguments.size());

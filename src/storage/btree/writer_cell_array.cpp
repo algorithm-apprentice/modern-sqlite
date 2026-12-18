@@ -169,31 +169,30 @@ struct LazyPointerRange {
   }
   const std::size_t content_off = params.content_offset;
   const std::size_t max_off = params.max_offset;
-  if (max_off < content_off) [[unlikely]] {
+  if (max_off < content_off || max_off > 65536U) [[unlikely]] {
     return false;
   }
-  const std::size_t span = max_off - content_off;
+  const auto content_off32 = static_cast<std::uint32_t>(content_off);
+  const auto max_off32 = static_cast<std::uint32_t>(max_off);
   const std::byte* const ptrs = params.ptrs + (params.from * 2U);
   const std::uint8_t slot_val = params.slot_val;
   const auto flags_borrowed = static_cast<std::uint8_t>(CellLocatorFlags::Borrowed);
   const std::uint64_t hi_bits = (static_cast<std::uint64_t>(slot_val) << 48U) |
                                 (static_cast<std::uint64_t>(flags_borrowed) << 56U);
+  std::uint32_t bad_mask = 0U;
   std::size_t i = 0U;
   if constexpr (std::endian::native == std::endian::little) {
     for (; i + 4U <= count; i += 4U) {
       std::uint64_t w = 0U;
       std::memcpy(&w, ptrs + (i * 2U), sizeof(w));
       const std::uint64_t sw = std::byteswap(w);
-      const auto o0 = static_cast<std::size_t>(sw >> 48U);
-      const auto o1 = static_cast<std::size_t>((sw >> 32U) & 0xFFFFU);
-      const auto o2 = static_cast<std::size_t>((sw >> 16U) & 0xFFFFU);
-      const auto o3 = static_cast<std::size_t>(sw & 0xFFFFU);
-      if ((static_cast<unsigned>((o0 - content_off) > span) |
-           static_cast<unsigned>((o1 - content_off) > span) |
-           static_cast<unsigned>((o2 - content_off) > span) |
-           static_cast<unsigned>((o3 - content_off) > span)) != 0U) [[unlikely]] {
-        return false;
-      }
+      const auto o0 = static_cast<std::uint32_t>(sw >> 48U);
+      const auto o1 = static_cast<std::uint32_t>((sw >> 32U) & 0xFFFFU);
+      const auto o2 = static_cast<std::uint32_t>((sw >> 16U) & 0xFFFFU);
+      const auto o3 = static_cast<std::uint32_t>(sw & 0xFFFFU);
+      bad_mask |= (o0 - content_off32) | (max_off32 - o0) | (o1 - content_off32) |
+                  (max_off32 - o1) | (o2 - content_off32) | (max_off32 - o2) |
+                  (o3 - content_off32) | (max_off32 - o3);
       out_base[i] = std::bit_cast<CellLocator>(static_cast<std::uint64_t>(o0) | hi_bits);
       out_base[i + 1U] = std::bit_cast<CellLocator>(static_cast<std::uint64_t>(o1) | hi_bits);
       out_base[i + 2U] = std::bit_cast<CellLocator>(static_cast<std::uint64_t>(o2) | hi_bits);
@@ -203,23 +202,21 @@ struct LazyPointerRange {
   for (; i < count; ++i) {
     std::uint16_t raw_off = 0U;
     std::memcpy(&raw_off, ptrs + (i * 2U), sizeof(raw_off));
-    const std::size_t offset =
-        std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
-    if (offset - content_off > span) [[unlikely]] {
-      return false;
-    }
+    const auto offset = static_cast<std::uint32_t>(
+        std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off);
+    bad_mask |= (offset - content_off32) | (max_off32 - offset);
     if constexpr (std::endian::native == std::endian::little) {
       out_base[i] = std::bit_cast<CellLocator>(static_cast<std::uint64_t>(offset) | hi_bits);
     } else {
       out_base[i] = CellLocator{
-          .offset = static_cast<std::uint32_t>(offset),
+          .offset = offset,
           .size = 0U,
           .source_slot = slot_val,
           .flags = flags_borrowed,
       };
     }
   }
-  return true;
+  return (bad_mask & 0x80000000U) == 0U;
 }
 
 }  // namespace
