@@ -2038,6 +2038,7 @@ Status Vm::Impl::Initialize() {
       vm_detail::ResolvedHashGroupConfig& cfg = hash_group_configs_[index];
       cfg.key_columns.clear();
       cfg.key_columns.reserve(desc.key_columns.size());
+      cfg.all_keys_builtin_collation = true;
       for (const OrderingColumnMetadata& col : desc.key_columns) {
         auto coll = ResolveCollation(col.collation);
         if (!coll.has_value()) {
@@ -2050,6 +2051,8 @@ Status Vm::Impl::Initialize() {
           kind = vm_detail::HashGroupCollationKind::NoCase;
         } else if (*coll == &RTrimCollation()) {
           kind = vm_detail::HashGroupCollationKind::RTrim;
+        } else {
+          cfg.all_keys_builtin_collation = false;
         }
         cfg.key_columns.push_back(vm_detail::ResolvedHashGroupKeyColumn{
             .collation = *coll,

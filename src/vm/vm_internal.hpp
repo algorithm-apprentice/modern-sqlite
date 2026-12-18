@@ -580,26 +580,6 @@ struct RegPass1 {
   std::uint8_t disqualified_borrow = 0U;
 };
 
-void MarkBasicBlockLeaders(const Instruction& ins, std::uint32_t pc, std::size_t insn_count,
-                           std::span<InsnPass1> insn_info) noexcept;
-
-void PatchFastOpJumps(std::span<FastOp> ops,
-                      std::span<const std::uint32_t> orig_to_fast_pc) noexcept;
-
-void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instruction& ins,
-                                 InstructionLocation loc,
-                                 std::span<const std::uint32_t> resolved_call_slots,
-                                 std::span<const ResolvedCall> resolved_calls,
-                                 std::span<const Collation* const> resolved_collations,
-                                 std::span<const ResolvedHashGroupConfig> hash_groups,
-                                 std::span<const ResolvedHashJoinConfig> hash_joins,
-                                 std::span<RegPass1> out) noexcept;
-
-[[nodiscard]] FastOpCode MapBinaryOp(BinaryOperation op) noexcept;
-[[nodiscard]] FastOpCode MapCompareOp(SqlComparison cmp) noexcept;
-[[nodiscard]] FastOpCode MapCompareJumpOp(SqlComparison cmp) noexcept;
-[[nodiscard]] FastOpCode MapJumpIfOp(JumpCondition cond) noexcept;
-
 struct ColumnFunctionConsumer {
   const ScalarFunction& function;
   RegisterId output;

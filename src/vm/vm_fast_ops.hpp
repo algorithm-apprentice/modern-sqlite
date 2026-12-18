@@ -294,7 +294,6 @@ inline constexpr std::uint8_t kFastOpFlagSorterPure = 0x04U;
 inline constexpr std::uint8_t kFastOpFlagTopNPure = 0x04U;
 inline constexpr std::uint8_t kFastOpFlagOpenReadTable = 0x01U;
 inline constexpr std::uint8_t kFastOpFlagOpenReadRelation = 0x02U;
-inline constexpr std::uint8_t kFastOpFlagCloseRelation = 0x01U;
 inline constexpr std::uint8_t kFastOpFlagIndexDesc = 0x08U;
 inline constexpr std::uint8_t kFastOpFlagIndexBin = 0x10U;
 inline constexpr std::uint8_t kFastOpFlagBinaryNonNumericCmp = 0x01U;
@@ -471,6 +470,137 @@ class SmallList final {
   std::size_t count_ = 0U;
   std::vector<T> heap_;
 };
+
+[[nodiscard]] constexpr bool HasJumpTargetD(FastOpCode op) noexcept {
+  switch (op) {
+    case FastOpCode::Jump:
+    case FastOpCode::JumpIfTrue:
+    case FastOpCode::JumpIfFalse:
+    case FastOpCode::JumpIfTrueOrNull:
+    case FastOpCode::JumpIfFalseOrNull:
+    case FastOpCode::JumpIfNull:
+    case FastOpCode::JumpIfNotNull:
+    case FastOpCode::JumpIfCmpEq:
+    case FastOpCode::JumpIfCmpNe:
+    case FastOpCode::JumpIfCmpLt:
+    case FastOpCode::JumpIfCmpLe:
+    case FastOpCode::JumpIfCmpGt:
+    case FastOpCode::JumpIfCmpGe:
+    case FastOpCode::JumpIfCmpIs:
+    case FastOpCode::JumpIfCmpIsNot:
+    case FastOpCode::Next:
+    case FastOpCode::Previous:
+    case FastOpCode::SeekRowIdEqual:
+    case FastOpCode::SeekIndex1:
+    case FastOpCode::CheckIndexRange1:
+    case FastOpCode::InsertRelation:
+    case FastOpCode::PopRelation:
+    case FastOpCode::RewindRelation:
+    case FastOpCode::ContainsRelation:
+    case FastOpCode::CheckRelationMembership:
+    case FastOpCode::NextSorter:
+    case FastOpCode::CheckTopN:
+    case FastOpCode::ProbeHashJoin:
+    case FastOpCode::NextHashJoin:
+    case FastOpCode::CheckRowIdExists:
+    case FastOpCode::DeleteCurrentTable:
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] constexpr FastOpCode MapBinaryOp(BinaryOperation op) noexcept {
+  switch (op) {
+    case BinaryOperation::Add:
+      return FastOpCode::Add;
+    case BinaryOperation::Subtract:
+      return FastOpCode::Subtract;
+    case BinaryOperation::Multiply:
+      return FastOpCode::Multiply;
+    case BinaryOperation::Divide:
+      return FastOpCode::Divide;
+    case BinaryOperation::Remainder:
+      return FastOpCode::Remainder;
+    case BinaryOperation::BitwiseAnd:
+      return FastOpCode::BitwiseAnd;
+    case BinaryOperation::BitwiseOr:
+      return FastOpCode::BitwiseOr;
+    case BinaryOperation::ShiftLeft:
+      return FastOpCode::ShiftLeft;
+    case BinaryOperation::ShiftRight:
+      return FastOpCode::ShiftRight;
+    case BinaryOperation::LogicalAnd:
+      return FastOpCode::LogicalAnd;
+    case BinaryOperation::LogicalOr:
+      return FastOpCode::LogicalOr;
+    case BinaryOperation::Concatenate:
+      return FastOpCode::FallbackOrig;
+  }
+  return FastOpCode::FallbackOrig;
+}
+
+[[nodiscard]] constexpr FastOpCode MapCompareOp(SqlComparison cmp) noexcept {
+  switch (cmp) {
+    case SqlComparison::Equal:
+      return FastOpCode::CmpEq;
+    case SqlComparison::NotEqual:
+      return FastOpCode::CmpNe;
+    case SqlComparison::Less:
+      return FastOpCode::CmpLt;
+    case SqlComparison::LessEqual:
+      return FastOpCode::CmpLe;
+    case SqlComparison::Greater:
+      return FastOpCode::CmpGt;
+    case SqlComparison::GreaterEqual:
+      return FastOpCode::CmpGe;
+    case SqlComparison::Is:
+      return FastOpCode::CmpIs;
+    case SqlComparison::IsNot:
+      return FastOpCode::CmpIsNot;
+  }
+  return FastOpCode::FallbackOrig;
+}
+
+[[nodiscard]] constexpr FastOpCode MapCompareJumpOp(SqlComparison cmp) noexcept {
+  switch (cmp) {
+    case SqlComparison::Equal:
+      return FastOpCode::JumpIfCmpEq;
+    case SqlComparison::NotEqual:
+      return FastOpCode::JumpIfCmpNe;
+    case SqlComparison::Less:
+      return FastOpCode::JumpIfCmpLt;
+    case SqlComparison::LessEqual:
+      return FastOpCode::JumpIfCmpLe;
+    case SqlComparison::Greater:
+      return FastOpCode::JumpIfCmpGt;
+    case SqlComparison::GreaterEqual:
+      return FastOpCode::JumpIfCmpGe;
+    case SqlComparison::Is:
+      return FastOpCode::JumpIfCmpIs;
+    case SqlComparison::IsNot:
+      return FastOpCode::JumpIfCmpIsNot;
+  }
+  return FastOpCode::FallbackOrig;
+}
+
+[[nodiscard]] constexpr FastOpCode MapJumpIfOp(JumpCondition cond) noexcept {
+  switch (cond) {
+    case JumpCondition::IfTrue:
+      return FastOpCode::JumpIfTrue;
+    case JumpCondition::IfFalse:
+      return FastOpCode::JumpIfFalse;
+    case JumpCondition::IfTrueOrNull:
+      return FastOpCode::JumpIfTrueOrNull;
+    case JumpCondition::IfFalseOrNull:
+      return FastOpCode::JumpIfFalseOrNull;
+    case JumpCondition::IfNull:
+      return FastOpCode::JumpIfNull;
+    case JumpCondition::IfNotNull:
+      return FastOpCode::JumpIfNotNull;
+  }
+  return FastOpCode::FallbackOrig;
+}
 
 }  // namespace modern_sqlite::vm_detail
 
