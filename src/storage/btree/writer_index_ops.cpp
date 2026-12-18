@@ -109,15 +109,8 @@ IndexBtreeWriter::FastMutationStatus IndexBtreeWriter::TryInsertFast(
   if (entry == nullptr) {
     return FastMutationStatus::Fallback;
   }
-  const btree_internal::PreparedIndexKey prepared_key =
-      btree_internal::PrepareIndexKey(values, comparison_info_, core_->record_options(), 0);
-  const ByteView rec_view = btree_internal::TryEncodePreparedIndexRecord(
-      prepared_key, values, core_->fast_index_record_buf());
-  if (rec_view.empty()) {
-    return FastMutationStatus::Fallback;
-  }
-  return core_->TryFastIndexLeafInsertBorrowOnly(root_page_, rec_view, values, comparison_info_,
-                                                 unique_key_count, entry, &prepared_key);
+  return core_->TryEncodeAndFastInsertIndex(root_page_, values, comparison_info_, unique_key_count,
+                                            entry);
 }
 
 Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
@@ -125,16 +118,12 @@ Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
     if (const auto* const entry = core_->FindValidatedRootFast(
             root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
         entry != nullptr) {
-      const btree_internal::PreparedIndexKey prepared_key =
-          btree_internal::PrepareIndexKey(values, comparison_info_, core_->record_options(), 0);
-      const ByteView rec_view = btree_internal::TryEncodePreparedIndexRecord(
-          prepared_key, values, core_->fast_index_record_buf());
+      ByteView rec_view{};
+      if (core_->TryEncodeAndFastInsertIndex(root_page_, values, comparison_info_, std::nullopt,
+                                             entry, &rec_view) == FastMutationStatus::Done) {
+        return {};
+      }
       if (!rec_view.empty()) {
-        if (core_->TryFastIndexLeafInsertBorrowOnly(root_page_, rec_view, values, comparison_info_,
-                                                    std::nullopt, entry,
-                                                    &prepared_key) == FastMutationStatus::Done) {
-          return {};
-        }
         auto scoped_owner = core_->BorrowMutationPageOwner();
         btree_internal::MutationPageOwner& owner = scoped_owner.get();
         auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
