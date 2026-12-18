@@ -285,8 +285,9 @@ LoweringResult<std::uint32_t> PlanLowerer::EmitIndexKeyBlock(
   return static_cast<std::uint32_t>(count);
 }
 
-LoweringResult<PlanLowerer::IndexNullScan> PlanLowerer::CreateIndexNullScan(
-    const IndexTraversal& traversal, std::optional<RegisterId> pass, bool like_blob_fallback) {
+LoweringResult<IndexNullScan> PlanLowerer::CreateIndexNullScan(const IndexTraversal& traversal,
+                                                               std::optional<RegisterId> pass,
+                                                               bool like_blob_fallback) {
   if (!pass.has_value()) {
     return std::unexpected(InternalFailure("two-pass index scan has no pass register"));
   }

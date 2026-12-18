@@ -1,3 +1,5 @@
+#include <charconv>
+
 #include "plan_lowerer_internal.hpp"
 
 namespace modern_sqlite::lowering_detail {

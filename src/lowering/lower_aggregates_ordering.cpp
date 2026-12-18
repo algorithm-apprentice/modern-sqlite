@@ -2,11 +2,28 @@
 
 namespace modern_sqlite::lowering_detail {
 
+namespace {
+
+struct RestoreAggregateContext {
+  ReadRegisterLayout*& registers;
+  lowering_internal::AggregateExpressionSource previous_source;
+  std::optional<bool> previous_output_phase{};
+
+  ~RestoreAggregateContext() {
+    registers->aggregate_expression_source = previous_source;
+    if (previous_output_phase.has_value()) {
+      registers->grouped_output_phase = *previous_output_phase;
+    }
+  }
+};
+
+}  // namespace
+
 LoweringResult<void> PlanLowerer::EmitAggregateExpression(
     BoundExpressionId id, RegisterId destination,
     lowering_internal::AggregateExpressionSource source) {
   const RestoreAggregateContext restore{
-      .lowerer = *this,
+      .registers = read_registers_,
       .previous_source = std::exchange(read_registers_->aggregate_expression_source, source),
   };
   return EmitExpression(id, destination);
@@ -15,7 +32,7 @@ LoweringResult<void> PlanLowerer::EmitAggregateExpression(
 LoweringResult<void> PlanLowerer::EmitAggregatePredicate(
     BoundExpressionId id, Label rejected, lowering_internal::AggregateExpressionSource source) {
   const RestoreAggregateContext restore{
-      .lowerer = *this,
+      .registers = read_registers_,
       .previous_source = std::exchange(read_registers_->aggregate_expression_source, source),
   };
   return EmitPredicate(id, rejected);
@@ -552,7 +569,7 @@ LoweringResult<void> PlanLowerer::EmitGlobalAggregateCompletion() {
     return finalized;
   }
   const RestoreAggregateContext restore{
-      .lowerer = *this,
+      .registers = read_registers_,
       .previous_source =
           std::exchange(read_registers_->aggregate_expression_source,
                         lowering_internal::AggregateExpressionSource::Representative),
@@ -659,7 +676,7 @@ LoweringResult<void> PlanLowerer::EmitCompletedGroupedAggregate(
 LoweringResult<void> PlanLowerer::EmitCompletedGroupedAggregateBody(
     lowering_internal::GroupedCompletionTargets targets) {
   const RestoreAggregateContext restore{
-      .lowerer = *this,
+      .registers = read_registers_,
       .previous_source =
           std::exchange(read_registers_->aggregate_expression_source,
                         lowering_internal::AggregateExpressionSource::Representative),

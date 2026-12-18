@@ -4,13 +4,10 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <iterator>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -22,24 +19,12 @@
 #include <variant>
 #include <vector>
 
-#include "../binder/constant_expression.hpp"
-#include "aggregate_modifier_lowering.hpp"
 #include "global_aggregate_access.hpp"
 #include "grouped_aggregate_lowering.hpp"
-#include "modern_sqlite/base/compiler_continuation.hpp"
-#include "modern_sqlite/base/small_vector.hpp"
-#include "modern_sqlite/bytecode/program_pool.hpp"
-#include "modern_sqlite/lowering/plan_lowering.hpp"
-#include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/text/text.hpp"
-#include "native_truth.hpp"
-#include "plan_lowerer_mutation_state.hpp"
-#include "plan_lowering_internal.hpp"
+#include "plan_lowerer_state.hpp"
 
 namespace modern_sqlite::lowering_detail {
-
-template <typename T>
-using LoweringResult = lowering_internal::LoweringResult<T>;
 
 using lowering_internal::AssumeValue;
 using lowering_internal::EmitIndexTraversalEndCheck;
@@ -51,116 +36,6 @@ using lowering_internal::IndexTraversalBound;
 [[nodiscard]] inline bool NamesEqual(std::string_view left, std::string_view right) noexcept {
   return CatalogNamesEqual(left, right);
 }
-
-enum class ConstantFactoring : std::uint8_t { Enabled, Disabled };
-
-struct RestoreConstantFactoring {
-  ConstantFactoring& mode;
-  ConstantFactoring previous;
-  ~RestoreConstantFactoring() { mode = previous; }
-};
-
-struct DecorrelatedSubqueryBinding {
-  BoundQueryId build_query{0};
-  HashJoinId hash_join{0};
-  RegisterId probe_key_first{0};
-  RegisterId build_record_first{0};
-  bool hash_join_added = false;
-  bool eager_build = false;
-};
-
-struct SubqueryCallBinding {
-  RegisterId result{0};
-  std::optional<OnceId> once_site;
-  std::optional<Label> entry;
-  std::optional<Label> last;
-  std::optional<SubroutineId> subroutine;
-  ConstantFactoring factoring = ConstantFactoring::Enabled;
-  std::optional<DecorrelatedSubqueryBinding> decorrelated{};
-};
-
-class PlanLowerer;
-
-enum class ConditionalBranch : std::uint8_t {
-  True,
-  False,
-};
-
-inline constexpr std::size_t kMembershipScratchRegisters = 3;
-inline constexpr std::size_t kMaximumLinearMembershipTerms = 2;
-
-using ExpressionRegisterOwner = std::variant<std::monostate, SubroutineId, CoroutineId>;
-
-struct PrivateExpressionRegisters {
-  ExpressionRegisterOwner owner{};
-  std::optional<RegisterId> home{};
-  std::optional<RegisterId> arguments{};
-};
-
-struct OnceCallable {
-  // Borrows a prepared frame until its private definition has been emitted.
-  PlanLowerer* frame;
-  SubroutineId subroutine;
-  Label entry;
-  Label last;
-};
-
-struct OnceExpressionSite {
-  BoundExpressionId expression;
-  RegisterId result;
-  OnceId site;
-  std::optional<OnceCallable> callable{};
-};
-
-enum class OnceEmissionForm : std::uint8_t { Inline, Callable };
-
-struct OnceGenerationTraversal {
-  std::vector<OnceExpressionSite>& sites;
-  OnceGenerationTraversal* parent = nullptr;
-  std::size_t next_site = 0;
-  bool replay = false;
-  OnceEmissionForm form = OnceEmissionForm::Inline;
-};
-
-struct OriginalValuesOnceDefinition {
-  const BoundValuesGenerationRoot* root;
-  std::vector<OnceExpressionSite> sites{};
-  bool emitted = false;
-};
-
-struct StatementLoweringState {
-  std::size_t next_register = 0;
-  bool expression_layout_initialized = false;
-  bool write_statement = false;
-  compiler_detail::SmallVector<std::optional<RegisterId>, 32U> expression_register_blocks;
-  ExpressionRegisterOwner expression_register_owner{};
-  std::vector<PrivateExpressionRegisters> private_expression_registers;
-  std::optional<ProgramBuilder> builder;
-  compiler_detail::SmallVector<std::optional<ConstantId>, 32U> literal_constants;
-  std::optional<ConstantId> null_constant;
-  std::optional<ConstantId> zero_constant;
-  std::optional<ConstantId> one_constant;
-  std::optional<ConstantId> maximum_integer_constant;
-  compiler_detail::SmallVector<SymbolId, 8U> collation_symbols;
-  compiler_detail::SmallVector<SymbolId, 8U> function_symbols;
-  compiler_detail::SmallVector<SymbolId, 8U> aggregate_function_symbols;
-  std::optional<SymbolId> binary_symbol;
-  lowering_internal::LoweringErrorSlot error_slot{};
-  std::vector<SubqueryCallBinding> subqueries;
-  std::vector<std::unique_ptr<PlanLowerer>> query_frames;
-  ConstantFactoring constant_factoring = ConstantFactoring::Enabled;
-  bool has_function_once_candidates = false;
-  std::vector<RegisterId> once_expression_results;
-  std::optional<std::map<BoundExpressionId, OriginalValuesOnceDefinition>> original_values_once;
-  // Borrows the active logical definition's stack-local traversal.
-  OnceGenerationTraversal* once_generation = nullptr;
-  RecycledProgramStorage* program_pool = nullptr;
-};
-
-struct RestoreExpressionRegisterOwner {
-  StatementLoweringState& statement;
-  ~RestoreExpressionRegisterOwner() { statement.expression_register_owner = std::monostate{}; }
-};
 
 class PlanLowerer final : private lowering_internal::LoweringErrorContext,
                           private lowering_internal::GlobalAggregateAccessServices,
@@ -186,14 +61,7 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   [[nodiscard]] LowerPlanSharedResult RunReadShared();
 
  private:
-  enum class ReadPlanKind : std::uint8_t {
-    Ordinary,
-    Distinct,
-    Streaming,
-    GlobalAggregate,
-    GroupedAggregate,
-    NativeCompound,
-  };
+  struct ExpressionLowering;
 
   [[nodiscard]] LoweringResult<void> PrepareReadLayout();
 
@@ -216,11 +84,6 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
 
   [[nodiscard]] LoweringResult<void> EmitReadPlan();
 
-  struct EntryConstantLabels {
-    Label construction;
-    Label body;
-  };
-
   [[nodiscard]] static bool IsReachedFunctionRoot(const BoundExpression& expression) noexcept;
 
   [[nodiscard]] LoweringResult<std::optional<EntryConstantLabels>>
@@ -238,80 +101,10 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   [[nodiscard]] LoweringResult<void> EmitOriginalValuesOnceBodies();
 
   template <typename Emitter>
-  [[nodiscard]] LoweringResult<void> EmitOnceGeneration(std::vector<OnceExpressionSite>& sites,
-                                                        bool replay, OnceEmissionForm form,
-                                                        Emitter&& emit) {
-    for (auto* active = statement_.once_generation; active != nullptr; active = active->parent) {
-      if (&active->sites == &sites) {
-        return std::unexpected(InternalFailure("once definition is recursively emitted"));
-      }
-    }
-    OnceGenerationTraversal traversal{
-        .sites = sites, .parent = statement_.once_generation, .replay = replay, .form = form};
-    struct RestoreTraversal {
-      OnceGenerationTraversal*& current;
-      OnceGenerationTraversal* previous;
-      ~RestoreTraversal() { current = previous; }
-    };
-    const RestoreTraversal restore{
-        .current = statement_.once_generation,
-        .previous = std::exchange(statement_.once_generation, &traversal),
-    };
-    if (auto emitted = emit(); !emitted.has_value()) {
-      return emitted;
-    }
-    if (traversal.next_site != traversal.sites.size()) {
-      return std::unexpected(InternalFailure("once generation count differs"));
-    }
-    return {};
-  }
+  [[nodiscard]] inline LoweringResult<void> EmitOnceGeneration(
+      std::vector<OnceExpressionSite>& sites, bool replay, OnceEmissionForm form, Emitter&& emit);
 
   [[nodiscard]] LoweringResult<void> EmitNestedQueryBody();
-
-  struct MembershipTarget {
-    RelationId relation{0};
-    TypeAffinity affinity = TypeAffinity::None;
-  };
-
-  struct MaterializedCursorBinding {
-    CursorId cursor{0};
-    RelationId relation{0};
-    BoundQueryId query{0};
-  };
-
-  struct RecursiveQueueTarget {
-    RelationId queue_relation{0};
-    std::optional<RelationId> seen_relation{};
-    std::span<const BoundRecursiveOrderTerm> order_by{};
-    std::optional<RegisterId> enqueue_base{};
-  };
-
-  struct RecursiveRegisters {
-    RegisterId row_base{0};
-    std::optional<RegisterId> enqueue_base{};
-    std::optional<RegisterId> limit_reg{};
-    std::optional<RegisterId> offset_reg{};
-    std::optional<RegisterId> zero_reg{};
-    std::optional<RegisterId> one_reg{};
-    std::optional<RegisterId> cmp_reg{};
-    std::optional<RegisterId> neg_limit_reg{};
-  };
-
-  struct RecursiveRelations {
-    RelationId queue_relation{0};
-    std::vector<RelationId> cur_relations{};
-    std::optional<RelationId> seen_relation{};
-  };
-
-  struct WindowRegisters {
-    std::optional<RegisterId> first_bound{};
-    std::uint32_t bound_count = 0;
-  };
-
-  struct WindowResources {
-    RelationId input_relation{0};
-    WindowId window_id{0};
-  };
 
   [[nodiscard]] LoweringResult<void> PrepareWindowLayout();
 
@@ -337,21 +130,6 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
 
   [[nodiscard]] LoweringResult<void> EmitRecursiveMaterialization(PlanLowerer& parent,
                                                                   RelationId output_relation);
-
-  struct HashJoinBuildTarget {
-    PlanLowerer* parent = nullptr;
-    const PhysicalAutomaticIndexNode* automatic = nullptr;
-    HashJoinId hash_join{0};
-    RegisterId record_first{0};
-    std::size_t source_column_begin = 0;
-    std::size_t source_column_count = 0;
-  };
-
-  struct DecorrelatedBuildTarget {
-    HashJoinId hash_join{0};
-    RegisterId record_first{0};
-    const BoundDecorrelatedSubquery* plan = nullptr;
-  };
 
   [[nodiscard]] LoweringResult<void> EmitMaterializedQuery(PlanLowerer& parent,
                                                            RelationId relation);
@@ -385,338 +163,17 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
 
   [[nodiscard]] LoweringResult<BytecodeProgram> RunAnalyze(const PhysicalAnalyzeMutation& analyze);
 
-  struct IndexNullScan {
-    RegisterId pass;
-    Label second_pass;
-    Label exhausted;
-    bool nulls_first = false;
-    bool like_blob_fallback = false;
-  };
-
-  struct JoinedSourcePlan {
-    const PhysicalNode* access = nullptr;
-    BoundSourceId source{0};
-    const BoundTableSource* declaration = nullptr;
-    std::optional<CursorId> cursor{};
-    std::optional<CursorId> table_cursor{};
-    std::uint32_t table_lookup_pk_count = 0;
-    std::optional<RegisterId> access_key_first{};
-    std::uint32_t access_key_capacity = 0;
-    std::optional<RegisterId> index_null_pass{};
-    std::optional<RelationId> in_relation{};
-    std::optional<RegisterId> in_key_register{};
-    std::optional<RelationId> automatic_relation{};
-    std::optional<HashJoinId> hash_join{};
-    std::optional<BoundQueryId> hash_join_subquery{};
-    std::optional<CursorId> construction_cursor{};
-    std::optional<RegisterId> construction_record_first{};
-    const PhysicalNestedLoopJoinNode* join = nullptr;
-    std::optional<RegisterId> matched{};
-    std::optional<RegisterId> replay_mode{};
-    std::optional<RegisterId> right_key_first{};
-    std::uint32_t right_key_count = 0;
-    std::optional<RelationId> right_matches{};
-    bool has_unconsumed_on = false;
-    bool has_unconsumed_inner_on = false;
-    bool has_filter_predicate = false;
-  };
-
-  struct RightJoinContinuation {
-    std::size_t depth;
-    Label published;
-    Label replay_candidate;
-    Label replay_done;
-    std::optional<Label> replay_exhausted{};
-  };
-
-  struct JoinedLoopFrame {
-    const PhysicalRowIdLookupNode* lookup;
-    const PhysicalIndexScanNode* index_scan;
-    const PhysicalAutomaticIndexNode* automatic;
-    const RightJoinContinuation* replay;
-    bool reverse;
-    bool has_inner;
-    bool left;
-    bool right;
-    Label row;
-    Label done;
-    std::optional<Label> advance;
-    std::optional<Label> published;
-    std::optional<Label> ordered_rejected;
-    std::optional<Label> positioned_end;
-    std::optional<IndexNullScan> null_scan;
-    std::optional<Label> in_loop;
-    std::optional<Label> in_advance;
-    std::optional<Label> in_done_reset;
-  };
-
-  struct SourceCursorBinding {
-    CursorId cursor{0};
-    std::optional<CursorFieldId> rowid_field{};
-    std::optional<HashJoinId> hash_join{};
-    bool is_recursive_working = false;
-  };
-
-  struct AggregateLeafRegister {
-    BoundSourceLeafIdentity leaf;
-    RegisterId reg;
-  };
-
-  using AggregateLeafRegisterList = compiler_detail::SmallVector<AggregateLeafRegister, 4U>;
-
-  struct StreamingCorePlan {
-    std::size_t core_index = 0;
-    const BoundQueryCore* bound = nullptr;
-    const PhysicalNode* leaf = nullptr;
-    const PhysicalEmptyNode* empty = nullptr;
-    const PhysicalSingleRowNode* single_row = nullptr;
-    const PhysicalTableScanNode* table_scan = nullptr;
-    const PhysicalRowIdLookupNode* rowid_lookup = nullptr;
-    const PhysicalRowIdRangeNode* rowid_range = nullptr;
-    const PhysicalIndexScanNode* index_scan = nullptr;
-    const PhysicalNestedLoopJoinNode* join = nullptr;
-    const PhysicalCoreAccessPlan* access_plan = nullptr;
-    compiler_detail::SmallVector<JoinedSourcePlan, 3U> joined_sources{};
-    std::span<const PhysicalNode> source_nodes{};
-    const PhysicalValuesNode* values = nullptr;
-    const PhysicalFilterNode* filter = nullptr;
-    const PhysicalAggregateNode* aggregate = nullptr;
-    const PhysicalHavingNode* having = nullptr;
-    const PhysicalProjectionNode* projection = nullptr;
-    const PhysicalDistinctNode* distinct = nullptr;
-    std::optional<CursorId> cursor{};
-    std::optional<CursorId> index_cursor{};
-    std::uint32_t index_lookup_pk_count = 0;
-    std::optional<RelationId> in_relation{};
-    std::optional<RegisterId> in_key_register{};
-    std::optional<RelationId> relation{};
-    std::optional<SorterId> group_sorter{};
-    std::optional<HashGroupId> group_hash_group{};
-    std::span<const BoundExpressionId> global_representative_leaves{};
-    compiler_detail::SmallVector<BoundExpressionId, 8U> grouped_retained_leaves{};
-    bool global_filtered_controller_defaults = false;
-    std::optional<std::size_t> native_scope{};
-  };
-
   [[nodiscard]] LoweringResult<bool> InspectJoinedAccess(const PhysicalNode& access,
                                                          std::size_t core_index,
                                                          BoundSourceId source);
-
-  enum class SelectOutputMode : std::uint8_t {
-    Streaming,
-    Ordered,
-  };
 
   [[nodiscard]] LoweringResult<void> EmitProjectionValue(
       BoundExpressionId expression, RegisterId destination,
       SelectOutputMode mode = SelectOutputMode::Streaming);
 
-  struct OrderedOutputSink {
-    const LogicalCoreOrderLayout* layout;
-    std::optional<SorterId> sorter{};
-    std::optional<TopNId> top_n{};
-    RegisterId record_first{0};
-  };
-
-  struct StreamingOutputSink {};
-
-  struct SetRelationOutputSink {
-    RelationId target{0};
-    std::optional<RelationId> intersect_probe{};
-    std::optional<RegisterId> mark_nonempty{};
-    bool delete_mode = false;
-  };
-
-  using SelectOutputSink =
-      std::variant<StreamingOutputSink, OrderedOutputSink, SetRelationOutputSink>;
-
-  struct SelectOutputContext {
-    SelectOutputSink sink = StreamingOutputSink{};
-    const StreamingCorePlan* core = nullptr;
-    std::optional<Label> final_completion{};
-    std::optional<CoroutineId> coroutine{};
-
-    [[nodiscard]] SelectOutputMode mode() const noexcept {
-      return std::holds_alternative<OrderedOutputSink>(sink) ? SelectOutputMode::Ordered
-                                                             : SelectOutputMode::Streaming;
-    }
-
-    [[nodiscard]] bool is_ordered() const noexcept {
-      return std::holds_alternative<OrderedOutputSink>(sink);
-    }
-
-    [[nodiscard]] bool suppresses_limit() const noexcept {
-      return std::holds_alternative<OrderedOutputSink>(sink) ||
-             std::holds_alternative<SetRelationOutputSink>(sink);
-    }
-  };
-
-  struct ActiveAggregateOutput {
-    SelectOutputContext output;
-    Label stopped;
-    Label completion;
-  };
-
-  struct OrderBlockRegisters {
-    RegisterId prefix_previous_first{0};
-    RegisterId prefix_present{0};
-    RegisterId prefix_comparison{0};
-    RegisterId encoded_record{0};
-  };
-
-  struct StreamingDistinctRegisters {
-    RegisterId previous_first{0};
-    RegisterId has_previous{0};
-    RegisterId comparison{0};
-  };
-
-  enum class OrderingRuntime : std::uint8_t {
-    None,
-    Sorter,
-    TopN,
-  };
-
-  struct ReadRepresentativeVectors {
-    std::vector<RegisterId> grouped_retained_leaf_registers;
-    compiler_detail::SmallVector<RegisterId, 4U> grouped_representative_registers;
-    AggregateLeafRegisterList grouped_sorted_register_map;
-    AggregateLeafRegisterList grouped_representative_register_map;
-    std::vector<RegisterId> streaming_global_representative_registers;
-    std::vector<RegisterId> streaming_grouped_representative_registers;
-    std::vector<RegisterId> streaming_grouped_retained_registers;
-    std::vector<RegisterId> global_representative_registers;
-    AggregateLeafRegisterList global_representative_register_map;
-  };
-
-  struct ReadRegisterLayout {
-    ReadRegisterLayout() noexcept = default;
-    [[nodiscard]] ReadRepresentativeVectors& EnsureRepVecs() noexcept {
-      if (!rep_vecs.has_value()) {
-        rep_vecs.emplace();
-      }
-      return *rep_vecs;
-    }
-    RegisterId result_block_first{0};
-    std::optional<SelectOutputContext> row_destination;
-    std::optional<RegisterId> limit_input;
-    std::optional<RegisterId> limit_register;
-    std::optional<RegisterId> offset_register;
-    std::optional<RegisterId> zero_register;
-    std::optional<RegisterId> one_register;
-    std::optional<RegisterId> comparison_register;
-    std::optional<RegisterId> negative_limit_register;
-    std::optional<RegisterId> index_key_first;
-    std::uint32_t index_key_capacity = 0;
-    std::optional<RegisterId> index_null_pass;
-    std::optional<RelationId> in_relation;
-    std::optional<RegisterId> in_key_register;
-    std::optional<RegisterId> index_rowid_register;
-    std::uint32_t index_lookup_pk_count = 0;
-    std::uint32_t index_lookup_register_capacity = 0;
-    std::optional<lowering_internal::RowIdRangeEndRegisters> rowid_range_end;
-    std::optional<RegisterId> sorter_record_first;
-    std::optional<RegisterId> top_n_bound_register;
-    std::optional<RegisterId> maximum_integer_register;
-    std::optional<RegisterId> bound_room_register;
-    std::optional<RegisterId> ordered_left_first;
-    std::optional<RegisterId> ordered_right_first;
-    std::optional<RegisterId> ordered_comparison_register;
-    std::optional<RegisterId> ordered_predicate_register;
-    std::optional<RegisterId> ephemeral_set_has_left;
-    std::optional<RegisterId> compound_previous_first;
-    std::optional<RegisterId> compound_has_previous;
-    std::optional<RegisterId> grouped_current_group_first;
-    std::optional<RegisterId> grouped_previous_group_first;
-    std::optional<RegisterId> grouped_has_group_register;
-    std::optional<RegisterId> grouped_comparison_register;
-    std::optional<RegisterId> grouped_sorter_record_first;
-    std::optional<RegisterId> grouped_representative_effect_register;
-    std::optional<RegisterId> grouped_representative_replace_register;
-    std::optional<RegisterId> global_has_representative_row_register;
-    std::optional<RegisterId> global_representative_effect_register;
-    std::optional<RegisterId> global_representative_replace_register;
-    std::optional<RegisterId> global_representative_comparison_register;
-    std::optional<RegisterId> global_modifier_seen_row_register;
-    std::optional<ReadRepresentativeVectors> rep_vecs;
-    std::optional<CursorId> cursor;
-    std::optional<CursorId> index_cursor;
-    std::optional<SorterId> sorter;
-    std::optional<SorterId> grouped_sorter;
-    std::optional<HashGroupId> grouped_hash_group;
-    std::vector<RegisterId> grouped_hash_agg_outputs;
-    std::optional<TopNId> top_n;
-    std::optional<OrderBlockRegisters> order_block_registers;
-    std::optional<RecordComparisonId> order_prefix_comparison;
-    std::optional<RelationId> distinct_relation;
-    std::optional<StreamingDistinctRegisters> distinct_stream_registers;
-    std::optional<RecordComparisonId> distinct_comparison;
-    std::optional<RecordComparisonId> ordered_comparison;
-    std::optional<RecordComparisonId> ordered_full_comparison;
-    std::optional<ActiveAggregateOutput> active_aggregate_output{};
-    OrderingRuntime ordering_runtime = OrderingRuntime::None;
-    lowering_internal::AggregateExpressionSource aggregate_expression_source =
-        lowering_internal::AggregateExpressionSource::AccessRow;
-    bool grouped_output_phase = false;
-    bool global_filtered_controller_defaults = false;
-    bool limit_initialized = false;
-  };
-
-  struct GroupedOutputOnceDefinition {
-    const BoundAggregateProgram* aggregate;
-    const ReadRegisterLayout* registers;
-    ExpressionRegisterOwner owner;
-    ConstantFactoring factoring;
-    std::vector<OnceExpressionSite> sites{};
-  };
-
-  struct AggregateLoweringState {
-    compiler_detail::SmallVector<std::optional<RegisterId>, 8U> argument_blocks;
-    compiler_detail::SmallVector<std::optional<RegisterId>, 8U> result_registers;
-    compiler_detail::SmallVector<std::optional<AggregateId>, 8U> descriptors;
-    compiler_detail::SmallVector<std::optional<lowering_internal::AggregateModifierRuntime>, 2U>
-        modifier_runtimes;
-    compiler_detail::SmallVector<BoundExpressionId, 8U> grouped_retained_leaves;
-    compiler_detail::SmallVector<std::optional<RegisterId>, 32U> grouped_key_expression_registers;
-    std::vector<std::unique_ptr<GroupedOutputOnceDefinition>> grouped_output_once_definitions;
-  };
-
-  struct NativeProducer {
-    PhysicalNodeId root{0};
-    std::optional<PhysicalNodeId> merge{};
-    std::size_t source_begin = 0;
-    std::size_t source_count = 0;
-    std::optional<std::size_t> left{};
-    std::optional<std::size_t> right{};
-    std::optional<std::size_t> parent{};
-    bool has_input_limit = false;
-    // Whether this emitter has a Yield edge, not whether its table contains rows.
-    bool emits_rows = true;
-    bool required = true;
-    std::unique_ptr<ReadRegisterLayout> registers{};
-    std::optional<Label> entry{};
-    ConstantFactoring factoring = ConstantFactoring::Enabled;
-  };
-
-  struct ReadEmissionBinding {
-    PlanLowerer* frame;
-    ReadRegisterLayout* registers;
-    const StreamingCorePlan* core;
-    const PhysicalCoreOrderPlan* order;
-    lowering_internal::AggregateExpressionSource source;
-    bool grouped_output;
-
-    constexpr bool operator==(const ReadEmissionBinding&) const noexcept = default;
-  };
-
   [[nodiscard]] ReadEmissionBinding CurrentReadEmissionBinding() noexcept;
 
   [[nodiscard]] LoweringResult<void> ApplyReadEmissionBinding(const ReadEmissionBinding& binding);
-
-  struct JoinedRowTargets {
-    Label rejected;
-    std::optional<Label> stopped{};
-    std::optional<Label> ordered_rejected{};
-  };
 
   [[nodiscard]] LoweringResult<void> InspectStreamingPlan();
 
@@ -881,27 +338,8 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
 
   [[nodiscard]] LoweringResult<void> AddGroupedAggregateDescriptors();
 
-  static void AppendOrderingColumn(std::vector<OrderingColumnMetadata>& columns,
-                                   OrderingColumnMetadata column);
-
-  static void AppendOrderingColumn(std::vector<RecordComparisonColumnMetadata>& columns,
-                                   OrderingColumnMetadata column);
-
   [[nodiscard]] LoweringResult<OrderingColumnMetadata> OrderingColumnFor(
       BoundCollationId collation, SortOrder order, BoundNullPlacement nulls) const;
-
-  template <typename Column>
-  [[nodiscard]] LoweringResult<void> AppendOrderKeyColumns(std::span<const BoundOrderingTerm> terms,
-                                                           std::vector<Column>& columns) {
-    for (const BoundOrderingTerm& term : terms) {
-      auto column = OrderingColumnFor(term.collation, term.order, term.null_placement);
-      if (!column.has_value()) {
-        return std::unexpected(std::move(column.error()));
-      }
-      AppendOrderingColumn(columns, *column);
-    }
-    return {};
-  }
 
   [[nodiscard]] LoweringResult<OrderingRecordDescriptor> BuildOrderKeyDescriptor(
       std::span<const BoundOrderingTerm> terms, std::size_t payload_count);
@@ -978,14 +416,6 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
 
   [[nodiscard]] LoweringResult<void> AddAnalyzeDescriptors(const PhysicalAnalyzeMutation& analyze);
 
-  template <typename Input>
-  [[nodiscard]] static std::optional<BoundExpressionId> EffectiveMutationExpression(
-      std::span<const Input> inputs, BoundMutationField field) noexcept {
-    const auto found = std::ranges::find_if(
-        inputs, [&](const Input& input) { return input.effective && input.target == field; });
-    return found != inputs.end() ? std::optional{found->expression} : std::nullopt;
-  }
-
   [[nodiscard]] static std::optional<std::uint32_t> TargetColumnIndex(
       const BoundMutationTarget& target, ColumnId column) noexcept;
 
@@ -1019,49 +449,10 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   [[nodiscard]] LoweringResult<void> EmitCloseReadCursor(CursorId cursor) override;
 
   [[nodiscard]] LoweringResult<void> Append(Instruction instruction);
-  template <typename Op>
-    requires(!std::is_same_v<std::decay_t<Op>, Instruction> &&
-             requires(ProgramBuilder& b, Op&& o) { b.TryAppendSimpleFast(std::forward<Op>(o)); })
-  [[nodiscard]] LoweringResult<void> Append(Op&& op) {
-    using Decayed = std::decay_t<Op>;
-    const bool needs_slow = [&]() noexcept -> bool {
-      if constexpr (std::is_same_v<Decayed, OpenReadCursorInstruction> ||
-                    std::is_same_v<Decayed, CloseCursorInstruction>) {
-        return !materialized_cursors_.empty();
-      } else if constexpr (std::is_same_v<Decayed, ResultRowInstruction>) {
-        return read_registers_->row_destination.has_value() ||
-               (bound_select_ != nullptr &&
-                bound_select_->query().destination != BoundQueryDestination::Client);
-      } else if constexpr (std::is_same_v<Decayed, HaltInstruction>) {
-        return read_registers_->row_destination.has_value() ||
-               (bound_select_ != nullptr &&
-                bound_select_->query().destination != BoundQueryDestination::Client) ||
-               !owned_decorrelated_queries_.empty();
-      } else if constexpr (std::is_same_v<Decayed, CallScalarInstruction> ||
-                           std::is_same_v<Decayed, CallColumnScalarInstruction> ||
-                           std::is_same_v<Decayed, CheckInsertRowIdInstruction> ||
-                           std::is_same_v<Decayed, CheckUniqueIndexInstruction> ||
-                           std::is_same_v<Decayed, EvaluateWindowInstruction>) {
-        return statement_.write_statement;
-      } else {
-        return false;
-      }
-    }();
-    if (!needs_slow && builder_.has_value() && builder_->TryAppendSimpleFast(std::forward<Op>(op)))
-        [[likely]] {
-      return {};
-    }
-    return Append(Instruction{std::forward<Op>(op)});
-  }
+  template <NonBranchInstructionOp Op>
+  [[nodiscard]] inline LoweringResult<void> Append(Op&& op);
 
-  [[nodiscard]] LoweringResult<Label> CreateLabel() {
-    if (builder_.has_value()) [[likely]] {
-      if (auto fast = builder_->TryCreateLabelFast(); fast.has_value()) [[likely]] {
-        return *fast;
-      }
-    }
-    return CreateLabelSlow();
-  }
+  [[nodiscard]] inline LoweringResult<Label> CreateLabel();
 
   [[nodiscard]] inline LoweringResult<void> BindLabel(Label label);
   [[nodiscard]] LoweringResult<Label> CreateLabelSlow();
@@ -1088,14 +479,7 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   [[nodiscard]] LoweringResult<RegisterId> ExpressionRegister(BoundExpressionId id,
                                                               ExpressionRegisterUse use);
 
-  [[nodiscard]] LoweringResult<RegisterId> Home(BoundExpressionId id) override {
-    if (id.value() < expressions_.size() &&
-        expression_register_blocks_.size() == expressions_.size() &&
-        std::holds_alternative<std::monostate>(statement_.expression_register_owner)) [[likely]] {
-      return RegisterId{id.value()};
-    }
-    return ExpressionRegister(id, ExpressionRegisterUse::Home);
-  }
+  [[nodiscard]] inline LoweringResult<RegisterId> Home(BoundExpressionId id) override;
 
   [[nodiscard]] LoweringResult<RegisterId> ArgumentBlock(BoundExpressionId id);
 
@@ -1119,54 +503,9 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
 
   [[nodiscard]] LoweringResult<SymbolId> FunctionSymbol(BoundFunctionId id) const;
 
-  [[nodiscard]] static UnaryOperation ToUnaryOperation(BoundUnaryOperation operation);
-
-  [[nodiscard]] static BinaryOperation ToBinaryOperation(BoundBinaryOperation operation);
-
-  [[nodiscard]] std::expected<bool, PlanLoweringErrorCode> HasEffectiveOuterOnOrigin(
-      BoundExpressionId id) const;
-
-  [[nodiscard]] std::expected<BoundTruthHint, PlanLoweringErrorCode> NativeTruthHint(
-      BoundExpressionId id) const;
-
-  [[nodiscard]] std::expected<bool, PlanLoweringErrorCode> IsConstantNotJoin(
-      BoundExpressionId id) const;
-
-  [[nodiscard]] LoweringResult<void> NativeOriginFailure(PlanLoweringErrorCode code);
-
-  [[nodiscard]] std::expected<std::optional<BoundExpressionId>, PlanLoweringErrorCode>
-  SimplifiedLogicalOperand(const BoundBinaryExpression& binary) const;
-
-  [[nodiscard]] bool ExpressionHasSubqueryFlag(BoundExpressionId id) const;
-
-  [[nodiscard]] std::optional<BoundExpressionId> NumericLiteralOperand(BoundExpressionId id) const;
-
-  [[nodiscard]] const BoundTableSource* FindSource(BoundSourceId source) const noexcept;
-
-  [[nodiscard]] bool SourceCanBeNullExtended(BoundSourceId source) const noexcept;
-
-  [[nodiscard]] bool ExpressionMayBeNull(BoundExpressionId id) const noexcept;
-
-  [[nodiscard]] LoweringResult<void> EmitRegisterBranch(RegisterId value, Label target,
-                                                        ConditionalBranch branch,
-                                                        bool jump_on_null);
-
   [[nodiscard]] LoweringResult<void> EmitConditionalBranch(BoundExpressionId id, Label target,
                                                            ConditionalBranch branch,
                                                            bool jump_on_null);
-
-  [[nodiscard]] LoweringResult<void> FinishTruthTest(RegisterId operand,
-                                                     const BoundTruthTestExpression& truth_test,
-                                                     RegisterId destination);
-
-  [[nodiscard]] LoweringResult<void> RejectConditionalValue();
-
-  [[nodiscard]] static LoweringResult<void> PropagateEmissionFailure(
-      lowering_internal::LoweringFailure error) noexcept;
-
-  [[nodiscard]] LoweringResult<void> FinishConditionalArm(Label end, Label next);
-
-  [[nodiscard]] LoweringResult<void> FinishConditionalNull(RegisterId destination, Label end);
 
   [[nodiscard]] std::optional<RegisterId> RetainedAggregateRegister(
       const BoundSourceLeafIdentity& identity) const noexcept;
@@ -1179,12 +518,6 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   [[nodiscard]] LoweringResult<void> EmitCursorFieldValue(CursorId cursor, CursorFieldId field,
                                                           RegisterId destination,
                                                           bool real_affinity = false);
-
-  struct DirectColumnSource {
-    CursorId cursor;
-    CursorFieldId field;
-    bool real_affinity;
-  };
 
   [[nodiscard]] LoweringResult<std::optional<DirectColumnSource>> FindDirectColumnSource(
       const BoundColumnExpression& column);
@@ -1205,258 +538,10 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   [[nodiscard]] LoweringResult<void> EmitAggregateResult(const BoundAggregateCallExpression& call,
                                                          RegisterId destination);
 
-  [[nodiscard]] LoweringResult<void> EmitLogicalCoercion(RegisterId input, RegisterId destination);
-
-  [[nodiscard]] LoweringResult<void> EmitBinaryResult(BinaryOperation operation,
-                                                      const std::array<RegisterId, 2>& operands,
-                                                      RegisterId destination);
-
-  [[nodiscard]] LoweringResult<void> EmitComparisonResult(
-      const BoundComparisonExpression& comparison, const std::array<RegisterId, 2>& operands,
-      RegisterId destination);
-
-  using ExpressionEmitter = LoweringResult<void> (PlanLowerer::*)(BoundExpressionId, RegisterId);
-
-  enum class EmissionPhase : std::uint8_t {
-    Enter,
-    ReachedOnceValue,
-    UnaryOperand,
-    GeneralUnaryOperand,
-    CastOperand,
-    AffinityOperand,
-    RaiseMessage,
-    BetweenOperand,
-    BetweenLow,
-    BetweenHigh,
-    CaseBase,
-    CaseWhen,
-    CaseThen,
-    CaseElse,
-    BinaryLeft,
-    BinaryRight,
-    LogicalCoercion,
-    QueryLogicalFirst,
-    QueryLogicalSecond,
-    ScalarArgument,
-    CoalesceArgument,
-    ConditionalTest,
-    ConditionalValue,
-    ConditionalDefault,
-    BranchValue,
-    BranchSecond,
-    BranchComplete,
-    BranchOpposite,
-    BranchBindLocal,
-    ComparisonLeft,
-    ComparisonRight,
-    TruthOperand,
-    BranchComparisonFirst,
-    BranchComparisonSecond,
-    MembershipBuildValue,
-    MembershipOperand,
-    MembershipLinearValue,
-    MembershipValueResult,
-    MembershipBranchResult,
-  };
-
-  struct MembershipTargets {
-    Label matched;
-    Label missing;
-    Label unknown;
-  };
-
-  enum class ValueDestination : std::uint8_t {
-    Fixed,
-    Preferred,
-  };
-
-  struct EmissionRequest {
-    BoundExpressionId expression{0};
-    RegisterId output{0};
-    ValueDestination destination = ValueDestination::Fixed;
-    ConstantFactoring factoring = ConstantFactoring::Enabled;
-    std::optional<Label> target{};
-    ConditionalBranch branch = ConditionalBranch::False;
-    bool jump_on_null = false;
-    std::optional<MembershipTargets> membership{};
-  };
-
-  struct EmissionFrame {
-    EmissionRequest request;
-    EmissionPhase phase = EmissionPhase::Enter;
-    std::size_t next_argument = 0;
-    RegisterId first_argument{0};
-    SymbolId function{0};
-    SymbolId collation{0};
-    BoundExpressionId other{0};
-    std::optional<Label> end{};
-    std::optional<Label> next{};
-    std::optional<Label> skipped{};
-    std::optional<Label> local{};
-    bool first_null_edge = false;
-    bool right_first = false;
-    bool close_membership_relation = false;
-    RegisterId value_register{0};
-    RegisterId null_register{0};
-    std::optional<RelationId> relation{};
-    ConstantId one{0};
-    ConstantId zero{0};
-    ConstantId null{0};
-  };
-
-  struct EmissionComplete {
-    std::optional<RegisterId> value{};
-  };
-
-  using EmissionStep = std::variant<EmissionComplete, EmissionRequest>;
-
-  using EmissionStepResult = LoweringResult<EmissionStep>;
-
-  [[nodiscard]] static EmissionStepResult CompleteEmission(
-      LoweringResult<void> emitted = {}, std::optional<RegisterId> value = std::nullopt);
-
-  [[nodiscard]] static EmissionStepResult CompleteValueEmission(RegisterId output,
-                                                                LoweringResult<void> emitted = {});
-
-  [[nodiscard]] EmissionStepResult DescendValue(
-      BoundExpressionId id, RegisterId output,
-      ValueDestination destination = ValueDestination::Fixed,
-      std::optional<ConstantFactoring> factoring = std::nullopt);
-
-  [[nodiscard]] EmissionStepResult DescendPreferred(BoundExpressionId id);
-
-  [[nodiscard]] EmissionStepResult DescendBranch(BoundExpressionId id, Label target,
-                                                 ConditionalBranch branch, bool jump_on_null);
-
-  [[nodiscard]] EmissionStepResult DescendMembership(BoundExpressionId id, Label matched,
-                                                     Label missing, Label unknown);
-
-  [[nodiscard]] LoweringResult<void> EmitExpressionLoop(BoundExpressionId id,
-                                                        RegisterId destination);
-
-  [[nodiscard]] LoweringResult<void> EmitOperationLoop(EmissionRequest request);
-
-  [[nodiscard]] LoweringResult<OnceExpressionSite> AllocateReachedOnceSite(
-      BoundExpressionId expression);
-
-  [[nodiscard]] EmissionStepResult BeginReachedOnceEmission(EmissionFrame& frame);
-
-  [[nodiscard]] LoweringResult<void> EmitNegativeNumericLiteral(const EmissionRequest& request,
-                                                                BoundExpressionId operand);
-
-  [[nodiscard]] EmissionStepResult BeginValueEmission(EmissionFrame& frame);
-
-  [[nodiscard]] EmissionStepResult BeginScalarEmission(EmissionFrame& frame,
-                                                       const BoundScalarCallExpression& call);
-
-  [[nodiscard]] EmissionStepResult NextScalarArgument(EmissionFrame& frame,
-                                                      const BoundScalarCallExpression& call);
-
-  [[nodiscard]] EmissionStepResult NextCaseEmission(EmissionFrame& frame,
-                                                    const BoundCaseExpression& case_expr);
-
-  [[nodiscard]] EmissionStepResult NextConditionalEmission(
-      EmissionFrame& frame, const BoundConditionalExpression& conditional);
-
-  [[nodiscard]] EmissionStepResult BeginBranchEmission(EmissionFrame& frame);
-
-  [[nodiscard]] EmissionStepResult BeginMembershipEmission(EmissionFrame& frame);
-
-  [[nodiscard]] EmissionStepResult NextMembershipBuild(EmissionFrame& frame,
-                                                       const BoundInExpression& membership);
-
-  [[nodiscard]] EmissionStepResult NextLinearMembership(EmissionFrame& frame,
-                                                        const BoundInExpression& membership);
-
-  [[nodiscard]] EmissionStepResult EmitLeafBranch(EmissionFrame& frame, ExpressionEmitter emitter);
-
-  [[nodiscard]] EmissionStepResult BeginComparisonBranchEmission(
-      EmissionFrame& frame, const BoundComparisonExpression& comparison);
-
-  [[nodiscard]] EmissionStepResult ResumeEmission(EmissionFrame& frame,
-                                                  std::optional<RegisterId> child_value);
-
-  [[nodiscard]] EmissionStepResult FinishMembershipValue(EmissionFrame& frame);
-
-  [[nodiscard]] EmissionStepResult FinishQueryLogicalEmission(EmissionFrame& frame,
-                                                              RegisterId second);
-
   [[nodiscard]] LoweringResult<void> EmitExpression(BoundExpressionId id,
                                                     RegisterId destination) override;
 
   [[nodiscard]] LoweringResult<RegisterId> EmitExpressionAtHome(BoundExpressionId id);
-
-  [[nodiscard]] ExpressionEmitter SelectExpressionEmitter(BoundExpressionId id) const;
-
-  [[nodiscard]] LoweringResult<void> EmitInvalidExpression(BoundExpressionId, RegisterId);
-
-  [[nodiscard]] LoweringResult<void> EmitUnsupportedExpression(BoundExpressionId, RegisterId);
-
-  [[nodiscard]] LoweringResult<void> EmitRepresentativeExpression(BoundExpressionId id,
-                                                                  RegisterId destination);
-
-  [[nodiscard]] LoweringResult<void> EmitCoveringIndexExpression(BoundExpressionId id,
-                                                                 RegisterId destination);
-
-  template <typename Payload>
-  [[nodiscard]] LoweringResult<void> EmitExpressionPayload(BoundExpressionId id,
-                                                           RegisterId destination) {
-    const auto& payload = std::get<Payload>(Expression(id).payload);
-    if constexpr (std::is_same_v<Payload, BoundLiteralExpression> ||
-                  std::is_same_v<Payload, BoundLiteralTokenExpression>) {
-      if constexpr (std::is_same_v<Payload, BoundLiteralTokenExpression>) {
-        if (!literal_constants_[id.value()].has_value()) {
-          auto constant = MaterializeLiteralConstant(payload, Expression(id).span);
-          if (!constant.has_value()) {
-            return std::unexpected(std::move(constant.error()));
-          }
-          literal_constants_[id.value()] = *constant;
-        }
-      }
-      const std::optional<ConstantId>& constant = literal_constants_[id.value()];
-      if (!constant.has_value()) {
-        return std::unexpected(InternalFailure("bound literal has no bytecode constant"));
-      }
-      return Append(LoadConstantInstruction{
-          .constant = AssumeValue(constant),
-          .output = destination,
-      });
-    } else if constexpr (std::is_same_v<Payload, BoundParameterExpression>) {
-      return Append(LoadParameterInstruction{
-          .parameter = ParameterId{payload.parameter.value()},
-          .output = destination,
-      });
-    } else if constexpr (std::is_same_v<Payload, BoundCurrentTimeExpression>) {
-      const CurrentTimeKind kind =
-          payload.kind == LiteralKind::CurrentDate
-              ? CurrentTimeKind::Date
-              : (payload.kind == LiteralKind::CurrentTime ? CurrentTimeKind::Time
-                                                          : CurrentTimeKind::Timestamp);
-      return Append(CurrentTimeInstruction{.kind = kind, .output = destination});
-    } else if constexpr (std::is_same_v<Payload, BoundColumnExpression>) {
-      return EmitColumnValue(payload, destination);
-    } else if constexpr (std::is_same_v<Payload, BoundRowIdExpression>) {
-      return EmitRowIdValue(payload, destination);
-    } else if constexpr (std::is_same_v<Payload, BoundAggregateCallExpression>) {
-      return EmitAggregateResult(payload, destination);
-    } else if constexpr (std::is_same_v<Payload, BoundSubqueryExpression>) {
-      return EmitSubqueryValue(payload.query, destination);
-    } else {
-      return EmitUnsupportedExpression(id, destination);
-    }
-  }
-
-  struct RestoreAggregateContext {
-    PlanLowerer& lowerer;
-    lowering_internal::AggregateExpressionSource previous_source;
-    std::optional<bool> previous_output_phase{};
-    ~RestoreAggregateContext() {
-      lowerer.read_registers_->aggregate_expression_source = previous_source;
-      if (previous_output_phase.has_value()) {
-        lowerer.read_registers_->grouped_output_phase = *previous_output_phase;
-      }
-    }
-  };
 
   [[nodiscard]] LoweringResult<void> EmitAggregateExpression(
       BoundExpressionId id, RegisterId destination,
@@ -1536,11 +621,6 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
 
   [[nodiscard]] LoweringResult<void> EmitOffset(Label skipped, bool ordered_drain = false);
 
-  struct LimitCountdownTargets {
-    Label continue_target;
-    Label exhausted_target;
-  };
-
   [[nodiscard]] LoweringResult<void> EmitLimitCountdown(LimitCountdownTargets targets);
 
   [[nodiscard]] LoweringResult<void> InitializeOrderBlock();
@@ -1567,14 +647,6 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
 
   [[nodiscard]] LoweringResult<void> EmitCloseReadCursors(std::optional<CursorId> cursor,
                                                           std::optional<CursorId> index_cursor);
-
-  struct ReadExitSite {
-    std::optional<Label> label{};
-    std::optional<CursorId> cursor{};
-    std::optional<CursorId> index_cursor{};
-    std::optional<RelationId> close_relation{};
-    bool is_prelimit_closed = false;
-  };
 
   [[nodiscard]] LoweringResult<void> EmitReadExitSites(std::span<const ReadExitSite> sites,
                                                        bool limit_already_initialized);
@@ -1679,11 +751,6 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
 
   [[nodiscard]] LoweringResult<void> EmitUpdatePoint(Label skip_row);
 
-  enum class PointMutationKind : std::uint8_t {
-    Delete,
-    Update,
-  };
-
   [[nodiscard]] LoweringResult<void> EmitPointMutation(PointMutationKind kind, Label skip_row);
 
   [[nodiscard]] static ConflictAction EffectiveConflictAction(
@@ -1758,12 +825,6 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
       RegisterId new_rowid_register, std::optional<RegisterId> ignored_rowid_register,
       bool is_update, std::optional<Label>& skip_row);
 
-  struct UpsertHandlerLabels {
-    Label entry;
-    Label skip_row;
-    bool insert_preapply_affinity = false;
-  };
-
   [[nodiscard]] LoweringResult<void> EmitUpsertDoUpdateHandler(const BoundMutationTarget& target,
                                                                const BoundUpsertClause& clause,
                                                                UpsertHandlerLabels labels);
@@ -1804,14 +865,6 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
                                                      std::optional<std::string_view> index_name);
 
   [[nodiscard]] LoweringResult<void> EmitAnalyze(const PhysicalAnalyzeMutation& analyze);
-
-  struct MutationIndexValueRegisters {
-    std::optional<RegisterId> first_values{};
-    RegisterId rowid;
-  };
-
-  using MutationIndexCursor = lowering_detail::MutationIndexCursor;
-  using CheckRegisterBinding = lowering_detail::CheckRegisterBinding;
 
   [[nodiscard]] AggregateLoweringState& EnsureAgg() noexcept {
     if (!agg_state_.has_value()) {
@@ -1876,15 +929,6 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
 
   [[nodiscard]] LoweringResult<void> EmitAutomaticIndexBuild(
       const JoinedSourcePlan& source, const PhysicalAutomaticIndexNode& automatic);
-
-  template <typename Arg>
-  struct ConsumerRef {
-    void* context = nullptr;
-    LoweringResult<void> (*invoke)(void*, Arg) = nullptr;
-    [[nodiscard]] LoweringResult<void> operator()(Arg arg) const { return invoke(context, arg); }
-  };
-  using JoinedRowConsumer = ConsumerRef<const JoinedRowTargets&>;
-  using StreamingCursorConsumer = ConsumerRef<Label>;
 
   [[nodiscard]] LoweringResult<void> EmitJoinedLoopImpl(
       const StreamingCorePlan& core, std::size_t depth, JoinedRowConsumer consume,
@@ -2021,11 +1065,6 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   [[nodiscard]] LoweringResult<void> EmitDistinctMembership(Label duplicate);
 
   [[nodiscard]] LoweringResult<void> EmitDistinctOrderedCandidate();
-
-  struct DistinctLimitTargets {
-    Label advance;
-    Label completion;
-  };
 
   [[nodiscard]] LoweringResult<void> EmitDistinctLimitAfterRow(DistinctLimitTargets targets);
 

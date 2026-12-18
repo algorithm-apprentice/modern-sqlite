@@ -359,16 +359,34 @@ LoweringResult<void> PlanLowerer::AddGroupedAggregateDescriptors() {
   return {};
 }
 
-void PlanLowerer::AppendOrderingColumn(std::vector<OrderingColumnMetadata>& columns,
-                                       OrderingColumnMetadata column) {
+namespace {
+
+void AppendOrderingColumn(std::vector<OrderingColumnMetadata>& columns,
+                          OrderingColumnMetadata column) {
   columns.push_back(column);
 }
 
-void PlanLowerer::AppendOrderingColumn(std::vector<RecordComparisonColumnMetadata>& columns,
-                                       OrderingColumnMetadata column) {
+void AppendOrderingColumn(std::vector<RecordComparisonColumnMetadata>& columns,
+                          OrderingColumnMetadata column) {
   columns.push_back(RecordComparisonColumnMetadata{
       .field_index = static_cast<std::uint32_t>(columns.size()), .ordering = column});
 }
+
+template <typename Column, typename Resolver>
+[[nodiscard]] LoweringResult<void> AppendOrderKeyColumns(std::span<const BoundOrderingTerm> terms,
+                                                         std::vector<Column>& columns,
+                                                         const Resolver& resolve_column) {
+  for (const BoundOrderingTerm& term : terms) {
+    auto column = resolve_column(term);
+    if (!column.has_value()) {
+      return std::unexpected(column.error());
+    }
+    AppendOrderingColumn(columns, *column);
+  }
+  return {};
+}
+
+}  // namespace
 
 LoweringResult<OrderingColumnMetadata> PlanLowerer::OrderingColumnFor(
     BoundCollationId collation, SortOrder order, BoundNullPlacement nulls) const {
@@ -398,7 +416,12 @@ LoweringResult<OrderingRecordDescriptor> PlanLowerer::BuildOrderKeyDescriptor(
       .key_columns = {},
   };
   descriptor.key_columns.reserve(terms.size());
-  if (auto appended = AppendOrderKeyColumns(terms, descriptor.key_columns); !appended.has_value()) {
+  if (auto appended = AppendOrderKeyColumns(terms, descriptor.key_columns,
+                                            [this](const BoundOrderingTerm& term) {
+                                              return OrderingColumnFor(term.collation, term.order,
+                                                                       term.null_placement);
+                                            });
+      !appended.has_value()) {
     return std::unexpected(appended.error());
   }
   return descriptor;
@@ -438,7 +461,12 @@ LoweringResult<void> PlanLowerer::AddOrderBlockComparison() {
       .key_columns = {},
   };
   descriptor.key_columns.reserve(terms.size());
-  if (auto appended = AppendOrderKeyColumns(terms, descriptor.key_columns); !appended.has_value()) {
+  if (auto appended = AppendOrderKeyColumns(terms, descriptor.key_columns,
+                                            [this](const BoundOrderingTerm& term) {
+                                              return OrderingColumnFor(term.collation, term.order,
+                                                                       term.null_placement);
+                                            });
+      !appended.has_value()) {
     return appended;
   }
   auto added =
@@ -1788,8 +1816,7 @@ LoweringResult<void> PlanLowerer::PublishSourceHashJoin(BoundSourceId source, Ha
   return {};
 }
 
-LoweringResult<PlanLowerer::SourceCursorBinding> PlanLowerer::SourceCursor(
-    BoundSourceId source) const {
+LoweringResult<SourceCursorBinding> PlanLowerer::SourceCursor(BoundSourceId source) const {
   if (source.value() >= source_cursor_bindings_.size()) {
     return std::unexpected(InternalFailure("source expression has invalid ownership"));
   }

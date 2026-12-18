@@ -1463,7 +1463,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingLimitRegisters(bool offset) {
   return {};
 }
 
-PlanLowerer::ReadRegisterLayout& PlanLowerer::NativeRegisters(std::size_t producer) noexcept {
+ReadRegisterLayout& PlanLowerer::NativeRegisters(std::size_t producer) noexcept {
   auto& registers = native_producers_[producer].registers;
   return registers != nullptr ? *registers : pooled_read_registers_;
 }
