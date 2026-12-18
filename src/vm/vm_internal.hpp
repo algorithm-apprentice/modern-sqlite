@@ -1900,6 +1900,7 @@ struct Vm::Impl {
   bool rowid_list_positioned_ = false;
   bool execution_dirty_ = false;
   bool has_any_aux_capabilities_ = false;
+  bool has_cold_rebind_state_ = false;
   PageNumber last_table_root_{};
   PageNumber last_table_leaf_{};
   std::size_t last_table_cell_index_ = 0;

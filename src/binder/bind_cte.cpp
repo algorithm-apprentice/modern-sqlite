@@ -87,38 +87,52 @@ BindExpected<std::size_t> StatementBinder::PushCteScope(const WithClause& with) 
   ActiveCteScope scope{.parent = active_cte_scope_};
   scope.entries.reserve(with.expressions.size());
   for (const CommonTableExpression& cte : with.expressions) {
-    auto name = Dequote(cte.name);
-    if (!name.has_value()) {
-      return std::unexpected(name.error());
+    std::string cte_name;
+    const std::string_view raw_cte_name = SpanText(cte.name);
+    if (!IsQuotedToken(raw_cte_name)) [[likely]] {
+      cte_name.assign(raw_cte_name);
+    } else {
+      auto name = Dequote(cte.name);
+      if (!name.has_value()) {
+        return std::unexpected(name.error());
+      }
+      cte_name = std::move(*name);
     }
     for (const ActiveCteEntry& existing : scope.entries) {
-      if (NamesEqual(existing.name, *name)) {
+      if (NamesEqual(existing.name, cte_name)) {
         return std::unexpected(BinderError(BindErrorCode::TableAlreadyExists, cte.name,
-                                           "duplicate WITH table name: " + *name));
+                                           "duplicate WITH table name: " + cte_name));
       }
     }
     std::vector<std::string> explicit_columns;
-    explicit_columns.reserve(cte.columns.size());
-    for (const SourceSpan column : cte.columns) {
-      auto decoded = Dequote(column);
-      if (!decoded.has_value()) {
-        return std::unexpected(decoded.error());
+    if (!cte.columns.empty()) {
+      explicit_columns.reserve(cte.columns.size());
+      for (const SourceSpan column : cte.columns) {
+        auto decoded = Dequote(column);
+        if (!decoded.has_value()) {
+          return std::unexpected(decoded.error());
+        }
+        explicit_columns.push_back(std::move(*decoded));
       }
-      explicit_columns.push_back(std::move(*decoded));
+      DeduplicateDerivedColumnNames(explicit_columns);
     }
-    DeduplicateDerivedColumnNames(explicit_columns);
-    auto recursive_analysis = AnalyzeRecursiveCteArms(tree_.select_query(cte.query), *name);
-    if (!recursive_analysis.has_value()) {
-      return std::unexpected(recursive_analysis.error());
+    RecursiveCteAnalysis recursive_analysis_val{};
+    const SelectStatement& cte_stmt = tree_.select_query(cte.query);
+    if (!cte_stmt.compounds.empty()) {
+      auto recursive_analysis = AnalyzeRecursiveCteArms(cte_stmt, cte_name);
+      if (!recursive_analysis.has_value()) {
+        return std::unexpected(recursive_analysis.error());
+      }
+      recursive_analysis_val = *recursive_analysis;
     }
     scope.entries.push_back(ActiveCteEntry{
-        .name = std::move(*name),
+        .name = std::move(cte_name),
         .explicit_columns = std::move(explicit_columns),
         .query = cte.query,
         .span = cte.span,
         .scope_id = scope_id,
-        .recursive_arm_count = recursive_analysis->recursive_arm_count,
-        .has_multi_recursive_ref_arm = recursive_analysis->has_multi_ref_arm,
+        .recursive_arm_count = recursive_analysis_val.recursive_arm_count,
+        .has_multi_recursive_ref_arm = recursive_analysis_val.has_multi_ref_arm,
         .materialization = cte.materialization,
         .cte_group_id = next_cte_group_id_++,
     });
@@ -431,6 +445,7 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
     SourceCorePreparation& frame, std::optional<BindError>& pending_error) {
   if (const auto* select = std::get_if<SelectCore>(frame.syntax); select != nullptr) {
     if (!frame.entered) {
+      const bool check_cte = active_cte_scope_.has_value() || active_recursive_table_.has_value();
       while (frame.next_from_subquery < select->from.size()) {
         const TableSource& source = select->from[frame.next_from_subquery++];
         if (source.subquery.has_value()) {
@@ -443,38 +458,50 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
               .prepared = &child_prepared,
           }};
         }
-        auto parts = NameParts(source.name);
-        if (!parts.has_value()) {
-          return std::unexpected(parts.error());
+        if (!check_cte || source.name.parts.size() != 1U) {
+          continue;
         }
-        if (parts->size() == 1U) {
-          const RecursiveWorkingTableState* active_rec = ActiveRecursiveTable();
-          if (frame.allow_recursive_from && active_rec != nullptr &&
-              NamesEqual(parts->front(), CteEntry(active_rec->cte).name)) {
+        std::optional<DecodedNameParts> decoded_parts;
+        std::string_view single_name;
+        const std::string_view raw_part = SpanText(source.name.parts.front());
+        if (!IsQuotedToken(raw_part)) [[likely]] {
+          single_name = raw_part;
+        } else {
+          auto parts = NameParts(source.name);
+          if (!parts.has_value()) {
+            return std::unexpected(parts.error());
+          }
+          if (parts->size() != 1U) {
             continue;
           }
-          if (const auto cte_ref = LookupCte(parts->front()); cte_ref.has_value()) {
-            const ActiveCteEntry& entry = CteEntry(*cte_ref);
-            if (IsExpandingCte(entry.query)) {
-              const bool multiple_recursive = active_rec != nullptr && active_rec->cte == *cte_ref;
-              return std::unexpected(
-                  BinderError(BindErrorCode::UnsupportedFeature, source.name.span,
-                              (multiple_recursive ? "multiple recursive references: "
-                                                  : "circular reference: ") +
-                                  entry.name));
-            }
-            if (entry.has_multi_recursive_ref_arm) {
-              return std::unexpected(
-                  BinderError(BindErrorCode::UnsupportedFeature, source.name.span,
-                              "multiple references to recursive table: " + entry.name));
-            }
-            if (!query_source_preparations_[entry.query.value].expanded) {
-              return std::optional<SourcePreparationFrame>{SourceQueryPreparation{
-                  .syntax = &tree_.select_query(entry.query),
-                  .prepared = &query_source_preparations_[entry.query.value],
-                  .cte = cte_ref,
-              }};
-            }
+          decoded_parts.emplace(std::move(*parts));
+          single_name = decoded_parts->front();
+        }
+        const RecursiveWorkingTableState* active_rec = ActiveRecursiveTable();
+        if (frame.allow_recursive_from && active_rec != nullptr &&
+            NamesEqual(single_name, CteEntry(active_rec->cte).name)) {
+          continue;
+        }
+        if (const auto cte_ref = LookupCte(single_name); cte_ref.has_value()) {
+          const ActiveCteEntry& entry = CteEntry(*cte_ref);
+          if (IsExpandingCte(entry.query)) {
+            const bool multiple_recursive = active_rec != nullptr && active_rec->cte == *cte_ref;
+            return std::unexpected(BinderError(
+                BindErrorCode::UnsupportedFeature, source.name.span,
+                (multiple_recursive ? "multiple recursive references: " : "circular reference: ") +
+                    entry.name));
+          }
+          if (entry.has_multi_recursive_ref_arm) {
+            return std::unexpected(
+                BinderError(BindErrorCode::UnsupportedFeature, source.name.span,
+                            "multiple references to recursive table: " + entry.name));
+          }
+          if (!query_source_preparations_[entry.query.value].expanded) {
+            return std::optional<SourcePreparationFrame>{SourceQueryPreparation{
+                .syntax = &tree_.select_query(entry.query),
+                .prepared = &query_source_preparations_[entry.query.value],
+                .cte = cte_ref,
+            }};
           }
         }
       }
@@ -658,6 +685,9 @@ BindExpected<void> StatementBinder::PrepareSources(SourcePreparationFrame curren
 }
 
 BindExpected<void> StatementBinder::PropagateChildCaptures(BoundQueryId child_id, SourceSpan span) {
+  if (Query(child_id).captures.empty()) [[likely]] {
+    return {};
+  }
   const std::vector<BoundQueryCapture> child_captures = Query(child_id).captures;
   auto& captures = ActiveQuery().captures;
   for (const BoundQueryCapture& dependency : child_captures) {
@@ -751,8 +781,11 @@ BindExpected<BoundQueryId> StatementBinder::BindDerivedTableQuery(SelectQueryId 
 
 BindExpected<BoundQueryId> StatementBinder::BindNonRecursiveCteQuery(CteRef cte_ref,
                                                                      SourceSpan span) {
-  const ActiveCteEntry cte = CteEntry(cte_ref);
-  if (cte.query.value >= tree_.select_queries().size()) {
+  const SelectQueryId cte_query = CteEntry(cte_ref).query;
+  const std::size_t cte_scope_id = CteEntry(cte_ref).scope_id;
+  const std::size_t cte_explicit_cols = CteEntry(cte_ref).explicit_columns.size();
+  const SourceSpan cte_span = CteEntry(cte_ref).span;
+  if (cte_query.value >= tree_.select_queries().size()) {
     return std::unexpected(
         BinderError(BindErrorCode::InternalInvariant, span, "CTE syntax query index is invalid"));
   }
@@ -800,12 +833,12 @@ BindExpected<BoundQueryId> StatementBinder::BindNonRecursiveCteQuery(CteRef cte_
         binder.RestoreQueryScope(std::move(saved));
       }
     };
-    EnsureCte().expanding.push_back(cte.query);
+    EnsureCte().expanding.push_back(cte_query);
     const RestoreCteBindingScope restore{
         .binder = *this,
         .saved = saved,
         .definition_scope = std::exchange(definition_name_scope_, nullptr),
-        .cte_scope = std::exchange(active_cte_scope_, cte.scope_id),
+        .cte_scope = std::exchange(active_cte_scope_, cte_scope_id),
         .recursive_table = std::exchange(active_recursive_table_, std::nullopt),
         .binding_base = saved_binding_base,
         .binding_size = new_binding_base,
@@ -815,17 +848,17 @@ BindExpected<BoundQueryId> StatementBinder::BindNonRecursiveCteQuery(CteRef cte_
     active_syntax_query_flag_ = false;
     active_syntax_function_flag_ = false;
     active_on_origin_.reset();
-    bound = BindQueryWithSourceTypeInfo(tree_.select_query(cte.query), false, cte.query);
+    bound = BindQueryWithSourceTypeInfo(tree_.select_query(cte_query), false, cte_query);
   }
   if (!bound.has_value()) {
     return std::unexpected(bound.error());
   }
-  if (!cte.explicit_columns.empty() &&
-      Query(id).output_columns.size() != cte.explicit_columns.size()) {
-    return std::unexpected(BinderError(
-        BindErrorCode::ColumnCountMismatch, cte.span,
-        "table " + cte.name + " has " + std::to_string(Query(id).output_columns.size()) +
-            " values for " + std::to_string(cte.explicit_columns.size()) + " columns"));
+  if (cte_explicit_cols != 0U && Query(id).output_columns.size() != cte_explicit_cols) {
+    return std::unexpected(BinderError(BindErrorCode::ColumnCountMismatch, cte_span,
+                                       "table " + CteEntry(cte_ref).name + " has " +
+                                           std::to_string(Query(id).output_columns.size()) +
+                                           " values for " + std::to_string(cte_explicit_cols) +
+                                           " columns"));
   }
   if (auto propagated = PropagateChildCaptures(id, span); !propagated.has_value()) {
     return std::unexpected(propagated.error());

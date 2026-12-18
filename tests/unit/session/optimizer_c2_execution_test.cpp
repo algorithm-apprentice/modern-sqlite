@@ -2870,5 +2870,184 @@ TEST(OptimizerC2ExecutionTest, WideTableSmallBitsetAndInlineStringArenaOverflowC
       (std::vector<std::int64_t>{35}));
 }
 
+TEST(OptimizerC2ExecutionTest, Phase29CompilePipelineAndVmAggregateFastPaths) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  ExecSql(db,
+          "CREATE TABLE p29_t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c TEXT, flag INTEGER);"
+          "CREATE INDEX idx_p29_a_b ON p29_t(a, b);"
+          "CREATE INDEX idx_p29_c ON p29_t(c);"
+          "CREATE INDEX idx_p29_pk_sec ON p29_t(id, a);"
+          "CREATE INDEX idx_p29_expr ON p29_t(a + b);"
+          "CREATE INDEX idx_p29_part ON p29_t(b) WHERE flag = 1;"
+          "INSERT INTO p29_t VALUES"
+          "  (1, 10, 5, 'alpha', 1),"
+          "  (2, 10, 8, 'Beta',  1),"
+          "  (3, 20, 3, 'gamma', 0),"
+          "  (4, 20, 9, 'delta', 1);");
+
+  const auto explain_contains = [&](std::string_view sql, std::string_view needle) -> bool {
+    auto eqp = db.Prepare(Utf8View{std::string{"EXPLAIN QUERY PLAN "} + std::string{sql}});
+    EXPECT_TRUE(eqp.has_value() && eqp->statement.has_value()) << sql;
+    if (!eqp.has_value() || !eqp->statement.has_value()) {
+      return false;
+    }
+    bool found = false;
+    while (true) {
+      auto st = eqp->statement->Step();
+      EXPECT_TRUE(st.has_value()) << sql;
+      if (!st.has_value() || *st != WriteStep::Row) {
+        break;
+      }
+      if (const auto txt = eqp->statement->row()[3].text_value();
+          txt.has_value() && txt->bytes().find(needle) != std::string_view::npos) {
+        found = true;
+      }
+    }
+    EXPECT_TRUE(eqp->statement->Finalize().has_value());
+    return found;
+  };
+
+  // 1. Optimizer bitmask pruning preserves covering scans, rowid_alias secondary indexes,
+  //    expression indexes, partial indexes, ORDER BY, GROUP BY, and MIN/MAX.
+  EXPECT_TRUE(explain_contains("SELECT c FROM p29_t;", "COVERING INDEX idx_p29_c"));
+  EXPECT_TRUE(explain_contains("SELECT id FROM p29_t WHERE a + b = 15;", "idx_p29_expr"));
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM p29_t WHERE a + b = 15;"),
+            (std::vector<std::int64_t>{1}));
+  EXPECT_TRUE(explain_contains("SELECT id FROM p29_t WHERE flag = 1 AND b = 9;", "idx_p29_part"));
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM p29_t WHERE flag = 1 AND b = 9;"),
+            (std::vector<std::int64_t>{4}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM p29_t INDEXED BY idx_p29_pk_sec WHERE id = 2;"),
+            (std::vector<std::int64_t>{2}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT MIN(b) FROM p29_t WHERE a = 10;"),
+            (std::vector<std::int64_t>{5}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT MAX(b) FROM p29_t WHERE a = 20;"),
+            (std::vector<std::int64_t>{9}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT a FROM p29_t GROUP BY a ORDER BY a DESC;"),
+            (std::vector<std::int64_t>{20, 10}));
+
+  // 2. Wide 5-table join (exercises width > 6 solver tier) + JOIN USING + outer ON scope checks.
+  ExecSql(db,
+          "CREATE TABLE j1(k INTEGER PRIMARY KEY, v1 INTEGER);"
+          "CREATE TABLE j2(k INTEGER PRIMARY KEY, v2 INTEGER);"
+          "CREATE TABLE j3(k INTEGER PRIMARY KEY, v3 INTEGER);"
+          "CREATE TABLE j4(k INTEGER PRIMARY KEY, v4 INTEGER);"
+          "CREATE TABLE j5(k INTEGER PRIMARY KEY, v5 INTEGER);"
+          "INSERT INTO j1 VALUES(1,10); INSERT INTO j2 VALUES(1,20); INSERT INTO j3 VALUES(1,30);"
+          "INSERT INTO j4 VALUES(1,40); INSERT INTO j5 VALUES(1,50);");
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT j1.v1 + j2.v2 + j3.v3 + j4.v4 + j5.v5 "
+                        "FROM j1 JOIN j2 ON j2.k = j1.k JOIN j3 ON j3.k = j2.k "
+                        "JOIN j4 ON j4.k = j3.k JOIN j5 ON j5.k = j4.k;"),
+            (std::vector<std::int64_t>{150}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT v1 + v2 FROM j1 JOIN j2 USING(k);"),
+            (std::vector<std::int64_t>{30}));
+  // Forward reference in LEFT JOIN ON must still be rejected by CheckNativeOnScope.
+  {
+    auto bad_on = db.Prepare(
+        Utf8View{"SELECT j1.k FROM j1 LEFT JOIN j2 ON j2.k = j3.k JOIN j3 ON j3.k = j1.k;"});
+    EXPECT_FALSE(bad_on.has_value());
+  }
+
+  // 3. Binder narrowed NeedsConstructionNormalization, LIKELY/COLLATE, EXISTS, & CTE rewrite.
+  EXPECT_EQ(QueryIntCol(db, "SELECT COALESCE(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,77);"),
+            (std::vector<std::int64_t>{77}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM p29_t WHERE UNLIKELY(c COLLATE NOCASE = 'beta');"),
+            (std::vector<std::int64_t>{2}));
+  {
+    auto bad_exists = db.Prepare(Utf8View{"SELECT EXISTS(SELECT no_such_col FROM p29_t);"});
+    EXPECT_FALSE(bad_exists.has_value());
+  }
+  // CTE flattening substituting UPPER()/COLLATE into comparison & HAVING COUNT(*) > 0.
+  EXPECT_EQ(QueryIntCol(db,
+                        "WITH sub AS (SELECT a, UPPER(c) AS uc, b FROM p29_t WHERE a = 10) "
+                        "SELECT SUM(b) FROM sub WHERE uc = 'BETA' GROUP BY a HAVING COUNT(*) > 0;"),
+            (std::vector<std::int64_t>{8}));
+
+  // Lowered FunctionArg limit (< 8) must still reject functions with <= 8 arguments.
+  {
+    const int prev_limit = db.Limit(WriteSession::LimitId::FunctionArg, 1);
+    auto too_many = db.Prepare(Utf8View{"SELECT COALESCE(1, 2);"});
+    EXPECT_FALSE(too_many.has_value());
+    auto one_ok = db.Prepare(Utf8View{"SELECT ABS(-3);"});
+    ASSERT_TRUE(one_ok.has_value() && one_ok->statement.has_value());
+    EXPECT_TRUE(one_ok->statement->Finalize().has_value());
+    (void)db.Limit(WriteSession::LimitId::FunctionArg, 0);
+    auto zero_fail = db.Prepare(Utf8View{"SELECT ABS(-3);"});
+    EXPECT_FALSE(zero_fail.has_value());
+    (void)db.Limit(WriteSession::LimitId::FunctionArg, prev_limit);
+  }
+
+  // 4. VM cold-rebind transitions + inline StepFast aggregate lifecycle (Open/Step/Finalize/Reset/
+  //    Close) including SUM integer overflow fallback and tiny Length limit fallback.
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM p29_t ORDER BY b DESC;"),
+            (std::vector<std::int64_t>{4, 2, 1, 3}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM p29_t ORDER BY b DESC LIMIT 2;"),
+            (std::vector<std::int64_t>{4, 2}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT ROW_NUMBER() OVER (ORDER BY id) FROM p29_t LIMIT 2;"),
+            (std::vector<std::int64_t>{1, 2}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM p29_t WHERE id IN (SELECT k FROM j1);"),
+            (std::vector<std::int64_t>{1}));
+  // Plain SELECT after cold-descriptor statements (tests has_cold_rebind_state_ clearing).
+  EXPECT_EQ(QueryIntCol(db, "SELECT a FROM p29_t WHERE id = 1;"), (std::vector<std::int64_t>{10}));
+  // 1-shot grouped & global aggregates (StepFast inline aggregate control).
+  EXPECT_EQ(
+      QueryIntCol(db, "SELECT SUM(b) FROM p29_t WHERE a = 10 GROUP BY a HAVING COUNT(*) > 0;"),
+      (std::vector<std::int64_t>{13}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM p29_t;"), (std::vector<std::int64_t>{4}));
+  // SUM integer overflow must still raise an error via FinalizeAggregate fallback.
+  ExecSql(db,
+          "CREATE TABLE p29_ov(v INTEGER);"
+          "INSERT INTO p29_ov VALUES(9223372036854775807), (1);");
+  {
+    auto ov = db.Prepare(Utf8View{"SELECT SUM(v) FROM p29_ov;"});
+    ASSERT_TRUE(ov.has_value() && ov->statement.has_value());
+    auto step = ov->statement->Step();
+    EXPECT_FALSE(step.has_value());
+    (void)ov->statement->Finalize();
+  }
+  // Tiny Length limit (< 8) must still enforce FinalizeAggregate fallback cleanly.
+  {
+    const int prev_len = db.Limit(WriteSession::LimitId::Length, 4);
+    auto tiny = db.Prepare(Utf8View{"SELECT COUNT(*) FROM p29_t;"});
+    ASSERT_TRUE(tiny.has_value() && tiny->statement.has_value());
+    auto step = tiny->statement->Step();
+    ASSERT_TRUE(step.has_value());
+    EXPECT_EQ(*step, WriteStep::Row);
+    EXPECT_EQ(tiny->statement->row()[0].integer_value(), 4);
+    EXPECT_TRUE(tiny->statement->Finalize().has_value());
+    (void)db.Limit(WriteSession::LimitId::Length, prev_len);
+  }
+
+  // 5. P0 regression: boundary-depth (999) pure-arithmetic expression (no IN/AND/IS/COLLATE)
+  //    inside FILTER, aggregate ORDER BY, and window OVER must keep native SQLite height semantics.
+  {
+    std::string d999 = "1";
+    d999.reserve(4100U);
+    for (int i = 0; i < 998; ++i) {
+      d999 += "+1";
+    }
+    EXPECT_EQ(QueryIntCol(db, "SELECT sum(1) FILTER (WHERE " + d999 + ");"),
+              (std::vector<std::int64_t>{1}));
+    EXPECT_EQ(QueryIntCol(db, "SELECT sum(1 ORDER BY " + d999 + ");"),
+              (std::vector<std::int64_t>{1}));
+    EXPECT_EQ(QueryIntCol(db, "SELECT sum(1) OVER (ORDER BY " + d999 + ");"),
+              (std::vector<std::int64_t>{1}));
+  }
+
+  // 6. P0 regression: single-table unique expression index must still hit TryShortcut even on
+  //    tiny analyzed tables where neither comparison operand is a direct column.
+  ExecSql(db,
+          "CREATE TABLE p29_uexpr(a INTEGER, b INTEGER, c INTEGER);"
+          "CREATE UNIQUE INDEX idx_p29_uexpr ON p29_uexpr(a + b);"
+          "INSERT INTO p29_uexpr VALUES (10, 5, 100), (20, 7, 200);"
+          "ANALYZE;");
+  EXPECT_TRUE(explain_contains("SELECT c FROM p29_uexpr WHERE a + b = 15;", "idx_p29_uexpr"));
+  EXPECT_EQ(QueryIntCol(db, "SELECT c FROM p29_uexpr WHERE a + b = 15;"),
+            (std::vector<std::int64_t>{100}));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

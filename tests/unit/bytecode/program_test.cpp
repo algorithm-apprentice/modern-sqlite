@@ -7333,5 +7333,49 @@ TEST(BytecodeProgramTest, FastVerifierMatchesCanonicalForRelationsAndEphemeralCu
   check_parity(make_membership);
 }
 
+TEST(ProgramTest, SinglePassVerifyCoversAllBufferTiersAndErrorFallback) {
+  const auto make_linear = [](std::size_t total_insns, bool break_uninit_reg,
+                              bool break_unreachable) {
+    ProgramInput input{};
+    input.register_count = 3U;
+    input.constants.push_back(SqlValue::Integer(42));
+    input.instructions.reserve(total_insns);
+    input.instructions.push_back(
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)});
+    const std::size_t copies = total_insns > 2U ? total_insns - 2U : 0U;
+    for (std::size_t i = 0; i < copies; ++i) {
+      input.instructions.push_back(CopyInstruction{
+          .input = (break_uninit_reg && i + 1U == copies) ? Reg(2) : Reg(0),
+          .output = Reg(1),
+      });
+    }
+    if (break_unreachable && total_insns >= 4U) {
+      input.instructions[total_insns - 3U] =
+          JumpInstruction{.target = Address(static_cast<std::uint32_t>(total_insns - 1U))};
+    }
+    input.instructions.push_back(HaltInstruction{});
+    return input;
+  };
+
+  for (const std::size_t n :
+       {std::size_t{12U}, std::size_t{64U}, std::size_t{65U}, std::size_t{128U}, std::size_t{129U},
+        std::size_t{256U}, std::size_t{270U}}) {
+    const ProgramInput valid = make_linear(n, false, false);
+    auto verified = VerifyProgram(valid);
+    ASSERT_TRUE(verified.has_value()) << "n=" << n;
+    EXPECT_EQ(verified->reachable_instruction_count, n) << "n=" << n;
+
+    const ProgramInput uninit = make_linear(n, true, false);
+    auto uninit_res = VerifyProgram(uninit);
+    ASSERT_FALSE(uninit_res.has_value()) << "n=" << n;
+    EXPECT_EQ(uninit_res.error().code, ProgramErrorCode::UninitializedRegister) << "n=" << n;
+
+    const ProgramInput unreach = make_linear(n, false, true);
+    auto unreach_res = VerifyProgram(unreach);
+    ASSERT_FALSE(unreach_res.has_value()) << "n=" << n;
+    EXPECT_EQ(unreach_res.error().code, ProgramErrorCode::UnreachableInstruction) << "n=" << n;
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

@@ -1271,8 +1271,15 @@ namespace {
     } else if (std::holds_alternative<SubqueryExpression>(expression.payload)) {
       flags |= SyntaxTree::kExprFlagHasSubquery;
       flags |= SyntaxTree::kExprFlagNeedsNormalization;
-    } else if (std::holds_alternative<FunctionCallExpression>(expression.payload) ||
-               std::holds_alternative<InExpression>(expression.payload) ||
+    } else if (const auto* fn = std::get_if<FunctionCallExpression>(&expression.payload);
+               fn != nullptr) {
+      flags |= SyntaxTree::kExprFlagHasFunctionCall;
+      if (fn->arguments.size() > 8U || fn->filter.has_value() || !fn->order_by.empty() ||
+          fn->over.has_value()) {
+        flags |= SyntaxTree::kExprFlagNeedsNormalization;
+      }
+    } else if (std::holds_alternative<InExpression>(expression.payload) ||
+               std::holds_alternative<CollateExpression>(expression.payload) ||
                (binary != nullptr &&
                 (binary->op == BinaryOperator::And || binary->op == BinaryOperator::Is ||
                  binary->op == BinaryOperator::IsNot))) {
@@ -1357,12 +1364,15 @@ void SyntaxTree::ReleaseStorageForReuse(RecycledStorage& storage) && noexcept {
   } else if (storage.source_.capacity() > 2048U) {
     std::string{}.swap(storage.source_);
   }
-  for (Expression& expr : expressions_) {
-    if (storage.expr_lists_count_ >= RecycledStorage::kExprListSlots) {
-      break;
-    }
-    if (auto* fn = std::get_if<FunctionCallExpression>(&expr.payload); fn != nullptr) {
-      push_slot(storage.expr_lists_, storage.expr_lists_count_, fn->arguments, 16U);
+  if ((expression_flags_ & kExprFlagHasFunctionCall) != 0U &&
+      storage.expr_lists_count_ < RecycledStorage::kExprListSlots) {
+    for (Expression& expr : expressions_) {
+      if (storage.expr_lists_count_ >= RecycledStorage::kExprListSlots) {
+        break;
+      }
+      if (auto* fn = std::get_if<FunctionCallExpression>(&expr.payload); fn != nullptr) {
+        push_slot(storage.expr_lists_, storage.expr_lists_count_, fn->arguments, 16U);
+      }
     }
   }
   retain_vec(storage.expressions_, expressions_, 256U);

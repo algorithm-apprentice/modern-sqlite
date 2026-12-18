@@ -584,24 +584,6 @@ LoweringResult<void> PlanLowerer::EmitJumpIfSlow(RegisterId input, JumpCondition
                               lowering_internal::kEmitConditionalJumpFailureDetail);
 }
 
-std::optional<std::size_t> PlanLowerer::ExpressionArgumentCount(
-    const BoundExpression& expression) noexcept {
-  if (const auto* call = std::get_if<BoundScalarCallExpression>(&expression.payload);
-      call != nullptr) {
-    return call->arguments.size();
-  }
-  if (std::holds_alternative<BoundInExpression>(expression.payload)) {
-    return kMembershipScratchRegisters;
-  }
-  if (std::holds_alternative<BoundBetweenExpression>(expression.payload)) {
-    return std::size_t{3U};
-  }
-  if (std::holds_alternative<BoundCaseExpression>(expression.payload)) {
-    return std::size_t{2U};
-  }
-  return std::nullopt;
-}
-
 LoweringResult<void> PlanLowerer::BeginPrivateExpressionScope(ExpressionRegisterOwner owner) {
   if (!std::holds_alternative<std::monostate>(statement_.expression_register_owner) ||
       std::holds_alternative<std::monostate>(owner)) {

@@ -639,6 +639,14 @@ template <typename Bound, typename Visitor>
 template <typename Bound>
 [[nodiscard]] std::optional<SqlTruthValue> ConstantTruth(const Bound& bound_select,
                                                          BoundExpressionId id) noexcept {
+  if (id.value() < bound_select.expressions().size()) [[likely]] {
+    const auto& fast_payload = bound_select.expression(id).payload;
+    if (std::holds_alternative<BoundComparisonExpression>(fast_payload) ||
+        std::holds_alternative<BoundColumnExpression>(fast_payload) ||
+        std::holds_alternative<BoundParameterExpression>(fast_payload)) [[likely]] {
+      return std::nullopt;
+    }
+  }
   id = TransparentPredicateId(bound_select, id);
   if (!IsValidExpressionId(bound_select, id)) {
     return std::nullopt;

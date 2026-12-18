@@ -737,7 +737,7 @@ LoweringResult<void> PlanLowerer::CreateStatementBuilder(CatalogVersion version)
       .generation = version.generation,
   };
   const ProgramResourceCounts resource_counts{
-      .registers = 0,
+      .registers = register_count_,
       .parameters = parameter_count_,
   };
   auto created =
@@ -748,23 +748,13 @@ LoweringResult<void> PlanLowerer::CreateStatementBuilder(CatalogVersion version)
     return std::unexpected(ProgramFailure(created.error(), "unable to create bytecode builder"));
   }
   ProgramBuilder& builder = AssumeValue(builder_);
-  if (auto registers = builder.AllocateRegisters(register_count_); !registers.has_value()) {
-    return std::unexpected(
-        ProgramFailure(registers.error(), "unable to allocate initial bytecode registers"));
-  }
   const std::size_t est_insns = std::clamp<std::size_t>(
       8U + (expressions_.size() * 2U) + static_cast<std::size_t>(register_count_) +
           (aggregate_invocations_.size() * 16U) +
           (bound_select_ != nullptr ? bound_select_->owner().query_count() * 8U : 0U),
       12U, 512U);
   const std::size_t est_labels = std::clamp<std::size_t>(est_insns / 5U, 4U, 48U);
-  std::size_t est_constants = 0U;
-  for (const BoundExpression& expression : expressions_) {
-    if (std::holds_alternative<BoundLiteralExpression>(expression.payload) ||
-        std::holds_alternative<BoundLiteralTokenExpression>(expression.payload)) {
-      ++est_constants;
-    }
-  }
+  std::size_t est_constants = std::min<std::size_t>(expressions_.size(), 16U);
   if (limit_ != nullptr || aggregate_program_ != nullptr || !streaming_cores_.empty()) {
     est_constants += 4U;
   }

@@ -61,7 +61,23 @@ class WhereLoopBuilder final {
   void SetCovering(IndexCandidatePlan& candidate, const SourceInfo& source,
                    const RequiredSourceValues* precomputed_required = nullptr) const;
 
-  [[nodiscard]] bool TryShortcut();
+  static constexpr std::uint64_t kColumnMaskWildcard = std::uint64_t{1} << 63U;
+
+  [[nodiscard]] bool ColumnMayBeConstrained(const LoopColumnReference& col) const noexcept {
+    if (col.source_position >= source_constrained_cols_.size()) {
+      return true;
+    }
+    if (!col.column.has_value()) {
+      return (source_constrained_rowid_mask_ & SourceBit(col.source_position)) != 0U;
+    }
+    if (col.column->value >= 63U) {
+      return (source_constrained_cols_[col.source_position] & kColumnMaskWildcard) != 0U;
+    }
+    return (source_constrained_cols_[col.source_position] &
+            ((std::uint64_t{1} << col.column->value) | kColumnMaskWildcard)) != 0U;
+  }
+
+  [[nodiscard]] bool TryShortcut(const SourceInfo* precomputed_source = nullptr);
 
   void AdjustOutput(ReadAccessCandidate& loop, LogEst table_rows) const;
 
@@ -157,6 +173,9 @@ class WhereLoopBuilder final {
   compiler_detail::SmallVector<OrderTermFixedInfo, 4U> order_fixed_{};
   compiler_detail::SmallBuffer<std::optional<SourceMask>, 4U> order_dep_masks_{};
   SourceMask order_const_mask_ = 0U;
+  SourceMask source_constrained_rowid_mask_ = 0U;
+  compiler_detail::SmallBuffer<std::uint64_t, 4U> source_constrained_cols_{};
+  compiler_detail::SmallBuffer<std::uint64_t, 4U> source_order_cols_{};
 };
 
 }  // namespace modern_sqlite::optimizer_detail

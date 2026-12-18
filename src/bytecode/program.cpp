@@ -1353,17 +1353,23 @@ void ProgramBuilder::HintEmissionCapacity(EmissionCapacityHint hint) {
   if (!CheckUsable()) {
     return;
   }
-  const std::size_t max_by_bytes = limits_.maximum_owned_bytes / sizeof(Instruction);
-  const std::size_t insn_cap =
-      std::min({hint.instructions, limits_.maximum_instructions, max_by_bytes,
-                std::size_t{std::numeric_limits<std::uint32_t>::max()}});
-  if (insn_cap > input_->instructions.capacity()) {
-    input_->instructions.reserve(insn_cap);
+  if (hint.instructions > input_->instructions.capacity()) {
+    const std::size_t max_by_bytes = limits_.maximum_owned_bytes / sizeof(Instruction);
+    const std::size_t insn_cap =
+        std::min({hint.instructions, limits_.maximum_instructions, max_by_bytes,
+                  std::size_t{std::numeric_limits<std::uint32_t>::max()}});
+    if (insn_cap > input_->instructions.capacity()) {
+      input_->instructions.reserve(insn_cap);
+    }
   }
-  const std::size_t label_cap = std::min({hint.labels, limits_.maximum_labels,
-                                          std::size_t{std::numeric_limits<std::uint32_t>::max()}});
-  ReserveLabelAddresses(label_cap);
-  ReserveLabelPatches(label_cap);
+  if (label_addresses_on_heap_ || hint.labels > kInlineLabelAddresses || label_patches_on_heap_ ||
+      hint.labels > kInlineLabelPatches) {
+    const std::size_t label_cap =
+        std::min({hint.labels, limits_.maximum_labels,
+                  std::size_t{std::numeric_limits<std::uint32_t>::max()}});
+    ReserveLabelAddresses(label_cap);
+    ReserveLabelPatches(label_cap);
+  }
   const std::size_t reserve_budget = limits_.maximum_owned_bytes / 4U;
   const auto reserve_exact = [&]<typename T>(std::vector<T>& vec, std::size_t requested,
                                              std::size_t max_count) {

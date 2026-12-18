@@ -724,7 +724,22 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveOuterSour
 }
 
 BindExpected<void> StatementBinder::ValidateRequiredResultDefinitions() {
-  if (binding_only_ || !BoundQueryRequiresResultValues(ActiveQuery(), impl_->expressions)) {
+  if (binding_only_) {
+    return {};
+  }
+  if (ActiveQuery().destination != BoundQueryDestination::Exists) [[likely]] {
+#ifndef NDEBUG
+    const std::size_t dbg_begin = ActiveQuery().core_begin;
+    const std::size_t dbg_count = ActiveQuery().core_count;
+    for (std::size_t index = 0; index < dbg_count; ++index) {
+      for (const ResultDefinition& def : core_metadata_[dbg_begin + index].result_definitions) {
+        assert(def.value_checked || !def.syntax.has_value());
+      }
+    }
+#endif
+    return {};
+  }
+  if (!BoundQueryRequiresResultValues(ActiveQuery(), impl_->expressions)) {
     return {};
   }
   const std::size_t core_begin = ActiveQuery().core_begin;

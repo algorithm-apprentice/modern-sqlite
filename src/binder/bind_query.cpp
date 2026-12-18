@@ -262,11 +262,11 @@ BindExpected<void> StatementBinder::PrepareOuterAggregateInvocation(
 }
 
 BindExpected<void> StatementBinder::FinalizeQueryCaptures() {
+  if (ActiveQuery().captures.empty()) [[likely]] {
+    return {};
+  }
   if (auto normalized = NormalizeAggregateContextCaptures(); !normalized.has_value()) {
     return normalized;
-  }
-  if (ActiveQuery().captures.empty()) {
-    return {};
   }
   auto visitor = [&](const BoundSourceLeafIdentity& identity,
                      std::optional<BoundExpressionId> value) {
@@ -596,9 +596,25 @@ BindExpected<void> StatementBinder::BindQueryWithSourceTypeInfo(
                                        ? query_source_preparations_[syntax_query->value]
                                        : root_source_preparation_;
   if (!prepared.expanded) {
-    if (auto expanded =
-            PrepareSources(SourceQueryPreparation{.syntax = &select, .prepared = &prepared});
-        !expanded.has_value()) {
+    const auto* simple_core =
+        (!select.with_clause.has_value() && select.compounds.empty() &&
+         !active_cte_scope_.has_value() && !active_recursive_table_.has_value() &&
+         tree_.select_queries().empty() && !has_subquery_expressions_)
+            ? std::get_if<SelectCore>(&select.first)
+            : nullptr;
+    if (simple_core != nullptr) [[likely]] {
+      std::optional<BindError> pending_error;
+      if (auto ok = PrepareSelectCoreSources(*simple_core, prepared.first, pending_error);
+          !ok.has_value()) {
+        return ok;
+      }
+      if (pending_error.has_value()) {
+        return std::unexpected(RecordFailure(std::move(*pending_error)));
+      }
+      prepared.expanded = true;
+    } else if (auto expanded =
+                   PrepareSources(SourceQueryPreparation{.syntax = &select, .prepared = &prepared});
+               !expanded.has_value()) {
       return expanded;
     }
   }
@@ -1384,6 +1400,29 @@ void StatementBinder::RegisterActiveSourceCollations() {
 
 BindExpected<void> StatementBinder::FinishSelectQueryCore(SelectQuantifier quantifier) {
   const std::optional<BoundExpressionId> pre_having_where = impl_->where;
+  if (pending_aggregates_.empty() && active_group_by_.empty() && !active_having_.has_value() &&
+      !HasActiveWindows()) [[likely]] {
+    core_metadata_[active_core_] = CoreBindingMetadata{
+        .source_states = std::move(source_scope_.states),
+        .source_column_begin = source_scope_.column_begin,
+        .source_column_count = source_scope_.column_count,
+        .result_definitions = std::move(impl_->result_definitions),
+    };
+    impl_->query_cores[active_core_] = BoundSelectCore{
+        .quantifier = ActiveQuery().destination == BoundQueryDestination::Exists
+                          ? SelectQuantifier::Default
+                          : quantifier,
+        .table_sources = std::move(source_scope_.table_sources),
+        .source_column_begin = source_scope_.column_begin,
+        .source_column_count = source_scope_.column_count,
+        .result_columns = std::move(impl_->result_columns),
+        .where = impl_->where,
+        .pre_having_where = pre_having_where,
+        .aggregate = std::nullopt,
+    };
+    impl_->where.reset();
+    return {};
+  }
   BindExpected<void> transferred = TransferHavingToWhere();
   if (!transferred.has_value()) {
     return transferred;
@@ -1563,6 +1602,10 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
   const bool has_right = std::ranges::any_of(core.from, [](const TableSource& candidate) {
     return SourceJoinPreservesRight(candidate.join);
   });
+  const bool needs_on_scope_check =
+      has_right || std::ranges::any_of(core.from, [](const TableSource& candidate) {
+        return SourceJoinPreservesLeft(candidate.join);
+      });
   values_type_info_scope_.clause = ValuesTypeInfoClause::On;
   for (std::size_t index = 1; index < core.from.size(); ++index) {
     const auto& on = core.from[index].on;
@@ -1579,9 +1622,11 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
       return std::unexpected(condition.error());
     }
     source_scope_.table_sources[index].on = *condition;
-    if (auto scoped = CheckNativeOnScope(*condition, has_right, tree_.expression(*on).span);
-        !scoped.has_value()) {
-      return scoped;
+    if (needs_on_scope_check) {
+      if (auto scoped = CheckNativeOnScope(*condition, has_right, tree_.expression(*on).span);
+          !scoped.has_value()) {
+        return scoped;
+      }
     }
   }
   active_core_is_aggregate_ =

@@ -908,6 +908,17 @@ BindExpected<void> StatementBinder::BindJoinedColumns(const SelectCore& core,
   if (core.from.size() < 2U) {
     return {};
   }
+  bool any_using = false;
+  for (std::size_t index = 1; index < core.from.size(); ++index) {
+    if (!prepared.sources[index].using_columns.empty()) {
+      any_using = true;
+      break;
+    }
+  }
+  if (!any_using && ResolutionHeightAllowed(prepared.condition_height)) [[likely]] {
+    source_scope_.condition_height = prepared.condition_height;
+    return {};
+  }
   std::size_t height = 0;
   const bool right_core = std::ranges::any_of(
       core.from, [](const TableSource& source) { return SourceJoinPreservesRight(source.join); });

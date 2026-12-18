@@ -1800,7 +1800,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishLikelihoodBinding(
     }
   }
   auto properties = PropagatedExplicitProperties(std::array{operand});
-  if (!probability.has_value()) {
+  if (!probability.has_value() && !syntax_normalization_.empty()) {
     const auto& explicit_collation = syntax_normalization_[syntax.value].explicit_collation;
     if (explicit_collation.has_value()) {
       auto collation = InternSyntaxCollation(*explicit_collation);
