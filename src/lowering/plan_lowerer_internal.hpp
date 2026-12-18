@@ -382,6 +382,16 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
 
   [[nodiscard]] LoweringResult<void> AddCursorDescriptor();
   [[nodiscard]] LoweringResult<void> AddCursorDescriptorSlow();
+  [[nodiscard]] LoweringResult<bool> AddSlowIndexCursorDescriptor(BoundSourceId owner);
+  [[nodiscard]] LoweringResult<void> PopulateEphemeralTableCursor(
+      BoundSourceKind source_kind, std::optional<BoundQueryId> access_subquery,
+      std::span<const BoundSourceColumn> active_columns, ReadCursorDescriptor& descriptor,
+      std::optional<RelationId>& materialized_relation);
+  [[nodiscard]] LoweringResult<void> PopulateVirtualTableCursor(
+      std::span<const BoundSourceColumn> active_columns, ReadCursorDescriptor& descriptor);
+  [[nodiscard]] LoweringResult<void> PopulateCatalogTableCursor(
+      BoundSourceId owner, TableId table_id, std::span<const BoundSourceColumn> active_columns,
+      ReadCursorDescriptor& descriptor);
 
   [[nodiscard]] LoweringResult<void> PublishSourceCursor(BoundSourceId source, CursorId cursor,
                                                          std::optional<CursorFieldId> rowid_field,
