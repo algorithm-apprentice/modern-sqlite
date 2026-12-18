@@ -295,10 +295,10 @@ jobs:
           - os: ubuntu-latest
             preset: release
             run_on_pr: true
-          - os: macos-15
+          - os: macos-26
             preset: dev-debug
             run_on_pr: true
-          - os: macos-15
+          - os: macos-26
             preset: release
             run_on_pr: true
     runs-on: ${{ (github.event_name == 'push' || matrix.run_on_pr) && matrix.os || 'ubuntu-latest' }}
@@ -516,7 +516,7 @@ jobs:
         include:
           - os: ubuntu-latest
             run_on_pr: true
-          - os: macos-15
+          - os: macos-26
             run_on_pr: false
     runs-on: ${{ (github.event_name == 'push' || matrix.run_on_pr) && matrix.os || 'ubuntu-latest' }}
     steps:

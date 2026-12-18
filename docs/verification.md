@@ -242,10 +242,12 @@ Changed, failed, skipped, or incomplete evidence is not reusable.
 
 ## Hosted macOS
 
-The hosted macOS CI workflows pin `macos-15` (Apple Silicon `arm64`) for
+The hosted macOS CI workflows pin `macos-26` (Apple Silicon `arm64`) for
 Debug/Release, native contracts, both quality workflows, and Release packaging,
-replacing the earlier Intel `macos-26-intel` profile after Homebrew dropped
-macOS x86_64 bottles in September 2026. The label fixes the OS major/architecture,
+migrated from `macos-15` after `macos-26` became the primary GitHub-hosted
+Apple Silicon image (replacing the earlier Intel `macos-26-intel` profile after
+Homebrew dropped macOS x86_64 bottles in September 2026). The label fixes the OS
+major/architecture,
 not an immutable image or compiler patch. Record the actual hosted image,
 compiler and checkout, and require the architecture check before tool setup.
 The macOS installation steps explicitly select Bash with `pipefail`, so a
