@@ -6,20 +6,28 @@ import unittest
 class BytecodeLayeringTest(unittest.TestCase):
     def test_public_header_depends_only_on_direct_contracts(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[2]
-        header = (
-            root / "include/modern_sqlite/bytecode/program.hpp"
-        ).read_text(encoding="utf-8")
-        includes = set(
-            re.findall(r'^#include "([^"]+)"', header, flags=re.MULTILINE)
-        )
-        self.assertSetEqual(
-            {
+        expected_includes = {
+            "include/modern_sqlite/bytecode/descriptors.hpp": {
+                "modern_sqlite/runtime/sql_value.hpp",
+            },
+            "include/modern_sqlite/bytecode/instructions.hpp": {
+                "modern_sqlite/bytecode/descriptors.hpp",
+                "modern_sqlite/runtime/sql_value.hpp",
+            },
+            "include/modern_sqlite/bytecode/program.hpp": {
                 "modern_sqlite/base/result.hpp",
+                "modern_sqlite/bytecode/descriptors.hpp",
+                "modern_sqlite/bytecode/instructions.hpp",
                 "modern_sqlite/runtime/result_column_metadata.hpp",
                 "modern_sqlite/runtime/sql_value.hpp",
             },
-            includes,
-        )
+        }
+        for rel_path, expected in expected_includes.items():
+            header = (root / rel_path).read_text(encoding="utf-8")
+            includes = set(
+                re.findall(r'^#include "([^"]+)"', header, flags=re.MULTILINE)
+            )
+            self.assertSetEqual(expected, includes, rel_path)
 
     def test_source_does_not_reach_into_upper_or_storage_layers(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[2]
