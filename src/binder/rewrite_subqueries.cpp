@@ -2042,6 +2042,9 @@ struct SubqueryRewriter final : protected BindErrorContext {
           }
           const std::size_t source_count = sel->table_sources.size();
           for (std::size_t pos = 0; pos < source_count; ++pos) {
+            if (sel->table_sources[pos].kind != BoundSourceKind::Subquery) {
+              continue;
+            }
             auto flattened = TryFlattenSource(FlattenTarget{
                 .outer_qid = qid,
                 .outer_core_idx = core_idx,

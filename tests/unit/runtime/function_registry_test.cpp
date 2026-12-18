@@ -1684,5 +1684,116 @@ TEST(FunctionRegistryTest, AggregateFastStepCountStarAndFinalizeMatchCanonicalSe
   }
 }
 
+TEST(FunctionRegistryTest, ResolveCallMatchesCoreAndCustomPrecedence) {
+  const FunctionRegistry& core = CoreFunctionRegistry();
+  // Exact scalar short-circuits without returning an aggregate.
+  {
+    const FunctionCallMatch m = core.ResolveCall("ABS", 1U);
+    ASSERT_NE(nullptr, m.scalar);
+    EXPECT_EQ(nullptr, m.aggregate);
+    EXPECT_EQ("abs", m.scalar->name());
+  }
+  // Exact aggregates (case-insensitive uppercase/mixed-case) resolve cleanly.
+  for (const auto& [name, arity, canonical] :
+       std::array<std::tuple<const char*, std::size_t, const char*>, 5>{
+           std::tuple{"COUNT", 0U, "count"},
+           std::tuple{"Count", 1U, "count"},
+           std::tuple{"SUM", 1U, "sum"},
+           std::tuple{"AvG", 1U, "avg"},
+           std::tuple{"TOTAL", 1U, "total"},
+       }) {
+    const FunctionCallMatch m = core.ResolveCall(name, arity);
+    EXPECT_EQ(nullptr, m.scalar) << name;
+    ASSERT_NE(nullptr, m.aggregate) << name;
+    EXPECT_EQ(canonical, m.aggregate->name());
+  }
+  // MIN/MAX arity disambiguation: 1 arg -> exact aggregate, >=2 args -> variadic scalar.
+  {
+    const FunctionCallMatch agg_min = core.ResolveCall("MIN", 1U);
+    EXPECT_EQ(nullptr, agg_min.scalar);
+    ASSERT_NE(nullptr, agg_min.aggregate);
+    EXPECT_EQ("min", agg_min.aggregate->name());
+
+    const FunctionCallMatch scalar_min = core.ResolveCall("MIN", 2U);
+    ASSERT_NE(nullptr, scalar_min.scalar);
+    EXPECT_EQ(nullptr, scalar_min.aggregate);
+    EXPECT_EQ("min", scalar_min.scalar->name());
+
+    const FunctionCallMatch agg_max = core.ResolveCall("mAx", 1U);
+    EXPECT_EQ(nullptr, agg_max.scalar);
+    ASSERT_NE(nullptr, agg_max.aggregate);
+    EXPECT_EQ("max", agg_max.aggregate->name());
+
+    const FunctionCallMatch scalar_max = core.ResolveCall("MAX", 3U);
+    ASSERT_NE(nullptr, scalar_max.scalar);
+    EXPECT_EQ(nullptr, scalar_max.aggregate);
+    EXPECT_EQ("max", scalar_max.scalar->name());
+  }
+  // Missing name or wrong arity returns {nullptr, nullptr}.
+  {
+    const FunctionCallMatch bad_arity = core.ResolveCall("COUNT", 2U);
+    EXPECT_EQ(nullptr, bad_arity.scalar);
+    EXPECT_EQ(nullptr, bad_arity.aggregate);
+
+    const FunctionCallMatch missing = core.ResolveCall("no_such_fn_p31", 1U);
+    EXPECT_EQ(nullptr, missing.scalar);
+    EXPECT_EQ(nullptr, missing.aggregate);
+  }
+  // Manually constructed registry sharing core spans (is_core_ == false) matches core behavior.
+  {
+    const FunctionRegistry manual_copy{core.functions(), core.aggregate_functions()};
+    const FunctionCallMatch agg = manual_copy.ResolveCall("SUM", 1U);
+    EXPECT_EQ(nullptr, agg.scalar);
+    ASSERT_NE(nullptr, agg.aggregate);
+    EXPECT_EQ("sum", agg.aggregate->name());
+
+    const FunctionCallMatch sc = manual_copy.ResolveCall("LENGTH", 1U);
+    ASSERT_NE(nullptr, sc.scalar);
+    EXPECT_EQ(nullptr, sc.aggregate);
+    EXPECT_EQ("length", sc.scalar->name());
+  }
+  // Custom indexed registry: exact aggregate overrides variadic scalar, but variadic scalar wins
+  // over variadic aggregate.
+  {
+    const auto noop_scalar = [](const ScalarFunctionContext&, std::span<const SqlValue>,
+                                void*) -> Result<SqlValue> { return SqlValue::Integer(1); };
+    const auto noop_step = [](std::optional<ByteBuffer>&, const AggregateFunctionContext&,
+                              std::span<const SqlValue>, void*) -> Status { return {}; };
+    const auto noop_fin = [](std::optional<ByteBuffer>&, void*) -> Result<SqlValue> {
+      return SqlValue::Integer(2);
+    };
+    const std::array scalars{
+        ScalarFunction{"hybrid", FunctionArity::AtLeast(1U), FunctionDeterminism::Deterministic,
+                       FunctionCollationUse::None, noop_scalar, nullptr},
+        ScalarFunction{"var_both", FunctionArity::AtLeast(1U), FunctionDeterminism::Deterministic,
+                       FunctionCollationUse::None, noop_scalar, nullptr},
+    };
+    const auto exact_agg = AggregateFunction::CreateCustom(
+        "hybrid", FunctionArity::Exact(1U), FunctionDeterminism::Deterministic,
+        CustomAggregateHooks{.step = noop_step, .finalize = noop_fin});
+    const auto var_agg = AggregateFunction::CreateCustom(
+        "var_both", FunctionArity::AtLeast(1U), FunctionDeterminism::Deterministic,
+        CustomAggregateHooks{.step = noop_step, .finalize = noop_fin});
+    ASSERT_NE(nullptr, exact_agg);
+    ASSERT_NE(nullptr, var_agg);
+    const std::array<const AggregateFunction*, 2> agg_ptrs{exact_agg.get(), var_agg.get()};
+    const FunctionLookupIndex scalar_idx = FunctionLookupIndex::BuildScalars(scalars);
+    const FunctionLookupIndex agg_idx = FunctionLookupIndex::BuildAggregates(agg_ptrs);
+    const FunctionRegistry custom{scalars, agg_ptrs, &scalar_idx, &agg_idx};
+
+    const FunctionCallMatch h1 = custom.ResolveCall("HYBRID", 1U);
+    EXPECT_EQ(nullptr, h1.scalar);
+    EXPECT_EQ(exact_agg.get(), h1.aggregate);
+
+    const FunctionCallMatch h2 = custom.ResolveCall("hybrid", 2U);
+    EXPECT_EQ(&scalars[0], h2.scalar);
+    EXPECT_EQ(nullptr, h2.aggregate);
+
+    const FunctionCallMatch vb = custom.ResolveCall("VAR_BOTH", 1U);
+    EXPECT_EQ(&scalars[1], vb.scalar);
+    EXPECT_EQ(nullptr, vb.aggregate);
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite
