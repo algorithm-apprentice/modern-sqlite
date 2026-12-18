@@ -572,6 +572,10 @@ class AggregateFunction final {
         kind_(Kind::Custom),
         custom_hooks_(hooks) {}
 
+  [[nodiscard]] Status ValidateState(const AggregateState& state) const;
+  [[nodiscard]] Result<SqlValue> ReadStateValue(AggregateState& state, bool consume,
+                                                bool* deferred_integer_overflow) const;
+
   std::string_view name_;
   FunctionArity arity_;
   FunctionDeterminism determinism_;

@@ -167,7 +167,9 @@ set(
 )
 set(
   MODERN_SQLITE_RUNTIME_SOURCES
+    src/runtime/aggregate_functions.cpp
     src/runtime/collation.cpp
+    src/runtime/core_scalar_functions.cpp
     src/runtime/datetime_functions.cpp
     src/runtime/fts5_format.cpp
     src/runtime/fts5_functions.cpp
@@ -1612,7 +1614,10 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/platform/posix_vfs.cpp"
   "${PROJECT_SOURCE_DIR}/src/platform/windows_vfs.cpp"
   "${PROJECT_SOURCE_DIR}/src/platform/vfs.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/aggregate_functions.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/collation.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/core_scalar_functions.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/core_scalar_functions.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/fts5_query.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/fts5_query.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/fts5_tokenizer.cpp"
@@ -1620,6 +1625,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/runtime/fts5_vtab.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/fts5_vtab.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/function_registry.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/function_registry_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_core.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/datetime_functions.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_functions.cpp"
