@@ -53,6 +53,7 @@ struct ResolvedHashGroupConfig {
   std::uint32_t step_value_count = 0;
   std::uint32_t output_field_count = 0;
   bool single_binary_key = false;
+  bool all_keys_builtin_collation = false;
   bool all_aggregates_pure_builtin = false;
   bool any_defer_integer_overflow = false;
 };
