@@ -44,8 +44,6 @@ struct LeafFreeSpaceRequest {
   std::optional<std::size_t> known_free_bytes{};
 };
 
-struct PreparedIndexKey;
-
 struct LeafFreeSpacePlan {
   std::size_t start = 0;
   std::size_t end = 0;
@@ -323,8 +321,6 @@ inline void ApplyLeafAllocateSpace(MutableByteView writable, std::size_t header_
   }
 }
 
-struct PreparedIndexKey;
-
 struct FastRootEntry {
   std::uint64_t incarnation = 0;
   PageNumber rightmost_leaf{};
@@ -553,11 +549,10 @@ class BtreeWriterCore final {
                                          std::optional<TableLeafHint> hint, bool& found_out,
                                          ByteView& local_payload_out,
                                          TableLeafHint* hint_out = nullptr) const noexcept;
-  [[nodiscard]] IndexBtreeWriter::FastMutationStatus TryFastIndexLeafInsertBorrowOnly(
-      PageNumber root_page, ByteView record, std::span<const SqlValue> values,
-      const IndexComparisonInfo& info, std::optional<std::size_t> unique_key_count,
-      const FastRootEntry* known_entry = nullptr,
-      const PreparedIndexKey* precomputed_key = nullptr) noexcept;
+  [[nodiscard]] IndexBtreeWriter::FastMutationStatus TryEncodeAndFastInsertIndex(
+      PageNumber root_page, std::span<const SqlValue> values, const IndexComparisonInfo& info,
+      std::optional<std::size_t> unique_key_count, const FastRootEntry* known_entry = nullptr,
+      ByteView* encoded_out = nullptr) noexcept;
   [[nodiscard]] IndexBtreeWriter::FastMutationStatus TryFastIndexLeafDeleteBorrowOnly(
       PageNumber root_page, std::span<const SqlValue> values, const IndexComparisonInfo& info,
       const FastRootEntry* known_entry = nullptr) noexcept;
@@ -676,70 +671,7 @@ class BtreeWriterCore final {
   [[nodiscard]] Result<std::uint64_t> TrackRoot(PageNumber root_page, bool recreate, bool verified,
                                                 bool is_table);
   [[nodiscard]] Result<bool> RootOnFreelist(PageNumber root_page, BtreePageGeometry geometry) const;
-  struct IndexFallbackSearchRequest {
-    const PageFrame* peek = nullptr;
-    PageNumber cur_page{};
-    BtreePageGeometry geom;
-    std::uint64_t hint_key = 0U;
-    std::size_t depth = 0U;
-    bool allow_empty_root_not_found = false;
-    const PreparedIndexKey* prepared_key = nullptr;
-    std::span<const SqlValue> values;
-    std::span<const IndexColumnOrder> columns;
-  };
-  struct IndexFallbackSearchResult {
-    BtreePageSearchResult search{};
-    bool is_leaf = false;
-    std::size_t cell_count = 0U;
-    std::size_t content_offset = 0U;
-    std::size_t first_fb = 0U;
-    std::size_t fragments = 0U;
-    std::size_t ptr_array_off = 0U;
-    bool has_rightmost = false;
-    PageNumber rightmost_child{};
-    std::optional<std::size_t> cached_free;
-    bool empty_root_not_found = false;
-  };
-  struct FastIndexUniqueCheckRequest {
-    const PageFrame* peek = nullptr;
-    ByteView ro;
-    PageNumber cur_page{};
-    BtreePageGeometry geom;
-    std::size_t depth = 0U;
-    std::size_t cell_count = 0U;
-    std::size_t insertion_index = 0U;
-    std::size_t unique_key_count = 0U;
-    std::span<const SqlValue> values;
-    std::span<const IndexColumnOrder> columns;
-  };
-  [[nodiscard]] bool TrySearchIndexPageFallback(const IndexFallbackSearchRequest& req,
-                                                IndexFallbackSearchResult& out) const noexcept;
-  [[nodiscard]] IndexBtreeWriter::FastMutationStatus CheckFastIndexUniqueNeighbors(
-      const FastIndexUniqueCheckRequest& req) const noexcept;
-  [[nodiscard]] static inline bool TrySearchCachedIndexPageRaw(
-      const RawIndexPageView& raw_page, const PreparedIndexKey& pk, const PageFrame& frame,
-      std::uint64_t hint_key, BtreePageSearchResult& result_out) noexcept;
-  [[nodiscard]] inline bool TryMatchLastIndexLeaf(
-      PageNumber root_page, const BtreePageGeometry& geom, const PreparedIndexKey& pk,
-      const PageCache* fast_cache, std::uint32_t page_count, PageNumber& leaf_out,
-      const FastRootEntry* known_entry = nullptr,
-      PageCache::BorrowableSlot* slot_out = nullptr) const noexcept;
-  [[nodiscard]] bool VerifyLastIndexLeafTwoInt64(
-      PageNumber root_page, const BtreePageGeometry& geom, const PreparedIndexKey& pk,
-      const PageCache* fast_cache, std::uint32_t page_count, const FastRootEntry& entry,
-      PageNumber& leaf_out, PageCache::BorrowableSlot* slot_out) const noexcept;
-  [[nodiscard]] bool VerifyLastIndexLeafText(PageNumber root_page, const BtreePageGeometry& geom,
-                                             const PreparedIndexKey& pk,
-                                             const PageCache* fast_cache, std::uint32_t page_count,
-                                             const FastRootEntry& entry, PageNumber& leaf_out,
-                                             PageCache::BorrowableSlot* slot_out) const noexcept;
-  inline void RecordLastIndexLeaf(PageNumber root_page, PageNumber leaf_page, std::int64_t k_first,
-                                  std::int64_t k_last, bool desc0,
-                                  const FastRootEntry* known_entry = nullptr) const noexcept;
-  inline void RecordLastIndexLeafText(PageNumber root_page, PageNumber leaf_page,
-                                      std::uint8_t prefix_len, std::uint64_t prefix_word,
-                                      std::uint64_t w_first, std::uint64_t w_last, bool desc0,
-                                      const FastRootEntry* known_entry = nullptr) const noexcept;
+  struct IndexFastOps;
 
   BtreeDatabase* database_;
   Pager* pager_;
