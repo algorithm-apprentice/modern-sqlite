@@ -347,7 +347,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const StepHashGroupInstruction& 
   const auto values = std::span<const SqlValue>{registers_}.subspan(operation.first_value.value(),
                                                                     operation.value_count);
   Status stepped;
-  if (!runtime.TryStepFastIntHit(values, stepped)) {
+  bool used_slow = false;
+  if (runtime.TryStepFastIntHit(values, stepped, &used_slow) ||
+      runtime.TryStepFastTextHit(values, stepped, &used_slow)) {
+    if (!used_slow) {
+      last_execute_was_pure_fast_ = true;
+    }
+  } else {
     stepped = runtime.Step(values, [this]() { return EnsureStatementTemporaryStorage(); });
   }
   if (!stepped.has_value()) {
@@ -871,13 +877,6 @@ DispatchResult Vm::Impl::SetRecordField(RegisterId destination, const RecordFiel
   }
   return std::nullopt;
 }
-const SqlValue& Vm::Impl::Register(RegisterId register_id) const noexcept {
-  return registers_[register_id.value()];
-}
-RuntimeCursor& Vm::Impl::Cursor(CursorId cursor_id) noexcept { return cursors_[cursor_id.value()]; }
-EphemeralRelation& Vm::Impl::Relation(RelationId id) noexcept {
-  return VerifiedOpen(relations_[id.value()]);
-}
 void Vm::Impl::InvalidateRelationBorrower(RelationId id) noexcept {
   if (const std::optional<CursorId> borrower = program_->relation_borrower(id);
       borrower.has_value()) {
@@ -1039,7 +1038,8 @@ Status Vm::Impl::MaterializePeekSingleRowCursor(CursorId cursor_id,
     return {};
   }
   DeactivatePeekSingleRowCursor(rt);
-  auto opened = Execute(0U, OpenReadCursorInstruction{.cursor = cursor_id});
+  fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+  auto opened = OpenReadCursorMaterialized(cursor_id);
   if (!opened.has_value()) {
     return std::unexpected(std::move(opened.error()));
   }
@@ -1056,9 +1056,6 @@ Status Vm::Impl::MaterializePeekSingleRowCursor(CursorId cursor_id,
   return {};
 }
 
-RuntimeWriteCursor& Vm::Impl::WriteCursor(WriteCursorId cursor_id) noexcept {
-  return write_cursors_[cursor_id.value()];
-}
 bool Vm::Impl::HasPhysicalNeighbor(const RuntimeCursor& runtime) noexcept {
   if (const auto* cursor = std::get_if<TableBtreeCursor>(&runtime.storage); cursor != nullptr) {
     return cursor->HasPosition();
@@ -1073,7 +1070,7 @@ bool Vm::Impl::HasPhysicalNeighbor(const RuntimeCursor& runtime) noexcept {
   return false;
 }
 Status Vm::Impl::RestoreMovedCursor(RuntimeCursor& runtime) {
-  if (runtime.row_state == RuntimeCursor::RowState::VirtualNull) {
+  if (runtime.row_state == RuntimeCursor::RowState::VirtualNull || runtime.peek_single_row_active) {
     return {};
   }
   return std::visit(
@@ -1114,6 +1111,9 @@ Result<bool> Vm::Impl::PrepareCursorStep(RuntimeCursor& runtime) {
   return true;
 }
 Result<std::pair<ByteView, ByteCount>> Vm::Impl::BorrowRecordPayload(RuntimeCursor& runtime) {
+  if (runtime.has_fast_local_row && runtime.fast_row_counter == fast_row_epoch_) [[likely]] {
+    return std::pair{runtime.row_bytes, ByteCount{runtime.row_bytes.size()}};
+  }
   if (const auto* tbl = std::get_if<TableBtreeCursor>(&runtime.storage); tbl != nullptr) {
     auto payload = tbl->payload();
     if (!payload.has_value()) {
@@ -1429,6 +1429,7 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
 }
 void Vm::Impl::ClearExecution() noexcept {
   deferred_sum_overflow_ = false;
+  active_write_session_ = nullptr;
   if (!execution_dirty_) {
     return;
   }
@@ -1671,6 +1672,7 @@ bool Vm::Impl::TryDetachExecutionContextFast() noexcept {
   database_ = nullptr;
   catalog_generation_.reset();
   writer_ = nullptr;
+  active_write_session_ = nullptr;
   temporary_storage_ = nullptr;
   interrupt_flag_ = nullptr;
   progress_handler_ = nullptr;
@@ -1816,79 +1818,6 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CancelCoroutineInstruction
       coroutines_[index] = CoroutineContinuation{.phase = CoroutinePhase::Cancelled};
     }
   }
-  return std::nullopt;
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenAggregateInstruction& operation) {
-  RuntimeAggregate& runtime = aggregates_[operation.aggregate.value()];
-  assert(runtime.function != nullptr && runtime.collation != nullptr && !runtime.state.has_value());
-  runtime.state.emplace(runtime.function->CreateState());
-  MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Open);
-  return std::nullopt;
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t, const StepAggregateInstruction& operation) {
-  RuntimeAggregate& runtime = aggregates_[operation.aggregate.value()];
-  assert(runtime.function != nullptr && runtime.collation != nullptr);
-  AggregateState& state = VerifiedOpen(runtime.state);
-  assert(!state.finalized());
-  const AggregateDescriptor& descriptor = program_->aggregate(operation.aggregate);
-  const std::span<const SqlValue> arguments =
-      descriptor.argument_count == 0U
-          ? std::span<const SqlValue>{}
-          : std::span<const SqlValue>{registers_}.subspan(operation.first_argument.value(),
-                                                          descriptor.argument_count);
-  const AggregateFunctionContext context(*runtime.collation,
-                                         ByteCount{limits_.maximum_value_bytes});
-  auto effect = runtime.function->Step(state, context, arguments);
-  if (!effect.has_value()) {
-    return std::unexpected(std::move(effect.error()));
-  }
-  MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Step);
-  if (!operation.effect_output.has_value()) {
-    return std::nullopt;
-  }
-  BytecodeAggregateStepEffect output = BytecodeAggregateStepEffect::NoRepresentativePreference;
-  switch (*effect) {
-    case AggregateStepEffect::NoRepresentativePreference:
-      break;
-    case AggregateStepEffect::KeepRepresentative:
-      output = BytecodeAggregateStepEffect::KeepRepresentative;
-      break;
-    case AggregateStepEffect::ReplaceRepresentative:
-      output = BytecodeAggregateStepEffect::ReplaceRepresentative;
-      break;
-  }
-  return SetRegister(*operation.effect_output, static_cast<std::int64_t>(output));
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t, const FinalizeAggregateInstruction& operation) {
-  RuntimeAggregate& runtime = aggregates_[operation.aggregate.value()];
-  assert(runtime.function != nullptr);
-  AggregateState& state = VerifiedOpen(runtime.state);
-  assert(!state.finalized());
-  bool overflowed = false;
-  auto result =
-      runtime.function->Finalize(state, runtime.defer_integer_overflow ? &overflowed : nullptr);
-  if (!result.has_value()) {
-    return std::unexpected(std::move(result.error()));
-  }
-  if (overflowed) {
-    deferred_sum_overflow_ = true;
-  }
-  MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Finalize);
-  return SetRegister(operation.output, std::move(*result));
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t, const ResetAggregateInstruction& operation) {
-  RuntimeAggregate& runtime = aggregates_[operation.aggregate.value()];
-  AggregateState& state = VerifiedOpen(runtime.state);
-  assert(state.finalized());
-  state.Reset();
-  MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Reset);
-  return std::nullopt;
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseAggregateInstruction& operation) {
-  RuntimeAggregate& runtime = aggregates_[operation.aggregate.value()];
-  assert(VerifiedOpen(runtime.state).finalized());
-  runtime.state.reset();
-  MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Close);
   return std::nullopt;
 }
 

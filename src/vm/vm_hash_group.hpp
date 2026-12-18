@@ -84,7 +84,8 @@ class RuntimeHashGroup final {
   // existing group. Returns true if the group was found and all aggregates were stepped (with any
   // slow-aggregate error reported via `status_out`), or false if the key missed / is non-integer
   // (guaranteed zero side effects on false).
-  [[nodiscard]] bool TryStepFastIntHit(std::span<const SqlValue> values, Status& status_out) {
+  [[nodiscard]] bool TryStepFastIntHit(std::span<const SqlValue> values, Status& status_out,
+                                       bool* used_slow_out = nullptr) {
     if (!config_->single_binary_key || buckets_.empty()) {
       return false;
     }
@@ -116,6 +117,9 @@ class RuntimeHashGroup final {
           AggregateStepEffect effect = AggregateStepEffect::NoRepresentativePreference;
           if (!(agg.arg_count == 0U && agg.function->TryStepCountStarFast(agg_states_[base + i])) &&
               !agg.function->TryStepFast(agg_states_[base + i], args, effect)) {
+            if (used_slow_out != nullptr) {
+              *used_slow_out = true;
+            }
             status_out = StepAggregatesAt(
                 std::span<AggregateState>{agg_states_}.subspan(base, agg_count), values, i);
             return true;
@@ -130,7 +134,8 @@ class RuntimeHashGroup final {
 
   // Ultra-fast zero-allocation inline path for single-column BINARY TEXT group keys hitting an
   // existing group (with 1-slot consecutive-key cache for clustered outer-join keys).
-  [[nodiscard]] bool TryStepFastTextHit(std::span<const SqlValue> values, Status& status_out) {
+  [[nodiscard]] bool TryStepFastTextHit(std::span<const SqlValue> values, Status& status_out,
+                                        bool* used_slow_out = nullptr) {
     if (!config_->single_binary_key || buckets_.empty()) {
       return false;
     }
@@ -153,6 +158,9 @@ class RuntimeHashGroup final {
         AggregateStepEffect effect = AggregateStepEffect::NoRepresentativePreference;
         if (!(agg.arg_count == 0U && agg.function->TryStepCountStarFast(agg_states_[base + i])) &&
             !agg.function->TryStepFast(agg_states_[base + i], args, effect)) {
+          if (used_slow_out != nullptr) {
+            *used_slow_out = true;
+          }
           status_out = StepAggregatesAt(
               std::span<AggregateState>{agg_states_}.subspan(base, agg_count), values, i);
           return true;

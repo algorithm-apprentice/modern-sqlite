@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <compare>
 #include <cstddef>
@@ -469,8 +470,9 @@ void AppendAggregateText(GroupConcatAggregateState& state, std::string_view text
     return SqlValue::Integer(integer < 0 ? -integer : integer);
   }
 
-  const double real = SqlValueAccess::RealNumber(value);
-  return SqlValue::Real(real < 0.0 ? -real : real);
+  const auto bits = std::bit_cast<std::uint64_t>(SqlValueAccess::RealNumber(value));
+  const std::uint64_t mag = bits & 0x7fffffffffffffffULL;
+  return SqlValue::Real(std::bit_cast<double>(mag != 0ULL ? mag : bits));
 }
 
 [[nodiscard]] Result<SqlValue> ConvertAsciiCase(std::span<const SqlValue> arguments,

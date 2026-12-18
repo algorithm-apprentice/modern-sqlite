@@ -192,6 +192,64 @@ inline void CopySmallRecordBytes(std::byte* dst, const void* src, std::size_t n)
   return false;
 }
 
+enum class FastReadFieldStatus : std::uint8_t {
+  Handled,
+  Fallback,
+  Error,
+};
+
+[[nodiscard]] inline FastReadFieldStatus TryReadFastLocalRecordField(
+    RuntimeCursor& rt, std::uint32_t record_field, std::uint32_t column_cache_counter,
+    bool allow_format4_ints, std::size_t max_value_bytes, SqlValue& dst,
+    std::optional<Error>& error_out) {
+  const bool already_reset =
+      rt.fast_columns_ready || (rt.column_cache_status == column_cache_counter);
+  const bool use_inline = !already_reset && record_field <= 3U;
+  const FastRecordScalar col =
+      use_inline ? TryReadInlineRecordField(rt.row_bytes, record_field, allow_format4_ints)
+                 : rt.columns.TryReadLocalScalar(rt.row_bytes, record_field, already_reset,
+                                                 allow_format4_ints);
+  if (col.kind == FastRecordScalarKind::Fallback) {
+    return FastReadFieldStatus::Fallback;
+  }
+  if (!use_inline) {
+    rt.fast_columns_ready = true;
+  }
+  switch (col.kind) {
+    case FastRecordScalarKind::Integer:
+      SqlValueAccess::SetInteger(dst, col.integer_value);
+      return FastReadFieldStatus::Handled;
+    case FastRecordScalarKind::Null:
+      SqlValueAccess::SetNull(dst);
+      return FastReadFieldStatus::Handled;
+    case FastRecordScalarKind::Real:
+      SqlValueAccess::SetReal(dst, col.real_value);
+      return FastReadFieldStatus::Handled;
+    case FastRecordScalarKind::Text:
+    case FastRecordScalarKind::Blob: {
+      if (col.bytes_value.size() > max_value_bytes) {
+        return FastReadFieldStatus::Fallback;
+      }
+      Status copied =
+          col.kind == FastRecordScalarKind::Text
+              ? SqlValueAccess::CopyText(
+                    dst,
+                    Utf8View{std::string_view{reinterpret_cast<const char*>(col.bytes_value.data()),
+                                              col.bytes_value.size()}})
+              : SqlValueAccess::CopyBlob(dst, col.bytes_value);
+      if (!copied.has_value()) {
+        error_out.emplace(std::move(copied.error()));
+        return FastReadFieldStatus::Error;
+      }
+      return FastReadFieldStatus::Handled;
+    }
+    case FastRecordScalarKind::Missing:
+    case FastRecordScalarKind::Fallback:
+      return FastReadFieldStatus::Fallback;
+  }
+  return FastReadFieldStatus::Fallback;
+}
+
 }  // namespace modern_sqlite::vm_detail
 
 #endif  // MODERN_SQLITE_SRC_VM_VM_RECORD_FAST_HPP_
