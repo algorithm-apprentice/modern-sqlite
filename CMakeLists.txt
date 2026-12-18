@@ -280,6 +280,7 @@ set(
     src/optimizer/index_analysis.cpp
     src/optimizer/partial_index_implication.cpp
     src/optimizer/physical_plan.cpp
+    src/optimizer/physical_plan_explain.cpp
     src/optimizer/predicate_analysis.cpp
     src/optimizer/where_loop_candidates.cpp
     src/optimizer/where_loop_solver.cpp
@@ -1606,6 +1607,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/optimizer/index_analysis.cpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/partial_index_implication.cpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/physical_plan.cpp"
+  "${PROJECT_SOURCE_DIR}/src/optimizer/physical_plan_explain.cpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/physical_plan_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/predicate_analysis.cpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/where_loop_builder.hpp"
