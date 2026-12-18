@@ -602,6 +602,28 @@ class SmallList final {
   return FastOpCode::FallbackOrig;
 }
 
+[[nodiscard]] constexpr bool EvaluateIndexRangeEnd(std::strong_ordering ordering,
+                                                   std::uint8_t flags) noexcept {
+  if ((flags & kFastOpFlagIndexDesc) != 0U) {
+    ordering = ordering == std::strong_ordering::less      ? std::strong_ordering::greater
+               : ordering == std::strong_ordering::greater ? std::strong_ordering::less
+                                                           : std::strong_ordering::equal;
+  }
+  const auto mode =
+      static_cast<IndexRangeEndMode>((static_cast<std::uint32_t>(flags) >> 1U) & 0x03U);
+  switch (mode) {
+    case IndexRangeEndMode::Inclusive:
+      return ordering == std::strong_ordering::greater;
+    case IndexRangeEndMode::Exclusive:
+      return ordering != std::strong_ordering::less;
+    case IndexRangeEndMode::ReverseInclusive:
+      return ordering == std::strong_ordering::less;
+    case IndexRangeEndMode::ReverseExclusive:
+      return ordering != std::strong_ordering::greater;
+  }
+  return false;
+}
+
 }  // namespace modern_sqlite::vm_detail
 
 #endif  // MODERN_SQLITE_SRC_VM_VM_FAST_OPS_HPP_

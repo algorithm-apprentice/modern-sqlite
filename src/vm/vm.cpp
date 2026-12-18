@@ -1344,33 +1344,4 @@ Status Vm::Reset() {
   }
 }
 
-bool Vm::Impl::ExecFastCopyFlatValue(const vm_detail::FastOp& op,
-                                     std::uint64_t step_instruction_count, SqlValue& dst,
-                                     const SqlValue& src) {
-  if (src.type() == SqlValueType::Text) {
-    const Utf8View tv = SqlValueAccess::Text(src);
-    if (tv.bytes().size() > limits_.maximum_value_bytes) {
-      return FailFastStep(op.orig_pc,
-                          VmError(ErrorCode::TooLarge, "record field exceeds the VM value limit"),
-                          step_instruction_count);
-    }
-    auto copied = SqlValueAccess::CopyText(dst, tv);
-    if (!copied.has_value()) {
-      return FailFastStep(op.orig_pc, std::move(copied.error()), step_instruction_count);
-    }
-    return true;
-  }
-  const ByteView bv = SqlValueAccess::Blob(src);
-  if (bv.size() > limits_.maximum_value_bytes) {
-    return FailFastStep(op.orig_pc,
-                        VmError(ErrorCode::TooLarge, "record field exceeds the VM value limit"),
-                        step_instruction_count);
-  }
-  auto copied = SqlValueAccess::CopyBlob(dst, bv);
-  if (!copied.has_value()) {
-    return FailFastStep(op.orig_pc, std::move(copied.error()), step_instruction_count);
-  }
-  return true;
-}
-
 }  // namespace modern_sqlite

@@ -308,6 +308,7 @@ set(
     src/vm/vm_cursor_mutation.cpp
     src/vm/vm_fast_ops_analysis.cpp
     src/vm/vm_fast_ops_build.cpp
+    src/vm/vm_fast_ops_capabilities.cpp
     src/vm/vm_fast_ops_exec.cpp
     src/vm/vm_fast_ops_helpers.cpp
     src/vm/vm_fast_ops_postpass.cpp
@@ -1744,6 +1745,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops_analysis.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops_build.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops_build_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops_capabilities.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops_exec.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops_helpers.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops_postpass.cpp"
