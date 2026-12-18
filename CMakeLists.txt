@@ -315,6 +315,7 @@ set(
     src/vm/vm_hash_join.cpp
     src/vm/vm_step.cpp
     src/vm/vm_window.cpp
+    src/vm/vm_window_eval.cpp
 )
 set(
   MODERN_SQLITE_SESSION_SOURCES
@@ -1753,6 +1754,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/vm/vm_record_fast.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_step.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_window.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_window_eval.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_window_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_internal.hpp"
   "${PROJECT_SOURCE_DIR}/benchmarks/read_performance.cpp"
   "${PROJECT_SOURCE_DIR}/benchmarks/native_parser_adapter.c"
