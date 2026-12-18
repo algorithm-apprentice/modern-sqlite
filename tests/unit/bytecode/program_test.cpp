@@ -7377,5 +7377,149 @@ TEST(ProgramTest, SinglePassVerifyCoversAllBufferTiersAndErrorFallback) {
   }
 }
 
+TEST(BytecodeProgramTest, SwarIsValidTextAndExtraDatabasesSummary) {
+  // 1. SWAR 8-byte IsValidText: NUL rejection at every byte offset 0..16 in symbols
+  // (allow_nul=false)
+  //    and valid/invalid UTF-8 at exact 8-byte, 16-byte, and tail positions.
+  for (std::size_t pos = 0U; pos < 17U; ++pos) {
+    std::string with_nul(17U, 'a');
+    with_nul[pos] = '\0';
+    ProgramInput inp;
+    inp.symbols = {with_nul};
+    inp.instructions = {HaltInstruction{}};
+    const auto res = BytecodeProgram::Create(inp);
+    ASSERT_FALSE(res.has_value()) << "NUL at pos=" << pos;
+    EXPECT_EQ(ProgramErrorCode::InvalidText, res.error().code) << "NUL at pos=" << pos;
+  }
+  // Empty symbol is rejected (allow_empty=false); empty result column name is accepted.
+  {
+    ProgramInput empty_sym;
+    empty_sym.symbols = {""};
+    empty_sym.instructions = {HaltInstruction{}};
+    const auto res = BytecodeProgram::Create(empty_sym);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(ProgramErrorCode::InvalidText, res.error().code);
+
+    ProgramInput empty_col;
+    empty_col.result_columns = {IntegerResultColumn("")};
+    empty_col.instructions = {HaltInstruction{}};
+    EXPECT_TRUE(BytecodeProgram::Create(empty_col).has_value());
+  }
+  for (std::size_t len : {std::size_t{1U}, std::size_t{7U}, std::size_t{8U}, std::size_t{9U},
+                          std::size_t{16U}, std::size_t{23U}}) {
+    ProgramInput ok_inp;
+    ok_inp.symbols = {std::string(len, 'x')};
+    ok_inp.result_columns = {IntegerResultColumn(std::string(len, 'y'))};
+    ok_inp.instructions = {HaltInstruction{}};
+    EXPECT_TRUE(BytecodeProgram::Create(ok_inp).has_value()) << "len=" << len;
+  }
+  for (std::size_t pos : {std::size_t{0U}, std::size_t{7U}, std::size_t{8U}, std::size_t{15U}}) {
+    std::string bad_utf8(16U, 'a');
+    bad_utf8[pos] = static_cast<char>(0xFFU);
+    ProgramInput inp;
+    inp.symbols = {bad_utf8};
+    inp.instructions = {HaltInstruction{}};
+    const auto res = BytecodeProgram::Create(inp);
+    ASSERT_FALSE(res.has_value()) << "bad UTF-8 at pos=" << pos;
+    EXPECT_EQ(ProgramErrorCode::InvalidText, res.error().code);
+  }
+  // Valid multi-byte UTF-8 across SWAR boundaries is accepted; embedded NUL in result column is
+  // rejected.
+  {
+    ProgramInput utf8_inp;
+    utf8_inp.symbols = {"\xC3\xA9_utf8_01234567"};
+    utf8_inp.result_columns = {IntegerResultColumn("01234567_\xC3\xA9")};
+    utf8_inp.instructions = {HaltInstruction{}};
+    EXPECT_TRUE(BytecodeProgram::Create(utf8_inp).has_value());
+
+    std::string nul_col = "col_01234567";
+    nul_col[8] = '\0';
+    ProgramInput nul_inp;
+    nul_inp.result_columns = {IntegerResultColumn(nul_col)};
+    nul_inp.instructions = {HaltInstruction{}};
+    const auto res = BytecodeProgram::Create(nul_inp);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(ProgramErrorCode::InvalidText, res.error().code);
+  }
+
+  // 2. Cached ProgramExecutionSummary::uses_extra_databases across const-ref Create, move Create,
+  //    Builder, and Pool reuse.
+  auto make_read_cursor = [](std::uint16_t db_idx) {
+    ReadCursorDescriptor desc = RowIdCursorDescriptor();
+    desc.database_index = db_idx;
+    return desc;
+  };
+  {
+    ProgramInput main_only;
+    main_only.cursors = {make_read_cursor(0U)};
+    main_only.instructions = {HaltInstruction{}};
+    const auto prog_copy = BytecodeProgram::Create(main_only);
+    ASSERT_TRUE(prog_copy.has_value());
+    EXPECT_FALSE(prog_copy->uses_extra_databases());
+    const auto prog_move = BytecodeProgram::Create(std::move(main_only));
+    ASSERT_TRUE(prog_move.has_value());
+    EXPECT_FALSE(prog_move->uses_extra_databases());
+  }
+  {
+    ProgramInput attached_read;
+    attached_read.cursors = {make_read_cursor(0U), make_read_cursor(1U)};
+    attached_read.instructions = {HaltInstruction{}};
+    const auto prog_copy = BytecodeProgram::Create(attached_read);
+    ASSERT_TRUE(prog_copy.has_value());
+    EXPECT_TRUE(prog_copy->uses_extra_databases());
+    const auto prog_move = BytecodeProgram::Create(std::move(attached_read));
+    ASSERT_TRUE(prog_move.has_value());
+    EXPECT_TRUE(prog_move->uses_extra_databases());
+  }
+  {
+    RecycledProgramStorage pool;
+    std::optional<ProgramBuilder> b1;
+    ASSERT_TRUE(pool.EmplaceBuilder(b1, SchemaVersionRequirement{}, ProgramResourceCounts{}, {})
+                    .has_value());
+    ASSERT_TRUE(b1->AddCursor(make_read_cursor(2U)).has_value());
+    ASSERT_TRUE(b1->Append(HaltInstruction{}).has_value());
+    auto p1 = pool.BuildShared(std::move(*b1), {});
+    ASSERT_TRUE(p1.has_value());
+    EXPECT_TRUE((*p1)->uses_extra_databases());
+    pool.TryRecycle(*p1);
+
+    // Reusing the pooled slot for a main-only program must reset uses_extra_databases to false.
+    std::optional<ProgramBuilder> b2;
+    ASSERT_TRUE(pool.EmplaceBuilder(b2, SchemaVersionRequirement{}, ProgramResourceCounts{}, {})
+                    .has_value());
+    ASSERT_TRUE(b2->AddCursor(make_read_cursor(0U)).has_value());
+    ASSERT_TRUE(b2->Append(HaltInstruction{}).has_value());
+    auto p2 = pool.BuildShared(std::move(*b2), {});
+    ASSERT_TRUE(p2.has_value());
+    EXPECT_FALSE((*p2)->uses_extra_databases());
+  }
+  {
+    // Attached write cursor (database_index != 0) must set uses_extra_databases=true and
+    // writes_main_database=false when main is not written.
+    WriteCursorDescriptor wdesc{
+        .root_page = RootPageNumber(2),
+        .columns = {WriteColumnDescriptor{.affinity = TypeAffinity::Integer}},
+        .index_columns = {},
+        .storage = WriteCursorStorageKind::RowIdTable,
+        .database_index = 1U,
+    };
+    ProgramInput attached_write;
+    attached_write.statement_kind = ProgramStatementKind::Insert;
+    attached_write.transaction_access = ProgramTransactionAccess::Write;
+    attached_write.mutation_result.publishes_changes = true;
+    attached_write.mutation_result.publishes_last_insert_rowid = true;
+    attached_write.write_cursors = {wdesc};
+    attached_write.instructions = {HaltInstruction{}};
+    const auto prog_w = BytecodeProgram::Create(attached_write);
+    ASSERT_TRUE(prog_w.has_value());
+    EXPECT_TRUE(prog_w->uses_extra_databases());
+    EXPECT_FALSE(prog_w->writes_main_database());
+    const auto prog_wm = BytecodeProgram::Create(std::move(attached_write));
+    ASSERT_TRUE(prog_wm.has_value());
+    EXPECT_TRUE(prog_wm->uses_extra_databases());
+    EXPECT_FALSE(prog_wm->writes_main_database());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

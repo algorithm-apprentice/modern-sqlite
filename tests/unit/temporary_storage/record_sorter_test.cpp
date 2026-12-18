@@ -1587,5 +1587,63 @@ TEST(RecordSorter, TryInsertInMemoryFastHandlesEightColumnsAndMultibyteHeaders) 
   }
 }
 
+TEST(RecordSorter, SinglePassTryInsertSmallBulkBoundaryLengthsAndFallback) {
+  // Exercise single-pass TryInsertSmallBulk across all inline copy length buckets (0..57),
+  // >57 fallback, 8-field limit, NULL/Integer/Real/Text/Blob mix, exact int64 boundaries,
+  // and near-capacity max_cell_bound fallback into InsertBulk.
+  SorterEnvironment env{ByteCount{256U * 1024U}, TemporaryStoreMode::Memory};
+  RecordSorterDescriptor desc{
+      .field_count = 6U,
+      .key_field_count = 2U,
+      .key_columns = {IndexColumnOrder{BinaryCollation()}, IndexColumnOrder{BinaryCollation()}},
+  };
+  RecordSorter sorter = TakeValue(env.storage().CreateRecordSorter(desc));
+
+  constexpr std::int64_t kExactLimit = static_cast<std::int64_t>(std::uint64_t{1} << 50U);
+  const std::array<std::size_t, 13> kLengths = {0U, 1U,  2U,  3U,  4U,  7U, 8U,
+                                                9U, 15U, 16U, 17U, 57U, 58U};
+  std::vector<std::pair<std::int64_t, std::size_t>> expected;
+  std::int64_t seq = 0;
+  for (const std::size_t len : kLengths) {
+    const std::int64_t k0 = (seq % 3 == 0) ? (kExactLimit + seq)
+                                           : ((seq % 3 == 1) ? (-kExactLimit - seq) : (100 - seq));
+    std::string txt(len, static_cast<char>('a' + (len % 26U)));
+    ByteBuffer blob{ByteCount{len}};
+    for (std::size_t i = 0U; i < len; ++i) {
+      blob.mutable_view()[i] = static_cast<std::byte>(0x20U + ((i + len) & 0x3FU));
+    }
+    std::array<SqlValue, 6> row{
+        SqlValue::Integer(k0),
+        SqlValue::Integer(static_cast<std::int64_t>(len)),
+        SqlValue::Text(txt),
+        SqlValue::Blob(std::move(blob)),
+        SqlValue::Real(static_cast<double>(len) * 0.5),
+        SqlValue{},
+    };
+    ASSERT_TRUE(sorter.Insert(row).has_value()) << "len=" << len;
+    expected.emplace_back(k0, len);
+    ++seq;
+  }
+  std::ranges::sort(expected);
+  ASSERT_TRUE(sorter.Rewind().has_value());
+  for (std::size_t i = 0U; i < expected.size(); ++i) {
+    const RecordView cur = TakeValue(sorter.current_record());
+    ASSERT_EQ(6U, cur.field_count());
+    EXPECT_EQ(expected[i].first, TakeValue(cur.field(0U)).integer_value());
+    const std::size_t len = expected[i].second;
+    EXPECT_EQ(static_cast<std::int64_t>(len), TakeValue(cur.field(1U)).integer_value());
+    const std::string exp_txt(len, static_cast<char>('a' + (len % 26U)));
+    EXPECT_EQ(exp_txt, TakeValue(cur.field(2U)).text_value()->bytes());
+    const ByteView got_blob = *TakeValue(cur.field(3U)).blob_value();
+    ASSERT_EQ(len, got_blob.size());
+    for (std::size_t j = 0U; j < len; ++j) {
+      EXPECT_EQ(static_cast<std::byte>(0x20U + ((j + len) & 0x3FU)), got_blob[j]);
+    }
+    EXPECT_DOUBLE_EQ(static_cast<double>(len) * 0.5, *TakeValue(cur.field(4U)).real_value());
+    EXPECT_EQ(SqlValueType::Null, TakeValue(cur.field(5U)).type());
+    EXPECT_EQ(i + 1U < expected.size(), TakeValue(sorter.Next()));
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

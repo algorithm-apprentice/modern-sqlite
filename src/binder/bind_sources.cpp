@@ -1810,11 +1810,17 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
         table->database_index == kMainDatabaseIndex
             ? catalog_->schema_name()
             : catalog_->SchemaNameForDatabase(table->database_index).value_or(table->schema_name);
-    for (std::size_t index = 0; index < table->columns.size(); ++index) {
-      const CatalogColumn& column = table->columns[index];
+    const CatalogColumn* const cols_ptr = table->columns.data();
+    const std::size_t col_n = table->columns.size();
+    const bool has_rid_alias = table->rowid_alias.has_value();
+    const std::size_t rid_alias_val = has_rid_alias ? table->rowid_alias->value : 0U;
+    const BoundSourceId sid = *source_id;
+    const std::string_view tbl_name = table->name;
+    for (std::size_t index = 0; index < col_n; ++index) {
+      const CatalogColumn& column = cols_ptr[index];
       impl_->source_columns.emplace_back(BoundSourceColumn{
-          .source = *source_id,
-          .rowid_alias = table->rowid_alias == ColumnId{index},
+          .source = sid,
+          .rowid_alias = has_rid_alias && rid_alias_val == index,
           .name = column.name,
           .declared_type = column.declared_type.has_value()
                                ? std::optional<std::string_view>{*column.declared_type}
@@ -1826,7 +1832,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           .source_column_begin = column_begin,
           .is_virtual_column = column.is_virtual(),
           .origin_database = table_db,
-          .origin_table = table->name,
+          .origin_table = tbl_name,
           .origin_column = column.name,
       });
     }

@@ -263,7 +263,7 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
         rb += dyn_r;
       }
     }
-    if (simple_ok) {
+    if (simple_ok && !input.symbols.empty()) {
       for (const auto& symbol : input.symbols) {
         if (symbol.capacity() > 4096U) {
           simple_ok = false;
@@ -273,7 +273,7 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
         rb += symbol.capacity();
       }
     }
-    if (simple_ok) {
+    if (simple_ok && !input.cursors.empty()) {
       for (const auto& cursor : input.cursors) {
         if (cursor.fields.capacity() > 4096U || cursor.index_columns.capacity() > 4096U) {
           simple_ok = false;
@@ -285,7 +285,7 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
               (cursor.index_columns.capacity() * sizeof(IndexColumnMetadata));
       }
     }
-    if (simple_ok) {
+    if (simple_ok && !input.sorters.empty()) {
       for (const auto& sorter : input.sorters) {
         if (sorter.key_columns.capacity() > 1024U) {
           simple_ok = false;
@@ -295,7 +295,7 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
         rb += sorter.key_columns.capacity() * sizeof(OrderingColumnMetadata);
       }
     }
-    if (simple_ok) {
+    if (simple_ok && !input.top_ns.empty()) {
       for (const auto& top_n : input.top_ns) {
         if (top_n.key_columns.capacity() > 1024U) {
           simple_ok = false;
@@ -305,7 +305,7 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
         rb += top_n.key_columns.capacity() * sizeof(OrderingColumnMetadata);
       }
     }
-    if (simple_ok) {
+    if (simple_ok && !input.relations.empty()) {
       for (const auto& rel : input.relations) {
         if (rel.key_columns.capacity() > 1024U) {
           simple_ok = false;
@@ -315,7 +315,7 @@ OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
         rb += rel.key_columns.capacity() * sizeof(OrderingColumnMetadata);
       }
     }
-    if (simple_ok) {
+    if (simple_ok && !input.hash_groups.empty()) {
       for (const auto& hg : input.hash_groups) {
         if (hg.key_columns.capacity() > 1024U || hg.aggregates.capacity() > 1024U ||
             hg.aggregate_has_filter.capacity() > 1024U) {
@@ -900,7 +900,8 @@ ProgramResult<void> CheckExecutionMetadata(const ProgramInput& input) {
   return {};
 }
 
-ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
+ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra_databases_out) {
+  bool uses_extra_databases = false;
   const auto check_ordering_columns = [&](std::span<const OrderingColumnMetadata> columns,
                                           std::size_t descriptor_index) -> ProgramResult<void> {
     for (const OrderingColumnMetadata& column : columns) {
@@ -949,6 +950,9 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
 
   for (std::size_t cursor_index = 0; cursor_index < input.cursors.size(); ++cursor_index) {
     const auto& cursor = input.cursors[cursor_index];
+    if (cursor.database_index != 0U) {
+      uses_extra_databases = true;
+    }
     const bool ephemeral = IsEphemeralCursor(cursor.storage);
     const bool virtual_table = cursor.storage == CursorStorageKind::VirtualTable;
     if ((ephemeral || virtual_table) ? cursor.root_page.value() != 0U
@@ -1067,10 +1071,16 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
                                        ProgramError::kNoInstruction, aggregate_index));
       }
     }
+    if (uses_extra_databases_out != nullptr) {
+      *uses_extra_databases_out = uses_extra_databases;
+    }
     return {};
   }
   for (std::size_t cursor_index = 0; cursor_index < input.write_cursors.size(); ++cursor_index) {
     const WriteCursorDescriptor& cursor = input.write_cursors[cursor_index];
+    if (cursor.database_index != 0U) {
+      uses_extra_databases = true;
+    }
     const bool root_is_valid =
         cursor.pending_root ? cursor.root_page.value() == 0 : cursor.root_page.value() != 0;
     if (!root_is_valid) {
@@ -1418,6 +1428,9 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
         }
       }
     }
+  }
+  if (uses_extra_databases_out != nullptr) {
+    *uses_extra_databases_out = uses_extra_databases;
   }
   return {};
 }

@@ -2118,9 +2118,12 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
       const std::size_t target_sz = target.size();
       const std::byte* const copy_ptr = target_copy.data();
       std::array<const std::byte*, kMaximumCellSources> resolved_bases{};
+      const ByteView* const sources_ptr = mutable_cells->sources_.data();
+      const ByteView* const staged_ptr = mutable_cells->staged_sources_.data();
+      const std::byte** const rb_ptr = resolved_bases.data();
       for (std::size_t slot = 0U; slot < kMaximumCellSources; ++slot) {
-        const ByteView src = mutable_cells->sources_[slot];
-        resolved_bases[slot] =
+        const ByteView src = sources_ptr[slot];
+        rb_ptr[slot] =
             (src.data() == target_ptr && src.size() == target_sz) ? copy_ptr : src.data();
       }
       const std::byte* const* const bases = resolved_bases.data();
@@ -2131,7 +2134,7 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
         const std::byte* src_ptr = nullptr;
         std::size_t cell_sz = 0U;
         if (loc.flags == static_cast<std::uint8_t>(CellLocatorFlags::Staged)) [[unlikely]] {
-          const ByteView staged = mutable_cells->staged_sources_[loc.source_slot];
+          const ByteView staged = staged_ptr[loc.source_slot];
           src_ptr = staged.data();
           cell_sz = staged.size();
         } else {
@@ -2148,7 +2151,7 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
               }
             }
             if (sz == 0U) [[unlikely]] {
-              const ByteView src = mutable_cells->sources_[loc.source_slot];
+              const ByteView src = sources_ptr[loc.source_slot];
               const bool from_target = (src.data() == target_ptr && src.size() == target_sz);
               auto slow_sz = mutable_cells->ComputeAndCacheCellSizeFromBase(
                   first + index, from_target ? target_copy : src);
@@ -2234,6 +2237,12 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
   cell_count_ = count;
   free_bytes_ = content - pointer_end;
   ClearStagedCells();
+  if (is_leaf()) {
+    if (const auto frame = owner_->Frame(owner_slot_); frame.has_value()) {
+      UpdateLeafHeaderHint(frame->get(), page_number_, geometry_, type_, header_offset_, count,
+                           content, 0U, 0U, free_bytes_);
+    }
+  }
   return {};
 }
 

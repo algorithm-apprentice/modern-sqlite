@@ -278,9 +278,37 @@ bool WritableCursor::TryFastReplaceCurrentTable(ByteView payload) noexcept {
       return false;
     }
     owner_->NoteMutation();
-    if (!payload.empty()) {
-      std::memmove(writable.data() + static_cast<std::ptrdiff_t>(found_offset), payload.data(),
-                   payload.size());
+    const std::size_t psz = payload.size();
+    if (psz != 0U) {
+      std::byte* const wdst = writable.data();
+      std::byte* const out_ptr = wdst + static_cast<std::ptrdiff_t>(found_offset);
+      const std::byte* const src_ptr = payload.data();
+      if (psz <= 16U) [[likely]] {
+        if (psz <= 3U) {
+          const std::byte b0 = src_ptr[0];
+          const std::byte b1 = src_ptr[psz >> 1U];
+          const std::byte b2 = src_ptr[psz - 1U];
+          out_ptr[0] = b0;
+          out_ptr[psz >> 1U] = b1;
+          out_ptr[psz - 1U] = b2;
+        } else if (psz <= 8U) {
+          std::uint32_t lo = 0U;
+          std::uint32_t hi = 0U;
+          std::memcpy(&lo, src_ptr, 4U);
+          std::memcpy(&hi, src_ptr + (psz - 4U), 4U);
+          std::memcpy(out_ptr, &lo, 4U);
+          std::memcpy(out_ptr + (psz - 4U), &hi, 4U);
+        } else {
+          std::uint64_t lo = 0U;
+          std::uint64_t hi = 0U;
+          std::memcpy(&lo, src_ptr, 8U);
+          std::memcpy(&hi, src_ptr + (psz - 8U), 8U);
+          std::memcpy(out_ptr, &lo, 8U);
+          std::memcpy(out_ptr + (psz - 8U), &hi, 8U);
+        }
+      } else {
+        std::memmove(out_ptr, src_ptr, psz);
+      }
     }
     return true;
   }
@@ -290,8 +318,7 @@ bool WritableCursor::TryFastReplaceCurrentTable(ByteView payload) noexcept {
   if (ptr_off + 2U > page_bytes.size()) {
     return false;
   }
-  const std::size_t old_cell_offset =
-      LoadBigEndian<std::uint16_t>(page_bytes.subspan(ptr_off, 2U).first<2U>());
+  const std::size_t old_cell_offset = LoadBe16Unchecked(page_bytes.data() + ptr_off);
   const std::size_t old_cell_end =
       static_cast<std::size_t>(existing_local.data() - page_bytes.data()) + existing_local.size();
   if (old_cell_end < old_cell_offset || old_cell_end > usable_size) {
@@ -358,8 +385,9 @@ bool WritableCursor::TryFastReplaceCurrentTable(ByteView payload) noexcept {
           return false;
         }
         owner_->NoteMutation();
-        write_new_cell(writable.data(), old_cell_offset);
-        writable[hdr + 7U] = static_cast<std::byte>(recorded_frags + diff);
+        std::byte* const wdst = writable.data();
+        write_new_cell(wdst, old_cell_offset);
+        wdst[hdr + 7U] = static_cast<std::byte>(recorded_frags + diff);
         const std::optional<std::size_t> updated_free =
             cached_free.has_value() ? std::optional<std::size_t>{*cached_free + diff}
                                     : std::nullopt;
@@ -424,11 +452,11 @@ bool WritableCursor::TryFastReplaceCurrentTable(ByteView payload) noexcept {
   owner_->NoteMutation();
   ApplyLeafFreeSpace(writable, hdr, plan);
   const std::size_t new_offset = plan.updated_content_offset - new_cell_size;
-  write_new_cell(writable.data(), new_offset);
-  StoreBigEndian<std::uint16_t>(writable.subspan(hdr + 5U, 2U).first<2U>(),
-                                static_cast<std::uint16_t>(new_offset == 65536U ? 0U : new_offset));
-  StoreBigEndian<std::uint16_t>(writable.subspan(ptr_off, 2U).first<2U>(),
-                                static_cast<std::uint16_t>(new_offset));
+  std::byte* const wdst = writable.data();
+  write_new_cell(wdst, new_offset);
+  StoreBe16Unchecked(wdst + hdr + 5U,
+                     static_cast<std::uint16_t>(new_offset == 65536U ? 0U : new_offset));
+  StoreBe16Unchecked(wdst + ptr_off, static_cast<std::uint16_t>(new_offset));
   const std::optional<std::size_t> final_free =
       plan.new_free_bytes >= new_cell_size
           ? std::optional<std::size_t>{plan.new_free_bytes - new_cell_size}
@@ -537,11 +565,11 @@ bool WritableCursor::TryFastDeleteCurrentTableAndNext(bool& has_next_out) noexce
   }
   owner_->NoteMutation();
   if (plan.empties_root) {
-    std::memset(writable.data() + static_cast<std::ptrdiff_t>(hdr + 1U), 0, 4U);
-    writable[hdr + 7U] = std::byte{0};
-    StoreBigEndian<std::uint16_t>(
-        writable.subspan(hdr + 5U, 2U).first<2U>(),
-        static_cast<std::uint16_t>(usable_size == 65536U ? 0U : usable_size));
+    std::byte* const wdst = writable.data();
+    std::memset(wdst + static_cast<std::ptrdiff_t>(hdr + 1U), 0, 4U);
+    wdst[hdr + 7U] = std::byte{0};
+    StoreBe16Unchecked(wdst + hdr + 5U,
+                       static_cast<std::uint16_t>(usable_size == 65536U ? 0U : usable_size));
     UpdateLeafHeaderHintWithKey(frame->get(), hint_key, BtreePageType::LeafTable, hdr, 0U,
                                 usable_size, 0U, 0U, usable_size - (hdr + 8U));
     InvalidatePosition();
@@ -550,16 +578,226 @@ bool WritableCursor::TryFastDeleteCurrentTableAndNext(bool& has_next_out) noexce
   }
   ApplyLeafFreeSpace(writable, hdr, plan);
   const std::size_t new_count = plan.cell_count - 1U;
-  std::memmove(writable.data() + static_cast<std::ptrdiff_t>(ptr_off),
-               writable.data() + static_cast<std::ptrdiff_t>(ptr_off + 2U),
-               2U * (new_count - current_index_));
-  StoreBigEndian<std::uint16_t>(writable.subspan(hdr + 3U, 2U).first<2U>(),
-                                static_cast<std::uint16_t>(new_count));
+  std::byte* const wdst = writable.data();
+  std::memmove(wdst + static_cast<std::ptrdiff_t>(ptr_off),
+               wdst + static_cast<std::ptrdiff_t>(ptr_off + 2U), 2U * (new_count - current_index_));
+  StoreBe16Unchecked(wdst + hdr + 3U, static_cast<std::uint16_t>(new_count));
   UpdateLeafHeaderHintWithKey(frame->get(), hint_key, BtreePageType::LeafTable, hdr, new_count,
                               plan.updated_content_offset, plan.updated_first_freeblock,
                               plan.new_fragments, plan.new_free_bytes);
   frames_[frame_count_ - 1U].child_index = current_index_;
   has_next_out = true;
+  return true;
+}
+
+bool PlanLeafFreeSpaceUnknownFree(ByteView ro, LeafFreeSpaceRequest req,
+                                  LeafFreeSpaceUnknownCtx ctx, LeafFreeSpacePlan& out) noexcept {
+  const std::byte* const base = ro.data();
+  const auto load32 = [base](std::size_t off) noexcept -> std::uint32_t {
+    std::uint32_t raw = 0U;
+    std::memcpy(&raw, base + off, sizeof(raw));
+    return std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
+  };
+  const std::size_t max_fb = ctx.usable - 4U;
+  std::size_t prev_link = ctx.hdr + 1U;
+  std::size_t prev_end = 0U;
+  bool has_prev = false;
+  std::size_t next_after = 0U;
+  std::size_t next_after_size = 0U;
+  std::size_t next_after_next = 0U;
+  std::size_t total_fb_bytes = 0U;
+  bool found_insert = false;
+  std::size_t cur = ctx.first_fb;
+  if (cur != 0U && (cur < ctx.content_offset || cur > max_fb)) {
+    return false;
+  }
+  while (cur != 0U) {
+    const std::uint32_t fb_hdr = load32(cur);
+    const std::size_t fb_next = fb_hdr >> 16U;
+    const std::size_t fb_size = fb_hdr & 0xFFFFU;
+    if (fb_size < 4U || fb_size > ctx.usable - cur) {
+      return false;
+    }
+    if (fb_next != 0U && (fb_next < cur + fb_size + 4U || fb_next > max_fb)) {
+      return false;
+    }
+    total_fb_bytes += fb_size;
+    if (!found_insert) {
+      if (cur < req.cell_offset) {
+        prev_link = cur;
+        prev_end = cur + fb_size;
+        has_prev = true;
+      } else {
+        next_after = cur;
+        next_after_size = fb_size;
+        next_after_next = fb_next;
+        found_insert = true;
+      }
+    }
+    cur = fb_next;
+  }
+  if (has_prev && prev_end > req.cell_offset) {
+    return false;
+  }
+  if (next_after != 0U && req.cell_offset + req.cell_size > next_after) {
+    return false;
+  }
+  std::size_t start = req.cell_offset;
+  std::size_t end = req.cell_offset + req.cell_size;
+  std::size_t frags = 0U;
+  std::size_t final_next = next_after;
+  bool coalesced_with_prev = false;
+  if (next_after != 0U && end + 3U >= next_after) {
+    frags += next_after - end;
+    end = next_after + next_after_size;
+    final_next = next_after_next;
+  }
+  if (has_prev && prev_end + 3U >= start) {
+    frags += start - prev_end;
+    start = prev_link;
+    coalesced_with_prev = true;
+  }
+  if (frags > ctx.recorded_frags || start < ctx.content_offset) {
+    return false;
+  }
+  const bool merges = (start == ctx.content_offset);
+  if (merges && prev_link != ctx.hdr + 1U) {
+    return false;
+  }
+  const std::size_t new_free_bytes = (ctx.content_offset - ctx.pointer_end) + total_fb_bytes +
+                                     ctx.recorded_frags + req.cell_size +
+                                     (req.removing_cell ? 2U : 0U);
+  if (req.removing_cell && !req.is_root) {
+    if (ctx.cell_count < 2U || new_free_bytes * 3U > ctx.usable * 2U) {
+      return false;
+    }
+  }
+  const std::size_t updated_first_fb =
+      merges ? final_next
+             : ((!coalesced_with_prev && prev_link == ctx.hdr + 1U) ? start : ctx.first_fb);
+  out = LeafFreeSpacePlan{
+      .start = start,
+      .end = end,
+      .prev_link = prev_link,
+      .next_link = final_next,
+      .new_fragments = ctx.recorded_frags - frags,
+      .new_free_bytes = new_free_bytes,
+      .content_offset = ctx.content_offset,
+      .updated_content_offset = merges ? end : ctx.content_offset,
+      .updated_first_freeblock = updated_first_fb,
+      .cell_count = ctx.cell_count,
+      .coalesced_with_prev = coalesced_with_prev,
+      .merges_into_content = merges,
+      .empties_root = false,
+  };
+  return true;
+}
+
+bool PlanLeafAllocateSpace(ByteView ro, LeafAllocRequest req, LeafAllocPlan& out) noexcept {
+  const std::size_t hdr = req.header_offset;
+  const std::size_t usable = req.usable_size;
+  if (usable < hdr + 8U || ro.size() < usable || req.cell_size < 4U ||
+      req.cell_size >= usable - 8U) {
+    return false;
+  }
+  const std::byte* const base = ro.data();
+  const auto load16 = [base](std::size_t off) noexcept -> std::size_t {
+    std::uint16_t raw = 0U;
+    std::memcpy(&raw, base + off, sizeof(raw));
+    return std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
+  };
+  const auto load32 = [base](std::size_t off) noexcept -> std::uint32_t {
+    std::uint32_t raw = 0U;
+    std::memcpy(&raw, base + off, sizeof(raw));
+    return std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
+  };
+  const std::size_t first_fb = load16(hdr + 1U);
+  std::size_t content_offset = load16(hdr + 5U);
+  if (content_offset == 0U && usable == 65536U) {
+    content_offset = 65536U;
+  }
+  const std::size_t recorded_frags = std::to_integer<std::uint8_t>(base[hdr + 7U]);
+  const std::size_t pointer_end = hdr + 8U + (req.cell_count * 2U);
+  const std::size_t ptr_delta = req.adding_cell ? 2U : 0U;
+  if (content_offset < pointer_end || content_offset > usable ||
+      content_offset - pointer_end < ptr_delta) {
+    return false;
+  }
+
+  if (first_fb != 0U) {
+    const std::size_t max_fb = usable - 4U;
+    if (first_fb < content_offset || first_fb > max_fb || first_fb < pointer_end + ptr_delta)
+        [[unlikely]] {
+      return false;
+    }
+    std::size_t prev_link = hdr + 1U;
+    std::size_t block = first_fb;
+    const std::size_t max_start = usable - req.cell_size;
+    while (block != 0U && block <= max_start) {
+      const std::uint32_t fb_hdr = load32(block);
+      const std::size_t next = fb_hdr >> 16U;
+      const std::size_t block_size = fb_hdr & 0xFFFFU;
+      if (block_size < 4U || block_size > usable - block) [[unlikely]] {
+        return false;
+      }
+      if (next != 0U && (next < block + block_size + 4U || next > max_fb)) [[unlikely]] {
+        return false;
+      }
+      if (block_size >= req.cell_size) {
+        const std::size_t excess = block_size - req.cell_size;
+        if (excess < 4U) {
+          if (recorded_frags <= 57U) {
+            out = LeafAllocPlan{
+                .alloc_offset = block,
+                .updated_content_offset = content_offset,
+                .updated_first_freeblock = (prev_link == hdr + 1U) ? next : first_fb,
+                .updated_fragments = recorded_frags + excess,
+                .patch_offset = prev_link,
+                .patch_value = next,
+                .source_fb_offset = block,
+                .source_fb_size = block_size,
+                .from_freeblock = true,
+                .update_fragments = excess != 0U,
+            };
+            return true;
+          }
+          break;
+        }
+        out = LeafAllocPlan{
+            .alloc_offset = block + excess,
+            .updated_content_offset = content_offset,
+            .updated_first_freeblock = first_fb,
+            .updated_fragments = recorded_frags,
+            .patch_offset = block + 2U,
+            .patch_value = excess,
+            .source_fb_offset = block,
+            .source_fb_size = block_size,
+            .from_freeblock = true,
+            .update_fragments = false,
+        };
+        return true;
+      }
+      prev_link = block;
+      block = next;
+    }
+  }
+
+  if (req.cell_size + ptr_delta > content_offset - pointer_end) {
+    return false;
+  }
+  const std::size_t new_offset = content_offset - req.cell_size;
+  out = LeafAllocPlan{
+      .alloc_offset = new_offset,
+      .updated_content_offset = new_offset,
+      .updated_first_freeblock = first_fb,
+      .updated_fragments = recorded_frags,
+      .patch_offset = hdr + 5U,
+      .patch_value = new_offset,
+      .source_fb_offset = 0U,
+      .source_fb_size = 0U,
+      .from_freeblock = false,
+      .update_fragments = false,
+  };
   return true;
 }
 

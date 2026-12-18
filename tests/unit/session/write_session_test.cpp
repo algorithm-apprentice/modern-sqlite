@@ -4359,5 +4359,93 @@ TEST(WriteSession, TextIndexLeafSamplePivotsStayExactAcrossInsertsDeletesAndDesc
   EXPECT_EQ("ok", ic[0][0].text_value()->bytes());
 }
 
+TEST(WriteSession, Phase30FusedIndexAndSingleStatementDmlIntegrity) {
+  WriteSession db = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(db,
+              "CREATE TABLE p30_t(id INTEGER PRIMARY KEY, k1 INTEGER NOT NULL, k2 TEXT NOT NULL,"
+              " b BLOB, r REAL, v INTEGER)");
+  ExecuteDone(db, "CREATE INDEX p30_i1 ON p30_t(k1)");
+  ExecuteDone(db, "CREATE INDEX p30_i2 ON p30_t(k2)");
+
+  // 1. Bulk inserts exercising TryBuildSmallTableRecord across text/blob lengths 0..58,
+  //    fused PrepareIndexKey + TryEncodePreparedIndexRecord, and multiple leaf splits
+  //    (RebuildFromSnapshot HeaderHint refresh).
+  ExecuteDone(db, "BEGIN");
+  {
+    auto prep = TakeValue(db.Prepare(Utf8View{"INSERT INTO p30_t VALUES (?, ?, ?, ?, ?, ?)"}));
+    ASSERT_TRUE(prep.statement.has_value());
+    WriteStatement& st = *prep.statement;
+    for (int i = 1; i <= 1200; ++i) {
+      const std::size_t len = static_cast<std::size_t>(i % 60);  // covers 0..59 (boundary 57/58)
+      std::string txt(len, static_cast<char>('a' + (i % 26)));
+      ByteBuffer blob{ByteCount{len}};
+      for (std::size_t j = 0U; j < len; ++j) {
+        blob.mutable_view()[j] = static_cast<std::byte>((i + static_cast<int>(j)) & 0x7F);
+      }
+      ASSERT_TRUE(st.Reset().has_value());
+      ASSERT_TRUE(st.Bind(1, SqlValue::Integer(i)).has_value());
+      ASSERT_TRUE(st.Bind(2, SqlValue::Integer((i * 37) % 500)).has_value());
+      ASSERT_TRUE(st.Bind(3, SqlValue::Text(txt)).has_value());
+      ASSERT_TRUE(st.Bind(4, SqlValue::Blob(std::move(blob))).has_value());
+      ASSERT_TRUE(st.Bind(5, SqlValue::Real(static_cast<double>(i) * 0.25)).has_value());
+      ASSERT_TRUE(st.Bind(6, SqlValue::Integer(i * 3)).has_value());
+      EXPECT_EQ(WriteStep::Done, TakeValue(st.Step()));
+    }
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
+  ExecuteDone(db, "COMMIT");
+
+  // 2. Single-statement UPDATE in a fresh transaction (exercises OpenWrite fast-root bind,
+  //    same-size inline small-copy replace, shrinking/growing replace, and index delete+insert
+  //    with SWAR text sample updates + freeblock reuse).
+  ExecuteDone(db, "BEGIN");
+  ExecuteDone(db, "UPDATE p30_t SET k1 = k1 + 1, v = v + 10 WHERE id <= 600");
+  ExecuteDone(db,
+              "UPDATE p30_t SET k2 = CASE WHEN id % 3 = 0 THEN 'z' ELSE k2 || '_u' END "
+              "WHERE id <= 400");
+  ExecuteDone(db, "COMMIT");
+
+  // 3. UPSERT + DELETE exercising inline TryRunFastOps write fast paths and index cleanup.
+  ExecuteDone(db, "BEGIN");
+  {
+    auto prep = TakeValue(db.Prepare(Utf8View{
+        "INSERT INTO p30_t VALUES (?, ?, ?, X'010203', 1.5, ?) "
+        "ON CONFLICT(id) DO UPDATE SET k1 = excluded.k1, k2 = excluded.k2, v = excluded.v"}));
+    ASSERT_TRUE(prep.statement.has_value());
+    WriteStatement& st = *prep.statement;
+    for (int i = 1; i <= 300; ++i) {
+      ASSERT_TRUE(st.Reset().has_value());
+      ASSERT_TRUE(st.Bind(1, SqlValue::Integer(i)).has_value());
+      ASSERT_TRUE(st.Bind(2, SqlValue::Integer((i * 19) % 500)).has_value());
+      ASSERT_TRUE(st.Bind(3, SqlValue::Text("up_" + std::to_string(i % 25))).has_value());
+      ASSERT_TRUE(st.Bind(4, SqlValue::Integer(i * 7)).has_value());
+      EXPECT_EQ(WriteStep::Done, TakeValue(st.Step()));
+    }
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
+  ExecuteDone(db, "DELETE FROM p30_t WHERE id % 2 = 0");
+  ExecuteDone(db, "COMMIT");
+
+  const auto cnt = QueryRows(db, "SELECT COUNT(*) FROM p30_t");
+  ASSERT_EQ(1U, cnt.size());
+  EXPECT_EQ(600, cnt[0][0].integer_value());
+
+  // Verify both secondary indexes match full table scan exactly.
+  const auto idx_sum1 = QueryRows(db, "SELECT COUNT(*), SUM(k1) FROM p30_t WHERE k1 >= 0");
+  const auto tbl_sum1 = QueryRows(db, "SELECT COUNT(*), SUM(k1) FROM p30_t WHERE +k1 >= 0");
+  ASSERT_EQ(1U, idx_sum1.size());
+  ASSERT_EQ(1U, tbl_sum1.size());
+  EXPECT_EQ(tbl_sum1[0][0].integer_value(), idx_sum1[0][0].integer_value());
+  EXPECT_EQ(tbl_sum1[0][1].integer_value(), idx_sum1[0][1].integer_value());
+
+  const auto idx_cnt2 = QueryRows(db, "SELECT COUNT(*) FROM p30_t WHERE k2 >= ''");
+  ASSERT_EQ(1U, idx_cnt2.size());
+  EXPECT_EQ(600, idx_cnt2[0][0].integer_value());
+
+  const auto ic = QueryRows(db, "PRAGMA integrity_check");
+  ASSERT_EQ(1U, ic.size());
+  EXPECT_EQ("ok", ic[0][0].text_value()->bytes());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

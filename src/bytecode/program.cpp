@@ -177,7 +177,8 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(const ProgramInput& input
   if (auto checked = CheckTextAndMetadata(input); !checked) {
     return std::unexpected(checked.error());
   }
-  if (auto checked = CheckDescriptors(input); !checked) {
+  bool uses_extra_databases = false;
+  if (auto checked = CheckDescriptors(input, &uses_extra_databases); !checked) {
     return std::unexpected(checked.error());
   }
   static constexpr std::size_t kInlineMergeTargetWords = 16U;
@@ -203,9 +204,10 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(const ProgramInput& input
   if (!verified) {
     return std::unexpected(verified.error());
   }
+  verified->execution_summary.uses_extra_databases = uses_extra_databases;
   return BytecodeProgram(std::move(canonical), verified->metrics,
                          std::move(verified->relation_borrowers),
-                         std::move(verified->coroutine_ownership));
+                         std::move(verified->coroutine_ownership), verified->execution_summary);
 }
 
 ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, ProgramLimits limits) {
@@ -222,7 +224,8 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   if (auto checked = CheckTextAndMetadata(input); !checked) {
     return std::unexpected(checked.error());
   }
-  if (auto checked = CheckDescriptors(input); !checked) {
+  bool uses_extra_databases = false;
+  if (auto checked = CheckDescriptors(input, &uses_extra_databases); !checked) {
     return std::unexpected(checked.error());
   }
   if (owned.retained_ok) {
@@ -230,6 +233,7 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
         fast.has_value()) {
       fast->execution_summary.max_constant_bytes = owned.max_constant_bytes;
       fast->execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
+      fast->execution_summary.uses_extra_databases = uses_extra_databases;
       NormalizeRequiresDatabaseSnapshot(input);
       return BytecodeProgram(std::move(input), fast->metrics, std::move(fast->relation_borrowers),
                              std::move(fast->coroutine_ownership), fast->execution_summary);
@@ -259,6 +263,7 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   }
   verified->execution_summary.max_constant_bytes = owned.max_constant_bytes;
   verified->execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
+  verified->execution_summary.uses_extra_databases = uses_extra_databases;
   return BytecodeProgram(std::move(input), verified->metrics,
                          std::move(verified->relation_borrowers),
                          std::move(verified->coroutine_ownership), verified->execution_summary);
@@ -321,7 +326,8 @@ ProgramResult<ProgramAnalysis> VerifyBuilderInput(ProgramInput& input, ProgramLi
   if (auto checked = CheckResultColumnsTextAndMetadata(input); !checked) {
     return std::unexpected(checked.error());
   }
-  if (auto checked = CheckDescriptors(input); !checked) {
+  bool uses_extra_databases = false;
+  if (auto checked = CheckDescriptors(input, &uses_extra_databases); !checked) {
     return std::unexpected(checked.error());
   }
   if (owned.retained_ok) {
@@ -329,6 +335,7 @@ ProgramResult<ProgramAnalysis> VerifyBuilderInput(ProgramInput& input, ProgramLi
         fast.has_value()) {
       fast->execution_summary.max_constant_bytes = owned.max_constant_bytes;
       fast->execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
+      fast->execution_summary.uses_extra_databases = uses_extra_databases;
       NormalizeRequiresDatabaseSnapshot(input);
       return std::move(*fast);
     }
@@ -355,6 +362,7 @@ ProgramResult<ProgramAnalysis> VerifyBuilderInput(ProgramInput& input, ProgramLi
   if (analyzed.has_value()) {
     analyzed->execution_summary.max_constant_bytes = owned.max_constant_bytes;
     analyzed->execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
+    analyzed->execution_summary.uses_extra_databases = uses_extra_databases;
   }
   return analyzed;
 }
@@ -385,25 +393,11 @@ ProgramResult<std::shared_ptr<BytecodeProgram>> BytecodeProgram::CreateSharedFro
       std::move(verified->coroutine_ownership), verified->execution_summary);
 }
 
-bool BytecodeProgram::uses_extra_databases() const noexcept {
-  for (const ReadCursorDescriptor& c : input_.cursors) {
-    if (c.database_index != 0U) {
-      return true;
-    }
-  }
-  for (const WriteCursorDescriptor& wc : input_.write_cursors) {
-    if (wc.database_index != 0U) {
-      return true;
-    }
-  }
-  return false;
-}
-
 bool BytecodeProgram::writes_main_database() const noexcept {
   if (input_.transaction_access != ProgramTransactionAccess::Write) {
     return false;
   }
-  return writes_database(0U) || !uses_extra_databases();
+  return !execution_summary_.uses_extra_databases || writes_database(0U);
 }
 
 bool BytecodeProgram::writes_database(std::uint16_t database_index) const noexcept {
@@ -1985,16 +1979,17 @@ ProgramResult<void> ProgramBuilder::PrepareForBuild(
     return std::unexpected(usable.error());
   }
   const std::size_t instruction_count = input_->instructions.size();
-  const std::span<const std::size_t> label_addrs =
-      label_addresses_on_heap_
-          ? std::span<const std::size_t>{cold_->label_addresses_}
-          : std::span<const std::size_t>{inline_label_addresses_.data(), label_address_count_};
-  for (std::size_t index = 0; index < label_addrs.size(); ++index) {
-    if (label_addrs[index] == kUnboundLabel) {
+  const std::size_t* const label_addrs_ptr =
+      label_addresses_on_heap_ ? cold_->label_addresses_.data() : inline_label_addresses_.data();
+  const std::size_t label_addrs_count =
+      label_addresses_on_heap_ ? cold_->label_addresses_.size() : label_address_count_;
+  for (std::size_t index = 0; index < label_addrs_count; ++index) {
+    const std::size_t addr = label_addrs_ptr[index];
+    if (addr == kUnboundLabel) [[unlikely]] {
       return std::unexpected(
           ErrorAt(ProgramErrorCode::UnboundLabel, ProgramError::kNoInstruction, index));
     }
-    if (label_addrs[index] >= instruction_count) {
+    if (addr >= instruction_count) [[unlikely]] {
       return std::unexpected(
           ErrorAt(ProgramErrorCode::LabelTargetOutOfRange, ProgramError::kNoInstruction, index));
     }
@@ -2014,8 +2009,8 @@ ProgramResult<void> ProgramBuilder::PrepareForBuild(
     return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
 
-  const auto target_addr = [&](std::uint32_t label_index) noexcept {
-    return InstructionAddress(static_cast<std::uint32_t>(label_addrs[label_index]));
+  const auto target_addr = [label_addrs_ptr](std::uint32_t label_index) noexcept {
+    return InstructionAddress(static_cast<std::uint32_t>(label_addrs_ptr[label_index]));
   };
   if (cold_ != nullptr) [[unlikely]] {
     if (!cold_->subroutine_regions_.empty()) {
@@ -2043,12 +2038,14 @@ ProgramResult<void> ProgramBuilder::PrepareForBuild(
   }
 
   // Patch only branch instructions in-place (zero instruction copies!).
-  const std::span<const LabelPatch> patches =
-      label_patches_on_heap_
-          ? std::span<const LabelPatch>{cold_->label_patches_}
-          : std::span<const LabelPatch>{inline_label_patches_.data(), label_patch_count_};
-  for (const LabelPatch& patch : patches) {
-    Instruction& inst = input_->instructions[patch.instruction_index];
+  const LabelPatch* const patches_ptr =
+      label_patches_on_heap_ ? cold_->label_patches_.data() : inline_label_patches_.data();
+  const std::size_t patches_count =
+      label_patches_on_heap_ ? cold_->label_patches_.size() : label_patch_count_;
+  Instruction* const insns_ptr = input_->instructions.data();
+  for (std::size_t pi = 0U; pi < patches_count; ++pi) {
+    const LabelPatch& patch = patches_ptr[pi];
+    Instruction& inst = insns_ptr[patch.instruction_index];
     const InstructionAddress addr = target_addr(patch.label_index);
     switch (InstructionKindOf(inst)) {
       case InstructionKind::Jump:

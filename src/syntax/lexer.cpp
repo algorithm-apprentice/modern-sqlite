@@ -1,9 +1,11 @@
 #include "modern_sqlite/syntax/lexer.hpp"
 
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string_view>
 
@@ -273,10 +275,20 @@ constexpr std::size_t kMaxKeywordLength = 17;
 }
 
 struct KeywordHashSlot {
+  std::uint64_t packed_word = 0ULL;
   std::uint8_t length = 0U;
   std::uint8_t index = 0U;
   TokenKind kind = TokenKind::Identifier;
 };
+
+[[nodiscard]] consteval std::uint64_t PackKeywordWord(std::string_view text) noexcept {
+  std::uint64_t word = 0ULL;
+  const std::size_t n = text.size() < 8U ? text.size() : 8U;
+  for (std::size_t i = 0U; i < n; ++i) {
+    word |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(text[i])) << (i * 8U);
+  }
+  return word;
+}
 
 [[nodiscard]] consteval std::array<KeywordHashSlot, kKeywordHashSize> BuildKeywordHashTable() {
   std::array<KeywordHashSlot, kKeywordHashSize> table{};
@@ -286,6 +298,7 @@ struct KeywordHashSlot {
       slot = (slot + 1U) & (kKeywordHashSize - 1U);
     }
     table[slot] = KeywordHashSlot{
+        .packed_word = PackKeywordWord(kKeywords[index].text),
         .length = static_cast<std::uint8_t>(kKeywords[index].text.size()),
         .index = static_cast<std::uint8_t>(index),
         .kind = kKeywords[index].kind,
@@ -299,11 +312,24 @@ static_assert([]() consteval {
     if (kw.text.size() < 2U || kw.text.size() > kMaxKeywordLength) {
       return false;
     }
+    if (kw.text.size() <= 8U) {
+      for (const char ch : kw.text) {
+        if (ch < 'A' || ch > 'Z') {
+          return false;
+        }
+      }
+    }
   }
   return true;
 }());
 
 inline constexpr auto kKeywordHashTable = BuildKeywordHashTable();
+
+inline constexpr std::array<std::uint64_t, 9U> kUpperKeywordMasks{
+    0x0000000000000000ULL, 0x00000000000000DFULL, 0x000000000000DFDFULL,
+    0x0000000000DFDFDFULL, 0x00000000DFDFDFDFULL, 0x000000DFDFDFDFDFULL,
+    0x0000DFDFDFDFDFDFULL, 0x00DFDFDFDFDFDFDFULL, 0xDFDFDFDFDFDFDFDFULL,
+};
 
 [[nodiscard]] constexpr bool KeywordEqualsSameLength(std::string_view source,
                                                      std::string_view keyword) noexcept {
@@ -321,22 +347,63 @@ inline constexpr auto kKeywordHashTable = BuildKeywordHashTable();
   return true;
 }
 
-[[nodiscard]] inline TokenKind LookupKeyword(std::string_view source) noexcept {
+[[nodiscard]] TokenKind LookupLongKeyword(std::string_view source, std::size_t slot) noexcept {
+  const std::size_t len = source.size();
+  const KeywordHashSlot* const table = kKeywordHashTable.data();
+  const KeywordEntry* const kws = kKeywords.data();
+  while (true) {
+    const KeywordHashSlot& entry = table[slot];
+    if (entry.length == 0U) [[likely]] {
+      return TokenKind::Identifier;
+    }
+    if (entry.length == len && KeywordEqualsSameLength(source, kws[entry.index].text)) {
+      return entry.kind;
+    }
+    slot = (slot + 1U) & (kKeywordHashSize - 1U);
+  }
+}
+
+struct KeywordSpanView {
+  std::string_view token;
+  bool has_8_readable_bytes = false;
+};
+
+[[nodiscard]] inline TokenKind LookupKeywordSpan(KeywordSpanView span) noexcept {
+  const std::string_view source = span.token;
   const std::size_t len = source.size();
   if (len < 2U || len > kMaxKeywordLength) {
     return TokenKind::Identifier;
   }
   std::size_t slot = KeywordHash(source);
-  while (true) {
-    const KeywordHashSlot entry = kKeywordHashTable[slot];
-    if (entry.length == 0U) [[likely]] {
-      return TokenKind::Identifier;
+  if constexpr (std::endian::native == std::endian::little) {
+    if (len <= 8U) [[likely]] {
+      std::uint64_t word = 0ULL;
+      if (span.has_8_readable_bytes) [[likely]] {
+        std::memcpy(&word, source.data(), 8U);
+        word &= kUpperKeywordMasks.data()[len];
+      } else {
+        std::memcpy(&word, source.data(), len);
+        word &= 0xDFDFDFDFDFDFDFDFULL;
+      }
+      const KeywordHashSlot* const table = kKeywordHashTable.data();
+      while (true) {
+        const KeywordHashSlot& entry = table[slot];
+        if (entry.length == 0U) [[likely]] {
+          return TokenKind::Identifier;
+        }
+        if (entry.length == len && entry.packed_word == word) {
+          return entry.kind;
+        }
+        slot = (slot + 1U) & (kKeywordHashSize - 1U);
+      }
     }
-    if (entry.length == len && KeywordEqualsSameLength(source, kKeywords[entry.index].text)) {
-      return entry.kind;
-    }
-    slot = (slot + 1U) & (kKeywordHashSize - 1U);
   }
+  return LookupLongKeyword(source, slot);
+}
+
+[[nodiscard]] inline TokenKind LookupKeyword(std::string_view source) noexcept {
+  return LookupKeywordSpan(
+      KeywordSpanView{.token = source, .has_8_readable_bytes = source.size() >= 8U});
 }
 
 [[nodiscard]] Token MakeToken(TokenKind kind, std::size_t begin, std::size_t end) noexcept {
@@ -545,8 +612,11 @@ static_assert(static_cast<std::size_t>(TokenKind::Without) <
                                static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
         ++end;
       }
-      const std::string_view spelling{data + start, end - start};
-      return emit(LookupKeyword(spelling), end);
+      return emit(LookupKeywordSpan(KeywordSpanView{
+                      .token = std::string_view{data + start, end - start},
+                      .has_8_readable_bytes = (size - start) >= 8U,
+                  }),
+                  end);
     }
     case CharacterClass::Identifier: {
       std::size_t end = start + 1U;
@@ -643,13 +713,17 @@ Lexer::SignificantBatchResult Lexer::NextSignificantBatch(std::span<Token> out,
   Token* const dst = out.data();
   std::size_t pos = position_.value();
   std::size_t count = 0U;
+  const CharacterClass* const char_classes = kCharacterClasses.data();
   while (count < limit) {
     std::size_t start = pos;
+    if (start < size && data[start] == ' ') [[likely]] {
+      ++start;
+    }
     std::uint8_t first = 0U;
     CharacterClass cls{};
     while (start < size) {
       first = static_cast<std::uint8_t>(static_cast<unsigned char>(data[start]));
-      cls = kCharacterClasses[first];
+      cls = char_classes[first];
       if (cls != CharacterClass::Space) [[likely]] {
         break;
       }

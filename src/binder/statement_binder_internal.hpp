@@ -1281,6 +1281,9 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
 
   [[nodiscard]] bool RecoverFunctionNameAbort(BindingFrame& frame) const;
 
+  [[nodiscard]] BindExpected<BindingCompletion> BindExpressionLoopCore(ExpressionId id,
+                                                                       BindScope scope);
+
   template <BindingPurpose purpose = BindingPurpose::Executable>
   [[nodiscard]] BindExpected<BindingOutput<purpose>> BindExpressionLoop(ExpressionId id,
                                                                         BindScope scope);

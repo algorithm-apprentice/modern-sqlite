@@ -244,6 +244,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenWriteCursorInstruction
       runtime.index = std::move(*index);
     }
   }
+  if (descriptor.database_index == 0U && active_write_session_ != nullptr &&
+      active_write_session_->TryOpenFastWriteRoot(
+          PageNumber(descriptor.root_page.value()),
+          descriptor.storage == WriteCursorStorageKind::RowIdTable, runtime.fast_root)) {
+    runtime.fast_open = true;
+  }
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseWriteCursorInstruction& operation) {

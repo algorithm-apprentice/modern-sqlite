@@ -1699,6 +1699,7 @@ struct ProgramExecutionSummary {
   bool compare_collation_overflow = false;
   bool has_scalar_calls = false;
   bool has_max_constant_bytes = false;
+  bool uses_extra_databases = false;
 
   constexpr bool operator==(const ProgramExecutionSummary&) const noexcept = default;
 };
@@ -1756,7 +1757,9 @@ class BytecodeProgram final {
   [[nodiscard]] bool requires_database_snapshot() const noexcept {
     return input_.requires_database_snapshot;
   }
-  [[nodiscard]] bool uses_extra_databases() const noexcept;
+  [[nodiscard]] bool uses_extra_databases() const noexcept {
+    return execution_summary_.uses_extra_databases;
+  }
   [[nodiscard]] bool writes_database(std::uint16_t database_index) const noexcept;
   [[nodiscard]] std::optional<std::uint16_t> extra_write_database_index() const noexcept;
   [[nodiscard]] bool writes_main_database() const noexcept;

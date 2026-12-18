@@ -101,42 +101,50 @@ Result<std::optional<std::int64_t>> IndexBtreeWriter::FindPrefixRowId(
 IndexBtreeWriter::FastMutationStatus IndexBtreeWriter::TryInsertFast(
     std::span<const SqlValue> values, std::optional<std::size_t> unique_key_count) noexcept {
   if (core_ == nullptr || values.size() != comparison_info_.columns().size() ||
-      (unique_key_count.has_value() && *unique_key_count > values.size()) ||
-      !core_->ValidateRootFast(
-          root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_})) {
+      (unique_key_count.has_value() && *unique_key_count > values.size())) {
     return FastMutationStatus::Fallback;
   }
-  const bool allow_const = core_->record_options().schema_format >= DatabaseSchemaFormat::Four;
-  const ByteView rec_view =
-      TryEncodeIndexRecordStack(values, allow_const, core_->fast_index_record_buf());
+  const auto* const entry = core_->FindValidatedRootFast(
+      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
+  if (entry == nullptr) {
+    return FastMutationStatus::Fallback;
+  }
+  const btree_internal::PreparedIndexKey prepared_key =
+      btree_internal::PrepareIndexKey(values, comparison_info_, core_->record_options(), 0);
+  const ByteView rec_view = btree_internal::TryEncodePreparedIndexRecord(
+      prepared_key, values, core_->fast_index_record_buf());
   if (rec_view.empty()) {
     return FastMutationStatus::Fallback;
   }
   return core_->TryFastIndexLeafInsertBorrowOnly(root_page_, rec_view, values, comparison_info_,
-                                                 unique_key_count);
+                                                 unique_key_count, entry, &prepared_key);
 }
 
 Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
-  if (core_ != nullptr && values.size() == comparison_info_.columns().size() &&
-      core_->ValidateRootFast(root_page_,
-                              {.incarnation = incarnation_, .statement_epoch = statement_epoch_})) {
-    const bool allow_const = core_->record_options().schema_format >= DatabaseSchemaFormat::Four;
-    const ByteView rec_view =
-        TryEncodeIndexRecordStack(values, allow_const, core_->fast_index_record_buf());
-    if (!rec_view.empty()) {
-      if (core_->TryFastIndexLeafInsertBorrowOnly(root_page_, rec_view, values, comparison_info_,
-                                                  std::nullopt) == FastMutationStatus::Done) {
-        return {};
+  if (core_ != nullptr && values.size() == comparison_info_.columns().size()) {
+    if (const auto* const entry = core_->FindValidatedRootFast(
+            root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
+        entry != nullptr) {
+      const btree_internal::PreparedIndexKey prepared_key =
+          btree_internal::PrepareIndexKey(values, comparison_info_, core_->record_options(), 0);
+      const ByteView rec_view = btree_internal::TryEncodePreparedIndexRecord(
+          prepared_key, values, core_->fast_index_record_buf());
+      if (!rec_view.empty()) {
+        if (core_->TryFastIndexLeafInsertBorrowOnly(root_page_, rec_view, values, comparison_info_,
+                                                    std::nullopt, entry,
+                                                    &prepared_key) == FastMutationStatus::Done) {
+          return {};
+        }
+        auto scoped_owner = core_->BorrowMutationPageOwner();
+        btree_internal::MutationPageOwner& owner = scoped_owner.get();
+        auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
+        if (!cursor.has_value()) {
+          return std::unexpected(std::move(cursor.error()));
+        }
+        std::vector<std::byte> scratch;
+        return cursor->InsertIndex(rec_view, values, btree_internal::BtreeInsertMode::InsertOnly,
+                                   scratch, core_->workspace(), true);
       }
-      auto scoped_owner = core_->BorrowMutationPageOwner();
-      btree_internal::MutationPageOwner& owner = scoped_owner.get();
-      auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
-      if (!cursor.has_value()) {
-        return std::unexpected(std::move(cursor.error()));
-      }
-      std::vector<std::byte> scratch;
-      return cursor->InsertIndex(rec_view, values, btree_internal::BtreeInsertMode::InsertOnly,
-                                 scratch, core_->workspace(), true);
     }
   }
   if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
@@ -401,12 +409,15 @@ Status IndexBtreeWriter::ReplaceEncoded(ByteView record) {
 
 IndexBtreeWriter::FastMutationStatus IndexBtreeWriter::TryDeleteFast(
     std::span<const SqlValue> values) noexcept {
-  if (core_ == nullptr || values.size() != comparison_info_.columns().size() ||
-      !core_->ValidateRootFast(
-          root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_})) {
+  if (core_ == nullptr || values.size() != comparison_info_.columns().size()) {
     return FastMutationStatus::Fallback;
   }
-  return core_->TryFastIndexLeafDeleteBorrowOnly(root_page_, values, comparison_info_);
+  const auto* const entry = core_->FindValidatedRootFast(
+      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
+  if (entry == nullptr) {
+    return FastMutationStatus::Fallback;
+  }
+  return core_->TryFastIndexLeafDeleteBorrowOnly(root_page_, values, comparison_info_, entry);
 }
 
 Result<bool> IndexBtreeWriter::Delete(std::span<const SqlValue> values) {
