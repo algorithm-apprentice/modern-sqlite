@@ -55,6 +55,10 @@ Vm::Impl::Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimi
   if (!program.windows().empty()) [[unlikely]] {
     InitWindowSubtypeTracking();
   }
+  has_cold_rebind_state_ = !write_cursors_.empty() || !sorters_.empty() || !top_ns_.empty() ||
+                           !hash_groups_.empty() || !hash_joins_.empty() || !relations_.empty() ||
+                           !windows_.empty() || !record_comparison_columns_.empty() ||
+                           !coroutines_.empty();
   has_any_aux_capabilities_ = !sorters_.empty() || !top_ns_.empty() || !hash_groups_.empty() ||
                               !hash_joins_.empty() || !relations_.empty() || !aggregates_.empty();
 }
@@ -134,28 +138,36 @@ Status Vm::Impl::Rebind(const BytecodeProgram& program, VmEnvironment environmen
   }
   cursors_.ResetPreservingCleared(new_cursor_count);
 
-  const auto reset_vec = [](auto& vec, std::size_t target) {
-    if (!vec.empty() || target != 0U) {
-      vec.clear();
-      if (target != 0U) {
-        vec.resize(target);
+  const bool new_has_cold = !program.write_cursors().empty() || !program.sorters().empty() ||
+                            !program.top_ns().empty() || !program.hash_groups().empty() ||
+                            !program.hash_joins().empty() || !program.relations().empty() ||
+                            !program.windows().empty() || !program.record_comparisons().empty() ||
+                            !program.coroutines().empty();
+  if (has_cold_rebind_state_ || new_has_cold) [[unlikely]] {
+    const auto reset_vec = [](auto& vec, std::size_t target) {
+      if (!vec.empty() || target != 0U) {
+        vec.clear();
+        if (target != 0U) {
+          vec.resize(target);
+        }
       }
-    }
-  };
-  reset_vec(write_cursors_, program.write_cursors().size());
-  reset_vec(sorters_, program.sorters().size());
-  reset_vec(sorter_caches_, program.sorters().size());
-  reset_vec(top_ns_, program.top_ns().size());
-  reset_vec(hash_group_configs_, program.hash_groups().size());
-  reset_vec(hash_groups_, program.hash_groups().size());
-  reset_vec(hash_join_configs_, program.hash_joins().size());
-  reset_vec(hash_joins_, program.hash_joins().size());
-  reset_vec(relations_, program.relations().size());
-  reset_vec(relation_subtypes_, program.relations().size());
+    };
+    reset_vec(write_cursors_, program.write_cursors().size());
+    reset_vec(sorters_, program.sorters().size());
+    reset_vec(sorter_caches_, program.sorters().size());
+    reset_vec(top_ns_, program.top_ns().size());
+    reset_vec(hash_group_configs_, program.hash_groups().size());
+    reset_vec(hash_groups_, program.hash_groups().size());
+    reset_vec(hash_join_configs_, program.hash_joins().size());
+    reset_vec(hash_joins_, program.hash_joins().size());
+    reset_vec(relations_, program.relations().size());
+    reset_vec(relation_subtypes_, program.relations().size());
+    reset_vec(windows_, program.windows().size());
+    reset_vec(record_comparison_columns_, program.record_comparisons().size());
+    reset_vec(coroutines_, program.coroutines().size());
+    has_cold_rebind_state_ = new_has_cold;
+  }
   aggregates_.ResetDefault(program.aggregates().size());
-  reset_vec(windows_, program.windows().size());
-  reset_vec(record_comparison_columns_, program.record_comparisons().size());
-  reset_vec(coroutines_, program.coroutines().size());
   once_epochs_.ResetValue(program.once_site_count(), 0U);
   resolved_collations_.ResetValue(program.symbols().size(), nullptr);
   if (!resolved_calls_.empty()) {

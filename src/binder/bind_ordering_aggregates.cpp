@@ -504,6 +504,13 @@ BindExpected<std::optional<std::string>> StatementBinder::OrderByName(Expression
   const Expression& expression = tree_.expression(OrderByCore(id));
   if (const auto* identifier = std::get_if<IdentifierExpression>(&expression.payload);
       identifier != nullptr) {
+    if (identifier->name.parts.size() != 1U) {
+      return std::optional<std::string>{};
+    }
+    const std::string_view raw = SpanText(identifier->name.parts.front());
+    if (!IsQuotedToken(raw)) [[likely]] {
+      return std::optional<std::string>{std::string{raw}};
+    }
     BindExpected<DecodedNameParts> parts = NameParts(identifier->name);
     if (!parts.has_value()) {
       return std::unexpected(parts.error());

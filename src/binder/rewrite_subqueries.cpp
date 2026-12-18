@@ -485,6 +485,15 @@ struct SubqueryRewriter final : protected BindErrorContext {
 
   template <typename OutBuffer>
   void CollectLeafExpressions(BoundExpressionId root, OutBuffer* out) const {
+    if (root.value() >= impl->expressions.size()) {
+      return;
+    }
+    const auto& root_payload = impl->expressions[root.value()].payload;
+    if (std::holds_alternative<BoundColumnExpression>(root_payload) ||
+        std::holds_alternative<BoundRowIdExpression>(root_payload)) [[likely]] {
+      out->push_back(root);
+      return;
+    }
     struct Frame {
       BoundExpressionId id;
       std::size_t next_child = 0U;
@@ -579,6 +588,81 @@ struct SubqueryRewriter final : protected BindErrorContext {
           std::holds_alternative<BoundCurrentTimeExpression>(payload) ||
           std::holds_alternative<BoundAggregateCallExpression>(payload)) {
         return id;
+      }
+      const auto merge_two_props = [&](BoundExpressionId a,
+                                       BoundExpressionId b) noexcept -> BoundExpressionProperties {
+        const BoundExpressionProperties& pa = impl->expressions[a.value()].properties;
+        const BoundExpressionProperties& pb = impl->expressions[b.value()].properties;
+        BoundExpressionProperties np = orig_props;
+        np.has_subquery_flag =
+            orig_props.has_subquery_flag || pa.has_subquery_flag || pb.has_subquery_flag;
+        np.has_function_flag =
+            orig_props.has_function_flag || pa.has_function_flag || pb.has_function_flag;
+        np.contains_window = orig_props.contains_window || pa.contains_window || pb.contains_window;
+        np.outer_trigger_row_ref = orig_props.outer_trigger_row_ref || pa.outer_trigger_row_ref ||
+                                   pb.outer_trigger_row_ref;
+        np.contains_aggregate =
+            orig_props.contains_aggregate || pa.contains_aggregate || pb.contains_aggregate;
+        np.references_aggregate =
+            orig_props.references_aggregate || pa.references_aggregate || pb.references_aggregate;
+        np.has_explicit_collation = orig_props.has_explicit_collation ||
+                                    pa.has_explicit_collation || pb.has_explicit_collation;
+        np.truth_hint = BoundTruthHint::None;
+        return np;
+      };
+      if (const auto* cmp = std::get_if<BoundComparisonExpression>(&payload); cmp != nullptr) {
+        const BoundExpressionId orig_l = cmp->left;
+        const BoundExpressionId orig_r = cmp->right;
+        auto nl = SubstituteColumns(orig_l, target, replacements, opts, cache, depth + 1U);
+        if (!nl.has_value()) {
+          return std::unexpected(nl.error());
+        }
+        auto nr = SubstituteColumns(orig_r, target, replacements, opts, cache, depth + 1U);
+        if (!nr.has_value()) {
+          return std::unexpected(nr.error());
+        }
+        if (*nl == orig_l && *nr == orig_r) {
+          cache.Insert(id.value(), id);
+          return id;
+        }
+        BoundComparisonExpression updated =
+            std::get<BoundComparisonExpression>(impl->expressions[id.value()].payload);
+        updated.left = *nl;
+        updated.right = *nr;
+        auto created =
+            AppendExpression(expr_span, updated, merge_two_props(*nl, *nr), std::nullopt);
+        if (!created.has_value()) {
+          return std::unexpected(created.error());
+        }
+        cache.Insert(id.value(), *created);
+        return *created;
+      }
+      if (const auto* bin = std::get_if<BoundBinaryExpression>(&payload); bin != nullptr) {
+        const BoundExpressionId orig_l = bin->left;
+        const BoundExpressionId orig_r = bin->right;
+        auto nl = SubstituteColumns(orig_l, target, replacements, opts, cache, depth + 1U);
+        if (!nl.has_value()) {
+          return std::unexpected(nl.error());
+        }
+        auto nr = SubstituteColumns(orig_r, target, replacements, opts, cache, depth + 1U);
+        if (!nr.has_value()) {
+          return std::unexpected(nr.error());
+        }
+        if (*nl == orig_l && *nr == orig_r) {
+          cache.Insert(id.value(), id);
+          return id;
+        }
+        BoundBinaryExpression updated =
+            std::get<BoundBinaryExpression>(impl->expressions[id.value()].payload);
+        updated.left = *nl;
+        updated.right = *nr;
+        auto created =
+            AppendExpression(expr_span, updated, merge_two_props(*nl, *nr), std::nullopt);
+        if (!created.has_value()) {
+          return std::unexpected(created.error());
+        }
+        cache.Insert(id.value(), *created);
+        return *created;
       }
     }
 
@@ -1199,15 +1283,23 @@ struct SubqueryRewriter final : protected BindErrorContext {
     for (std::size_t c = 0; c < sub_core->result_columns.size(); ++c) {
       const BoundExpressionId rep = sub_core->result_columns[c].expression;
       replacements.push_back(rep);
-      if (BoundExpressionContainsQuery(impl->expressions, rep)) {
-        return false;
-      }
-      if (ref_counts[c] == 0U) {
+      const BoundExpression* rep_expr =
+          rep.value() < impl->expressions.size() ? &impl->expressions[rep.value()] : nullptr;
+      const bool simple_col = rep_expr != nullptr && !rep_expr->properties.contains_window &&
+                              std::holds_alternative<BoundColumnExpression>(rep_expr->payload);
+      if (!simple_col) {
+        if (BoundExpressionContainsQuery(impl->expressions, rep)) {
+          return false;
+        }
+        if (ref_counts[c] == 0U) {
+          continue;
+        }
+        if (ExpressionExceedsDepth(rep, kMaxPrecheckDepth) ||
+            !IsDeterministicNoSubquery(rep, false, true)) {
+          return false;
+        }
+      } else if (ref_counts[c] == 0U) {
         continue;
-      }
-      if (ExpressionExceedsDepth(rep, kMaxPrecheckDepth) ||
-          !IsDeterministicNoSubquery(rep, false, true)) {
-        return false;
       }
       if (left_join_flatten && !IsSimpleDirectSourceColumn(rep, sub_core->table_sources[0].id)) {
         return false;
@@ -1326,11 +1418,15 @@ struct SubqueryRewriter final : protected BindErrorContext {
         leaves.assign(rebuilt.begin(), rebuilt.end());
         return {};
       };
-      if (auto r = expand_leaves(agg.source_leaves); !r.has_value()) {
-        return std::unexpected(r.error());
+      if (!agg.source_leaves.empty()) {
+        if (auto r = expand_leaves(agg.source_leaves); !r.has_value()) {
+          return std::unexpected(r.error());
+        }
       }
-      if (auto r = expand_leaves(agg.representative_leaves); !r.has_value()) {
-        return std::unexpected(r.error());
+      if (!agg.representative_leaves.empty()) {
+        if (auto r = expand_leaves(agg.representative_leaves); !r.has_value()) {
+          return std::unexpected(r.error());
+        }
       }
     }
     if (outer_q.core_count == 1U) {

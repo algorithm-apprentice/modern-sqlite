@@ -308,8 +308,14 @@ class Parser final {
     } else if constexpr (std::is_same_v<Decayed, SubqueryExpression>) {
       expression_flags_ |= SyntaxTree::kExprFlagHasSubquery;
       expression_flags_ |= SyntaxTree::kExprFlagNeedsNormalization;
-    } else if constexpr (std::is_same_v<Decayed, FunctionCallExpression> ||
-                         std::is_same_v<Decayed, InExpression>) {
+    } else if constexpr (std::is_same_v<Decayed, FunctionCallExpression>) {
+      expression_flags_ |= SyntaxTree::kExprFlagHasFunctionCall;
+      if (payload.arguments.size() > 8U || payload.filter.has_value() ||
+          !payload.order_by.empty() || payload.over.has_value()) {
+        expression_flags_ |= SyntaxTree::kExprFlagNeedsNormalization;
+      }
+    } else if constexpr (std::is_same_v<Decayed, InExpression> ||
+                         std::is_same_v<Decayed, CollateExpression>) {
       expression_flags_ |= SyntaxTree::kExprFlagNeedsNormalization;
     } else if constexpr (std::is_same_v<Decayed, BinaryExpression>) {
       if (payload.op == BinaryOperator::And || payload.op == BinaryOperator::Is ||

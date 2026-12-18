@@ -7,6 +7,9 @@ struct PhysicalPlan::Impl {
       : logical_plan(std::move(input)), options(configuration) {}
 
   void ResetForPool() noexcept {
+    if (pooled_reset_) {
+      return;
+    }
     logical_plan.reset();
     options = {};
     if (!root_query.nodes.empty() || root_query.root_core_access.has_value() ||
@@ -42,10 +45,14 @@ struct PhysicalPlan::Impl {
       std::vector<PhysicalQueryPlan>{}.swap(nested_queries);
     }
     recycled_where_loops.clear_and_trim(32U);
+    pooled_reset_ = true;
   }
 
   void Reinitialize(LogicalPlan input, OptimizerOptions configuration) noexcept {
-    ResetForPool();
+    if (!pooled_reset_) {
+      ResetForPool();
+    }
+    pooled_reset_ = false;
     logical_plan.emplace(std::move(input));
     options = configuration;
   }
@@ -56,6 +63,7 @@ struct PhysicalPlan::Impl {
   std::vector<PhysicalQueryPlan> nested_queries;
   optimizer_detail::ReadAccessCandidateList recycled_where_loops;
   optimizer_detail::PhysicalPlanPool pool;
+  bool pooled_reset_ = false;
 };
 
 struct PhysicalMutationPlan::Impl {
@@ -166,10 +174,16 @@ class PhysicalPlanBuilder final {
     const LogicalPlan& logical_ref = AssumePresent(impl->logical_plan);
     const BoundSelect& bound = logical_ref.bound_select();
     const std::size_t count = bound.query_count();
-    impl->nested_queries.resize(count - 1U);
-    auto plan_order = ComputeTopologicalQueryOrder(error_slot, bound, 0U);
-    if (!plan_order.has_value()) {
-      return fail();
+    if (count > 1U) {
+      impl->nested_queries.resize(count - 1U);
+    }
+    std::optional<std::vector<std::size_t>> plan_order_val;
+    if (count > 1U) {
+      auto plan_order = ComputeTopologicalQueryOrder(error_slot, bound, 0U);
+      if (!plan_order.has_value()) {
+        return fail();
+      }
+      plan_order_val = std::move(*plan_order);
     }
     std::vector<std::optional<LogEst>> invocation_estimates;
     bool has_live_nested = false;
@@ -196,11 +210,18 @@ class PhysicalPlanBuilder final {
                         outer_loops, invocation_estimates, &impl->recycled_where_loops,
                         index == 0U ? &impl->pool : nullptr);
     };
-    if (plan_order->has_value()) {
-      for (const std::size_t index : **plan_order) {
+    if (plan_order_val.has_value()) {
+      for (const std::size_t index : *plan_order_val) {
         if (const auto built = build_one(index); !built.has_value()) {
           return fail();
         }
+      }
+    } else if (!has_live_nested) {
+      if (const auto built = build_one(0U); !built.has_value()) {
+        return fail();
+      }
+      for (std::size_t index = 1U; index < count; ++index) {
+        impl->nested_queries[index - 1U].query = BoundQueryId{static_cast<std::uint32_t>(index)};
       }
     } else {
       for (std::size_t index = 0; index < count; ++index) {
@@ -210,7 +231,7 @@ class PhysicalPlanBuilder final {
       }
     }
     // Cost-based gate for correlated subquery decorrelation.
-    for (std::size_t idx = 1U; idx < count; ++idx) {
+    for (std::size_t idx = 1U; has_live_nested && idx < count; ++idx) {
       const BoundQueryId id{static_cast<std::uint32_t>(idx)};
       const BoundQuery& q = bound.query(id);
       if (q.elided || !q.decorrelated.has_value() || !q.parent.has_value()) {

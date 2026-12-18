@@ -1358,6 +1358,7 @@ class SyntaxTree final {
   static constexpr std::uint8_t kExprFlagHasVariable = 1U << 0U;
   static constexpr std::uint8_t kExprFlagHasSubquery = 1U << 1U;
   static constexpr std::uint8_t kExprFlagNeedsNormalization = 1U << 2U;
+  static constexpr std::uint8_t kExprFlagHasFunctionCall = 1U << 3U;
 
   [[nodiscard]] bool has_variables() const noexcept {
     return (expression_flags_ & kExprFlagHasVariable) != 0U;
@@ -1367,6 +1368,9 @@ class SyntaxTree final {
   }
   [[nodiscard]] bool needs_construction_normalization() const noexcept {
     return (expression_flags_ & kExprFlagNeedsNormalization) != 0U;
+  }
+  [[nodiscard]] bool has_function_calls() const noexcept {
+    return (expression_flags_ & kExprFlagHasFunctionCall) != 0U;
   }
 
  private:

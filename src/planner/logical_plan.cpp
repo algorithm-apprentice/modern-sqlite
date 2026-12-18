@@ -845,6 +845,9 @@ struct LogicalPlan::Impl {
   explicit Impl(BoundSelect input) noexcept : bound_select(std::move(input)) {}
 
   void ResetForPool() noexcept {
+    if (pooled_reset_) {
+      return;
+    }
     bound_select.reset();
     if (!root_query.nodes.empty()) {
       pool.HarvestNodes(root_query.nodes);
@@ -866,10 +869,14 @@ struct LogicalPlan::Impl {
     if (nested_queries.capacity() > 8U) {
       std::vector<LogicalQueryPlan>{}.swap(nested_queries);
     }
+    pooled_reset_ = true;
   }
 
   void Reinitialize(BoundSelect input) noexcept {
-    ResetForPool();
+    if (!pooled_reset_) {
+      ResetForPool();
+    }
+    pooled_reset_ = false;
     bound_select.emplace(std::move(input));
   }
 
@@ -877,6 +884,7 @@ struct LogicalPlan::Impl {
   LogicalQueryPlan root_query;
   std::vector<LogicalQueryPlan> nested_queries;
   LogicalPlanPool pool;
+  bool pooled_reset_ = false;
 };
 
 struct LogicalMutationPlan::Impl {
@@ -993,7 +1001,9 @@ class LogicalPlanBuilder final {
     }
     const BoundSelect& bound = *impl->bound_select;
     const std::size_t count = bound.query_count();
-    impl->nested_queries.resize(count - 1U);
+    if (count > 1U) {
+      impl->nested_queries.resize(count - 1U);
+    }
     LogicalPlanErrorSlot error_slot{};
     for (std::size_t index = 0; index < count; ++index) {
       const BoundQueryId id{static_cast<std::uint32_t>(index)};

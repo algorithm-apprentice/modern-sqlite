@@ -1063,46 +1063,19 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
     return CreateLabelSlow();
   }
 
-  [[nodiscard]] LoweringResult<void> BindLabel(Label label) {
-    if (builder_.has_value() && builder_->TryBindLabelFast(label)) [[likely]] {
-      return {};
-    }
-    return BindLabelSlow(label);
-  }
-
+  [[nodiscard]] inline LoweringResult<void> BindLabel(Label label);
   [[nodiscard]] LoweringResult<Label> CreateLabelSlow();
-
   [[nodiscard]] LoweringResult<void> BindLabelSlow(Label label);
-
-  [[nodiscard]] LoweringResult<void> EmitJump(Label target) {
-    if (builder_.has_value() &&
-        builder_->TryAppendPatchedFast(JumpInstruction{.target = InstructionAddress{0}}, target))
-        [[likely]] {
-      return {};
-    }
-    return EmitJumpSlow(target);
-  }
-
-  [[nodiscard]] LoweringResult<void> EmitJumpIf(RegisterId input, JumpCondition condition,
-                                                Label target) {
-    if (builder_.has_value() &&
-        builder_->TryAppendPatchedFast(
-            JumpIfInstruction{
-                .condition = condition, .input = input, .target = InstructionAddress{0}},
-            target)) [[likely]] {
-      return {};
-    }
-    return EmitJumpIfSlow(input, condition, target);
-  }
-
+  [[nodiscard]] inline LoweringResult<void> EmitJump(Label target);
+  [[nodiscard]] inline LoweringResult<void> EmitJumpIf(RegisterId input, JumpCondition condition,
+                                                       Label target);
   [[nodiscard]] LoweringResult<void> EmitJumpSlow(Label target);
-
   [[nodiscard]] LoweringResult<void> EmitJumpIfSlow(RegisterId input, JumpCondition condition,
                                                     Label target);
 
   enum class ExpressionRegisterUse : std::uint8_t { Home, Arguments };
 
-  [[nodiscard]] static std::optional<std::size_t> ExpressionArgumentCount(
+  [[nodiscard]] static inline std::optional<std::size_t> ExpressionArgumentCount(
       const BoundExpression& expression) noexcept;
 
   [[nodiscard]] LoweringResult<void> BeginPrivateExpressionScope(ExpressionRegisterOwner owner);
@@ -1904,12 +1877,27 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   [[nodiscard]] LoweringResult<void> EmitAutomaticIndexBuild(
       const JoinedSourcePlan& source, const PhysicalAutomaticIndexNode& automatic);
 
-  template <typename RowConsumer>
-  [[nodiscard]] LoweringResult<void> EmitJoinedLoop(const StreamingCorePlan& core,
-                                                    std::size_t depth, RowConsumer& consume,
-                                                    bool always_stops, std::optional<Label> stopped,
-                                                    std::span<const RightJoinContinuation> replays,
-                                                    std::optional<TopNId> ordered_top_n);
+  template <typename Arg>
+  struct ConsumerRef {
+    void* context = nullptr;
+    LoweringResult<void> (*invoke)(void*, Arg) = nullptr;
+    [[nodiscard]] LoweringResult<void> operator()(Arg arg) const { return invoke(context, arg); }
+  };
+  using JoinedRowConsumer = ConsumerRef<const JoinedRowTargets&>;
+  using StreamingCursorConsumer = ConsumerRef<Label>;
+
+  [[nodiscard]] LoweringResult<void> EmitJoinedLoopImpl(
+      const StreamingCorePlan& core, std::size_t depth, JoinedRowConsumer consume,
+      bool always_stops, std::optional<Label> stopped,
+      std::span<const RightJoinContinuation> replays, std::optional<TopNId> ordered_top_n);
+  [[nodiscard]] LoweringResult<void> EmitJoinedSourceRowsImpl(
+      const StreamingCorePlan& core, JoinedRowConsumer consume, bool always_stops,
+      std::optional<Label> final_completion, std::optional<RelationId> membership,
+      std::optional<TopNId> ordered_top_n = {});
+  [[nodiscard]] LoweringResult<void> EmitStreamingCursorRowsImpl(
+      const StreamingCorePlan& core, Label unpositioned_completion,
+      std::optional<Label> positioned_completion, std::optional<Label> consumed_completion,
+      StreamingCursorConsumer consume);
 
   [[nodiscard]] LoweringResult<void> OpenJoinedLoop(const StreamingCorePlan& core,
                                                     std::size_t depth, bool always_stops,

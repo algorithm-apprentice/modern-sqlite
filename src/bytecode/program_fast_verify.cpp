@@ -66,11 +66,14 @@ struct FastPackedState {
 // unreachable instruction, or post-execution register-set shrink falls back to the canonical
 // CheckInstructions + AnalyzeProgram path so error diagnostics and processed_edge_words remain
 // bit-for-bit identical.
-template <std::size_t MaxInsns>
 [[nodiscard]] std::optional<ProgramAnalysis> RunSinglePassVerifyAndDataflowFast(
-    const ProgramInput& input, const ProgramLimits& limits, const FastDataflowConfig& cfg) {
+    const ProgramInput& input, const ProgramLimits& limits, const FastDataflowConfig& cfg,
+    std::span<FastPackedState> states, std::span<std::uint16_t> worklist) {
   const Instruction* const insns = input.instructions.data();
   const std::size_t n = input.instructions.size();
+  if (states.size() < n || worklist.size() < n) [[unlikely]] {
+    return std::nullopt;
+  }
   const std::uint32_t reg_count = input.register_count;
   const std::uint32_t param_count = input.parameter_count;
   const std::size_t const_count = input.constants.size();
@@ -111,37 +114,21 @@ template <std::size_t MaxInsns>
     return first.value() <= reg_count && count <= reg_count - first.value();
   };
 
-  constexpr std::size_t kWords = (MaxInsns + 63U) / 64U;
+  constexpr std::size_t kWords = (kMaxFastInstructions + 63U) / 64U;
   std::array<std::uint64_t, kWords> reachable{};
   std::array<std::uint64_t, kWords> queued{};
   std::array<std::uint64_t, kWords> jump_targets{};
   std::array<std::uint64_t, kWords> revisited{};
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-  std::array<FastPackedState, MaxInsns> states;
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-  std::array<std::uint16_t, MaxInsns> worklist;
 
   const auto test_bit = [](const std::array<std::uint64_t, kWords>& bits,
                            std::size_t idx) noexcept -> bool {
-    if constexpr (kWords == 1U) {
-      return (bits[0] & (std::uint64_t{1} << idx)) != 0ULL;
-    } else {
-      return (bits[idx >> 6U] & (std::uint64_t{1} << (idx & 63U))) != 0ULL;
-    }
+    return (bits[idx >> 6U] & (std::uint64_t{1} << (idx & 63U))) != 0ULL;
   };
   const auto set_bit = [](std::array<std::uint64_t, kWords>& bits, std::size_t idx) noexcept {
-    if constexpr (kWords == 1U) {
-      bits[0] |= (std::uint64_t{1} << idx);
-    } else {
-      bits[idx >> 6U] |= (std::uint64_t{1} << (idx & 63U));
-    }
+    bits[idx >> 6U] |= (std::uint64_t{1} << (idx & 63U));
   };
   const auto clear_bit = [](std::array<std::uint64_t, kWords>& bits, std::size_t idx) noexcept {
-    if constexpr (kWords == 1U) {
-      bits[0] &= ~(std::uint64_t{1} << idx);
-    } else {
-      bits[idx >> 6U] &= ~(std::uint64_t{1} << (idx & 63U));
-    }
+    bits[idx >> 6U] &= ~(std::uint64_t{1} << (idx & 63U));
   };
 
   states[0] = FastPackedState{};
@@ -1695,19 +1682,25 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
       .has_relation_borrowers = has_relation_borrowers,
       .relation_borrower_cursor = relation_borrower_cursor,
   };
-  if (n <= 32U) [[likely]] {
-    return RunSinglePassVerifyAndDataflowFast<32U>(input, limits, cfg);
-  }
   if (n <= 64U) [[likely]] {
-    return RunSinglePassVerifyAndDataflowFast<64U>(input, limits, cfg);
-  }
-  if (n <= 96U) {
-    return RunSinglePassVerifyAndDataflowFast<96U>(input, limits, cfg);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+    std::array<FastPackedState, 64U> states;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+    std::array<std::uint16_t, 64U> worklist;
+    return RunSinglePassVerifyAndDataflowFast(input, limits, cfg, states, worklist);
   }
   if (n <= 128U) {
-    return RunSinglePassVerifyAndDataflowFast<128U>(input, limits, cfg);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+    std::array<FastPackedState, 128U> states;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+    std::array<std::uint16_t, 128U> worklist;
+    return RunSinglePassVerifyAndDataflowFast(input, limits, cfg, states, worklist);
   }
-  return RunSinglePassVerifyAndDataflowFast<kMaxFastInstructions>(input, limits, cfg);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  std::array<FastPackedState, kMaxFastInstructions> states;
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  std::array<std::uint16_t, kMaxFastInstructions> worklist;
+  return RunSinglePassVerifyAndDataflowFast(input, limits, cfg, states, worklist);
 }
 
 }  // namespace modern_sqlite::bytecode_detail

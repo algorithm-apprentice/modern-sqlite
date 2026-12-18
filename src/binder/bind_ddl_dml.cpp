@@ -1192,8 +1192,13 @@ BindExpected<void> StatementBinder::InitializeCommon() {
   if (!environment.has_value()) {
     return environment;
   }
-  if (auto with_ok = ValidateAllWithClauseDuplicates(); !with_ok.has_value()) {
-    return with_ok;
+  const auto* root_select = std::get_if<SelectStatement>(&tree_.statement());
+  const bool may_have_with = !tree_.select_queries().empty() || root_select == nullptr ||
+                             root_select->with_clause.has_value();
+  if (may_have_with) {
+    if (auto with_ok = ValidateAllWithClauseDuplicates(); !with_ok.has_value()) {
+      return with_ok;
+    }
   }
   impl_->catalog = catalog_;
   impl_->registration_generation = environment_.registration_generation();
@@ -1225,13 +1230,20 @@ BindExpected<void> StatementBinder::InitializeCommon() {
   if (has_params) {
     parameter_bindings_.resize(exprs.size());
   }
-  if (impl_->recycled_query_source_preparations.capacity() != 0U) {
-    query_source_preparations_ = std::move(impl_->recycled_query_source_preparations);
-    query_source_preparations_.clear();
+  const std::size_t nested_query_count = tree_.select_queries().size();
+  if (nested_query_count != 0U) {
+    if (impl_->recycled_query_source_preparations.capacity() != 0U) {
+      query_source_preparations_ = std::move(impl_->recycled_query_source_preparations);
+      query_source_preparations_.clear();
+    }
+    query_source_preparations_.resize(nested_query_count);
+    query_bindings_.resize(nested_query_count);
+    impl_->nested_queries.reserve(nested_query_count);
   }
-  query_source_preparations_.resize(tree_.select_queries().size());
   const bool native_values = HasMultirowValues();
-  if (!native_values && (has_params || tree_.needs_construction_normalization())) {
+  if (!native_values &&
+      (has_params || tree_.needs_construction_normalization() ||
+       (tree_.has_function_calls() && options_.maximum_function_arguments < 8U))) {
     if (auto parameters = AssignParameters(
             std::span<ParameterOccurrence>{precollected_params.data(), precollected_params.size()},
             params_sorted);
@@ -1239,9 +1251,7 @@ BindExpected<void> StatementBinder::InitializeCommon() {
       return parameters;
     }
   }
-  query_bindings_.resize(tree_.select_queries().size());
-  impl_->nested_queries.reserve(tree_.select_queries().size());
-  const auto* root = std::get_if<SelectStatement>(&tree_.statement());
+  const auto* root = root_select;
   std::size_t core_count = root != nullptr ? root->compounds.size() + 1U : 0U;
   for (const SelectStatement& query : tree_.select_queries()) {
     const std::size_t count = query.compounds.size() + 1U;

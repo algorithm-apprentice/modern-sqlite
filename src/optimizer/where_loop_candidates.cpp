@@ -556,9 +556,10 @@ void WhereLoopBuilder::SetCovering(IndexCandidatePlan& candidate, const SourceIn
   }
 }
 
-bool WhereLoopBuilder::TryShortcut() {
+bool WhereLoopBuilder::TryShortcut(const SourceInfo* precomputed_source) {
   const auto& declaration = core_.table_sources[0];
-  const SourceInfo source = ResolveTableSource(bound_, declaration);
+  const SourceInfo source =
+      precomputed_source != nullptr ? *precomputed_source : ResolveTableSource(bound_, declaration);
   if (!source.rowid_eligible && !source.table.has_value()) {
     return false;
   }
@@ -1556,7 +1557,7 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
   if (!InsertWhereLoop(plan_, scan, budget_)) {
     return false;
   }
-  if (source.rowid_eligible) {
+  if (source.rowid_eligible && (source_constrained_rowid_mask_ & SourceBit(position)) != 0U) {
     if (!AddRowIdTerms(position, source, prerequisites)) {
       return false;
     }
@@ -1567,6 +1568,13 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
   const auto& table = catalog_->table(AssumePresent(source.table));
   const RequiredSourceValues* const precomputed_required =
       has_base_required_ ? &base_required_[position] : nullptr;
+  const std::uint64_t constrained_mask = position < source_constrained_cols_.size()
+                                             ? source_constrained_cols_[position]
+                                             : kColumnMaskWildcard;
+  const bool rowid_constrained = (source_constrained_rowid_mask_ & SourceBit(position)) != 0U;
+  const std::uint64_t order_mask = (order_candidates_ && position < source_order_cols_.size())
+                                       ? source_order_cols_[position]
+                                       : 0ULL;
   return VisitIndexes(*source.table, [&](IndexId id) {
     const auto& index = catalog_->index(id);
     if (!IsSupportedIndexShape(bound_, table, index) ||
@@ -1574,6 +1582,54 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
          !PartialIndexImpliedByTerms(bound_, core_, position,
                                      plan_.JoinKinds(core_.table_sources.size()), terms_, index))) {
       return true;
+    }
+    bool lead_constrained = true;
+    bool lead_can_order = order_candidates_;
+    if (index.key_term_count > 0U) {
+      if (const auto* lead_col = std::get_if<ColumnId>(&index.terms[0].target);
+          lead_col != nullptr) {
+        if (table.rowid_alias.has_value() && *lead_col == *table.rowid_alias) {
+          lead_constrained = rowid_constrained;
+        } else if (lead_col->value < 63U) {
+          const std::uint64_t bit = std::uint64_t{1} << lead_col->value;
+          lead_constrained = (constrained_mask & (bit | kColumnMaskWildcard)) != 0U;
+          if (order_candidates_) {
+            lead_can_order = (order_mask & (bit | kColumnMaskWildcard)) != 0U;
+          }
+        }
+      }
+    } else {
+      lead_constrained = false;
+    }
+    const bool is_wr_pk = table.without_rowid && index.origin == IndexOrigin::PrimaryKey;
+    if (!lead_constrained && !lead_can_order && !options_.publish_access_candidates &&
+        !index.partial_predicate.has_value() && precomputed_required != nullptr &&
+        table.columns.size() <= 64U) {
+      bool has_expr_term = false;
+      SmallBitset covered_cols{table.columns.size()};
+      bool covered_rowid = false;
+      for (const CatalogIndexTerm& t : index.terms) {
+        if (const auto* c = std::get_if<ColumnId>(&t.target); c != nullptr) {
+          if (c->value < covered_cols.size()) {
+            covered_cols.Set(c->value);
+          }
+        } else if (std::holds_alternative<RowIdIndexTerm>(t.target)) {
+          covered_rowid = true;
+        } else {
+          has_expr_term = true;
+          break;
+        }
+      }
+      if (!has_expr_term) {
+        if (table.rowid_alias.has_value() && covered_rowid) {
+          covered_cols.Set(table.rowid_alias->value);
+        }
+        const bool covers = precomputed_required->columns.SubsetOf(covered_cols) &&
+                            (!precomputed_required->rowid || covered_rowid);
+        if (!covers) {
+          return true;
+        }
+      }
     }
     ReadAccessCandidate loop{
         .payload = IndexTemplate(position, id),
@@ -1583,9 +1639,10 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
     };
     auto& candidate = std::get<IndexCandidatePlan>(loop.payload);
     SetCovering(candidate, source, precomputed_required);
-    const bool is_wr_pk = table.without_rowid && index.origin == IndexOrigin::PrimaryKey;
+    const bool allow_unconstrained_order =
+        options_.publish_access_candidates ? order_candidates_ : lead_can_order;
     if (!index.statistics.unordered &&
-        (order_candidates_ || index.partial_predicate.has_value() ||
+        (allow_unconstrained_order || index.partial_predicate.has_value() ||
          (!is_wr_pk && candidate.node.covering &&
           ToLogEst(index.statistics.average_row_size.value_or(
               index.derived_row_size != 0U ? index.derived_row_size
@@ -1596,6 +1653,9 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
       if (!InsertWhereLoop(plan_, loop, budget_)) {
         return false;
       }
+    }
+    if (!lead_constrained) {
+      return true;
     }
     return AddIndexTerms(loop, source, PrefixEstimate(index, source, 0U));
   });

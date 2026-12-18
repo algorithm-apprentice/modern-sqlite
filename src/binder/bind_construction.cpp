@@ -64,7 +64,8 @@ BindExpected<void> StatementBinder::AssignParameter(const ParameterOccurrence& o
 }
 
 bool StatementBinder::NeedsConstructionNormalization() const {
-  return HasMultirowValues() || tree_.needs_construction_normalization();
+  return HasMultirowValues() || tree_.needs_construction_normalization() ||
+         (tree_.has_function_calls() && options_.maximum_function_arguments < 8U);
 }
 
 BindExpected<void> StatementBinder::AssignParameters(std::span<ParameterOccurrence> precollected,

@@ -1998,10 +1998,14 @@ Status Vm::Impl::Initialize() {
       max_sub != 0U) [[unlikely]] {
     subroutine_continuations_.reserve(max_sub);
   }
-  for (const Collation* collation : available_collations_) {
-    if (collation == nullptr) [[unlikely]] {
-      return std::unexpected(
-          VmError(ErrorCode::Misuse, "VM environment contains a null collation"));
+  if (available_collations_.size() != 3U || available_collations_[0] != &BinaryCollation() ||
+      available_collations_[1] != &NoCaseCollation() ||
+      available_collations_[2] != &RTrimCollation()) [[unlikely]] {
+    for (const Collation* collation : available_collations_) {
+      if (collation == nullptr) [[unlikely]] {
+        return std::unexpected(
+            VmError(ErrorCode::Misuse, "VM environment contains a null collation"));
+      }
     }
   }
   const ProgramExecutionSummary& summary = program_->execution_summary();
@@ -2039,47 +2043,49 @@ Status Vm::Impl::Initialize() {
       }
     }
   }
-  for (const WriteCursorDescriptor& descriptor : program_->write_cursors()) {
-    if (descriptor.storage != WriteCursorStorageKind::Index) {
-      continue;
-    }
-    for (const IndexColumnMetadata& column : descriptor.index_columns) {
-      auto collation = ResolveCollationFast(column.collation);
-      if (!collation.has_value()) {
-        return std::unexpected(std::move(collation.error()));
+  if (has_cold_rebind_state_) [[unlikely]] {
+    for (const WriteCursorDescriptor& descriptor : program_->write_cursors()) {
+      if (descriptor.storage != WriteCursorStorageKind::Index) {
+        continue;
       }
-    }
-  }
-  const auto resolve_ordering_collations = [&](const auto& descriptors) -> Status {
-    for (const auto& descriptor : descriptors) {
-      for (const OrderingColumnMetadata& column : descriptor.key_columns) {
+      for (const IndexColumnMetadata& column : descriptor.index_columns) {
         auto collation = ResolveCollationFast(column.collation);
         if (!collation.has_value()) {
           return std::unexpected(std::move(collation.error()));
         }
       }
     }
-    return {};
-  };
-  if (auto resolved = resolve_ordering_collations(program_->sorters()); !resolved.has_value()) {
-    return resolved;
-  }
-  if (auto resolved = resolve_ordering_collations(program_->top_ns()); !resolved.has_value()) {
-    return resolved;
-  }
-  if (auto resolved = resolve_ordering_collations(program_->relations()); !resolved.has_value()) {
-    return resolved;
-  }
-  for (std::size_t index = 0; index < program_->record_comparisons().size(); ++index) {
-    const auto& metadata = program_->record_comparisons()[index].key_columns;
-    auto& columns = record_comparison_columns_[index];
-    columns.reserve(metadata.size());
-    for (const RecordComparisonColumnMetadata& key : metadata) {
-      if (auto resolved = ResolveCollationFast(key.ordering.collation); !resolved.has_value()) {
-        return std::unexpected(std::move(resolved.error()));
+    const auto resolve_ordering_collations = [&](const auto& descriptors) -> Status {
+      for (const auto& descriptor : descriptors) {
+        for (const OrderingColumnMetadata& column : descriptor.key_columns) {
+          auto collation = ResolveCollationFast(column.collation);
+          if (!collation.has_value()) {
+            return std::unexpected(std::move(collation.error()));
+          }
+        }
       }
-      columns.push_back(RecordValueComparisonKey{.field_index = key.field_index,
-                                                 .ordering = RuntimeOrderingColumn(key.ordering)});
+      return {};
+    };
+    if (auto resolved = resolve_ordering_collations(program_->sorters()); !resolved.has_value()) {
+      return resolved;
+    }
+    if (auto resolved = resolve_ordering_collations(program_->top_ns()); !resolved.has_value()) {
+      return resolved;
+    }
+    if (auto resolved = resolve_ordering_collations(program_->relations()); !resolved.has_value()) {
+      return resolved;
+    }
+    for (std::size_t index = 0; index < program_->record_comparisons().size(); ++index) {
+      const auto& metadata = program_->record_comparisons()[index].key_columns;
+      auto& columns = record_comparison_columns_[index];
+      columns.reserve(metadata.size());
+      for (const RecordComparisonColumnMetadata& key : metadata) {
+        if (auto resolved = ResolveCollationFast(key.ordering.collation); !resolved.has_value()) {
+          return std::unexpected(std::move(resolved.error()));
+        }
+        columns.push_back(RecordValueComparisonKey{
+            .field_index = key.field_index, .ordering = RuntimeOrderingColumn(key.ordering)});
+      }
     }
   }
   for (std::size_t index = 0; index < program_->aggregates().size(); ++index) {
@@ -2097,156 +2103,158 @@ Status Vm::Impl::Initialize() {
     aggregates_[index].collation = *collation;
     aggregates_[index].defer_integer_overflow = descriptor.defer_integer_overflow;
   }
-  for (std::size_t index = 0; index < program_->hash_groups().size(); ++index) {
-    const HashGroupDescriptor& desc = program_->hash_groups()[index];
-    vm_detail::ResolvedHashGroupConfig& cfg = hash_group_configs_[index];
-    cfg.key_columns.clear();
-    cfg.key_columns.reserve(desc.key_columns.size());
-    for (const OrderingColumnMetadata& col : desc.key_columns) {
-      auto coll = ResolveCollation(col.collation);
-      if (!coll.has_value()) {
-        return std::unexpected(std::move(coll.error()));
+  if (has_cold_rebind_state_) [[unlikely]] {
+    for (std::size_t index = 0; index < program_->hash_groups().size(); ++index) {
+      const HashGroupDescriptor& desc = program_->hash_groups()[index];
+      vm_detail::ResolvedHashGroupConfig& cfg = hash_group_configs_[index];
+      cfg.key_columns.clear();
+      cfg.key_columns.reserve(desc.key_columns.size());
+      for (const OrderingColumnMetadata& col : desc.key_columns) {
+        auto coll = ResolveCollation(col.collation);
+        if (!coll.has_value()) {
+          return std::unexpected(std::move(coll.error()));
+        }
+        vm_detail::HashGroupCollationKind kind = vm_detail::HashGroupCollationKind::Custom;
+        if (*coll == &BinaryCollation()) {
+          kind = vm_detail::HashGroupCollationKind::Binary;
+        } else if (*coll == &NoCaseCollation()) {
+          kind = vm_detail::HashGroupCollationKind::NoCase;
+        } else if (*coll == &RTrimCollation()) {
+          kind = vm_detail::HashGroupCollationKind::RTrim;
+        }
+        cfg.key_columns.push_back(vm_detail::ResolvedHashGroupKeyColumn{
+            .collation = *coll,
+            .kind = kind,
+            .order = col.order,
+            .null_placement = col.null_placement,
+        });
       }
-      vm_detail::HashGroupCollationKind kind = vm_detail::HashGroupCollationKind::Custom;
-      if (*coll == &BinaryCollation()) {
-        kind = vm_detail::HashGroupCollationKind::Binary;
-      } else if (*coll == &NoCaseCollation()) {
-        kind = vm_detail::HashGroupCollationKind::NoCase;
-      } else if (*coll == &RTrimCollation()) {
-        kind = vm_detail::HashGroupCollationKind::RTrim;
-      }
-      cfg.key_columns.push_back(vm_detail::ResolvedHashGroupKeyColumn{
-          .collation = *coll,
-          .kind = kind,
-          .order = col.order,
-          .null_placement = col.null_placement,
-      });
-    }
-    cfg.key_count = static_cast<std::uint32_t>(desc.key_columns.size());
-    cfg.rep_count = desc.representative_count;
-    cfg.step_value_count = desc.step_value_count;
-    cfg.output_field_count = static_cast<std::uint32_t>(desc.output_field_count());
-    cfg.single_binary_key =
-        cfg.key_count == 1U && cfg.key_columns[0].kind == vm_detail::HashGroupCollationKind::Binary;
-    cfg.all_aggregates_pure_builtin = true;
-    cfg.any_defer_integer_overflow = false;
-    cfg.aggregates.clear();
-    cfg.aggregates.reserve(desc.aggregates.size());
-    std::uint32_t offset = cfg.key_count + cfg.rep_count;
-    for (std::size_t agg_i = 0; agg_i < desc.aggregates.size(); ++agg_i) {
-      const AggregateDescriptor& adesc = desc.aggregates[agg_i];
-      auto function =
-          functions_->ResolveAggregate(program_->symbol(adesc.function), adesc.argument_count);
-      if (!function.has_value()) {
-        return std::unexpected(std::move(function.error()));
-      }
-      auto collation = ResolveCollation(adesc.collation);
-      if (!collation.has_value()) {
-        return std::unexpected(std::move(collation.error()));
-      }
-      const bool has_filter = desc.aggregate_has_filter[agg_i] != 0U;
-      const std::uint32_t filter_off = offset;
-      if (has_filter) {
-        ++offset;
-      }
-      const std::uint32_t arg_off = offset;
-      offset += adesc.argument_count;
-      if ((*function)->builtin_kind() == BuiltinAggregateKind::Other ||
-          (*collation != &BinaryCollation() && *collation != &NoCaseCollation() &&
-           *collation != &RTrimCollation())) {
-        cfg.all_aggregates_pure_builtin = false;
-      }
-      if (adesc.defer_integer_overflow) {
-        cfg.any_defer_integer_overflow = true;
-      }
-      cfg.aggregates.push_back(vm_detail::ResolvedHashGroupAggregate{
-          .function = *function,
-          .collation = *collation,
-          .arg_count = adesc.argument_count,
-          .arg_offset = arg_off,
-          .filter_offset = filter_off,
-          .has_filter = has_filter,
-          .defer_integer_overflow = adesc.defer_integer_overflow,
-      });
-    }
-  }
-  for (std::size_t index = 0; index < program_->hash_joins().size(); ++index) {
-    const HashJoinDescriptor& desc = program_->hash_joins()[index];
-    vm_detail::ResolvedHashJoinConfig& cfg = hash_join_configs_[index];
-    cfg.key_columns.clear();
-    cfg.key_columns.reserve(desc.key_columns.size());
-    cfg.all_keys_builtin_collation = true;
-    cfg.any_reject_null = false;
-    for (std::size_t col_i = 0; col_i < desc.key_columns.size(); ++col_i) {
-      const OrderingColumnMetadata& col = desc.key_columns[col_i];
-      auto coll = ResolveCollation(col.collation);
-      if (!coll.has_value()) {
-        return std::unexpected(std::move(coll.error()));
-      }
-      vm_detail::HashJoinCollationKind kind = vm_detail::HashJoinCollationKind::Custom;
-      if (*coll == &BinaryCollation()) {
-        kind = vm_detail::HashJoinCollationKind::Binary;
-      } else if (*coll == &NoCaseCollation()) {
-        kind = vm_detail::HashJoinCollationKind::NoCase;
-      } else if (*coll == &RTrimCollation()) {
-        kind = vm_detail::HashJoinCollationKind::RTrim;
-      } else {
-        cfg.all_keys_builtin_collation = false;
-      }
-      const bool reject_null = desc.key_reject_null[col_i] != 0U;
-      if (reject_null) {
-        cfg.any_reject_null = true;
-      }
-      cfg.key_columns.push_back(vm_detail::ResolvedHashJoinKeyColumn{
-          .collation = *coll,
-          .kind = kind,
-          .order = col.order,
-          .null_placement = col.null_placement,
-          .reject_null = reject_null,
-      });
-    }
-    cfg.key_count = static_cast<std::uint32_t>(desc.key_columns.size());
-    cfg.total_field_count = static_cast<std::uint32_t>(desc.total_field_count());
-    cfg.single_binary_key =
-        cfg.key_count == 1U && cfg.key_columns[0].kind == vm_detail::HashJoinCollationKind::Binary;
-    cfg.check_deferred_overflow = desc.check_deferred_overflow;
-  }
-  for (std::size_t index = 0; index < program_->windows().size(); ++index) {
-    const WindowDescriptor& win_desc = program_->windows()[index];
-    auto& runtime_win = windows_[index];
-    runtime_win.invocations.resize(win_desc.invocations.size());
-    for (std::size_t inv_idx = 0; inv_idx < win_desc.invocations.size(); ++inv_idx) {
-      const WindowInvocationDescriptor& inv_desc = win_desc.invocations[inv_idx];
-      auto& runtime_inv = runtime_win.invocations[inv_idx];
-      if (inv_desc.kind == BytecodeWindowFunctionKind::Aggregate) {
-        auto function = functions_->ResolveAggregate(
-            program_->symbol(vm_detail::VerifiedOpen(inv_desc.aggregate_function)),
-            inv_desc.argument_fields.size());
+      cfg.key_count = static_cast<std::uint32_t>(desc.key_columns.size());
+      cfg.rep_count = desc.representative_count;
+      cfg.step_value_count = desc.step_value_count;
+      cfg.output_field_count = static_cast<std::uint32_t>(desc.output_field_count());
+      cfg.single_binary_key = cfg.key_count == 1U &&
+                              cfg.key_columns[0].kind == vm_detail::HashGroupCollationKind::Binary;
+      cfg.all_aggregates_pure_builtin = true;
+      cfg.any_defer_integer_overflow = false;
+      cfg.aggregates.clear();
+      cfg.aggregates.reserve(desc.aggregates.size());
+      std::uint32_t offset = cfg.key_count + cfg.rep_count;
+      for (std::size_t agg_i = 0; agg_i < desc.aggregates.size(); ++agg_i) {
+        const AggregateDescriptor& adesc = desc.aggregates[agg_i];
+        auto function =
+            functions_->ResolveAggregate(program_->symbol(adesc.function), adesc.argument_count);
         if (!function.has_value()) {
           return std::unexpected(std::move(function.error()));
         }
-        runtime_inv.aggregate_function = *function;
+        auto collation = ResolveCollation(adesc.collation);
+        if (!collation.has_value()) {
+          return std::unexpected(std::move(collation.error()));
+        }
+        const bool has_filter = desc.aggregate_has_filter[agg_i] != 0U;
+        const std::uint32_t filter_off = offset;
+        if (has_filter) {
+          ++offset;
+        }
+        const std::uint32_t arg_off = offset;
+        offset += adesc.argument_count;
+        if ((*function)->builtin_kind() == BuiltinAggregateKind::Other ||
+            (*collation != &BinaryCollation() && *collation != &NoCaseCollation() &&
+             *collation != &RTrimCollation())) {
+          cfg.all_aggregates_pure_builtin = false;
+        }
+        if (adesc.defer_integer_overflow) {
+          cfg.any_defer_integer_overflow = true;
+        }
+        cfg.aggregates.push_back(vm_detail::ResolvedHashGroupAggregate{
+            .function = *function,
+            .collation = *collation,
+            .arg_count = adesc.argument_count,
+            .arg_offset = arg_off,
+            .filter_offset = filter_off,
+            .has_filter = has_filter,
+            .defer_integer_overflow = adesc.defer_integer_overflow,
+        });
       }
-      auto agg_coll = ResolveCollation(inv_desc.aggregate_collation);
-      if (!agg_coll.has_value()) {
-        return std::unexpected(std::move(agg_coll.error()));
-      }
-      runtime_inv.aggregate_collation = *agg_coll;
-      runtime_inv.partition_collations.reserve(inv_desc.partition_by.size());
-      for (const WindowColumnKeyDescriptor& key : inv_desc.partition_by) {
-        auto coll = ResolveCollation(key.collation);
+    }
+    for (std::size_t index = 0; index < program_->hash_joins().size(); ++index) {
+      const HashJoinDescriptor& desc = program_->hash_joins()[index];
+      vm_detail::ResolvedHashJoinConfig& cfg = hash_join_configs_[index];
+      cfg.key_columns.clear();
+      cfg.key_columns.reserve(desc.key_columns.size());
+      cfg.all_keys_builtin_collation = true;
+      cfg.any_reject_null = false;
+      for (std::size_t col_i = 0; col_i < desc.key_columns.size(); ++col_i) {
+        const OrderingColumnMetadata& col = desc.key_columns[col_i];
+        auto coll = ResolveCollation(col.collation);
         if (!coll.has_value()) {
           return std::unexpected(std::move(coll.error()));
         }
-        runtime_inv.partition_collations.push_back(*coll);
-      }
-      runtime_inv.order_collations.reserve(inv_desc.order_by.size());
-      for (const WindowColumnKeyDescriptor& key : inv_desc.order_by) {
-        auto coll = ResolveCollation(key.collation);
-        if (!coll.has_value()) {
-          return std::unexpected(std::move(coll.error()));
+        vm_detail::HashJoinCollationKind kind = vm_detail::HashJoinCollationKind::Custom;
+        if (*coll == &BinaryCollation()) {
+          kind = vm_detail::HashJoinCollationKind::Binary;
+        } else if (*coll == &NoCaseCollation()) {
+          kind = vm_detail::HashJoinCollationKind::NoCase;
+        } else if (*coll == &RTrimCollation()) {
+          kind = vm_detail::HashJoinCollationKind::RTrim;
+        } else {
+          cfg.all_keys_builtin_collation = false;
         }
-        runtime_inv.order_collations.push_back(*coll);
+        const bool reject_null = desc.key_reject_null[col_i] != 0U;
+        if (reject_null) {
+          cfg.any_reject_null = true;
+        }
+        cfg.key_columns.push_back(vm_detail::ResolvedHashJoinKeyColumn{
+            .collation = *coll,
+            .kind = kind,
+            .order = col.order,
+            .null_placement = col.null_placement,
+            .reject_null = reject_null,
+        });
+      }
+      cfg.key_count = static_cast<std::uint32_t>(desc.key_columns.size());
+      cfg.total_field_count = static_cast<std::uint32_t>(desc.total_field_count());
+      cfg.single_binary_key = cfg.key_count == 1U &&
+                              cfg.key_columns[0].kind == vm_detail::HashJoinCollationKind::Binary;
+      cfg.check_deferred_overflow = desc.check_deferred_overflow;
+    }
+    for (std::size_t index = 0; index < program_->windows().size(); ++index) {
+      const WindowDescriptor& win_desc = program_->windows()[index];
+      auto& runtime_win = windows_[index];
+      runtime_win.invocations.resize(win_desc.invocations.size());
+      for (std::size_t inv_idx = 0; inv_idx < win_desc.invocations.size(); ++inv_idx) {
+        const WindowInvocationDescriptor& inv_desc = win_desc.invocations[inv_idx];
+        auto& runtime_inv = runtime_win.invocations[inv_idx];
+        if (inv_desc.kind == BytecodeWindowFunctionKind::Aggregate) {
+          auto function = functions_->ResolveAggregate(
+              program_->symbol(vm_detail::VerifiedOpen(inv_desc.aggregate_function)),
+              inv_desc.argument_fields.size());
+          if (!function.has_value()) {
+            return std::unexpected(std::move(function.error()));
+          }
+          runtime_inv.aggregate_function = *function;
+        }
+        auto agg_coll = ResolveCollation(inv_desc.aggregate_collation);
+        if (!agg_coll.has_value()) {
+          return std::unexpected(std::move(agg_coll.error()));
+        }
+        runtime_inv.aggregate_collation = *agg_coll;
+        runtime_inv.partition_collations.reserve(inv_desc.partition_by.size());
+        for (const WindowColumnKeyDescriptor& key : inv_desc.partition_by) {
+          auto coll = ResolveCollation(key.collation);
+          if (!coll.has_value()) {
+            return std::unexpected(std::move(coll.error()));
+          }
+          runtime_inv.partition_collations.push_back(*coll);
+        }
+        runtime_inv.order_collations.reserve(inv_desc.order_by.size());
+        for (const WindowColumnKeyDescriptor& key : inv_desc.order_by) {
+          auto coll = ResolveCollation(key.collation);
+          if (!coll.has_value()) {
+            return std::unexpected(std::move(coll.error()));
+          }
+          runtime_inv.order_collations.push_back(*coll);
+        }
       }
     }
   }

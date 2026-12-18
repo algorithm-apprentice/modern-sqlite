@@ -216,8 +216,24 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                      CheckTopNInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::OpenAggregate), Instruction>,
+                     OpenAggregateInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
                          static_cast<std::size_t>(InstructionKind::StepAggregate), Instruction>,
                      StepAggregateInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::FinalizeAggregate), Instruction>,
+                     FinalizeAggregateInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::ResetAggregate), Instruction>,
+                     ResetAggregateInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::CloseAggregate), Instruction>,
+                     CloseAggregateInstruction>);
   static_assert(
       std::is_same_v<
           std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Move), Instruction>,
@@ -1569,6 +1585,14 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
+      case InstructionKind::OpenAggregate: {
+        const auto& op = InstructionGet<OpenAggregateInstruction>(instruction);
+        RuntimeAggregate& rt = aggregates_[op.aggregate.value()];
+        assert(rt.function != nullptr && rt.collation != nullptr && !rt.state.has_value());
+        rt.state.emplace(rt.function->CreateState());
+        MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Open);
+        continue;
+      }
       case InstructionKind::StepAggregate: {
         const auto& op = InstructionGet<StepAggregateInstruction>(instruction);
         RuntimeAggregate& rt = aggregates_[op.aggregate.value()];
@@ -1596,6 +1620,33 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           continue;
         }
         break;
+      }
+      case InstructionKind::FinalizeAggregate: {
+        const auto& op = InstructionGet<FinalizeAggregateInstruction>(instruction);
+        RuntimeAggregate& rt = aggregates_[op.aggregate.value()];
+        assert(rt.function != nullptr);
+        AggregateState& state = vm_detail::VerifiedOpen(rt.state);
+        if (limits_.maximum_value_bytes >= 8U &&
+            rt.function->TryFinalizeFast(state, regs[op.output.value()])) [[likely]] {
+          MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Finalize);
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::ResetAggregate: {
+        const auto& op = InstructionGet<ResetAggregateInstruction>(instruction);
+        AggregateState& state = vm_detail::VerifiedOpen(aggregates_[op.aggregate.value()].state);
+        assert(state.finalized());
+        state.Reset();
+        MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Reset);
+        continue;
+      }
+      case InstructionKind::CloseAggregate: {
+        const auto& op = InstructionGet<CloseAggregateInstruction>(instruction);
+        assert(vm_detail::VerifiedOpen(aggregates_[op.aggregate.value()].state).finalized());
+        aggregates_[op.aggregate.value()].state.reset();
+        MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Close);
+        continue;
       }
       case InstructionKind::CompareRecords: {
         const auto& op = InstructionGet<CompareRecordsInstruction>(instruction);
