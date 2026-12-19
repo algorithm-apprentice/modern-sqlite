@@ -1255,6 +1255,8 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
   [[nodiscard]] BindExpected<BoundExpressionId> RecordExpressionOrigin(BoundExpressionId bound,
                                                                        ExpressionId syntax);
 
+  struct ScopedLeafBindingState;
+
   [[nodiscard]] BindExpected<BoundExpressionId> BindExecutableLeaf(ExpressionId id, BindScope scope,
                                                                    std::size_t root_height);
 

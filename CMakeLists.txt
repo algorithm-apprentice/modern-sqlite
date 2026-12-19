@@ -266,6 +266,7 @@ set(
     src/binder/bind_ddl_dml.cpp
     src/binder/bind_dml_mutations.cpp
     src/binder/bind_drop_ctas_vtab.cpp
+    src/binder/bind_expression_nodes.cpp
     src/binder/bind_expressions.cpp
     src/binder/bind_names.cpp
     src/binder/bind_ordering_aggregates.cpp
@@ -1561,6 +1562,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/binder/bind_drop_ctas_vtab.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_schema_constraints.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_schema_expressions.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_expression_nodes.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_expressions.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_names.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_ordering_aggregates.cpp"
