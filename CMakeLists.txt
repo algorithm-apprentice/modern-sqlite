@@ -304,6 +304,7 @@ set(
     src/lowering/lower_descriptors.cpp
     src/lowering/lower_expressions.cpp
     src/lowering/lower_inspect.cpp
+    src/lowering/lower_join_loops.cpp
     src/lowering/lower_ddl.cpp
     src/lowering/lower_mutation_descriptors.cpp
     src/lowering/lower_mutations.cpp
@@ -1602,6 +1603,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_descriptors.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_expressions.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_inspect.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_join_loops.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_ddl.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_mutation_descriptors.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_mutations.cpp"
