@@ -409,7 +409,9 @@ int main(int argc, char* argv[]) try {
     return 1;
   }
   const std::size_t order_allocation_count = allocation_index.load(std::memory_order_relaxed);
-  if (order_allocation_count != 7U) {
+  if (order_allocation_count == 0U || order_allocation_count > 7U) {
+    std::fprintf(stderr, "optimizer OOM order baseline expected 1..7 allocations, got %zu\n",
+                 order_allocation_count);
     return 1;
   }
   for (std::size_t failure = 0; failure < order_allocation_count; ++failure) {

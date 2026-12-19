@@ -322,6 +322,9 @@ class SmallBitset final {
     if (size_ <= 64U) {
       return (inline_bits_ & (std::uint64_t{1} << index)) != 0U;
     }
+    if (!overflow_.has_value()) {
+      return false;
+    }
     return ((*overflow_)[index >> 6U] & (std::uint64_t{1} << (index & 63U))) != 0U;
   }
 
@@ -334,7 +337,7 @@ class SmallBitset final {
       } else {
         inline_bits_ &= ~mask;
       }
-    } else {
+    } else if (overflow_.has_value()) {
       const std::uint64_t mask = std::uint64_t{1} << (index & 63U);
       if (value) {
         (*overflow_)[index >> 6U] |= mask;
@@ -351,6 +354,9 @@ class SmallBitset final {
     if (size_ <= 64U) {
       return size_ - static_cast<std::size_t>(std::popcount(inline_bits_));
     }
+    if (!overflow_.has_value()) {
+      return size_;
+    }
     std::size_t ones = 0U;
     for (const std::uint64_t w : *overflow_) {
       ones += static_cast<std::size_t>(std::popcount(w));
@@ -363,9 +369,13 @@ class SmallBitset final {
     if (size_ <= 64U) {
       return (inline_bits_ & ~other.inline_bits_) == 0U;
     }
+    if (!overflow_.has_value() || !other.overflow_.has_value()) {
+      return !overflow_.has_value();
+    }
     const auto& lhs = *overflow_;
     const auto& rhs = *other.overflow_;
-    for (std::size_t i = 0U; i < lhs.size(); ++i) {
+    const std::size_t count = std::min(lhs.size(), rhs.size());
+    for (std::size_t i = 0U; i < count; ++i) {
       if ((lhs[i] & ~rhs[i]) != 0U) {
         return false;
       }
@@ -382,6 +392,9 @@ class SmallBitset final {
         fn(idx);
         bits &= bits - 1U;
       }
+      return;
+    }
+    if (!overflow_.has_value()) {
       return;
     }
     const auto& words = *overflow_;

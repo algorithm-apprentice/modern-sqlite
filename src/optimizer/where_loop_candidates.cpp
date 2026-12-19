@@ -2079,7 +2079,8 @@ OptimizerExpected<void> WhereLoopBuilder::CompleteVirtualTable(WhereLoopId loop,
 
 OptimizerExpected<void> WhereLoopBuilder::CompleteAutomatic(WhereLoopId loop, SourceMask ready) {
   WhereLoopHeader& hdr = loops_.headers[loop.value];
-  auto& automatic = std::get<AutomaticCandidatePlan>(*loops_.payload_ptr(loop.value));
+  assert(hdr.has_payload());
+  auto& automatic = std::get<AutomaticCandidatePlan>(loops_.payloads[hdr.payload_index].payload);
   if (!automatic.completed.has_value()) {
     automatic.completed.emplace(PhysicalAutomaticIndexNode{
         .core_index = automatic.core_index,
