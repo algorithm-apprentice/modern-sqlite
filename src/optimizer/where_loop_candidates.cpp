@@ -274,39 +274,86 @@ bool WhereLoopBuilder::ScanConstraints(LoopColumnReference target,
     }
   }
   const SourceMask target_bit = SourceBit(target.source_position);
+  const bool target_outer = SourceJoinPreservesLeft(joins[target.source_position]) ||
+                            SourceJoinPreservesRight(joins[target.source_position]);
+  const bool target_needs_owner =
+      target_outer ||
+      (any_join_preserves_right_ && SourceIsLeftOfRightJoin(joins, target.source_position));
+  const BoundSourceId target_source_id = core_.table_sources[target.source_position].id;
+  const auto term_compatible = [&](const ReadPredicateTerm& term) noexcept -> bool {
+    return !target_needs_owner ||
+           (term.constraint_owner == target_source_id && (!target_outer || term.outer_on));
+  };
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   std::array<LoopColumnReference, kMaximumEquivalentColumns> equivalent;
   equivalent[0] = target;
   std::size_t equivalent_count = 1U;
+  const bool may_expand_equiv = has_both_col_comparisons_;
   for (std::size_t current = 0; current < equivalent_count; ++current) {
-    const std::size_t current_source = equivalent[current].source_position;
+    const LoopColumnReference current_ref = equivalent[current];
+    const std::size_t current_source = current_ref.source_position;
     const SourceMask current_bit = SourceBit(current_source);
     const SourceMask forbidden = ~available | current_bit | target_bit;
-    const auto check_comparison = [&](std::size_t term_index, bool commuted) -> bool {
+    const auto check_comparison = [&](std::size_t term_index, bool commuted,
+                                      bool col_prematched) -> bool {
       const auto& term = terms_[term_index];
-      const auto column = commuted ? term.right_column : term.left_column;
-      if (column != equivalent[current] || (current != 0U && term.outer_on)) {
+      if (!col_prematched) {
+        const auto column = commuted ? term.right_column : term.left_column;
+        if (column != current_ref) {
+          return true;
+        }
+      }
+      if (current != 0U && term.outer_on) {
         return true;
       }
-      const auto other = commuted ? term.left_column : term.right_column;
-      if (other.has_value() && equivalent_count < equivalent.size() && term.equivalence &&
-          std::ranges::find(std::span{equivalent}.first(equivalent_count), *other) ==
-              std::span{equivalent}.first(equivalent_count).end()) {
-        equivalent[equivalent_count++] = *other;
+      if (may_expand_equiv && term.equivalence && equivalent_count < equivalent.size()) {
+        const auto other = commuted ? term.left_column : term.right_column;
+        if (other.has_value()) {
+          bool found = false;
+          for (std::size_t i = 0U; i < equivalent_count; ++i) {
+            if (equivalent[i] == *other) {
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            equivalent[equivalent_count++] = *other;
+          }
+        }
       }
       const SourceMask prerequisites =
           (commuted ? term.left_prerequisites : term.right_prerequisites) | term.key_floor;
-      if ((prerequisites & forbidden) != 0U ||
-          !ConstraintCompatibleWithSource(core_, target.source_position, joins, term)) {
-        return true;
-      }
-      auto match = ComparisonMatch(term_index, commuted);
-      if (!match.has_value()) {
+      if ((prerequisites & forbidden) != 0U || !term_compatible(term)) {
         return true;
       }
       const auto& comparison = *term.comparison;
-      const bool null_test =
-          !match->constraint.reject_null && IsNullLiteral(bound_, match->constraint.key);
+      const auto operation =
+          commuted ? ReverseComparison(comparison.comparison) : comparison.comparison;
+      IndexConstraintKind kind = IndexConstraintKind::Equality;
+      bool reject_null = true;
+      bool inclusive = false;
+      switch (operation) {
+        case SqlComparison::Equal:
+          break;
+        case SqlComparison::Is:
+          reject_null = false;
+          break;
+        case SqlComparison::Greater:
+        case SqlComparison::GreaterEqual:
+          kind = IndexConstraintKind::Lower;
+          inclusive = operation == SqlComparison::GreaterEqual;
+          break;
+        case SqlComparison::Less:
+        case SqlComparison::LessEqual:
+          kind = IndexConstraintKind::Upper;
+          inclusive = operation == SqlComparison::LessEqual;
+          break;
+        case SqlComparison::NotEqual:
+        case SqlComparison::IsNot:
+          return true;
+      }
+      const BoundExpressionId key = commuted ? comparison.left : comparison.right;
+      const bool null_test = !reject_null && IsNullLiteral(bound_, key);
       if (index_term != nullptr && !null_test) {
         if (!IndexAffinityMatches(comparison.affinity, target_index_affinity) ||
             !CatalogNamesEqual(collations_[comparison.collation.value()].name,
@@ -314,23 +361,39 @@ bool WhereLoopBuilder::ScanConstraints(LoopColumnReference target,
           return true;
         }
       }
-      match->transitive = current != 0U;
-      return visitor(*match);
+      const Match match{
+          .constraint =
+              IndexConstraintMatch{
+                  .kind = kind,
+                  .key = key,
+                  .predicate = term.predicate,
+                  .conjunct_position = term.conjunct_position,
+                  .inclusive = inclusive,
+                  .reject_null = reject_null,
+              },
+          .term = term_index,
+          .prerequisites = prerequisites,
+          .transitive = current != 0U,
+      };
+      return visitor(match);
     };
     bool proceed = true;
-    if (!comparison_entries_.empty()) {
+    if (comparisons_cached_) {
       const auto cur_src_u8 = static_cast<std::uint8_t>(current_source);
+      const std::uint32_t cur_col_key = ColumnKeyOf(current_ref);
       for (const ComparisonEntry& entry : comparison_entries_) {
-        if (entry.source_position != cur_src_u8) {
+        if (entry.source_position != cur_src_u8 || entry.column_key != cur_col_key) {
           continue;
         }
-        if (!check_comparison(entry.term_index, entry.commuted)) {
+        if (!check_comparison(entry.term_index, entry.commuted, true)) {
           proceed = false;
           break;
         }
       }
     } else if (has_comparison_terms_) {
-      proceed = VisitComparisons(check_comparison);
+      proceed = VisitComparisons([&](std::size_t term_index, bool commuted) {
+        return check_comparison(term_index, commuted, false);
+      });
     }
     if (!proceed) {
       return false;
@@ -338,14 +401,13 @@ bool WhereLoopBuilder::ScanConstraints(LoopColumnReference target,
     if (has_between_terms_) {
       for (std::size_t term_index = 0; term_index < terms_.size(); ++term_index) {
         const auto& term = terms_[term_index];
-        if (term.between == nullptr || !term.left_is_column ||
-            term.left_column != equivalent[current] || (current != 0U && term.outer_on)) {
+        if (term.between == nullptr || !term.left_is_column || term.left_column != current_ref ||
+            (current != 0U && term.outer_on)) {
           continue;
         }
         const SourceMask prerequisites =
             term.left_prerequisites | term.right_prerequisites | term.key_floor;
-        if ((prerequisites & forbidden) != 0U ||
-            !ConstraintCompatibleWithSource(core_, target.source_position, joins, term)) {
+        if ((prerequisites & forbidden) != 0U || !term_compatible(term)) {
           continue;
         }
         const BoundBetweenExpression& between = *term.between;
@@ -382,13 +444,12 @@ bool WhereLoopBuilder::ScanConstraints(LoopColumnReference target,
       if (target_index_column != nullptr && target_index_affinity == TypeAffinity::Text) {
         for (std::size_t term_index = 0; term_index < terms_.size(); ++term_index) {
           const auto& term = terms_[term_index];
-          if (!term.like_prefix.has_value() || term.like_prefix->column != equivalent[current] ||
+          if (!term.like_prefix.has_value() || term.like_prefix->column != current_ref ||
               (current != 0U && term.outer_on)) {
             continue;
           }
           const SourceMask prerequisites = term.key_floor;
-          if ((prerequisites & forbidden) != 0U ||
-              !ConstraintCompatibleWithSource(core_, target.source_position, joins, term)) {
+          if ((prerequisites & forbidden) != 0U || !term_compatible(term)) {
             continue;
           }
           const LikePrefixConstraint& lp = *term.like_prefix;
@@ -420,20 +481,16 @@ bool WhereLoopBuilder::ScanConstraints(LoopColumnReference target,
       }
     }
     if (has_in_list_terms_) {
-      const bool outer_in_barrier = SourceJoinPreservesLeft(joins[target.source_position]) ||
-                                    SourceJoinPreservesRight(joins[target.source_position]) ||
-                                    SourceIsLeftOfRightJoin(joins, target.source_position);
-      for (std::size_t term_index = 0; !outer_in_barrier && term_index < terms_.size();
+      for (std::size_t term_index = 0; !target_needs_owner && term_index < terms_.size();
            ++term_index) {
         const auto& term = terms_[term_index];
-        if (!term.in_list.has_value() || term.in_list->column != equivalent[current] ||
+        if (!term.in_list.has_value() || term.in_list->column != current_ref ||
             (current != 0U && term.outer_on)) {
           continue;
         }
         const InListConstraint& in = *term.in_list;
         const SourceMask prerequisites = in.rhs_prerequisites | term.key_floor;
-        if ((prerequisites & forbidden) != 0U ||
-            !ConstraintCompatibleWithSource(core_, target.source_position, joins, term)) {
+        if ((prerequisites & forbidden) != 0U || !term_compatible(term)) {
           continue;
         }
         const std::string_view coll_name =
@@ -495,16 +552,16 @@ PhysicalIndexEquality WhereLoopBuilder::Equality(const CatalogIndexTerm& column,
   }
   return PhysicalIndexEquality{
       .column = id != nullptr ? *id : ColumnId{},
-      .is_expression = id == nullptr,
+      .conjunct_position = match.constraint.conjunct_position,
+      .collation_name = column.collation_name,
       .key = match.constraint.key,
       .predicate = match.constraint.predicate,
-      .conjunct_position = match.constraint.conjunct_position,
       .origin = terms_[match.term].origin,
       .affinity = affinity,
-      .collation_name = column.collation_name,
       .order = column.order,
-      .reject_null = match.constraint.reject_null,
       .probe_affinity = IndexProbeAffinity(bound_, match.constraint.key, affinity),
+      .is_expression = id == nullptr,
+      .reject_null = match.constraint.reject_null,
   };
 }
 
@@ -538,12 +595,12 @@ IndexCandidatePlan WhereLoopBuilder::IndexTemplate(std::size_t position, IndexId
 }
 
 void WhereLoopBuilder::SetCovering(IndexCandidatePlan& candidate, const SourceInfo& source,
+                                   std::size_t position,
                                    const RequiredSourceValues* precomputed_required) const {
-  const auto joins = plan_.JoinKinds(core_.table_sources.size());
-  const auto pos = SourcePosition(core_.table_sources, source.id);
-  const bool allow_expr_sub = !pos.has_value() || !(SourceJoinPreservesLeft(joins[*pos]) ||
-                                                    SourceJoinPreservesRight(joins[*pos]) ||
-                                                    SourceIsLeftOfRightJoin(joins, *pos));
+  const auto joins = joins_;
+  const bool allow_expr_sub =
+      !(SourceJoinPreservesLeft(joins[position]) || SourceJoinPreservesRight(joins[position]) ||
+        (any_join_preserves_right_ && SourceIsLeftOfRightJoin(joins, position)));
   std::vector<PhysicalCoveringIndexExpression> exprs;
   candidate.node.covering =
       IsCoveringIndex(bound_, source.id, catalog_->table(AssumePresent(source.table)),
@@ -572,27 +629,31 @@ bool WhereLoopBuilder::TryShortcut(const SourceInfo* precomputed_source) {
               (!match.constraint.reject_null && IsNullLiteral(bound_, match.constraint.key))) {
             return true;
           }
-          ReadAccessCandidate& entry = plan_.loops.emplace_back();
-          entry.published = AccessPathCandidate{.kind = PhysicalAccessKind::RowIdLookup,
-                                                .cost = RowIdCost(source.estimated_rows, true)};
-          entry.payload.emplace<RowIdCandidatePlan>(RowIdCandidatePlan{
-              .key = match.constraint.key,
-              .selected_term = match.term,
-              .constraint =
-                  PhysicalAccessPredicate{
-                      .predicate = terms_[match.term].predicate,
-                      .conjunct_position = terms_[match.term].conjunct_position,
-                      .origin = terms_[match.term].origin,
+          WhereLoopHeader hdr{};
+          hdr.SetPublished(AccessPathCandidate{.kind = PhysicalAccessKind::RowIdLookup,
+                                               .cost = RowIdCost(source.estimated_rows, true)});
+          hdr.set_flag(WhereLoopHeader::kFlagShortcut, true);
+          hdr.set_flag(WhereLoopHeader::kFlagTransitive, match.transitive);
+          hdr.payload_index = loops_.StorePayload(WhereLoopColdPayload{
+              .payload =
+                  RowIdCandidatePlan{
+                      .key = match.constraint.key,
+                      .selected_term = match.term,
+                      .constraint =
+                          PhysicalAccessPredicate{
+                              .predicate = terms_[match.term].predicate,
+                              .conjunct_position = terms_[match.term].conjunct_position,
+                              .origin = terms_[match.term].origin,
+                          },
                   },
           });
-          entry.single_row_shortcut = true;
-          entry.transitive = match.transitive;
+          loops_.headers.push_back(hdr);
           return false;
         },
         0);
   }
-  if (!plan_.loops.empty() || !source.table.has_value() || first_decl.not_indexed) {
-    return !plan_.loops.empty();
+  if (!loops_.empty() || !source.table.has_value() || first_decl.not_indexed) {
+    return !loops_.empty();
   }
   VisitIndexes(*source.table, [&](IndexId id) {
     if (first_decl.indexed_by.has_value() && *first_decl.indexed_by != id) {
@@ -630,62 +691,63 @@ bool WhereLoopBuilder::TryShortcut(const SourceInfo* precomputed_source) {
         return true;
       }
     }
-    SetCovering(candidate, source);
-    ReadAccessCandidate& entry = plan_.loops.emplace_back();
-    entry.published = PublishIndexCandidate(bound_, source, candidate, true);
-    entry.payload.emplace<IndexCandidatePlan>(std::move(candidate));
-    entry.single_row_shortcut = true;
-    entry.transitive = transitive;
+    SetCovering(candidate, source, 0U);
+    WhereLoopHeader hdr{};
+    hdr.SetPublished(PublishIndexCandidate(bound_, source, candidate, true));
+    hdr.set_flag(WhereLoopHeader::kFlagShortcut, true);
+    hdr.set_flag(WhereLoopHeader::kFlagTransitive, transitive);
+    hdr.payload_index = loops_.StorePayload(WhereLoopColdPayload{.payload = std::move(candidate)});
+    loops_.headers.push_back(hdr);
     return false;
   });
-  return !plan_.loops.empty();
+  return !loops_.empty();
 }
 
-void WhereLoopBuilder::AdjustOutput(ReadAccessCandidate& loop, LogEst table_rows) const {
+void WhereLoopBuilder::AdjustOutput(WhereLoopHeader& header, const SmallBitset* selected_terms,
+                                    std::optional<std::size_t> single_term,
+                                    LogEst table_rows) const {
   if (core_.table_sources.size() <= 1U && !adjust_output_) {
     return;
   }
   LogEst reduction = 0;
-  const SourceMask self = SourceBit(loop.source_position);
-  const SourceMask allowed = loop.prerequisites | self;
+  const SourceMask self = SourceBit(header.source_position);
+  const SourceMask allowed = header.prerequisites | self;
   for (std::size_t term = 0; term < terms_.size(); ++term) {
     const auto& predicate = terms_[term];
     if ((predicate.prerequisites & ~allowed) != 0U || (predicate.prerequisites & self) == 0U ||
-        LoopUsesTerm(loop, term)) {
+        (single_term.has_value() && *single_term == term) ||
+        (selected_terms != nullptr && term < selected_terms->size() &&
+         selected_terms->Test(term))) {
       continue;
     }
-    auto& output = loop.published.cost.output_log_est;
+    auto& output = header.cost.output_log_est;
     if (predicate.truth_probability <= 0) {
       output += predicate.truth_probability;
     } else {
       --output;
-      const auto& pred_payload =
-          bound_.expression(TransparentPredicateId(bound_, predicate.predicate)).payload;
-      if (const auto* comparison = std::get_if<BoundComparisonExpression>(&pred_payload);
-          comparison != nullptr) {
-        if (comparison->comparison == SqlComparison::Equal ||
-            comparison->comparison == SqlComparison::Is) {
-          reduction =
-              std::max<LogEst>(reduction, IsSmallIntegerKey(bound_, comparison->right) ? 10 : 20);
-        } else if (comparison->comparison == SqlComparison::Less ||
-                   comparison->comparison == SqlComparison::LessEqual ||
-                   comparison->comparison == SqlComparison::Greater ||
-                   comparison->comparison == SqlComparison::GreaterEqual) {
+      if (predicate.comparison != nullptr) {
+        const SqlComparison op = predicate.comparison->comparison;
+        if (op == SqlComparison::Equal || op == SqlComparison::Is) {
+          reduction = std::max<LogEst>(
+              reduction, IsSmallIntegerKey(bound_, predicate.comparison->right) ? 10 : 20);
+        } else if (op == SqlComparison::Less || op == SqlComparison::LessEqual ||
+                   op == SqlComparison::Greater || op == SqlComparison::GreaterEqual) {
           reduction = std::max<LogEst>(reduction, kRangeReduction / 2);
         }
-      } else if (predicate.like_prefix.has_value() ||
-                 (std::holds_alternative<BoundBetweenExpression>(pred_payload) &&
-                  !std::get<BoundBetweenExpression>(pred_payload).negated)) {
+      } else if (predicate.like_prefix.has_value() || predicate.between != nullptr) {
         reduction = std::max<LogEst>(reduction, kRangeReduction);
-      } else if (const auto* in = std::get_if<BoundInExpression>(&pred_payload);
-                 in != nullptr && !in->negated && !in->query.has_value() && !in->values.empty()) {
-        const LogEst in_red = std::max<LogEst>(0, 20 - ToLogEst(in->values.size()));
-        reduction = std::max<LogEst>(reduction, in_red);
+      } else {
+        const auto& pred_payload =
+            bound_.expression(TransparentPredicateId(bound_, predicate.predicate)).payload;
+        if (const auto* in = std::get_if<BoundInExpression>(&pred_payload);
+            in != nullptr && !in->negated && !in->query.has_value() && !in->values.empty()) {
+          const LogEst in_red = std::max<LogEst>(0, 20 - ToLogEst(in->values.size()));
+          reduction = std::max<LogEst>(reduction, in_red);
+        }
       }
     }
   }
-  loop.published.cost.output_log_est =
-      std::min(loop.published.cost.output_log_est, table_rows - reduction);
+  header.cost.output_log_est = std::min(header.cost.output_log_est, table_rows - reduction);
 }
 
 LogEst WhereLoopBuilder::PrefixEstimate(const CatalogIndex& index, const SourceInfo& source,
@@ -727,12 +789,13 @@ LogEst WhereLoopBuilder::RangeEstimate(LogEst input, const std::optional<Physica
       std::max(estimate, kMinimumRangeOutput));
 }
 
-bool WhereLoopBuilder::OrderTermFixed(const BoundOrderingTerm& order,
-                                      const ReadAccessCandidate& loop, SourceMask ready) {
+bool WhereLoopBuilder::OrderTermFixed(const BoundOrderingTerm& order, const WhereLoopHeader& loop,
+                                      const ReadAccessPayload* payload, SourceMask ready) {
   const BoundExpressionId expression = OrderExpression(order);
   const auto column = LoopColumnOf(bound_, core_, expression);
   if (!column.has_value()) {
-    const auto* index_plan = std::get_if<IndexCandidatePlan>(&loop.payload);
+    const auto* index_plan =
+        payload != nullptr ? std::get_if<IndexCandidatePlan>(payload) : nullptr;
     if (index_plan == nullptr) {
       return false;
     }
@@ -827,17 +890,22 @@ void WhereLoopBuilder::PrecomputeOrderTermFixedPrereqs(std::size_t term_idx) {
       all_sources & ~SourceBit(col->source_position)));
 }
 
-bool WhereLoopBuilder::AddIndexTerms(ReadAccessCandidate& loop, const SourceInfo& source,
-                                     LogEst input) {
-  auto& candidate = std::get<IndexCandidatePlan>(loop.payload);
+bool WhereLoopBuilder::AddIndexTerms(WhereLoopHeader& header, IndexCandidatePlan& candidate,
+                                     const SourceInfo& source, LogEst input) {
   const auto& index = catalog_->index(candidate.node.index);
   const std::size_t column = candidate.node.equalities.size();
   if (column >= index.key_term_count ||
       (candidate.node.range.has_value() && candidate.node.range->upper.has_value())) {
     return true;
   }
+  const CatalogIndexTerm& index_term = index.terms[column];
+  const LoopColumnReference target_col = IndexColumn(header.source_position, index_term);
+  if (!std::holds_alternative<SchemaExpression>(index_term.target) &&
+      !ColumnMayBeConstrained(target_col)) {
+    return true;
+  }
   return ScanConstraints(
-      IndexColumn(loop.source_position, index.terms[column]), &index.terms[column],
+      target_col, &index_term,
       [&](const Match& match) {
         const bool equality = match.constraint.kind == IndexConstraintKind::Equality;
         const bool in_list = match.constraint.kind == IndexConstraintKind::InList;
@@ -861,11 +929,11 @@ bool WhereLoopBuilder::AddIndexTerms(ReadAccessCandidate& loop, const SourceInfo
                 .effective_not_null_conflict.has_value()) {
           return true;
         }
-        const SourceMask previous_prerequisites = loop.prerequisites;
-        const bool previous_transitive = loop.transitive;
+        const SourceMask previous_prerequisites = header.prerequisites;
+        const bool previous_transitive = header.transitive();
         const bool previously_selected = candidate.selected_terms.Test(match.term);
         const bool previous_like_blob_fallback = candidate.node.like_blob_fallback;
-        loop.prerequisites |= match.prerequisites;
+        header.prerequisites |= match.prerequisites;
         if (!like_prefix && (!in_list || !match.transitive)) {
           candidate.selected_terms.Set(match.term);
         }
@@ -878,7 +946,8 @@ bool WhereLoopBuilder::AddIndexTerms(ReadAccessCandidate& loop, const SourceInfo
             eq.probe_affinity = match.constraint.in_source->affinity;
           }
           candidate.node.equalities.push_back(std::move(eq));
-          loop.transitive = loop.transitive || match.transitive;
+          header.set_flag(WhereLoopHeader::kFlagTransitive,
+                          previous_transitive || match.transitive);
           const LogEst truth = terms_[match.term].truth_probability;
           output += truth <= 0 ? truth
                                : PrefixEstimate(index, source, column + 1U) -
@@ -936,12 +1005,14 @@ bool WhereLoopBuilder::AddIndexTerms(ReadAccessCandidate& loop, const SourceInfo
           }
           output = RangeEstimate(input, candidate.node.range->lower, candidate.node.range->upper);
         }
-        loop.published = PublishIndexCandidate(bound_, source, candidate, false, output);
-        AdjustOutput(loop, ToLogEst(source.estimated_rows));
-        bool proceed = InsertWhereLoop(plan_, loop, budget_);
+        header.SetPublished(PublishIndexCandidate(bound_, source, candidate, false, output));
+        AdjustOutput(header, &candidate.selected_terms, std::nullopt,
+                     ToLogEst(source.estimated_rows));
+        bool proceed = InsertWhereLoopIndexCopy(plan_, loops_, header, candidate, budget_);
         if (proceed &&
             (!candidate.node.range.has_value() || !candidate.node.range->upper.has_value())) {
-          proceed = AddIndexTerms(loop, source, (equality || in_list) ? output : input);
+          proceed =
+              AddIndexTerms(header, candidate, source, (equality || in_list) ? output : input);
         }
         if (equality || in_list) {
           candidate.node.equalities.pop_back();
@@ -954,11 +1025,11 @@ bool WhereLoopBuilder::AddIndexTerms(ReadAccessCandidate& loop, const SourceInfo
         }
         candidate.node.like_blob_fallback = previous_like_blob_fallback;
         candidate.selected_terms.Set(match.term, previously_selected);
-        loop.prerequisites = previous_prerequisites;
-        loop.transitive = previous_transitive;
+        header.prerequisites = previous_prerequisites;
+        header.set_flag(WhereLoopHeader::kFlagTransitive, previous_transitive);
         return proceed;
       },
-      AllSources(core_.table_sources.size()) & ~SourceBit(loop.source_position));
+      AllSources(core_.table_sources.size()) & ~SourceBit(header.source_position));
 }
 
 bool WhereLoopBuilder::AddRowIdTerms(std::size_t position, const SourceInfo& source,
@@ -981,36 +1052,38 @@ bool WhereLoopBuilder::AddRowIdTerms(std::size_t position, const SourceInfo& sou
           }
           const LogEst n_keys = EstimateInKeyCountLogEst(bound_, *match.constraint.in_source);
           const AccessPathCost single = RowIdCost(source.estimated_rows);
-          ReadAccessCandidate loop{
-              .published =
-                  AccessPathCandidate{
-                      .kind = PhysicalAccessKind::RowIdLookup,
-                      .cost =
-                          AccessPathCost{
-                              .setup_log_est = n_keys + kLogEstScale,
-                              .run_log_est = single.run_log_est + n_keys,
-                              .output_log_est = std::min(ToLogEst(source.estimated_rows), n_keys),
-                          },
+          WhereLoopHeader hdr{};
+          hdr.SetPublished(AccessPathCandidate{
+              .kind = PhysicalAccessKind::RowIdLookup,
+              .cost =
+                  AccessPathCost{
+                      .setup_log_est = n_keys + kLogEstScale,
+                      .run_log_est = single.run_log_est + n_keys,
+                      .output_log_est = std::min(ToLogEst(source.estimated_rows), n_keys),
                   },
-              .payload =
-                  RowIdCandidatePlan{
-                      .key = BoundExpressionId{0},
-                      .selected_term = match.term,
-                      .constraint =
-                          PhysicalAccessPredicate{
-                              .predicate = terms_[match.term].predicate,
-                              .conjunct_position = terms_[match.term].conjunct_position,
-                              .origin = terms_[match.term].origin,
-                          },
-                      .in_source = *match.constraint.in_source,
-                  },
-              .source_position = position,
-              .prerequisites = prerequisites | match.prerequisites,
-              .sort_index = order_candidates_ ? 1U : 0U,
-              .transitive = match.transitive,
-          };
-          AdjustOutput(loop, ToLogEst(source.estimated_rows));
-          return InsertWhereLoop(plan_, std::move(loop), budget_);
+          });
+          hdr.source_position = static_cast<std::uint8_t>(position);
+          hdr.prerequisites = prerequisites | match.prerequisites;
+          hdr.sort_index = order_candidates_ ? 1U : 0U;
+          hdr.set_flag(WhereLoopHeader::kFlagTransitive, match.transitive);
+          AdjustOutput(hdr, nullptr, match.term, ToLogEst(source.estimated_rows));
+          return InsertWhereLoopPayload(
+              plan_, loops_, hdr,
+              WhereLoopColdPayload{
+                  .payload =
+                      RowIdCandidatePlan{
+                          .key = BoundExpressionId{0},
+                          .selected_term = match.term,
+                          .constraint =
+                              PhysicalAccessPredicate{
+                                  .predicate = terms_[match.term].predicate,
+                                  .conjunct_position = terms_[match.term].conjunct_position,
+                                  .origin = terms_[match.term].origin,
+                              },
+                          .in_source = *match.constraint.in_source,
+                      },
+              },
+              budget_);
         }
         if (match.constraint.kind != IndexConstraintKind::Equality) {
           if (!AddRowIdRange(position, source, prerequisites, match, std::nullopt)) {
@@ -1030,27 +1103,30 @@ bool WhereLoopBuilder::AddRowIdTerms(std::size_t position, const SourceInfo& sou
         if (!match.constraint.reject_null && IsNullLiteral(bound_, match.constraint.key)) {
           return true;
         }
-        ReadAccessCandidate loop{
-            .published = AccessPathCandidate{.kind = PhysicalAccessKind::RowIdLookup,
-                                             .cost = RowIdCost(source.estimated_rows)},
-            .payload =
-                RowIdCandidatePlan{
-                    .key = match.constraint.key,
-                    .selected_term = match.term,
-                    .constraint =
-                        PhysicalAccessPredicate{
-                            .predicate = terms_[match.term].predicate,
-                            .conjunct_position = terms_[match.term].conjunct_position,
-                            .origin = terms_[match.term].origin,
-                        },
-                },
-            .source_position = position,
-            .prerequisites = prerequisites | match.prerequisites,
-            .sort_index = order_candidates_ ? 1U : 0U,
-            .transitive = match.transitive,
-        };
-        AdjustOutput(loop, ToLogEst(source.estimated_rows));
-        return InsertWhereLoop(plan_, loop, budget_);
+        WhereLoopHeader hdr{};
+        hdr.SetPublished(AccessPathCandidate{.kind = PhysicalAccessKind::RowIdLookup,
+                                             .cost = RowIdCost(source.estimated_rows)});
+        hdr.source_position = static_cast<std::uint8_t>(position);
+        hdr.prerequisites = prerequisites | match.prerequisites;
+        hdr.sort_index = order_candidates_ ? 1U : 0U;
+        hdr.set_flag(WhereLoopHeader::kFlagTransitive, match.transitive);
+        AdjustOutput(hdr, nullptr, match.term, ToLogEst(source.estimated_rows));
+        return InsertWhereLoopPayload(
+            plan_, loops_, hdr,
+            WhereLoopColdPayload{
+                .payload =
+                    RowIdCandidatePlan{
+                        .key = match.constraint.key,
+                        .selected_term = match.term,
+                        .constraint =
+                            PhysicalAccessPredicate{
+                                .predicate = terms_[match.term].predicate,
+                                .conjunct_position = terms_[match.term].conjunct_position,
+                                .origin = terms_[match.term].origin,
+                            },
+                    },
+            },
+            budget_);
       },
       available);
 }
@@ -1080,25 +1156,23 @@ bool WhereLoopBuilder::AddRowIdRange(std::size_t position, const SourceInfo& sou
   }
   const LogEst input = ToLogEst(source.estimated_rows);
   const LogEst output = RangeEstimate(input, range.node.lower, range.node.upper);
-  ReadAccessCandidate loop{
-      .published =
-          AccessPathCandidate{
-              .kind = PhysicalAccessKind::RowIdRange,
-              .cost =
-                  AccessPathCost{
-                      .run_log_est = AddLogEst(LogEstLogarithm(input), output + kTableScanCostBias),
-                      .output_log_est = output,
-                  },
-              .range_bound_count = second.has_value() ? 2U : 1U,
+  WhereLoopHeader hdr{};
+  hdr.SetPublished(AccessPathCandidate{
+      .kind = PhysicalAccessKind::RowIdRange,
+      .cost =
+          AccessPathCost{
+              .run_log_est = AddLogEst(LogEstLogarithm(input), output + kTableScanCostBias),
+              .output_log_est = output,
           },
-      .payload = std::move(range),
-      .source_position = position,
-      .prerequisites = prerequisites | first.prerequisites |
-                       (second.has_value() ? second->prerequisites : SourceMask{0}),
-      .sort_index = order_candidates_ ? 1U : 0U,
-  };
-  AdjustOutput(loop, input);
-  return InsertWhereLoop(plan_, loop, budget_);
+      .range_bound_count = second.has_value() ? 2U : 1U,
+  });
+  hdr.source_position = static_cast<std::uint8_t>(position);
+  hdr.prerequisites = prerequisites | first.prerequisites |
+                      (second.has_value() ? second->prerequisites : SourceMask{0});
+  hdr.sort_index = order_candidates_ ? 1U : 0U;
+  AdjustOutput(hdr, &range.selected_terms, std::nullopt, input);
+  return InsertWhereLoopPayload(plan_, loops_, hdr,
+                                WhereLoopColdPayload{.payload = std::move(range)}, budget_);
 }
 
 bool WhereLoopBuilder::GoodAutomaticColumn(const SourceInfo& source, ColumnId column) const {
@@ -1210,24 +1284,22 @@ bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& sour
             const LogEst run_cost = eligible_subquery
                                         ? kAutomaticIndexOutput
                                         : AddLogEst(LogEstLogarithm(rows), kAutomaticIndexOutput);
-            ReadAccessCandidate loop{
-                .published =
-                    AccessPathCandidate{
-                        .kind = PhysicalAccessKind::AutomaticIndex,
-                        .cost =
-                            AccessPathCost{
-                                .setup_log_est = setup_cost,
-                                .run_log_est = run_cost,
-                                .output_log_est = kAutomaticIndexOutput,
-                            },
-                        .covering = true,
-                        .equality_term_count = 1,
+            WhereLoopHeader hdr{};
+            hdr.SetPublished(AccessPathCandidate{
+                .kind = PhysicalAccessKind::AutomaticIndex,
+                .cost =
+                    AccessPathCost{
+                        .setup_log_est = setup_cost,
+                        .run_log_est = run_cost,
+                        .output_log_est = kAutomaticIndexOutput,
                     },
-                .payload = std::move(automatic),
-                .source_position = position,
-                .prerequisites = prerequisites | match.prerequisites,
-            };
-            return InsertWhereLoop(plan_, std::move(loop), budget_);
+                .covering = true,
+                .equality_term_count = 1,
+            });
+            hdr.source_position = static_cast<std::uint8_t>(position);
+            hdr.prerequisites = prerequisites | match.prerequisites;
+            return InsertWhereLoopPayload(
+                plan_, loops_, hdr, WhereLoopColdPayload{.payload = std::move(automatic)}, budget_);
           })) {
     return false;
   }
@@ -1278,25 +1350,23 @@ bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& sour
     };
     automatic.selected_terms.Set(spec.lower_term);
     automatic.selected_terms.Set(spec.upper_term);
-    ReadAccessCandidate loop{
-        .published =
-            AccessPathCandidate{
-                .kind = PhysicalAccessKind::AutomaticIndex,
-                .cost =
-                    AccessPathCost{
-                        .setup_log_est = setup_cost,
-                        .run_log_est = run_cost,
-                        .output_log_est = range_output,
-                    },
-                .covering = true,
-                .equality_term_count = 0,
-                .range_bound_count = 2,
+    WhereLoopHeader hdr{};
+    hdr.SetPublished(AccessPathCandidate{
+        .kind = PhysicalAccessKind::AutomaticIndex,
+        .cost =
+            AccessPathCost{
+                .setup_log_est = setup_cost,
+                .run_log_est = run_cost,
+                .output_log_est = range_output,
             },
-        .payload = std::move(automatic),
-        .source_position = position,
-        .prerequisites = prerequisites | spec.bound_prereqs,
-    };
-    return InsertWhereLoop(plan_, std::move(loop), budget_);
+        .covering = true,
+        .equality_term_count = 0,
+        .range_bound_count = 2,
+    });
+    hdr.source_position = static_cast<std::uint8_t>(position);
+    hdr.prerequisites = prerequisites | spec.bound_prereqs;
+    return InsertWhereLoopPayload(plan_, loops_, hdr,
+                                  WhereLoopColdPayload{.payload = std::move(automatic)}, budget_);
   };
 
   if (has_range_comparison_terms_) {
@@ -1484,18 +1554,18 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
                                   ? ToLogEst(static_cast<std::uint64_t>(
                                         std::min<double>(probed->plan->estimated_cost, 1e15)))
                                   : LogEst{0};
-      ReadAccessCandidate vcand{
-          .published =
-              AccessPathCandidate{.kind = PhysicalAccessKind::TableScan,
-                                  .cost = AccessPathCost{.setup_log_est = 0,
-                                                         .run_log_est = run_cost,
-                                                         .output_log_est = ToLogEst(est_rows)}},
-          .payload = std::move(*probed),
-          .source_position = position,
-          .prerequisites = cand_prereqs,
-          .sort_index = order_candidates_ ? 1U : 0U,
-      };
-      if (!InsertWhereLoop(plan_, vcand, budget_)) {
+      WhereLoopHeader hdr{};
+      hdr.SetPublished(AccessPathCandidate{
+          .kind = PhysicalAccessKind::TableScan,
+          .cost = AccessPathCost{.setup_log_est = 0,
+                                 .run_log_est = run_cost,
+                                 .output_log_est = ToLogEst(est_rows)},
+      });
+      hdr.source_position = static_cast<std::uint8_t>(position);
+      hdr.prerequisites = cand_prereqs;
+      hdr.sort_index = order_candidates_ ? 1U : 0U;
+      if (!InsertWhereLoopPayload(plan_, loops_, hdr,
+                                  WhereLoopColdPayload{.payload = std::move(*probed)}, budget_)) {
         return false;
       }
       inserted_any = true;
@@ -1530,31 +1600,30 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
                                                     "cannot use index: " + index.name));
       return false;
     }
-    ReadAccessCandidate loop{
-        .payload = IndexTemplate(position, id),
-        .source_position = position,
-        .prerequisites = prerequisites,
-        .sort_index = order_candidates_ && !index.statistics.unordered ? id.value + 2U : 0U,
-    };
-    auto& candidate = std::get<IndexCandidatePlan>(loop.payload);
+    IndexCandidatePlan candidate = IndexTemplate(position, id);
     candidate.node.equalities.reserve(index.key_term_count);
-    SetCovering(candidate, source);
-    loop.published = PublishIndexCandidate(bound_, source, candidate);
-    AdjustOutput(loop, ToLogEst(source.estimated_rows));
-    if (!InsertWhereLoop(plan_, loop, budget_)) {
+    SetCovering(candidate, source, position);
+    WhereLoopHeader hdr{};
+    hdr.SetPublished(PublishIndexCandidate(bound_, source, candidate));
+    hdr.source_position = static_cast<std::uint8_t>(position);
+    hdr.prerequisites = prerequisites;
+    hdr.sort_index = order_candidates_ && !index.statistics.unordered
+                         ? static_cast<std::uint32_t>(id.value + 2U)
+                         : 0U;
+    AdjustOutput(hdr, &candidate.selected_terms, std::nullopt, ToLogEst(source.estimated_rows));
+    if (!InsertWhereLoopIndexCopy(plan_, loops_, hdr, candidate, budget_)) {
       return false;
     }
-    return AddIndexTerms(loop, source, PrefixEstimate(index, source, 0U));
+    return AddIndexTerms(hdr, candidate, source, PrefixEstimate(index, source, 0U));
   }
-  ReadAccessCandidate scan{
-      .published = AccessPathCandidate{.kind = PhysicalAccessKind::TableScan,
-                                       .cost = ScanCost(source.estimated_rows)},
-      .source_position = position,
-      .prerequisites = scan_prereqs,
-      .sort_index = order_candidates_ ? 1U : 0U,
-  };
-  AdjustOutput(scan, ToLogEst(source.estimated_rows));
-  if (!InsertWhereLoop(plan_, scan, budget_)) {
+  WhereLoopHeader scan{};
+  scan.SetPublished(AccessPathCandidate{.kind = PhysicalAccessKind::TableScan,
+                                        .cost = ScanCost(source.estimated_rows)});
+  scan.source_position = static_cast<std::uint8_t>(position);
+  scan.prerequisites = scan_prereqs;
+  scan.sort_index = order_candidates_ ? 1U : 0U;
+  AdjustOutput(scan, nullptr, std::nullopt, ToLogEst(source.estimated_rows));
+  if (!InsertWhereLoopHeaderOnly(plan_, loops_, scan, budget_)) {
     return false;
   }
   if (source.rowid_eligible && (source_constrained_rowid_mask_ & SourceBit(position)) != 0U) {
@@ -1631,14 +1700,14 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
         }
       }
     }
-    ReadAccessCandidate loop{
-        .payload = IndexTemplate(position, id),
-        .source_position = position,
-        .prerequisites = prerequisites,
-        .sort_index = order_candidates_ && !index.statistics.unordered ? id.value + 2U : 0U,
-    };
-    auto& candidate = std::get<IndexCandidatePlan>(loop.payload);
-    SetCovering(candidate, source, precomputed_required);
+    IndexCandidatePlan candidate = IndexTemplate(position, id);
+    SetCovering(candidate, source, position, precomputed_required);
+    WhereLoopHeader hdr{};
+    hdr.source_position = static_cast<std::uint8_t>(position);
+    hdr.prerequisites = prerequisites;
+    hdr.sort_index = order_candidates_ && !index.statistics.unordered
+                         ? static_cast<std::uint32_t>(id.value + 2U)
+                         : 0U;
     const bool allow_unconstrained_order =
         options_.publish_access_candidates ? order_candidates_ : lead_can_order;
     if (!index.statistics.unordered &&
@@ -1648,16 +1717,21 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
               index.derived_row_size != 0U ? index.derived_row_size
                                            : DerivedIndexRowSize(*catalog_, index))) <
               ToLogEst(source.estimated_row_size)))) {
-      loop.published = PublishIndexCandidate(bound_, source, candidate);
-      AdjustOutput(loop, ToLogEst(source.estimated_rows));
-      if (!InsertWhereLoop(plan_, loop, budget_)) {
+      hdr.SetPublished(PublishIndexCandidate(bound_, source, candidate));
+      AdjustOutput(hdr, &candidate.selected_terms, std::nullopt, ToLogEst(source.estimated_rows));
+      const bool inserted =
+          lead_constrained ? InsertWhereLoopIndexCopy(plan_, loops_, hdr, candidate, budget_)
+                           : InsertWhereLoopPayload(
+                                 plan_, loops_, hdr,
+                                 WhereLoopColdPayload{.payload = std::move(candidate)}, budget_);
+      if (!inserted) {
         return false;
       }
     }
     if (!lead_constrained) {
       return true;
     }
-    return AddIndexTerms(loop, source, PrefixEstimate(index, source, 0U));
+    return AddIndexTerms(hdr, candidate, source, PrefixEstimate(index, source, 0U));
   });
 }
 
@@ -1984,20 +2058,29 @@ OptimizerExpected<VirtualTableCandidatePlan> WhereLoopBuilder::ProbeVirtualTable
   };
 }
 
-OptimizerExpected<void> WhereLoopBuilder::CompleteVirtualTable(ReadAccessCandidate& loop,
-                                                               SourceMask ready) {
-  auto probed = ProbeVirtualTable(ready, core_.table_sources.size() == 1U, loop.source_position);
+OptimizerExpected<void> WhereLoopBuilder::CompleteVirtualTable(WhereLoopId loop, SourceMask ready) {
+  WhereLoopHeader& hdr = loops_.headers[loop.value];
+  auto probed = ProbeVirtualTable(ready, core_.table_sources.size() == 1U, hdr.source_position);
   if (!probed.has_value()) {
     return std::unexpected(probed.error());
   }
-  loop.virtual_table = probed->plan;
-  loop.payload = std::move(*probed);
+  WhereLoopColdPayload cold{
+      .payload = std::move(*probed),
+      .virtual_table = {},
+  };
+  cold.virtual_table = std::get<VirtualTableCandidatePlan>(cold.payload).plan;
+  if (hdr.has_payload()) {
+    loops_.payloads[hdr.payload_index] = std::move(cold);
+  } else {
+    hdr.payload_index = loops_.StorePayload(std::move(cold));
+  }
   return {};
 }
 
-OptimizerExpected<void> WhereLoopBuilder::CompleteAutomatic(ReadAccessCandidate& loop,
-                                                            SourceMask ready) {
-  auto& automatic = std::get<AutomaticCandidatePlan>(loop.payload);
+OptimizerExpected<void> WhereLoopBuilder::CompleteAutomatic(WhereLoopId loop, SourceMask ready) {
+  WhereLoopHeader& hdr = loops_.headers[loop.value];
+  assert(hdr.has_payload());
+  auto& automatic = std::get<AutomaticCandidatePlan>(loops_.payloads[hdr.payload_index].payload);
   if (!automatic.completed.has_value()) {
     automatic.completed.emplace(PhysicalAutomaticIndexNode{
         .core_index = automatic.core_index,
@@ -2014,14 +2097,14 @@ OptimizerExpected<void> WhereLoopBuilder::CompleteAutomatic(ReadAccessCandidate&
     }
   }
   PhysicalAutomaticIndexNode& auto_node = *automatic.completed;
-  const auto& source = core_.table_sources[loop.source_position];
+  const auto& source = core_.table_sources[hdr.source_position];
   const bool is_subquery = source.kind == BoundSourceKind::Subquery;
   const CatalogTable* const table =
       !is_subquery ? &catalog_->table(AssumePresent(source.table)) : nullptr;
   const SourceInfo information = ResolveTableSource(bound_, source);
   for (const auto& term : terms_) {
     if (CanFilterAutomaticIndex(bound_, core_, plan_.JoinKinds(core_.table_sources.size()),
-                                loop.source_position, term)) {
+                                hdr.source_position, term)) {
       auto_node.construction_predicates.push_back(term.predicate);
     }
   }
@@ -2030,7 +2113,7 @@ OptimizerExpected<void> WhereLoopBuilder::CompleteAutomatic(ReadAccessCandidate&
     automatic.selected_terms.ClearAll();
     SourceMask indexed_columns = 0;
     VisitAutomaticDrivers(
-        loop.source_position, information, ready, [&](ColumnId column, const Match& match) {
+        hdr.source_position, information, ready, [&](ColumnId column, const Match& match) {
           const SourceMask bit = SourceBit(std::min(column.value, kTopColumn));
           if ((indexed_columns & bit) != 0U) {
             return true;
@@ -2110,8 +2193,8 @@ OptimizerExpected<void> WhereLoopBuilder::CompleteAutomatic(ReadAccessCandidate&
                                                     "automatic index exceeds record field limit"));
     }
   }
-  loop.published.equality_term_count = static_cast<std::uint32_t>(auto_node.equalities.size());
-  loop.published.range_bound_count = auto_node.range.has_value() ? 2U : 0U;
+  hdr.equality_term_count = static_cast<std::uint16_t>(auto_node.equalities.size());
+  hdr.range_bound_count = auto_node.range.has_value() ? 2U : 0U;
   return {};
 }
 

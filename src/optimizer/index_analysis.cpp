@@ -300,106 +300,110 @@ void MarkRequiredSourceValues(
          IsOneRowIndexLookup(bound_select, node);
 }
 
-[[nodiscard]] bool CandidateUsesInSource(const ReadAccessCandidate& candidate) noexcept {
-  if (const auto* index = std::get_if<IndexCandidatePlan>(&candidate.payload); index != nullptr) {
-    return IndexHasInSource(index->node);
+void ComputeIndexSubsetSummary(WhereLoopHeader& header, const IndexCandidatePlan& index) noexcept {
+  header.set_flag(WhereLoopHeader::kFlagSubsetHasIn, IndexHasInSource(index.node));
+  header.subset_term_mask = 0U;
+  header.subset_term_count = 0U;
+  header.set_flag(WhereLoopHeader::kFlagSubsetOverflow, false);
+  if (index.selected_terms.size() <= 64U) [[likely]] {
+    const std::uint64_t mask = index.selected_terms.inline_bits();
+    header.subset_term_mask = mask;
+    header.subset_term_count = static_cast<std::uint16_t>(std::popcount(mask));
+  } else {
+    bool overflow = false;
+    index.selected_terms.ForEachSet([&](std::size_t term) noexcept {
+      ++header.subset_term_count;
+      if (term < 64U) {
+        header.subset_term_mask |= (std::uint64_t{1} << term);
+      } else {
+        overflow = true;
+      }
+    });
+    header.set_flag(WhereLoopHeader::kFlagSubsetOverflow, overflow);
   }
-  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&candidate.payload); rowid != nullptr) {
-    return rowid->in_source.has_value();
-  }
-  return false;
+  header.set_flag(WhereLoopHeader::kFlagSubsetReady, true);
 }
 
-void ComputeSubsetSummary(ReadAccessCandidate& candidate) noexcept {
-  candidate.subset_has_in_source = CandidateUsesInSource(candidate);
-  candidate.subset_term_mask = 0U;
-  candidate.subset_term_count = 0U;
-  candidate.subset_summary_overflow = false;
-  VisitLoopTerms(candidate, [&](std::size_t term) noexcept {
-    ++candidate.subset_term_count;
-    if (term < 64U) {
-      candidate.subset_term_mask |= (std::uint64_t{1} << term);
-    } else {
-      candidate.subset_summary_overflow = true;
-    }
-  });
-  candidate.subset_summary_ready = true;
-}
-
-[[nodiscard]] bool LoopIsCheaperProperSubset(const ReadAccessCandidate& left,
-                                             const ReadAccessCandidate& right) {
-  const bool left_in =
-      left.subset_summary_ready ? left.subset_has_in_source : CandidateUsesInSource(left);
-  const bool right_in =
-      right.subset_summary_ready ? right.subset_has_in_source : CandidateUsesInSource(right);
-  if (left_in != right_in) {
+[[nodiscard]] bool LoopIsCheaperProperSubset(const WhereLoopHeader& left,
+                                             const IndexCandidatePlan* left_index,
+                                             const WhereLoopHeader& right,
+                                             const IndexCandidatePlan* right_index) noexcept {
+  if (left.subset_has_in_source() != right.subset_has_in_source()) {
     return false;
   }
-  const auto& left_cost = left.published.cost;
-  const auto& right_cost = right.published.cost;
+  const auto& left_cost = left.cost;
+  const auto& right_cost = right.cost;
   if (left_cost.run_log_est > right_cost.run_log_est &&
       left_cost.output_log_est > right_cost.output_log_est) {
     return false;
   }
-  if (left.published.index == right.published.index &&
-      left.published.equality_term_count < right.published.equality_term_count &&
-      !(left.published.covering && !right.published.covering)) {
+  if (left.index_value == right.index_value &&
+      left.equality_term_count < right.equality_term_count &&
+      !(left.covering() && !right.covering())) {
     return true;
   }
-  if (left.published.covering && !right.published.covering) {
+  if (left.covering() && !right.covering()) {
     return false;
   }
-  if (left.subset_summary_ready && right.subset_summary_ready && !left.subset_summary_overflow &&
-      !right.subset_summary_overflow) [[likely]] {
+  if (left.subset_summary_ready() && right.subset_summary_ready() &&
+      !left.subset_summary_overflow() && !right.subset_summary_overflow()) [[likely]] {
     return left.subset_term_count < right.subset_term_count &&
            (left.subset_term_mask & right.subset_term_mask) == left.subset_term_mask;
   }
-  if (LoopTermCount(left) >= LoopTermCount(right)) {
+  if (LoopTermCount(left) >= LoopTermCount(right) || left_index == nullptr ||
+      right_index == nullptr) {
     return false;
   }
-  bool subset = true;
-  VisitLoopTerms(left, [&](std::size_t term) { subset = subset && LoopUsesTerm(right, term); });
-  return subset;
+  return left_index->selected_terms.SubsetOf(right_index->selected_terms);
 }
 
-void AdjustLoopSubsetCost(std::span<const ReadAccessCandidate> loops,
-                          ReadAccessCandidate& candidate) {
-  if (candidate.published.kind != PhysicalAccessKind::IndexScan) {
+void AdjustLoopSubsetCost(const WhereLoopTable& loops, WhereLoopHeader& candidate,
+                          const IndexCandidatePlan* candidate_index) noexcept {
+  if (candidate.kind != PhysicalAccessKind::IndexScan || candidate_index == nullptr) {
     return;
   }
-  ComputeSubsetSummary(candidate);
-  for (const ReadAccessCandidate& loop : loops) {
+  ComputeIndexSubsetSummary(candidate, *candidate_index);
+  const std::size_t n = loops.size();
+  const WhereLoopHeader* const hdrs = loops.headers.data();
+  for (std::size_t i = 0U; i < n; ++i) {
+    const WhereLoopHeader& loop = hdrs[i];
     if (loop.source_position != candidate.source_position ||
-        loop.published.kind != PhysicalAccessKind::IndexScan) {
+        loop.kind != PhysicalAccessKind::IndexScan) {
       continue;
     }
-    auto& cost = candidate.published.cost;
-    if (LoopIsCheaperProperSubset(loop, candidate)) {
-      cost.run_log_est = std::min(cost.run_log_est, loop.published.cost.run_log_est);
-      cost.output_log_est = std::min(cost.output_log_est, loop.published.cost.output_log_est - 1);
-    } else if (LoopIsCheaperProperSubset(candidate, loop)) {
-      cost.run_log_est = std::max(cost.run_log_est, loop.published.cost.run_log_est);
-      cost.output_log_est = std::max(cost.output_log_est, loop.published.cost.output_log_est + 1);
+    const IndexCandidatePlan* loop_index = nullptr;
+    if (loop.subset_summary_overflow() || candidate.subset_summary_overflow()) [[unlikely]] {
+      loop_index = std::get_if<IndexCandidatePlan>(loops.payload_ptr(i));
+    }
+    auto& cost = candidate.cost;
+    if (LoopIsCheaperProperSubset(loop, loop_index, candidate, candidate_index)) {
+      cost.run_log_est = std::min(cost.run_log_est, loop.cost.run_log_est);
+      cost.output_log_est = std::min(cost.output_log_est, loop.cost.output_log_est - 1);
+    } else if (LoopIsCheaperProperSubset(candidate, candidate_index, loop, loop_index)) {
+      cost.run_log_est = std::max(cost.run_log_est, loop.cost.run_log_est);
+      cost.output_log_est = std::max(cost.output_log_est, loop.cost.output_log_est + 1);
     }
   }
 }
 
-[[nodiscard]] std::optional<std::size_t> FindLesserLoop(std::span<const ReadAccessCandidate> loops,
-                                                        const ReadAccessCandidate& candidate,
-                                                        std::size_t start = 0U) {
-  for (std::size_t index = start; index < loops.size(); ++index) {
-    const ReadAccessCandidate& loop = loops[index];
+[[nodiscard]] std::optional<std::size_t> FindLesserLoop(std::span<const WhereLoopHeader> loops,
+                                                        const WhereLoopHeader& candidate,
+                                                        std::size_t start = 0U) noexcept {
+  const std::size_t n = loops.size();
+  const WhereLoopHeader* const hdrs = loops.data();
+  for (std::size_t index = start; index < n; ++index) {
+    const WhereLoopHeader& loop = hdrs[index];
     if (loop.source_position != candidate.source_position ||
         loop.sort_index != candidate.sort_index) {
       continue;
     }
-    const auto& old = loop.published.cost;
-    const auto& next = candidate.published.cost;
+    const auto& old = loop.cost;
+    const auto& next = candidate.cost;
     const bool candidate_dependencies =
         (loop.prerequisites & candidate.prerequisites) == candidate.prerequisites;
-    if (loop.published.kind == PhysicalAccessKind::AutomaticIndex &&
-        candidate.published.kind == PhysicalAccessKind::IndexScan &&
-        candidate.published.equality_term_count != 0U && candidate_dependencies) {
+    if (loop.kind == PhysicalAccessKind::AutomaticIndex &&
+        candidate.kind == PhysicalAccessKind::IndexScan && candidate.equality_term_count != 0U &&
+        candidate_dependencies) {
       return index;
     }
     if ((loop.prerequisites & candidate.prerequisites) == loop.prerequisites &&
@@ -412,7 +416,7 @@ void AdjustLoopSubsetCost(std::span<const ReadAccessCandidate> loops,
       return index;
     }
   }
-  return loops.size();
+  return n;
 }
 
 [[nodiscard]] RequiredSourceValues DiscoverRequiredSourceValuesImpl(
@@ -763,59 +767,132 @@ bool PreferCandidate(const AccessPathCandidate& candidate,
           candidate.cost.output_log_est < selected.cost.output_log_est);
 }
 
-bool LoopUsesTerm(const ReadAccessCandidate& loop, std::size_t term) {
-  bool used = false;
-  VisitLoopTerms(loop, [&](std::size_t selected) { used = used || selected == term; });
-  return used;
+bool PayloadUsesTerm(const ReadAccessPayload& payload, std::size_t term) noexcept {
+  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&payload)) {
+    return rowid->selected_term == term;
+  }
+  if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&payload)) {
+    return term < range->selected_terms.size() && range->selected_terms.Test(term);
+  }
+  if (const auto* index = std::get_if<IndexCandidatePlan>(&payload)) {
+    return term < index->selected_terms.size() && index->selected_terms.Test(term);
+  }
+  if (const auto* automatic = std::get_if<AutomaticCandidatePlan>(&payload)) {
+    return term < automatic->selected_terms.size() && automatic->selected_terms.Test(term);
+  }
+  if (const auto* vtab = std::get_if<VirtualTableCandidatePlan>(&payload)) {
+    return term < vtab->selected_terms.size() && vtab->selected_terms.Test(term);
+  }
+  return false;
 }
 
-std::size_t LoopTermCount(const ReadAccessCandidate& loop) noexcept {
-  return loop.published.kind == PhysicalAccessKind::RowIdLookup
+bool LoopUsesTerm(const WhereLoopTable& loops, WhereLoopId loop, std::size_t term) noexcept {
+  const ReadAccessPayload* payload = loops.payload_ptr(loop.value);
+  return payload != nullptr && PayloadUsesTerm(*payload, term);
+}
+
+std::size_t LoopTermCount(const WhereLoopHeader& header) noexcept {
+  return header.kind == PhysicalAccessKind::RowIdLookup
              ? 1U
-             : static_cast<std::size_t>(loop.published.equality_term_count) +
-                   loop.published.range_bound_count;
+             : static_cast<std::size_t>(header.equality_term_count) + header.range_bound_count;
 }
 
-namespace {
-
-template <typename Candidate>
-[[nodiscard]] bool InsertWhereLoopImpl(WhereLoopPlan& plan, Candidate&& candidate,
+WhereLoopAcceptance TryAcceptWhereLoop(WhereLoopState& plan, const WhereLoopTable& loops,
+                                       WhereLoopHeader& candidate,
+                                       const IndexCandidatePlan* candidate_index,
                                        std::size_t& budget) {
   if (budget == 0U) {
     plan.search_limited = true;
-    return false;
+    return WhereLoopAcceptance{.status = WhereLoopAcceptStatus::BudgetExhausted};
   }
   --budget;
-  AdjustLoopSubsetCost(plan.loops, candidate);
-  const auto replacement = FindLesserLoop(plan.loops, candidate);
-  if (!replacement.has_value()) {
-    return true;
+  AdjustLoopSubsetCost(loops, candidate, candidate_index);
+  const auto slot = FindLesserLoop(loops.headers.span(), candidate);
+  if (!slot.has_value()) {
+    return WhereLoopAcceptance{.status = WhereLoopAcceptStatus::Dominated};
   }
-  if (*replacement == plan.loops.size()) {
-    plan.loops.push_back(std::forward<Candidate>(candidate));
-    return true;
+  return WhereLoopAcceptance{.status = WhereLoopAcceptStatus::Accepted, .slot = *slot};
+}
+
+void CommitWhereLoop(WhereLoopTable& loops, std::size_t slot, const WhereLoopHeader& candidate) {
+  if (slot == loops.headers.size()) {
+    loops.headers.push_back(candidate);
+    return;
   }
-  plan.loops[*replacement] = std::forward<Candidate>(candidate);
-  std::size_t tail = *replacement + 1U;
-  while (tail < plan.loops.size()) {
-    const auto superseded = FindLesserLoop(plan.loops, plan.loops[*replacement], tail);
-    if (!superseded.has_value() || *superseded == plan.loops.size()) {
+  loops.headers[slot] = candidate;
+  std::size_t tail = slot + 1U;
+  while (tail < loops.headers.size()) {
+    const auto superseded = FindLesserLoop(loops.headers.span(), loops.headers[slot], tail);
+    if (!superseded.has_value() || *superseded == loops.headers.size()) {
       break;
     }
     tail = *superseded;
-    plan.loops.erase(plan.loops.begin() + static_cast<std::ptrdiff_t>(tail));
+    const std::size_t move_count = loops.headers.size() - tail - 1U;
+    if (move_count != 0U) {
+      std::memmove(loops.headers.data() + tail, loops.headers.data() + tail + 1U,
+                   move_count * sizeof(WhereLoopHeader));
+    }
+    loops.headers.pop_back();
   }
+}
+
+bool InsertWhereLoopHeaderOnly(WhereLoopState& plan, WhereLoopTable& loops,
+                               WhereLoopHeader candidate, std::size_t& budget) {
+  const WhereLoopAcceptance accepted = TryAcceptWhereLoop(plan, loops, candidate, nullptr, budget);
+  if (accepted.status == WhereLoopAcceptStatus::BudgetExhausted) {
+    return false;
+  }
+  if (accepted.status == WhereLoopAcceptStatus::Dominated) {
+    return true;
+  }
+  candidate.payload_index = WhereLoopHeader::kNoPayload;
+  CommitWhereLoop(loops, accepted.slot, candidate);
   return true;
 }
 
-}  // namespace
-
-bool InsertWhereLoop(WhereLoopPlan& plan, ReadAccessCandidate& candidate, std::size_t& budget) {
-  return InsertWhereLoopImpl(plan, candidate, budget);
+bool InsertWhereLoopPayload(WhereLoopState& plan, WhereLoopTable& loops, WhereLoopHeader candidate,
+                            WhereLoopColdPayload&& payload, std::size_t& budget) {
+  const auto* idx_plan = std::get_if<IndexCandidatePlan>(&payload.payload);
+  const WhereLoopAcceptance accepted = TryAcceptWhereLoop(plan, loops, candidate, idx_plan, budget);
+  if (accepted.status == WhereLoopAcceptStatus::BudgetExhausted) {
+    return false;
+  }
+  if (accepted.status == WhereLoopAcceptStatus::Dominated) {
+    return true;
+  }
+  if (accepted.slot < loops.headers.size() && loops.headers[accepted.slot].has_payload()) {
+    const std::uint32_t reuse_idx = loops.headers[accepted.slot].payload_index;
+    loops.payloads[reuse_idx] = std::move(payload);
+    candidate.payload_index = reuse_idx;
+  } else {
+    candidate.payload_index = loops.StorePayload(std::move(payload));
+  }
+  CommitWhereLoop(loops, accepted.slot, candidate);
+  return true;
 }
 
-bool InsertWhereLoop(WhereLoopPlan& plan, ReadAccessCandidate&& candidate, std::size_t& budget) {
-  return InsertWhereLoopImpl(plan, std::move(candidate), budget);
+bool InsertWhereLoopIndexCopy(WhereLoopState& plan, WhereLoopTable& loops,
+                              WhereLoopHeader candidate, const IndexCandidatePlan& index_plan,
+                              std::size_t& budget) {
+  const WhereLoopAcceptance accepted =
+      TryAcceptWhereLoop(plan, loops, candidate, &index_plan, budget);
+  if (accepted.status == WhereLoopAcceptStatus::BudgetExhausted) {
+    return false;
+  }
+  if (accepted.status == WhereLoopAcceptStatus::Dominated) {
+    return true;
+  }
+  if (accepted.slot < loops.headers.size() && loops.headers[accepted.slot].has_payload()) {
+    const std::uint32_t reuse_idx = loops.headers[accepted.slot].payload_index;
+    WhereLoopColdPayload& dst = loops.payloads[reuse_idx];
+    dst.virtual_table.reset();
+    dst.payload.emplace<IndexCandidatePlan>(index_plan);
+    candidate.payload_index = reuse_idx;
+  } else {
+    candidate.payload_index = loops.StorePayload(WhereLoopColdPayload{.payload = index_plan});
+  }
+  CommitWhereLoop(loops, accepted.slot, candidate);
+  return true;
 }
 
 bool IsJoinBarrier(SourceJoinKind join) noexcept {
@@ -823,7 +900,8 @@ bool IsJoinBarrier(SourceJoinKind join) noexcept {
          SourceJoinPreservesRight(join);
 }
 
-std::size_t ComputePathWidth(WhereLoopPlan& plan, const BoundSelectCore& core) {
+std::size_t ComputePathWidth(WhereLoopState& plan, WhereLoopTable& loops,
+                             const BoundSelectCore& core) {
   constexpr std::size_t kGeneralPaths = 12;
   constexpr std::size_t kStarPaths = 18;
   const std::size_t count = core.table_sources.size();
@@ -846,14 +924,14 @@ std::size_t ComputePathWidth(WhereLoopPlan& plan, const BoundSelectCore& core) {
       if (fact + 3U > count) {
         break;
       }
-      while (start < plan.loops.size() && plan.loops[start].source_position <= fact) {
+      while (start < loops.size() && loops.headers[start].source_position <= fact) {
         ++start;
       }
     }
     SourceMask dimensions = 0;
     std::size_t dimension_count = 0;
-    for (std::size_t index = start; index < plan.loops.size(); ++index) {
-      const auto& loop = plan.loops[index];
+    for (std::size_t index = start; index < loops.size(); ++index) {
+      const WhereLoopHeader& loop = loops.headers[index];
       const auto& source = core.table_sources[loop.source_position];
       if (IsJoinBarrier(joins[loop.source_position])) {
         break;
@@ -875,36 +953,36 @@ std::size_t ComputePathWidth(WhereLoopPlan& plan, const BoundSelectCore& core) {
     }
     plan.star_used = true;
     LogEst maximum = std::numeric_limits<LogEst>::lowest();
-    for (std::size_t index = start; index < plan.loops.size(); ++index) {
-      const auto& loop = plan.loops[index];
+    for (std::size_t index = start; index < loops.size(); ++index) {
+      const WhereLoopHeader& loop = loops.headers[index];
       if (loop.source_position > fact) {
         break;
       }
       if (loop.source_position == fact) {
-        maximum = std::max(maximum, loop.published.cost.run_log_est);
+        maximum = std::max(maximum, loop.cost.run_log_est);
       }
     }
     if (maximum < std::numeric_limits<LogEst>::max()) {
       ++maximum;
     }
-    for (std::size_t index = start; index < plan.loops.size(); ++index) {
-      auto& loop = plan.loops[index];
+    for (std::size_t index = start; index < loops.size(); ++index) {
+      WhereLoopHeader& loop = loops.headers[index];
       if ((SourceBit(loop.source_position) & dimensions) != 0U && LoopTermCount(loop) == 0U) {
-        loop.published.cost.run_log_est = std::max(loop.published.cost.run_log_est, maximum);
+        loop.cost.run_log_est = std::max(loop.cost.run_log_est, maximum);
       }
     }
   }
   return plan.star_used ? kStarPaths : kGeneralPaths;
 }
 
-bool LoopIsNoBetter(const BoundQueryView& bound, const ReadAccessCandidate& candidate,
-                    const ReadAccessCandidate& baseline) noexcept {
-  if (candidate.published.kind != PhysicalAccessKind::IndexScan ||
-      baseline.published.kind != PhysicalAccessKind::IndexScan) {
+bool LoopIsNoBetter(const BoundQueryView& bound, const WhereLoopHeader& candidate,
+                    const WhereLoopHeader& baseline) noexcept {
+  if (candidate.kind != PhysicalAccessKind::IndexScan ||
+      baseline.kind != PhysicalAccessKind::IndexScan) {
     return true;
   }
-  const auto width = [&](const ReadAccessCandidate& loop) {
-    const auto& index = bound.catalog()->index(*loop.published.index);
+  const auto width = [&](const WhereLoopHeader& loop) {
+    const auto& index = bound.catalog()->index(IndexId{loop.index_value});
     return ToLogEst(index.statistics.average_row_size.value_or(
         index.derived_row_size != 0U ? index.derived_row_size
                                      : DerivedIndexRowSize(*bound.catalog(), index)));

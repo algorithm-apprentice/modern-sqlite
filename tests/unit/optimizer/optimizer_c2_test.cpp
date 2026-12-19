@@ -392,5 +392,205 @@ TEST(OptimizerC2Test, LikeNulPatternsAndInLoopCostingAvoidMisoptimization) {
   }
 }
 
+TEST(OptimizerC2Test, TransitiveEqualityConsumptionRespectsAffinityCollationAndDeterminism) {
+  CatalogInput input{
+      .schema_name = "main",
+      .version = CatalogVersion{.schema_cookie = 1, .generation = 1},
+  };
+  input.definitions.push_back(
+      ParseTree("CREATE TABLE accounts(id INTEGER PRIMARY KEY, code TEXT, name TEXT)"));
+  input.definitions.push_back(ParseTree("CREATE UNIQUE INDEX idx_acct_code ON accounts(code)"));
+  input.definitions.push_back(ParseTree(
+      "CREATE TABLE txns(id INTEGER PRIMARY KEY, acct_id INTEGER, code TEXT, ts INTEGER)"));
+  input.definitions.push_back(ParseTree("CREATE INDEX idx_txns_acct_ts ON txns(acct_id, ts)"));
+  input.definitions.push_back(ParseTree("CREATE INDEX idx_txns_code ON txns(code COLLATE NOCASE)"));
+
+  input.tables.push_back(CatalogTableInput{
+      .definition = SchemaDefinitionId{0},
+      .name = "accounts",
+      .root_page = RootPageId{2},
+      .columns =
+          {
+              CatalogColumnInput{.name = "id", .declared_type = "INTEGER", .primary_key = true},
+              CatalogColumnInput{.name = "code", .declared_type = "TEXT"},
+              CatalogColumnInput{.name = "name", .declared_type = "TEXT"},
+          },
+      .rowid_alias = ColumnId{0},
+      .statistics = TableStatistics{.has_stat1 = true, .estimated_rows = 50'000},
+  });
+  input.indexes.push_back(CatalogIndexInput{
+      .definition = SchemaDefinitionId{1},
+      .name = "idx_acct_code",
+      .table = TableId{0},
+      .root_page = RootPageId{3},
+      .origin = IndexOrigin::CreateIndex,
+      .unique = true,
+      .conflict_action = ConflictAction::Abort,
+      .key_term_count = 1,
+      .terms =
+          {
+              CatalogIndexTerm{.target = ColumnId{1}, .collation_name = "BINARY"},
+              CatalogIndexTerm{.target = RowIdIndexTerm{}, .collation_name = "BINARY"},
+          },
+      .statistics = IndexStatistics{.has_stat1 = true, .rows_per_prefix = {50'000, 1}},
+  });
+  input.tables.push_back(CatalogTableInput{
+      .definition = SchemaDefinitionId{2},
+      .name = "txns",
+      .root_page = RootPageId{4},
+      .columns =
+          {
+              CatalogColumnInput{.name = "id", .declared_type = "INTEGER", .primary_key = true},
+              CatalogColumnInput{.name = "acct_id", .declared_type = "INTEGER"},
+              CatalogColumnInput{.name = "code", .declared_type = "TEXT"},
+              CatalogColumnInput{.name = "ts", .declared_type = "INTEGER"},
+          },
+      .rowid_alias = ColumnId{0},
+      .statistics = TableStatistics{.has_stat1 = true, .estimated_rows = 500'000},
+  });
+  input.indexes.push_back(CatalogIndexInput{
+      .definition = SchemaDefinitionId{3},
+      .name = "idx_txns_acct_ts",
+      .table = TableId{1},
+      .root_page = RootPageId{5},
+      .origin = IndexOrigin::CreateIndex,
+      .key_term_count = 2,
+      .terms =
+          {
+              CatalogIndexTerm{.target = ColumnId{1}, .collation_name = "BINARY"},
+              CatalogIndexTerm{.target = ColumnId{3}, .collation_name = "BINARY"},
+              CatalogIndexTerm{.target = RowIdIndexTerm{}, .collation_name = "BINARY"},
+          },
+      .statistics = IndexStatistics{.has_stat1 = true, .rows_per_prefix = {500'000, 10, 1}},
+  });
+  input.indexes.push_back(CatalogIndexInput{
+      .definition = SchemaDefinitionId{4},
+      .name = "idx_txns_code",
+      .table = TableId{1},
+      .root_page = RootPageId{6},
+      .origin = IndexOrigin::CreateIndex,
+      .key_term_count = 1,
+      .terms =
+          {
+              CatalogIndexTerm{.target = ColumnId{2}, .collation_name = "NOCASE"},
+              CatalogIndexTerm{.target = RowIdIndexTerm{}, .collation_name = "BINARY"},
+          },
+      .statistics = IndexStatistics{.has_stat1 = true, .rows_per_prefix = {500'000, 10}},
+  });
+  auto catalog_result = CatalogSnapshot::Create(std::move(input));
+  ASSERT_TRUE(catalog_result.has_value()) << catalog_result.error().detail;
+  const CatalogSnapshotPtr catalog = *std::move(catalog_result);
+
+  const auto count_residual_filter_preds = [](const PhysicalPlan& plan) -> std::size_t {
+    std::size_t count = 0U;
+    for (const PhysicalNode& node : plan.nodes()) {
+      if (const auto* filter = std::get_if<PhysicalFilterNode>(&node.payload); filter != nullptr) {
+        count += filter->predicates.size();
+      }
+    }
+    return count;
+  };
+
+  // Positive: inner equi-join with matching INTEGER affinity and BINARY collation omits the
+  // transitively satisfied `t.acct_id = 10042` filter once `a.id = 10042` and `t.acct_id = a.id`
+  // are both enforced by seeks.
+  {
+    const PhysicalPlan plan = Optimize(
+        "SELECT t.id, a.name FROM txns t JOIN accounts a ON a.id = t.acct_id "
+        "WHERE t.acct_id = 10042 ORDER BY t.ts DESC LIMIT 5",
+        catalog);
+    EXPECT_EQ(count_residual_filter_preds(plan), 0U);
+  }
+
+  // Negative 1: collation mismatch (BINARY filter vs NOCASE join equality) must keep residual.
+  {
+    const PhysicalPlan plan = Optimize(
+        "SELECT t.id, a.name FROM txns t JOIN accounts a ON a.code COLLATE NOCASE = t.code "
+        "WHERE t.code = 'Abc' COLLATE BINARY",
+        catalog);
+    EXPECT_GT(count_residual_filter_preds(plan), 0U);
+  }
+
+  // Negative 2: non-deterministic key must never be omitted transitively.
+  {
+    const auto nondet_fn = [](const ScalarFunctionContext&, std::span<const SqlValue>,
+                              void*) -> Result<SqlValue> { return SqlValue::Integer(10042); };
+    const std::array<ScalarFunction, 1> fns = {
+        ScalarFunction{"volatile_id", FunctionArity::Exact(0),
+                       FunctionDeterminism::NonDeterministic, FunctionCollationUse::None, nondet_fn,
+                       nullptr},
+    };
+    const FunctionRegistry reg{fns};
+    const BindEnvironment env{reg, BindEnvironment::Core().collations(), 1U};
+    auto bound = BindSelectStatement(
+        ParseTree("SELECT t.id, a.name FROM txns t JOIN accounts a ON a.id = t.acct_id "
+                  "WHERE t.acct_id = volatile_id()"),
+        catalog, env);
+    ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+    auto logical = BuildLogicalPlan(std::move(*bound));
+    ASSERT_TRUE(logical.has_value()) << logical.error().detail;
+    auto physical = OptimizeLogicalPlan(std::move(*logical));
+    ASSERT_TRUE(physical.has_value()) << physical.error().detail;
+    EXPECT_GT(count_residual_filter_preds(*physical), 0U);
+  }
+}
+
+TEST(OptimizerC2Test, WideTableAndManyWhereConjunctsExerciseOverflowBitsetAndWhereLoopSoA) {
+  std::string ddl = "CREATE TABLE wide(id INTEGER PRIMARY KEY";
+  std::vector<CatalogColumnInput> cols;
+  cols.push_back(CatalogColumnInput{.name = "id", .declared_type = "INTEGER", .primary_key = true});
+  for (int i = 1; i <= 70; ++i) {
+    ddl += ", c" + std::to_string(i) + " INTEGER";
+    cols.push_back(CatalogColumnInput{.name = "c" + std::to_string(i), .declared_type = "INTEGER"});
+  }
+  ddl += ")";
+  CatalogInput input{
+      .schema_name = "main",
+      .version = CatalogVersion{.schema_cookie = 1, .generation = 1},
+  };
+  input.definitions.push_back(ParseTree(ddl));
+  input.definitions.push_back(ParseTree("CREATE INDEX idx_wide_c68_c69 ON wide(c68, c69)"));
+  input.tables.push_back(CatalogTableInput{
+      .definition = SchemaDefinitionId{0},
+      .name = "wide",
+      .root_page = RootPageId{2},
+      .columns = std::move(cols),
+      .rowid_alias = ColumnId{0},
+      .statistics = TableStatistics{.has_stat1 = true, .estimated_rows = 100'000},
+  });
+  input.indexes.push_back(CatalogIndexInput{
+      .definition = SchemaDefinitionId{1},
+      .name = "idx_wide_c68_c69",
+      .table = TableId{0},
+      .root_page = RootPageId{3},
+      .origin = IndexOrigin::CreateIndex,
+      .key_term_count = 2,
+      .terms =
+          {
+              CatalogIndexTerm{.target = ColumnId{68}, .collation_name = "BINARY"},
+              CatalogIndexTerm{.target = ColumnId{69}, .collation_name = "BINARY"},
+              CatalogIndexTerm{.target = RowIdIndexTerm{}, .collation_name = "BINARY"},
+          },
+      .statistics = IndexStatistics{.has_stat1 = true, .rows_per_prefix = {100'000, 50, 2}},
+  });
+  auto catalog_result = CatalogSnapshot::Create(std::move(input));
+  ASSERT_TRUE(catalog_result.has_value()) << catalog_result.error().detail;
+  const CatalogSnapshotPtr catalog = *std::move(catalog_result);
+
+  std::string sql = "SELECT id, c68, c69 FROM wide WHERE ";
+  for (int i = 1; i <= 69; ++i) {
+    if (i > 1) {
+      sql += " AND ";
+    }
+    sql += "c" + std::to_string(i) + " = " + std::to_string(i);
+  }
+  const PhysicalPlan plan = Optimize(sql, catalog);
+  const auto* idx = std::get_if<PhysicalIndexScanNode>(&plan.nodes()[0].payload);
+  ASSERT_NE(idx, nullptr);
+  EXPECT_EQ(idx->equalities.size(), 2U);
+  EXPECT_EQ(idx->equalities[0].column, ColumnId{68});
+  EXPECT_EQ(idx->equalities[1].column, ColumnId{69});
+}
+
 }  // namespace
 }  // namespace modern_sqlite

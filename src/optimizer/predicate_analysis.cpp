@@ -923,7 +923,9 @@ OptimizerExpected<void> PrepareLoopTerms(OptimizerErrorSlot& error_slot,
         term.constraint_owner = native_owner;
       }
     }
-    term.equivalence = TermIsEquivalence(bound, core, joins, term);
+    term.equivalence = (term.comparison != nullptr && term.left_is_column && term.right_is_column)
+                           ? TermIsEquivalence(bound, core, joins, term)
+                           : false;
   }
   return {};
 }
@@ -943,9 +945,9 @@ ReadPredicateTermList CollectLoopTerms(const BoundQueryView& bound, const BoundS
       terms.push_back(ReadPredicateTerm{
           .predicate = predicate,
           .conjunct_position = position++,
+          .on_source = owner,
           .origin =
               owner.has_value() ? PhysicalPredicateOrigin::On : PhysicalPredicateOrigin::Where,
-          .on_source = owner,
       });
       return true;
     };
@@ -1147,56 +1149,24 @@ ReadPredicateAnalysis AnalyzeReadPredicate(const BoundQueryView& bound_select,
     return analysis;
   }
 
-  constexpr std::size_t kInlineConjuncts = 16U;
-  std::array<std::uint32_t, kInlineConjuncts> inline_terms{};
-  std::size_t inline_count = 0U;
-  std::vector<BoundExpressionId> overflow_terms;
-  const std::size_t total = CountConjuncts(bound_select, *where);
-  const bool use_inline = total <= kInlineConjuncts;
-  if (use_inline) {
-    auto collector = [&](BoundExpressionId term) noexcept {
-      inline_terms[inline_count++] = term.value();
-      return true;
-    };
-    static_cast<void>(VisitConjuncts(bound_select, *where, &collector));
-  } else {
-    overflow_terms.reserve(total);
-    CollectConjuncts(bound_select, *where, &overflow_terms);
-  }
-  const std::size_t term_count = use_inline ? inline_count : overflow_terms.size();
-  const auto term_at = [&](std::size_t idx) noexcept -> BoundExpressionId {
-    return use_inline ? BoundExpressionId{inline_terms[idx]} : overflow_terms[idx];
-  };
-
-  if (source.single_row) {
-    analysis.guards.reserve(term_count);
-    for (std::size_t index = 0U; index < term_count; ++index) {
-      const BoundExpressionId term = term_at(index);
-      const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, term);
-      if (truth.has_value() && *truth == SqlTruthValue::True) {
-        continue;
-      }
-      analysis.guards.push_back(term);
-    }
-    return analysis;
-  }
-
-  analysis.terms.reserve(term_count);
-  for (std::size_t index = 0U; index < term_count; ++index) {
-    const BoundExpressionId term = term_at(index);
+  std::size_t index = 0U;
+  auto visit = [&](BoundExpressionId term) -> bool {
+    const std::size_t pos = index++;
     const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, term);
     if (truth.has_value() && *truth == SqlTruthValue::True) {
-      continue;
+      return true;
     }
-    if (IsStatementGuard(bound_select, term)) {
+    if (source.single_row || IsStatementGuard(bound_select, term)) {
       analysis.guards.push_back(term);
     } else {
       analysis.terms.push_back(ReadPredicateTerm{
           .predicate = term,
-          .conjunct_position = index,
+          .conjunct_position = pos,
       });
     }
-  }
+    return true;
+  };
+  static_cast<void>(VisitConjuncts(bound_select, *where, &visit));
   return analysis;
 }
 

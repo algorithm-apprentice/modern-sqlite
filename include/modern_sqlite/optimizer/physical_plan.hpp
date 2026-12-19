@@ -186,18 +186,18 @@ struct PhysicalRowIdRangeNode {
 
 struct PhysicalIndexEquality {
   ColumnId column{};
-  bool is_expression = false;
+  std::size_t conjunct_position = 0;
+  std::string_view collation_name = "BINARY";
+  OptionalBox<PhysicalInKeySource> in_source{};
   BoundExpressionId key{0};
   BoundExpressionId predicate{0};
-  std::size_t conjunct_position = 0;
   PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::Where;
   TypeAffinity affinity = TypeAffinity::None;
-  std::string_view collation_name = "BINARY";
   SortOrder order = SortOrder::Ascending;
-  bool reject_null = true;
   TypeAffinity probe_affinity = TypeAffinity::None;
   TypeAffinity build_key_affinity = TypeAffinity::None;
-  OptionalBox<PhysicalInKeySource> in_source{};
+  bool is_expression = false;
+  bool reject_null = true;
 
   auto operator<=>(const PhysicalIndexEquality&) const noexcept = default;
 };

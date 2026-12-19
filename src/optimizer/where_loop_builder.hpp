@@ -24,11 +24,11 @@ enum class PathOrderScope : std::uint8_t {
 
 class WhereLoopBuilder final {
  public:
-  WhereLoopBuilder(OptimizerErrorSlot& error_slot, WhereLoopPlan& plan, const BoundQueryView& bound,
-                   std::size_t core_index, std::span<ReadPredicateTerm> terms,
-                   OptimizerOptions options, LogEst outer_loops = 0,
-                   std::optional<CoreOrderRequest> order = std::nullopt,
-                   ReadAccessCandidateList* recycled_loops = nullptr);
+  WhereLoopBuilder(OptimizerErrorSlot& error_slot, WhereLoopState& plan, WhereLoopTable& loops,
+                   const BoundQueryView& bound, std::size_t core_index,
+                   std::span<ReadPredicateTerm> terms, OptimizerOptions options,
+                   LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt,
+                   WhereLoopTable* recycled_loops = nullptr);
 
   [[nodiscard]] OptimizerExpected<void> Run();
 
@@ -58,10 +58,15 @@ class WhereLoopBuilder final {
 
   [[nodiscard]] IndexCandidatePlan IndexTemplate(std::size_t position, IndexId id) const;
 
-  void SetCovering(IndexCandidatePlan& candidate, const SourceInfo& source,
+  void SetCovering(IndexCandidatePlan& candidate, const SourceInfo& source, std::size_t position,
                    const RequiredSourceValues* precomputed_required = nullptr) const;
 
   static constexpr std::uint64_t kColumnMaskWildcard = std::uint64_t{1} << 63U;
+  static constexpr std::uint32_t kRowIdColumnKey = std::numeric_limits<std::uint32_t>::max();
+
+  [[nodiscard]] static std::uint32_t ColumnKeyOf(const LoopColumnReference& col) noexcept {
+    return col.column.has_value() ? static_cast<std::uint32_t>(col.column->value) : kRowIdColumnKey;
+  }
 
   [[nodiscard]] bool ColumnMayBeConstrained(const LoopColumnReference& col) const noexcept {
     if (col.source_position >= source_constrained_cols_.size()) {
@@ -79,7 +84,8 @@ class WhereLoopBuilder final {
 
   [[nodiscard]] bool TryShortcut(const SourceInfo* precomputed_source = nullptr);
 
-  void AdjustOutput(ReadAccessCandidate& loop, LogEst table_rows) const;
+  void AdjustOutput(WhereLoopHeader& header, const SmallBitset* selected_terms,
+                    std::optional<std::size_t> single_term, LogEst table_rows) const;
 
   [[nodiscard]] LogEst PrefixEstimate(const CatalogIndex& index, const SourceInfo& source,
                                       std::size_t prefix) const;
@@ -89,12 +95,13 @@ class WhereLoopBuilder final {
 
   [[nodiscard]] BoundExpressionId OrderExpression(const BoundOrderingTerm& term) const;
 
-  [[nodiscard]] bool OrderTermFixed(const BoundOrderingTerm& order, const ReadAccessCandidate& loop,
-                                    SourceMask ready);
+  [[nodiscard]] bool OrderTermFixed(const BoundOrderingTerm& order, const WhereLoopHeader& loop,
+                                    const ReadAccessPayload* payload, SourceMask ready);
 
   void PrecomputeOrderTermFixedPrereqs(std::size_t term_idx);
 
-  [[nodiscard]] bool IsOneRowLoop(const ReadAccessCandidate& loop) const;
+  [[nodiscard]] bool IsOneRowLoop(const WhereLoopHeader& loop,
+                                  const ReadAccessPayload* payload) const;
 
   [[nodiscard]] WherePathOrder PathSatisfiesOrder(std::span<const std::uint16_t> prefix,
                                                   std::size_t last, PathOrderScope scope);
@@ -106,7 +113,8 @@ class WhereLoopBuilder final {
 
   void ProtectSelectedSearches();
 
-  bool AddIndexTerms(ReadAccessCandidate& loop, const SourceInfo& source, LogEst input);
+  bool AddIndexTerms(WhereLoopHeader& header, IndexCandidatePlan& candidate,
+                     const SourceInfo& source, LogEst input);
 
   bool AddRowIdTerms(std::size_t position, const SourceInfo& source, SourceMask prerequisites);
 
@@ -126,16 +134,15 @@ class WhereLoopBuilder final {
   [[nodiscard]] OptimizerExpected<VirtualTableCandidatePlan> ProbeVirtualTable(
       SourceMask ready, bool allow_order_by, std::size_t source_position);
 
-  [[nodiscard]] OptimizerExpected<void> CompleteVirtualTable(ReadAccessCandidate& loop,
-                                                             SourceMask ready);
+  [[nodiscard]] OptimizerExpected<void> CompleteVirtualTable(WhereLoopId loop, SourceMask ready);
 
-  [[nodiscard]] OptimizerExpected<void> CompleteAutomatic(ReadAccessCandidate& loop,
-                                                          SourceMask ready);
+  [[nodiscard]] OptimizerExpected<void> CompleteAutomatic(WhereLoopId loop, SourceMask ready);
 
   struct OrderTermFixedInfo {
     compiler_detail::SmallVector<SourceMask, 2U> prereqs{};
   };
   struct ComparisonEntry {
+    std::uint32_t column_key = kRowIdColumnKey;
     std::uint16_t term_index = 0U;
     std::uint8_t source_position = 0U;
     bool commuted = false;
@@ -154,9 +161,11 @@ class WhereLoopBuilder final {
   bool order_candidates_;
   bool adjust_output_;
   std::size_t budget_ = kPlannerSearchLimit;
-  WhereLoopPlan& plan_;
+  WhereLoopState& plan_;
+  WhereLoopTable& loops_;
   OptimizerErrorSlot& error_slot_;
   bool has_comparison_terms_ = false;
+  bool comparisons_cached_ = false;
   bool has_range_comparison_terms_ = false;
   bool has_both_col_comparisons_ = false;
   bool has_between_terms_ = false;
@@ -165,6 +174,8 @@ class WhereLoopBuilder final {
   bool has_base_required_ = false;
   bool any_join_preserves_right_ = false;
   std::span<const SourceJoinKind> joins_{};
+  SourceMask order_const_mask_ = 0U;
+  SourceMask source_constrained_rowid_mask_ = 0U;
   compiler_detail::SmallVector<ComparisonEntry, 16U> comparison_entries_{};
   compiler_detail::SmallBuffer<SourceInfo, 4U> source_infos_{};
   compiler_detail::SmallVector<RequiredSourceValues, 4U> base_required_{};
@@ -172,8 +183,6 @@ class WhereLoopBuilder final {
   compiler_detail::SmallBuffer<std::optional<LoopColumnReference>, 4U> order_columns_{};
   compiler_detail::SmallVector<OrderTermFixedInfo, 4U> order_fixed_{};
   compiler_detail::SmallBuffer<std::optional<SourceMask>, 4U> order_dep_masks_{};
-  SourceMask order_const_mask_ = 0U;
-  SourceMask source_constrained_rowid_mask_ = 0U;
   compiler_detail::SmallBuffer<std::uint64_t, 4U> source_constrained_cols_{};
   compiler_detail::SmallBuffer<std::uint64_t, 4U> source_order_cols_{};
 };

@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <expected>
 #include <limits>
@@ -81,8 +82,17 @@ inline constexpr LogEst kPartialSortPercentScale = 66;
 
 inline constexpr std::string_view kTwoPassNullOrderExplanation = " TWO-PASS NULL ORDER";
 
-[[nodiscard]] std::optional<std::size_t> SourcePosition(std::span<const BoundTableSource> sources,
-                                                        BoundSourceId source) noexcept;
+[[nodiscard]] inline std::optional<std::size_t> SourcePosition(
+    std::span<const BoundTableSource> sources, BoundSourceId source) noexcept {
+  const std::size_t n = sources.size();
+  const BoundTableSource* const data = sources.data();
+  for (std::size_t idx = 0U; idx < n; ++idx) {
+    if (data[idx].id == source) {
+      return idx;
+    }
+  }
+  return std::nullopt;
+}
 
 [[nodiscard]] inline constexpr SourceMask SourceBit(std::size_t position) noexcept {
   if (position >= kMaximumSelectSources) {
@@ -204,10 +214,11 @@ struct InListConstraint {
 
 struct ReadPredicateTerm {
   BoundExpressionId predicate{0};
+  LogEst truth_probability = 1;
   std::size_t conjunct_position = 0;
-  PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::Where;
   std::optional<BoundSourceId> on_source{};
   std::optional<BoundSourceId> constraint_owner{};
+  std::optional<BoundSourceId> evaluation_source{};
   SourceMask prerequisites = 0;
   SourceMask key_floor = 0;
   SourceMask left_prerequisites = 0;
@@ -218,12 +229,11 @@ struct ReadPredicateTerm {
   OptionalBox<InListConstraint> in_list{};
   std::optional<LoopColumnReference> left_column{};
   std::optional<LoopColumnReference> right_column{};
-  LogEst truth_probability = 1;
+  PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::Where;
   bool outer_on = false;
   bool equivalence = false;
   bool left_is_column = false;
   bool right_is_column = false;
-  std::optional<BoundSourceId> evaluation_source{};
   bool consumed_by_access = false;
 };
 
@@ -245,7 +255,15 @@ class SmallBitset final {
  public:
   SmallBitset() noexcept = default;
   SmallBitset(const SmallBitset&) = default;
-  SmallBitset& operator=(const SmallBitset&) = default;
+  SmallBitset& operator=(const SmallBitset& other) {
+    if (this != &other) {
+      OptionalBox<std::vector<std::uint64_t>> next_overflow = other.overflow_;
+      size_ = other.size_;
+      inline_bits_ = other.inline_bits_;
+      overflow_ = std::move(next_overflow);
+    }
+    return *this;
+  }
   SmallBitset(SmallBitset&& other) noexcept
       : size_(std::exchange(other.size_, 0U)),
         inline_bits_(std::exchange(other.inline_bits_, 0U)),
@@ -262,28 +280,41 @@ class SmallBitset final {
   explicit SmallBitset(std::size_t bit_count) { AssignFalse(bit_count); }
 
   void AssignFalse(std::size_t bit_count) {
+    if (bit_count <= 64U) {
+      size_ = bit_count;
+      inline_bits_ = 0U;
+      if (overflow_.has_value()) [[unlikely]] {
+        overflow_.reset();
+      }
+      return;
+    }
+    const std::size_t words = ((bit_count - 1U) >> 6U) + 1U;
+    if (overflow_.has_value()) {
+      overflow_->assign(words, 0U);
+    } else {
+      overflow_.emplace(words, 0U);
+    }
     size_ = bit_count;
     inline_bits_ = 0U;
-    if (bit_count <= 64U) {
-      overflow_.clear();
-    } else {
-      overflow_.assign((bit_count + 63U) / 64U, 0U);
-    }
   }
 
   void ClearAll() noexcept {
     inline_bits_ = 0U;
-    std::ranges::fill(overflow_, std::uint64_t{0U});
+    if (overflow_.has_value()) [[unlikely]] {
+      std::ranges::fill(*overflow_, std::uint64_t{0U});
+    }
   }
 
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
   [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
+  [[nodiscard]] std::uint64_t inline_bits() const noexcept { return inline_bits_; }
 
   [[nodiscard]] bool NoneSet() const noexcept {
     if (size_ <= 64U) {
       return inline_bits_ == 0U;
     }
-    return std::ranges::all_of(overflow_, [](std::uint64_t w) noexcept { return w == 0U; });
+    return !overflow_.has_value() ||
+           std::ranges::all_of(*overflow_, [](std::uint64_t w) noexcept { return w == 0U; });
   }
 
   [[nodiscard]] bool Test(std::size_t index) const noexcept {
@@ -291,7 +322,10 @@ class SmallBitset final {
     if (size_ <= 64U) {
       return (inline_bits_ & (std::uint64_t{1} << index)) != 0U;
     }
-    return (overflow_[index >> 6U] & (std::uint64_t{1} << (index & 63U))) != 0U;
+    if (!overflow_.has_value()) {
+      return false;
+    }
+    return ((*overflow_)[index >> 6U] & (std::uint64_t{1} << (index & 63U))) != 0U;
   }
 
   void Set(std::size_t index, bool value = true) noexcept {
@@ -303,12 +337,12 @@ class SmallBitset final {
       } else {
         inline_bits_ &= ~mask;
       }
-    } else {
+    } else if (overflow_.has_value()) {
       const std::uint64_t mask = std::uint64_t{1} << (index & 63U);
       if (value) {
-        overflow_[index >> 6U] |= mask;
+        (*overflow_)[index >> 6U] |= mask;
       } else {
-        overflow_[index >> 6U] &= ~mask;
+        (*overflow_)[index >> 6U] &= ~mask;
       }
     }
   }
@@ -320,8 +354,11 @@ class SmallBitset final {
     if (size_ <= 64U) {
       return size_ - static_cast<std::size_t>(std::popcount(inline_bits_));
     }
+    if (!overflow_.has_value()) {
+      return size_;
+    }
     std::size_t ones = 0U;
-    for (const std::uint64_t w : overflow_) {
+    for (const std::uint64_t w : *overflow_) {
       ones += static_cast<std::size_t>(std::popcount(w));
     }
     return size_ - ones;
@@ -332,8 +369,14 @@ class SmallBitset final {
     if (size_ <= 64U) {
       return (inline_bits_ & ~other.inline_bits_) == 0U;
     }
-    for (std::size_t i = 0U; i < overflow_.size(); ++i) {
-      if ((overflow_[i] & ~other.overflow_[i]) != 0U) {
+    if (!overflow_.has_value() || !other.overflow_.has_value()) {
+      return !overflow_.has_value();
+    }
+    const auto& lhs = *overflow_;
+    const auto& rhs = *other.overflow_;
+    const std::size_t count = std::min(lhs.size(), rhs.size());
+    for (std::size_t i = 0U; i < count; ++i) {
+      if ((lhs[i] & ~rhs[i]) != 0U) {
         return false;
       }
     }
@@ -351,8 +394,12 @@ class SmallBitset final {
       }
       return;
     }
-    for (std::size_t w = 0U; w < overflow_.size(); ++w) {
-      std::uint64_t bits = overflow_[w];
+    if (!overflow_.has_value()) {
+      return;
+    }
+    const auto& words = *overflow_;
+    for (std::size_t w = 0U; w < words.size(); ++w) {
+      std::uint64_t bits = words[w];
       while (bits != 0U) {
         const auto idx = (w << 6U) + static_cast<std::size_t>(std::countr_zero(bits));
         fn(idx);
@@ -371,7 +418,7 @@ class SmallBitset final {
  private:
   std::size_t size_ = 0U;
   std::uint64_t inline_bits_ = 0U;
-  std::vector<std::uint64_t> overflow_{};
+  OptionalBox<std::vector<std::uint64_t>> overflow_{};
 };
 
 struct RowIdRangeCandidatePlan {
@@ -482,21 +529,178 @@ using ReadAccessPayload =
     std::variant<std::monostate, RowIdCandidatePlan, RowIdRangeCandidatePlan, IndexCandidatePlan,
                  AutomaticCandidatePlan, VirtualTableCandidatePlan>;
 
-struct ReadAccessCandidate {
-  AccessPathCandidate published{};
-  ReadAccessPayload payload{};
-  bool single_row_shortcut = false;
-  std::size_t source_position = 0;
-  SourceMask prerequisites = 0;
-  std::size_t sort_index = 0;
-  bool transitive = false;
-  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
-  OptionalBox<PhysicalVirtualTablePlan> virtual_table{};
+// Hot trivially-copyable loop search header (56 bytes, <= 1 cache line).
+// Dominance pruning, subset costing, path width, and join-order solving operate
+// exclusively on WhereLoopHeader without touching cold access payloads.
+struct WhereLoopHeader {
+  static constexpr std::uint32_t kNoIndex = std::numeric_limits<std::uint32_t>::max();
+  static constexpr std::uint32_t kNoPayload = std::numeric_limits<std::uint32_t>::max();
+
+  static constexpr std::uint8_t kFlagCovering = 1U << 0U;
+  static constexpr std::uint8_t kFlagShortcut = 1U << 1U;
+  static constexpr std::uint8_t kFlagTransitive = 1U << 2U;
+  static constexpr std::uint8_t kFlagSubsetHasIn = 1U << 3U;
+  static constexpr std::uint8_t kFlagSubsetOverflow = 1U << 4U;
+  static constexpr std::uint8_t kFlagSubsetReady = 1U << 5U;
+
+  SourceMask prerequisites = 0U;
   std::uint64_t subset_term_mask = 0U;
+  AccessPathCost cost{};
+  std::uint32_t index_value = kNoIndex;
+  std::uint32_t payload_index = kNoPayload;
+  std::uint32_t sort_index = 0U;
+  std::uint16_t equality_term_count = 0U;
+  std::uint16_t range_bound_count = 0U;
   std::uint16_t subset_term_count = 0U;
-  bool subset_has_in_source = false;
-  bool subset_summary_overflow = false;
-  bool subset_summary_ready = false;
+  std::uint8_t source_position = 0U;
+  PhysicalAccessKind kind = PhysicalAccessKind::SingleRow;
+  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
+  std::uint8_t flags = 0U;
+
+  [[nodiscard]] bool covering() const noexcept { return (flags & kFlagCovering) != 0U; }
+  [[nodiscard]] bool single_row_shortcut() const noexcept { return (flags & kFlagShortcut) != 0U; }
+  [[nodiscard]] bool transitive() const noexcept { return (flags & kFlagTransitive) != 0U; }
+  [[nodiscard]] bool subset_has_in_source() const noexcept {
+    return (flags & kFlagSubsetHasIn) != 0U;
+  }
+  [[nodiscard]] bool subset_summary_overflow() const noexcept {
+    return (flags & kFlagSubsetOverflow) != 0U;
+  }
+  [[nodiscard]] bool subset_summary_ready() const noexcept {
+    return (flags & kFlagSubsetReady) != 0U;
+  }
+  [[nodiscard]] bool has_index() const noexcept { return index_value != kNoIndex; }
+  [[nodiscard]] std::optional<IndexId> index() const noexcept {
+    return has_index() ? std::optional{IndexId{index_value}} : std::nullopt;
+  }
+  [[nodiscard]] bool has_payload() const noexcept { return payload_index != kNoPayload; }
+
+  void set_flag(std::uint8_t bit, bool value) noexcept {
+    if (value) {
+      flags |= bit;
+    } else {
+      flags &= static_cast<std::uint8_t>(~bit);
+    }
+  }
+
+  void SetPublished(const AccessPathCandidate& c) noexcept {
+    kind = c.kind;
+    cost = c.cost;
+    index_value = c.index.has_value() ? static_cast<std::uint32_t>(c.index->value) : kNoIndex;
+    set_flag(kFlagCovering, c.covering);
+    equality_term_count = static_cast<std::uint16_t>(c.equality_term_count);
+    range_bound_count = static_cast<std::uint16_t>(c.range_bound_count);
+  }
+
+  [[nodiscard]] AccessPathCandidate Published() const noexcept {
+    return AccessPathCandidate{
+        .kind = kind,
+        .cost = cost,
+        .index = index(),
+        .covering = covering(),
+        .equality_term_count = equality_term_count,
+        .range_bound_count = range_bound_count,
+    };
+  }
+};
+static_assert(std::is_trivially_copyable_v<WhereLoopHeader>);
+static_assert(std::is_trivially_destructible_v<WhereLoopHeader>);
+static_assert(sizeof(WhereLoopHeader) <= 64U);
+
+struct WhereLoopColdPayload {
+  ReadAccessPayload payload{};
+  OptionalBox<PhysicalVirtualTablePlan> virtual_table{};
+};
+
+// Hot/Cold SoA storage for candidate WhereLoops.
+// Hot headers live in a compact contiguous array (<= 64 B/entry); cold payloads are
+// allocated only for accepted non-TableScan candidates and never shifted on pruning.
+class WhereLoopTable final {
+ public:
+  compiler_detail::SmallVector<WhereLoopHeader, 4U> headers{};
+  compiler_detail::SmallVector<WhereLoopColdPayload, 1U> payloads{};
+
+  [[nodiscard]] std::size_t size() const noexcept { return headers.size(); }
+  [[nodiscard]] bool empty() const noexcept { return headers.empty(); }
+
+  void clear() noexcept {
+    headers.clear();
+    payloads.clear();
+  }
+
+  void clear_and_trim(std::size_t max_retained = 32U) noexcept {
+    headers.clear_and_trim(max_retained);
+    payloads.clear_and_trim(max_retained);
+  }
+
+  void reserve_headers(std::size_t count) { headers.reserve(count); }
+
+  void TakeRecycledFrom(WhereLoopTable& pool) noexcept {
+    if (pool.headers.capacity() > headers.capacity()) {
+      headers = std::move(pool.headers);
+      headers.clear();
+    }
+    if (pool.payloads.capacity() > payloads.capacity()) {
+      payloads = std::move(pool.payloads);
+      payloads.clear();
+    }
+  }
+
+  void RecycleInto(WhereLoopTable& pool) noexcept {
+    if (headers.capacity() > pool.headers.capacity()) {
+      pool.headers = std::move(headers);
+      pool.headers.clear_and_trim(32U);
+    }
+    if (payloads.capacity() > pool.payloads.capacity()) {
+      pool.payloads = std::move(payloads);
+      pool.payloads.clear_and_trim(32U);
+    }
+  }
+
+  [[nodiscard]] const WhereLoopHeader& header(std::size_t i) const noexcept { return headers[i]; }
+  [[nodiscard]] WhereLoopHeader& header(std::size_t i) noexcept { return headers[i]; }
+
+  [[nodiscard]] const ReadAccessPayload& payload(std::size_t i) const noexcept {
+    const std::uint32_t idx = headers[i].payload_index;
+    return idx != WhereLoopHeader::kNoPayload ? payloads[idx].payload : EmptyPayload();
+  }
+
+  [[nodiscard]] ReadAccessPayload* payload_ptr(std::size_t i) noexcept {
+    const std::uint32_t idx = headers[i].payload_index;
+    return idx != WhereLoopHeader::kNoPayload ? &payloads[idx].payload : nullptr;
+  }
+
+  [[nodiscard]] const ReadAccessPayload* payload_ptr(std::size_t i) const noexcept {
+    const std::uint32_t idx = headers[i].payload_index;
+    return idx != WhereLoopHeader::kNoPayload ? &payloads[idx].payload : nullptr;
+  }
+
+  [[nodiscard]] OptionalBox<PhysicalVirtualTablePlan>& mutable_virtual_table(std::size_t i) {
+    assert(headers[i].has_payload());
+    return payloads[headers[i].payload_index].virtual_table;
+  }
+
+  [[nodiscard]] const OptionalBox<PhysicalVirtualTablePlan>& virtual_table(
+      std::size_t i) const noexcept {
+    const std::uint32_t idx = headers[i].payload_index;
+    return idx != WhereLoopHeader::kNoPayload ? payloads[idx].virtual_table : EmptyVtab();
+  }
+
+  [[nodiscard]] std::uint32_t StorePayload(WhereLoopColdPayload p) {
+    const auto idx = static_cast<std::uint32_t>(payloads.size());
+    payloads.push_back(std::move(p));
+    return idx;
+  }
+
+ private:
+  [[nodiscard]] static const ReadAccessPayload& EmptyPayload() noexcept {
+    static const ReadAccessPayload kEmpty{};
+    return kEmpty;
+  }
+  [[nodiscard]] static const OptionalBox<PhysicalVirtualTablePlan>& EmptyVtab() noexcept {
+    static const OptionalBox<PhysicalVirtualTablePlan> kEmpty{};
+    return kEmpty;
+  }
 };
 
 [[nodiscard]] std::uint64_t DerivedTableRowSize(const CatalogTable& table) noexcept;
@@ -1371,28 +1575,32 @@ struct LoopConstraintMatch {
                                    const AccessPathCandidate& selected) noexcept;
 
 template <typename Visitor>
-void VisitLoopTerms(const ReadAccessCandidate& loop, Visitor&& visitor) {
-  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&loop.payload)) {
+void VisitPayloadTerms(const ReadAccessPayload& payload, Visitor&& visitor) {
+  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&payload)) {
     visitor(rowid->selected_term);
-  } else if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&loop.payload)) {
+  } else if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&payload)) {
     range->selected_terms.ForEachSet(visitor);
-  } else if (const auto* index = std::get_if<IndexCandidatePlan>(&loop.payload)) {
+  } else if (const auto* index = std::get_if<IndexCandidatePlan>(&payload)) {
     index->selected_terms.ForEachSet(visitor);
-  } else if (const auto* automatic = std::get_if<AutomaticCandidatePlan>(&loop.payload)) {
+  } else if (const auto* automatic = std::get_if<AutomaticCandidatePlan>(&payload)) {
     automatic->selected_terms.ForEachSet(visitor);
-  } else if (const auto* vtab = std::get_if<VirtualTableCandidatePlan>(&loop.payload)) {
+  } else if (const auto* vtab = std::get_if<VirtualTableCandidatePlan>(&payload)) {
     vtab->selected_terms.ForEachSet(visitor);
   }
 }
 
-[[nodiscard]] bool LoopUsesTerm(const ReadAccessCandidate& loop, std::size_t term);
+[[nodiscard]] bool PayloadUsesTerm(const ReadAccessPayload& payload, std::size_t term) noexcept;
 
-[[nodiscard]] std::size_t LoopTermCount(const ReadAccessCandidate& loop) noexcept;
+struct WhereLoopId {
+  std::uint16_t value = 0U;
+};
 
-using ReadAccessCandidateList = compiler_detail::SmallVector<ReadAccessCandidate, 1U>;
+[[nodiscard]] bool LoopUsesTerm(const WhereLoopTable& loops, WhereLoopId loop,
+                                std::size_t term) noexcept;
 
-struct WhereLoopPlan {
-  ReadAccessCandidateList loops{};
+[[nodiscard]] std::size_t LoopTermCount(const WhereLoopHeader& header) noexcept;
+
+struct WhereLoopState {
   std::array<std::uint16_t, kMaximumSelectSources> selected{};
   std::array<SourceJoinKind, kMaximumSelectSources> effective_joins{};
   std::size_t level_count = 0;
@@ -1409,18 +1617,51 @@ struct WhereLoopPlan {
   }
 };
 
-[[nodiscard]] bool InsertWhereLoop(WhereLoopPlan& plan, ReadAccessCandidate& candidate,
-                                   std::size_t& budget);
+struct WhereLoopPlan : WhereLoopState {
+  WhereLoopTable loops{};
+};
 
-[[nodiscard]] bool InsertWhereLoop(WhereLoopPlan& plan, ReadAccessCandidate&& candidate,
-                                   std::size_t& budget);
+enum class WhereLoopAcceptStatus : std::uint8_t {
+  BudgetExhausted,
+  Dominated,
+  Accepted,
+};
+
+struct WhereLoopAcceptance {
+  WhereLoopAcceptStatus status = WhereLoopAcceptStatus::Dominated;
+  std::size_t slot = 0U;
+};
+
+// Hot-header dominance check & budget accounting. Distinguishes budget exhaustion from
+// dominance rejection so subsequent join sources that receive fresh budget increments
+// continue accepting candidates cleanly even after plan.search_limited becomes true.
+[[nodiscard]] WhereLoopAcceptance TryAcceptWhereLoop(WhereLoopState& plan,
+                                                     const WhereLoopTable& loops,
+                                                     WhereLoopHeader& candidate,
+                                                     const IndexCandidatePlan* candidate_index,
+                                                     std::size_t& budget);
+
+void CommitWhereLoop(WhereLoopTable& loops, std::size_t slot, const WhereLoopHeader& candidate);
+
+[[nodiscard]] bool InsertWhereLoopHeaderOnly(WhereLoopState& plan, WhereLoopTable& loops,
+                                             WhereLoopHeader candidate, std::size_t& budget);
+
+[[nodiscard]] bool InsertWhereLoopPayload(WhereLoopState& plan, WhereLoopTable& loops,
+                                          WhereLoopHeader candidate, WhereLoopColdPayload&& payload,
+                                          std::size_t& budget);
+
+[[nodiscard]] bool InsertWhereLoopIndexCopy(WhereLoopState& plan, WhereLoopTable& loops,
+                                            WhereLoopHeader candidate,
+                                            const IndexCandidatePlan& index_plan,
+                                            std::size_t& budget);
 
 [[nodiscard]] bool IsJoinBarrier(SourceJoinKind join) noexcept;
 
-[[nodiscard]] std::size_t ComputePathWidth(WhereLoopPlan& plan, const BoundSelectCore& core);
+[[nodiscard]] std::size_t ComputePathWidth(WhereLoopState& plan, WhereLoopTable& loops,
+                                           const BoundSelectCore& core);
 
-[[nodiscard]] bool LoopIsNoBetter(const BoundQueryView& bound, const ReadAccessCandidate& candidate,
-                                  const ReadAccessCandidate& baseline) noexcept;
+[[nodiscard]] bool LoopIsNoBetter(const BoundQueryView& bound, const WhereLoopHeader& candidate,
+                                  const WhereLoopHeader& baseline) noexcept;
 
 [[nodiscard]] bool IndexAffinityMatches(TypeAffinity comparison, TypeAffinity column) noexcept;
 
@@ -1445,7 +1686,7 @@ struct NonjoinedCoreAccessAnalysis {
   std::size_t core_index = 0;
   SourceInfo source{};
   ReadPredicateAnalysis predicates{};
-  ReadAccessCandidateList access_candidates{};
+  WhereLoopTable access_candidates{};
   std::size_t selected_access = 0;
   SmallBitset selected_terms{};
   std::vector<BoundExpressionId> residuals{};
@@ -1464,7 +1705,7 @@ struct NonjoinedCoreAccessAnalysis {
     OptimizerErrorSlot& error_slot, NonjoinedCoreAccessAnalysis& analysis,
     const BoundQueryView& bound_select, std::size_t core_index, OptimizerOptions options = {},
     LogEst outer_loops = 0, std::optional<CoreOrderRequest> order = std::nullopt,
-    ReadAccessCandidateList* recycled_loops = nullptr);
+    WhereLoopTable* recycled_loops = nullptr);
 
 [[nodiscard]] PhysicalCoreAccessPlan PublishCoreAccessPlan(
     const NonjoinedCoreAccessAnalysis& analysis, bool publish_candidates = true);
@@ -1481,8 +1722,7 @@ struct JoinedCoreAccessAnalysis {
 [[nodiscard]] OptimizerExpected<void> AnalyzeJoinedCoreAccessInto(
     OptimizerErrorSlot& error_slot, JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound,
     std::size_t core_index, OptimizerOptions options, LogEst outer_loops = 0,
-    std::optional<CoreOrderRequest> order = std::nullopt,
-    ReadAccessCandidateList* recycled_loops = nullptr);
+    std::optional<CoreOrderRequest> order = std::nullopt, WhereLoopTable* recycled_loops = nullptr);
 
 struct PhysicalPlanPool {
   std::vector<PhysicalIndexEquality> index_equalities{};
@@ -1627,7 +1867,7 @@ struct AggregateCorePlan {
   bool joined = false;
   SourceInfo source{};
   ReadPredicateAnalysis predicates{};
-  ReadAccessCandidateList access_candidates{};
+  WhereLoopTable access_candidates{};
   std::optional<std::size_t> selected_access{};
   std::vector<BoundExpressionId> residuals{};
   PhysicalAggregateStrategy strategy = PhysicalAggregateStrategy::Global;
@@ -1643,8 +1883,7 @@ struct AggregateCorePlan {
 [[nodiscard]] OptimizerExpected<void> BuildAggregateCorePlanInto(
     OptimizerErrorSlot& error_slot, AggregateCorePlan& plan, const BoundQueryView& bound_select,
     std::size_t core_index, OptimizerOptions options = {}, LogEst outer_loops = 0,
-    std::optional<CoreOrderRequest> order = std::nullopt,
-    ReadAccessCandidateList* recycled_loops = nullptr);
+    std::optional<CoreOrderRequest> order = std::nullopt, WhereLoopTable* recycled_loops = nullptr);
 
 [[nodiscard]] std::uint32_t InputOrderedPrefix(
     const BoundQueryView& bound, std::span<const std::optional<AggregateCorePlan>> aggregate_plans,
