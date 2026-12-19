@@ -2,6 +2,7 @@
 #define MODERN_SQLITE_STORAGE_BTREE_WRITER_INTERNAL_HPP_
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -55,7 +56,12 @@ class MutationPageOwner final {
            pager_->write_transaction_generation() == generation_ &&
            !pager_->write_failure_code().has_value();
   }
-  [[nodiscard]] Status CheckActive() const;
+  [[nodiscard]] Status CheckActive() const {
+    if (IsActiveFast()) [[likely]] {
+      return {};
+    }
+    return CheckActiveSlow();
+  }
   [[nodiscard]] Result<std::size_t> AcquireRead(PageNumber page_number);
   [[nodiscard]] Result<std::size_t> AcquireWrite(PageNumber page_number);
   [[nodiscard]] Result<std::size_t> AllocatePage();
@@ -74,12 +80,50 @@ class MutationPageOwner final {
   void ReleaseAll() noexcept;
   void ResetForReuse(Pager& pager, BtreeDatabase* database = nullptr) noexcept;
 
-  [[nodiscard]] Result<std::reference_wrapper<const PageFrame>> Frame(std::size_t slot) const;
-  [[nodiscard]] Result<MutableByteView> MutableBytes(std::size_t slot);
+  [[nodiscard]] Result<std::reference_wrapper<const PageFrame>> Frame(std::size_t slot) const {
+    if (slot >= pages_.size()) {
+      return std::unexpected(Error::Misuse("mutation page slot is out of range"));
+    }
+    const OwnedPage& page = pages_[slot];
+    if (const auto* read = std::get_if<ReadPagePin>(&page.pin); read != nullptr) {
+      return std::cref(read->frame());
+    }
+    if (const auto* write = std::get_if<WritePagePin>(&page.pin); write != nullptr) {
+      return std::cref(write->frame());
+    }
+    return std::unexpected(Error::Misuse("mutation page slot is empty"));
+  }
+
+  [[nodiscard]] Result<MutableByteView> MutableBytes(std::size_t slot) {
+    if (auto active = CheckActive(); !active.has_value()) [[unlikely]] {
+      return std::unexpected(std::move(active.error()));
+    }
+    if (slot >= pages_.size()) {
+      return std::unexpected(Error::Misuse("mutation page slot is out of range"));
+    }
+    auto* write = std::get_if<WritePagePin>(&pages_[slot].pin);
+    if (write == nullptr) {
+      return std::unexpected(Error::Misuse("mutation page is not writable"));
+    }
+    return write->mutable_bytes();
+  }
+
   [[nodiscard]] MutableByteView TryBorrowFastWritable(std::size_t slot,
                                                       bool preserve_header_hint = false) noexcept;
-  [[nodiscard]] std::optional<std::size_t> Find(PageNumber page_number) const noexcept;
-  [[nodiscard]] bool IsWritable(std::size_t slot) const noexcept;
+
+  [[nodiscard]] std::optional<std::size_t> Find(PageNumber page_number) const noexcept {
+    for (std::uint32_t mask = occupied_mask_; mask != 0U; mask &= mask - 1U) {
+      const auto slot = static_cast<std::size_t>(std::countr_zero(mask));
+      if (pages_[slot].page_number == page_number) {
+        return slot;
+      }
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] bool IsWritable(std::size_t slot) const noexcept {
+    return slot < pages_.size() && std::holds_alternative<WritePagePin>(pages_[slot].pin);
+  }
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
   [[nodiscard]] Pager& pager() const noexcept { return *pager_; }
   [[nodiscard]] std::uint64_t mutation_sequence() const noexcept { return mutation_sequence_; }
@@ -102,6 +146,7 @@ class MutationPageOwner final {
     std::size_t staged_count = 0;
   };
 
+  [[nodiscard]] Status CheckActiveSlow() const;
   [[nodiscard]] Result<std::size_t> EmptySlot() const;
 
   Pager* pager_;
@@ -332,9 +377,13 @@ class BtreeWriteWorkspace final {
   BtreeWriteWorkspace& operator=(BtreeWriteWorkspace&&) noexcept = default;
   ~BtreeWriteWorkspace() = default;
 
-  [[nodiscard]] MutableByteView cell_scratch_with_prefix() noexcept;
-  [[nodiscard]] MutableByteView cell_scratch() noexcept;
-  [[nodiscard]] MutableByteView rebuild_scratch() noexcept;
+  [[nodiscard]] MutableByteView cell_scratch_with_prefix() noexcept {
+    return cell_scratch_.mutable_view();
+  }
+  [[nodiscard]] MutableByteView cell_scratch() noexcept {
+    return cell_scratch_.mutable_view().subspan(4U);
+  }
+  [[nodiscard]] MutableByteView rebuild_scratch() noexcept { return rebuild_scratch_; }
 
   [[nodiscard]] std::vector<CellLocator>& balance_cells_scratch() noexcept {
     return balance_cells_scratch_;
