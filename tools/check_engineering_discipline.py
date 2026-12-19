@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 import re
 import sys
@@ -103,36 +104,45 @@ def extract_includes(text: str) -> list[str]:
     return [quoted or angled for quoted, angled in INCLUDE_RE.findall(text)]
 
 
-def resolve_include_target(source_path: Path, inc: str) -> tuple[str | None, str | None]:
+@lru_cache(maxsize=None)
+def _resolve_include_cached(
+    root: Path, source_dir: Path | None, inc: str
+) -> tuple[str | None, str | None]:
     if inc.startswith("modern_sqlite/"):
-        candidate = (ROOT / "include" / inc).resolve()
+        candidate = (root / "include" / inc).resolve()
         try:
-            rel = candidate.relative_to(ROOT).as_posix()
+            rel = candidate.relative_to(root).as_posix()
         except ValueError:
             return None, f"include escapes repository root: {inc}"
         if not candidate.is_file():
             return None, f"unresolved modern_sqlite include: {inc}"
         return rel, None
     if inc == "sqlite3.h":
-        candidate = (ROOT / "include/modern_sqlite/api/sqlite3.h").resolve()
+        candidate = (root / "include/modern_sqlite/api/sqlite3.h").resolve()
         if not candidate.is_file():
             return None, "unresolved sqlite3.h include"
-        return candidate.relative_to(ROOT).as_posix(), None
-    candidate = (source_path.parent / inc).resolve()
+        return candidate.relative_to(root).as_posix(), None
+    assert source_dir is not None
+    candidate = (source_dir / inc).resolve()
     try:
-        rel = candidate.relative_to(ROOT).as_posix()
+        rel = candidate.relative_to(root).as_posix()
     except ValueError:
         return None, f"include escapes repository root: {inc}"
     if candidate.is_file():
         return rel, None
-    for base_dir in (ROOT / "include", ROOT / "src"):
+    for base_dir in (root / "include", root / "src"):
         alt = (base_dir / inc).resolve()
         if alt.is_file():
             try:
-                return alt.relative_to(ROOT).as_posix(), None
+                return alt.relative_to(root).as_posix(), None
             except ValueError:
                 return None, f"include escapes repository root: {inc}"
     return None, f"unresolved local include: {inc}"
+
+
+def resolve_include_target(source_path: Path, inc: str) -> tuple[str | None, str | None]:
+    source_dir = None if (inc.startswith("modern_sqlite/") or inc == "sqlite3.h") else source_path.parent
+    return _resolve_include_cached(ROOT, source_dir, inc)
 
 
 def classify_layer(rel_posix: str) -> str | None:
