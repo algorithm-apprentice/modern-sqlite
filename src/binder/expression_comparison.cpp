@@ -536,7 +536,7 @@ BindExpected<std::optional<ExpressionId>> NativeExpressionComparison::Expression
     return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "bound expression origin arena is inconsistent"));
   }
-  const auto origin = view_.origins[id.value()];
+  const std::optional<ExpressionId> origin = view_.origins[id.value()];
   if (origin.has_value() && origin->value >= view_.syntax.expressions().size()) {
     return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "bound expression syntax origin is out of range"));

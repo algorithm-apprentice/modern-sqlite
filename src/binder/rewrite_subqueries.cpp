@@ -1223,7 +1223,7 @@ struct SubqueryRewriter final : protected BindErrorContext {
       if (ts.on.has_value()) {
         scan_expr(*ts.on);
       }
-      for (const BoundVirtualArgument& va : ts.virtual_arguments) {
+      for (const BoundVirtualArgument& va : ts.virtual_arguments()) {
         scan_expr(va.expression);
       }
     }
@@ -1323,7 +1323,7 @@ struct SubqueryRewriter final : protected BindErrorContext {
           return std::unexpected(r.error());
         }
       }
-      for (BoundVirtualArgument& va : ts.virtual_arguments) {
+      for (BoundVirtualArgument& va : ts.mutable_virtual_arguments()) {
         if (auto r = rewrite_id(va.expression); !r.has_value()) {
           return std::unexpected(r.error());
         }

@@ -606,6 +606,14 @@ template <typename T>
   return std::move(*value);
 }
 
+template <typename Tag>
+[[nodiscard]] BoundId<Tag> RequiredOptional(CompactOptionalBoundId<Tag> value) {
+  if (!value.has_value()) {
+    throw std::runtime_error{"binder test expected an optional value"};
+  }
+  return *value;
+}
+
 [[nodiscard]] std::string_view CollationName(const BoundSelect& select, BoundCollationId id) {
   return select.collations()[id.value()].name;
 }
@@ -3104,8 +3112,8 @@ TEST(Binder, BindsSyntheticSchemaTableAndLegacyWildcardQualifier) {
   EXPECT_FALSE(select.table_sources().front().table.has_value());
   ASSERT_EQ(5U, select.source_columns().size());
   EXPECT_EQ("type", select.source_columns()[0].name);
-  EXPECT_EQ("INT", select.source_columns()[3].declared_type);
   ASSERT_EQ(6U, select.result_columns().size());
+  EXPECT_EQ("INT", select.result_columns()[3].declared_type);
   EXPECT_EQ("sql", select.result_columns()[4].name);
   EXPECT_EQ("rowid", select.result_columns()[5].name);
   EXPECT_EQ(std::optional<std::string>{"INTEGER"}, select.result_columns()[5].declared_type);
@@ -8789,6 +8797,251 @@ TEST(Binder, HotSpansStayConsistentAcrossMovesSubqueryRewriteAndPoolRelease) {
   BoundSelect::RecycledStorage bind_pool = std::move(assigned).ReleaseStorageForReuse(&syn_pool);
   EXPECT_EQ(nullptr, assigned.hot_spans_ptr());
   EXPECT_FALSE(bind_pool.empty());
+}
+
+TEST(Binder, CompactOptionalWrappersPreserveBoundarySemantics) {
+  const OptionalStringView empty_opt;
+  EXPECT_FALSE(empty_opt.has_value());
+  EXPECT_EQ(std::nullopt, empty_opt);
+  EXPECT_NE("", empty_opt);
+  EXPECT_EQ("fallback", empty_opt.value_or("fallback"));
+
+  const OptionalStringView empty_str{""};
+  EXPECT_TRUE(empty_str.has_value());
+  EXPECT_NE(std::nullopt, empty_str);
+  EXPECT_EQ("", empty_str);
+  EXPECT_TRUE((*empty_str).empty());
+
+  const std::string_view null_empty{nullptr, 0U};
+  const OptionalStringView from_null_empty{null_empty};
+  EXPECT_TRUE(from_null_empty.has_value());
+  EXPECT_EQ("", from_null_empty);
+  EXPECT_EQ(empty_str, from_null_empty);
+
+  const std::array<char, 16> fixed_buf{'T', 'E', 'X', 'T', '\0'};
+  const OptionalStringView from_buf{fixed_buf.data()};
+  EXPECT_TRUE(from_buf.has_value());
+  EXPECT_EQ(4U, (*from_buf).size());
+  EXPECT_EQ("TEXT", from_buf);
+
+  OptionalStringView text{"INTEGER"};
+  EXPECT_TRUE(text.has_value());
+  EXPECT_EQ("INTEGER", text);
+  EXPECT_EQ(std::optional<std::string>{"INTEGER"}, text);
+  const std::optional<std::string_view> std_opt = text;
+  ASSERT_TRUE(std_opt.has_value());
+  EXPECT_EQ("INTEGER", *std_opt);
+
+  // Mixed OptionalStringView vs std::optional<std::string_view> comparisons in both orders.
+  const std::optional<std::string_view> std_null = std::nullopt;
+  const std::optional<std::string_view> std_int = std::string_view{"INTEGER"};
+  EXPECT_TRUE(empty_opt == std_null);
+  EXPECT_TRUE(std_null == empty_opt);
+  EXPECT_FALSE(empty_opt != std_null);
+  EXPECT_FALSE(std_null != empty_opt);
+  EXPECT_FALSE(empty_opt == std_int);
+  EXPECT_FALSE(std_int == empty_opt);
+  EXPECT_FALSE(text == std_null);
+  EXPECT_FALSE(std_null == text);
+  EXPECT_TRUE(text == std_int);
+  EXPECT_TRUE(std_int == text);
+
+  text.reset();
+  EXPECT_FALSE(text.has_value());
+
+  CompactOptionalBoundId<BoundExpressionIdTag> expr_id;
+  const std::optional<BoundExpressionId> std_expr_null = std::nullopt;
+  const std::optional<BoundExpressionId> std_expr_val = BoundExpressionId{7U};
+  EXPECT_FALSE(expr_id.has_value());
+  EXPECT_EQ(std::nullopt, expr_id);
+  EXPECT_TRUE(expr_id == std_expr_null);
+  EXPECT_TRUE(std_expr_null == expr_id);
+  EXPECT_FALSE(expr_id != std_expr_null);
+  EXPECT_FALSE(std_expr_null != expr_id);
+  EXPECT_FALSE(expr_id == std_expr_val);
+  EXPECT_FALSE(std_expr_val == expr_id);
+  expr_id = BoundExpressionId{7U};
+  EXPECT_TRUE(expr_id == std_expr_val);
+  EXPECT_TRUE(std_expr_val == expr_id);
+  EXPECT_FALSE(expr_id == std_expr_null);
+  EXPECT_FALSE(std_expr_null == expr_id);
+  expr_id = BoundExpressionId{0U};
+  EXPECT_TRUE(expr_id.has_value());
+  EXPECT_EQ(BoundExpressionId{0U}, expr_id);
+  EXPECT_EQ(0U, expr_id->value());
+  expr_id = BoundExpressionId{std::numeric_limits<std::uint32_t>::max() - 1U};
+  EXPECT_TRUE(expr_id.has_value());
+  EXPECT_EQ(std::numeric_limits<std::uint32_t>::max() - 1U, (*expr_id).value());
+  expr_id.reset();
+  EXPECT_FALSE(expr_id.has_value());
+
+  CompactOptionalCatalogId<TableId> table_id;
+  const std::optional<TableId> std_tbl_null = std::nullopt;
+  const std::optional<TableId> std_tbl_val = TableId{42U};
+  EXPECT_FALSE(table_id.has_value());
+  EXPECT_EQ(std::nullopt, table_id);
+  EXPECT_TRUE(table_id == std_tbl_null);
+  EXPECT_TRUE(std_tbl_null == table_id);
+  EXPECT_FALSE(table_id != std_tbl_null);
+  EXPECT_FALSE(std_tbl_null != table_id);
+  EXPECT_FALSE(table_id == std_tbl_val);
+  EXPECT_FALSE(std_tbl_val == table_id);
+  table_id = TableId{42U};
+  EXPECT_TRUE(table_id.has_value());
+  EXPECT_EQ(TableId{42U}, table_id);
+  EXPECT_TRUE(table_id == std_tbl_val);
+  EXPECT_TRUE(std_tbl_val == table_id);
+  EXPECT_FALSE(table_id == std_tbl_null);
+  EXPECT_FALSE(std_tbl_null == table_id);
+  EXPECT_EQ(42U, (*table_id).value);
+  table_id = TableId{std::numeric_limits<std::uint32_t>::max() - 1U};
+  EXPECT_TRUE(table_id.has_value());
+  EXPECT_EQ(std::numeric_limits<std::uint32_t>::max() - 1U, (*table_id).value);
+  table_id.reset();
+  EXPECT_FALSE(table_id.has_value());
+}
+
+TEST(Binder, FastNameResolutionPreservesAmbiguityAliasesRowidAndRecycledMetadata) {
+  const CatalogSnapshotPtr catalog = TestCatalog();
+
+  // Duplicate aliases must still be rejected as ambiguous.
+  ExpectBindError("SELECT a.id FROM Items a JOIN Items a ON a.id = a.id", catalog,
+                  BindErrorCode::AmbiguousColumn, "ambiguous column name: a.id");
+
+  // Original table name must not match when aliased.
+  ExpectBindError("SELECT Items.id FROM Items a", catalog, BindErrorCode::NoSuchColumn,
+                  "no such column: Items.id");
+
+  // Unique-qualifier join implicit rowid (_rowid_), explicit shadowing column (rowid),
+  // and USING merged columns still resolve cleanly.
+  const BoundSelect join_rowid = BindOrThrow(
+      "SELECT a._rowid_, a.rowid, b.Name FROM Items a JOIN Items b ON a.id = b.id", catalog);
+  ASSERT_EQ(3U, join_rowid.result_columns().size());
+  EXPECT_EQ("id", join_rowid.result_columns()[0].name);
+  EXPECT_EQ("Items", join_rowid.result_columns()[0].table_name);
+  EXPECT_EQ("rowid", join_rowid.result_columns()[1].name);
+  EXPECT_EQ("TEXT", join_rowid.result_columns()[1].declared_type);
+  EXPECT_EQ("Name", join_rowid.result_columns()[2].name);
+  EXPECT_EQ("TEXT", join_rowid.result_columns()[2].declared_type);
+
+  const BoundSelect using_join =
+      BindOrThrow("SELECT id, a.Name, b.Score FROM Items a JOIN Items b USING(id)", catalog);
+  ASSERT_EQ(3U, using_join.result_columns().size());
+  EXPECT_EQ("id", using_join.result_columns()[0].name);
+  EXPECT_EQ("INTEGER", using_join.result_columns()[0].declared_type);
+
+  // Correlated outer unique-qualifier reference, unaliased subquery, parenthesized join,
+  // sqlite_schema qualification, and compound query mixing complex + simple cores with ORDER BY.
+  const BoundSelect correlated = BindOrThrow(
+      "SELECT a.id FROM Items a WHERE EXISTS (SELECT 1 FROM Items b WHERE b.id = a.id)", catalog);
+  ASSERT_EQ(1U, correlated.result_columns().size());
+  EXPECT_EQ("id", correlated.result_columns()[0].name);
+
+  const BoundSelect unaliased_sub =
+      BindOrThrow("SELECT id FROM (SELECT id FROM Items) WHERE id > 0", catalog);
+  ASSERT_EQ(1U, unaliased_sub.result_columns().size());
+  EXPECT_EQ("INTEGER", unaliased_sub.result_columns()[0].declared_type);
+
+  const BoundSelect paren_join =
+      BindOrThrow("SELECT a.id, b.Name FROM (Items a JOIN Items b ON a.id = b.id)", catalog);
+  ASSERT_EQ(2U, paren_join.result_columns().size());
+  EXPECT_EQ("id", paren_join.result_columns()[0].name);
+  EXPECT_EQ("Name", paren_join.result_columns()[1].name);
+
+  const BoundSelect schema_qual =
+      BindOrThrow("SELECT sqlite_schema.name FROM sqlite_schema", catalog);
+  ASSERT_EQ(1U, schema_qual.result_columns().size());
+  EXPECT_EQ("TEXT", schema_qual.result_columns()[0].declared_type);
+
+  const BoundSelect compound_mixed = BindOrThrow(
+      "SELECT a.id FROM Items a JOIN Items b USING(id) "
+      "UNION ALL SELECT id FROM Items ORDER BY 1",
+      catalog);
+  ASSERT_EQ(1U, compound_mixed.result_columns().size());
+  EXPECT_EQ("id", compound_mixed.result_columns()[0].name);
+
+  // End-to-end empty declared_type ("") vs absent (nullopt) through catalog-direct & CTE paths.
+  {
+    CatalogInput dt_input{
+        .schema_name = "main",
+        .version = CatalogVersion{.schema_cookie = 1, .generation = 1},
+    };
+    dt_input.definitions.push_back(ParseTree("CREATE TABLE DtTest(a INTEGER PRIMARY KEY, b, c)"));
+    dt_input.tables.push_back(CatalogTableInput{
+        .definition = SchemaDefinitionId{0},
+        .name = "DtTest",
+        .root_page = RootPageId{2},
+        .columns =
+            {
+                CatalogColumnInput{.name = "a", .declared_type = "INTEGER", .primary_key = true},
+                CatalogColumnInput{.name = "b", .declared_type = std::optional<std::string>{""}},
+                CatalogColumnInput{.name = "c", .declared_type = std::nullopt},
+            },
+        .rowid_alias = ColumnId{0},
+    });
+    const CatalogSnapshotPtr dt_cat = CatalogSnapshot::Create(std::move(dt_input)).value();
+    const BoundSelect direct = BindOrThrow("SELECT a, b, c FROM DtTest", dt_cat);
+    ASSERT_EQ(3U, direct.result_columns().size());
+    EXPECT_EQ("INTEGER", direct.result_columns()[0].declared_type);
+    EXPECT_TRUE(direct.result_columns()[1].declared_type.has_value());
+    EXPECT_EQ("", direct.result_columns()[1].declared_type);
+    EXPECT_FALSE(direct.result_columns()[2].declared_type.has_value());
+
+    const BoundSelect via_cte =
+        BindOrThrow("WITH cte AS (SELECT a, b, c FROM DtTest) SELECT a, b, c FROM cte", dt_cat);
+    ASSERT_EQ(3U, via_cte.result_columns().size());
+    EXPECT_EQ("INTEGER", via_cte.result_columns()[0].declared_type);
+    EXPECT_TRUE(via_cte.result_columns()[1].declared_type.has_value());
+    EXPECT_EQ("", via_cte.result_columns()[1].declared_type);
+    EXPECT_FALSE(via_cte.result_columns()[2].declared_type.has_value());
+  }
+
+  // Recycled storage preserves catalog and non-catalog column metadata & max_aggregate_arg_count.
+  SyntaxTree::RecycledStorage syn_pool;
+  BoundSelect::RecycledStorage bind_pool;
+  const auto bind_reusing = [&](std::string_view sql) {
+    ParseResult parsed = ParseOneReusing(syn_pool, Utf8View{sql});
+    if (!parsed.has_value() || !parsed->tree.has_value()) {
+      throw std::runtime_error{"failed to parse SQL in reuse test"};
+    }
+    BindSelectResult bound = BindSelectStatementReusing(bind_pool, std::move(*parsed->tree),
+                                                        catalog, BindEnvironment::Core());
+    if (!bound.has_value()) {
+      throw std::runtime_error{bound.error().detail};
+    }
+    return std::move(*bound);
+  };
+
+  BoundSelect first = bind_reusing(
+      "WITH sub AS (SELECT id, Name, Score FROM Items WHERE id > 0) "
+      "SELECT id, Name, group_concat(Name, ','), COUNT(*) FROM sub GROUP BY id, Name");
+  ASSERT_EQ(4U, first.result_columns().size());
+  EXPECT_EQ("INTEGER", first.result_columns()[0].declared_type);
+  EXPECT_EQ("Items", first.result_columns()[0].table_name);
+  EXPECT_EQ("id", first.result_columns()[0].origin_name);
+  EXPECT_EQ("TEXT", first.result_columns()[1].declared_type);
+  EXPECT_EQ("Items", first.result_columns()[1].table_name);
+  EXPECT_EQ("Name", first.result_columns()[1].origin_name);
+  EXPECT_EQ(2U, first.max_aggregate_arg_count());
+  bind_pool = std::move(first).ReleaseStorageForReuse(&syn_pool);
+
+  BoundSelect second = bind_reusing("SELECT Name, Score FROM Items WHERE id = 1");
+  ASSERT_EQ(2U, second.result_columns().size());
+  EXPECT_EQ("TEXT", second.result_columns()[0].declared_type);
+  EXPECT_EQ("main", second.result_columns()[0].database_name);
+  EXPECT_EQ("Items", second.result_columns()[0].table_name);
+  EXPECT_EQ("Name", second.result_columns()[0].origin_name);
+  EXPECT_EQ(0U, second.max_aggregate_arg_count());
+  bind_pool = std::move(second).ReleaseStorageForReuse(&syn_pool);
+
+  const BoundSelect third = bind_reusing(
+      "WITH s AS (SELECT id, Score FROM Items) "
+      "SELECT id, SUM(Score) FROM s GROUP BY id");
+  ASSERT_EQ(2U, third.result_columns().size());
+  EXPECT_EQ("INTEGER", third.result_columns()[0].declared_type);
+  EXPECT_EQ("Items", third.result_columns()[0].table_name);
+  EXPECT_EQ("id", third.result_columns()[0].origin_name);
+  EXPECT_EQ(1U, third.max_aggregate_arg_count());
 }
 
 }  // namespace

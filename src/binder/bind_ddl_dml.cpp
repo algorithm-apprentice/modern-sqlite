@@ -71,6 +71,19 @@ BindExpected<BoundSelect> StatementBinder::RunSelectInternal() {
     query_source_preparations_.clear();
     impl_->recycled_query_source_preparations = std::move(query_source_preparations_);
   }
+  if (impl_->recycled_pending_aggregates.capacity() == 0U && pending_aggregates_.capacity() > 0U &&
+      pending_aggregates_.capacity() <= 16U) {
+    pending_aggregates_.clear();
+    impl_->recycled_pending_aggregates = std::move(pending_aggregates_);
+  }
+  if (cte_.has_value() && !impl_->recycled_cte_state.has_value()) {
+    cte_->scopes.clear_and_trim(4U);
+    cte_->expanding.clear_and_trim(8U);
+    cte_->prep_stack.clear_and_trim(8U);
+    cte_->recursive_tables.clear();
+    impl_->recycled_cte_state = std::move(cte_);
+  }
+  impl_->catalog = std::move(catalog_);
   return BoundSelect(std::move(owned_impl_));
 }
 
@@ -611,7 +624,9 @@ BindExpected<void> StatementBinder::InitializeCommon() {
       return with_ok;
     }
   }
-  impl_->catalog = catalog_;
+  if (!detached_syntax_tree_ && root_select == nullptr) {
+    impl_->catalog = catalog_;
+  }
   impl_->registration_generation = environment_.registration_generation();
   compiler_detail::SmallVector<ParameterOccurrence, 8U> precollected_params;
   bool params_sorted = true;

@@ -326,15 +326,6 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
 
   [[nodiscard]] BindExpected<std::size_t> PushCteScope(const WithClause& with);
 
-  struct PreparedQueryCteState {
-    std::optional<std::size_t> previous_cte_scope{};
-    std::optional<std::size_t> previous_recursive_table{};
-    std::optional<CteRef> cte{};
-    bool pushed_expanding = false;
-    std::size_t recursive_arms_remaining = 0;
-    bool recursive_table_pushed = false;
-  };
-
   struct SourceQueryPreparation {
     const SelectStatement* syntax;
     PreparedQuerySources* prepared;
@@ -998,6 +989,13 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
 
   [[nodiscard]] BindExpected<void> BindOrderBy(const SelectStatement& select);
 
+  [[nodiscard]] ResolvedSourceColumnMetadata ResolveSourceColumnMetadata(
+      BoundSourceColumnId id) const noexcept;
+
+  void RecordNonCatalogColumnMeta(NonCatalogColumnMeta meta);
+
+  void NoteSourceStateAdded(const SourceState& added) noexcept;
+
   void PopulateImplicitResultMetadata(
       BoundExpressionId expression, SourceSpan span, BoundResultColumn& result,
       std::optional<std::string_view> synthetic_name = std::nullopt);
@@ -1463,7 +1461,8 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
 
   [[nodiscard]] BindExpected<std::optional<BoundExpressionId>> ResolveSourceName(
       std::string_view name, SourceSpan span, std::optional<SourceQualification> qualification,
-      std::span<const SourceState> sources, std::span<const BoundTableSource> table_sources);
+      std::span<const SourceState> sources, std::span<const BoundTableSource> table_sources,
+      bool simple_unique_qualifiers = false);
 
   [[nodiscard]] BindExpected<BoundExpressionId> BindVirtualColumn(
       BoundSourceColumnId source_column, TableId table_id, ColumnId col_id, BoundSourceId source_id,
@@ -1601,45 +1600,75 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
   [[nodiscard]] BindExpected<BoundExpressionId> FinishCollationBinding(
       const CollateExpression& collate, SourceSpan span, BoundExpressionId operand);
 
+  [[nodiscard]] BindExpected<BoundExpressionId> AppendExpressionSlow(
+      SourceSpan span, BoundExpressionPayload payload, ExpressionProperties properties,
+      ExpressionFlagSource flag_source);
+
   template <typename Payload>
   [[nodiscard]] BindExpected<BoundExpressionId> AppendExpression(SourceSpan span, Payload payload,
                                                                  ExpressionProperties properties,
                                                                  ExpressionFlagSource flag_source) {
-    if (impl_->expressions.size() >= std::numeric_limits<std::uint32_t>::max()) {
-      return std::unexpected(
-          BinderError(BindErrorCode::InternalInvariant, span, "bound expression ID overflow"));
-    }
-    const ConstructionProperties construction =
-        flag_source == ExpressionFlagSource::ExplicitProperties
-            ? ConstructionProperties{.has_subquery_flag = properties.has_subquery_flag,
-                                     .has_function_flag = properties.has_function_flag,
-                                     .on_origin = properties.on_origin}
-            : ActiveConstruction();
-    const BoundExpressionProperties published_properties{
-        .affinity = properties.affinity,
-        .has_subquery_flag = construction.has_subquery_flag,
-        .has_function_flag = construction.has_function_flag,
-        .contains_window = properties.contains_window,
-        .on_origin = construction.on_origin,
-        .collation = properties.collation,
-        .has_explicit_collation = properties.explicit_collation,
-        .truth_hint = properties.truth_hint,
-        .contains_aggregate = properties.contains_aggregate,
-        .references_aggregate = properties.references_aggregate,
-    };
+    static_assert(std::is_nothrow_move_constructible_v<Payload>);
     if constexpr (std::is_same_v<Payload, BoundScalarCallExpression> ||
                   std::is_same_v<Payload, BoundCoalesceExpression> ||
                   std::is_same_v<Payload, BoundConditionalExpression>) {
       impl_->max_scalar_arg_count = std::max(impl_->max_scalar_arg_count, payload.arguments.size());
+    } else if constexpr (std::is_same_v<Payload, BoundExpressionPayload>) {
+      if (const auto* call = std::get_if<BoundScalarCallExpression>(&payload); call != nullptr) {
+        impl_->max_scalar_arg_count = std::max(impl_->max_scalar_arg_count, call->arguments.size());
+      } else if (const auto* coal = std::get_if<BoundCoalesceExpression>(&payload);
+                 coal != nullptr) {
+        impl_->max_scalar_arg_count = std::max(impl_->max_scalar_arg_count, coal->arguments.size());
+      } else if (const auto* cond = std::get_if<BoundConditionalExpression>(&payload);
+                 cond != nullptr) {
+        impl_->max_scalar_arg_count = std::max(impl_->max_scalar_arg_count, cond->arguments.size());
+      }
     }
-    const BoundExpressionId id{static_cast<std::uint32_t>(impl_->expressions.size())};
-    impl_->expressions.push_back(BoundExpression{
-        .span = span,
-        .properties = published_properties,
-        .payload = std::move(payload),
-    });
-    impl_->expression_origins.emplace_back();
-    return id;
+    const std::size_t cur_size = impl_->expressions.size();
+    if (cur_size < impl_->expressions.capacity() &&
+        cur_size < std::numeric_limits<std::uint32_t>::max() &&
+        impl_->expression_origins.size() < impl_->expression_origins.capacity()) [[likely]] {
+      const ConstructionProperties construction =
+          flag_source == ExpressionFlagSource::ExplicitProperties
+              ? ConstructionProperties{.has_subquery_flag = properties.has_subquery_flag,
+                                       .has_function_flag = properties.has_function_flag,
+                                       .on_origin = properties.on_origin}
+              : ActiveConstruction();
+      const BoundExpressionProperties published_properties{
+          .affinity = properties.affinity,
+          .has_subquery_flag = construction.has_subquery_flag,
+          .has_function_flag = construction.has_function_flag,
+          .contains_window = properties.contains_window,
+          .on_origin = construction.on_origin,
+          .collation = properties.collation,
+          .has_explicit_collation = properties.explicit_collation,
+          .truth_hint = properties.truth_hint,
+          .contains_aggregate = properties.contains_aggregate,
+          .references_aggregate = properties.references_aggregate,
+      };
+      if constexpr (std::is_same_v<Payload, BoundExpressionPayload>) {
+        impl_->expressions.emplace_back_unchecked(BoundExpression{
+            .span = span,
+            .properties = published_properties,
+            .payload = std::move(payload),
+        });
+      } else {
+        impl_->expressions.emplace_back_unchecked(BoundExpression{
+            .span = span,
+            .properties = published_properties,
+            .payload = BoundExpressionPayload{std::in_place_type<Payload>, std::move(payload)},
+        });
+      }
+      impl_->expression_origins.emplace_back_unchecked();
+      return BoundExpressionId{static_cast<std::uint32_t>(cur_size)};
+    }
+    if constexpr (std::is_same_v<Payload, BoundExpressionPayload>) {
+      return AppendExpressionSlow(span, std::move(payload), properties, flag_source);
+    } else {
+      return AppendExpressionSlow(
+          span, BoundExpressionPayload{std::in_place_type<Payload>, std::move(payload)}, properties,
+          flag_source);
+    }
   }
 
   [[nodiscard]] ExpressionProperties Properties(BoundExpressionId id) const noexcept;
@@ -1719,14 +1748,7 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
   ComparisonNameState* comparison_names_ = nullptr;
   OrdinaryNameState* ordinary_names_ = nullptr;
   std::size_t query_binding_base_ = 0;
-  compiler_detail::SmallVector<std::optional<BoundQueryId>, 4U> query_bindings_;
-  struct CteBinderState {
-    compiler_detail::SmallVector<ActiveCteScope, 1U> scopes;
-    compiler_detail::SmallVector<SelectQueryId, 4U> expanding;
-    compiler_detail::SmallVector<PreparedQueryCteState, 2U> prep_stack;
-    std::vector<RecursiveWorkingTableState> recursive_tables;
-  };
-
+  compiler_detail::SmallVector<CompactOptionalBoundId<BoundQueryIdTag>, 4U> query_bindings_;
   struct ColdBinderState {
     std::vector<ResolvedNamedWindow> active_named_windows;
     std::vector<PendingWindowInvocation> active_windows;
@@ -1737,14 +1759,22 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
     std::vector<std::pair<TableId, ColumnId>> active_virtual_columns;
   };
 
-  [[nodiscard]] CteBinderState& EnsureCte() noexcept {
+  [[nodiscard]] CteBinderState& EnsureCte() {
     if (!cte_.has_value()) {
-      cte_.emplace();
+      if (impl_->recycled_cte_state.has_value()) {
+        cte_ = std::move(impl_->recycled_cte_state);
+        cte_->scopes.clear();
+        cte_->expanding.clear();
+        cte_->prep_stack.clear();
+        cte_->recursive_tables.clear();
+      } else {
+        cte_.emplace();
+      }
     }
     return *cte_;
   }
 
-  [[nodiscard]] ColdBinderState& EnsureCold() noexcept {
+  [[nodiscard]] ColdBinderState& EnsureCold() {
     if (!cold_.has_value()) {
       cold_.emplace();
     }
@@ -1773,7 +1803,7 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
 
   PreparedQuerySources root_source_preparation_;
   std::vector<PreparedQuerySources> query_source_preparations_;
-  std::optional<CteBinderState> cte_;
+  OptionalBox<CteBinderState> cte_;
   std::uint32_t next_cte_group_id_ = 1U;
   std::optional<std::size_t> active_cte_scope_;
   std::optional<std::size_t> active_recursive_table_;
@@ -1788,11 +1818,11 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
   std::optional<BoundExpressionId> active_having_;
   bool active_query_has_set_compound_ = false;
   bool discarded_order_saw_aggregate_ = false;
-  compiler_detail::SmallVector<PendingAggregateInvocation, 4U> pending_aggregates_;
+  std::vector<PendingAggregateInvocation> pending_aggregates_;
   bool replaying_discarded_aggregate_ = false;
   compiler_detail::SmallVector<CoreBindingMetadata, 2U> core_metadata_;
-  compiler_detail::SmallVector<std::optional<BoundParameterId>, 4U> parameter_bindings_;
-  compiler_detail::SmallVector<SyntaxNormalization, 16U> syntax_normalization_;
+  compiler_detail::SmallVector<CompactOptionalBoundId<BoundParameterIdTag>, 4U> parameter_bindings_;
+  std::vector<SyntaxNormalization> syntax_normalization_;
   std::uint32_t owned_next_values_producer_id_ = 0;
   std::uint32_t* next_values_producer_id_ = &owned_next_values_producer_id_;
   ValuesTypeInfoScope values_type_info_scope_;
@@ -1801,7 +1831,7 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
   bool has_parameters_ = true;
   bool has_subquery_expressions_ = true;
   std::optional<BoundCollationId> binary_collation_id_{};
-  std::optional<ColdBinderState> cold_;
+  OptionalBox<ColdBinderState> cold_;
   std::size_t virtual_expansion_steps_ = 0U;
 };
 

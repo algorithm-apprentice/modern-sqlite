@@ -640,6 +640,7 @@ class StatementBinder::WindowSelectCoreRewriter final {
       binder_.active_query_ = saved_query_;
       binder_.active_core_ = saved_core_;
       binder_.source_scope_.states.clear();
+      binder_.source_scope_.ResetFlags();
     }
 
    private:
@@ -658,7 +659,7 @@ class StatementBinder::WindowSelectCoreRewriter final {
           return r;
         }
       }
-      for (const BoundVirtualArgument& arg : src.virtual_arguments) {
+      for (const BoundVirtualArgument& arg : src.virtual_arguments()) {
         if (auto r = on_expr(arg.expression); !r.has_value()) {
           return r;
         }
@@ -945,8 +946,8 @@ class StatementBinder::WindowSelectCoreRewriter final {
     const auto col_index = static_cast<std::uint32_t>(input_columns_.size());
     input_columns_.push_back(BoundResultColumn{
         .expression = expr_id,
-        .declared_type = binder_.ExpressionDeclaredType(expr_id),
         .affinity = binder_.Properties(expr_id).affinity,
+        .declared_type = binder_.ExpressionDeclaredType(expr_id),
     });
     expr_to_input_col_.try_emplace(expr_id.value(), col_index);
     if (const auto leaf = BoundSourceLeafIdentityOf(binder_.impl_->expressions[expr_id.value()],
@@ -1152,43 +1153,64 @@ class StatementBinder::WindowSelectCoreRewriter final {
       const PassThroughSlot& slot = passthroughs_[p];
       const BoundExpression& sample = binder_.impl_->expressions[slot.expression.value()];
       std::string_view col_name{};
-      std::optional<std::string_view> declared_type{};
+      OptionalStringView declared_type{};
       TypeAffinity affinity = sample.properties.affinity;
       std::string_view collation_name = "BINARY";
-      std::optional<std::string_view> origin_db{};
-      std::optional<std::string_view> origin_tbl{};
-      std::optional<std::string_view> origin_col{};
+      bool is_bin = true;
+      OptionalStringView origin_db{};
+      OptionalStringView origin_tbl{};
+      OptionalStringView origin_col{};
       if (const std::optional<BoundSourceLeafIdentity> slot_leaf = slot.leaf;
           slot_leaf.has_value() && slot_leaf->column.has_value()) {
         const BoundSourceColumnId orig_col_id = *slot_leaf->column;
         const BoundSourceColumn& orig = binder_.impl_->source_columns[orig_col_id.value()];
+        const ResolvedSourceColumnMetadata orig_meta =
+            binder_.ResolveSourceColumnMetadata(orig_col_id);
         col_name = orig.name;
-        declared_type = orig.declared_type;
+        declared_type = orig_meta.declared_type;
         affinity = orig.affinity;
-        collation_name =
-            orig.collation_name.empty() ? std::string_view{"BINARY"} : orig.collation_name;
-        origin_db = orig.origin_database;
-        origin_tbl = orig.origin_table;
-        origin_col = orig.origin_column;
+        if (orig.collation_name.empty() || orig.is_binary_collation) {
+          collation_name = "BINARY";
+          is_bin = true;
+        } else {
+          collation_name = orig.collation_name;
+          is_bin = false;
+        }
+        origin_db = orig_meta.origin_database;
+        origin_tbl = orig_meta.origin_table;
+        origin_col = orig_meta.origin_column;
       } else if (const auto coll = sample.properties.collation; coll.has_value()) {
-        collation_name = binder_.InternSourceString(binder_.impl_->collations[coll->value()].name);
+        const std::string& coll_str = binder_.impl_->collations[coll->value()].name;
+        if (coll_str != "BINARY") {
+          collation_name = binder_.InternSourceString(coll_str);
+          is_bin = false;
+        }
       }
+      const BoundSourceColumnId new_col_id{
+          static_cast<std::uint32_t>(binder_.impl_->source_columns.size())};
       binder_.impl_->source_columns.push_back(BoundSourceColumn{
-          .source = window_source_id_,
-          .rowid_alias = false,
           .name = col_name,
-          .declared_type = declared_type,
-          .affinity = affinity,
           .collation_name = collation_name,
-          .origin_database = origin_db,
-          .origin_table = origin_tbl,
-          .origin_column = origin_col,
+          .source = window_source_id_,
+          .source_column_begin = static_cast<std::uint32_t>(win_col_begin_),
+          .affinity = affinity,
+          .is_binary_collation = is_bin,
       });
+      if (declared_type.has_value() || origin_db.has_value() || origin_tbl.has_value() ||
+          origin_col.has_value()) {
+        binder_.RecordNonCatalogColumnMeta(NonCatalogColumnMeta{
+            .column = new_col_id,
+            .declared_type = declared_type,
+            .origin_database = origin_db,
+            .origin_table = origin_tbl,
+            .origin_column = origin_col,
+        });
+      }
       window_output_columns.push_back(BoundResultColumn{
           .expression = slot.expression,
+          .affinity = affinity,
           .name = col_name,
           .declared_type = declared_type,
-          .affinity = affinity,
           .database_name = origin_db,
           .table_name = origin_tbl,
           .origin_name = origin_col,
@@ -1196,18 +1218,18 @@ class StatementBinder::WindowSelectCoreRewriter final {
     }
     for (std::size_t w = 0; w < window_count; ++w) {
       binder_.impl_->source_columns.push_back(BoundSourceColumn{
-          .source = window_source_id_,
-          .rowid_alias = false,
           .name = {},
-          .declared_type = std::nullopt,
-          .affinity = TypeAffinity::None,
           .collation_name = "BINARY",
+          .source = window_source_id_,
+          .source_column_begin = static_cast<std::uint32_t>(win_col_begin_),
+          .affinity = TypeAffinity::None,
+          .is_binary_collation = true,
       });
       window_output_columns.push_back(BoundResultColumn{
           .expression = input_columns_.front().expression,
+          .affinity = TypeAffinity::None,
           .name = {},
           .declared_type = std::nullopt,
-          .affinity = TypeAffinity::None,
       });
     }
 
@@ -1458,13 +1480,15 @@ class StatementBinder::WindowSelectCoreRewriter final {
           return r;
         }
       }
-      for (BoundVirtualArgument& arg : src.virtual_arguments) {
+      for (BoundVirtualArgument& arg : src.mutable_virtual_arguments()) {
         if (auto r = RewriteExprInPlace(arg.expression); !r.has_value()) {
           return r;
         }
       }
-      if (auto r = RewriteOptionalExpr(src.on); !r.has_value()) {
-        return r;
+      if (src.on.has_value()) {
+        if (auto r = RewriteExprInPlace(*src.on); !r.has_value()) {
+          return r;
+        }
       }
     }
     if (auto r = RewriteOptionalExpr(sel.where); !r.has_value()) {
@@ -1662,15 +1686,15 @@ class StatementBinder::WindowSelectCoreRewriter final {
     });
     std::vector<BoundTableSource> outer_table_sources;
     outer_table_sources.push_back(BoundTableSource{
+        .span = {},
         .id = window_source_id_,
-        .kind = BoundSourceKind::Subquery,
         .table = std::nullopt,
         .subquery = window_query_id_,
-        .span = {},
-        .join = SourceJoinKind::First,
-        .source_column_begin = win_col_begin_,
-        .source_column_count = output_width_,
         .on = std::nullopt,
+        .source_column_begin = static_cast<std::uint32_t>(win_col_begin_),
+        .source_column_count = static_cast<std::uint32_t>(output_width_),
+        .kind = BoundSourceKind::Subquery,
+        .join = SourceJoinKind::First,
     });
 
     binder_.core_metadata_[outer_core_index_] = CoreBindingMetadata{

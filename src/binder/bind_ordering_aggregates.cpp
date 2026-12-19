@@ -444,6 +444,8 @@ BindExpected<void> StatementBinder::FinalizeAggregatePhase(BoundAggregateProgram
       }
       selected = BoundAggregateInvocationId{
           static_cast<std::uint32_t>(impl_->aggregate_invocations.size())};
+      impl_->max_aggregate_arg_count =
+          std::max(impl_->max_aggregate_arg_count, pending.invocation.arguments.size());
       impl_->aggregate_invocations.push_back(std::move(pending.invocation));
       if (phase == AggregateOccurrencePhase::OrderBy) {
         program.invocations.insert(program.invocations.begin() +
@@ -550,6 +552,10 @@ void StatementBinder::ActivateQueryCore(std::size_t core_index) {
   source_scope_.states = metadata.source_states;
   source_scope_.column_begin = metadata.source_column_begin;
   source_scope_.column_count = metadata.source_column_count;
+  source_scope_.ResetFlags();
+  if (!metadata.simple_unique_qualifiers) {
+    source_scope_.has_special_sources = true;
+  }
   source_scope_.table_sources.clear();
   if (const auto* select = std::get_if<BoundSelectCore>(&impl_->query_cores[global_index]);
       select != nullptr) {
@@ -940,22 +946,28 @@ BindExpected<void> StatementBinder::MatchCompoundOrderByCore(const SelectStateme
                                                    "eager comparison column ID overflow"));
               }
               source_scope_.states.clear();
+              source_scope_.ResetFlags();
+              const std::string_view values_name =
+                  InternSourceString(std::to_string(candidates.size()) + "-ROW VALUES CLAUSE");
               source_scope_.states.push_back(SourceState{
                   .id = *source,
-                  .name =
-                      InternSourceString(std::to_string(candidates.size()) + "-ROW VALUES CLAUSE"),
+                  .name = values_name,
                   .alias = std::nullopt,
+                  .effective_qualifier = values_name,
                   .table = std::nullopt,
                   .schema_table = false,
                   .source_column_begin = column_begin,
                   .source_column_count = results.size(),
               });
+              NoteSourceStateAdded(source_scope_.states.back());
               source_scope_.column_begin = column_begin;
               source_scope_.column_count = results.size();
               impl_->source_columns.reserve(column_begin + results.size());
               for (const BoundResultColumn& result : results) {
-                impl_->source_columns.push_back(
-                    BoundSourceColumn{.source = *source, .name = result.name});
+                impl_->source_columns.push_back(BoundSourceColumn{
+                    .name = result.name,
+                    .source = *source,
+                });
               }
               expression_begin = impl_->expressions.size();
               for (std::size_t column = 0; column < results.size(); ++column) {
@@ -1926,7 +1938,12 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
     return std::unexpected(expression.error());
   }
   if (pending_aggregates_.capacity() == 0U) {
-    pending_aggregates_.reserve(4U);
+    if (impl_->recycled_pending_aggregates.capacity() != 0U) {
+      pending_aggregates_ = std::move(impl_->recycled_pending_aggregates);
+      pending_aggregates_.clear();
+    } else {
+      pending_aggregates_.reserve(4U);
+    }
   }
   pending_aggregates_.push_back(PendingAggregateInvocation{
       .syntax = syntax,

@@ -184,8 +184,8 @@ struct AliasAggregatePermissions {
 };
 
 struct CteRef {
-  std::size_t scope_id = 0;
-  std::size_t entry_index = 0;
+  std::uint32_t scope_id = 0;
+  std::uint32_t entry_index = 0;
 
   constexpr bool operator==(const CteRef&) const noexcept = default;
 };
@@ -217,6 +217,22 @@ struct RecursiveWorkingTableState {
   std::size_t bound_reference_count = 0;
 };
 
+struct PreparedQueryCteState {
+  std::optional<std::size_t> previous_cte_scope{};
+  std::optional<std::size_t> previous_recursive_table{};
+  std::optional<CteRef> cte{};
+  bool pushed_expanding = false;
+  std::size_t recursive_arms_remaining = 0;
+  bool recursive_table_pushed = false;
+};
+
+struct CteBinderState {
+  compiler_detail::SmallVector<ActiveCteScope, 1U> scopes;
+  compiler_detail::SmallVector<SelectQueryId, 4U> expanding;
+  compiler_detail::SmallVector<PreparedQueryCteState, 2U> prep_stack;
+  std::vector<RecursiveWorkingTableState> recursive_tables;
+};
+
 enum class ParenthesizedColumnVisibility : std::uint8_t {
   Both = 0,
   UnqualifiedOnly = 1,
@@ -230,6 +246,9 @@ struct SourceStateParenthesizedColumns {
 };
 
 struct TableSourceColdMetadata {
+  std::optional<VirtualTableId> virtual_table{};
+  bool virtual_eponymous = false;
+  bool virtual_without_rowid = false;
   std::string virtual_module_name{};
   std::vector<VirtualTableColumnSpec> virtual_columns{};
   OptionalBox<SourceStateParenthesizedColumns> paren_columns{};
@@ -237,21 +256,27 @@ struct TableSourceColdMetadata {
 
 struct TableSourceDefinition {
   BoundSourceKind kind;
-  std::optional<TableId> table;
-  std::optional<SelectQueryId> subquery{};
+  CompactOptionalCatalogId<TableId> table{};
+  CompactOptionalCatalogId<SelectQueryId> subquery{};
   std::optional<CteRef> cte{};
-  std::optional<ViewId> view{};
+  CompactOptionalCatalogId<ViewId> view{};
   BoundSubqueryRewritePolicy subquery_rewrite_policy = BoundSubqueryRewritePolicy::Default;
   std::uint32_t cte_group_id = 0U;
   std::optional<std::uint16_t> schema_table_db_index{};
-  std::optional<VirtualTableId> virtual_table{};
-  bool virtual_eponymous = false;
-  bool virtual_without_rowid = false;
   std::string_view name;
-  std::optional<std::string_view> alias;
+  OptionalStringView alias{};
   std::vector<std::string> subquery_columns{};
   OptionalBox<TableSourceColdMetadata> cold{};
 
+  [[nodiscard]] std::optional<VirtualTableId> virtual_table() const noexcept {
+    return cold.has_value() ? cold->virtual_table : std::nullopt;
+  }
+  [[nodiscard]] bool virtual_eponymous() const noexcept {
+    return cold.has_value() && cold->virtual_eponymous;
+  }
+  [[nodiscard]] bool virtual_without_rowid() const noexcept {
+    return cold.has_value() && cold->virtual_without_rowid;
+  }
   [[nodiscard]] std::string_view virtual_module_name() const noexcept {
     return cold.has_value() ? std::string_view{cold->virtual_module_name} : std::string_view{};
   }
@@ -281,6 +306,7 @@ struct SourceState {
   BoundSourceId id{0};
   std::string_view name;
   std::optional<std::string_view> alias;
+  std::string_view effective_qualifier{};
   std::optional<TableId> table;
   std::optional<ViewId> view{};
   bool schema_table = false;
@@ -316,6 +342,37 @@ struct SourceBindingScope {
   std::size_t column_begin = 0;
   std::size_t column_count = 0;
   std::size_t condition_height = 0;
+  bool has_paren_columns = false;
+  bool has_merged_columns = false;
+  bool has_duplicate_qualifiers = false;
+  bool has_special_sources = false;
+
+  [[nodiscard]] bool IsSimpleUniqueQualifiers() const noexcept {
+    return !has_paren_columns && !has_merged_columns && !has_duplicate_qualifiers &&
+           !has_special_sources;
+  }
+
+  void ResetFlags() noexcept {
+    has_paren_columns = false;
+    has_merged_columns = false;
+    has_duplicate_qualifiers = false;
+    has_special_sources = false;
+  }
+};
+
+struct NonCatalogColumnMeta {
+  BoundSourceColumnId column{0};
+  OptionalStringView declared_type{};
+  OptionalStringView origin_database{};
+  OptionalStringView origin_table{};
+  OptionalStringView origin_column{};
+};
+
+struct ResolvedSourceColumnMetadata {
+  OptionalStringView declared_type{};
+  OptionalStringView origin_database{};
+  OptionalStringView origin_table{};
+  OptionalStringView origin_column{};
 };
 
 struct SourceQualification {
@@ -342,6 +399,7 @@ struct NameScopeView {
   AggregateOccurrencePhase aggregate_phase = AggregateOccurrencePhase::Result;
   AggregatePermission aggregate_permission = AggregatePermission::Prohibited;
   bool aggregate_was_established = false;
+  bool simple_unique_qualifiers = false;
 };
 
 struct CoreBindingMetadata {
@@ -349,6 +407,7 @@ struct CoreBindingMetadata {
   std::size_t source_column_begin = 0;
   std::size_t source_column_count = 0;
   ResultDefinitionList result_definitions{};
+  bool simple_unique_qualifiers = false;
 };
 
 struct CompoundOrderMatch {
@@ -875,7 +934,7 @@ class BindErrorContext {
 struct NativeExpressionComparisonView {
   const SyntaxTree& syntax;
   std::span<const BoundExpression> expressions;
-  std::span<const std::optional<ExpressionId>> origins;
+  std::span<const CompactOptionalCatalogId<ExpressionId>> origins;
   std::span<const BoundSourceColumn> source_columns;
   std::span<const BoundAggregateInvocation> aggregate_invocations;
   std::span<const PendingAggregateInvocation> pending_aggregates;
@@ -1085,8 +1144,17 @@ struct BoundSelect::Impl final {
       trim_vec(result_definitions, 32U);
     }
     trim_vec(recycled_query_source_preparations, 4U);
+    trim_vec(non_catalog_column_meta, 32U);
+    trim_vec(recycled_pending_aggregates, 16U);
+    if (recycled_cte_state.has_value()) {
+      recycled_cte_state->scopes.clear_and_trim(4U);
+      recycled_cte_state->expanding.clear_and_trim(8U);
+      recycled_cte_state->prep_stack.clear_and_trim(8U);
+      trim_vec(recycled_cte_state->recursive_tables, 4U);
+    }
     where.reset();
     max_scalar_arg_count = 0U;
+    max_aggregate_arg_count = 0U;
     hot_spans = {};
     pooled_reset_ = true;
   }
@@ -1178,12 +1246,12 @@ struct BoundSelect::Impl final {
   std::array<char, 512> inline_source_strings_;
   std::size_t inline_source_strings_used_ = 0U;
   std::forward_list<std::string> owned_source_strings;
-  compiler_detail::SmallVector<BoundSourceColumn, 8U> source_columns;
+  compiler_detail::SmallVector<BoundSourceColumn, 24U> source_columns;
   compiler_detail::SmallVector<BoundCollation, 2U> collations;
   std::vector<BoundScalarFunction> functions;
   std::vector<BoundParameter> parameters;
   compiler_detail::SmallVector<BoundExpression, 20U> expressions;
-  compiler_detail::SmallVector<std::optional<ExpressionId>, 24U> expression_origins;
+  compiler_detail::SmallVector<CompactOptionalCatalogId<ExpressionId>, 32U> expression_origins;
   std::vector<BoundValuesGenerationRoot> native_values_generation_roots;
   std::vector<std::string> registered_collations;
   std::span<const std::string> core_registered_collations{};
@@ -1208,9 +1276,13 @@ struct BoundSelect::Impl final {
   std::array<std::vector<std::string>, 2U> recycled_subquery_columns{};
   std::size_t recycled_subquery_columns_count = 0U;
   std::vector<binder_detail::PreparedQuerySources> recycled_query_source_preparations;
+  std::vector<binder_detail::NonCatalogColumnMeta> non_catalog_column_meta;
+  std::vector<binder_detail::PendingAggregateInvocation> recycled_pending_aggregates;
+  OptionalBox<binder_detail::CteBinderState> recycled_cte_state{};
   binder_detail::ResultDefinitionList result_definitions;
   std::optional<BoundExpressionId> where;
   std::size_t max_scalar_arg_count = 0U;
+  std::size_t max_aggregate_arg_count = 0U;
   bool pooled_reset_ = false;
   BoundSelect::HotSpans hot_spans{};
 

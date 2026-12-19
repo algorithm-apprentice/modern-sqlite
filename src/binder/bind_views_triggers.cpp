@@ -96,7 +96,7 @@ BindExpected<BoundQueryId> StatementBinder::BindViewSubquery(ViewId view_id, Sou
 
 BindExpected<BoundQueryId> StatementBinder::BindTempSchemaSubquery(SourceSpan span,
                                                                    std::uint16_t database_index) {
-  if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max() - 1U) {
     return std::unexpected(
         BinderError(BindErrorCode::InternalInvariant, span, "bound query identity overflow"));
   }
@@ -233,8 +233,8 @@ BindExpected<BoundQueryId> StatementBinder::BindTempSchemaSubquery(SourceSpan sp
       }
       results.push_back(BoundResultColumn{
           .expression = *null_expr,
-          .name = kColNames[i],
           .affinity = kColAffinities[i],
+          .name = kColNames[i],
       });
     }
     auto where_false = append_lit(SqlValue::Integer(0), TypeAffinity::Integer);
@@ -249,8 +249,8 @@ BindExpected<BoundQueryId> StatementBinder::BindTempSchemaSubquery(SourceSpan sp
     for (std::size_t i = 0; i < 5U; ++i) {
       results.push_back(BoundResultColumn{
           .expression = rows.front()[i],
-          .name = kColNames[i],
           .affinity = kColAffinities[i],
+          .name = kColNames[i],
       });
     }
     impl_->query_cores.emplace_back(BoundValuesCore{
@@ -274,7 +274,7 @@ BindExpected<BoundQueryId> StatementBinder::BindTempSchemaSubquery(SourceSpan sp
 BindExpected<BoundQueryId> StatementBinder::BindViewRootAsNestedQuery(SelectQueryId view_query,
                                                                       BoundQueryId parent_query,
                                                                       SourceSpan span) {
-  if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max() - 1U) {
     return std::unexpected(
         BinderError(BindErrorCode::InternalInvariant, span, "bound query identity overflow"));
   }

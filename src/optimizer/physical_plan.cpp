@@ -341,7 +341,7 @@ class PhysicalPlanBuilder final {
             !invocations[source.subquery->value()].has_value()) {
           invocations[source.subquery->value()] = outer_loops;
         }
-        for (const BoundVirtualArgument& arg : source.virtual_arguments) {
+        for (const BoundVirtualArgument& arg : source.virtual_arguments()) {
           valid &= record(arg.expression, active);
         }
         if (const std::optional<BoundExpressionId> on_expr = source.on; on_expr.has_value()) {

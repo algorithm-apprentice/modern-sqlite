@@ -1038,10 +1038,10 @@ LoweringResult<void> PlanLowerer::MapCoveringSourceFields(
     const std::size_t source_index = active_source_column_begin_ + local_index;
     const BoundSourceColumn& column = columns[local_index];
     if (column.source != owner || !column.catalog_column.has_value() ||
-        column.catalog_column->value >= field_by_column.size()) {
+        (*column.catalog_column).value >= field_by_column.size()) {
       return std::unexpected(InternalFailure("covering source column is invalid"));
     }
-    const auto field = field_by_column[column.catalog_column->value];
+    const auto field = field_by_column[(*column.catalog_column).value];
     source_cursor_fields_[source_index] =
         field.has_value() ? std::optional{CursorFieldId{*field}} : std::nullopt;
     source_field_real_affinity_[source_index] =
@@ -1227,7 +1227,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
           InternalFailure("cursor source ownership does not match bound columns"));
     }
     if (!source_column.catalog_column.has_value() ||
-        source_column.catalog_column->value >= table_col_count) [[unlikely]] {
+        (*source_column.catalog_column).value >= table_col_count) [[unlikely]] {
       return std::unexpected(InternalFailure("bound source column is not a table column"));
     }
     const ColumnId column_id = *source_column.catalog_column;
@@ -1548,7 +1548,7 @@ LoweringResult<void> PlanLowerer::PopulateCatalogTableCursor(
             InternalFailure("cursor source ownership does not match bound columns"));
       }
       if (!source_column.catalog_column.has_value() ||
-          source_column.catalog_column->value >= table_col_count) [[unlikely]] {
+          (*source_column.catalog_column).value >= table_col_count) [[unlikely]] {
         return std::unexpected(InternalFailure("bound source column is not a table column"));
       }
       const ColumnId column_id = *source_column.catalog_column;
@@ -1617,7 +1617,7 @@ LoweringResult<void> PlanLowerer::PopulateCatalogTableCursor(
             InternalFailure("cursor source ownership does not match bound columns"));
       }
       if (!source_column.catalog_column.has_value() ||
-          source_column.catalog_column->value >= table.columns.size()) {
+          (*source_column.catalog_column).value >= table.columns.size()) {
         return std::unexpected(
             InternalFailure("bound source column is not a WITHOUT ROWID column"));
       }

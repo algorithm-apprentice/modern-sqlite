@@ -1495,7 +1495,7 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
   SourceMask scan_prereqs = prerequisites;
   if (declaration.kind == BoundSourceKind::VirtualTable) {
     const auto joins = plan_.JoinKinds(core_.table_sources.size());
-    if (SourceJoinPreservesRight(joins[position]) && declaration.virtual_without_rowid) {
+    if (SourceJoinPreservesRight(joins[position]) && declaration.virtual_without_rowid()) {
       static_cast<void>(
           RecordOptimizerFailure(error_slot_, OptimizerErrorCode::InvalidInput,
                                  "RIGHT JOIN is not supported on WITHOUT ROWID virtual tables"));
@@ -1507,7 +1507,7 @@ bool WhereLoopBuilder::AddSource(std::size_t position, SourceMask prerequisites)
         scan_prereqs |= SourceBit(*dep_pos);
       }
     };
-    for (const BoundVirtualArgument& arg : declaration.virtual_arguments) {
+    for (const BoundVirtualArgument& arg : declaration.virtual_arguments()) {
       static_cast<void>(VisitExpressionSources(bound_, arg.expression, visitor));
     }
 
@@ -1741,9 +1741,9 @@ OptimizerExpected<VirtualTableCandidatePlan> WhereLoopBuilder::ProbeVirtualTable
   const auto joins = plan_.JoinKinds(core_.table_sources.size());
   const VirtualTableRegistry* reg =
       options_.virtual_tables != nullptr ? options_.virtual_tables : &CoreVirtualTableRegistry();
-  const std::shared_ptr<VirtualTable> vtab = decl.virtual_eponymous
-                                                 ? reg->FindEponymousTable(decl.virtual_module_name)
-                                                 : reg->FindConnectedTable(decl.virtual_table_name);
+  const std::shared_ptr<VirtualTable> vtab =
+      decl.virtual_eponymous() ? reg->FindEponymousTable(decl.virtual_module_name())
+                               : reg->FindConnectedTable(decl.virtual_table_name());
   if (vtab == nullptr) {
     return std::unexpected(
         RecordOptimizerFailure(error_slot_, OptimizerErrorCode::InvalidInput,
@@ -1790,7 +1790,7 @@ OptimizerExpected<VirtualTableCandidatePlan> WhereLoopBuilder::ProbeVirtualTable
     return std::nullopt;
   };
 
-  for (const BoundVirtualArgument& arg : decl.virtual_arguments) {
+  for (const BoundVirtualArgument& arg : decl.virtual_arguments()) {
     info.constraints.push_back(VirtualTableConstraint{
         .column = static_cast<int>(arg.column_index),
         .op = VirtualTableConstraintOp::Eq,
@@ -2044,9 +2044,9 @@ OptimizerExpected<VirtualTableCandidatePlan> WhereLoopBuilder::ProbeVirtualTable
   return VirtualTableCandidatePlan{
       .plan =
           PhysicalVirtualTablePlan{
-              .table_name = std::string{decl.virtual_table_name},
-              .module_name = std::string{decl.virtual_module_name},
-              .eponymous = decl.virtual_eponymous,
+              .table_name = std::string{decl.virtual_table_name()},
+              .module_name = std::string{decl.virtual_module_name()},
+              .eponymous = decl.virtual_eponymous(),
               .idx_num = info.idx_num,
               .idx_str = std::move(info.idx_str),
               .filter_arguments = std::move(filter_args),

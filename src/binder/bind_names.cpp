@@ -8,6 +8,15 @@ BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
   if (part_count == 1U) {
     const std::string_view raw_token = SpanText(identifier.name.parts.front());
     if (!IsQuotedToken(raw_token)) [[likely]] {
+      if (definition_name_scope_ == nullptr && scope.source_columns &&
+          source_scope_.states.size() == 1U && source_scope_.IsSimpleUniqueQualifiers())
+          [[likely]] {
+        const SourceState& src = source_scope_.states[0];
+        if (const auto col = FindSourceColumn(src, raw_token, impl_->source_columns);
+            col.has_value()) [[likely]] {
+          return BindColumn(*col, identifier.name.span, ExpressionFlagSource::Syntax);
+        }
+      }
       BindExpected<std::optional<BoundExpressionId>> resolved =
           ResolveSingleName(raw_token, identifier.name.span, scope);
       if (!resolved.has_value()) {
@@ -39,6 +48,19 @@ BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
     const std::string_view p1 = SpanText(identifier.name.parts[1]);
     if (!IsQuotedToken(p0) && !IsQuotedToken(p1)) [[likely]] {
       if (scope.source_columns) {
+        if (definition_name_scope_ == nullptr && source_scope_.IsSimpleUniqueQualifiers())
+            [[likely]] {
+          const std::size_t qlen = p0.size();
+          for (const SourceState& src : source_scope_.states) {
+            if (src.effective_qualifier.size() == qlen && NamesEqual(src.effective_qualifier, p0)) {
+              if (const auto col = FindSourceColumn(src, p1, impl_->source_columns);
+                  col.has_value()) [[likely]] {
+                return BindColumn(*col, identifier.name.span, ExpressionFlagSource::Syntax);
+              }
+              break;
+            }
+          }
+        }
         const SourceQualification qualification{.schema = std::nullopt, .name = p0};
         const NameScopeView current = CurrentNameScope(scope);
         auto resolved =
@@ -676,8 +698,8 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveNameInSco
   const std::optional<BoundQueryId> context =
       scope.query == active_query_ ? std::nullopt : std::optional{scope.query};
   if (scope.scope.source_columns) {
-    auto resolved =
-        ResolveSourceName(name, span, qualification, scope.sources, scope.table_sources);
+    auto resolved = ResolveSourceName(name, span, qualification, scope.sources, scope.table_sources,
+                                      scope.simple_unique_qualifiers);
     if (!resolved.has_value()) {
       return std::unexpected(resolved.error());
     }
@@ -1001,7 +1023,55 @@ BindExpected<void> StatementBinder::ResolveParenthesizedSourceName(
 
 BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceName(
     std::string_view name, SourceSpan span, std::optional<SourceQualification> qualification,
-    std::span<const SourceState> sources, std::span<const BoundTableSource> table_sources) {
+    std::span<const SourceState> sources, std::span<const BoundTableSource> table_sources,
+    bool simple_unique_qualifiers) {
+  if (simple_unique_qualifiers) [[likely]] {
+    if (!qualification.has_value()) {
+      if (sources.size() == 1U) {
+        const SourceState& src = sources[0];
+        if (const auto column = FindSourceColumn(src, name, impl_->source_columns);
+            column.has_value()) {
+          auto bound = BindColumn(*column, span, ExpressionFlagSource::Syntax);
+          if (!bound.has_value()) {
+            return std::unexpected(bound.error());
+          }
+          return std::optional{*bound};
+        }
+        if (IsRowIdName(name) && RowIdAvailable(src)) {
+          auto bound = BindRowId(src.id, span, ExpressionFlagSource::Syntax);
+          if (!bound.has_value()) {
+            return std::unexpected(bound.error());
+          }
+          return std::optional{*bound};
+        }
+        return std::optional<BoundExpressionId>{};
+      }
+    } else if (!qualification->schema.has_value() && !qualification->subquery_only) {
+      const std::string_view qname = qualification->name;
+      const std::size_t qlen = qname.size();
+      for (const SourceState& src : sources) {
+        if (src.effective_qualifier.size() == qlen && NamesEqual(src.effective_qualifier, qname)) {
+          if (const auto column = FindSourceColumn(src, name, impl_->source_columns);
+              column.has_value()) {
+            auto bound = BindColumn(*column, span, ExpressionFlagSource::Syntax);
+            if (!bound.has_value()) {
+              return std::unexpected(bound.error());
+            }
+            return std::optional{*bound};
+          }
+          if (IsRowIdName(name) && RowIdAvailable(src)) {
+            auto bound = BindRowId(src.id, span, ExpressionFlagSource::Syntax);
+            if (!bound.has_value()) {
+              return std::unexpected(bound.error());
+            }
+            return std::optional{*bound};
+          }
+          return std::optional<BoundExpressionId>{};
+        }
+      }
+      return std::optional<BoundExpressionId>{};
+    }
+  }
   std::optional<BoundSourceColumnId> matched_column;
   std::optional<BoundExpressionId> matched_value;
   const auto matches = [&](const SourceState& source) {
@@ -1082,8 +1152,8 @@ BindExpected<BoundExpressionId> StatementBinder::BindColumn(BoundSourceColumnId 
   if (column.is_virtual_column && column.catalog_table.has_value() &&
       column.catalog_column.has_value() && catalog_ != nullptr) [[unlikely]] {
     const CatalogTable& cat_table = catalog_->table(*column.catalog_table);
-    if (column.catalog_column->value < cat_table.columns.size() &&
-        cat_table.columns[column.catalog_column->value].is_virtual()) {
+    if ((*column.catalog_column).value < cat_table.columns.size() &&
+        cat_table.columns[(*column.catalog_column).value].is_virtual()) {
       const TableId tid = *column.catalog_table;
       const ColumnId cid = *column.catalog_column;
       const BoundSourceId sid = column.source;
@@ -1095,18 +1165,38 @@ BindExpected<BoundExpressionId> StatementBinder::BindColumn(BoundSourceColumnId 
       return BindVirtualColumn(id, tid, cid, sid, col_begin, !is_top_level_dml, span, flag_source);
     }
   }
-  const std::string_view collation_name =
-      column.rowid_alias ? std::string_view{"BINARY"} : column.collation_name;
   std::optional<BoundCollationId> collation;
-  if (collation_name == "BINARY" && binary_collation_id_.has_value()) [[likely]] {
+  if ((column.rowid_alias || column.is_binary_collation) && binary_collation_id_.has_value())
+      [[likely]] {
     collation = *binary_collation_id_;
   } else {
+    const std::string_view collation_name =
+        column.rowid_alias ? std::string_view{"BINARY"} : column.collation_name;
     BindExpected<std::optional<BoundCollationId>> interned =
         InternOptionalCollation(collation_name, span);
     if (!interned.has_value()) {
       return std::unexpected(interned.error());
     }
     collation = *interned;
+  }
+  const std::size_t cur_size = impl_->expressions.size();
+  if (flag_source == ExpressionFlagSource::Syntax && cur_size < impl_->expressions.capacity() &&
+      cur_size < std::numeric_limits<std::uint32_t>::max() &&
+      impl_->expression_origins.size() < impl_->expression_origins.capacity()) [[likely]] {
+    const BoundExpressionProperties props{
+        .affinity = column.affinity,
+        .has_subquery_flag = active_syntax_query_flag_,
+        .has_function_flag = active_syntax_function_flag_,
+        .on_origin = active_on_origin_,
+        .collation = collation,
+    };
+    impl_->expressions.emplace_back_unchecked(BoundExpression{
+        .span = span,
+        .properties = props,
+        .payload = BoundColumnExpression{.column = id},
+    });
+    impl_->expression_origins.emplace_back_unchecked();
+    return BoundExpressionId{static_cast<std::uint32_t>(cur_size)};
   }
   return AppendExpression(span, BoundColumnExpression{.column = id},
                           ExpressionProperties{

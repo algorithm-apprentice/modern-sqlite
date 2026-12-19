@@ -757,6 +757,22 @@ template <typename T>
   return *value;
 }
 
+template <typename Id>
+[[nodiscard]] Id AssumePresent(CompactOptionalCatalogId<Id> value) noexcept {
+  if (!value.has_value()) {
+    std::terminate();
+  }
+  return *value;
+}
+
+template <typename Tag>
+[[nodiscard]] BoundId<Tag> AssumePresent(CompactOptionalBoundId<Tag> value) noexcept {
+  if (!value.has_value()) {
+    std::terminate();
+  }
+  return *value;
+}
+
 [[nodiscard]] bool OrderingTermsEqual(const BoundOrderingTerm& left,
                                       const BoundOrderingTerm& right) noexcept;
 
