@@ -1088,7 +1088,11 @@ class PhysicalPlanBuilder final {
           }
           if (core_index.has_value() && has_agg(*core_index) &&
               !AssumePresent(aggregate_plans[*core_index]).joined) {
+#ifdef NDEBUG
             AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[*core_index]);
+#else
+            const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[*core_index]);
+#endif
             static_cast<void>(
                 EmplaceNode(impl->nodes, PhysicalFilterNode{
                                              .input = mapped[node.input.value()],
@@ -1103,7 +1107,11 @@ class PhysicalPlanBuilder final {
             break;
           }
           if (core_index.has_value() && has_nonjoined(*core_index)) {
+#ifdef NDEBUG
             NonjoinedCoreAccessAnalysis& access = AssumePresent(nonjoined_plans[*core_index]);
+#else
+            const NonjoinedCoreAccessAnalysis& access = AssumePresent(nonjoined_plans[*core_index]);
+#endif
             static_cast<void>(
                 EmplaceNode(impl->nodes, PhysicalFilterNode{
                                              .input = mapped[node.input.value()],
