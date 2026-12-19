@@ -1256,6 +1256,7 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
                                                                        ExpressionId syntax);
 
   class CreateTableBuilder;
+  class WindowSelectCoreRewriter;
   struct ScopedLeafBindingState;
 
   [[nodiscard]] BindExpected<BoundExpressionId> BindExecutableLeaf(ExpressionId id, BindScope scope,

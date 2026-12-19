@@ -566,101 +566,196 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
                           properties, ExpressionFlagSource::Syntax);
 }
 
-BindExpected<void> StatementBinder::RewriteWindowSelectCore(
-    SelectQuantifier quantifier, std::optional<BoundExpressionId> pre_having_where,
-    std::optional<BoundAggregateProgram> aggregate) {
-  if (ActiveQuery().destination == BoundQueryDestination::Exists && !binding_only_ &&
-      active_query_has_set_compound_) {
-    const NameScopeView names = CurrentNameScope(BindScope{
-        .source_columns = true,
-        .result_aliases = false,
-        .aggregates = AggregatePermission::Allowed,
-        .windows = WindowPermission::Allowed,
-        .requires_value = true,
-    });
-    if (auto validated = ValidateResultDefinitionsInSyntaxOrder(names); !validated.has_value()) {
-      return validated;
+class StatementBinder::WindowSelectCoreRewriter final {
+ public:
+  struct Ids {
+    BoundQueryId window_query;
+    BoundQueryId input_query;
+    std::size_t input_core_index = 0U;
+  };
+
+  WindowSelectCoreRewriter(StatementBinder& binder, SelectQuantifier quantifier,
+                           std::optional<BoundExpressionId> pre_having_where,
+                           std::optional<BoundAggregateProgram> aggregate,
+                           std::vector<PendingWindowInvocation> pending_windows, Ids ids)
+      : binder_(binder),
+        quantifier_(quantifier),
+        pre_having_where_(pre_having_where),
+        aggregate_(std::move(aggregate)),
+        pending_windows_(std::move(pending_windows)),
+        outer_query_id_(binder.active_query_),
+        outer_core_index_(binder.active_core_),
+        has_single_core_order_(binder.ActiveQuery().core_count == 1U &&
+                               !binder.ActiveQuery().order_by.empty()),
+        window_query_id_(ids.window_query),
+        input_query_id_(ids.input_query),
+        input_core_index_(ids.input_core_index) {}
+
+  WindowSelectCoreRewriter(const WindowSelectCoreRewriter&) = delete;
+  WindowSelectCoreRewriter& operator=(const WindowSelectCoreRewriter&) = delete;
+  WindowSelectCoreRewriter(WindowSelectCoreRewriter&&) = delete;
+  WindowSelectCoreRewriter& operator=(WindowSelectCoreRewriter&&) = delete;
+
+  [[nodiscard]] BindExpected<void> Run() {
+    RehomeLocalAggregates();
+    if (auto ok = CollectOuterPassthroughs(); !ok.has_value()) {
+      return ok;
     }
-  }
-  const BoundQueryId outer_query_id = active_query_;
-  const std::size_t outer_core_index = active_core_;
-  const bool has_single_core_order =
-      ActiveQuery().core_count == 1U && !ActiveQuery().order_by.empty();
-
-  auto& cold = EnsureCold();
-  const std::vector<PendingWindowInvocation> pending_windows = std::move(cold.active_windows);
-  cold.active_windows.clear();
-  cold.active_named_windows.clear();
-
-  if (impl_->nested_queries.size() + 2U >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(
-        BinderError(BindErrorCode::InternalInvariant, {}, "bound query identity overflow"));
-  }
-  const BoundQueryId window_query_id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
-  impl_->nested_queries.push_back(BoundQuery{
-      .id = window_query_id,
-      .parent = outer_query_id,
-      .destination = BoundQueryDestination::Materialized,
-  });
-  const BoundQueryId input_query_id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
-  impl_->nested_queries.push_back(BoundQuery{
-      .id = input_query_id,
-      .parent = window_query_id,
-      .destination = BoundQueryDestination::Materialized,
-  });
-
-  const std::size_t input_core_index = impl_->query_cores.size();
-  impl_->query_cores.emplace_back();
-  core_metadata_.emplace_back();
-  Query(input_query_id).core_begin = input_core_index;
-  Query(input_query_id).core_count = 1U;
-
-  // Identify local aggregate invocations and re-home them to input_query_id.
-  std::unordered_set<std::uint32_t> local_aggregates;
-  if (aggregate.has_value()) {
-    local_aggregates.reserve(aggregate->invocations.size());
-    for (const BoundAggregateInvocationId inv_id : aggregate->invocations) {
-      local_aggregates.insert(inv_id.value());
-      impl_->aggregate_invocations[inv_id.value()].owner = input_query_id;
+    if (auto ok = BuildInputQueryColumns(); !ok.has_value()) {
+      return ok;
     }
-    for (BoundExpression& expr : impl_->expressions) {
+    if (auto ok = FinalizeInputQueryAndReparent(); !ok.has_value()) {
+      return ok;
+    }
+    if (auto ok = RecordAndFinalizeInputCaptures(); !ok.has_value()) {
+      return ok;
+    }
+    if (auto ok = PopulateWindowQueryAndSource(); !ok.has_value()) {
+      return ok;
+    }
+    if (auto ok = RewriteOuterExpressionsAndSubqueries(); !ok.has_value()) {
+      return ok;
+    }
+    FinalizeOuterCore();
+    return {};
+  }
+
+ private:
+  class ScopedInputQueryState final {
+   public:
+    ScopedInputQueryState(StatementBinder& binder, BoundQueryId input_query_id,
+                          std::size_t input_core_index, const SourceStateList& input_source_states)
+        : binder_(binder), saved_query_(binder.active_query_), saved_core_(binder.active_core_) {
+      binder_.source_scope_.states = input_source_states;
+      binder_.active_query_ = input_query_id;
+      binder_.active_core_ = input_core_index;
+    }
+
+    ScopedInputQueryState(const ScopedInputQueryState&) = delete;
+    ScopedInputQueryState& operator=(const ScopedInputQueryState&) = delete;
+    ScopedInputQueryState(ScopedInputQueryState&&) = delete;
+    ScopedInputQueryState& operator=(ScopedInputQueryState&&) = delete;
+
+    ~ScopedInputQueryState() {
+      binder_.active_query_ = saved_query_;
+      binder_.active_core_ = saved_core_;
+      binder_.source_scope_.states.clear();
+    }
+
+   private:
+    StatementBinder& binder_;
+    BoundQueryId saved_query_;
+    std::size_t saved_core_;
+  };
+
+  template <typename OnSubquery, typename OnExpr>
+  [[nodiscard]] BindExpected<void> ForEachSelectCoreEntry(const BoundSelectCore& core,
+                                                          OnSubquery&& on_subquery,
+                                                          OnExpr&& on_expr) {
+    for (const BoundTableSource& src : core.table_sources) {
+      if (const std::optional<BoundQueryId> sub_q = src.subquery; sub_q.has_value()) {
+        if (auto r = on_subquery(*sub_q); !r.has_value()) {
+          return r;
+        }
+      }
+      for (const BoundVirtualArgument& arg : src.virtual_arguments) {
+        if (auto r = on_expr(arg.expression); !r.has_value()) {
+          return r;
+        }
+      }
+      if (const std::optional<BoundExpressionId> on_expr_id = src.on; on_expr_id.has_value()) {
+        if (auto r = on_expr(*on_expr_id); !r.has_value()) {
+          return r;
+        }
+      }
+    }
+    if (const std::optional<BoundExpressionId> where_id = core.where; where_id.has_value()) {
+      if (auto r = on_expr(*where_id); !r.has_value()) {
+        return r;
+      }
+    }
+    for (const BoundResultColumn& col : core.result_columns) {
+      if (auto r = on_expr(col.expression); !r.has_value()) {
+        return r;
+      }
+    }
+    if (core.aggregate.has_value()) {
+      const BoundAggregateProgram& agg = *core.aggregate;
+      for (const BoundGroupingTerm& grp : agg.group_by) {
+        if (auto r = on_expr(grp.expression); !r.has_value()) {
+          return r;
+        }
+      }
+      if (const std::optional<BoundExpressionId> having_id = agg.having; having_id.has_value()) {
+        if (auto r = on_expr(*having_id); !r.has_value()) {
+          return r;
+        }
+      }
+      for (const BoundAggregateInvocationId inv_id : agg.invocations) {
+        const BoundAggregateInvocation& inv = binder_.impl_->aggregate_invocations[inv_id.value()];
+        for (const BoundExpressionId arg : inv.arguments) {
+          if (auto r = on_expr(arg); !r.has_value()) {
+            return r;
+          }
+        }
+        for (const BoundOrderingTerm& ord : inv.order_by) {
+          if (auto r = on_expr(ord.expression); !r.has_value()) {
+            return r;
+          }
+        }
+        if (const std::optional<BoundExpressionId> filter_id = inv.filter; filter_id.has_value()) {
+          if (auto r = on_expr(*filter_id); !r.has_value()) {
+            return r;
+          }
+        }
+      }
+    }
+    return {};
+  }
+
+  // Identify local aggregate invocations and re-home them to input_query_id_.
+  void RehomeLocalAggregates() {
+    if (!aggregate_.has_value()) {
+      return;
+    }
+    local_aggregates_.reserve(aggregate_->invocations.size());
+    for (const BoundAggregateInvocationId inv_id : aggregate_->invocations) {
+      local_aggregates_.insert(inv_id.value());
+      binder_.impl_->aggregate_invocations[inv_id.value()].owner = input_query_id_;
+    }
+    for (BoundExpression& expr : binder_.impl_->expressions) {
       if (auto* call = std::get_if<BoundAggregateCallExpression>(&expr.payload);
-          call != nullptr && local_aggregates.contains(call->invocation.value())) {
-        call->owner = input_query_id;
+          call != nullptr && local_aggregates_.contains(call->invocation.value())) {
+        call->owner = input_query_id_;
       }
     }
   }
 
-  // Pass A: collect deduplicated pass-through terminals referenced by outer expressions
-  // (result_columns, single-core ORDER BY, and outer correlated subqueries).
-  std::vector<PassThroughSlot> passthroughs;
-  std::vector<BoundQueryId> outer_subqueries;
-  std::unordered_set<std::uint32_t> visited_outer_subqueries;
-
-  const auto find_or_add_leaf =
-      [&](const BoundSourceLeafIdentity& identity,
-          std::optional<BoundExpressionId> sample_expr) -> BindExpected<std::uint32_t> {
-    for (std::size_t i = 0; i < passthroughs.size(); ++i) {
-      if (passthroughs[i].leaf.has_value() && *passthroughs[i].leaf == identity) {
+  [[nodiscard]] BindExpected<std::uint32_t> FindOrAddLeaf(
+      const BoundSourceLeafIdentity& identity, std::optional<BoundExpressionId> sample_expr) {
+    for (std::size_t i = 0; i < passthroughs_.size(); ++i) {
+      if (const std::optional<BoundSourceLeafIdentity> existing = passthroughs_[i].leaf;
+          existing.has_value() && *existing == identity) {
         return static_cast<std::uint32_t>(i);
       }
     }
     BoundExpressionId expr_id{0};
     if (sample_expr.has_value()) {
       expr_id = *sample_expr;
-    } else if (identity.column.has_value()) {
-      const BoundSourceColumn& col = impl_->source_columns[identity.column->value()];
+    } else if (const std::optional<BoundSourceColumnId> col_id = identity.column;
+               col_id.has_value()) {
+      const BoundSourceColumn& col = binder_.impl_->source_columns[col_id->value()];
       ExpressionProperties props{};
       props.affinity = col.affinity;
       if (!col.collation_name.empty()) {
-        auto coll = InternCollation(col.collation_name, {});
+        auto coll = binder_.InternCollation(col.collation_name, {});
         if (!coll.has_value()) {
           return std::unexpected(coll.error());
         }
         props.collation = *coll;
       }
-      auto created = AppendExpression({}, BoundColumnExpression{.column = *identity.column}, props,
-                                      ExpressionFlagSource::ExplicitProperties);
+      auto created = binder_.AppendExpression({}, BoundColumnExpression{.column = *col_id}, props,
+                                              ExpressionFlagSource::ExplicitProperties);
       if (!created.has_value()) {
         return std::unexpected(created.error());
       }
@@ -668,47 +763,125 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
     } else {
       ExpressionProperties rowid_props{};
       rowid_props.affinity = TypeAffinity::Integer;
-      auto created = AppendExpression({}, BoundRowIdExpression{.source = identity.source},
-                                      rowid_props, ExpressionFlagSource::ExplicitProperties);
+      auto created =
+          binder_.AppendExpression({}, BoundRowIdExpression{.source = identity.source}, rowid_props,
+                                   ExpressionFlagSource::ExplicitProperties);
       if (!created.has_value()) {
         return std::unexpected(created.error());
       }
       expr_id = *created;
     }
-    const auto slot = static_cast<std::uint32_t>(passthroughs.size());
-    passthroughs.push_back(PassThroughSlot{.leaf = identity, .expression = expr_id});
+    const auto slot = static_cast<std::uint32_t>(passthroughs_.size());
+    passthroughs_.push_back(PassThroughSlot{.leaf = identity, .expression = expr_id});
     return slot;
-  };
+  }
 
-  const auto find_or_add_aggregate = [&](BoundAggregateInvocationId inv_id,
-                                         BoundExpressionId sample_expr) -> std::uint32_t {
-    for (std::size_t i = 0; i < passthroughs.size(); ++i) {
-      if (passthroughs[i].aggregate.has_value() && *passthroughs[i].aggregate == inv_id) {
+  [[nodiscard]] std::uint32_t FindOrAddAggregate(BoundAggregateInvocationId inv_id,
+                                                 BoundExpressionId sample_expr) {
+    for (std::size_t i = 0; i < passthroughs_.size(); ++i) {
+      if (const std::optional<BoundAggregateInvocationId> existing = passthroughs_[i].aggregate;
+          existing.has_value() && *existing == inv_id) {
         return static_cast<std::uint32_t>(i);
       }
     }
-    const auto slot = static_cast<std::uint32_t>(passthroughs.size());
-    passthroughs.push_back(PassThroughSlot{.aggregate = inv_id, .expression = sample_expr});
+    const auto slot = static_cast<std::uint32_t>(passthroughs_.size());
+    passthroughs_.push_back(PassThroughSlot{.aggregate = inv_id, .expression = sample_expr});
     return slot;
-  };
+  }
 
-  std::unordered_set<std::uint32_t> collected_exprs;
-  auto collect_outer_expression = [&](auto& self, BoundExpressionId root_id) -> BindExpected<void> {
+  [[nodiscard]] BindExpected<void> CollectSubqueryTree(BoundQueryId sub_id) {
+    if (!visited_outer_subqueries_.insert(sub_id.value()).second) {
+      return {};
+    }
+    outer_subqueries_.push_back(sub_id);
+    const BoundQuery& sub = binder_.Query(sub_id);
+    if (sub.recursive != nullptr) {
+      if (auto r = CollectSubqueryTree(sub.recursive->base_query); !r.has_value()) {
+        return r;
+      }
+      for (const BoundQueryId step_id : sub.recursive->step_queries) {
+        if (auto r = CollectSubqueryTree(step_id); !r.has_value()) {
+          return r;
+        }
+      }
+    }
+    if (sub.window != nullptr) {
+      if (auto r = CollectSubqueryTree(sub.window->input_query); !r.has_value()) {
+        return r;
+      }
+    }
+    for (std::size_t c = 0; c < sub.core_count; ++c) {
+      const BoundQueryCore& core = binder_.impl_->query_cores[sub.core_begin + c];
+      if (const auto* sel = std::get_if<BoundSelectCore>(&core); sel != nullptr) {
+        if (auto r = ForEachSelectCoreEntry(
+                *sel, [this](BoundQueryId child_q) { return CollectSubqueryTree(child_q); },
+                [this](BoundExpressionId expr_id) { return CollectOuterExpression(expr_id); });
+            !r.has_value()) {
+          return r;
+        }
+      } else if (const auto* vals = std::get_if<BoundValuesCore>(&core); vals != nullptr) {
+        for (const auto& row : vals->rows) {
+          for (const BoundExpressionId cell : row) {
+            if (auto r = CollectOuterExpression(cell); !r.has_value()) {
+              return r;
+            }
+          }
+        }
+      }
+    }
+    for (const BoundOrderingTerm& ord : sub.order_by) {
+      if (auto r = CollectOuterExpression(ord.expression); !r.has_value()) {
+        return r;
+      }
+    }
+    if (sub.limit.has_value()) {
+      const BoundLimit& lim = *sub.limit;
+      if (auto r = CollectOuterExpression(lim.limit); !r.has_value()) {
+        return r;
+      }
+      if (const std::optional<BoundExpressionId> off = lim.offset; off.has_value()) {
+        if (auto r = CollectOuterExpression(*off); !r.has_value()) {
+          return r;
+        }
+      }
+    }
+    const std::vector<BoundQueryCapture> captures = binder_.Query(sub_id).captures;
+    for (const BoundQueryCapture& capture : captures) {
+      if (const auto* leaf = std::get_if<BoundSourceCapture>(&capture); leaf != nullptr) {
+        if (binder_.OwnsActiveSource(leaf->identity.source)) {
+          auto added = FindOrAddLeaf(leaf->identity, leaf->value);
+          if (!added.has_value()) {
+            return std::unexpected(added.error());
+          }
+        }
+      } else if (const auto* agg_cap = std::get_if<BoundAggregateContextCapture>(&capture);
+                 agg_cap != nullptr && agg_cap->query == outer_query_id_) {
+        if (const auto* call = std::get_if<BoundAggregateCallExpression>(
+                &binder_.impl_->expressions[agg_cap->expression.value()].payload);
+            call != nullptr && local_aggregates_.contains(call->invocation.value())) {
+          static_cast<void>(FindOrAddAggregate(call->invocation, agg_cap->expression));
+        }
+      }
+    }
+    return {};
+  }
+
+  [[nodiscard]] BindExpected<void> CollectOuterExpression(BoundExpressionId root_id) {
     std::vector<BoundExpressionId> worklist{root_id};
     while (!worklist.empty()) {
       const BoundExpressionId cur_id = worklist.back();
       worklist.pop_back();
-      if (!collected_exprs.insert(cur_id.value()).second) {
+      if (!collected_exprs_.insert(cur_id.value()).second) {
         continue;
       }
-      const BoundExpression& expr = impl_->expressions[cur_id.value()];
+      const BoundExpression& expr = binder_.impl_->expressions[cur_id.value()];
       if (std::holds_alternative<BoundWindowCallExpression>(expr.payload)) {
         continue;
       }
-      if (const auto identity = BoundSourceLeafIdentityOf(expr, impl_->source_columns);
+      if (const auto identity = BoundSourceLeafIdentityOf(expr, binder_.impl_->source_columns);
           identity.has_value()) {
-        if (OwnsActiveSource(identity->source)) {
-          auto added = find_or_add_leaf(*identity, cur_id);
+        if (binder_.OwnsActiveSource(identity->source)) {
+          auto added = FindOrAddLeaf(*identity, cur_id);
           if (!added.has_value()) {
             return std::unexpected(added.error());
           }
@@ -717,142 +890,14 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
       }
       if (const auto* agg_call = std::get_if<BoundAggregateCallExpression>(&expr.payload);
           agg_call != nullptr) {
-        if (local_aggregates.contains(agg_call->invocation.value())) {
-          static_cast<void>(find_or_add_aggregate(agg_call->invocation, cur_id));
+        if (local_aggregates_.contains(agg_call->invocation.value())) {
+          static_cast<void>(FindOrAddAggregate(agg_call->invocation, cur_id));
         }
         continue;
       }
-      const auto collect_subquery_tree = [&](auto& sub_self,
-                                             BoundQueryId sub_id) -> BindExpected<void> {
-        if (!visited_outer_subqueries.insert(sub_id.value()).second) {
-          return {};
-        }
-        outer_subqueries.push_back(sub_id);
-        const BoundQuery& sub = Query(sub_id);
-        if (sub.recursive != nullptr) {
-          if (auto r = sub_self(sub_self, sub.recursive->base_query); !r.has_value()) {
-            return r;
-          }
-          for (const BoundQueryId step_id : sub.recursive->step_queries) {
-            if (auto r = sub_self(sub_self, step_id); !r.has_value()) {
-              return r;
-            }
-          }
-        }
-        if (sub.window != nullptr) {
-          if (auto r = sub_self(sub_self, sub.window->input_query); !r.has_value()) {
-            return r;
-          }
-        }
-        for (std::size_t c = 0; c < sub.core_count; ++c) {
-          const BoundQueryCore& core = impl_->query_cores[sub.core_begin + c];
-          if (const auto* sel = std::get_if<BoundSelectCore>(&core); sel != nullptr) {
-            for (const BoundTableSource& src : sel->table_sources) {
-              if (src.subquery.has_value()) {
-                if (auto r = sub_self(sub_self, *src.subquery); !r.has_value()) {
-                  return r;
-                }
-              }
-              for (const BoundVirtualArgument& arg : src.virtual_arguments) {
-                if (auto r = self(self, arg.expression); !r.has_value()) {
-                  return r;
-                }
-              }
-              if (src.on.has_value()) {
-                if (auto r = self(self, *src.on); !r.has_value()) {
-                  return r;
-                }
-              }
-            }
-            if (sel->where.has_value()) {
-              if (auto r = self(self, *sel->where); !r.has_value()) {
-                return r;
-              }
-            }
-            for (const BoundResultColumn& col : sel->result_columns) {
-              if (auto r = self(self, col.expression); !r.has_value()) {
-                return r;
-              }
-            }
-            if (sel->aggregate.has_value()) {
-              for (const BoundGroupingTerm& grp : sel->aggregate->group_by) {
-                if (auto r = self(self, grp.expression); !r.has_value()) {
-                  return r;
-                }
-              }
-              if (sel->aggregate->having.has_value()) {
-                if (auto r = self(self, *sel->aggregate->having); !r.has_value()) {
-                  return r;
-                }
-              }
-              for (const BoundAggregateInvocationId inv_id : sel->aggregate->invocations) {
-                const BoundAggregateInvocation& inv = impl_->aggregate_invocations[inv_id.value()];
-                for (const BoundExpressionId arg : inv.arguments) {
-                  if (auto r = self(self, arg); !r.has_value()) {
-                    return r;
-                  }
-                }
-                for (const BoundOrderingTerm& ord : inv.order_by) {
-                  if (auto r = self(self, ord.expression); !r.has_value()) {
-                    return r;
-                  }
-                }
-                if (inv.filter.has_value()) {
-                  if (auto r = self(self, *inv.filter); !r.has_value()) {
-                    return r;
-                  }
-                }
-              }
-            }
-          } else if (const auto* vals = std::get_if<BoundValuesCore>(&core); vals != nullptr) {
-            for (const auto& row : vals->rows) {
-              for (const BoundExpressionId cell : row) {
-                if (auto r = self(self, cell); !r.has_value()) {
-                  return r;
-                }
-              }
-            }
-          }
-        }
-        for (const BoundOrderingTerm& ord : sub.order_by) {
-          if (auto r = self(self, ord.expression); !r.has_value()) {
-            return r;
-          }
-        }
-        if (sub.limit.has_value()) {
-          if (auto r = self(self, sub.limit->limit); !r.has_value()) {
-            return r;
-          }
-          if (sub.limit->offset.has_value()) {
-            if (auto r = self(self, *sub.limit->offset); !r.has_value()) {
-              return r;
-            }
-          }
-        }
-        const std::vector<BoundQueryCapture> captures = Query(sub_id).captures;
-        for (const BoundQueryCapture& capture : captures) {
-          if (const auto* leaf = std::get_if<BoundSourceCapture>(&capture); leaf != nullptr) {
-            if (OwnsActiveSource(leaf->identity.source)) {
-              auto added = find_or_add_leaf(leaf->identity, leaf->value);
-              if (!added.has_value()) {
-                return std::unexpected(added.error());
-              }
-            }
-          } else if (const auto* agg_cap = std::get_if<BoundAggregateContextCapture>(&capture);
-                     agg_cap != nullptr && agg_cap->query == outer_query_id) {
-            if (const auto* call = std::get_if<BoundAggregateCallExpression>(
-                    &impl_->expressions[agg_cap->expression.value()].payload);
-                call != nullptr && local_aggregates.contains(call->invocation.value())) {
-              static_cast<void>(find_or_add_aggregate(call->invocation, agg_cap->expression));
-            }
-          }
-        }
-        return {};
-      };
       if (const auto* sub = std::get_if<BoundSubqueryExpression>(&expr.payload); sub != nullptr) {
         const BoundQueryId sub_query_id = sub->query;
-        if (auto captured = collect_subquery_tree(collect_subquery_tree, sub_query_id);
-            !captured.has_value()) {
+        if (auto captured = CollectSubqueryTree(sub_query_id); !captured.has_value()) {
           return captured;
         }
         continue;
@@ -860,15 +905,15 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
       if (const auto* in_expr = std::get_if<BoundInExpression>(&expr.payload);
           in_expr != nullptr && in_expr->query.has_value()) {
         const BoundQueryId in_query_id = *in_expr->query;
-        if (auto captured = collect_subquery_tree(collect_subquery_tree, in_query_id);
-            !captured.has_value()) {
+        if (auto captured = CollectSubqueryTree(in_query_id); !captured.has_value()) {
           return captured;
         }
       }
-      // Re-index impl_->expressions[cur_id.value()] on every step because collect_subquery_tree
+      // Re-index impl_->expressions[cur_id.value()] on every step because CollectSubqueryTree
       // may append synthetic expressions and reallocate impl_->expressions.
       for (std::size_t child_idx = 0;; ++child_idx) {
-        const auto child = OrdinaryExpressionChild(impl_->expressions[cur_id.value()], child_idx);
+        const auto child =
+            OrdinaryExpressionChild(binder_.impl_->expressions[cur_id.value()], child_idx);
         if (!child.has_value()) {
           break;
         }
@@ -876,489 +921,383 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
       }
     }
     return {};
-  };
-
-  for (const BoundResultColumn& col : impl_->result_columns) {
-    if (auto collected = collect_outer_expression(collect_outer_expression, col.expression);
-        !collected.has_value()) {
-      return collected;
-    }
   }
-  if (has_single_core_order) {
-    for (const BoundOrderingTerm& term : ActiveQuery().order_by) {
-      if (auto collected = collect_outer_expression(collect_outer_expression, term.expression);
-          !collected.has_value()) {
+
+  // Pass A: collect deduplicated pass-through terminals referenced by outer expressions
+  // (result_columns, single-core ORDER BY, and outer correlated subqueries).
+  [[nodiscard]] BindExpected<void> CollectOuterPassthroughs() {
+    for (const BoundResultColumn& col : binder_.impl_->result_columns) {
+      if (auto collected = CollectOuterExpression(col.expression); !collected.has_value()) {
         return collected;
       }
     }
+    if (has_single_core_order_) {
+      for (const BoundOrderingTerm& term : binder_.ActiveQuery().order_by) {
+        if (auto collected = CollectOuterExpression(term.expression); !collected.has_value()) {
+          return collected;
+        }
+      }
+    }
+    return {};
+  }
+
+  [[nodiscard]] std::uint32_t AppendPassthroughColumn(BoundExpressionId expr_id) {
+    const auto col_index = static_cast<std::uint32_t>(input_columns_.size());
+    input_columns_.push_back(BoundResultColumn{
+        .expression = expr_id,
+        .declared_type = binder_.ExpressionDeclaredType(expr_id),
+        .affinity = binder_.Properties(expr_id).affinity,
+    });
+    expr_to_input_col_.try_emplace(expr_id.value(), col_index);
+    if (const auto leaf = BoundSourceLeafIdentityOf(binder_.impl_->expressions[expr_id.value()],
+                                                    binder_.impl_->source_columns);
+        leaf.has_value()) {
+      leaf_to_input_col_.emplace_back(*leaf, col_index);
+    }
+    return col_index;
+  }
+
+  [[nodiscard]] std::uint32_t AppendInputColumn(BoundExpressionId expr_id) {
+    if (const auto it = expr_to_input_col_.find(expr_id.value()); it != expr_to_input_col_.end()) {
+      return it->second;
+    }
+    if (const auto leaf = BoundSourceLeafIdentityOf(binder_.impl_->expressions[expr_id.value()],
+                                                    binder_.impl_->source_columns);
+        leaf.has_value()) {
+      for (const auto& [existing_leaf, existing_col] : leaf_to_input_col_) {
+        if (existing_leaf == *leaf) {
+          expr_to_input_col_.try_emplace(expr_id.value(), existing_col);
+          return existing_col;
+        }
+      }
+    }
+    return AppendPassthroughColumn(expr_id);
   }
 
   // Build input_query output columns: [passthroughs..., window inputs...].
   // Deduplicate window key/arg/filter input columns by BoundExpressionId or source leaf identity
   // so multiple invocations sharing a named WINDOW reuse identical field_index values and merge
   // into a single VM sort group.
-  std::vector<BoundResultColumn> input_columns;
-  std::unordered_map<std::uint32_t, std::uint32_t> expr_to_input_col;
-  std::vector<std::pair<BoundSourceLeafIdentity, std::uint32_t>> leaf_to_input_col;
-
-  const auto append_passthrough_column = [&](BoundExpressionId expr_id) -> std::uint32_t {
-    const auto col_index = static_cast<std::uint32_t>(input_columns.size());
-    input_columns.push_back(BoundResultColumn{
-        .expression = expr_id,
-        .declared_type = ExpressionDeclaredType(expr_id),
-        .affinity = Properties(expr_id).affinity,
-    });
-    expr_to_input_col.try_emplace(expr_id.value(), col_index);
-    if (const auto leaf =
-            BoundSourceLeafIdentityOf(impl_->expressions[expr_id.value()], impl_->source_columns);
-        leaf.has_value()) {
-      leaf_to_input_col.emplace_back(*leaf, col_index);
+  [[nodiscard]] BindExpected<void> BuildInputQueryColumns() {
+    for (const PassThroughSlot& slot : passthroughs_) {
+      static_cast<void>(AppendPassthroughColumn(slot.expression));
     }
-    return col_index;
-  };
 
-  const auto append_input_column = [&](BoundExpressionId expr_id) -> std::uint32_t {
-    if (const auto it = expr_to_input_col.find(expr_id.value()); it != expr_to_input_col.end()) {
-      return it->second;
-    }
-    if (const auto leaf =
-            BoundSourceLeafIdentityOf(impl_->expressions[expr_id.value()], impl_->source_columns);
-        leaf.has_value()) {
-      for (const auto& [existing_leaf, existing_col] : leaf_to_input_col) {
-        if (existing_leaf == *leaf) {
-          expr_to_input_col.try_emplace(expr_id.value(), existing_col);
-          return existing_col;
-        }
+    bound_invocations_.reserve(pending_windows_.size());
+    for (const PendingWindowInvocation& pending : pending_windows_) {
+      BoundWindowInvocation inv{
+          .kind = pending.kind,
+          .aggregate_function = pending.aggregate_function,
+          .aggregate_collation = pending.aggregate_collation,
+          .frame_units = pending.frame_units,
+          .start_kind = pending.start_kind,
+          .start_offset = pending.start_offset,
+          .end_kind = pending.end_kind,
+          .end_offset = pending.end_offset,
+          .exclude = pending.exclude,
+      };
+      inv.partition_by.reserve(pending.partition_by.size());
+      for (const PendingWindowPartitionTerm& part : pending.partition_by) {
+        inv.partition_by.push_back(BoundWindowColumnKey{
+            .field_index = AppendInputColumn(part.expression),
+            .collation = part.collation,
+            .order = SortOrder::Ascending,
+            .null_placement = BoundNullPlacement::First,
+        });
       }
+      inv.order_by.reserve(pending.order_by.size());
+      for (const PendingWindowOrderTerm& ord : pending.order_by) {
+        inv.order_by.push_back(BoundWindowColumnKey{
+            .field_index = AppendInputColumn(ord.expression),
+            .collation = ord.collation,
+            .order = ord.order,
+            .null_placement = ord.null_placement,
+        });
+      }
+      inv.argument_fields.reserve(pending.arguments.size());
+      for (const BoundExpressionId arg : pending.arguments) {
+        inv.argument_fields.push_back(AppendInputColumn(arg));
+      }
+      if (const std::optional<BoundExpressionId> filter = pending.filter; filter.has_value()) {
+        inv.filter_field = AppendInputColumn(*filter);
+      }
+      bound_invocations_.push_back(std::move(inv));
     }
-    return append_passthrough_column(expr_id);
-  };
 
-  for (const PassThroughSlot& slot : passthroughs) {
-    static_cast<void>(append_passthrough_column(slot.expression));
+    if (input_columns_.empty()) {
+      ExpressionProperties zero_props{};
+      zero_props.affinity = TypeAffinity::Integer;
+      auto zero =
+          binder_.AppendExpression({}, BoundLiteralExpression{.value = SqlValue::Integer(0)},
+                                   zero_props, ExpressionFlagSource::ExplicitProperties);
+      if (!zero.has_value()) {
+        return std::unexpected(zero.error());
+      }
+      static_cast<void>(AppendInputColumn(*zero));
+    }
+    return {};
   }
 
-  std::vector<BoundWindowInvocation> bound_invocations;
-  bound_invocations.reserve(pending_windows.size());
-  for (const PendingWindowInvocation& pending : pending_windows) {
-    BoundWindowInvocation inv{
-        .kind = pending.kind,
-        .aggregate_function = pending.aggregate_function,
-        .aggregate_collation = pending.aggregate_collation,
-        .frame_units = pending.frame_units,
-        .start_kind = pending.start_kind,
-        .start_offset = pending.start_offset,
-        .end_kind = pending.end_kind,
-        .end_offset = pending.end_offset,
-        .exclude = pending.exclude,
+  // Run aggregate leaf analysis on input_query (which now owns the original FROM/WHERE/GROUP BY),
+  // finalize input_query's BoundSelectCore, and reparent subqueries belonging to input_query.
+  [[nodiscard]] BindExpected<void> FinalizeInputQueryAndReparent() {
+    if (aggregate_.has_value()) {
+      BindExpected<void> analyzed = binder_.AnalyzeAggregateLeaves(
+          *aggregate_, AggregateLeafAnalysisView{
+                           .table_sources = binder_.source_scope_.table_sources,
+                           .result_columns = input_columns_,
+                           .where = binder_.impl_->where,
+                           .order_by = {},
+                       });
+      if (!analyzed.has_value()) {
+        return analyzed;
+      }
+    }
+
+    input_source_states_ = std::move(binder_.source_scope_.states);
+    const std::size_t input_col_begin = binder_.source_scope_.column_begin;
+    const std::size_t input_col_count = binder_.source_scope_.column_count;
+
+    binder_.core_metadata_[input_core_index_] = CoreBindingMetadata{
+        .source_states = input_source_states_,
+        .source_column_begin = input_col_begin,
+        .source_column_count = input_col_count,
     };
-    inv.partition_by.reserve(pending.partition_by.size());
-    for (const PendingWindowPartitionTerm& part : pending.partition_by) {
-      inv.partition_by.push_back(BoundWindowColumnKey{
-          .field_index = append_input_column(part.expression),
-          .collation = part.collation,
-          .order = SortOrder::Ascending,
-          .null_placement = BoundNullPlacement::First,
-      });
-    }
-    inv.order_by.reserve(pending.order_by.size());
-    for (const PendingWindowOrderTerm& ord : pending.order_by) {
-      inv.order_by.push_back(BoundWindowColumnKey{
-          .field_index = append_input_column(ord.expression),
-          .collation = ord.collation,
-          .order = ord.order,
-          .null_placement = ord.null_placement,
-      });
-    }
-    inv.argument_fields.reserve(pending.arguments.size());
-    for (const BoundExpressionId arg : pending.arguments) {
-      inv.argument_fields.push_back(append_input_column(arg));
-    }
-    if (pending.filter.has_value()) {
-      inv.filter_field = append_input_column(*pending.filter);
-    }
-    bound_invocations.push_back(std::move(inv));
-  }
-
-  if (input_columns.empty()) {
-    ExpressionProperties zero_props{};
-    zero_props.affinity = TypeAffinity::Integer;
-    auto zero = AppendExpression({}, BoundLiteralExpression{.value = SqlValue::Integer(0)},
-                                 zero_props, ExpressionFlagSource::ExplicitProperties);
-    if (!zero.has_value()) {
-      return std::unexpected(zero.error());
-    }
-    static_cast<void>(append_input_column(*zero));
-  }
-
-  // Run aggregate leaf analysis on input_query (which now owns the original FROM/WHERE/GROUP BY).
-  if (aggregate.has_value()) {
-    BindExpected<void> analyzed =
-        AnalyzeAggregateLeaves(*aggregate, AggregateLeafAnalysisView{
-                                               .table_sources = source_scope_.table_sources,
-                                               .result_columns = input_columns,
-                                               .where = impl_->where,
-                                               .order_by = {},
-                                           });
-    if (!analyzed.has_value()) {
-      return analyzed;
-    }
-  }
-
-  // Finalize input_query's BoundSelectCore and reparent subqueries belonging to input_query.
-  SourceStateList input_source_states = std::move(source_scope_.states);
-  const std::size_t input_col_begin = source_scope_.column_begin;
-  const std::size_t input_col_count = source_scope_.column_count;
-
-  core_metadata_[input_core_index] = CoreBindingMetadata{
-      .source_states = input_source_states,
-      .source_column_begin = input_col_begin,
-      .source_column_count = input_col_count,
-  };
-  impl_->query_cores[input_core_index] = BoundSelectCore{
-      .quantifier = SelectQuantifier::Default,
-      .table_sources = std::move(source_scope_.table_sources),
-      .source_column_begin = input_col_begin,
-      .source_column_count = input_col_count,
-      .result_columns = input_columns,
-      .where = impl_->where,
-      .pre_having_where = pre_having_where,
-      .aggregate = std::move(aggregate),
-  };
-  Query(input_query_id).output_columns = input_columns;
-
-  // Reparent subqueries inside input_query from outer_query_id -> input_query_id.
-  const auto& input_core = std::get<BoundSelectCore>(impl_->query_cores[input_core_index]);
-  for (const BoundTableSource& src : input_core.table_sources) {
-    if (src.subquery.has_value() && Query(*src.subquery).parent == outer_query_id) {
-      Query(*src.subquery).parent = input_query_id;
-    }
-    for (const BoundVirtualArgument& arg : src.virtual_arguments) {
-      if (auto r = ReparentExpressionQueries(arg.expression, outer_query_id, input_query_id);
-          !r.has_value()) {
-        return r;
-      }
-    }
-    if (src.on.has_value()) {
-      if (auto r = ReparentExpressionQueries(*src.on, outer_query_id, input_query_id);
-          !r.has_value()) {
-        return r;
-      }
-    }
-  }
-  if (input_core.where.has_value()) {
-    if (auto r = ReparentExpressionQueries(*input_core.where, outer_query_id, input_query_id);
-        !r.has_value()) {
-      return r;
-    }
-  }
-  for (const BoundResultColumn& col : input_core.result_columns) {
-    if (auto r = ReparentExpressionQueries(col.expression, outer_query_id, input_query_id);
-        !r.has_value()) {
-      return r;
-    }
-  }
-  if (input_core.aggregate.has_value()) {
-    for (const BoundGroupingTerm& grp : input_core.aggregate->group_by) {
-      if (auto r = ReparentExpressionQueries(grp.expression, outer_query_id, input_query_id);
-          !r.has_value()) {
-        return r;
-      }
-    }
-    if (input_core.aggregate->having.has_value()) {
-      if (auto r = ReparentExpressionQueries(*input_core.aggregate->having, outer_query_id,
-                                             input_query_id);
-          !r.has_value()) {
-        return r;
-      }
-    }
-    for (const BoundAggregateInvocationId inv_id : input_core.aggregate->invocations) {
-      const BoundAggregateInvocation& inv = impl_->aggregate_invocations[inv_id.value()];
-      for (const BoundExpressionId arg : inv.arguments) {
-        if (auto r = ReparentExpressionQueries(arg, outer_query_id, input_query_id);
-            !r.has_value()) {
-          return r;
-        }
-      }
-      for (const BoundOrderingTerm& ord : inv.order_by) {
-        if (auto r = ReparentExpressionQueries(ord.expression, outer_query_id, input_query_id);
-            !r.has_value()) {
-          return r;
-        }
-      }
-      if (inv.filter.has_value()) {
-        if (auto r = ReparentExpressionQueries(*inv.filter, outer_query_id, input_query_id);
-            !r.has_value()) {
-          return r;
-        }
-      }
-    }
-  }
-
-  // Record & finalize captures on input_query_id, then propagate them to window_query_id.
-  {
-    const BoundQueryId saved_query = active_query_;
-    const std::size_t saved_core = active_core_;
-    source_scope_.states = input_source_states;
-    active_query_ = input_query_id;
-    active_core_ = input_core_index;
-    const auto restore = [&]() {
-      active_query_ = saved_query;
-      active_core_ = saved_core;
-      source_scope_.states.clear();
+    binder_.impl_->query_cores[input_core_index_] = BoundSelectCore{
+        .quantifier = SelectQuantifier::Default,
+        .table_sources = std::move(binder_.source_scope_.table_sources),
+        .source_column_begin = input_col_begin,
+        .source_column_count = input_col_count,
+        .result_columns = input_columns_,
+        .where = binder_.impl_->where,
+        .pre_having_where = pre_having_where_,
+        .aggregate = std::move(aggregate_),
     };
+    binder_.Query(input_query_id_).output_columns = input_columns_;
 
-    const auto& icore = std::get<BoundSelectCore>(impl_->query_cores[input_core_index]);
-    for (const BoundTableSource& src : icore.table_sources) {
-      if (src.subquery.has_value()) {
-        for (const BoundQueryCapture& cap : Query(*src.subquery).captures) {
-          if (const auto* leaf = std::get_if<BoundSourceCapture>(&cap); leaf != nullptr) {
-            if (!OwnsActiveSource(leaf->identity.source) &&
-                FindSourceCapture(std::span{ActiveQuery().captures}, leaf->identity) == nullptr) {
-              ActiveQuery().captures.emplace_back(
-                  BoundSourceCapture{.identity = leaf->identity, .value = leaf->value});
-            }
-          } else if (const auto* ctx = std::get_if<BoundQueryContextCapture>(&cap);
-                     ctx != nullptr && ctx->query != input_query_id) {
-            ActiveQuery().captures.emplace_back(*ctx);
-          } else if (const auto* agg = std::get_if<BoundAggregateContextCapture>(&cap);
-                     agg != nullptr && agg->query != input_query_id) {
-            if (auto m = MergeAggregateContextCapture(ActiveQuery().captures, *agg);
-                !m.has_value()) {
-              restore();
-              return m;
-            }
+    const auto& input_core =
+        std::get<BoundSelectCore>(binder_.impl_->query_cores[input_core_index_]);
+    return ForEachSelectCoreEntry(
+        input_core,
+        [this](BoundQueryId sub_q) -> BindExpected<void> {
+          if (binder_.Query(sub_q).parent == outer_query_id_) {
+            binder_.Query(sub_q).parent = input_query_id_;
           }
-        }
-      }
-      for (const BoundVirtualArgument& arg : src.virtual_arguments) {
-        if (auto c = RecordQueryCaptures(arg.expression); !c.has_value()) {
-          restore();
-          return c;
-        }
-      }
-      if (src.on.has_value()) {
-        if (auto c = RecordQueryCaptures(*src.on); !c.has_value()) {
-          restore();
-          return c;
-        }
-      }
-    }
-    if (icore.where.has_value()) {
-      if (auto c = RecordQueryCaptures(*icore.where); !c.has_value()) {
-        restore();
-        return c;
-      }
-    }
-    for (const BoundResultColumn& col : icore.result_columns) {
-      if (auto c = RecordQueryCaptures(col.expression); !c.has_value()) {
-        restore();
-        return c;
-      }
-    }
-    if (icore.aggregate.has_value()) {
-      for (const BoundGroupingTerm& grp : icore.aggregate->group_by) {
-        if (auto c = RecordQueryCaptures(grp.expression); !c.has_value()) {
-          restore();
-          return c;
-        }
-      }
-      if (icore.aggregate->having.has_value()) {
-        if (auto c = RecordQueryCaptures(*icore.aggregate->having); !c.has_value()) {
-          restore();
-          return c;
-        }
-      }
-      for (const BoundAggregateInvocationId inv_id : icore.aggregate->invocations) {
-        const BoundAggregateInvocation& inv = impl_->aggregate_invocations[inv_id.value()];
-        for (const BoundExpressionId arg : inv.arguments) {
-          if (auto c = RecordQueryCaptures(arg); !c.has_value()) {
-            restore();
-            return c;
-          }
-        }
-        for (const BoundOrderingTerm& ord : inv.order_by) {
-          if (auto c = RecordQueryCaptures(ord.expression); !c.has_value()) {
-            restore();
-            return c;
-          }
-        }
-        if (inv.filter.has_value()) {
-          if (auto c = RecordQueryCaptures(*inv.filter); !c.has_value()) {
-            restore();
-            return c;
-          }
-        }
-      }
+          return {};
+        },
+        [this](BoundExpressionId expr_id) {
+          return binder_.ReparentExpressionQueries(expr_id, outer_query_id_, input_query_id_);
+        });
+  }
+
+  // Record & finalize captures on input_query_id_, then propagate them to window_query_id_.
+  [[nodiscard]] BindExpected<void> RecordAndFinalizeInputCaptures() {
+    const ScopedInputQueryState scoped_state{binder_, input_query_id_, input_core_index_,
+                                             input_source_states_};
+    const auto& icore = std::get<BoundSelectCore>(binder_.impl_->query_cores[input_core_index_]);
+    if (auto recorded = ForEachSelectCoreEntry(
+            icore,
+            [this](BoundQueryId sub_q) -> BindExpected<void> {
+              for (const BoundQueryCapture& cap : binder_.Query(sub_q).captures) {
+                if (const auto* leaf = std::get_if<BoundSourceCapture>(&cap); leaf != nullptr) {
+                  if (!binder_.OwnsActiveSource(leaf->identity.source) &&
+                      FindSourceCapture(std::span{binder_.ActiveQuery().captures},
+                                        leaf->identity) == nullptr) {
+                    binder_.ActiveQuery().captures.emplace_back(
+                        BoundSourceCapture{.identity = leaf->identity, .value = leaf->value});
+                  }
+                } else if (const auto* ctx = std::get_if<BoundQueryContextCapture>(&cap);
+                           ctx != nullptr && ctx->query != input_query_id_) {
+                  binder_.ActiveQuery().captures.emplace_back(*ctx);
+                } else if (const auto* agg = std::get_if<BoundAggregateContextCapture>(&cap);
+                           agg != nullptr && agg->query != input_query_id_) {
+                  if (auto m = binder_.MergeAggregateContextCapture(binder_.ActiveQuery().captures,
+                                                                    *agg);
+                      !m.has_value()) {
+                    return m;
+                  }
+                }
+              }
+              return {};
+            },
+            [this](BoundExpressionId expr_id) { return binder_.RecordQueryCaptures(expr_id); });
+        !recorded.has_value()) {
+      return recorded;
     }
     // Erase stale context captures referencing the rewritten outer core so uncorrelated window
     // queries remain uncorrelated after alias references move into input_query.
-    std::erase_if(ActiveQuery().captures, [&](const BoundQueryCapture& cap) {
+    std::erase_if(binder_.ActiveQuery().captures, [this](const BoundQueryCapture& cap) {
       const auto* ctx = std::get_if<BoundQueryContextCapture>(&cap);
-      return ctx != nullptr && ctx->query == outer_query_id;
+      return ctx != nullptr && ctx->query == outer_query_id_;
     });
-    if (auto fin = FinalizeQueryCaptures(); !fin.has_value()) {
-      restore();
-      return fin;
+    return binder_.FinalizeQueryCaptures();
+  }
+
+  // Populate window_query_id_ and allocate synthetic window_source_id_.
+  [[nodiscard]] BindExpected<void> PopulateWindowQueryAndSource() {
+    const std::size_t passthrough_count = passthroughs_.size();
+    const std::size_t window_count = bound_invocations_.size();
+    output_width_ = passthrough_count + window_count;
+
+    auto allocated_window_source = binder_.AllocateSourceId({});
+    if (!allocated_window_source.has_value()) {
+      return std::unexpected(allocated_window_source.error());
     }
-    restore();
-  }
+    window_source_id_ = *allocated_window_source;
+    win_col_begin_ = binder_.impl_->source_columns.size();
 
-  // Populate window_query_id and allocate synthetic window_source.
-  const std::size_t passthrough_count = passthroughs.size();
-  const std::size_t window_count = bound_invocations.size();
-  const std::size_t output_width = passthrough_count + window_count;
-
-  auto allocated_window_source = AllocateSourceId({});
-  if (!allocated_window_source.has_value()) {
-    return std::unexpected(allocated_window_source.error());
-  }
-  const BoundSourceId window_source_id = *allocated_window_source;
-  const std::size_t win_col_begin = impl_->source_columns.size();
-
-  std::vector<BoundResultColumn> window_output_columns;
-  window_output_columns.reserve(output_width);
-  for (std::size_t p = 0; p < passthrough_count; ++p) {
-    const PassThroughSlot& slot = passthroughs[p];
-    const BoundExpression& sample = impl_->expressions[slot.expression.value()];
-    std::string_view col_name{};
-    std::optional<std::string_view> declared_type{};
-    TypeAffinity affinity = sample.properties.affinity;
-    std::string_view collation_name = "BINARY";
-    std::optional<std::string_view> origin_db{};
-    std::optional<std::string_view> origin_tbl{};
-    std::optional<std::string_view> origin_col{};
-    if (slot.leaf.has_value() && slot.leaf->column.has_value()) {
-      const BoundSourceColumn& orig = impl_->source_columns[slot.leaf->column->value()];
-      col_name = orig.name;
-      declared_type = orig.declared_type;
-      affinity = orig.affinity;
-      collation_name =
-          orig.collation_name.empty() ? std::string_view{"BINARY"} : orig.collation_name;
-      origin_db = orig.origin_database;
-      origin_tbl = orig.origin_table;
-      origin_col = orig.origin_column;
-    } else if (sample.properties.collation.has_value()) {
-      collation_name =
-          InternSourceString(impl_->collations[sample.properties.collation->value()].name);
-    }
-    impl_->source_columns.push_back(BoundSourceColumn{
-        .source = window_source_id,
-        .rowid_alias = false,
-        .name = col_name,
-        .declared_type = declared_type,
-        .affinity = affinity,
-        .collation_name = collation_name,
-        .origin_database = origin_db,
-        .origin_table = origin_tbl,
-        .origin_column = origin_col,
-    });
-    window_output_columns.push_back(BoundResultColumn{
-        .expression = slot.expression,
-        .name = col_name,
-        .declared_type = declared_type,
-        .affinity = affinity,
-        .database_name = origin_db,
-        .table_name = origin_tbl,
-        .origin_name = origin_col,
-    });
-  }
-  for (std::size_t w = 0; w < window_count; ++w) {
-    impl_->source_columns.push_back(BoundSourceColumn{
-        .source = window_source_id,
-        .rowid_alias = false,
-        .name = {},
-        .declared_type = std::nullopt,
-        .affinity = TypeAffinity::None,
-        .collation_name = "BINARY",
-    });
-    window_output_columns.push_back(BoundResultColumn{
-        .expression = input_columns.front().expression,
-        .name = {},
-        .declared_type = std::nullopt,
-        .affinity = TypeAffinity::None,
-    });
-  }
-
-  Query(window_query_id).output_columns = std::move(window_output_columns);
-  Query(window_query_id).captures = Query(input_query_id).captures;
-  Query(window_query_id).window = std::make_unique<BoundWindowQuery>(BoundWindowQuery{
-      .input_query = input_query_id,
-      .input_column_count = static_cast<std::uint32_t>(input_columns.size()),
-      .passthrough_count = static_cast<std::uint32_t>(passthrough_count),
-      .invocations = std::move(bound_invocations),
-  });
-
-  // Pass B: rewrite outer expressions so local leaves, local aggregates, and window calls
-  // read directly from window_source_id columns.
-  const auto owns_input_source = [&](BoundSourceId source) noexcept {
-    return std::ranges::find(input_source_states, source, &SourceState::id) !=
-           input_source_states.end();
-  };
-  const auto find_passthrough_col = [&](const std::optional<BoundSourceLeafIdentity>& leaf,
-                                        const std::optional<BoundAggregateInvocationId>& agg)
-      -> std::optional<BoundSourceColumnId> {
-    for (std::size_t p = 0; p < passthroughs.size(); ++p) {
-      if (leaf.has_value() && passthroughs[p].leaf.has_value() && *passthroughs[p].leaf == *leaf) {
-        return BoundSourceColumnId{static_cast<std::uint32_t>(win_col_begin + p)};
+    std::vector<BoundResultColumn> window_output_columns;
+    window_output_columns.reserve(output_width_);
+    for (std::size_t p = 0; p < passthrough_count; ++p) {
+      const PassThroughSlot& slot = passthroughs_[p];
+      const BoundExpression& sample = binder_.impl_->expressions[slot.expression.value()];
+      std::string_view col_name{};
+      std::optional<std::string_view> declared_type{};
+      TypeAffinity affinity = sample.properties.affinity;
+      std::string_view collation_name = "BINARY";
+      std::optional<std::string_view> origin_db{};
+      std::optional<std::string_view> origin_tbl{};
+      std::optional<std::string_view> origin_col{};
+      if (const std::optional<BoundSourceLeafIdentity> slot_leaf = slot.leaf;
+          slot_leaf.has_value() && slot_leaf->column.has_value()) {
+        const BoundSourceColumnId orig_col_id = *slot_leaf->column;
+        const BoundSourceColumn& orig = binder_.impl_->source_columns[orig_col_id.value()];
+        col_name = orig.name;
+        declared_type = orig.declared_type;
+        affinity = orig.affinity;
+        collation_name =
+            orig.collation_name.empty() ? std::string_view{"BINARY"} : orig.collation_name;
+        origin_db = orig.origin_database;
+        origin_tbl = orig.origin_table;
+        origin_col = orig.origin_column;
+      } else if (const auto coll = sample.properties.collation; coll.has_value()) {
+        collation_name = binder_.InternSourceString(binder_.impl_->collations[coll->value()].name);
       }
-      if (agg.has_value() && passthroughs[p].aggregate.has_value() &&
-          *passthroughs[p].aggregate == *agg) {
-        return BoundSourceColumnId{static_cast<std::uint32_t>(win_col_begin + p)};
+      binder_.impl_->source_columns.push_back(BoundSourceColumn{
+          .source = window_source_id_,
+          .rowid_alias = false,
+          .name = col_name,
+          .declared_type = declared_type,
+          .affinity = affinity,
+          .collation_name = collation_name,
+          .origin_database = origin_db,
+          .origin_table = origin_tbl,
+          .origin_column = origin_col,
+      });
+      window_output_columns.push_back(BoundResultColumn{
+          .expression = slot.expression,
+          .name = col_name,
+          .declared_type = declared_type,
+          .affinity = affinity,
+          .database_name = origin_db,
+          .table_name = origin_tbl,
+          .origin_name = origin_col,
+      });
+    }
+    for (std::size_t w = 0; w < window_count; ++w) {
+      binder_.impl_->source_columns.push_back(BoundSourceColumn{
+          .source = window_source_id_,
+          .rowid_alias = false,
+          .name = {},
+          .declared_type = std::nullopt,
+          .affinity = TypeAffinity::None,
+          .collation_name = "BINARY",
+      });
+      window_output_columns.push_back(BoundResultColumn{
+          .expression = input_columns_.front().expression,
+          .name = {},
+          .declared_type = std::nullopt,
+          .affinity = TypeAffinity::None,
+      });
+    }
+
+    binder_.Query(window_query_id_).output_columns = std::move(window_output_columns);
+    binder_.Query(window_query_id_).captures = binder_.Query(input_query_id_).captures;
+    binder_.Query(window_query_id_).window = std::make_unique<BoundWindowQuery>(BoundWindowQuery{
+        .input_query = input_query_id_,
+        .input_column_count = static_cast<std::uint32_t>(input_columns_.size()),
+        .passthrough_count = static_cast<std::uint32_t>(passthrough_count),
+        .invocations = std::move(bound_invocations_),
+    });
+    return {};
+  }
+
+  [[nodiscard]] bool OwnsInputSource(BoundSourceId source) const noexcept {
+    return std::ranges::find(input_source_states_, source, &SourceState::id) !=
+           input_source_states_.end();
+  }
+
+  [[nodiscard]] std::optional<BoundSourceColumnId> FindPassthroughLeaf(
+      const BoundSourceLeafIdentity& leaf) const noexcept {
+    for (std::size_t p = 0; p < passthroughs_.size(); ++p) {
+      if (const std::optional<BoundSourceLeafIdentity> existing = passthroughs_[p].leaf;
+          existing.has_value() && *existing == leaf) {
+        return BoundSourceColumnId{static_cast<std::uint32_t>(win_col_begin_ + p)};
       }
     }
     return std::nullopt;
-  };
+  }
 
-  std::unordered_map<std::uint32_t, BoundExpressionId> rewritten_cache;
-  auto rewrite_expr = [&](auto& self, BoundExpressionId id) -> BindExpected<BoundExpressionId> {
-    if (const auto it = rewritten_cache.find(id.value()); it != rewritten_cache.end()) {
+  [[nodiscard]] std::optional<BoundSourceColumnId> FindPassthroughAggregate(
+      BoundAggregateInvocationId agg) const noexcept {
+    for (std::size_t p = 0; p < passthroughs_.size(); ++p) {
+      if (const std::optional<BoundAggregateInvocationId> existing = passthroughs_[p].aggregate;
+          existing.has_value() && *existing == agg) {
+        return BoundSourceColumnId{static_cast<std::uint32_t>(win_col_begin_ + p)};
+      }
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] BindExpected<BoundExpressionId> MakeWindowColumnExpr(BoundExpressionId orig_id,
+                                                                     SourceSpan expr_span,
+                                                                     BoundSourceColumnId col_id,
+                                                                     ExpressionProperties props) {
+    props.contains_window = false;
+    props.contains_aggregate = false;
+    props.references_aggregate = false;
+    auto created = binder_.AppendExpression(expr_span, BoundColumnExpression{.column = col_id},
+                                            props, ExpressionFlagSource::ExplicitProperties);
+    if (!created.has_value()) {
+      return std::unexpected(created.error());
+    }
+    rewritten_cache_.emplace(orig_id.value(), *created);
+    return *created;
+  }
+
+  [[nodiscard]] BindExpected<BoundExpressionId> RewriteExpression(BoundExpressionId id) {
+    if (const auto it = rewritten_cache_.find(id.value()); it != rewritten_cache_.end()) {
       return it->second;
     }
-    const SourceSpan expr_span = impl_->expressions[id.value()].span;
-    const ExpressionProperties orig_props = Properties(id);
-
-    const auto make_window_col =
-        [&](BoundSourceColumnId col_id,
-            ExpressionProperties props) -> BindExpected<BoundExpressionId> {
-      props.contains_window = false;
-      props.contains_aggregate = false;
-      props.references_aggregate = false;
-      auto created = AppendExpression(expr_span, BoundColumnExpression{.column = col_id}, props,
-                                      ExpressionFlagSource::ExplicitProperties);
-      if (!created.has_value()) {
-        return std::unexpected(created.error());
-      }
-      rewritten_cache.emplace(id.value(), *created);
-      return *created;
-    };
+    const SourceSpan expr_span = binder_.impl_->expressions[id.value()].span;
+    const ExpressionProperties orig_props = binder_.Properties(id);
 
     if (const auto* win_call =
-            std::get_if<BoundWindowCallExpression>(&impl_->expressions[id.value()].payload);
-        win_call != nullptr && win_call->owner == outer_query_id) {
+            std::get_if<BoundWindowCallExpression>(&binder_.impl_->expressions[id.value()].payload);
+        win_call != nullptr && win_call->owner == outer_query_id_) {
       const BoundSourceColumnId col_id{
-          static_cast<std::uint32_t>(win_col_begin + passthrough_count + win_call->invocation)};
-      return make_window_col(col_id, orig_props);
+          static_cast<std::uint32_t>(win_col_begin_ + passthroughs_.size() + win_call->invocation)};
+      return MakeWindowColumnExpr(id, expr_span, col_id, orig_props);
     }
-    if (const auto identity =
-            BoundSourceLeafIdentityOf(impl_->expressions[id.value()], impl_->source_columns);
-        identity.has_value() && owns_input_source(identity->source)) {
-      const auto col_id = find_passthrough_col(identity, std::nullopt);
+    if (const auto identity = BoundSourceLeafIdentityOf(binder_.impl_->expressions[id.value()],
+                                                        binder_.impl_->source_columns);
+        identity.has_value() && OwnsInputSource(identity->source)) {
+      const auto col_id = FindPassthroughLeaf(*identity);
       if (!col_id.has_value()) {
-        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, expr_span,
-                                           "window pass-through source leaf is missing"));
+        return std::unexpected(binder_.BinderError(BindErrorCode::InternalInvariant, expr_span,
+                                                   "window pass-through source leaf is missing"));
       }
-      return make_window_col(*col_id, orig_props);
+      return MakeWindowColumnExpr(id, expr_span, *col_id, orig_props);
     }
-    if (const auto* agg_call =
-            std::get_if<BoundAggregateCallExpression>(&impl_->expressions[id.value()].payload);
-        agg_call != nullptr && local_aggregates.contains(agg_call->invocation.value())) {
-      const auto col_id = find_passthrough_col(std::nullopt, agg_call->invocation);
+    if (const auto* agg_call = std::get_if<BoundAggregateCallExpression>(
+            &binder_.impl_->expressions[id.value()].payload);
+        agg_call != nullptr && local_aggregates_.contains(agg_call->invocation.value())) {
+      const auto col_id = FindPassthroughAggregate(agg_call->invocation);
       if (!col_id.has_value()) {
-        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, expr_span,
-                                           "window pass-through aggregate is missing"));
+        return std::unexpected(binder_.BinderError(BindErrorCode::InternalInvariant, expr_span,
+                                                   "window pass-through aggregate is missing"));
       }
-      return make_window_col(*col_id, orig_props);
+      return MakeWindowColumnExpr(id, expr_span, *col_id, orig_props);
     }
 
     // Clone compound payload (copyable types only; leaves with no children return id unchanged).
@@ -1385,18 +1324,18 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
             cloned_payload.emplace(node);
           }
         },
-        impl_->expressions[id.value()].payload);
+        binder_.impl_->expressions[id.value()].payload);
     if (!cloned_payload.has_value()) {
-      rewritten_cache.emplace(id.value(), id);
+      rewritten_cache_.emplace(id.value(), id);
       return id;
     }
 
     bool changed = orig_props.contains_window || orig_props.contains_aggregate ||
                    orig_props.references_aggregate;
     const auto rewrite_child = [&](BoundExpressionId& child) -> BindExpected<void> {
-      auto next = self(self, child);
+      auto next = RewriteExpression(child);
       if (!next.has_value()) {
-        return std::unexpected(std::move(next.error()));
+        return std::unexpected(next.error());
       }
       if (*next != child) {
         child = *next;
@@ -1480,213 +1419,118 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
       return std::unexpected(child_status.error());
     }
     if (!changed) {
-      rewritten_cache.emplace(id.value(), id);
+      rewritten_cache_.emplace(id.value(), id);
       return id;
     }
     ExpressionProperties new_props = orig_props;
     new_props.contains_window = false;
     new_props.contains_aggregate = false;
     new_props.references_aggregate = false;
-    auto created = AppendExpression(expr_span, std::move(*cloned_payload), new_props,
-                                    ExpressionFlagSource::ExplicitProperties);
+    auto created = binder_.AppendExpression(expr_span, std::move(*cloned_payload), new_props,
+                                            ExpressionFlagSource::ExplicitProperties);
     if (!created.has_value()) {
       return std::unexpected(created.error());
     }
-    rewritten_cache.emplace(id.value(), *created);
+    rewritten_cache_.emplace(id.value(), *created);
     return *created;
-  };
+  }
 
-  for (BoundResultColumn& col : impl_->result_columns) {
-    auto rewritten = rewrite_expr(rewrite_expr, col.expression);
+  [[nodiscard]] BindExpected<void> RewriteExprInPlace(BoundExpressionId& id) {
+    auto rewritten = RewriteExpression(id);
     if (!rewritten.has_value()) {
       return std::unexpected(rewritten.error());
     }
-    col.expression = *rewritten;
-  }
-  if (has_single_core_order) {
-    for (BoundOrderingTerm& term : ActiveQuery().order_by) {
-      auto rewritten = rewrite_expr(rewrite_expr, term.expression);
-      if (!rewritten.has_value()) {
-        return std::unexpected(rewritten.error());
-      }
-      term.expression = *rewritten;
-    }
+    id = *rewritten;
+    return {};
   }
 
-  // Rewrite any outer correlated subqueries referencing original local sources/aggregates so
-  // they read from window_source_id instead.
-  std::unordered_set<std::uint32_t> rewritten_subqueries;
-  auto rewrite_subquery_tree = [&](auto& self, BoundQueryId sub_id) -> BindExpected<void> {
-    if (!rewritten_subqueries.insert(sub_id.value()).second) {
+  [[nodiscard]] BindExpected<void> RewriteOptionalExpr(std::optional<BoundExpressionId>& id) {
+    if (!id.has_value()) {
       return {};
     }
-    BoundQuery& sub = Query(sub_id);
-    if (sub.recursive != nullptr) {
-      if (auto r = self(self, sub.recursive->base_query); !r.has_value()) {
+    return RewriteExprInPlace(*id);
+  }
+
+  [[nodiscard]] BindExpected<void> RewriteSelectCore(BoundSelectCore& sel) {
+    for (BoundTableSource& src : sel.table_sources) {
+      if (const std::optional<BoundQueryId> sub_q = src.subquery; sub_q.has_value()) {
+        if (auto r = RewriteSubqueryTree(*sub_q); !r.has_value()) {
+          return r;
+        }
+      }
+      for (BoundVirtualArgument& arg : src.virtual_arguments) {
+        if (auto r = RewriteExprInPlace(arg.expression); !r.has_value()) {
+          return r;
+        }
+      }
+      if (auto r = RewriteOptionalExpr(src.on); !r.has_value()) {
         return r;
       }
-      for (const BoundQueryId step_id : sub.recursive->step_queries) {
-        if (auto r = self(self, step_id); !r.has_value()) {
+    }
+    if (auto r = RewriteOptionalExpr(sel.where); !r.has_value()) {
+      return r;
+    }
+    if (auto r = RewriteOptionalExpr(sel.pre_having_where); !r.has_value()) {
+      return r;
+    }
+    for (BoundResultColumn& col : sel.result_columns) {
+      if (auto r = RewriteExprInPlace(col.expression); !r.has_value()) {
+        return r;
+      }
+    }
+    if (sel.aggregate.has_value()) {
+      BoundAggregateProgram& agg = *sel.aggregate;
+      for (BoundGroupingTerm& grp : agg.group_by) {
+        if (auto r = RewriteExprInPlace(grp.expression); !r.has_value()) {
+          return r;
+        }
+      }
+      if (auto r = RewriteOptionalExpr(agg.having); !r.has_value()) {
+        return r;
+      }
+      for (const BoundAggregateInvocationId inv_id : agg.invocations) {
+        BoundAggregateInvocation& inv = binder_.impl_->aggregate_invocations[inv_id.value()];
+        for (BoundExpressionId& arg : inv.arguments) {
+          if (auto r = RewriteExprInPlace(arg); !r.has_value()) {
+            return r;
+          }
+        }
+        for (BoundOrderingTerm& ord : inv.order_by) {
+          if (auto r = RewriteExprInPlace(ord.expression); !r.has_value()) {
+            return r;
+          }
+        }
+        if (auto r = RewriteOptionalExpr(inv.filter); !r.has_value()) {
+          return r;
+        }
+      }
+      for (BoundExpressionId& leaf : agg.source_leaves) {
+        if (auto r = RewriteExprInPlace(leaf); !r.has_value()) {
+          return r;
+        }
+      }
+      for (BoundExpressionId& leaf : agg.representative_leaves) {
+        if (auto r = RewriteExprInPlace(leaf); !r.has_value()) {
           return r;
         }
       }
     }
-    if (sub.window != nullptr) {
-      if (auto r = self(self, sub.window->input_query); !r.has_value()) {
-        return r;
-      }
-    }
-    for (std::size_t c = 0; c < sub.core_count; ++c) {
-      BoundQueryCore& core = impl_->query_cores[sub.core_begin + c];
-      if (auto* sel = std::get_if<BoundSelectCore>(&core); sel != nullptr) {
-        for (BoundTableSource& src : sel->table_sources) {
-          if (src.subquery.has_value()) {
-            if (auto r = self(self, *src.subquery); !r.has_value()) {
-              return r;
-            }
-          }
-          for (BoundVirtualArgument& arg : src.virtual_arguments) {
-            auto r = rewrite_expr(rewrite_expr, arg.expression);
-            if (!r.has_value()) {
-              return std::unexpected(r.error());
-            }
-            arg.expression = *r;
-          }
-          if (src.on.has_value()) {
-            auto r = rewrite_expr(rewrite_expr, *src.on);
-            if (!r.has_value()) {
-              return std::unexpected(r.error());
-            }
-            src.on = *r;
-          }
-        }
-        if (sel->where.has_value()) {
-          auto r = rewrite_expr(rewrite_expr, *sel->where);
-          if (!r.has_value()) {
-            return std::unexpected(r.error());
-          }
-          sel->where = *r;
-        }
-        if (sel->pre_having_where.has_value()) {
-          auto r = rewrite_expr(rewrite_expr, *sel->pre_having_where);
-          if (!r.has_value()) {
-            return std::unexpected(r.error());
-          }
-          sel->pre_having_where = *r;
-        }
-        for (BoundResultColumn& col : sel->result_columns) {
-          auto r = rewrite_expr(rewrite_expr, col.expression);
-          if (!r.has_value()) {
-            return std::unexpected(r.error());
-          }
-          col.expression = *r;
-        }
-        if (sel->aggregate.has_value()) {
-          for (BoundGroupingTerm& grp : sel->aggregate->group_by) {
-            auto r = rewrite_expr(rewrite_expr, grp.expression);
-            if (!r.has_value()) {
-              return std::unexpected(r.error());
-            }
-            grp.expression = *r;
-          }
-          if (sel->aggregate->having.has_value()) {
-            auto r = rewrite_expr(rewrite_expr, *sel->aggregate->having);
-            if (!r.has_value()) {
-              return std::unexpected(r.error());
-            }
-            sel->aggregate->having = *r;
-          }
-          for (const BoundAggregateInvocationId inv_id : sel->aggregate->invocations) {
-            BoundAggregateInvocation& inv = impl_->aggregate_invocations[inv_id.value()];
-            for (BoundExpressionId& arg : inv.arguments) {
-              auto r = rewrite_expr(rewrite_expr, arg);
-              if (!r.has_value()) {
-                return std::unexpected(r.error());
-              }
-              arg = *r;
-            }
-            for (BoundOrderingTerm& ord : inv.order_by) {
-              auto r = rewrite_expr(rewrite_expr, ord.expression);
-              if (!r.has_value()) {
-                return std::unexpected(r.error());
-              }
-              ord.expression = *r;
-            }
-            if (inv.filter.has_value()) {
-              auto r = rewrite_expr(rewrite_expr, *inv.filter);
-              if (!r.has_value()) {
-                return std::unexpected(r.error());
-              }
-              inv.filter = *r;
-            }
-          }
-          for (BoundExpressionId& leaf : sel->aggregate->source_leaves) {
-            auto r = rewrite_expr(rewrite_expr, leaf);
-            if (!r.has_value()) {
-              return std::unexpected(r.error());
-            }
-            leaf = *r;
-          }
-          for (BoundExpressionId& leaf : sel->aggregate->representative_leaves) {
-            auto r = rewrite_expr(rewrite_expr, leaf);
-            if (!r.has_value()) {
-              return std::unexpected(r.error());
-            }
-            leaf = *r;
-          }
-        }
-      } else if (auto* vals = std::get_if<BoundValuesCore>(&core); vals != nullptr) {
-        for (auto& row : vals->rows) {
-          for (BoundExpressionId& cell : row) {
-            auto r = rewrite_expr(rewrite_expr, cell);
-            if (!r.has_value()) {
-              return std::unexpected(r.error());
-            }
-            cell = *r;
-          }
-        }
-      }
-    }
-    for (BoundOrderingTerm& ord : sub.order_by) {
-      auto r = rewrite_expr(rewrite_expr, ord.expression);
-      if (!r.has_value()) {
-        return std::unexpected(r.error());
-      }
-      ord.expression = *r;
-    }
-    if (sub.limit.has_value()) {
-      auto r = rewrite_expr(rewrite_expr, sub.limit->limit);
-      if (!r.has_value()) {
-        return std::unexpected(r.error());
-      }
-      sub.limit->limit = *r;
-      if (sub.limit->offset.has_value()) {
-        auto ro = rewrite_expr(rewrite_expr, *sub.limit->offset);
-        if (!ro.has_value()) {
-          return std::unexpected(ro.error());
-        }
-        sub.limit->offset = *ro;
-      }
-    }
-    for (BoundResultColumn& col : sub.output_columns) {
-      auto r = rewrite_expr(rewrite_expr, col.expression);
-      if (!r.has_value()) {
-        return std::unexpected(r.error());
-      }
-      col.expression = *r;
-    }
-    // Rewrite captures on this subquery to point to window_source_id.
+    return {};
+  }
+
+  // Rewrite captures on a correlated subquery to point to window_source_id_.
+  [[nodiscard]] BindExpected<void> RewriteSubqueryCaptures(BoundQuery& sub) {
     std::vector<BoundQueryCapture> updated_captures;
     updated_captures.reserve(sub.captures.size());
-    for (BoundQueryCapture& cap : sub.captures) {
-      if (auto* leaf = std::get_if<BoundSourceCapture>(&cap);
-          leaf != nullptr && owns_input_source(leaf->identity.source)) {
-        const auto col_id = find_passthrough_col(leaf->identity, std::nullopt);
+    for (const BoundQueryCapture& cap : sub.captures) {
+      if (const auto* leaf = std::get_if<BoundSourceCapture>(&cap);
+          leaf != nullptr && OwnsInputSource(leaf->identity.source)) {
+        const auto col_id = FindPassthroughLeaf(leaf->identity);
         if (col_id.has_value()) {
-          const BoundSourceLeafIdentity new_id{.source = window_source_id, .column = col_id};
+          const BoundSourceLeafIdentity new_id{.source = window_source_id_, .column = col_id};
           std::optional<BoundExpressionId> new_val;
-          if (leaf->value.has_value()) {
-            auto r = rewrite_expr(rewrite_expr, *leaf->value);
+          if (const std::optional<BoundExpressionId> orig_val = leaf->value; orig_val.has_value()) {
+            auto r = RewriteExpression(*orig_val);
             if (!r.has_value()) {
               return std::unexpected(r.error());
             }
@@ -1698,17 +1542,17 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
           continue;
         }
       } else if (const auto* agg_cap = std::get_if<BoundAggregateContextCapture>(&cap);
-                 agg_cap != nullptr && agg_cap->query == outer_query_id) {
+                 agg_cap != nullptr && agg_cap->query == outer_query_id_) {
         if (const auto* call = std::get_if<BoundAggregateCallExpression>(
-                &impl_->expressions[agg_cap->expression.value()].payload);
-            call != nullptr && local_aggregates.contains(call->invocation.value())) {
-          const auto col_id = find_passthrough_col(std::nullopt, call->invocation);
+                &binder_.impl_->expressions[agg_cap->expression.value()].payload);
+            call != nullptr && local_aggregates_.contains(call->invocation.value())) {
+          const auto col_id = FindPassthroughAggregate(call->invocation);
           if (col_id.has_value()) {
-            auto r = rewrite_expr(rewrite_expr, agg_cap->expression);
+            auto r = RewriteExpression(agg_cap->expression);
             if (!r.has_value()) {
               return std::unexpected(r.error());
             }
-            const BoundSourceLeafIdentity new_id{.source = window_source_id, .column = col_id};
+            const BoundSourceLeafIdentity new_id{.source = window_source_id_, .column = col_id};
             if (FindSourceCapture(std::span{updated_captures}, new_id) == nullptr) {
               updated_captures.emplace_back(BoundSourceCapture{.identity = new_id, .value = *r});
             }
@@ -1720,59 +1564,223 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
     }
     sub.captures = std::move(updated_captures);
     return {};
-  };
+  }
 
-  for (const BoundQueryId sub_id : outer_subqueries) {
-    if (auto r = rewrite_subquery_tree(rewrite_subquery_tree, sub_id); !r.has_value()) {
-      return r;
+  [[nodiscard]] BindExpected<void> RewriteSubqueryTree(BoundQueryId sub_id) {
+    if (!rewritten_subqueries_.insert(sub_id.value()).second) {
+      return {};
+    }
+    BoundQuery& sub = binder_.Query(sub_id);
+    if (sub.recursive != nullptr) {
+      if (auto r = RewriteSubqueryTree(sub.recursive->base_query); !r.has_value()) {
+        return r;
+      }
+      for (const BoundQueryId step_id : sub.recursive->step_queries) {
+        if (auto r = RewriteSubqueryTree(step_id); !r.has_value()) {
+          return r;
+        }
+      }
+    }
+    if (sub.window != nullptr) {
+      if (auto r = RewriteSubqueryTree(sub.window->input_query); !r.has_value()) {
+        return r;
+      }
+    }
+    for (std::size_t c = 0; c < sub.core_count; ++c) {
+      BoundQueryCore& core = binder_.impl_->query_cores[sub.core_begin + c];
+      if (auto* sel = std::get_if<BoundSelectCore>(&core); sel != nullptr) {
+        if (auto r = RewriteSelectCore(*sel); !r.has_value()) {
+          return r;
+        }
+      } else if (auto* vals = std::get_if<BoundValuesCore>(&core); vals != nullptr) {
+        for (auto& row : vals->rows) {
+          for (BoundExpressionId& cell : row) {
+            if (auto r = RewriteExprInPlace(cell); !r.has_value()) {
+              return r;
+            }
+          }
+        }
+      }
+    }
+    for (BoundOrderingTerm& ord : sub.order_by) {
+      if (auto r = RewriteExprInPlace(ord.expression); !r.has_value()) {
+        return r;
+      }
+    }
+    if (sub.limit.has_value()) {
+      BoundLimit& lim = *sub.limit;
+      if (auto r = RewriteExprInPlace(lim.limit); !r.has_value()) {
+        return r;
+      }
+      if (auto r = RewriteOptionalExpr(lim.offset); !r.has_value()) {
+        return r;
+      }
+    }
+    for (BoundResultColumn& col : sub.output_columns) {
+      if (auto r = RewriteExprInPlace(col.expression); !r.has_value()) {
+        return r;
+      }
+    }
+    return RewriteSubqueryCaptures(sub);
+  }
+
+  // Pass B: rewrite outer expressions and correlated subqueries so local leaves, local aggregates,
+  // and window calls read directly from window_source_id_ columns.
+  [[nodiscard]] BindExpected<void> RewriteOuterExpressionsAndSubqueries() {
+    for (BoundResultColumn& col : binder_.impl_->result_columns) {
+      if (auto r = RewriteExprInPlace(col.expression); !r.has_value()) {
+        return r;
+      }
+    }
+    if (has_single_core_order_) {
+      for (BoundOrderingTerm& term : binder_.ActiveQuery().order_by) {
+        if (auto r = RewriteExprInPlace(term.expression); !r.has_value()) {
+          return r;
+        }
+      }
+    }
+    for (const BoundQueryId sub_id : outer_subqueries_) {
+      if (auto r = RewriteSubqueryTree(sub_id); !r.has_value()) {
+        return r;
+      }
+    }
+    return {};
+  }
+
+  // Finalize the outer SelectCore with the single synthetic window_source_id_ table source.
+  void FinalizeOuterCore() {
+    SourceStateList outer_source_states;
+    outer_source_states.push_back(SourceState{
+        .id = window_source_id_,
+        .name = {},
+        .alias = std::nullopt,
+        .table = std::nullopt,
+        .schema_table = false,
+        .subquery = true,
+        .source_column_begin = win_col_begin_,
+        .source_column_count = output_width_,
+    });
+    std::vector<BoundTableSource> outer_table_sources;
+    outer_table_sources.push_back(BoundTableSource{
+        .id = window_source_id_,
+        .kind = BoundSourceKind::Subquery,
+        .table = std::nullopt,
+        .subquery = window_query_id_,
+        .span = {},
+        .join = SourceJoinKind::First,
+        .source_column_begin = win_col_begin_,
+        .source_column_count = output_width_,
+        .on = std::nullopt,
+    });
+
+    binder_.core_metadata_[outer_core_index_] = CoreBindingMetadata{
+        .source_states = std::move(outer_source_states),
+        .source_column_begin = win_col_begin_,
+        .source_column_count = output_width_,
+        .result_definitions = std::move(binder_.impl_->result_definitions),
+    };
+    binder_.impl_->query_cores[outer_core_index_] = BoundSelectCore{
+        .quantifier = binder_.ActiveQuery().destination == BoundQueryDestination::Exists
+                          ? SelectQuantifier::Default
+                          : quantifier_,
+        .table_sources = std::move(outer_table_sources),
+        .source_column_begin = win_col_begin_,
+        .source_column_count = output_width_,
+        .result_columns = std::move(binder_.impl_->result_columns),
+        .where = std::nullopt,
+        .pre_having_where = std::nullopt,
+        .aggregate = std::nullopt,
+    };
+    binder_.impl_->where.reset();
+  }
+
+  StatementBinder& binder_;
+  SelectQuantifier quantifier_;
+  std::optional<BoundExpressionId> pre_having_where_;
+  std::optional<BoundAggregateProgram> aggregate_;
+  std::vector<PendingWindowInvocation> pending_windows_;
+  BoundQueryId outer_query_id_;
+  std::size_t outer_core_index_;
+  bool has_single_core_order_;
+  BoundQueryId window_query_id_;
+  BoundQueryId input_query_id_;
+  std::size_t input_core_index_;
+  std::unordered_set<std::uint32_t> local_aggregates_;
+  std::vector<PassThroughSlot> passthroughs_;
+  std::vector<BoundQueryId> outer_subqueries_;
+  std::unordered_set<std::uint32_t> visited_outer_subqueries_;
+  std::unordered_set<std::uint32_t> collected_exprs_;
+  std::vector<BoundResultColumn> input_columns_;
+  std::unordered_map<std::uint32_t, std::uint32_t> expr_to_input_col_;
+  std::vector<std::pair<BoundSourceLeafIdentity, std::uint32_t>> leaf_to_input_col_;
+  std::vector<BoundWindowInvocation> bound_invocations_;
+  SourceStateList input_source_states_;
+  BoundSourceId window_source_id_{0};
+  std::size_t win_col_begin_ = 0U;
+  std::size_t output_width_ = 0U;
+  std::unordered_map<std::uint32_t, BoundExpressionId> rewritten_cache_;
+  std::unordered_set<std::uint32_t> rewritten_subqueries_;
+};
+
+BindExpected<void> StatementBinder::RewriteWindowSelectCore(
+    SelectQuantifier quantifier, std::optional<BoundExpressionId> pre_having_where,
+    std::optional<BoundAggregateProgram> aggregate) {
+  if (ActiveQuery().destination == BoundQueryDestination::Exists && !binding_only_ &&
+      active_query_has_set_compound_) {
+    const NameScopeView names = CurrentNameScope(BindScope{
+        .source_columns = true,
+        .result_aliases = false,
+        .aggregates = AggregatePermission::Allowed,
+        .windows = WindowPermission::Allowed,
+        .requires_value = true,
+    });
+    if (auto validated = ValidateResultDefinitionsInSyntaxOrder(names); !validated.has_value()) {
+      return validated;
     }
   }
 
-  // Finalize the outer SelectCore with the single synthetic window_source_id table source.
-  SourceStateList outer_source_states;
-  outer_source_states.push_back(SourceState{
-      .id = window_source_id,
-      .name = {},
-      .alias = std::nullopt,
-      .table = std::nullopt,
-      .schema_table = false,
-      .subquery = true,
-      .source_column_begin = win_col_begin,
-      .source_column_count = output_width,
+  auto& cold = EnsureCold();
+  std::vector<PendingWindowInvocation> pending_windows = std::move(cold.active_windows);
+  cold.active_windows.clear();
+  cold.active_named_windows.clear();
+
+  if (impl_->nested_queries.size() + 2U >= std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(
+        BinderError(BindErrorCode::InternalInvariant, {}, "bound query identity overflow"));
+  }
+  const BoundQueryId outer_query_id = active_query_;
+  const BoundQueryId window_query_id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
+  impl_->nested_queries.push_back(BoundQuery{
+      .id = window_query_id,
+      .parent = outer_query_id,
+      .destination = BoundQueryDestination::Materialized,
   });
-  std::vector<BoundTableSource> outer_table_sources;
-  outer_table_sources.push_back(BoundTableSource{
-      .id = window_source_id,
-      .kind = BoundSourceKind::Subquery,
-      .table = std::nullopt,
-      .subquery = window_query_id,
-      .span = {},
-      .join = SourceJoinKind::First,
-      .source_column_begin = win_col_begin,
-      .source_column_count = output_width,
-      .on = std::nullopt,
+  const BoundQueryId input_query_id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
+  impl_->nested_queries.push_back(BoundQuery{
+      .id = input_query_id,
+      .parent = window_query_id,
+      .destination = BoundQueryDestination::Materialized,
   });
 
-  core_metadata_[outer_core_index] = CoreBindingMetadata{
-      .source_states = std::move(outer_source_states),
-      .source_column_begin = win_col_begin,
-      .source_column_count = output_width,
-      .result_definitions = std::move(impl_->result_definitions),
+  const std::size_t input_core_index = impl_->query_cores.size();
+  impl_->query_cores.emplace_back();
+  core_metadata_.emplace_back();
+  Query(input_query_id).core_begin = input_core_index;
+  Query(input_query_id).core_count = 1U;
+
+  WindowSelectCoreRewriter rewriter{
+      *this,
+      quantifier,
+      pre_having_where,
+      std::move(aggregate),
+      std::move(pending_windows),
+      WindowSelectCoreRewriter::Ids{
+          .window_query = window_query_id,
+          .input_query = input_query_id,
+          .input_core_index = input_core_index,
+      },
   };
-  impl_->query_cores[outer_core_index] = BoundSelectCore{
-      .quantifier = ActiveQuery().destination == BoundQueryDestination::Exists
-                        ? SelectQuantifier::Default
-                        : quantifier,
-      .table_sources = std::move(outer_table_sources),
-      .source_column_begin = win_col_begin,
-      .source_column_count = output_width,
-      .result_columns = std::move(impl_->result_columns),
-      .where = std::nullopt,
-      .pre_having_where = std::nullopt,
-      .aggregate = std::nullopt,
-  };
-  impl_->where.reset();
-  return {};
+  return rewriter.Run();
 }
 
 }  // namespace modern_sqlite::binder_detail
