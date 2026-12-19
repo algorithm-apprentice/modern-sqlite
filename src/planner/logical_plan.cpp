@@ -1026,6 +1026,12 @@ class LogicalPlanBuilder final {
   }
 
  private:
+  template <typename T>
+  [[nodiscard]] static LogicalNodeId EmplaceNode(std::vector<LogicalNode>& nodes, T&& payload) {
+    nodes.emplace_back().payload.emplace<std::remove_cvref_t<T>>(std::forward<T>(payload));
+    return LogicalNodeId{static_cast<std::uint32_t>(nodes.size() - 1U)};
+  }
+
   [[nodiscard]] static LogicalExpected<void> BuildQuery(LogicalPlanErrorSlot& error_slot,
                                                         const BoundQueryView& bound_select,
                                                         LogicalQueryPlan* impl,
@@ -1077,15 +1083,11 @@ class LogicalPlanBuilder final {
         }
       }
       impl->nodes.reserve(2U);
-      impl->nodes.push_back(LogicalNode{
-          .payload =
-              LogicalRecursiveNode{
-                  .base_query = recursive->base_query,
-                  .step_queries = recursive->step_queries,
-              },
-      });
-      impl->nodes.push_back(LogicalNode{.payload = LogicalOutputNode{.input = LogicalNodeId{0}}});
-      impl->root = LogicalNodeId{1};
+      static_cast<void>(EmplaceNode(impl->nodes, LogicalRecursiveNode{
+                                                     .base_query = recursive->base_query,
+                                                     .step_queries = recursive->step_queries,
+                                                 }));
+      impl->root = EmplaceNode(impl->nodes, LogicalOutputNode{.input = LogicalNodeId{0}});
       return {};
     }
     if (const auto& window = bound_select.query().window; window != nullptr) {
@@ -1147,11 +1149,10 @@ class LogicalPlanBuilder final {
         }
       }
       impl->nodes.reserve(2U);
-      impl->nodes.push_back(LogicalNode{
-          .payload = LogicalWindowNode{.input_query = window->input_query},
-      });
-      impl->nodes.push_back(LogicalNode{.payload = LogicalOutputNode{.input = LogicalNodeId{0}}});
-      impl->root = LogicalNodeId{1};
+      static_cast<void>(EmplaceNode(impl->nodes, LogicalWindowNode{
+                                                     .input_query = window->input_query,
+                                                 }));
+      impl->root = EmplaceNode(impl->nodes, LogicalOutputNode{.input = LogicalNodeId{0}});
       return {};
     }
     if (IsAdvancedQuery(bound_select)) {
@@ -1170,52 +1171,37 @@ class LogicalPlanBuilder final {
 
     const auto sources = bound_select.table_sources();
     const BoundTableSource* source = sources.empty() ? nullptr : &sources.front();
+    LogicalNodeId input{0};
     if (source == nullptr) {
-      impl->nodes.push_back(LogicalNode{.payload = LogicalSingleRowNode{}});
+      input = EmplaceNode(impl->nodes, LogicalSingleRowNode{});
     } else {
-      impl->nodes.push_back(LogicalNode{
-          .payload =
-              LogicalScanNode{
-                  .source = source->id,
-                  .source_kind = source->kind,
-                  .table = source->table,
-                  .subquery = source->subquery,
-              },
-      });
+      input = EmplaceNode(impl->nodes, LogicalScanNode{
+                                           .source = source->id,
+                                           .source_kind = source->kind,
+                                           .table = source->table,
+                                           .subquery = source->subquery,
+                                       });
     }
 
-    LogicalNodeId input{0};
     if (const std::optional<BoundExpressionId> predicate = bound_select.where_expression();
         predicate.has_value()) {
-      impl->nodes.push_back(LogicalNode{
-          .payload =
-              LogicalFilterNode{
-                  .input = input,
-                  .predicate = *predicate,
-              },
-      });
-      input = LogicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
+      input = EmplaceNode(impl->nodes, LogicalFilterNode{
+                                           .input = input,
+                                           .predicate = *predicate,
+                                       });
     }
 
     if (aggregate != nullptr) {
-      impl->nodes.push_back(LogicalNode{
-          .payload =
-              LogicalAggregateNode{
-                  .input = input,
-                  .core_index = 0,
-              },
-      });
-      input = LogicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
+      input = EmplaceNode(impl->nodes, LogicalAggregateNode{
+                                           .input = input,
+                                           .core_index = 0,
+                                       });
       if (aggregate->having.has_value()) {
-        impl->nodes.push_back(LogicalNode{
-            .payload =
-                LogicalHavingNode{
-                    .input = input,
-                    .core_index = 0,
-                    .predicate = *aggregate->having,
-                },
-        });
-        input = LogicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
+        input = EmplaceNode(impl->nodes, LogicalHavingNode{
+                                             .input = input,
+                                             .core_index = 0,
+                                             .predicate = *aggregate->having,
+                                         });
       }
     }
 
@@ -1224,40 +1210,30 @@ class LogicalPlanBuilder final {
       if (!layout.has_value()) {
         return std::unexpected{layout.error()};
       }
-      impl->nodes.push_back(LogicalNode{
-          .payload =
-              LogicalOrderNode{
-                  .input = input,
-                  .terms = std::move(layout->terms),
-                  .payload_expressions = std::move(layout->payload_expressions),
-                  .output_fields = std::move(layout->output_fields),
-                  .schedule = bound_select.limit() == nullptr
-                                  ? OrderEvaluationSchedule::PayloadThenKeys
-                                  : OrderEvaluationSchedule::KeysThenAdmissionThenPayload,
-              },
-      });
-      input = LogicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
+      input = EmplaceNode(
+          impl->nodes, LogicalOrderNode{
+                           .input = input,
+                           .terms = std::move(layout->terms),
+                           .payload_expressions = std::move(layout->payload_expressions),
+                           .output_fields = std::move(layout->output_fields),
+                           .schedule = bound_select.limit() == nullptr
+                                           ? OrderEvaluationSchedule::PayloadThenKeys
+                                           : OrderEvaluationSchedule::KeysThenAdmissionThenPayload,
+                       });
     }
 
     if (const BoundLimit* limit = bound_select.limit(); limit != nullptr) {
-      impl->nodes.push_back(LogicalNode{
-          .payload =
-              LogicalLimitNode{
-                  .input = input,
-                  .limit = limit->limit,
-                  .offset = limit->offset,
-              },
-      });
-      input = LogicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
+      input = EmplaceNode(impl->nodes, LogicalLimitNode{
+                                           .input = input,
+                                           .limit = limit->limit,
+                                           .offset = limit->offset,
+                                       });
     }
 
     if (ordered) {
-      impl->nodes.push_back(LogicalNode{
-          .payload =
-              LogicalOutputNode{
-                  .input = input,
-              },
-      });
+      input = EmplaceNode(impl->nodes, LogicalOutputNode{
+                                           .input = input,
+                                       });
     } else {
       std::vector<BoundExpressionId> projections =
           pool != nullptr ? pool->TakeProjections() : std::vector<BoundExpressionId>{};
@@ -1265,15 +1241,12 @@ class LogicalPlanBuilder final {
       for (const BoundResultColumn& result : bound_select.result_columns()) {
         projections.push_back(result.expression);
       }
-      impl->nodes.push_back(LogicalNode{
-          .payload =
-              LogicalProjectionNode{
-                  .input = input,
-                  .expressions = std::move(projections),
-              },
-      });
+      input = EmplaceNode(impl->nodes, LogicalProjectionNode{
+                                           .input = input,
+                                           .expressions = std::move(projections),
+                                       });
     }
-    impl->root = LogicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
+    impl->root = input;
 
 #ifndef NDEBUG
     if (LogicalExpected<void> validated =
@@ -1302,9 +1275,8 @@ class LogicalPlanBuilder final {
     }
     impl->nodes.reserve(estimated_nodes);
 
-    const auto append = [&impl](LogicalNode node) {
-      impl->nodes.push_back(std::move(node));
-      return LogicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
+    const auto append = [&impl]<typename T>(T&& payload) {
+      return EmplaceNode(impl->nodes, std::forward<T>(payload));
     };
 
     compiler_detail::SmallBuffer<LogicalNodeId, 8U> core_roots;
@@ -1312,8 +1284,7 @@ class LogicalPlanBuilder final {
     for (std::size_t core_index = 0; core_index < bound_select.query_cores().size(); ++core_index) {
       const BoundQueryCore& core = bound_select.query_cores()[core_index];
       if (std::holds_alternative<BoundValuesCore>(core)) {
-        core_roots.push_back(
-            append(LogicalNode{.payload = LogicalValuesNode{.core_index = core_index}}));
+        core_roots.push_back(append(LogicalValuesNode{.core_index = core_index}));
         continue;
       }
 
@@ -1321,61 +1292,46 @@ class LogicalPlanBuilder final {
       LogicalNodeId input{0};
       if (!select.table_sources.empty()) {
         for (const BoundTableSource& source : select.table_sources) {
-          const auto scan = append(LogicalNode{
-              .payload =
-                  LogicalScanNode{
-                      .core_index = core_index,
-                      .source = source.id,
-                      .source_kind = source.kind,
-                      .table = source.table,
-                      .subquery = source.subquery,
-                  },
+          const auto scan = append(LogicalScanNode{
+              .core_index = core_index,
+              .source = source.id,
+              .source_kind = source.kind,
+              .table = source.table,
+              .subquery = source.subquery,
           });
           if (source.join == SourceJoinKind::First) {
             input = scan;
           } else {
-            input = append(LogicalNode{
-                .payload =
-                    LogicalJoinNode{
-                        .left = input,
-                        .right = scan,
-                        .core_index = core_index,
-                        .join = source.join,
-                        .on = source.on,
-                    },
+            input = append(LogicalJoinNode{
+                .left = input,
+                .right = scan,
+                .core_index = core_index,
+                .join = source.join,
+                .on = source.on,
             });
           }
         }
       } else {
-        input = append(LogicalNode{.payload = LogicalSingleRowNode{.core_index = core_index}});
+        input = append(LogicalSingleRowNode{.core_index = core_index});
       }
 
       if (select.where.has_value()) {
-        input = append(LogicalNode{
-            .payload =
-                LogicalFilterNode{
-                    .input = input,
-                    .predicate = *select.where,
-                },
+        input = append(LogicalFilterNode{
+            .input = input,
+            .predicate = *select.where,
         });
       }
 
       if (select.aggregate.has_value()) {
-        input = append(LogicalNode{
-            .payload =
-                LogicalAggregateNode{
-                    .input = input,
-                    .core_index = core_index,
-                },
+        input = append(LogicalAggregateNode{
+            .input = input,
+            .core_index = core_index,
         });
         if (select.aggregate->having.has_value()) {
-          input = append(LogicalNode{
-              .payload =
-                  LogicalHavingNode{
-                      .input = input,
-                      .core_index = core_index,
-                      .predicate = *select.aggregate->having,
-                  },
+          input = append(LogicalHavingNode{
+              .input = input,
+              .core_index = core_index,
+              .predicate = *select.aggregate->having,
           });
         }
       }
@@ -1386,13 +1342,10 @@ class LogicalPlanBuilder final {
       for (const BoundResultColumn& result : select.result_columns) {
         projections.push_back(result.expression);
       }
-      input = append(LogicalNode{
-          .payload =
-              LogicalProjectionNode{
-                  .input = input,
-                  .core_index = core_index,
-                  .expressions = std::move(projections),
-              },
+      input = append(LogicalProjectionNode{
+          .input = input,
+          .core_index = core_index,
+          .expressions = std::move(projections),
       });
 
       if (select.quantifier == SelectQuantifier::Distinct) {
@@ -1401,13 +1354,10 @@ class LogicalPlanBuilder final {
         if (!collations.has_value()) {
           return std::unexpected{collations.error()};
         }
-        input = append(LogicalNode{
-            .payload =
-                LogicalDistinctNode{
-                    .input = input,
-                    .core_index = core_index,
-                    .collations = std::move(*collations),
-                },
+        input = append(LogicalDistinctNode{
+            .input = input,
+            .core_index = core_index,
+            .collations = std::move(*collations),
         });
       }
       core_roots.push_back(input);
@@ -1419,14 +1369,11 @@ class LogicalPlanBuilder final {
           bound_select.compound_collations().begin(),
           bound_select.compound_collations().end(),
       };
-      input = append(LogicalNode{
-          .payload =
-              LogicalCompoundNode{
-                  .left = input,
-                  .right = core_roots[index + 1U],
-                  .operation = bound_select.compound_operators()[index],
-                  .collations = std::move(collations),
-              },
+      input = append(LogicalCompoundNode{
+          .left = input,
+          .right = core_roots[index + 1U],
+          .operation = bound_select.compound_operators()[index],
+          .collations = std::move(collations),
       });
     }
 
@@ -1436,30 +1383,24 @@ class LogicalPlanBuilder final {
       if (!layout.has_value()) {
         return std::unexpected{layout.error()};
       }
-      input = append(LogicalNode{
-          .payload =
-              LogicalAdvancedOrderNode{
-                  .input = input,
-                  .terms = std::move(layout->terms),
-                  .core_layouts = std::move(layout->core_layouts),
-                  .set_then_order = layout->set_then_order,
-              },
+      input = append(LogicalAdvancedOrderNode{
+          .input = input,
+          .terms = std::move(layout->terms),
+          .core_layouts = std::move(layout->core_layouts),
+          .set_then_order = layout->set_then_order,
       });
     }
 
     if (const BoundLimit* limit = bound_select.limit(); limit != nullptr) {
-      input = append(LogicalNode{
-          .payload =
-              LogicalLimitNode{
-                  .input = input,
-                  .limit = limit->limit,
-                  .offset = limit->offset,
-              },
+      input = append(LogicalLimitNode{
+          .input = input,
+          .limit = limit->limit,
+          .offset = limit->offset,
       });
     }
 
     if (!bound_select.order_by().empty()) {
-      input = append(LogicalNode{.payload = LogicalOutputNode{.input = input}});
+      input = append(LogicalOutputNode{.input = input});
     }
     impl->root = input;
 
@@ -1659,19 +1600,59 @@ class LogicalStatementPlanBuilder final {
   }
 
  private:
-  [[nodiscard]] static bool BoundStatementIsValid(const BoundStatement& statement) {
+  [[nodiscard]] static bool BoundStatementIsValid(const BoundStatement& statement) noexcept {
+    static_assert(std::variant_size_v<BoundStatement> == 23U);
     if (statement.valueless_by_exception()) {
       return false;
     }
-    return std::visit(
-        [](const auto& value) noexcept {
-          if constexpr (requires { value.valid(); }) {
-            return value.valid();
-          } else {
-            return true;
-          }
-        },
-        statement);
+    switch (statement.index()) {
+      case 0U: {
+        const auto* v = std::get_if<BoundSelect>(&statement);
+        return v != nullptr && v->valid();
+      }
+      case 1U: {
+        const auto* v = std::get_if<BoundInsert>(&statement);
+        return v != nullptr && v->valid();
+      }
+      case 2U: {
+        const auto* v = std::get_if<BoundUpdate>(&statement);
+        return v != nullptr && v->valid();
+      }
+      case 3U: {
+        const auto* v = std::get_if<BoundDelete>(&statement);
+        return v != nullptr && v->valid();
+      }
+      case 4U: {
+        const auto* v = std::get_if<BoundCreateTable>(&statement);
+        return v != nullptr && v->valid();
+      }
+      case 5U: {
+        const auto* v = std::get_if<BoundCreateTableAsSelect>(&statement);
+        return v != nullptr && v->valid();
+      }
+      case 6U: {
+        const auto* v = std::get_if<BoundCreateIndex>(&statement);
+        return v != nullptr && v->valid();
+      }
+      case 7U: {
+        const auto* v = std::get_if<BoundCreateVirtualTable>(&statement);
+        return v != nullptr && v->valid();
+      }
+      case 9U: {
+        const auto* v = std::get_if<BoundDropObject>(&statement);
+        return v != nullptr && v->valid();
+      }
+      case 10U: {
+        const auto* v = std::get_if<BoundReindex>(&statement);
+        return v != nullptr && v->valid();
+      }
+      case 13U: {
+        const auto* v = std::get_if<BoundAnalyze>(&statement);
+        return v != nullptr && v->valid();
+      }
+      default:
+        return true;
+    }
   }
 
   template <typename Payload>

@@ -223,21 +223,22 @@ struct PhysicalCoveringIndexExpression {
 
 struct PhysicalIndexScanNode {
   std::size_t core_index = 0;
-  BoundSourceId source{0};
   TableId table{};
-  RootPageId table_root_page{};
   IndexId index{};
-  RootPageId index_root_page{};
   std::vector<PhysicalIndexEquality> equalities{};
-  OptionalBox<PhysicalIndexRange> range{};
-  bool covering = false;
   std::vector<PhysicalCoveringIndexExpression> covering_expressions{};
+  OptionalBox<PhysicalIndexRange> range{};
+  BoundSourceId source{0};
+  RootPageId table_root_page{};
+  RootPageId index_root_page{};
   PhysicalScanDirection direction = PhysicalScanDirection::Forward;
+  bool covering = false;
   bool two_pass_null_order = false;
   bool like_blob_fallback = false;
 
   bool operator==(const PhysicalIndexScanNode&) const noexcept = default;
 };
+static_assert(sizeof(PhysicalIndexScanNode) <= 96U);
 
 struct PhysicalAutomaticRange {
   ColumnId column{0};
@@ -251,19 +252,20 @@ struct PhysicalAutomaticRange {
 
 struct PhysicalAutomaticIndexNode {
   std::size_t core_index = 0;
-  BoundSourceId source{0};
-  BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
-  std::optional<TableId> table{};
-  RootPageId table_root_page{};
-  std::optional<BoundQueryId> subquery{};
   std::vector<PhysicalIndexEquality> equalities{};
-  OptionalBox<PhysicalAutomaticRange> range{};
   std::vector<ColumnId> covering_columns{};
   std::vector<BoundExpressionId> construction_predicates{};
+  OptionalBox<PhysicalAutomaticRange> range{};
+  BoundSourceId source{0};
+  RootPageId table_root_page{};
+  CompactOptionalCatalogId<TableId> table{};
+  CompactOptionalBoundId<BoundQueryIdTag> subquery{};
+  BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
   PhysicalScanDirection direction = PhysicalScanDirection::Forward;
 
   bool operator==(const PhysicalAutomaticIndexNode&) const noexcept = default;
 };
+static_assert(sizeof(PhysicalAutomaticIndexNode) <= 112U);
 
 struct PhysicalGuardNode {
   PhysicalNodeId input;

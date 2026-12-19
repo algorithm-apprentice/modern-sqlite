@@ -576,8 +576,8 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
     }
     if (!col.column.has_value()) {
       source_constrained_rowid_mask_ |= SourceBit(col.source_position);
-    } else if (col.column->value < 63U) {
-      source_constrained_cols_[col.source_position] |= (std::uint64_t{1} << col.column->value);
+    } else if ((*col.column).value < 63U) {
+      source_constrained_cols_[col.source_position] |= (std::uint64_t{1} << (*col.column).value);
     } else {
       source_constrained_cols_[col.source_position] |= kColumnMaskWildcard;
     }
@@ -602,7 +602,7 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
           const bool commuted = !term.left_is_column;
           const auto col = commuted ? term.right_column : term.left_column;
           if (col.has_value()) {
-            if (col->column.has_value() && col->column->value >= kRowIdColumnKey) {
+            if (col->column.has_value() && (*col->column).value >= kRowIdColumnKey) {
               cache_comparisons = false;
               comparison_entries_.clear();
             } else {
@@ -651,7 +651,7 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
         if (op != SqlComparison::NotEqual && op != SqlComparison::IsNot) {
           if (cache_comparisons) {
             if (term.right_column->column.has_value() &&
-                term.right_column->column->value >= kRowIdColumnKey) {
+                (*term.right_column->column).value >= kRowIdColumnKey) {
               cache_comparisons = false;
               comparison_entries_.clear();
             } else {
@@ -733,8 +733,8 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
   const auto note_order_expr = [&](BoundExpressionId expr_id) {
     const auto col = LoopColumnOf(bound_, core_, expr_id);
     if (col.has_value() && col->source_position < source_count && col->column.has_value() &&
-        col->column->value < 63U) {
-      source_order_cols_[col->source_position] |= (std::uint64_t{1} << col->column->value);
+        (*col->column).value < 63U) {
+      source_order_cols_[col->source_position] |= (std::uint64_t{1} << (*col->column).value);
     } else {
       for (std::size_t p = 0U; p < source_count; ++p) {
         source_order_cols_[p] |= kColumnMaskWildcard;
@@ -742,21 +742,22 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
     }
   };
   if (!order_terms_.empty()) {
-    order_expr_ids_.reserve(order_terms_.size());
-    order_columns_.reserve(order_terms_.size());
-    order_fixed_.resize(order_terms_.size());
-    order_dep_masks_.reserve(order_terms_.size());
+    WhereOrderAnalysis& oa = order_analysis_.emplace();
+    oa.expr_ids.reserve(order_terms_.size());
+    oa.columns.reserve(order_terms_.size());
+    oa.fixed.resize(order_terms_.size());
+    oa.dep_masks.reserve(order_terms_.size());
     order_const_mask_ = 0U;
     for (std::size_t term_idx = 0U; term_idx < order_terms_.size(); ++term_idx) {
       const BoundOrderingTerm& order_term = order_terms_[term_idx];
       const BoundExpressionId expr_id = OrderExpression(order_term);
-      order_expr_ids_.push_back(expr_id.value());
+      oa.expr_ids.push_back(expr_id.value());
       const auto col = LoopColumnOf(bound_, core_, expr_id);
-      order_columns_.push_back(col);
+      oa.columns.push_back(col);
       if (order_candidates_) {
         if (col.has_value() && col->source_position < source_count && col->column.has_value() &&
-            col->column->value < 63U) {
-          source_order_cols_[col->source_position] |= (std::uint64_t{1} << col->column->value);
+            (*col->column).value < 63U) {
+          source_order_cols_[col->source_position] |= (std::uint64_t{1} << (*col->column).value);
         } else {
           for (std::size_t p = 0U; p < source_count; ++p) {
             source_order_cols_[p] |= kColumnMaskWildcard;
@@ -767,7 +768,7 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
         PrecomputeOrderTermFixedPrereqs(term_idx);
       }
       const auto deps = ExpressionSourceMask(bound_, core_.table_sources, expr_id);
-      order_dep_masks_.push_back(deps);
+      oa.dep_masks.push_back(deps);
       if (deps.has_value() && *deps == 0U && IsOrderingConstant(bound_, expr_id)) {
         order_const_mask_ |= SourceBit(term_idx);
       }
@@ -917,9 +918,10 @@ LoopColumnReference WhereLoopBuilder::IndexColumn(std::size_t position,
   const auto& source = core_.table_sources[position];
   const auto& table = catalog_->table(AssumePresent(source.table));
   return LoopColumnReference{
-      .source_position = position,
-      .column =
-          column == nullptr || table.rowid_alias == *column ? std::nullopt : std::optional{*column},
+      .source_position = static_cast<std::uint32_t>(position),
+      .column = column == nullptr || table.rowid_alias == *column
+                    ? CompactOptionalCatalogId<ColumnId>{std::nullopt}
+                    : CompactOptionalCatalogId<ColumnId>{*column},
   };
 }
 
@@ -947,6 +949,7 @@ bool WhereLoopBuilder::IsOneRowLoop(const WhereLoopHeader& loop,
 
 WherePathOrder WhereLoopBuilder::PathSatisfiesOrder(std::span<const std::uint16_t> prefix,
                                                     std::size_t last, PathOrderScope scope) {
+  const WhereOrderAnalysis& oa = AssumePresent(order_analysis_);
   WherePathOrder result{.prefix = std::nullopt};
   SourceMask satisfied = 0;
   const SourceMask complete = (SourceMask{1} << order_terms_.size()) - 1U;
@@ -967,9 +970,9 @@ WherePathOrder WhereLoopBuilder::PathSatisfiesOrder(std::span<const std::uint16_
       if ((satisfied & bit) != 0U) {
         continue;
       }
-      if (const auto& col = order_columns_[term]; col.has_value()) {
+      if (const auto& col = oa.columns[term]; col.has_value()) {
         if (col->source_position == loop.source_position) {
-          for (const SourceMask prereq : order_fixed_[term].prereqs) {
+          for (const SourceMask prereq : oa.fixed[term].prereqs) {
             if ((prereq & ~ready) == 0U) {
               satisfied |= bit;
               break;
@@ -1016,7 +1019,7 @@ WherePathOrder WhereLoopBuilder::PathSatisfiesOrder(std::span<const std::uint16_
                              : LoopColumnReference{.source_position = loop.source_position};
         const CatalogColumn* column =
             catalog_table != nullptr && !is_expr_term && available.column.has_value()
-                ? &catalog_table->columns[available.column->value]
+                ? &catalog_table->columns[(*available.column).value]
                 : nullptr;
         if (is_expr_term ||
             (column != nullptr && !column->effective_not_null_conflict.has_value())) {
@@ -1032,15 +1035,15 @@ WherePathOrder WhereLoopBuilder::PathSatisfiesOrder(std::span<const std::uint16_
           const auto& order = order_terms_[requested];
           if (is_expr_term) {
             const auto& schema_expr = std::get<SchemaExpression>(index->terms[position].target);
-            match = BoundExpressionMatchesIndexExpression(
-                        bound_, source.id, *source.table, schema_expr,
-                        BoundExpressionId{order_expr_ids_[requested]}) &&
-                    CatalogNamesEqual(collations_[order.collation.value()].name,
-                                      index->terms[position].collation_name);
+            match =
+                BoundExpressionMatchesIndexExpression(bound_, source.id, *source.table, schema_expr,
+                                                      BoundExpressionId{oa.expr_ids[requested]}) &&
+                CatalogNamesEqual(collations_[order.collation.value()].name,
+                                  index->terms[position].collation_name);
           } else {
-            const auto& needed = order_columns_[requested];
+            const auto& needed = oa.columns[requested];
             match = needed.has_value() && *needed == available;
-            if (match && column != nullptr) {
+            if (match && index != nullptr && column != nullptr) {
               match = CatalogNamesEqual(collations_[order.collation.value()].name,
                                         index->terms[position].collation_name);
             }
@@ -1090,7 +1093,7 @@ WherePathOrder WhereLoopBuilder::PathSatisfiesOrder(std::span<const std::uint16_
         if ((satisfied & bit) != 0U) {
           continue;
         }
-        const auto dependencies = order_dep_masks_[term];
+        const auto dependencies = oa.dep_masks[term];
         if (dependencies.has_value() && (*dependencies & ~distinct_sources) == 0U &&
             (*dependencies != 0U || (order_const_mask_ & bit) != 0U)) {
           satisfied |= bit;
@@ -1209,10 +1212,10 @@ void MarkTransitivelySatisfiedEqualities(
       return TypeAffinity::Integer;
     }
     const CatalogTable& table = bound.catalog()->table(*table_id);
-    if (ref.column->value >= table.columns.size()) {
+    if ((*ref.column).value >= table.columns.size()) {
       return std::nullopt;
     }
-    return table.columns[ref.column->value].affinity;
+    return table.columns[(*ref.column).value].affinity;
   };
 
   for (std::size_t term_index = 0U; term_index < analysis.terms.size(); ++term_index) {
@@ -1252,7 +1255,10 @@ void MarkTransitivelySatisfiedEqualities(
       }
       if (const auto* rowid = std::get_if<RowIdCandidatePlan>(payload);
           rowid != nullptr && !rowid->in_source.has_value() && rowid->selected_term == term_index) {
-        const LoopColumnReference candidate{.source_position = src_a, .column = std::nullopt};
+        const LoopColumnReference candidate{
+            .source_position = static_cast<std::uint32_t>(src_a),
+            .column = std::nullopt,
+        };
         if (CatalogNamesEqual("BINARY", term_coll) &&
             catalog_col_affinity(candidate) == target_aff) {
           seek_col = candidate;
@@ -1265,9 +1271,10 @@ void MarkTransitivelySatisfiedEqualities(
               eq.predicate == term.predicate && eq.conjunct_position == term.conjunct_position &&
               CatalogNamesEqual(eq.collation_name, term_coll)) {
             const LoopColumnReference candidate{
-                .source_position = src_a,
-                .column =
-                    table_a.rowid_alias == eq.column ? std::nullopt : std::optional{eq.column},
+                .source_position = static_cast<std::uint32_t>(src_a),
+                .column = table_a.rowid_alias == eq.column
+                              ? CompactOptionalCatalogId<ColumnId>{std::nullopt}
+                              : CompactOptionalCatalogId<ColumnId>{eq.column},
             };
             if (catalog_col_affinity(candidate) == target_aff) {
               seek_col = candidate;
@@ -1808,40 +1815,55 @@ OptimizerExpected<PhysicalFilterNode> PublishJoinedFilter(OptimizerErrorSlot& er
 }
 
 bool MatchesJoinedAccess(const PhysicalNode& actual, const PhysicalNodePayload& expected) {
-  return std::visit(
-      [&](const auto& node) {
-        using Node = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<Node, PhysicalTableScanNode> ||
-                      std::is_same_v<Node, PhysicalRowIdLookupNode> ||
-                      std::is_same_v<Node, PhysicalRowIdRangeNode> ||
-                      std::is_same_v<Node, PhysicalIndexScanNode> ||
-                      std::is_same_v<Node, PhysicalAutomaticIndexNode>) {
-          const auto* value = std::get_if<Node>(&actual.payload);
-          return value != nullptr && *value == node;
-        } else {
-          return false;
-        }
-      },
-      expected);
+  if (actual.payload.index() != expected.index()) {
+    return false;
+  }
+  switch (static_cast<PhysicalNodeKind>(expected.index())) {
+    case PhysicalNodeKind::TableScan:
+      return std::get<PhysicalTableScanNode>(actual.payload) ==
+             std::get<PhysicalTableScanNode>(expected);
+    case PhysicalNodeKind::RowIdLookup:
+      return std::get<PhysicalRowIdLookupNode>(actual.payload) ==
+             std::get<PhysicalRowIdLookupNode>(expected);
+    case PhysicalNodeKind::RowIdRange:
+      return std::get<PhysicalRowIdRangeNode>(actual.payload) ==
+             std::get<PhysicalRowIdRangeNode>(expected);
+    case PhysicalNodeKind::IndexScan:
+      return std::get<PhysicalIndexScanNode>(actual.payload) ==
+             std::get<PhysicalIndexScanNode>(expected);
+    case PhysicalNodeKind::AutomaticIndex:
+      return std::get<PhysicalAutomaticIndexNode>(actual.payload) ==
+             std::get<PhysicalAutomaticIndexNode>(expected);
+    default:
+      return false;
+  }
 }
 
 bool MatchesNonjoinedAccess(const PhysicalNode& actual, const PhysicalNodePayload& expected) {
-  return std::visit(
-      [&](const auto& node) {
-        using Node = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<Node, PhysicalEmptyNode> ||
-                      std::is_same_v<Node, PhysicalSingleRowNode> ||
-                      std::is_same_v<Node, PhysicalTableScanNode> ||
-                      std::is_same_v<Node, PhysicalRowIdLookupNode> ||
-                      std::is_same_v<Node, PhysicalRowIdRangeNode> ||
-                      std::is_same_v<Node, PhysicalIndexScanNode>) {
-          const auto* value = std::get_if<Node>(&actual.payload);
-          return value != nullptr && *value == node;
-        } else {
-          return false;
-        }
-      },
-      expected);
+  if (actual.payload.index() != expected.index()) {
+    return false;
+  }
+  switch (static_cast<PhysicalNodeKind>(expected.index())) {
+    case PhysicalNodeKind::Empty:
+      return std::get<PhysicalEmptyNode>(actual.payload) == std::get<PhysicalEmptyNode>(expected);
+    case PhysicalNodeKind::SingleRow:
+      return std::get<PhysicalSingleRowNode>(actual.payload) ==
+             std::get<PhysicalSingleRowNode>(expected);
+    case PhysicalNodeKind::TableScan:
+      return std::get<PhysicalTableScanNode>(actual.payload) ==
+             std::get<PhysicalTableScanNode>(expected);
+    case PhysicalNodeKind::RowIdLookup:
+      return std::get<PhysicalRowIdLookupNode>(actual.payload) ==
+             std::get<PhysicalRowIdLookupNode>(expected);
+    case PhysicalNodeKind::RowIdRange:
+      return std::get<PhysicalRowIdRangeNode>(actual.payload) ==
+             std::get<PhysicalRowIdRangeNode>(expected);
+    case PhysicalNodeKind::IndexScan:
+      return std::get<PhysicalIndexScanNode>(actual.payload) ==
+             std::get<PhysicalIndexScanNode>(expected);
+    default:
+      return false;
+  }
 }
 
 bool MatchesIndexScan(

@@ -734,5 +734,28 @@ TEST(LogicalPlan, OrdersSourceFreeQueriesWithoutPayloadDuplication) {
   EXPECT_TRUE(std::holds_alternative<LogicalOutputNode>(plan.nodes()[3].payload));
 }
 
+TEST(LogicalPlan, StatementBuilderRejectsInvalidBoundDdlAlternatives) {
+  {
+    const auto res = BuildLogicalStatementPlan(BoundStatement{BoundCreateTableAsSelect{}});
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(LogicalPlanErrorCode::InvalidInput, res.error().code);
+  }
+  {
+    const auto res = BuildLogicalStatementPlan(BoundStatement{BoundCreateVirtualTable{}});
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(LogicalPlanErrorCode::InvalidInput, res.error().code);
+  }
+  {
+    const auto res = BuildLogicalStatementPlan(BoundStatement{BoundDropObject{}});
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(LogicalPlanErrorCode::InvalidInput, res.error().code);
+  }
+  {
+    const auto res = BuildLogicalStatementPlan(BoundStatement{BoundReindex{}});
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(LogicalPlanErrorCode::InvalidInput, res.error().code);
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

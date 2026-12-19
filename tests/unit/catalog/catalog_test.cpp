@@ -902,5 +902,146 @@ TEST(CatalogSnapshot, HotColumnViewsAndWideTableColumnLookupMatchCatalogColumns)
   EXPECT_FALSE(snap->FindColumn(TableId{0}, "missing").has_value());
 }
 
+TEST(CatalogSnapshot, PrecomputesIndexCoverMaskAndFastPathFlags) {
+  CatalogInput input{
+      .schema_name = "main",
+      .version = CatalogVersion{.schema_cookie = 1, .generation = 1},
+  };
+  input.definitions.push_back(
+      ParseDefinition("CREATE TABLE RowidTbl(id INTEGER PRIMARY KEY, a INT, b TEXT, c REAL)"));
+  input.definitions.push_back(ParseDefinition("CREATE INDEX idx_ab ON RowidTbl(a, b)"));
+  input.definitions.push_back(ParseDefinition("CREATE INDEX idx_expr ON RowidTbl(abs(a))"));
+  input.definitions.push_back(
+      ParseDefinition("CREATE TABLE WrTbl(k INT PRIMARY KEY, v INT) WITHOUT ROWID"));
+  std::string wide_sql = "CREATE TABLE Wide66(c0 INT";
+  std::vector<CatalogColumnInput> wide_cols;
+  wide_cols.push_back(CatalogColumnInput{.name = "c0", .declared_type = "INT"});
+  for (std::size_t i = 1U; i < 66U; ++i) {
+    const std::string col = "c" + std::to_string(i);
+    wide_sql += ", " + col + " INT";
+    wide_cols.push_back(CatalogColumnInput{.name = col, .declared_type = "INT"});
+  }
+  wide_sql.push_back(')');
+  input.definitions.push_back(ParseDefinition(wide_sql));
+  input.definitions.push_back(ParseDefinition("CREATE INDEX idx_wide ON Wide66(c0, c65)"));
+
+  const auto& expr_def = input.definitions[2];
+  const auto& create_expr_idx = std::get<CreateIndexStatement>(expr_def.statement());
+  const SchemaExpression expr_target{
+      .definition = SchemaDefinitionId{2},
+      .expression = create_expr_idx.terms[0].expression,
+  };
+
+  input.tables.push_back(CatalogTableInput{
+      .definition = SchemaDefinitionId{0},
+      .name = "RowidTbl",
+      .root_page = RootPageId{2},
+      .columns =
+          {
+              CatalogColumnInput{.name = "id", .declared_type = "INTEGER", .primary_key = true},
+              CatalogColumnInput{.name = "a", .declared_type = "INT"},
+              CatalogColumnInput{.name = "b", .declared_type = "TEXT"},
+              CatalogColumnInput{.name = "c", .declared_type = "REAL"},
+          },
+      .rowid_alias = ColumnId{0},
+  });
+  input.tables.push_back(CatalogTableInput{
+      .definition = SchemaDefinitionId{3},
+      .name = "WrTbl",
+      .root_page = RootPageId{3},
+      .columns =
+          {
+              CatalogColumnInput{.name = "k", .declared_type = "INT", .primary_key = true},
+              CatalogColumnInput{.name = "v", .declared_type = "INT"},
+          },
+      .without_rowid = true,
+  });
+  input.tables.push_back(CatalogTableInput{
+      .definition = SchemaDefinitionId{4},
+      .name = "Wide66",
+      .root_page = RootPageId{4},
+      .columns = std::move(wide_cols),
+  });
+
+  input.indexes.push_back(CatalogIndexInput{
+      .definition = SchemaDefinitionId{1},
+      .name = "idx_ab",
+      .table = TableId{0},
+      .root_page = RootPageId{5},
+      .key_term_count = 2,
+      .terms =
+          {
+              CatalogIndexTerm{.target = ColumnId{1}, .collation_name = "BINARY"},
+              CatalogIndexTerm{.target = ColumnId{2}, .collation_name = "BINARY"},
+              CatalogIndexTerm{.target = RowIdIndexTerm{}, .collation_name = "BINARY"},
+          },
+  });
+  input.indexes.push_back(CatalogIndexInput{
+      .definition = SchemaDefinitionId{2},
+      .name = "idx_expr",
+      .table = TableId{0},
+      .root_page = RootPageId{6},
+      .key_term_count = 1,
+      .terms =
+          {
+              CatalogIndexTerm{.target = expr_target, .collation_name = "BINARY"},
+              CatalogIndexTerm{.target = RowIdIndexTerm{}, .collation_name = "BINARY"},
+          },
+  });
+  input.indexes.push_back(CatalogIndexInput{
+      .definition = SchemaDefinitionId{3},
+      .name = "sqlite_autoindex_WrTbl_1",
+      .table = TableId{1},
+      .root_page = RootPageId{3},
+      .origin = IndexOrigin::PrimaryKey,
+      .unique = true,
+      .conflict_action = ConflictAction::Abort,
+      .key_term_count = 1,
+      .terms =
+          {
+              CatalogIndexTerm{.target = ColumnId{0}, .collation_name = "BINARY"},
+              CatalogIndexTerm{.target = ColumnId{1}, .collation_name = "BINARY"},
+          },
+  });
+  input.indexes.push_back(CatalogIndexInput{
+      .definition = SchemaDefinitionId{5},
+      .name = "idx_wide",
+      .table = TableId{2},
+      .root_page = RootPageId{7},
+      .key_term_count = 2,
+      .terms =
+          {
+              CatalogIndexTerm{.target = ColumnId{0}, .collation_name = "BINARY"},
+              CatalogIndexTerm{.target = ColumnId{65}, .collation_name = "BINARY"},
+              CatalogIndexTerm{.target = RowIdIndexTerm{}, .collation_name = "BINARY"},
+          },
+  });
+
+  const CatalogSnapshotPtr snap = Build(std::move(input));
+  const CatalogIndex& idx_ab = snap->index(IndexId{0});
+  EXPECT_TRUE(idx_ab.can_use_fast_cover_mask);
+  EXPECT_TRUE(idx_ab.covers_rowid);
+  EXPECT_FALSE(idx_ab.has_expression_term);
+  // Covers rowid alias (col 0), a (col 1), and b (col 2), not c (col 3).
+  EXPECT_EQ((std::uint64_t{1} << 0U) | (std::uint64_t{1} << 1U) | (std::uint64_t{1} << 2U),
+            idx_ab.covered_column_mask_64);
+
+  const CatalogIndex& idx_expr = snap->index(IndexId{1});
+  EXPECT_FALSE(idx_expr.can_use_fast_cover_mask);
+  EXPECT_TRUE(idx_expr.has_expression_term);
+  EXPECT_TRUE(idx_expr.covers_rowid);
+
+  const CatalogIndex& wr_pk = snap->index(IndexId{2});
+  EXPECT_TRUE(wr_pk.can_use_fast_cover_mask);
+  EXPECT_FALSE(wr_pk.covers_rowid);
+  EXPECT_FALSE(wr_pk.has_expression_term);
+  EXPECT_EQ((std::uint64_t{1} << 0U) | (std::uint64_t{1} << 1U), wr_pk.covered_column_mask_64);
+
+  const CatalogIndex& idx_wide = snap->index(IndexId{3});
+  EXPECT_FALSE(idx_wide.can_use_fast_cover_mask);
+  EXPECT_TRUE(idx_wide.covers_rowid);
+  EXPECT_FALSE(idx_wide.has_expression_term);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

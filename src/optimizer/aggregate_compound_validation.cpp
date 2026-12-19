@@ -932,285 +932,320 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
   for (std::size_t index = 0; index < nodes.size(); ++index) {
     const LogicalNodePayload& logical = logical_plan.nodes()[index].payload;
     const PhysicalNodePayload& physical = nodes[index].payload;
-    const bool valid = std::visit(
-        [&](const auto& node) {
-          using Node = std::decay_t<decltype(node)>;
-          if constexpr (std::is_same_v<Node, LogicalSingleRowNode>) {
-            if (has_nonjoined(node.core_index)) {
-              return MatchesNonjoinedAccess(
-                  nodes[index],
-                  BuildNonjoinedAccessLeaf(AssumePresent(nonjoined_plans[node.core_index])));
-            }
-            const auto* value = std::get_if<PhysicalSingleRowNode>(&physical);
-            return value != nullptr && value->core_index == node.core_index;
-          } else if constexpr (std::is_same_v<Node, LogicalScanNode>) {
-            if (has_agg(node.core_index) && !aggregate_plans[node.core_index]->joined) {
-              const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[node.core_index]);
-              if (aggregate.selected_access.has_value()) {
-                const ReadAccessPayload* const selected_payload =
-                    aggregate.access_candidates.payload_ptr(*aggregate.selected_access);
-                if (selected_payload != nullptr) {
-                  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(selected_payload);
-                      rowid != nullptr) {
-                    const auto* value = std::get_if<PhysicalRowIdLookupNode>(&physical);
-                    return value != nullptr && value->source == aggregate.source.id &&
-                           value->source_kind == aggregate.source.source_kind &&
-                           value->table == aggregate.source.table &&
-                           value->root_page == aggregate.source.root_page &&
-                           value->key == rowid->key &&
-                           value->constraint ==
-                               std::optional{PhysicalAccessPredicate{
-                                   .predicate = rowid->constraint.predicate,
-                                   .conjunct_position = rowid->constraint.conjunct_position,
-                                   .origin = rowid->constraint.origin,
-                               }} &&
-                           value->in_source == rowid->in_source &&
-                           value->direction == aggregate.direction;
-                  }
-                  if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(selected_payload);
-                      range != nullptr) {
-                    PhysicalRowIdRangeNode expected_range = range->node;
-                    expected_range.core_index = node.core_index;
-                    expected_range.direction = aggregate.direction;
-                    const auto* value = std::get_if<PhysicalRowIdRangeNode>(&physical);
-                    return value != nullptr && *value == expected_range;
-                  }
-                  if (const auto* index_plan = std::get_if<IndexCandidatePlan>(selected_payload);
-                      index_plan != nullptr) {
-                    const auto* value = std::get_if<PhysicalIndexScanNode>(&physical);
-                    return value != nullptr &&
-                           MatchesIndexScan(*value, index_plan->node, node.core_index,
-                                            aggregate.direction, index_plan->node.equalities,
-                                            index_plan->node.covering_expressions_span());
-                  }
-                }
+    bool valid = false;
+    switch (static_cast<LogicalNodeKind>(logical.index())) {
+      case LogicalNodeKind::SingleRow: {
+        const auto& node = std::get<LogicalSingleRowNode>(logical);
+        if (has_nonjoined(node.core_index)) {
+          valid = MatchesNonjoinedAccess(
+              nodes[index],
+              BuildNonjoinedAccessLeaf(AssumePresent(nonjoined_plans[node.core_index])));
+        } else {
+          const auto* value = std::get_if<PhysicalSingleRowNode>(&physical);
+          valid = value != nullptr && value->core_index == node.core_index;
+        }
+        break;
+      }
+      case LogicalNodeKind::Scan: {
+        const auto& node = std::get<LogicalScanNode>(logical);
+        if (has_agg(node.core_index) && !aggregate_plans[node.core_index]->joined) {
+          const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[node.core_index]);
+          bool matched = false;
+          if (aggregate.selected_access.has_value()) {
+            const ReadAccessPayload* const selected_payload =
+                aggregate.access_candidates.payload_ptr(*aggregate.selected_access);
+            if (selected_payload != nullptr) {
+              if (const auto* rowid = std::get_if<RowIdCandidatePlan>(selected_payload);
+                  rowid != nullptr) {
+                const auto* value = std::get_if<PhysicalRowIdLookupNode>(&physical);
+                valid =
+                    value != nullptr && value->source == aggregate.source.id &&
+                    value->source_kind == aggregate.source.source_kind &&
+                    value->table == aggregate.source.table &&
+                    value->root_page == aggregate.source.root_page && value->key == rowid->key &&
+                    value->constraint ==
+                        std::optional{PhysicalAccessPredicate{
+                            .predicate = rowid->constraint.predicate,
+                            .conjunct_position = rowid->constraint.conjunct_position,
+                            .origin = rowid->constraint.origin,
+                        }} &&
+                    value->in_source == rowid->in_source && value->direction == aggregate.direction;
+                matched = true;
+              } else if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(selected_payload);
+                         range != nullptr) {
+                PhysicalRowIdRangeNode expected_range = range->node;
+                expected_range.core_index = node.core_index;
+                expected_range.direction = aggregate.direction;
+                const auto* value = std::get_if<PhysicalRowIdRangeNode>(&physical);
+                valid = value != nullptr && *value == expected_range;
+                matched = true;
+              } else if (const auto* index_plan = std::get_if<IndexCandidatePlan>(selected_payload);
+                         index_plan != nullptr) {
+                const auto* value = std::get_if<PhysicalIndexScanNode>(&physical);
+                valid = value != nullptr &&
+                        MatchesIndexScan(*value, index_plan->node, node.core_index,
+                                         aggregate.direction, index_plan->node.equalities,
+                                         index_plan->node.covering_expressions_span());
+                matched = true;
               }
-              const auto* value = std::get_if<PhysicalTableScanNode>(&physical);
-              return value != nullptr && value->core_index == node.core_index &&
-                     value->source == aggregate.source.id &&
-                     value->source_kind == aggregate.source.source_kind &&
-                     value->table == aggregate.source.table &&
-                     value->subquery == aggregate.source.subquery &&
-                     value->root_page == aggregate.source.root_page &&
-                     value->direction == aggregate.direction;
             }
-            if (has_nonjoined(node.core_index)) {
-              return MatchesNonjoinedAccess(
-                  nodes[index],
-                  BuildNonjoinedAccessLeaf(AssumePresent(nonjoined_plans[node.core_index])));
-            }
-            if (joined_plans.empty() || !joined_plans[node.core_index].has_value()) {
-              return false;
-            }
+          }
+          if (!matched) {
+            const auto* value = std::get_if<PhysicalTableScanNode>(&physical);
+            valid = value != nullptr && value->core_index == node.core_index &&
+                    value->source == aggregate.source.id &&
+                    value->source_kind == aggregate.source.source_kind &&
+                    value->table == aggregate.source.table &&
+                    value->subquery == aggregate.source.subquery &&
+                    value->root_page == aggregate.source.root_page &&
+                    value->direction == aggregate.direction;
+          }
+        } else if (has_nonjoined(node.core_index)) {
+          valid = MatchesNonjoinedAccess(
+              nodes[index],
+              BuildNonjoinedAccessLeaf(AssumePresent(nonjoined_plans[node.core_index])));
+        } else if (!joined_plans.empty() && joined_plans[node.core_index].has_value()) {
+          OptimizerErrorSlot probe_slot{};
+          const auto expected = BuildJoinedAccessLeaf(probe_slot, *joined_plans[node.core_index],
+                                                      logical_plan.bound_select(), node.source);
+          valid = expected.has_value() && MatchesJoinedAccess(nodes[index], *expected);
+        }
+        break;
+      }
+      case LogicalNodeKind::Join: {
+        const auto& node = std::get<LogicalJoinNode>(logical);
+        const auto* value = std::get_if<PhysicalNestedLoopJoinNode>(&physical);
+        const auto* right = std::get_if<LogicalScanNode>(&logical_plan.node(node.right).payload);
+        if (right != nullptr && !joined_plans.empty() &&
+            joined_plans[node.core_index].has_value()) {
+          const auto placements =
+              PublishJoinedPredicates(*joined_plans[node.core_index], right->source);
+          const auto& core = std::get<BoundSelectCore>(cores[node.core_index]);
+          const auto position = SourcePosition(core.table_sources, right->source);
+          valid = value != nullptr && value->core_index == node.core_index &&
+                  value->left.value() == node.left.value() &&
+                  value->right.value() == node.right.value() && position.has_value() &&
+                  value->join == joined_plans[node.core_index]->plan.effective_joins[*position] &&
+                  value->on == node.on && value->predicates == placements;
+        }
+        break;
+      }
+      case LogicalNodeKind::Filter: {
+        const auto& node = std::get<LogicalFilterNode>(logical);
+        const auto* value = std::get_if<PhysicalFilterNode>(&physical);
+        if (value != nullptr && value->input.value() == node.input.value()) {
+          const LogicalNodePayload& source = logical_plan.nodes()[node.input.value()].payload;
+          std::optional<std::size_t> core_index;
+          if (const auto* scan = std::get_if<LogicalScanNode>(&source); scan != nullptr) {
+            core_index = scan->core_index;
+          } else if (const auto* single = std::get_if<LogicalSingleRowNode>(&source);
+                     single != nullptr) {
+            core_index = single->core_index;
+          } else if (const auto* join = std::get_if<LogicalJoinNode>(&source); join != nullptr) {
+            core_index = join->core_index;
+          }
+          if (core_index.has_value() && has_agg(*core_index) &&
+              !aggregate_plans[*core_index]->joined) {
+            const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[*core_index]);
+            valid = value->predicates == aggregate.residuals &&
+                    value->guards == aggregate.predicates.guards &&
+                    value->predicate_sources.empty();
+          } else if (core_index.has_value() && has_nonjoined(*core_index)) {
+            const NonjoinedCoreAccessAnalysis& access = AssumePresent(nonjoined_plans[*core_index]);
+            valid = value->predicates == access.residuals &&
+                    value->guards == access.predicates.guards && value->predicate_sources.empty();
+          } else if (core_index.has_value() && !joined_plans.empty() &&
+                     joined_plans[*core_index].has_value()) {
             OptimizerErrorSlot probe_slot{};
-            const auto expected = BuildJoinedAccessLeaf(probe_slot, *joined_plans[node.core_index],
-                                                        logical_plan.bound_select(), node.source);
-            return expected.has_value() && MatchesJoinedAccess(nodes[index], *expected);
-          } else if constexpr (std::is_same_v<Node, LogicalJoinNode>) {
-            const auto* value = std::get_if<PhysicalNestedLoopJoinNode>(&physical);
-            const auto* right =
-                std::get_if<LogicalScanNode>(&logical_plan.node(node.right).payload);
-            if (right == nullptr || joined_plans.empty() ||
-                !joined_plans[node.core_index].has_value()) {
-              return false;
+            const auto expected = PublishJoinedFilter(probe_slot, *joined_plans[*core_index],
+                                                      logical_plan.bound_select(), value->input);
+            valid = expected.has_value() && value->predicates == expected->predicates &&
+                    value->guards == expected->guards &&
+                    value->predicate_sources == expected->predicate_sources;
+          }
+        }
+        break;
+      }
+      case LogicalNodeKind::Limit: {
+        const auto& node = std::get<LogicalLimitNode>(logical);
+        const auto* value = std::get_if<PhysicalLimitNode>(&physical);
+        valid = value != nullptr && value->input.value() == node.input.value() &&
+                value->limit == node.limit && value->offset == node.offset;
+        break;
+      }
+      case LogicalNodeKind::Projection: {
+        const auto& node = std::get<LogicalProjectionNode>(logical);
+        const auto* value = std::get_if<PhysicalProjectionNode>(&physical);
+        valid = value != nullptr && value->input.value() == node.input.value() &&
+                value->logical_projection.value() == index && value->core_index == node.core_index;
+        break;
+      }
+      case LogicalNodeKind::Order: {
+        const auto& node = std::get<LogicalOrderNode>(logical);
+        const auto* value = std::get_if<PhysicalSortNode>(&physical);
+        const std::uint32_t ordered_prefix =
+            InputOrderedPrefix(logical_plan.bound_select(), aggregate_plans, joined_plans);
+        const PhysicalSortStrategy strategy = logical_plan.bound_select().limit() == nullptr
+                                                  ? PhysicalSortStrategy::External
+                                                  : PhysicalSortStrategy::RuntimeLimit;
+        if (value != nullptr && value->input.value() == node.input.value() &&
+            value->payload_expressions == node.payload_expressions &&
+            value->output_fields == node.output_fields && value->schedule == node.schedule &&
+            value->strategy == strategy && value->ordered_prefix == ordered_prefix &&
+            value->terms.size() == node.terms.size()) {
+          valid = true;
+          for (std::size_t term = 0; term < node.terms.size(); ++term) {
+            if (!OrderingTermsEqual(value->terms[term], node.terms[term])) {
+              valid = false;
+              break;
             }
-            const auto placements =
-                PublishJoinedPredicates(*joined_plans[node.core_index], right->source);
-            const auto& core = std::get<BoundSelectCore>(cores[node.core_index]);
-            const auto position = SourcePosition(core.table_sources, right->source);
-            return value != nullptr && value->core_index == node.core_index &&
-                   value->left.value() == node.left.value() &&
-                   value->right.value() == node.right.value() && position.has_value() &&
-                   value->join == joined_plans[node.core_index]->plan.effective_joins[*position] &&
-                   value->on == node.on && value->predicates == placements;
-          } else if constexpr (std::is_same_v<Node, LogicalFilterNode>) {
-            const auto* value = std::get_if<PhysicalFilterNode>(&physical);
-            if (value == nullptr || value->input.value() != node.input.value()) {
-              return false;
-            }
-            const LogicalNodePayload& source = logical_plan.nodes()[node.input.value()].payload;
-            std::optional<std::size_t> core_index;
-            if (const auto* scan = std::get_if<LogicalScanNode>(&source); scan != nullptr) {
-              core_index = scan->core_index;
-            } else if (const auto* single = std::get_if<LogicalSingleRowNode>(&source);
-                       single != nullptr) {
-              core_index = single->core_index;
-            } else if (const auto* join = std::get_if<LogicalJoinNode>(&source); join != nullptr) {
-              core_index = join->core_index;
-            }
-            if (core_index.has_value() && has_agg(*core_index) &&
-                !aggregate_plans[*core_index]->joined) {
-              const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[*core_index]);
-              return value->predicates == aggregate.residuals &&
-                     value->guards == aggregate.predicates.guards &&
-                     value->predicate_sources.empty();
-            }
-            if (core_index.has_value() && has_nonjoined(*core_index)) {
-              const NonjoinedCoreAccessAnalysis& access =
-                  AssumePresent(nonjoined_plans[*core_index]);
-              return value->predicates == access.residuals &&
-                     value->guards == access.predicates.guards && value->predicate_sources.empty();
-            }
-            if (core_index.has_value() && !joined_plans.empty() &&
-                joined_plans[*core_index].has_value()) {
-              OptimizerErrorSlot probe_slot{};
-              const auto expected = PublishJoinedFilter(probe_slot, *joined_plans[*core_index],
-                                                        logical_plan.bound_select(), value->input);
-              return expected.has_value() && value->predicates == expected->predicates &&
-                     value->guards == expected->guards &&
-                     value->predicate_sources == expected->predicate_sources;
-            }
-            return false;
-          } else if constexpr (std::is_same_v<Node, LogicalLimitNode>) {
-            const auto* value = std::get_if<PhysicalLimitNode>(&physical);
-            return value != nullptr && value->input.value() == node.input.value() &&
-                   value->limit == node.limit && value->offset == node.offset;
-          } else if constexpr (std::is_same_v<Node, LogicalProjectionNode>) {
-            const auto* value = std::get_if<PhysicalProjectionNode>(&physical);
-            return value != nullptr && value->input.value() == node.input.value() &&
-                   value->logical_projection.value() == index &&
-                   value->core_index == node.core_index;
-          } else if constexpr (std::is_same_v<Node, LogicalOrderNode>) {
-            const auto* value = std::get_if<PhysicalSortNode>(&physical);
-            const std::uint32_t ordered_prefix =
-                InputOrderedPrefix(logical_plan.bound_select(), aggregate_plans, joined_plans);
-            const PhysicalSortStrategy strategy = logical_plan.bound_select().limit() == nullptr
-                                                      ? PhysicalSortStrategy::External
-                                                      : PhysicalSortStrategy::RuntimeLimit;
-            if (value == nullptr || value->input.value() != node.input.value() ||
-                value->payload_expressions != node.payload_expressions ||
-                value->output_fields != node.output_fields || value->schedule != node.schedule ||
-                value->strategy != strategy || value->ordered_prefix != ordered_prefix ||
-                value->terms.size() != node.terms.size()) {
-              return false;
-            }
-            for (std::size_t term = 0; term < node.terms.size(); ++term) {
-              if (!OrderingTermsEqual(value->terms[term], node.terms[term])) {
-                return false;
-              }
-            }
-            return true;
-          } else if constexpr (std::is_same_v<Node, LogicalOutputNode>) {
-            const auto* value = std::get_if<PhysicalOutputNode>(&physical);
-            return value != nullptr && value->input.value() == node.input.value() &&
-                   value->logical_output.value() == index;
-          } else if constexpr (std::is_same_v<Node, LogicalValuesNode>) {
-            const auto* value = std::get_if<PhysicalValuesNode>(&physical);
-            return value != nullptr && value->core_index == node.core_index;
-          } else if constexpr (std::is_same_v<Node, LogicalDistinctNode>) {
-            const auto* value = std::get_if<PhysicalDistinctNode>(&physical);
-            const PhysicalDistinctStrategy expected_strategy = SelectDistinctStrategy(
-                logical_plan.bound_select(), node, aggregate_plans, nonjoined_plans);
-            return value != nullptr && value->input.value() == node.input.value() &&
-                   value->core_index == node.core_index && value->collations == node.collations &&
-                   value->strategy == expected_strategy;
-          } else if constexpr (std::is_same_v<Node, LogicalCompoundNode>) {
-            const auto* value = std::get_if<PhysicalCompoundNode>(&physical);
-            const std::size_t current_compound = compound_index++;
-            if (native->has_value()) {
-              const PhysicalCompoundNode& expected = (**native).compounds[current_compound];
-              return value != nullptr && value->left == expected.left &&
-                     value->right == expected.right && value->operation == expected.operation &&
-                     value->collations == expected.collations &&
-                     value->order_by == expected.order_by && value->strategy == expected.strategy;
-            }
-            if (value == nullptr || value->left.value() != node.left.value() ||
-                value->right.value() != node.right.value() || value->operation != node.operation ||
-                value->collations != node.collations) {
-              return false;
-            }
-            const bool ephemeral_set = UsesEphemeralSetCompound(logical_plan.bound_select());
-            if (node.operation != CompoundOperator::UnionAll && !ephemeral_set &&
-                !UsesUnionLimitOne(logical_plan.bound_select(), current_compound)) {
-              return false;
-            }
+          }
+        }
+        break;
+      }
+      case LogicalNodeKind::Output: {
+        const auto& node = std::get<LogicalOutputNode>(logical);
+        const auto* value = std::get_if<PhysicalOutputNode>(&physical);
+        valid = value != nullptr && value->input.value() == node.input.value() &&
+                value->logical_output.value() == index;
+        break;
+      }
+      case LogicalNodeKind::Values: {
+        const auto& node = std::get<LogicalValuesNode>(logical);
+        const auto* value = std::get_if<PhysicalValuesNode>(&physical);
+        valid = value != nullptr && value->core_index == node.core_index;
+        break;
+      }
+      case LogicalNodeKind::Distinct: {
+        const auto& node = std::get<LogicalDistinctNode>(logical);
+        const auto* value = std::get_if<PhysicalDistinctNode>(&physical);
+        const PhysicalDistinctStrategy expected_strategy = SelectDistinctStrategy(
+            logical_plan.bound_select(), node, aggregate_plans, nonjoined_plans);
+        valid = value != nullptr && value->input.value() == node.input.value() &&
+                value->core_index == node.core_index && value->collations == node.collations &&
+                value->strategy == expected_strategy;
+        break;
+      }
+      case LogicalNodeKind::Compound: {
+        const auto& node = std::get<LogicalCompoundNode>(logical);
+        const auto* value = std::get_if<PhysicalCompoundNode>(&physical);
+        const std::size_t current_compound = compound_index++;
+        if (native->has_value()) {
+          const PhysicalCompoundNode& expected = (**native).compounds[current_compound];
+          valid = value != nullptr && value->left == expected.left &&
+                  value->right == expected.right && value->operation == expected.operation &&
+                  value->collations == expected.collations &&
+                  value->order_by == expected.order_by && value->strategy == expected.strategy;
+        } else if (value != nullptr && value->left.value() == node.left.value() &&
+                   value->right.value() == node.right.value() &&
+                   value->operation == node.operation && value->collations == node.collations) {
+          const bool ephemeral_set = UsesEphemeralSetCompound(logical_plan.bound_select());
+          if (node.operation == CompoundOperator::UnionAll || ephemeral_set ||
+              UsesUnionLimitOne(logical_plan.bound_select(), current_compound)) {
             const PhysicalCompoundStrategy expected =
                 node.operation == CompoundOperator::UnionAll
                     ? PhysicalCompoundStrategy::Concatenate
                     : (ephemeral_set ? PhysicalCompoundStrategy::EphemeralSet
                                      : PhysicalCompoundStrategy::UnionLimitOne);
-            return value->strategy == expected;
-          } else if constexpr (std::is_same_v<Node, LogicalAdvancedOrderNode>) {
-            const auto* value = std::get_if<PhysicalAdvancedOrderNode>(&physical);
-            const std::uint32_t ordered_prefix =
-                InputOrderedPrefix(logical_plan.bound_select(), aggregate_plans, joined_plans);
-            if (value == nullptr || value->input.value() != node.input.value() ||
-                value->terms.size() != node.terms.size() ||
-                core_orders.size() != node.core_layouts.size() ||
-                value->set_then_order != node.set_then_order ||
-                value->ordered_prefix != ordered_prefix) {
-              return false;
+            valid = value->strategy == expected;
+          }
+        }
+        break;
+      }
+      case LogicalNodeKind::AdvancedOrder: {
+        const auto& node = std::get<LogicalAdvancedOrderNode>(logical);
+        const auto* value = std::get_if<PhysicalAdvancedOrderNode>(&physical);
+        const std::uint32_t ordered_prefix =
+            InputOrderedPrefix(logical_plan.bound_select(), aggregate_plans, joined_plans);
+        if (value != nullptr && value->input.value() == node.input.value() &&
+            value->terms.size() == node.terms.size() &&
+            core_orders.size() == node.core_layouts.size() &&
+            value->set_then_order == node.set_then_order &&
+            value->ordered_prefix == ordered_prefix) {
+          bool ok = true;
+          for (std::size_t term = 0; term < node.terms.size(); ++term) {
+            if (!OrderingTermsEqual(value->terms[term], node.terms[term])) {
+              ok = false;
+              break;
             }
-            for (std::size_t term = 0; term < node.terms.size(); ++term) {
-              if (!OrderingTermsEqual(value->terms[term], node.terms[term])) {
-                return false;
+          }
+          for (std::size_t core = 0; ok && !native->has_value() && core < node.core_layouts.size();
+               ++core) {
+            const bool bounded =
+                ordered_union_all_runtime_limit ||
+                node.core_layouts[core].schedule ==
+                    OrderEvaluationSchedule::KeysThenAdmissionThenPayload ||
+                (ordered_union_limit_one_core.has_value() && core >= *ordered_union_limit_one_core);
+            const auto& layout = node.core_layouts[core];
+            if (ordered_prefix != 0U && ordered_prefix < node.terms.size()) {
+              OptimizerErrorSlot probe_slot{};
+              auto expected =
+                  BuildPhysicalOrderLayout(probe_slot, logical_plan.bound_select(), layout,
+                                           ordered_prefix, logical_plan.bound_select().order_by());
+              if (!expected.has_value() || core_orders[core].layout != *expected) {
+                ok = false;
+                break;
               }
+            } else if (core_orders[core].layout != layout) {
+              ok = false;
+              break;
             }
-            for (std::size_t core = 0; !native->has_value() && core < node.core_layouts.size();
-                 ++core) {
-              const bool bounded = ordered_union_all_runtime_limit ||
-                                   node.core_layouts[core].schedule ==
-                                       OrderEvaluationSchedule::KeysThenAdmissionThenPayload ||
-                                   (ordered_union_limit_one_core.has_value() &&
-                                    core >= *ordered_union_limit_one_core);
-              const auto& layout = node.core_layouts[core];
-              if (ordered_prefix != 0U && ordered_prefix < node.terms.size()) {
-                OptimizerErrorSlot probe_slot{};
-                auto expected = BuildPhysicalOrderLayout(probe_slot, logical_plan.bound_select(),
-                                                         layout, ordered_prefix,
-                                                         logical_plan.bound_select().order_by());
-                if (!expected.has_value() || core_orders[core].layout != *expected) {
-                  return false;
-                }
-              } else if (core_orders[core].layout != layout) {
-                return false;
-              }
-              if (core_orders[core].strategy !=
-                  (bounded ? PhysicalSortStrategy::RuntimeLimit : PhysicalSortStrategy::External)) {
-                return false;
-              }
-              const BoundLimit* limit = logical_plan.bound_select().limit();
-              if (core_orders[core].ordered_prefix != ordered_prefix ||
-                  !std::ranges::equal(core_orders[core].terms,
-                                      logical_plan.bound_select().order_by()) ||
-                  core_orders[core].syntax_limit !=
-                      (limit == nullptr ? std::nullopt : std::optional{*limit})) {
-                return false;
-              }
+            if (core_orders[core].strategy !=
+                (bounded ? PhysicalSortStrategy::RuntimeLimit : PhysicalSortStrategy::External)) {
+              ok = false;
+              break;
             }
+            const BoundLimit* limit = logical_plan.bound_select().limit();
+            if (core_orders[core].ordered_prefix != ordered_prefix ||
+                !std::ranges::equal(core_orders[core].terms,
+                                    logical_plan.bound_select().order_by()) ||
+                core_orders[core].syntax_limit !=
+                    (limit == nullptr ? std::nullopt : std::optional{*limit})) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
             const PhysicalSortStrategy final_strategy =
                 node.set_then_order && logical_plan.bound_select().limit() != nullptr
                     ? PhysicalSortStrategy::RuntimeLimit
                     : PhysicalSortStrategy::External;
-            return value->final_strategy == final_strategy;
-          } else if constexpr (std::is_same_v<Node, LogicalAggregateNode>) {
-            const auto* value = std::get_if<PhysicalAggregateNode>(&physical);
-            if (value == nullptr || value->input.value() != node.input.value() ||
-                value->core_index != node.core_index || node.core_index >= aggregate_plans.size() ||
-                !aggregate_plans[node.core_index].has_value()) {
-              return false;
-            }
-            const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[node.core_index]);
-            return value->strategy == aggregate.strategy && value->min_max == aggregate.min_max &&
-                   value->grouping_order == aggregate.grouping_order &&
-                   value->at_most_one_row == aggregate.at_most_one_row;
-          } else if constexpr (std::is_same_v<Node, LogicalHavingNode>) {
-            const auto* value = std::get_if<PhysicalHavingNode>(&physical);
-            if (value == nullptr || value->input.value() != node.input.value() ||
-                value->core_index != node.core_index || value->predicate != node.predicate ||
-                !IsValidExpressionId(logical_plan.bound_select(), value->predicate) ||
-                node.core_index >= logical_plan.bound_select().query_cores().size()) {
-              return false;
-            }
-            const auto* core = std::get_if<BoundSelectCore>(
-                &logical_plan.bound_select().query_cores()[node.core_index]);
-            return core != nullptr && core->aggregate.has_value() &&
-                   core->aggregate->having == value->predicate;
-          } else {
-            return false;
+            valid = value->final_strategy == final_strategy;
           }
-        },
-        logical);
+        }
+        break;
+      }
+      case LogicalNodeKind::Aggregate: {
+        const auto& node = std::get<LogicalAggregateNode>(logical);
+        const auto* value = std::get_if<PhysicalAggregateNode>(&physical);
+        if (value != nullptr && value->input.value() == node.input.value() &&
+            value->core_index == node.core_index && node.core_index < aggregate_plans.size() &&
+            aggregate_plans[node.core_index].has_value()) {
+          const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[node.core_index]);
+          valid = value->strategy == aggregate.strategy && value->min_max == aggregate.min_max &&
+                  value->grouping_order == aggregate.grouping_order &&
+                  value->at_most_one_row == aggregate.at_most_one_row;
+        }
+        break;
+      }
+      case LogicalNodeKind::Having: {
+        const auto& node = std::get<LogicalHavingNode>(logical);
+        const auto* value = std::get_if<PhysicalHavingNode>(&physical);
+        if (value != nullptr && value->input.value() == node.input.value() &&
+            value->core_index == node.core_index && value->predicate == node.predicate &&
+            IsValidExpressionId(logical_plan.bound_select(), value->predicate) &&
+            node.core_index < logical_plan.bound_select().query_cores().size()) {
+          const auto* core = std::get_if<BoundSelectCore>(
+              &logical_plan.bound_select().query_cores()[node.core_index]);
+          valid = core != nullptr && core->aggregate.has_value() &&
+                  core->aggregate->having == value->predicate;
+        }
+        break;
+      }
+      default:
+        valid = false;
+        break;
+    }
     if (!valid) {
       return std::unexpected{
           RecordInvariantFailure(error_slot, "advanced physical node is invalid")};

@@ -194,22 +194,24 @@ void MarkRequiredSourceValues(
   const auto node_visitor =
       [&](BoundExpressionId node_id,
           const BoundExpression& expr) -> binder_detail::ExpressionWalkControl {
-    const bool candidate_kind = std::visit(
-        [](const auto& payload) {
-          using P = std::decay_t<decltype(payload)>;
-          return !std::is_same_v<P, BoundLiteralExpression> &&
-                 !std::is_same_v<P, BoundLiteralTokenExpression> &&
-                 !std::is_same_v<P, BoundParameterExpression> &&
-                 !std::is_same_v<P, BoundCurrentTimeExpression> &&
-                 !std::is_same_v<P, BoundColumnExpression> &&
-                 !std::is_same_v<P, BoundRowIdExpression> &&
-                 !std::is_same_v<P, BoundAliasReferenceExpression> &&
-                 !std::is_same_v<P, BoundCollateExpression> &&
-                 !std::is_same_v<P, BoundSubqueryExpression> &&
-                 !std::is_same_v<P, BoundAggregateCallExpression> &&
-                 !std::is_same_v<P, BoundWindowCallExpression>;
-        },
-        expr.payload);
+    bool candidate_kind = true;
+    switch (BoundExpressionKindOf(expr)) {
+      case BoundExpressionKind::Literal:
+      case BoundExpressionKind::LiteralToken:
+      case BoundExpressionKind::Parameter:
+      case BoundExpressionKind::CurrentTime:
+      case BoundExpressionKind::Column:
+      case BoundExpressionKind::RowId:
+      case BoundExpressionKind::AliasReference:
+      case BoundExpressionKind::Collate:
+      case BoundExpressionKind::Subquery:
+      case BoundExpressionKind::AggregateCall:
+      case BoundExpressionKind::WindowCall:
+        candidate_kind = false;
+        break;
+      default:
+        break;
+    }
     if (!candidate_kind || ExpressionMightProduceSubtype(bound_select, node_id) ||
         !ExpressionReferencesSource(bound_select, source_id, node_id)) {
       return binder_detail::ExpressionWalkControl::Continue;
@@ -606,10 +608,18 @@ bool IsCoveringIndex(const BoundQueryView& bound_select, BoundSourceId source_id
   if (covering_expressions != nullptr) {
     covering_expressions->clear();
   }
+  if (index.can_use_fast_cover_mask && precomputed_required != nullptr &&
+      selected_terms.NoneSet()) {
+    return (precomputed_required->columns.inline_bits() & ~index.covered_column_mask_64) == 0U &&
+           (!precomputed_required->rowid || index.covers_rowid);
+  }
   const bool has_expr_term =
-      allow_expr_substitution && std::ranges::any_of(index.terms, [](const CatalogIndexTerm& term) {
-        return std::holds_alternative<SchemaExpression>(term.target);
-      });
+      allow_expr_substitution &&
+      (index.can_use_fast_cover_mask
+           ? false
+           : std::ranges::any_of(index.terms, [](const CatalogIndexTerm& term) {
+               return std::holds_alternative<SchemaExpression>(term.target);
+             }));
   std::vector<PhysicalCoveringIndexExpression> matched_exprs;
   std::optional<RequiredSourceValues> computed_required;
   const RequiredSourceValues* required_ptr =
@@ -623,6 +633,10 @@ bool IsCoveringIndex(const BoundQueryView& bound_select, BoundSourceId source_id
     required_ptr = &*computed_required;
   }
   const RequiredSourceValues& required = *required_ptr;
+  if (index.can_use_fast_cover_mask) {
+    return (required.columns.inline_bits() & ~index.covered_column_mask_64) == 0U &&
+           (!required.rowid || index.covers_rowid);
+  }
   SmallBitset covered_columns{table.columns.size()};
   bool covered_rowid = false;
   for (const CatalogIndexTerm& term : index.terms) {
@@ -695,18 +709,26 @@ bool IsOneRowIndexLookup(const BoundQueryView& bound_select,
          });
 }
 
-AccessPathCandidate PublishIndexCandidate(const BoundQueryView& bound_select,
-                                          const SourceInfo& source, const IndexCandidatePlan& plan,
-                                          bool allow_shortcut,
-                                          std::optional<LogEst> output_estimate) noexcept {
-  const CatalogSnapshot& catalog = *bound_select.catalog();
-  const CatalogIndex& index = catalog.index(plan.node.index);
+IndexCostContext MakeIndexCostContext(const CatalogSnapshot& catalog, const CatalogIndex& index,
+                                      const SourceInfo& source) noexcept {
   const std::uint64_t index_rows = IndexCardinality(index, source.estimated_rows);
   const std::uint64_t row_size = index.statistics.average_row_size.value_or(
       index.derived_row_size != 0U ? index.derived_row_size : DerivedIndexRowSize(catalog, index));
+  const LogEst table_width = source.estimated_row_size_log_est;
+  return IndexCostContext{
+      .index_rows = index_rows,
+      .index_rows_log = ToLogEst(index_rows),
+      .width_cost = kIndexScanCostBase + (kIndexWidthCostScale * ToLogEst(row_size)) / table_width,
+  };
+}
+
+AccessPathCandidate PublishIndexCandidateWithContext(
+    const BoundQueryView& bound_select, const CatalogIndex& index, const IndexCostContext& ctx,
+    const IndexCandidatePlan& plan, bool allow_shortcut,
+    std::optional<LogEst> output_estimate) noexcept {
   LogEst output = output_estimate.has_value()
                       ? *output_estimate
-                      : EstimateIndexOutputLogEst(bound_select, index, plan.node, index_rows);
+                      : EstimateIndexOutputLogEst(bound_select, index, plan.node, ctx.index_rows);
   LogEst in_keys_log = 0;
   bool has_in_source = false;
   for (const PhysicalIndexEquality& equality : plan.node.equalities) {
@@ -717,17 +739,13 @@ AccessPathCandidate PublishIndexCandidate(const BoundQueryView& bound_select,
     }
   }
   const bool constrained = !plan.node.equalities.empty() || plan.node.range.has_value();
-  const LogEst index_rows_log =
-      (constrained || (has_in_source && !output_estimate.has_value())) ? ToLogEst(index_rows) : 0;
   if (has_in_source && !output_estimate.has_value()) {
-    output = std::min(index_rows_log, output + in_keys_log);
+    output = std::min(ctx.index_rows_log, output + in_keys_log);
   }
-  const LogEst table_width = source.estimated_row_size_log_est;
   LogEst setup = has_in_source ? (in_keys_log + kLogEstScale) : 0;
-  LogEst run =
-      output + kIndexScanCostBase + (kIndexWidthCostScale * ToLogEst(row_size)) / table_width;
+  LogEst run = output + ctx.width_cost;
   if (constrained) {
-    run = AddLogEst(LogEstLogarithm(index_rows_log) + in_keys_log, run);
+    run = AddLogEst(LogEstLogarithm(ctx.index_rows_log) + in_keys_log, run);
   }
   if (plan.node.like_blob_fallback) {
     run += 3;
@@ -758,6 +776,17 @@ AccessPathCandidate PublishIndexCandidate(const BoundQueryView& bound_select,
                     static_cast<std::size_t>(plan.node.range->upper.has_value())
               : 0U),
   };
+}
+
+AccessPathCandidate PublishIndexCandidate(const BoundQueryView& bound_select,
+                                          const SourceInfo& source, const IndexCandidatePlan& plan,
+                                          bool allow_shortcut,
+                                          std::optional<LogEst> output_estimate) noexcept {
+  const CatalogSnapshot& catalog = *bound_select.catalog();
+  const CatalogIndex& index = catalog.index(plan.node.index);
+  return PublishIndexCandidateWithContext(bound_select, index,
+                                          MakeIndexCostContext(catalog, index, source), plan,
+                                          allow_shortcut, output_estimate);
 }
 
 bool PreferCandidate(const AccessPathCandidate& candidate,
@@ -889,7 +918,7 @@ bool InsertWhereLoopIndexCopy(WhereLoopState& plan, WhereLoopTable& loops,
     dst.payload.emplace<IndexCandidatePlan>(index_plan);
     candidate.payload_index = reuse_idx;
   } else {
-    candidate.payload_index = loops.StorePayload(WhereLoopColdPayload{.payload = index_plan});
+    candidate.payload_index = loops.EmplacePayload<IndexCandidatePlan>(index_plan);
   }
   CommitWhereLoop(loops, accepted.slot, candidate);
   return true;
@@ -1078,7 +1107,8 @@ namespace {
     return std::nullopt;
   }
   auto built = BuildInListConstraintFromBoundIn(
-      nullptr, bound, core, LoopColumnReference{.source_position = source_position}, *in);
+      nullptr, bound, core,
+      LoopColumnReference{.source_position = static_cast<std::uint32_t>(source_position)}, *in);
   return built.has_value() ? std::move(*built) : std::nullopt;
 }
 

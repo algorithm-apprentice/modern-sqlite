@@ -1566,22 +1566,38 @@ class CatalogBuilder final {
     catalog_index.standard_builtin_shape = standard_shape;
     catalog_index.all_binary_collations = all_binary;
     std::uint64_t idx_units = 0U;
+    std::uint64_t covered_mask_64 = 0U;
+    bool covers_rowid = false;
+    bool has_expression_term = false;
     for (const CatalogIndexTerm& term : catalog_index.terms) {
       std::uint64_t add = 5U;
       if (const auto* col = std::get_if<ColumnId>(&term.target);
           col != nullptr && col->value < table.columns.size()) {
+        if (col->value < 64U) {
+          covered_mask_64 |= (std::uint64_t{1} << col->value);
+        }
         const TypeAffinity aff = table.columns[col->value].affinity;
         add = (aff == TypeAffinity::Integer || aff == TypeAffinity::Real ||
                aff == TypeAffinity::Numeric)
                   ? 1U
                   : 5U;
       } else if (std::holds_alternative<RowIdIndexTerm>(term.target)) {
+        covers_rowid = true;
         add = 1U;
+      } else if (std::holds_alternative<SchemaExpression>(term.target)) {
+        has_expression_term = true;
       }
       idx_units = (add > std::numeric_limits<std::uint64_t>::max() - idx_units)
                       ? std::numeric_limits<std::uint64_t>::max()
                       : idx_units + add;
     }
+    if (covers_rowid && table.rowid_alias.has_value() && table.rowid_alias->value < 64U) {
+      covered_mask_64 |= (std::uint64_t{1} << table.rowid_alias->value);
+    }
+    catalog_index.covered_column_mask_64 = covered_mask_64;
+    catalog_index.covers_rowid = covers_rowid;
+    catalog_index.has_expression_term = has_expression_term;
+    catalog_index.can_use_fast_cover_mask = !has_expression_term && table.columns.size() <= 64U;
     catalog_index.derived_row_size = idx_units > std::numeric_limits<std::uint64_t>::max() / 4U
                                          ? std::numeric_limits<std::uint64_t>::max()
                                          : idx_units * 4U;
@@ -1769,63 +1785,6 @@ CatalogSnapshot::CatalogSnapshot(
       has_temp_triggers_(flags.has_temp_triggers),
       has_temp_tables_(flags.has_temp_tables),
       has_extra_db_objects_(flags.has_extra_db_objects) {}
-
-const SyntaxTree& CatalogSnapshot::definition(SchemaDefinitionId id) const noexcept {
-  assert(id.value < definitions_.size());
-  return definitions_[id.value];
-}
-
-const Expression& CatalogSnapshot::expression(SchemaExpression expression_ref) const noexcept {
-  return definition(expression_ref.definition).expression(expression_ref.expression);
-}
-
-const CatalogTable& CatalogSnapshot::table(TableId id) const noexcept {
-  assert(id.value < tables_.size());
-  return tables_[id.value];
-}
-
-std::span<const CatalogColumnHotView> CatalogSnapshot::table_column_hot_views(
-    TableId id) const noexcept {
-  assert(id.value < table_column_name_ranges_.size());
-  const ColumnNameRange range = table_column_name_ranges_[id.value];
-  return std::span<const CatalogColumnHotView>{column_hot_views_.data() + range.begin, range.count};
-}
-
-const CatalogColumn& CatalogSnapshot::column(TableId table_id, ColumnId column_id) const noexcept {
-  const CatalogTable& catalog_table = table(table_id);
-  assert(column_id.value < catalog_table.columns.size());
-  return catalog_table.columns[column_id.value];
-}
-
-const CatalogIndex& CatalogSnapshot::index(IndexId id) const noexcept {
-  assert(id.value < indexes_.size());
-  return indexes_[id.value];
-}
-
-const CatalogView& CatalogSnapshot::view(ViewId id) const noexcept {
-  assert(id.value < views_.size());
-  return views_[id.value];
-}
-
-const CatalogTrigger& CatalogSnapshot::trigger(TriggerId id) const noexcept {
-  assert(id.value < triggers_.size());
-  return triggers_[id.value];
-}
-
-const CatalogVirtualTable& CatalogSnapshot::virtual_table(VirtualTableId id) const noexcept {
-  assert(id.value < virtual_tables_.size());
-  return virtual_tables_[id.value];
-}
-
-std::span<const IndexId> CatalogSnapshot::table_indexes(TableId table_id) const noexcept {
-  assert(table_id.value < table_indexes_.size());
-  return table_indexes_[table_id.value];
-}
-
-std::optional<IndexId> CatalogSnapshot::primary_key_index(TableId table_id) const noexcept {
-  assert(table_id.value < primary_key_indexes_.size());
-  return primary_key_indexes_[table_id.value];
-}
 
 std::optional<std::uint16_t> CatalogSnapshot::FindSchemaDatabaseIndex(
     std::string_view schema_name) const noexcept {
