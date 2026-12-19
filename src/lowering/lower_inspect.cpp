@@ -99,234 +99,258 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
   std::size_t compound_count = 0;
   for (std::size_t index = 0; index < nodes.size(); ++index) {
     const PhysicalNode& physical = nodes[index];
-    LoweringResult<void> step = std::visit(
-        [&](const auto& node) -> LoweringResult<void> {
-          using Node = std::decay_t<decltype(node)>;
-          if constexpr (std::is_same_v<Node, PhysicalEmptyNode>) {
-            if (node.core_index >= streaming_cores_.size() ||
-                has_access(streaming_cores_[node.core_index])) {
-              return std::unexpected(InternalFailure("streaming empty core is invalid"));
-            }
-            streaming_cores_[node.core_index].leaf = &physical;
-            streaming_cores_[node.core_index].empty = &node;
-            node_cores[index] = static_cast<std::uint32_t>(node.core_index);
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalSingleRowNode>) {
-            if (node.core_index >= streaming_cores_.size() ||
-                has_access(streaming_cores_[node.core_index])) {
-              return std::unexpected(InternalFailure("streaming single-row core is invalid"));
-            }
-            streaming_cores_[node.core_index].leaf = &physical;
-            streaming_cores_[node.core_index].single_row = &node;
-            node_cores[index] = static_cast<std::uint32_t>(node.core_index);
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalTableScanNode>) {
-            auto joined = InspectJoinedAccess(physical, node.core_index, node.source);
-            if (!joined.has_value()) {
-              return std::unexpected(joined.error());
-            }
-            StreamingCorePlan& core = streaming_cores_[node.core_index];
-            if (!*joined) {
-              if (has_access(core)) {
-                return std::unexpected(InternalFailure("streaming core has duplicate access"));
-              }
-              core.leaf = &physical;
-              core.table_scan = &node;
-            }
-            node_cores[index] = static_cast<std::uint32_t>(node.core_index);
-            if (node.source_kind != BoundSourceKind::Subquery &&
-                node.source_kind != BoundSourceKind::RecursiveWorkingTable &&
-                node.source_kind != BoundSourceKind::VirtualTable) {
-              streaming_requires_snapshot_ = true;
-            }
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalNestedLoopJoinNode>) {
-            if (node.core_index >= streaming_cores_.size() || node.left.value() >= index ||
-                node.right.value() >= index || node_cores[node.left.value()] == kNoCore ||
-                node_cores[node.right.value()] == kNoCore ||
-                node_cores[node.left.value()] != node.core_index ||
-                node_cores[node.right.value()] != node.core_index) {
-              return std::unexpected(InternalFailure("join inputs do not share their core"));
-            }
-            StreamingCorePlan& core = streaming_cores_[node.core_index];
-            if (core.joined_sources.size() < 2U) {
-              return std::unexpected(InternalFailure("joined source has no preceding prefix"));
-            }
-            core.joined_sources.back().join = &node;
-            core.join = &node;
-            core.leaf = &physical;
-            node_cores[index] = static_cast<std::uint32_t>(node.core_index);
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalRowIdLookupNode>) {
-            auto joined = InspectJoinedAccess(physical, node.core_index, node.source);
-            if (!joined.has_value()) {
-              return std::unexpected(joined.error());
-            }
-            StreamingCorePlan& core = streaming_cores_[node.core_index];
-            if (!*joined) {
-              if (has_access(core)) {
-                return std::unexpected(InternalFailure("streaming rowid core is invalid"));
-              }
-              core.leaf = &physical;
-              core.rowid_lookup = &node;
-            }
-            node_cores[index] = static_cast<std::uint32_t>(node.core_index);
-            streaming_requires_snapshot_ = true;
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalRowIdRangeNode>) {
-            auto joined = InspectJoinedAccess(physical, node.core_index, node.source);
-            if (!joined.has_value()) {
-              return std::unexpected(joined.error());
-            }
-            StreamingCorePlan& core = streaming_cores_[node.core_index];
-            if (!*joined) {
-              if (has_access(core)) {
-                return std::unexpected(InternalFailure("streaming rowid-range core is invalid"));
-              }
-              core.leaf = &physical;
-              core.rowid_range = &node;
-            }
-            node_cores[index] = static_cast<std::uint32_t>(node.core_index);
-            streaming_requires_snapshot_ = true;
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalIndexScanNode>) {
-            auto joined = InspectJoinedAccess(physical, node.core_index, node.source);
-            if (!joined.has_value()) {
-              return std::unexpected(joined.error());
-            }
-            StreamingCorePlan& core = streaming_cores_[node.core_index];
-            if (!*joined) {
-              if (has_access(core)) {
-                return std::unexpected(InternalFailure("streaming index core is invalid"));
-              }
-              core.leaf = &physical;
-              core.index_scan = &node;
-            }
-            node_cores[index] = static_cast<std::uint32_t>(node.core_index);
-            streaming_requires_snapshot_ = true;
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalAutomaticIndexNode>) {
-            auto joined = InspectJoinedAccess(physical, node.core_index, node.source);
-            if (!joined.has_value()) {
-              return std::unexpected(joined.error());
-            }
-            if (!*joined) {
-              return std::unexpected(InternalFailure("automatic index is not a joined source"));
-            }
-            node_cores[index] = static_cast<std::uint32_t>(node.core_index);
-            streaming_requires_snapshot_ = true;
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalValuesNode>) {
-            if (node.core_index >= streaming_cores_.size() ||
-                has_access(streaming_cores_[node.core_index])) {
-              return std::unexpected(InternalFailure("streaming VALUES core is invalid"));
-            }
-            streaming_cores_[node.core_index].leaf = &physical;
-            streaming_cores_[node.core_index].values = &node;
-            node_cores[index] = static_cast<std::uint32_t>(node.core_index);
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalFilterNode>) {
-            if (node.input.value() >= node_cores.size() ||
-                node_cores[node.input.value()] == kNoCore) {
-              return std::unexpected(InternalFailure("streaming filter input is invalid"));
-            }
-            const std::size_t core_index = node_cores[node.input.value()];
-            if (streaming_cores_[core_index].filter != nullptr) {
-              return std::unexpected(InternalFailure("streaming core has duplicate filters"));
-            }
-            streaming_cores_[core_index].filter = &node;
-            node_cores[index] = static_cast<std::uint32_t>(core_index);
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalAggregateNode>) {
-            if (node.core_index >= streaming_cores_.size() ||
-                node.input.value() >= node_cores.size() ||
-                node_cores[node.input.value()] == kNoCore ||
-                node_cores[node.input.value()] != node.core_index ||
-                streaming_cores_[node.core_index].aggregate != nullptr) {
-              return std::unexpected(InternalFailure("streaming aggregate core is invalid"));
-            }
-            streaming_cores_[node.core_index].aggregate = &node;
-            node_cores[index] = static_cast<std::uint32_t>(node.core_index);
-            streaming_aggregate_query_ = true;
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalHavingNode>) {
-            if (node.core_index >= streaming_cores_.size() ||
-                node.input.value() >= node_cores.size() ||
-                node_cores[node.input.value()] == kNoCore ||
-                node_cores[node.input.value()] != node.core_index ||
-                streaming_cores_[node.core_index].having != nullptr) {
-              return std::unexpected(InternalFailure("streaming HAVING core is invalid"));
-            }
-            streaming_cores_[node.core_index].having = &node;
-            node_cores[index] = static_cast<std::uint32_t>(node.core_index);
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalProjectionNode>) {
-            if (node.core_index >= streaming_cores_.size() ||
-                node.input.value() >= node_cores.size() ||
-                node_cores[node.input.value()] == kNoCore ||
-                node_cores[node.input.value()] != node.core_index ||
-                streaming_cores_[node.core_index].projection != nullptr) {
-              return std::unexpected(InternalFailure("streaming projection is invalid"));
-            }
-            streaming_cores_[node.core_index].projection = &node;
-            node_cores[index] = static_cast<std::uint32_t>(node.core_index);
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalDistinctNode>) {
-            if (node.core_index >= streaming_cores_.size() ||
-                node.input.value() >= node_cores.size() ||
-                node_cores[node.input.value()] == kNoCore ||
-                node_cores[node.input.value()] != node.core_index ||
-                streaming_cores_[node.core_index].distinct != nullptr ||
-                node.strategy != PhysicalDistinctStrategy::EphemeralMembership) {
-              return std::unexpected(InternalFailure("streaming DISTINCT core is invalid"));
-            }
-            streaming_cores_[node.core_index].distinct = &node;
-            node_cores[index] = static_cast<std::uint32_t>(node.core_index);
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalCompoundNode>) {
-            if (!native_compound_root_.has_value()) {
-              const bool concatenate = node.operation == CompoundOperator::UnionAll &&
-                                       node.strategy == PhysicalCompoundStrategy::Concatenate;
-              const bool one = node.operation == CompoundOperator::Union &&
-                               node.strategy == PhysicalCompoundStrategy::UnionLimitOne;
-              const bool ephemeral_set = node.operation != CompoundOperator::UnionAll &&
-                                         node.strategy == PhysicalCompoundStrategy::EphemeralSet;
-              if (ordered || (!concatenate && !one && !ephemeral_set)) {
-                return std::unexpected(
-                    UnsupportedFailure("ordered compound SELECT lowering is not supported"));
-              }
-              if (ephemeral_set) {
-                ephemeral_set_compound_ = &node;
-              }
-            }
-            ++compound_count;
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalAdvancedOrderNode>) {
-            if (!ordered || advanced_order_ != nullptr) {
-              return std::unexpected(InternalFailure("streaming advanced order is invalid"));
-            }
-            advanced_order_ = &node;
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalLimitNode>) {
-            if (limit_ != nullptr) {
-              return std::unexpected(InternalFailure("streaming query has duplicate LIMIT nodes"));
-            }
-            limit_ = &node;
-            return {};
-          } else if constexpr (std::is_same_v<Node, PhysicalOutputNode>) {
-            if (!ordered || output_ != nullptr || index + 1U != nodes.size()) {
-              return std::unexpected(InternalFailure("streaming output metadata is invalid"));
-            }
-            output_ = &node;
-            return {};
-          } else {
-            return std::unexpected(
-                UnsupportedFailure("streaming query contains an unsupported physical node"));
+    switch (static_cast<PhysicalNodeKind>(physical.payload.index())) {
+      case PhysicalNodeKind::Empty: {
+        const auto& node = std::get<PhysicalEmptyNode>(physical.payload);
+        if (node.core_index >= streaming_cores_.size() ||
+            has_access(streaming_cores_[node.core_index])) {
+          return std::unexpected(InternalFailure("streaming empty core is invalid"));
+        }
+        streaming_cores_[node.core_index].leaf = &physical;
+        streaming_cores_[node.core_index].empty = &node;
+        node_cores[index] = static_cast<std::uint32_t>(node.core_index);
+        break;
+      }
+      case PhysicalNodeKind::SingleRow: {
+        const auto& node = std::get<PhysicalSingleRowNode>(physical.payload);
+        if (node.core_index >= streaming_cores_.size() ||
+            has_access(streaming_cores_[node.core_index])) {
+          return std::unexpected(InternalFailure("streaming single-row core is invalid"));
+        }
+        streaming_cores_[node.core_index].leaf = &physical;
+        streaming_cores_[node.core_index].single_row = &node;
+        node_cores[index] = static_cast<std::uint32_t>(node.core_index);
+        break;
+      }
+      case PhysicalNodeKind::TableScan: {
+        const auto& node = std::get<PhysicalTableScanNode>(physical.payload);
+        auto joined = InspectJoinedAccess(physical, node.core_index, node.source);
+        if (!joined.has_value()) {
+          return std::unexpected(joined.error());
+        }
+        StreamingCorePlan& core = streaming_cores_[node.core_index];
+        if (!*joined) {
+          if (has_access(core)) {
+            return std::unexpected(InternalFailure("streaming core has duplicate access"));
           }
-        },
-        physical.payload);
-    if (!step.has_value()) {
-      return step;
+          core.leaf = &physical;
+          core.table_scan = &node;
+        }
+        node_cores[index] = static_cast<std::uint32_t>(node.core_index);
+        if (node.source_kind != BoundSourceKind::Subquery &&
+            node.source_kind != BoundSourceKind::RecursiveWorkingTable &&
+            node.source_kind != BoundSourceKind::VirtualTable) {
+          streaming_requires_snapshot_ = true;
+        }
+        break;
+      }
+      case PhysicalNodeKind::NestedLoopJoin: {
+        const auto& node = std::get<PhysicalNestedLoopJoinNode>(physical.payload);
+        if (node.core_index >= streaming_cores_.size() || node.left.value() >= index ||
+            node.right.value() >= index || node_cores[node.left.value()] == kNoCore ||
+            node_cores[node.right.value()] == kNoCore ||
+            node_cores[node.left.value()] != node.core_index ||
+            node_cores[node.right.value()] != node.core_index) {
+          return std::unexpected(InternalFailure("join inputs do not share their core"));
+        }
+        StreamingCorePlan& core = streaming_cores_[node.core_index];
+        if (core.joined_sources.size() < 2U) {
+          return std::unexpected(InternalFailure("joined source has no preceding prefix"));
+        }
+        core.joined_sources.back().join = &node;
+        core.join = &node;
+        core.leaf = &physical;
+        node_cores[index] = static_cast<std::uint32_t>(node.core_index);
+        break;
+      }
+      case PhysicalNodeKind::RowIdLookup: {
+        const auto& node = std::get<PhysicalRowIdLookupNode>(physical.payload);
+        auto joined = InspectJoinedAccess(physical, node.core_index, node.source);
+        if (!joined.has_value()) {
+          return std::unexpected(joined.error());
+        }
+        StreamingCorePlan& core = streaming_cores_[node.core_index];
+        if (!*joined) {
+          if (has_access(core)) {
+            return std::unexpected(InternalFailure("streaming rowid core is invalid"));
+          }
+          core.leaf = &physical;
+          core.rowid_lookup = &node;
+        }
+        node_cores[index] = static_cast<std::uint32_t>(node.core_index);
+        streaming_requires_snapshot_ = true;
+        break;
+      }
+      case PhysicalNodeKind::RowIdRange: {
+        const auto& node = std::get<PhysicalRowIdRangeNode>(physical.payload);
+        auto joined = InspectJoinedAccess(physical, node.core_index, node.source);
+        if (!joined.has_value()) {
+          return std::unexpected(joined.error());
+        }
+        StreamingCorePlan& core = streaming_cores_[node.core_index];
+        if (!*joined) {
+          if (has_access(core)) {
+            return std::unexpected(InternalFailure("streaming rowid-range core is invalid"));
+          }
+          core.leaf = &physical;
+          core.rowid_range = &node;
+        }
+        node_cores[index] = static_cast<std::uint32_t>(node.core_index);
+        streaming_requires_snapshot_ = true;
+        break;
+      }
+      case PhysicalNodeKind::IndexScan: {
+        const auto& node = std::get<PhysicalIndexScanNode>(physical.payload);
+        auto joined = InspectJoinedAccess(physical, node.core_index, node.source);
+        if (!joined.has_value()) {
+          return std::unexpected(joined.error());
+        }
+        StreamingCorePlan& core = streaming_cores_[node.core_index];
+        if (!*joined) {
+          if (has_access(core)) {
+            return std::unexpected(InternalFailure("streaming index core is invalid"));
+          }
+          core.leaf = &physical;
+          core.index_scan = &node;
+        }
+        node_cores[index] = static_cast<std::uint32_t>(node.core_index);
+        streaming_requires_snapshot_ = true;
+        break;
+      }
+      case PhysicalNodeKind::AutomaticIndex: {
+        const auto& node = std::get<PhysicalAutomaticIndexNode>(physical.payload);
+        auto joined = InspectJoinedAccess(physical, node.core_index, node.source);
+        if (!joined.has_value()) {
+          return std::unexpected(joined.error());
+        }
+        if (!*joined) {
+          return std::unexpected(InternalFailure("automatic index is not a joined source"));
+        }
+        node_cores[index] = static_cast<std::uint32_t>(node.core_index);
+        streaming_requires_snapshot_ = true;
+        break;
+      }
+      case PhysicalNodeKind::Values: {
+        const auto& node = std::get<PhysicalValuesNode>(physical.payload);
+        if (node.core_index >= streaming_cores_.size() ||
+            has_access(streaming_cores_[node.core_index])) {
+          return std::unexpected(InternalFailure("streaming VALUES core is invalid"));
+        }
+        streaming_cores_[node.core_index].leaf = &physical;
+        streaming_cores_[node.core_index].values = &node;
+        node_cores[index] = static_cast<std::uint32_t>(node.core_index);
+        break;
+      }
+      case PhysicalNodeKind::Filter: {
+        const auto& node = std::get<PhysicalFilterNode>(physical.payload);
+        if (node.input.value() >= node_cores.size() || node_cores[node.input.value()] == kNoCore) {
+          return std::unexpected(InternalFailure("streaming filter input is invalid"));
+        }
+        const std::size_t core_index = node_cores[node.input.value()];
+        if (streaming_cores_[core_index].filter != nullptr) {
+          return std::unexpected(InternalFailure("streaming core has duplicate filters"));
+        }
+        streaming_cores_[core_index].filter = &node;
+        node_cores[index] = static_cast<std::uint32_t>(core_index);
+        break;
+      }
+      case PhysicalNodeKind::Aggregate: {
+        const auto& node = std::get<PhysicalAggregateNode>(physical.payload);
+        if (node.core_index >= streaming_cores_.size() || node.input.value() >= node_cores.size() ||
+            node_cores[node.input.value()] == kNoCore ||
+            node_cores[node.input.value()] != node.core_index ||
+            streaming_cores_[node.core_index].aggregate != nullptr) {
+          return std::unexpected(InternalFailure("streaming aggregate core is invalid"));
+        }
+        streaming_cores_[node.core_index].aggregate = &node;
+        node_cores[index] = static_cast<std::uint32_t>(node.core_index);
+        streaming_aggregate_query_ = true;
+        break;
+      }
+      case PhysicalNodeKind::Having: {
+        const auto& node = std::get<PhysicalHavingNode>(physical.payload);
+        if (node.core_index >= streaming_cores_.size() || node.input.value() >= node_cores.size() ||
+            node_cores[node.input.value()] == kNoCore ||
+            node_cores[node.input.value()] != node.core_index ||
+            streaming_cores_[node.core_index].having != nullptr) {
+          return std::unexpected(InternalFailure("streaming HAVING core is invalid"));
+        }
+        streaming_cores_[node.core_index].having = &node;
+        node_cores[index] = static_cast<std::uint32_t>(node.core_index);
+        break;
+      }
+      case PhysicalNodeKind::Projection: {
+        const auto& node = std::get<PhysicalProjectionNode>(physical.payload);
+        if (node.core_index >= streaming_cores_.size() || node.input.value() >= node_cores.size() ||
+            node_cores[node.input.value()] == kNoCore ||
+            node_cores[node.input.value()] != node.core_index ||
+            streaming_cores_[node.core_index].projection != nullptr) {
+          return std::unexpected(InternalFailure("streaming projection is invalid"));
+        }
+        streaming_cores_[node.core_index].projection = &node;
+        node_cores[index] = static_cast<std::uint32_t>(node.core_index);
+        break;
+      }
+      case PhysicalNodeKind::Distinct: {
+        const auto& node = std::get<PhysicalDistinctNode>(physical.payload);
+        if (node.core_index >= streaming_cores_.size() || node.input.value() >= node_cores.size() ||
+            node_cores[node.input.value()] == kNoCore ||
+            node_cores[node.input.value()] != node.core_index ||
+            streaming_cores_[node.core_index].distinct != nullptr ||
+            node.strategy != PhysicalDistinctStrategy::EphemeralMembership) {
+          return std::unexpected(InternalFailure("streaming DISTINCT core is invalid"));
+        }
+        streaming_cores_[node.core_index].distinct = &node;
+        node_cores[index] = static_cast<std::uint32_t>(node.core_index);
+        break;
+      }
+      case PhysicalNodeKind::Compound: {
+        const auto& node = std::get<PhysicalCompoundNode>(physical.payload);
+        if (!native_compound_root_.has_value()) {
+          const bool concatenate = node.operation == CompoundOperator::UnionAll &&
+                                   node.strategy == PhysicalCompoundStrategy::Concatenate;
+          const bool one = node.operation == CompoundOperator::Union &&
+                           node.strategy == PhysicalCompoundStrategy::UnionLimitOne;
+          const bool ephemeral_set = node.operation != CompoundOperator::UnionAll &&
+                                     node.strategy == PhysicalCompoundStrategy::EphemeralSet;
+          if (ordered || (!concatenate && !one && !ephemeral_set)) {
+            return std::unexpected(
+                UnsupportedFailure("ordered compound SELECT lowering is not supported"));
+          }
+          if (ephemeral_set) {
+            ephemeral_set_compound_ = &node;
+          }
+        }
+        ++compound_count;
+        break;
+      }
+      case PhysicalNodeKind::AdvancedOrder: {
+        const auto& node = std::get<PhysicalAdvancedOrderNode>(physical.payload);
+        if (!ordered || advanced_order_ != nullptr) {
+          return std::unexpected(InternalFailure("streaming advanced order is invalid"));
+        }
+        advanced_order_ = &node;
+        break;
+      }
+      case PhysicalNodeKind::Limit: {
+        const auto& node = std::get<PhysicalLimitNode>(physical.payload);
+        if (limit_ != nullptr) {
+          return std::unexpected(InternalFailure("streaming query has duplicate LIMIT nodes"));
+        }
+        limit_ = &node;
+        break;
+      }
+      case PhysicalNodeKind::Output: {
+        const auto& node = std::get<PhysicalOutputNode>(physical.payload);
+        if (!ordered || output_ != nullptr || index + 1U != nodes.size()) {
+          return std::unexpected(InternalFailure("streaming output metadata is invalid"));
+        }
+        output_ = &node;
+        break;
+      }
+      default:
+        return std::unexpected(
+            UnsupportedFailure("streaming query contains an unsupported physical node"));
     }
   }
 

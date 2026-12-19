@@ -22,6 +22,17 @@ enum class PathOrderScope : std::uint8_t {
   InnermostLoop,
 };
 
+struct WhereOrderTermFixedInfo {
+  compiler_detail::SmallVector<SourceMask, 2U> prereqs{};
+};
+
+struct WhereOrderAnalysis {
+  compiler_detail::SmallBuffer<std::uint32_t, 4U> expr_ids{};
+  compiler_detail::SmallBuffer<std::optional<LoopColumnReference>, 4U> columns{};
+  compiler_detail::SmallVector<WhereOrderTermFixedInfo, 4U> fixed{};
+  compiler_detail::SmallBuffer<std::optional<SourceMask>, 4U> dep_masks{};
+};
+
 class WhereLoopBuilder final {
  public:
   WhereLoopBuilder(OptimizerErrorSlot& error_slot, WhereLoopState& plan, WhereLoopTable& loops,
@@ -65,7 +76,8 @@ class WhereLoopBuilder final {
   static constexpr std::uint32_t kRowIdColumnKey = std::numeric_limits<std::uint32_t>::max();
 
   [[nodiscard]] static std::uint32_t ColumnKeyOf(const LoopColumnReference& col) noexcept {
-    return col.column.has_value() ? static_cast<std::uint32_t>(col.column->value) : kRowIdColumnKey;
+    return col.column.has_value() ? static_cast<std::uint32_t>((*col.column).value)
+                                  : kRowIdColumnKey;
   }
 
   [[nodiscard]] bool ColumnMayBeConstrained(const LoopColumnReference& col) const noexcept {
@@ -75,11 +87,12 @@ class WhereLoopBuilder final {
     if (!col.column.has_value()) {
       return (source_constrained_rowid_mask_ & SourceBit(col.source_position)) != 0U;
     }
-    if (col.column->value >= 63U) {
+    const std::size_t col_val = (*col.column).value;
+    if (col_val >= 63U) {
       return (source_constrained_cols_[col.source_position] & kColumnMaskWildcard) != 0U;
     }
     return (source_constrained_cols_[col.source_position] &
-            ((std::uint64_t{1} << col.column->value) | kColumnMaskWildcard)) != 0U;
+            ((std::uint64_t{1} << col_val) | kColumnMaskWildcard)) != 0U;
   }
 
   [[nodiscard]] bool TryShortcut(const SourceInfo* precomputed_source = nullptr);
@@ -114,6 +127,7 @@ class WhereLoopBuilder final {
   void ProtectSelectedSearches();
 
   bool AddIndexTerms(WhereLoopHeader& header, IndexCandidatePlan& candidate,
+                     const CatalogIndex& index, const IndexCostContext& cost_ctx,
                      const SourceInfo& source, LogEst input);
 
   bool AddRowIdTerms(std::size_t position, const SourceInfo& source, SourceMask prerequisites);
@@ -138,9 +152,6 @@ class WhereLoopBuilder final {
 
   [[nodiscard]] OptimizerExpected<void> CompleteAutomatic(WhereLoopId loop, SourceMask ready);
 
-  struct OrderTermFixedInfo {
-    compiler_detail::SmallVector<SourceMask, 2U> prereqs{};
-  };
   struct ComparisonEntry {
     std::uint32_t column_key = kRowIdColumnKey;
     std::uint16_t term_index = 0U;
@@ -179,10 +190,7 @@ class WhereLoopBuilder final {
   compiler_detail::SmallVector<ComparisonEntry, 16U> comparison_entries_{};
   compiler_detail::SmallBuffer<SourceInfo, 4U> source_infos_{};
   compiler_detail::SmallVector<RequiredSourceValues, 4U> base_required_{};
-  compiler_detail::SmallBuffer<std::uint32_t, 4U> order_expr_ids_{};
-  compiler_detail::SmallBuffer<std::optional<LoopColumnReference>, 4U> order_columns_{};
-  compiler_detail::SmallVector<OrderTermFixedInfo, 4U> order_fixed_{};
-  compiler_detail::SmallBuffer<std::optional<SourceMask>, 4U> order_dep_masks_{};
+  std::optional<WhereOrderAnalysis> order_analysis_{};
   compiler_detail::SmallBuffer<std::uint64_t, 4U> source_constrained_cols_{};
   compiler_detail::SmallBuffer<std::uint64_t, 4U> source_order_cols_{};
 };

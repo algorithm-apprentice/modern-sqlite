@@ -168,17 +168,18 @@ inline constexpr std::string_view kTwoPassNullOrderExplanation = " TWO-PASS NULL
 }
 
 struct SourceInfo {
-  bool single_row = false;
-  BoundSourceId id{0};
-  BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
-  std::optional<TableId> table{};
-  std::optional<BoundQueryId> subquery{};
-  RootPageId root_page{};
   std::uint64_t estimated_rows = 0;
   std::uint64_t estimated_row_size = 1;
+  std::optional<TableId> table{};
+  std::optional<BoundQueryId> subquery{};
+  BoundSourceId id{0};
+  RootPageId root_page{};
   LogEst estimated_row_size_log_est = 1;
+  BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
+  bool single_row = false;
   bool rowid_eligible = false;
 };
+static_assert(sizeof(SourceInfo) <= 56U);
 
 struct PredicateAnalysis {
   std::optional<BoundExpressionId> rowid_key{};
@@ -189,11 +190,12 @@ struct PredicateAnalysis {
 };
 
 struct LoopColumnReference {
-  std::size_t source_position = 0;
-  std::optional<ColumnId> column{};
+  std::uint32_t source_position = 0;
+  CompactOptionalCatalogId<ColumnId> column{};
 
-  constexpr auto operator<=>(const LoopColumnReference&) const noexcept = default;
+  constexpr bool operator==(const LoopColumnReference&) const noexcept = default;
 };
+static_assert(sizeof(LoopColumnReference) == 8U);
 
 struct LikePrefixConstraint {
   LoopColumnReference column{};
@@ -213,12 +215,6 @@ struct InListConstraint {
 };
 
 struct ReadPredicateTerm {
-  BoundExpressionId predicate{0};
-  LogEst truth_probability = 1;
-  std::size_t conjunct_position = 0;
-  std::optional<BoundSourceId> on_source{};
-  std::optional<BoundSourceId> constraint_owner{};
-  std::optional<BoundSourceId> evaluation_source{};
   SourceMask prerequisites = 0;
   SourceMask key_floor = 0;
   SourceMask left_prerequisites = 0;
@@ -229,6 +225,12 @@ struct ReadPredicateTerm {
   OptionalBox<InListConstraint> in_list{};
   std::optional<LoopColumnReference> left_column{};
   std::optional<LoopColumnReference> right_column{};
+  BoundExpressionId predicate{0};
+  std::uint32_t conjunct_position = 0;
+  CompactOptionalBoundId<BoundSourceIdTag> on_source{};
+  CompactOptionalBoundId<BoundSourceIdTag> constraint_owner{};
+  CompactOptionalBoundId<BoundSourceIdTag> evaluation_source{};
+  LogEst truth_probability = 1;
   PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::Where;
   bool outer_on = false;
   bool equivalence = false;
@@ -236,6 +238,7 @@ struct ReadPredicateTerm {
   bool right_is_column = false;
   bool consumed_by_access = false;
 };
+static_assert(sizeof(ReadPredicateTerm) <= 128U);
 
 using ReadPredicateTermList = compiler_detail::SmallVector<ReadPredicateTerm, 3U>;
 
@@ -451,18 +454,18 @@ struct IndexCandidateNode {
   [[nodiscard]] PhysicalIndexScanNode ToPhysicalNode() const {
     return PhysicalIndexScanNode{
         .core_index = core_index,
-        .source = source,
         .table = table,
-        .table_root_page = table_root_page,
         .index = index,
-        .index_root_page = index_root_page,
         .equalities = {equalities.begin(), equalities.end()},
-        .range = range,
-        .covering = covering,
         .covering_expressions = covering_expressions.has_value()
                                     ? *covering_expressions
                                     : std::vector<PhysicalCoveringIndexExpression>{},
+        .range = range,
+        .source = source,
+        .table_root_page = table_root_page,
+        .index_root_page = index_root_page,
         .direction = direction,
+        .covering = covering,
         .two_pass_null_order = two_pass_null_order,
         .like_blob_fallback = like_blob_fallback,
     };
@@ -484,18 +487,18 @@ struct IndexCandidateNode {
     }
     return PhysicalIndexScanNode{
         .core_index = core_index,
-        .source = source,
         .table = table,
-        .table_root_page = table_root_page,
         .index = index,
-        .index_root_page = index_root_page,
         .equalities = std::move(eq_vec),
-        .range = std::move(range),
-        .covering = covering,
         .covering_expressions = covering_expressions.has_value()
                                     ? std::move(*covering_expressions)
                                     : std::vector<PhysicalCoveringIndexExpression>{},
+        .range = std::move(range),
+        .source = source,
+        .table_root_page = table_root_page,
+        .index_root_page = index_root_page,
         .direction = direction,
+        .covering = covering,
         .two_pass_null_order = two_pass_null_order,
         .like_blob_fallback = like_blob_fallback,
     };
@@ -689,6 +692,14 @@ class WhereLoopTable final {
   [[nodiscard]] std::uint32_t StorePayload(WhereLoopColdPayload p) {
     const auto idx = static_cast<std::uint32_t>(payloads.size());
     payloads.push_back(std::move(p));
+    return idx;
+  }
+
+  template <typename T, typename... Args>
+  [[nodiscard]] std::uint32_t EmplacePayload(Args&&... args) {
+    const auto idx = static_cast<std::uint32_t>(payloads.size());
+    auto& slot = payloads.emplace_back();
+    slot.payload.emplace<T>(std::forward<Args>(args)...);
     return idx;
   }
 
@@ -937,42 +948,58 @@ template <typename Bound>
 }
 
 template <typename Bound>
-[[nodiscard]] auto CaptureLookup(const Bound& bound_select) noexcept {
+[[nodiscard]] const BoundSelect* BoundQueryOwnerOf(const Bound& bound_select) noexcept {
   if constexpr (requires { bound_select.owner().query_count(); }) {
-    return
-        [&bound_select](BoundQueryId query) -> std::optional<std::span<const BoundQueryCapture>> {
-          if (query.value() < bound_select.owner().query_count()) {
-            return std::span<const BoundQueryCapture>{bound_select.owner().query(query).captures};
-          }
-          return std::nullopt;
-        };
+    return &bound_select.owner();
   } else if constexpr (requires { bound_select.query_owner(); }) {
-    return [owner = bound_select.query_owner()](
-               BoundQueryId query) -> std::optional<std::span<const BoundQueryCapture>> {
-      if (owner != nullptr && query.value() < owner->query_count()) {
-        return std::span<const BoundQueryCapture>{owner->query(query).captures};
-      }
-      return std::nullopt;
-    };
+    return bound_select.query_owner();
   } else {
-    return [](BoundQueryId) -> std::optional<std::span<const BoundQueryCapture>> {
-      return std::nullopt;
-    };
+    return nullptr;
   }
+}
+
+template <typename Bound>
+[[nodiscard]] auto CaptureLookup(const Bound& bound_select) noexcept {
+  return [owner = BoundQueryOwnerOf(bound_select)](
+             BoundQueryId query) -> std::optional<std::span<const BoundQueryCapture>> {
+    if (owner != nullptr && query.value() < owner->query_count()) {
+      return std::span<const BoundQueryCapture>{owner->query(query).captures};
+    }
+    return std::nullopt;
+  };
 }
 
 template <typename Bound>
 [[nodiscard]] bool IsCapturedSource(const Bound& bound_select, BoundSourceId source) noexcept {
   if constexpr (requires { bound_select.query().captures; }) {
-    return std::ranges::any_of(bound_select.query().captures,
-                               [source](const BoundQueryCapture& dependency) {
-                                 const auto* capture = std::get_if<BoundSourceCapture>(&dependency);
-                                 return capture != nullptr && capture->identity.source == source;
-                               });
-  } else {
-    return false;
+    const auto& captures = bound_select.query().captures;
+    if (captures.empty()) [[likely]] {
+      return false;
+    }
+    for (const BoundQueryCapture& dependency : captures) {
+      const auto* capture = std::get_if<BoundSourceCapture>(&dependency);
+      if (capture != nullptr && capture->identity.source == source) {
+        return true;
+      }
+    }
   }
+  return false;
 }
+
+[[nodiscard]] bool ExpressionDependsOnSourceSlow(std::span<const BoundExpression> expressions,
+                                                 std::span<const BoundSourceColumn> source_columns,
+                                                 const BoundSelect* owner,
+                                                 std::span<const BoundQueryCapture> captures,
+                                                 BoundExpressionId id);
+
+[[nodiscard]] std::optional<SourceMask> ExpressionSourceMaskSlow(
+    std::span<const BoundExpression> expressions, std::span<const BoundSourceColumn> source_columns,
+    const BoundSelect* owner, std::span<const BoundQueryCapture> captures,
+    std::span<const BoundTableSource> sources, BoundExpressionId id);
+
+[[nodiscard]] bool ExpressionIsDeterministicSlow(std::span<const BoundExpression> expressions,
+                                                 std::span<const BoundScalarFunction> functions,
+                                                 BoundExpressionId id);
 
 template <typename Bound, typename Visitor>
 [[nodiscard]] bool VisitExpressionSources(const Bound& bound_select, BoundExpressionId id,
@@ -984,87 +1011,145 @@ template <typename Bound, typename Visitor>
 template <typename Bound>
 [[nodiscard]] bool ExpressionDependsOnSource(const Bound& bound_select, BoundExpressionId id) {
   const auto expressions = bound_select.expressions();
-  if (id.value() < expressions.size()) {
-    const auto& payload = expressions[id.value()].payload;
-    if (std::holds_alternative<BoundLiteralExpression>(payload) ||
-        std::holds_alternative<BoundLiteralTokenExpression>(payload) ||
-        std::holds_alternative<BoundParameterExpression>(payload) ||
-        std::holds_alternative<BoundCurrentTimeExpression>(payload) ||
-        std::holds_alternative<BoundWindowCallExpression>(payload)) {
+  const auto columns = bound_select.source_columns();
+  const auto leaf_depends = [&](BoundExpressionId leaf_id) noexcept -> std::optional<bool> {
+    if (leaf_id.value() >= expressions.size()) [[unlikely]] {
+      return true;
+    }
+    const BoundExpression& expr = expressions[leaf_id.value()];
+    switch (BoundExpressionKindOf(expr)) {
+      case BoundExpressionKind::Literal:
+      case BoundExpressionKind::LiteralToken:
+      case BoundExpressionKind::Parameter:
+      case BoundExpressionKind::CurrentTime:
+      case BoundExpressionKind::WindowCall:
+        return false;
+      case BoundExpressionKind::Column: {
+        const auto* col = std::get_if<BoundColumnExpression>(&expr.payload);
+        if (col == nullptr || col->column.value() >= columns.size()) [[unlikely]] {
+          return true;
+        }
+        return !IsCapturedSource(bound_select, columns[col->column.value()].source);
+      }
+      case BoundExpressionKind::RowId: {
+        const auto* rowid = std::get_if<BoundRowIdExpression>(&expr.payload);
+        return rowid == nullptr || !IsCapturedSource(bound_select, rowid->source);
+      }
+      default:
+        return std::nullopt;
+    }
+  };
+  if (const auto direct = leaf_depends(id); direct.has_value()) {
+    return *direct;
+  }
+  const BoundExpression& root = expressions[id.value()];
+  if (BoundExpressionKindOf(root) == BoundExpressionKind::Comparison) [[likely]] {
+    const auto& cmp = std::get<BoundComparisonExpression>(root.payload);
+    const auto left = leaf_depends(cmp.left);
+    if (left.has_value() && *left) {
+      return true;
+    }
+    const auto right = leaf_depends(cmp.right);
+    if (right.has_value() && *right) {
+      return true;
+    }
+    if (left.has_value() && right.has_value()) {
       return false;
     }
-    if (const auto* col = std::get_if<BoundColumnExpression>(&payload); col != nullptr) {
-      const auto columns = bound_select.source_columns();
-      if (col->column.value() >= columns.size()) {
-        return true;
-      }
-      return !IsCapturedSource(bound_select, columns[col->column.value()].source);
-    }
-    if (const auto* rowid = std::get_if<BoundRowIdExpression>(&payload); rowid != nullptr) {
-      return !IsCapturedSource(bound_select, rowid->source);
-    }
   }
-  bool depends = false;
-  auto visitor = [&](BoundSourceId source) {
-    depends = depends || !IsCapturedSource(bound_select, source);
-  };
-  return !VisitExpressionSources(bound_select, id, visitor) || depends;
+  const BoundSelect* const owner = BoundQueryOwnerOf(bound_select);
+  std::span<const BoundQueryCapture> captures{};
+  if constexpr (requires { bound_select.query().captures; }) {
+    captures = bound_select.query().captures;
+  }
+  return ExpressionDependsOnSourceSlow(expressions, columns, owner, captures, id);
 }
 
 template <typename Bound>
 [[nodiscard]] std::optional<SourceMask> ExpressionSourceMask(
     const Bound& bound_select, std::span<const BoundTableSource> sources, BoundExpressionId id) {
   const auto expressions = bound_select.expressions();
-  if (id.value() < expressions.size()) {
-    const auto& payload = expressions[id.value()].payload;
-    if (std::holds_alternative<BoundLiteralExpression>(payload) ||
-        std::holds_alternative<BoundLiteralTokenExpression>(payload) ||
-        std::holds_alternative<BoundParameterExpression>(payload) ||
-        std::holds_alternative<BoundCurrentTimeExpression>(payload) ||
-        std::holds_alternative<BoundWindowCallExpression>(payload)) {
-      return SourceMask{0};
+  const auto columns = bound_select.source_columns();
+  enum class LeafMaskState : std::uint8_t { NotLeaf, Invalid, Valid };
+  const auto leaf_mask = [&](BoundExpressionId leaf_id, SourceMask& out) noexcept -> LeafMaskState {
+    if (leaf_id.value() >= expressions.size()) [[unlikely]] {
+      return LeafMaskState::Invalid;
     }
-    if (const auto* col = std::get_if<BoundColumnExpression>(&payload); col != nullptr) {
-      const auto columns = bound_select.source_columns();
-      if (col->column.value() < columns.size()) {
+    const BoundExpression& expr = expressions[leaf_id.value()];
+    switch (BoundExpressionKindOf(expr)) {
+      case BoundExpressionKind::Literal:
+      case BoundExpressionKind::LiteralToken:
+      case BoundExpressionKind::Parameter:
+      case BoundExpressionKind::CurrentTime:
+      case BoundExpressionKind::WindowCall:
+        out = SourceMask{0};
+        return LeafMaskState::Valid;
+      case BoundExpressionKind::Column: {
+        const auto* col = std::get_if<BoundColumnExpression>(&expr.payload);
+        if (col == nullptr || col->column.value() >= columns.size()) [[unlikely]] {
+          return LeafMaskState::Invalid;
+        }
         const BoundSourceId source = columns[col->column.value()].source;
         if (IsCapturedSource(bound_select, source)) {
-          return SourceMask{0};
+          out = SourceMask{0};
+          return LeafMaskState::Valid;
         }
         const auto position = SourcePosition(sources, source);
         if (!position.has_value()) {
-          return std::nullopt;
+          return LeafMaskState::Invalid;
         }
-        return SourceBit(*position);
+        out = SourceBit(*position);
+        return LeafMaskState::Valid;
       }
-    } else if (const auto* rowid = std::get_if<BoundRowIdExpression>(&payload); rowid != nullptr) {
-      if (IsCapturedSource(bound_select, rowid->source)) {
-        return SourceMask{0};
+      case BoundExpressionKind::RowId: {
+        const auto* rowid = std::get_if<BoundRowIdExpression>(&expr.payload);
+        if (rowid == nullptr) [[unlikely]] {
+          return LeafMaskState::Invalid;
+        }
+        const BoundSourceId source = rowid->source;
+        if (IsCapturedSource(bound_select, source)) {
+          out = SourceMask{0};
+          return LeafMaskState::Valid;
+        }
+        const auto position = SourcePosition(sources, source);
+        if (!position.has_value()) {
+          return LeafMaskState::Invalid;
+        }
+        out = SourceBit(*position);
+        return LeafMaskState::Valid;
       }
-      const auto position = SourcePosition(sources, rowid->source);
-      if (!position.has_value()) {
-        return std::nullopt;
-      }
-      return SourceBit(*position);
-    }
-  }
-  SourceMask mask = 0;
-  bool valid = true;
-  auto visitor = [&](BoundSourceId source) {
-    if (IsCapturedSource(bound_select, source)) {
-      return;
-    }
-    const auto position = SourcePosition(sources, source);
-    if (!position.has_value()) {
-      valid = false;
-    } else {
-      mask |= SourceBit(*position);
+      default:
+        return LeafMaskState::NotLeaf;
     }
   };
-  if (!VisitExpressionSources(bound_select, id, visitor) || !valid) {
+  SourceMask direct_mask = 0;
+  const LeafMaskState direct = leaf_mask(id, direct_mask);
+  if (direct == LeafMaskState::Valid) {
+    return direct_mask;
+  }
+  if (direct == LeafMaskState::Invalid) {
     return std::nullopt;
   }
-  return mask;
+  const BoundExpression& root = expressions[id.value()];
+  if (BoundExpressionKindOf(root) == BoundExpressionKind::Comparison) [[likely]] {
+    const auto& cmp = std::get<BoundComparisonExpression>(root.payload);
+    SourceMask left_mask = 0;
+    SourceMask right_mask = 0;
+    const LeafMaskState ls = leaf_mask(cmp.left, left_mask);
+    const LeafMaskState rs = leaf_mask(cmp.right, right_mask);
+    if (ls == LeafMaskState::Valid && rs == LeafMaskState::Valid) [[likely]] {
+      return left_mask | right_mask;
+    }
+    if (ls == LeafMaskState::Invalid || rs == LeafMaskState::Invalid) {
+      return std::nullopt;
+    }
+  }
+  const BoundSelect* const owner = BoundQueryOwnerOf(bound_select);
+  std::span<const BoundQueryCapture> captures{};
+  if constexpr (requires { bound_select.query().captures; }) {
+    captures = bound_select.query().captures;
+  }
+  return ExpressionSourceMaskSlow(expressions, columns, owner, captures, sources, id);
 }
 
 [[nodiscard]] LogEst PredicateTruthProbability(const BoundQueryView& bound,
@@ -1101,66 +1186,25 @@ template <typename Bound>
 
 template <typename Bound>
 [[nodiscard]] bool ExpressionIsDeterministic(const Bound& bound_select, BoundExpressionId id) {
-  struct Frame {
-    BoundExpressionId expression;
-    std::size_t next_child = 0;
-  };
-  compiler_detail::ContinuationStack<Frame, 8U> pending;
-  Frame current{.expression = id};
-  while (true) {
-    if (!IsValidExpressionId(bound_select, current.expression)) {
-      return false;
-    }
-    const BoundExpression& expression = bound_select.expression(current.expression);
-    if (current.next_child == 0U) {
-      const bool allowed = std::visit(
-          [&](const auto& payload) -> bool {
-            using Payload = std::decay_t<decltype(payload)>;
-            if constexpr (std::is_same_v<Payload, BoundLiteralExpression> ||
-                          std::is_same_v<Payload, BoundLiteralTokenExpression> ||
-                          std::is_same_v<Payload, BoundColumnExpression> ||
-                          std::is_same_v<Payload, BoundRowIdExpression> ||
-                          std::is_same_v<Payload, BoundParameterExpression> ||
-                          std::is_same_v<Payload, BoundUnaryExpression> ||
-                          std::is_same_v<Payload, BoundTruthTestExpression> ||
-                          std::is_same_v<Payload, BoundLikelihoodExpression> ||
-                          std::is_same_v<Payload, BoundCollateExpression> ||
-                          std::is_same_v<Payload, BoundCastExpression> ||
-                          std::is_same_v<Payload, BoundAffinityExpression> ||
-                          std::is_same_v<Payload, BoundBinaryExpression> ||
-                          std::is_same_v<Payload, BoundComparisonExpression> ||
-                          std::is_same_v<Payload, BoundBetweenExpression> ||
-                          std::is_same_v<Payload, BoundCaseExpression> ||
-                          std::is_same_v<Payload, BoundAliasReferenceExpression> ||
-                          std::is_same_v<Payload, BoundCoalesceExpression> ||
-                          std::is_same_v<Payload, BoundConditionalExpression>) {
-              return true;
-            } else if constexpr (std::is_same_v<Payload, BoundInExpression>) {
-              return !payload.query.has_value();
-            } else if constexpr (std::is_same_v<Payload, BoundScalarCallExpression>) {
-              return payload.function.value() < bound_select.functions().size() &&
-                     bound_select.functions()[payload.function.value()].deterministic;
-            } else {
-              return false;
-            }
-          },
-          expression.payload);
-      if (!allowed) {
-        return false;
-      }
-    }
-    const auto child = binder_detail::OrdinaryExpressionChild(expression, current.next_child);
-    if (child.has_value()) {
-      ++current.next_child;
-      if (binder_detail::OrdinaryExpressionChild(expression, current.next_child).has_value()) {
-        pending.Push(Frame{current});
-      }
-      current = Frame{.expression = *child};
-    } else if (pending.empty()) {
+  const auto expressions = bound_select.expressions();
+  if (id.value() >= expressions.size()) [[unlikely]] {
+    return false;
+  }
+  switch (BoundExpressionKindOf(expressions[id.value()])) {
+    case BoundExpressionKind::Literal:
+    case BoundExpressionKind::LiteralToken:
+    case BoundExpressionKind::Column:
+    case BoundExpressionKind::RowId:
+    case BoundExpressionKind::Parameter:
       return true;
-    } else {
-      current = pending.Pop();
-    }
+    case BoundExpressionKind::AggregateCall:
+    case BoundExpressionKind::WindowCall:
+    case BoundExpressionKind::Subquery:
+    case BoundExpressionKind::CurrentTime:
+    case BoundExpressionKind::Raise:
+      return false;
+    default:
+      return ExpressionIsDeterministicSlow(expressions, bound_select.functions(), id);
   }
 }
 
@@ -1583,6 +1627,21 @@ struct LoopConstraintMatch {
 [[nodiscard]] bool IsOneRowIndexLookup(const BoundQueryView& bound_select,
                                        const IndexCandidateNode& node) noexcept;
 
+struct IndexCostContext {
+  std::uint64_t index_rows = 0U;
+  LogEst index_rows_log = 0;
+  LogEst width_cost = 0;
+};
+
+[[nodiscard]] IndexCostContext MakeIndexCostContext(const CatalogSnapshot& catalog,
+                                                    const CatalogIndex& index,
+                                                    const SourceInfo& source) noexcept;
+
+[[nodiscard]] AccessPathCandidate PublishIndexCandidateWithContext(
+    const BoundQueryView& bound_select, const CatalogIndex& index, const IndexCostContext& ctx,
+    const IndexCandidatePlan& plan, bool allow_shortcut = false,
+    std::optional<LogEst> output_estimate = std::nullopt) noexcept;
+
 [[nodiscard]] AccessPathCandidate PublishIndexCandidate(
     const BoundQueryView& bound_select, const SourceInfo& source, const IndexCandidatePlan& plan,
     bool allow_shortcut = false, std::optional<LogEst> output_estimate = std::nullopt) noexcept;
@@ -1670,6 +1729,35 @@ void CommitWhereLoop(WhereLoopTable& loops, std::size_t slot, const WhereLoopHea
                                             WhereLoopHeader candidate,
                                             const IndexCandidatePlan& index_plan,
                                             std::size_t& budget);
+
+template <typename T, typename... Args>
+[[nodiscard]] bool InsertWhereLoopEmplace(WhereLoopState& plan, WhereLoopTable& loops,
+                                          WhereLoopHeader candidate, std::size_t& budget,
+                                          Args&&... args) {
+  const IndexCandidatePlan* idx_plan = nullptr;
+  if constexpr (std::is_same_v<T, IndexCandidatePlan> && sizeof...(Args) == 1U) {
+    const auto first_addr = [](const IndexCandidatePlan& v) noexcept { return &v; };
+    idx_plan = first_addr(args...);
+  }
+  const WhereLoopAcceptance accepted = TryAcceptWhereLoop(plan, loops, candidate, idx_plan, budget);
+  if (accepted.status == WhereLoopAcceptStatus::BudgetExhausted) {
+    return false;
+  }
+  if (accepted.status == WhereLoopAcceptStatus::Dominated) {
+    return true;
+  }
+  if (accepted.slot < loops.headers.size() && loops.headers[accepted.slot].has_payload()) {
+    const std::uint32_t reuse_idx = loops.headers[accepted.slot].payload_index;
+    WhereLoopColdPayload& dst = loops.payloads[reuse_idx];
+    dst.virtual_table.reset();
+    dst.payload.emplace<T>(std::forward<Args>(args)...);
+    candidate.payload_index = reuse_idx;
+  } else {
+    candidate.payload_index = loops.EmplacePayload<T>(std::forward<Args>(args)...);
+  }
+  CommitWhereLoop(loops, accepted.slot, candidate);
+  return true;
+}
 
 [[nodiscard]] bool IsJoinBarrier(SourceJoinKind join) noexcept;
 

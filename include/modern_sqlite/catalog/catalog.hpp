@@ -1,6 +1,7 @@
 #ifndef MODERN_SQLITE_CATALOG_CATALOG_HPP_
 #define MODERN_SQLITE_CATALOG_CATALOG_HPP_
 
+#include <cassert>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -309,11 +310,15 @@ struct CatalogIndex {
   bool unique_not_null = false;
   bool standard_builtin_shape = false;
   bool all_binary_collations = false;
+  bool covers_rowid = false;
+  bool has_expression_term = false;
+  bool can_use_fast_cover_mask = false;
   std::optional<ConflictAction> conflict_action{};
   std::size_t key_term_count = 0;
   std::vector<CatalogIndexTerm> terms{};
   std::optional<SchemaExpression> partial_predicate{};
   std::uint64_t derived_row_size = 0;
+  std::uint64_t covered_column_mask_64 = 0;
   IndexStatistics statistics{};
 };
 
@@ -424,18 +429,53 @@ class CatalogSnapshot final {
     return attached_schemas_;
   }
 
-  [[nodiscard]] const SyntaxTree& definition(SchemaDefinitionId id) const noexcept;
-  [[nodiscard]] const Expression& expression(SchemaExpression expression) const noexcept;
-  [[nodiscard]] const CatalogTable& table(TableId id) const noexcept;
+  [[nodiscard]] const SyntaxTree& definition(SchemaDefinitionId id) const noexcept {
+    assert(id.value < definitions_.size());
+    return definitions_[id.value];
+  }
+  [[nodiscard]] const Expression& expression(SchemaExpression expression_ref) const noexcept {
+    return definition(expression_ref.definition).expression(expression_ref.expression);
+  }
+  [[nodiscard]] const CatalogTable& table(TableId id) const noexcept {
+    assert(id.value < tables_.size());
+    return tables_[id.value];
+  }
   [[nodiscard]] std::span<const CatalogColumnHotView> table_column_hot_views(
-      TableId table) const noexcept;
-  [[nodiscard]] const CatalogColumn& column(TableId table, ColumnId column) const noexcept;
-  [[nodiscard]] const CatalogIndex& index(IndexId id) const noexcept;
-  [[nodiscard]] const CatalogView& view(ViewId id) const noexcept;
-  [[nodiscard]] const CatalogTrigger& trigger(TriggerId id) const noexcept;
-  [[nodiscard]] const CatalogVirtualTable& virtual_table(VirtualTableId id) const noexcept;
-  [[nodiscard]] std::span<const IndexId> table_indexes(TableId table) const noexcept;
-  [[nodiscard]] std::optional<IndexId> primary_key_index(TableId table) const noexcept;
+      TableId id) const noexcept {
+    assert(id.value < table_column_name_ranges_.size());
+    const ColumnNameRange range = table_column_name_ranges_[id.value];
+    return std::span<const CatalogColumnHotView>{column_hot_views_.data() + range.begin,
+                                                 range.count};
+  }
+  [[nodiscard]] const CatalogColumn& column(TableId table_id, ColumnId column_id) const noexcept {
+    const CatalogTable& catalog_table = table(table_id);
+    assert(column_id.value < catalog_table.columns.size());
+    return catalog_table.columns[column_id.value];
+  }
+  [[nodiscard]] const CatalogIndex& index(IndexId id) const noexcept {
+    assert(id.value < indexes_.size());
+    return indexes_[id.value];
+  }
+  [[nodiscard]] const CatalogView& view(ViewId id) const noexcept {
+    assert(id.value < views_.size());
+    return views_[id.value];
+  }
+  [[nodiscard]] const CatalogTrigger& trigger(TriggerId id) const noexcept {
+    assert(id.value < triggers_.size());
+    return triggers_[id.value];
+  }
+  [[nodiscard]] const CatalogVirtualTable& virtual_table(VirtualTableId id) const noexcept {
+    assert(id.value < virtual_tables_.size());
+    return virtual_tables_[id.value];
+  }
+  [[nodiscard]] std::span<const IndexId> table_indexes(TableId table_id) const noexcept {
+    assert(table_id.value < table_indexes_.size());
+    return table_indexes_[table_id.value];
+  }
+  [[nodiscard]] std::optional<IndexId> primary_key_index(TableId table_id) const noexcept {
+    assert(table_id.value < primary_key_indexes_.size());
+    return primary_key_indexes_[table_id.value];
+  }
 
   [[nodiscard]] std::optional<std::uint16_t> FindSchemaDatabaseIndex(
       std::string_view schema_name) const noexcept;

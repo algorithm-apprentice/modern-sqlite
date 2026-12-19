@@ -156,7 +156,7 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
     return PublishSourceHashJoin(automatic.source, *added_hj, std::nullopt);
   }
   const CatalogSnapshot& catalog = *bound_select_->catalog();
-  if (!automatic.table.has_value() || automatic.table->value >= catalog.tables().size()) {
+  if (!automatic.table.has_value() || (*automatic.table).value >= catalog.tables().size()) {
     return std::unexpected(InternalFailure("automatic index table is invalid"));
   }
   const CatalogTable& table = catalog.table(*automatic.table);

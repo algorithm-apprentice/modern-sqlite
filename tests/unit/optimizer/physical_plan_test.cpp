@@ -4855,5 +4855,108 @@ TEST(PhysicalPlan, EndToEndCompilerPoolsMatchFreshAndRecoverFromErrors) {
   EXPECT_TRUE(syn_pool.empty());
 }
 
+TEST(PhysicalPlan, StatementOptimizerRejectsInvalidLogicalAndDdlAlternatives) {
+  {
+    const auto res =
+        OptimizeLogicalStatementPlan(LogicalStatementPlan{LogicalCreateTableAsSelectPlan{}});
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(OptimizerErrorCode::InvalidInput, res.error().code);
+  }
+  {
+    const auto res = OptimizeLogicalStatementPlan(LogicalStatementPlan{BoundCreateVirtualTable{}});
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(OptimizerErrorCode::InvalidInput, res.error().code);
+  }
+  {
+    const auto res = OptimizeLogicalStatementPlan(LogicalStatementPlan{BoundDropObject{}});
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(OptimizerErrorCode::InvalidInput, res.error().code);
+  }
+  {
+    const auto res = OptimizeLogicalStatementPlan(LogicalStatementPlan{BoundReindex{}});
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(OptimizerErrorCode::InvalidInput, res.error().code);
+  }
+}
+
+TEST(PhysicalPlan, HandlesDeepExpressionWalkersGuardsCorrelatedCapturesAndCteFlattening) {
+  const CatalogSnapshotPtr catalog = IndexedCatalog();
+
+  // Deterministic constant predicate -> statement guard; non-deterministic random() -> filter.
+  const PhysicalPlan guard_plan =
+      OptimizeOrThrow("SELECT id FROM Items WHERE (1 + 2 = 3) AND (random() != 0)", catalog);
+  ASSERT_TRUE(guard_plan.valid());
+  const bool has_guard = std::ranges::any_of(guard_plan.nodes(), [](const PhysicalNode& node) {
+    return std::holds_alternative<PhysicalGuardNode>(node.payload);
+  });
+  const bool has_filter = std::ranges::any_of(guard_plan.nodes(), [](const PhysicalNode& node) {
+    return std::holds_alternative<PhysicalFilterNode>(node.payload);
+  });
+  EXPECT_TRUE(has_guard);
+  EXPECT_TRUE(has_filter);
+
+  // Correlated subquery captures outer source -> ExpressionDependsOnSource & ExpressionSourceMask
+  // must treat outer captured column as invariant inside the inner query.
+  const PhysicalPlan corr_plan = OptimizeOrThrow(
+      "SELECT a.id FROM Items a WHERE EXISTS ("
+      "SELECT 1 FROM Items b WHERE b.Category = a.Category AND b.Score > 0)",
+      catalog);
+  ASSERT_TRUE(corr_plan.valid());
+  EXPECT_GE(corr_plan.logical_plan().bound_select().query_count(), 2U);
+
+  // Complex CTE flattening with CASE / BETWEEN / IN / COALESCE and > 64 expressions (exercises
+  // both depth-precheck active path and switch-based SubqueryRewriter payload cloning).
+  std::string wide_pred = "s.Score BETWEEN 1 AND 100";
+  for (int i = 0; i < 18; ++i) {
+    wide_pred += " AND (s.Score + " + std::to_string(i) + " > -1)";
+  }
+  const std::string cte_sql =
+      "WITH s AS (SELECT id, Category, Score FROM Items WHERE Category = 'books') "
+      "SELECT s.id, CASE WHEN s.Score IN (1, 2, 3) THEN coalesce(s.Category, 'x') ELSE 'y' END "
+      "FROM s WHERE " +
+      wide_pred;
+  const PhysicalPlan cte_plan = OptimizeOrThrow(cte_sql, catalog);
+  ASSERT_TRUE(cte_plan.valid());
+  const bool uses_index = std::ranges::any_of(cte_plan.nodes(), [](const PhysicalNode& node) {
+    return std::holds_alternative<PhysicalIndexScanNode>(node.payload);
+  });
+  EXPECT_TRUE(uses_index);
+}
+
+TEST(PhysicalMutationPlan, ChoosesRowIdAccessForUncorrelatedScalarSubqueryPredicates) {
+  const CatalogSnapshotPtr catalog = TestCatalog();
+
+  const PhysicalStatementPlan upd_eq = OptimizeStatementOrThrow(
+      "UPDATE Items SET Name='x' WHERE id=(SELECT max(id) FROM Items)", catalog);
+  const auto& upd_eq_mut =
+      std::get<PhysicalUpdateMutation>(std::get<PhysicalMutationPlan>(upd_eq).payload());
+  EXPECT_EQ(MutationAccessKind::RowIdLookup, upd_eq_mut.access.kind);
+  EXPECT_FALSE(upd_eq_mut.collect_original_rowids);
+
+  const PhysicalStatementPlan del_eq =
+      OptimizeStatementOrThrow("DELETE FROM Items WHERE id=(SELECT max(id) FROM Items)", catalog);
+  const auto& del_eq_mut =
+      std::get<PhysicalDeleteMutation>(std::get<PhysicalMutationPlan>(del_eq).payload());
+  EXPECT_EQ(MutationAccessKind::RowIdLookup, del_eq_mut.access.kind);
+
+  const PhysicalStatementPlan upd_dep = OptimizeStatementOrThrow(
+      "UPDATE Items SET Name='x' WHERE id=(SELECT max(id) FROM Items) + id", catalog);
+  const auto& upd_dep_mut =
+      std::get<PhysicalUpdateMutation>(std::get<PhysicalMutationPlan>(upd_dep).payload());
+  EXPECT_EQ(MutationAccessKind::TableScan, upd_dep_mut.access.kind);
+
+  const PhysicalStatementPlan del_dep = OptimizeStatementOrThrow(
+      "DELETE FROM Items WHERE id=(SELECT max(id) FROM Items) + id", catalog);
+  const auto& del_dep_mut =
+      std::get<PhysicalDeleteMutation>(std::get<PhysicalMutationPlan>(del_dep).payload());
+  EXPECT_EQ(MutationAccessKind::TableScan, del_dep_mut.access.kind);
+
+  const PhysicalStatementPlan upd_range =
+      OptimizeStatementOrThrow("UPDATE Items SET Name='x' WHERE id <= (1 + 2)", catalog);
+  const auto& upd_range_mut =
+      std::get<PhysicalUpdateMutation>(std::get<PhysicalMutationPlan>(upd_range).payload());
+  EXPECT_EQ(MutationAccessKind::RowIdRange, upd_range_mut.access.kind);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

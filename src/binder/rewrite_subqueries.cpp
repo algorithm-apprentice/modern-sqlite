@@ -64,14 +64,12 @@ class SmallCountTable final {
 
 class SmallExprMap final {
  public:
-  explicit SmallExprMap(std::size_t initial_size) {
-    if (initial_size <= kInline) {
-      inline_limit_ = initial_size;
-      std::fill_n(inline_.data(), inline_limit_, kEmpty);
-    } else {
-      overflow_.assign(initial_size, kEmpty);
-    }
-  }
+  explicit SmallExprMap(std::size_t /*initial_size*/ = 0U) noexcept {}
+  SmallExprMap(const SmallExprMap&) = delete;
+  SmallExprMap& operator=(const SmallExprMap&) = delete;
+  SmallExprMap(SmallExprMap&&) = delete;
+  SmallExprMap& operator=(SmallExprMap&&) = delete;
+  ~SmallExprMap() = default;
 
   [[nodiscard]] std::optional<BoundExpressionId> Find(std::uint32_t key) const noexcept {
     if (overflow_.empty()) {
@@ -109,6 +107,7 @@ class SmallExprMap final {
  private:
   static constexpr std::size_t kInline = 128U;
   static constexpr std::uint32_t kEmpty = std::numeric_limits<std::uint32_t>::max();
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   std::array<std::uint32_t, kInline> inline_;
   std::size_t inline_limit_ = 0U;
   std::vector<std::uint32_t> overflow_;
@@ -319,42 +318,47 @@ struct SubqueryRewriter final : protected BindErrorContext {
         if (expr.properties.contains_window) {
           return false;
         }
-        const bool ok = std::visit(
-            [&](const auto& payload) noexcept {
-              using P = std::decay_t<decltype(payload)>;
-              if constexpr (std::is_same_v<P, BoundLiteralExpression> ||
-                            std::is_same_v<P, BoundLiteralTokenExpression> ||
-                            std::is_same_v<P, BoundParameterExpression> ||
-                            std::is_same_v<P, BoundColumnExpression> ||
-                            std::is_same_v<P, BoundUnaryExpression> ||
-                            std::is_same_v<P, BoundBinaryExpression> ||
-                            std::is_same_v<P, BoundComparisonExpression> ||
-                            std::is_same_v<P, BoundTruthTestExpression> ||
-                            std::is_same_v<P, BoundAliasReferenceExpression> ||
-                            std::is_same_v<P, BoundCoalesceExpression> ||
-                            std::is_same_v<P, BoundConditionalExpression> ||
-                            std::is_same_v<P, BoundLikelihoodExpression> ||
-                            std::is_same_v<P, BoundCollateExpression> ||
-                            std::is_same_v<P, BoundCastExpression> ||
-                            std::is_same_v<P, BoundAffinityExpression> ||
-                            std::is_same_v<P, BoundBetweenExpression> ||
-                            std::is_same_v<P, BoundCaseExpression>) {
-                return true;
-              } else if constexpr (std::is_same_v<P, BoundRowIdExpression>) {
-                return allow_rowid;
-              } else if constexpr (std::is_same_v<P, BoundAggregateCallExpression>) {
-                return allow_aggregates;
-              } else if constexpr (std::is_same_v<P, BoundInExpression>) {
-                return !payload.query.has_value();
-              } else if constexpr (std::is_same_v<P, BoundScalarCallExpression>) {
-                return payload.function.value() < impl->functions.size() &&
-                       impl->functions[payload.function.value()].deterministic;
-              } else {
-                // Reject Subquery, WindowCall, CurrentTime, Raise.
-                return false;
-              }
-            },
-            expr.payload);
+        bool ok = false;
+        switch (BoundExpressionKindOf(expr)) {
+          case BoundExpressionKind::Literal:
+          case BoundExpressionKind::LiteralToken:
+          case BoundExpressionKind::Parameter:
+          case BoundExpressionKind::Column:
+          case BoundExpressionKind::Unary:
+          case BoundExpressionKind::Binary:
+          case BoundExpressionKind::Comparison:
+          case BoundExpressionKind::TruthTest:
+          case BoundExpressionKind::AliasReference:
+          case BoundExpressionKind::Coalesce:
+          case BoundExpressionKind::Conditional:
+          case BoundExpressionKind::Likelihood:
+          case BoundExpressionKind::Collate:
+          case BoundExpressionKind::Cast:
+          case BoundExpressionKind::Affinity:
+          case BoundExpressionKind::Between:
+          case BoundExpressionKind::Case:
+            ok = true;
+            break;
+          case BoundExpressionKind::RowId:
+            ok = allow_rowid;
+            break;
+          case BoundExpressionKind::AggregateCall:
+            ok = allow_aggregates;
+            break;
+          case BoundExpressionKind::In:
+            ok = !std::get<BoundInExpression>(expr.payload).query.has_value();
+            break;
+          case BoundExpressionKind::ScalarCall: {
+            const auto& call = std::get<BoundScalarCallExpression>(expr.payload);
+            ok = call.function.value() < impl->functions.size() &&
+                 impl->functions[call.function.value()].deterministic;
+            break;
+          }
+          default:
+            // Reject Subquery, WindowCall, CurrentTime, Raise.
+            ok = false;
+            break;
+        }
         if (!ok) {
           return false;
         }
@@ -396,34 +400,84 @@ struct SubqueryRewriter final : protected BindErrorContext {
     bool saw_subquery = false;
   };
 
+  [[nodiscard]] bool TryScanLeafRef(BoundExpressionId id, const BoundTableSource& target,
+                                    std::span<std::size_t> local_col_counts,
+                                    SourceRefScan* scan) const noexcept {
+    if (id.value() >= impl->expressions.size()) {
+      return true;
+    }
+    const BoundExpression& expr = impl->expressions[id.value()];
+    switch (BoundExpressionKindOf(expr)) {
+      case BoundExpressionKind::Column: {
+        const auto* col = std::get_if<BoundColumnExpression>(&expr.payload);
+        if (col != nullptr && col->column.value() < impl->source_columns.size()) {
+          const BoundSourceColumn& sc = impl->source_columns[col->column.value()];
+          if (sc.source == target.id) {
+            if (!local_col_counts.empty() && col->column.value() >= target.source_column_begin) {
+              const std::size_t local = col->column.value() - target.source_column_begin;
+              if (local < local_col_counts.size()) {
+                ++local_col_counts[local];
+              }
+            }
+          } else if (scan != nullptr) {
+            scan->saw_other_source = true;
+          }
+        }
+        return true;
+      }
+      case BoundExpressionKind::Literal:
+      case BoundExpressionKind::LiteralToken:
+      case BoundExpressionKind::Parameter:
+      case BoundExpressionKind::CurrentTime:
+      case BoundExpressionKind::AggregateCall:
+        return true;
+      case BoundExpressionKind::RowId: {
+        if (const auto* rowid = std::get_if<BoundRowIdExpression>(&expr.payload);
+            rowid != nullptr && scan != nullptr) {
+          if (rowid->source == target.id) {
+            scan->saw_target_rowid = true;
+          } else {
+            scan->saw_other_source = true;
+          }
+        }
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  [[nodiscard]] static bool IsSimpleScanLeaf(const BoundExpression& expr) noexcept {
+    switch (BoundExpressionKindOf(expr)) {
+      case BoundExpressionKind::Column:
+      case BoundExpressionKind::Literal:
+      case BoundExpressionKind::LiteralToken:
+      case BoundExpressionKind::Parameter:
+      case BoundExpressionKind::CurrentTime:
+      case BoundExpressionKind::AggregateCall:
+      case BoundExpressionKind::RowId:
+        return true;
+      default:
+        return false;
+    }
+  }
+
   void ScanSourceRefs(BoundExpressionId root, const BoundTableSource& target,
                       std::span<std::size_t> local_col_counts, SourceRefScan* scan) const {
-    if (root.value() >= impl->expressions.size()) {
+    if (TryScanLeafRef(root, target, local_col_counts, scan)) [[likely]] {
       return;
     }
-    const auto& root_payload = impl->expressions[root.value()].payload;
-    if (const auto* col = std::get_if<BoundColumnExpression>(&root_payload); col != nullptr) {
-      if (col->column.value() < impl->source_columns.size()) {
-        const BoundSourceColumn& sc = impl->source_columns[col->column.value()];
-        if (sc.source == target.id) {
-          if (!local_col_counts.empty() && col->column.value() >= target.source_column_begin) {
-            const std::size_t local = col->column.value() - target.source_column_begin;
-            if (local < local_col_counts.size()) {
-              ++local_col_counts[local];
-            }
-          }
-        } else if (scan != nullptr) {
-          scan->saw_other_source = true;
-        }
+    const BoundExpression& root_expr = impl->expressions[root.value()];
+    if (BoundExpressionKindOf(root_expr) == BoundExpressionKind::Comparison) {
+      const auto& cmp = std::get<BoundComparisonExpression>(root_expr.payload);
+      if (cmp.left.value() < impl->expressions.size() &&
+          cmp.right.value() < impl->expressions.size() &&
+          IsSimpleScanLeaf(impl->expressions[cmp.left.value()]) &&
+          IsSimpleScanLeaf(impl->expressions[cmp.right.value()])) [[likely]] {
+        static_cast<void>(TryScanLeafRef(cmp.left, target, local_col_counts, scan));
+        static_cast<void>(TryScanLeafRef(cmp.right, target, local_col_counts, scan));
+        return;
       }
-      return;
-    }
-    if (std::holds_alternative<BoundLiteralExpression>(root_payload) ||
-        std::holds_alternative<BoundLiteralTokenExpression>(root_payload) ||
-        std::holds_alternative<BoundParameterExpression>(root_payload) ||
-        std::holds_alternative<BoundCurrentTimeExpression>(root_payload) ||
-        std::holds_alternative<BoundAggregateCallExpression>(root_payload)) {
-      return;
     }
     struct Frame {
       BoundExpressionId id;
@@ -436,36 +490,13 @@ struct SubqueryRewriter final : protected BindErrorContext {
         return;
       }
       const BoundExpression& expr = impl->expressions[current.id.value()];
-      if (current.next_child == 0U) {
-        if (const auto* col = std::get_if<BoundColumnExpression>(&expr.payload); col != nullptr) {
-          if (col->column.value() < impl->source_columns.size()) {
-            const BoundSourceColumn& sc = impl->source_columns[col->column.value()];
-            if (sc.source == target.id) {
-              if (!local_col_counts.empty() && col->column.value() >= target.source_column_begin) {
-                const std::size_t local = col->column.value() - target.source_column_begin;
-                if (local < local_col_counts.size()) {
-                  ++local_col_counts[local];
-                }
-              }
-            } else if (scan != nullptr) {
-              scan->saw_other_source = true;
-            }
-          }
-        } else if (const auto* rowid = std::get_if<BoundRowIdExpression>(&expr.payload);
-                   rowid != nullptr) {
-          if (scan != nullptr) {
-            if (rowid->source == target.id) {
-              scan->saw_target_rowid = true;
-            } else {
-              scan->saw_other_source = true;
-            }
-          }
-        } else if (scan != nullptr) {
-          const auto* in_expr = std::get_if<BoundInExpression>(&expr.payload);
-          if (std::holds_alternative<BoundSubqueryExpression>(expr.payload) ||
-              (in_expr != nullptr && in_expr->query.has_value())) {
-            scan->saw_subquery = true;
-          }
+      if (current.next_child == 0U && !TryScanLeafRef(current.id, target, local_col_counts, scan) &&
+          scan != nullptr) {
+        const auto kind = BoundExpressionKindOf(expr);
+        if (kind == BoundExpressionKind::Subquery ||
+            (kind == BoundExpressionKind::In &&
+             std::get<BoundInExpression>(expr.payload).query.has_value())) {
+          scan->saw_subquery = true;
         }
       }
       const auto child = OrdinaryExpressionChild(expr, current.next_child);
@@ -536,6 +567,185 @@ struct SubqueryRewriter final : protected BindErrorContext {
     std::optional<BoundOnOrigin> stamp_on_origin{};
   };
 
+  template <typename Visitor>
+  [[nodiscard]] static BindExpected<void> VisitMutableExpressionChildren(
+      BoundExpressionPayload& payload, Visitor&& visit_child) {
+    switch (static_cast<BoundExpressionKind>(payload.index())) {
+      case BoundExpressionKind::Unary:
+        return visit_child(std::get<BoundUnaryExpression>(payload).operand);
+      case BoundExpressionKind::TruthTest:
+        return visit_child(std::get<BoundTruthTestExpression>(payload).operand);
+      case BoundExpressionKind::Likelihood:
+        return visit_child(std::get<BoundLikelihoodExpression>(payload).operand);
+      case BoundExpressionKind::Collate:
+        return visit_child(std::get<BoundCollateExpression>(payload).operand);
+      case BoundExpressionKind::Cast:
+        return visit_child(std::get<BoundCastExpression>(payload).operand);
+      case BoundExpressionKind::Affinity:
+        return visit_child(std::get<BoundAffinityExpression>(payload).operand);
+      case BoundExpressionKind::AliasReference:
+        return visit_child(std::get<BoundAliasReferenceExpression>(payload).target);
+      case BoundExpressionKind::Binary: {
+        auto& node = std::get<BoundBinaryExpression>(payload);
+        if (auto r = visit_child(node.left); !r.has_value()) {
+          return r;
+        }
+        return visit_child(node.right);
+      }
+      case BoundExpressionKind::Comparison: {
+        auto& node = std::get<BoundComparisonExpression>(payload);
+        if (auto r = visit_child(node.left); !r.has_value()) {
+          return r;
+        }
+        return visit_child(node.right);
+      }
+      case BoundExpressionKind::Between: {
+        auto& node = std::get<BoundBetweenExpression>(payload);
+        if (auto r = visit_child(node.operand); !r.has_value()) {
+          return r;
+        }
+        if (auto r = visit_child(node.low); !r.has_value()) {
+          return r;
+        }
+        return visit_child(node.high);
+      }
+      case BoundExpressionKind::Case: {
+        auto& node = std::get<BoundCaseExpression>(payload);
+        if (auto r = visit_child(node.base); !r.has_value()) {
+          return r;
+        }
+        for (BoundCaseBranch& branch : node.branches) {
+          if (auto r = visit_child(branch.when); !r.has_value()) {
+            return r;
+          }
+          if (auto r = visit_child(branch.then); !r.has_value()) {
+            return r;
+          }
+        }
+        if (node.else_expression.has_value()) {
+          return visit_child(*node.else_expression);
+        }
+        return {};
+      }
+      case BoundExpressionKind::Raise: {
+        auto& node = std::get<BoundRaiseExpression>(payload);
+        if (node.message.has_value()) {
+          return visit_child(*node.message);
+        }
+        return {};
+      }
+      case BoundExpressionKind::ScalarCall: {
+        for (BoundExpressionId& arg : std::get<BoundScalarCallExpression>(payload).arguments) {
+          if (auto r = visit_child(arg); !r.has_value()) {
+            return r;
+          }
+        }
+        return {};
+      }
+      case BoundExpressionKind::Coalesce: {
+        for (BoundExpressionId& arg : std::get<BoundCoalesceExpression>(payload).arguments) {
+          if (auto r = visit_child(arg); !r.has_value()) {
+            return r;
+          }
+        }
+        return {};
+      }
+      case BoundExpressionKind::Conditional: {
+        for (BoundExpressionId& arg : std::get<BoundConditionalExpression>(payload).arguments) {
+          if (auto r = visit_child(arg); !r.has_value()) {
+            return r;
+          }
+        }
+        return {};
+      }
+      case BoundExpressionKind::In: {
+        auto& node = std::get<BoundInExpression>(payload);
+        if (auto r = visit_child(node.operand); !r.has_value()) {
+          return r;
+        }
+        for (BoundExpressionId& val : node.values) {
+          if (auto r = visit_child(val); !r.has_value()) {
+            return r;
+          }
+        }
+        return {};
+      }
+      default:
+        return {};
+    }
+  }
+
+  [[nodiscard]] static std::optional<BoundExpressionPayload> ClonePayload(
+      const BoundExpressionPayload& payload, bool rewritable_only) {
+    switch (static_cast<BoundExpressionKind>(payload.index())) {
+      case BoundExpressionKind::Unary:
+        return std::get<BoundUnaryExpression>(payload);
+      case BoundExpressionKind::TruthTest:
+        return std::get<BoundTruthTestExpression>(payload);
+      case BoundExpressionKind::Likelihood:
+        return std::get<BoundLikelihoodExpression>(payload);
+      case BoundExpressionKind::Collate:
+        return std::get<BoundCollateExpression>(payload);
+      case BoundExpressionKind::Cast:
+        return std::get<BoundCastExpression>(payload);
+      case BoundExpressionKind::Affinity:
+        return std::get<BoundAffinityExpression>(payload);
+      case BoundExpressionKind::AliasReference:
+        return std::get<BoundAliasReferenceExpression>(payload);
+      case BoundExpressionKind::Binary:
+        return std::get<BoundBinaryExpression>(payload);
+      case BoundExpressionKind::Comparison:
+        return std::get<BoundComparisonExpression>(payload);
+      case BoundExpressionKind::Between:
+        return std::get<BoundBetweenExpression>(payload);
+      case BoundExpressionKind::Case:
+        return std::get<BoundCaseExpression>(payload);
+      case BoundExpressionKind::ScalarCall:
+        return std::get<BoundScalarCallExpression>(payload);
+      case BoundExpressionKind::Coalesce:
+        return std::get<BoundCoalesceExpression>(payload);
+      case BoundExpressionKind::Conditional:
+        return std::get<BoundConditionalExpression>(payload);
+      case BoundExpressionKind::In:
+        return std::get<BoundInExpression>(payload);
+      case BoundExpressionKind::Raise:
+        return std::get<BoundRaiseExpression>(payload);
+      default:
+        if (rewritable_only) {
+          return std::nullopt;
+        }
+        break;
+    }
+    switch (static_cast<BoundExpressionKind>(payload.index())) {
+      case BoundExpressionKind::Literal: {
+        const auto& lit = std::get<BoundLiteralExpression>(payload);
+        return BoundLiteralExpression{
+            .value = lit.value.Clone(),
+            .boolean_keyword = lit.boolean_keyword,
+            .numeric_token_kind = lit.numeric_token_kind,
+        };
+      }
+      case BoundExpressionKind::LiteralToken:
+        return std::get<BoundLiteralTokenExpression>(payload);
+      case BoundExpressionKind::Parameter:
+        return std::get<BoundParameterExpression>(payload);
+      case BoundExpressionKind::Column:
+        return std::get<BoundColumnExpression>(payload);
+      case BoundExpressionKind::RowId:
+        return std::get<BoundRowIdExpression>(payload);
+      case BoundExpressionKind::Subquery:
+        return std::get<BoundSubqueryExpression>(payload);
+      case BoundExpressionKind::AggregateCall:
+        return std::get<BoundAggregateCallExpression>(payload);
+      case BoundExpressionKind::WindowCall:
+        return std::get<BoundWindowCallExpression>(payload);
+      case BoundExpressionKind::CurrentTime:
+        return std::get<BoundCurrentTimeExpression>(payload);
+      default:
+        return std::nullopt;
+    }
+  }
+
   [[nodiscard]] BindExpected<BoundExpressionId> SubstituteColumns(
       BoundExpressionId id, const BoundTableSource& target,
       std::span<const BoundExpressionId> replacements, const CloneOptions& opts,
@@ -544,12 +754,43 @@ struct SubqueryRewriter final : protected BindErrorContext {
       return std::unexpected(BinderError(BindErrorCode::ExpressionDepthExceeded, {},
                                          "subquery rewrite expression depth exceeded"));
     }
-    if (const auto cached = cache.Find(id.value()); cached.has_value()) {
-      return *cached;
-    }
     if (id.value() >= impl->expressions.size()) {
       return std::unexpected(
           BinderError(BindErrorCode::InternalInvariant, {}, "invalid expression id in rewrite"));
+    }
+    if (opts.on_origin_mode == OnOriginMode::Keep) {
+      const BoundExpression& expr = impl->expressions[id.value()];
+      switch (BoundExpressionKindOf(expr)) {
+        case BoundExpressionKind::Column: {
+          const auto& col = std::get<BoundColumnExpression>(expr.payload);
+          if (col.column.value() < impl->source_columns.size() &&
+              impl->source_columns[col.column.value()].source == target.id) {
+            if (col.column.value() < target.source_column_begin) {
+              return std::unexpected(BinderError(BindErrorCode::InternalInvariant, expr.span,
+                                                 "subquery column offset underflow"));
+            }
+            const std::size_t local = col.column.value() - target.source_column_begin;
+            if (local >= replacements.size()) {
+              return std::unexpected(BinderError(BindErrorCode::InternalInvariant, expr.span,
+                                                 "subquery column offset out of bounds"));
+            }
+            return replacements[local];
+          }
+          return id;
+        }
+        case BoundExpressionKind::Literal:
+        case BoundExpressionKind::LiteralToken:
+        case BoundExpressionKind::Parameter:
+        case BoundExpressionKind::RowId:
+        case BoundExpressionKind::CurrentTime:
+        case BoundExpressionKind::AggregateCall:
+          return id;
+        default:
+          break;
+      }
+    }
+    if (const auto cached = cache.Find(id.value()); cached.has_value()) {
+      return *cached;
     }
     const SourceSpan expr_span = impl->expressions[id.value()].span;
     const BoundExpressionProperties orig_props = impl->expressions[id.value()].properties;
@@ -580,15 +821,6 @@ struct SubqueryRewriter final : protected BindErrorContext {
     }
     if (opts.on_origin_mode == OnOriginMode::Keep) {
       const auto& payload = impl->expressions[id.value()].payload;
-      if (std::holds_alternative<BoundColumnExpression>(payload) ||
-          std::holds_alternative<BoundLiteralExpression>(payload) ||
-          std::holds_alternative<BoundLiteralTokenExpression>(payload) ||
-          std::holds_alternative<BoundParameterExpression>(payload) ||
-          std::holds_alternative<BoundRowIdExpression>(payload) ||
-          std::holds_alternative<BoundCurrentTimeExpression>(payload) ||
-          std::holds_alternative<BoundAggregateCallExpression>(payload)) {
-        return id;
-      }
       const auto merge_two_props = [&](BoundExpressionId a,
                                        BoundExpressionId b) noexcept -> BoundExpressionProperties {
         const BoundExpressionProperties& pa = impl->expressions[a.value()].properties;
@@ -666,30 +898,8 @@ struct SubqueryRewriter final : protected BindErrorContext {
       }
     }
 
-    std::optional<BoundExpressionPayload> cloned_payload;
-    std::visit(
-        [&](const auto& node) {
-          using P = std::decay_t<decltype(node)>;
-          if constexpr (std::is_same_v<P, BoundUnaryExpression> ||
-                        std::is_same_v<P, BoundTruthTestExpression> ||
-                        std::is_same_v<P, BoundLikelihoodExpression> ||
-                        std::is_same_v<P, BoundCollateExpression> ||
-                        std::is_same_v<P, BoundCastExpression> ||
-                        std::is_same_v<P, BoundAffinityExpression> ||
-                        std::is_same_v<P, BoundAliasReferenceExpression> ||
-                        std::is_same_v<P, BoundBinaryExpression> ||
-                        std::is_same_v<P, BoundComparisonExpression> ||
-                        std::is_same_v<P, BoundBetweenExpression> ||
-                        std::is_same_v<P, BoundCaseExpression> ||
-                        std::is_same_v<P, BoundScalarCallExpression> ||
-                        std::is_same_v<P, BoundCoalesceExpression> ||
-                        std::is_same_v<P, BoundConditionalExpression> ||
-                        std::is_same_v<P, BoundInExpression> ||
-                        std::is_same_v<P, BoundRaiseExpression>) {
-            cloned_payload.emplace(node);
-          }
-        },
-        impl->expressions[id.value()].payload);
+    std::optional<BoundExpressionPayload> cloned_payload =
+        ClonePayload(impl->expressions[id.value()].payload, /*rewritable_only=*/true);
 
     if (!cloned_payload.has_value()) {
       if (opts.on_origin_mode == OnOriginMode::Keep ||
@@ -736,77 +946,7 @@ struct SubqueryRewriter final : protected BindErrorContext {
       return {};
     };
 
-    BindExpected<void> status = std::visit(
-        [&](auto& node) -> BindExpected<void> {
-          using P = std::decay_t<decltype(node)>;
-          if constexpr (std::is_same_v<P, BoundUnaryExpression> ||
-                        std::is_same_v<P, BoundTruthTestExpression> ||
-                        std::is_same_v<P, BoundLikelihoodExpression> ||
-                        std::is_same_v<P, BoundCollateExpression> ||
-                        std::is_same_v<P, BoundCastExpression> ||
-                        std::is_same_v<P, BoundAffinityExpression>) {
-            return rewrite_child(node.operand);
-          } else if constexpr (std::is_same_v<P, BoundAliasReferenceExpression>) {
-            return rewrite_child(node.target);
-          } else if constexpr (std::is_same_v<P, BoundBinaryExpression> ||
-                               std::is_same_v<P, BoundComparisonExpression>) {
-            if (auto r = rewrite_child(node.left); !r.has_value()) {
-              return r;
-            }
-            return rewrite_child(node.right);
-          } else if constexpr (std::is_same_v<P, BoundBetweenExpression>) {
-            if (auto r = rewrite_child(node.operand); !r.has_value()) {
-              return r;
-            }
-            if (auto r = rewrite_child(node.low); !r.has_value()) {
-              return r;
-            }
-            return rewrite_child(node.high);
-          } else if constexpr (std::is_same_v<P, BoundCaseExpression>) {
-            if (auto r = rewrite_child(node.base); !r.has_value()) {
-              return r;
-            }
-            for (BoundCaseBranch& branch : node.branches) {
-              if (auto r = rewrite_child(branch.when); !r.has_value()) {
-                return r;
-              }
-              if (auto r = rewrite_child(branch.then); !r.has_value()) {
-                return r;
-              }
-            }
-            if (node.else_expression.has_value()) {
-              return rewrite_child(*node.else_expression);
-            }
-            return {};
-          } else if constexpr (std::is_same_v<P, BoundRaiseExpression>) {
-            if (node.message.has_value()) {
-              return rewrite_child(*node.message);
-            }
-            return {};
-          } else if constexpr (std::is_same_v<P, BoundScalarCallExpression> ||
-                               std::is_same_v<P, BoundCoalesceExpression> ||
-                               std::is_same_v<P, BoundConditionalExpression>) {
-            for (BoundExpressionId& arg : node.arguments) {
-              if (auto r = rewrite_child(arg); !r.has_value()) {
-                return r;
-              }
-            }
-            return {};
-          } else if constexpr (std::is_same_v<P, BoundInExpression>) {
-            if (auto r = rewrite_child(node.operand); !r.has_value()) {
-              return r;
-            }
-            for (BoundExpressionId& val : node.values) {
-              if (auto r = rewrite_child(val); !r.has_value()) {
-                return r;
-              }
-            }
-            return {};
-          } else {
-            return {};
-          }
-        },
-        *cloned_payload);
+    BindExpected<void> status = VisitMutableExpressionChildren(*cloned_payload, rewrite_child);
     if (!status.has_value()) {
       return std::unexpected(status.error());
     }
@@ -860,21 +1000,8 @@ struct SubqueryRewriter final : protected BindErrorContext {
     const BoundExpressionProperties orig_props = impl->expressions[id.value()].properties;
     const std::optional<ExpressionId> orig_origin = impl->expression_origins[id.value()];
 
-    std::optional<BoundExpressionPayload> cloned_payload;
-    std::visit(
-        [&](const auto& node) {
-          using P = std::decay_t<decltype(node)>;
-          if constexpr (std::is_same_v<P, BoundLiteralExpression>) {
-            cloned_payload.emplace(BoundLiteralExpression{
-                .value = node.value.Clone(),
-                .boolean_keyword = node.boolean_keyword,
-                .numeric_token_kind = node.numeric_token_kind,
-            });
-          } else {
-            cloned_payload.emplace(node);
-          }
-        },
-        impl->expressions[id.value()].payload);
+    std::optional<BoundExpressionPayload> cloned_payload =
+        ClonePayload(impl->expressions[id.value()].payload, /*rewritable_only=*/false);
     if (!cloned_payload.has_value()) {
       return id;
     }
@@ -891,77 +1018,7 @@ struct SubqueryRewriter final : protected BindErrorContext {
       }
       return {};
     };
-    BindExpected<void> status = std::visit(
-        [&](auto& node) -> BindExpected<void> {
-          using P = std::decay_t<decltype(node)>;
-          if constexpr (std::is_same_v<P, BoundUnaryExpression> ||
-                        std::is_same_v<P, BoundTruthTestExpression> ||
-                        std::is_same_v<P, BoundLikelihoodExpression> ||
-                        std::is_same_v<P, BoundCollateExpression> ||
-                        std::is_same_v<P, BoundCastExpression> ||
-                        std::is_same_v<P, BoundAffinityExpression>) {
-            return restamp_child(node.operand);
-          } else if constexpr (std::is_same_v<P, BoundAliasReferenceExpression>) {
-            return restamp_child(node.target);
-          } else if constexpr (std::is_same_v<P, BoundBinaryExpression> ||
-                               std::is_same_v<P, BoundComparisonExpression>) {
-            if (auto r = restamp_child(node.left); !r.has_value()) {
-              return r;
-            }
-            return restamp_child(node.right);
-          } else if constexpr (std::is_same_v<P, BoundBetweenExpression>) {
-            if (auto r = restamp_child(node.operand); !r.has_value()) {
-              return r;
-            }
-            if (auto r = restamp_child(node.low); !r.has_value()) {
-              return r;
-            }
-            return restamp_child(node.high);
-          } else if constexpr (std::is_same_v<P, BoundCaseExpression>) {
-            if (auto r = restamp_child(node.base); !r.has_value()) {
-              return r;
-            }
-            for (BoundCaseBranch& branch : node.branches) {
-              if (auto r = restamp_child(branch.when); !r.has_value()) {
-                return r;
-              }
-              if (auto r = restamp_child(branch.then); !r.has_value()) {
-                return r;
-              }
-            }
-            if (node.else_expression.has_value()) {
-              return restamp_child(*node.else_expression);
-            }
-            return {};
-          } else if constexpr (std::is_same_v<P, BoundRaiseExpression>) {
-            if (node.message.has_value()) {
-              return restamp_child(*node.message);
-            }
-            return {};
-          } else if constexpr (std::is_same_v<P, BoundScalarCallExpression> ||
-                               std::is_same_v<P, BoundCoalesceExpression> ||
-                               std::is_same_v<P, BoundConditionalExpression>) {
-            for (BoundExpressionId& arg : node.arguments) {
-              if (auto r = restamp_child(arg); !r.has_value()) {
-                return r;
-              }
-            }
-            return {};
-          } else if constexpr (std::is_same_v<P, BoundInExpression>) {
-            if (auto r = restamp_child(node.operand); !r.has_value()) {
-              return r;
-            }
-            for (BoundExpressionId& val : node.values) {
-              if (auto r = restamp_child(val); !r.has_value()) {
-                return r;
-              }
-            }
-            return {};
-          } else {
-            return {};
-          }
-        },
-        *cloned_payload);
+    BindExpected<void> status = VisitMutableExpressionChildren(*cloned_payload, restamp_child);
     if (!status.has_value()) {
       return std::unexpected(status.error());
     }
@@ -1212,8 +1269,9 @@ struct SubqueryRewriter final : protected BindErrorContext {
     ref_counts.assign(S.source_column_count, 0U);
     SourceRefScan outer_scan{};
     bool depth_exceeded = false;
+    const bool check_depth = impl->expressions.size() > kMaxPrecheckDepth;
     const auto scan_expr = [&](BoundExpressionId e) {
-      if (ExpressionExceedsDepth(e, kMaxPrecheckDepth)) {
+      if (check_depth && ExpressionExceedsDepth(e, kMaxPrecheckDepth)) {
         depth_exceeded = true;
         return;
       }
@@ -1629,49 +1687,59 @@ struct SubqueryRewriter final : protected BindErrorContext {
       }
       const BoundExpression& expr = impl->expressions[current.id.value()];
       if (current.next_child == 0U) {
-        const bool ok = std::visit(
-            [&](const auto& payload) -> bool {
-              using P = std::decay_t<decltype(payload)>;
-              if constexpr (std::is_same_v<P, BoundLiteralExpression> ||
-                            std::is_same_v<P, BoundLiteralTokenExpression> ||
-                            std::is_same_v<P, BoundParameterExpression> ||
-                            std::is_same_v<P, BoundTruthTestExpression> ||
-                            std::is_same_v<P, BoundLikelihoodExpression>) {
-                return true;
-              } else if constexpr (std::is_same_v<P, BoundUnaryExpression>) {
-                return payload.operation == BoundUnaryOperation::LogicalNot;
-              } else if constexpr (std::is_same_v<P, BoundBinaryExpression>) {
-                return payload.operation == BoundBinaryOperation::LogicalAnd ||
-                       payload.operation == BoundBinaryOperation::LogicalOr;
-              } else if constexpr (std::is_same_v<P, BoundComparisonExpression>) {
-                return IsBinaryCollation(payload.collation) &&
-                       payload.affinity != TypeAffinity::Text;
-              } else if constexpr (std::is_same_v<P, BoundBetweenExpression>) {
-                return IsBinaryCollation(payload.low_collation) &&
-                       IsBinaryCollation(payload.high_collation) &&
-                       payload.low_affinity != TypeAffinity::Text &&
-                       payload.high_affinity != TypeAffinity::Text;
-              } else if constexpr (std::is_same_v<P, BoundInExpression>) {
-                return !payload.query.has_value() && IsBinaryCollation(payload.collation) &&
-                       payload.affinity != TypeAffinity::Text;
-              } else if constexpr (std::is_same_v<P, BoundColumnExpression>) {
-                if (payload.column.value() >= impl->source_columns.size() ||
-                    impl->source_columns[payload.column.value()].source != target.id ||
-                    payload.column.value() < target.source_column_begin) {
-                  return false;
-                }
-                const std::size_t local = payload.column.value() - target.source_column_begin;
-                if (local >= arm.result_columns.size()) {
-                  return false;
-                }
+        bool ok = false;
+        switch (BoundExpressionKindOf(expr)) {
+          case BoundExpressionKind::Literal:
+          case BoundExpressionKind::LiteralToken:
+          case BoundExpressionKind::Parameter:
+          case BoundExpressionKind::TruthTest:
+          case BoundExpressionKind::Likelihood:
+            ok = true;
+            break;
+          case BoundExpressionKind::Unary:
+            ok = std::get<BoundUnaryExpression>(expr.payload).operation ==
+                 BoundUnaryOperation::LogicalNot;
+            break;
+          case BoundExpressionKind::Binary: {
+            const auto op = std::get<BoundBinaryExpression>(expr.payload).operation;
+            ok = op == BoundBinaryOperation::LogicalAnd || op == BoundBinaryOperation::LogicalOr;
+            break;
+          }
+          case BoundExpressionKind::Comparison: {
+            const auto& cmp = std::get<BoundComparisonExpression>(expr.payload);
+            ok = IsBinaryCollation(cmp.collation) && cmp.affinity != TypeAffinity::Text;
+            break;
+          }
+          case BoundExpressionKind::Between: {
+            const auto& btw = std::get<BoundBetweenExpression>(expr.payload);
+            ok = IsBinaryCollation(btw.low_collation) && IsBinaryCollation(btw.high_collation) &&
+                 btw.low_affinity != TypeAffinity::Text && btw.high_affinity != TypeAffinity::Text;
+            break;
+          }
+          case BoundExpressionKind::In: {
+            const auto& in = std::get<BoundInExpression>(expr.payload);
+            ok = !in.query.has_value() && IsBinaryCollation(in.collation) &&
+                 in.affinity != TypeAffinity::Text;
+            break;
+          }
+          case BoundExpressionKind::Column: {
+            const auto& col = std::get<BoundColumnExpression>(expr.payload);
+            if (col.column.value() < impl->source_columns.size() &&
+                impl->source_columns[col.column.value()].source == target.id &&
+                col.column.value() >= target.source_column_begin) {
+              const std::size_t local = col.column.value() - target.source_column_begin;
+              if (local < arm.result_columns.size()) {
                 const BoundExpressionId arm_expr = arm.result_columns[local].expression;
-                return IsDeterministicNoSubquery(arm_expr, false, true) &&
-                       matches_binary_group(arm_expr);
-              } else {
-                return false;
+                ok = IsDeterministicNoSubquery(arm_expr, false, true) &&
+                     matches_binary_group(arm_expr);
               }
-            },
-            expr.payload);
+            }
+            break;
+          }
+          default:
+            ok = false;
+            break;
+        }
         if (!ok) {
           return false;
         }
@@ -1706,50 +1774,60 @@ struct SubqueryRewriter final : protected BindErrorContext {
       }
       const BoundExpression& expr = impl->expressions[current.id.value()];
       if (current.next_child == 0U) {
-        const bool ok = std::visit(
-            [&](const auto& payload) -> bool {
-              using P = std::decay_t<decltype(payload)>;
-              if constexpr (std::is_same_v<P, BoundLiteralExpression> ||
-                            std::is_same_v<P, BoundLiteralTokenExpression> ||
-                            std::is_same_v<P, BoundParameterExpression> ||
-                            std::is_same_v<P, BoundTruthTestExpression> ||
-                            std::is_same_v<P, BoundLikelihoodExpression>) {
-                return true;
-              } else if constexpr (std::is_same_v<P, BoundUnaryExpression>) {
-                return payload.operation == BoundUnaryOperation::LogicalNot;
-              } else if constexpr (std::is_same_v<P, BoundBinaryExpression>) {
-                return payload.operation == BoundBinaryOperation::LogicalAnd ||
-                       payload.operation == BoundBinaryOperation::LogicalOr;
-              } else if constexpr (std::is_same_v<P, BoundComparisonExpression>) {
-                return IsBinaryCollation(payload.collation) &&
-                       payload.affinity != TypeAffinity::Text;
-              } else if constexpr (std::is_same_v<P, BoundBetweenExpression>) {
-                return IsBinaryCollation(payload.low_collation) &&
-                       IsBinaryCollation(payload.high_collation) &&
-                       payload.low_affinity != TypeAffinity::Text &&
-                       payload.high_affinity != TypeAffinity::Text;
-              } else if constexpr (std::is_same_v<P, BoundInExpression>) {
-                return !payload.query.has_value() && IsBinaryCollation(payload.collation) &&
-                       payload.affinity != TypeAffinity::Text;
-              } else if constexpr (std::is_same_v<P, BoundColumnExpression>) {
-                if (payload.column.value() >= impl->source_columns.size() ||
-                    impl->source_columns[payload.column.value()].source != target.id ||
-                    payload.column.value() < target.source_column_begin) {
-                  return false;
-                }
-                const std::size_t local = payload.column.value() - target.source_column_begin;
-                if (local >= arm.result_columns.size()) {
-                  return false;
-                }
+        bool ok = false;
+        switch (BoundExpressionKindOf(expr)) {
+          case BoundExpressionKind::Literal:
+          case BoundExpressionKind::LiteralToken:
+          case BoundExpressionKind::Parameter:
+          case BoundExpressionKind::TruthTest:
+          case BoundExpressionKind::Likelihood:
+            ok = true;
+            break;
+          case BoundExpressionKind::Unary:
+            ok = std::get<BoundUnaryExpression>(expr.payload).operation ==
+                 BoundUnaryOperation::LogicalNot;
+            break;
+          case BoundExpressionKind::Binary: {
+            const auto op = std::get<BoundBinaryExpression>(expr.payload).operation;
+            ok = op == BoundBinaryOperation::LogicalAnd || op == BoundBinaryOperation::LogicalOr;
+            break;
+          }
+          case BoundExpressionKind::Comparison: {
+            const auto& cmp = std::get<BoundComparisonExpression>(expr.payload);
+            ok = IsBinaryCollation(cmp.collation) && cmp.affinity != TypeAffinity::Text;
+            break;
+          }
+          case BoundExpressionKind::Between: {
+            const auto& btw = std::get<BoundBetweenExpression>(expr.payload);
+            ok = IsBinaryCollation(btw.low_collation) && IsBinaryCollation(btw.high_collation) &&
+                 btw.low_affinity != TypeAffinity::Text && btw.high_affinity != TypeAffinity::Text;
+            break;
+          }
+          case BoundExpressionKind::In: {
+            const auto& in = std::get<BoundInExpression>(expr.payload);
+            ok = !in.query.has_value() && IsBinaryCollation(in.collation) &&
+                 in.affinity != TypeAffinity::Text;
+            break;
+          }
+          case BoundExpressionKind::Column: {
+            const auto& col = std::get<BoundColumnExpression>(expr.payload);
+            if (col.column.value() < impl->source_columns.size() &&
+                impl->source_columns[col.column.value()].source == target.id &&
+                col.column.value() >= target.source_column_begin) {
+              const std::size_t local = col.column.value() - target.source_column_begin;
+              if (local < arm.result_columns.size()) {
                 const BoundExpressionId arm_expr = arm.result_columns[local].expression;
                 const auto coll = impl->expressions[arm_expr.value()].properties.collation;
-                return (!coll.has_value() || IsBinaryCollation(*coll)) &&
-                       IsDeterministicNoSubquery(arm_expr, false, true);
-              } else {
-                return false;
+                ok = (!coll.has_value() || IsBinaryCollation(*coll)) &&
+                     IsDeterministicNoSubquery(arm_expr, false, true);
               }
-            },
-            expr.payload);
+            }
+            break;
+          }
+          default:
+            ok = false;
+            break;
+        }
         if (!ok) {
           return false;
         }

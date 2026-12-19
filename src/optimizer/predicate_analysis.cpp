@@ -2,6 +2,146 @@
 
 namespace modern_sqlite::optimizer_detail {
 
+bool ExpressionDependsOnSourceSlow(std::span<const BoundExpression> expressions,
+                                   std::span<const BoundSourceColumn> source_columns,
+                                   const BoundSelect* owner,
+                                   std::span<const BoundQueryCapture> captures,
+                                   BoundExpressionId id) {
+  const auto is_captured = [&](BoundSourceId source) noexcept -> bool {
+    for (const BoundQueryCapture& dependency : captures) {
+      const auto* capture = std::get_if<BoundSourceCapture>(&dependency);
+      if (capture != nullptr && capture->identity.source == source) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto lookup =
+      [owner](BoundQueryId query_id) noexcept -> std::optional<std::span<const BoundQueryCapture>> {
+    if (owner != nullptr && query_id.value() < owner->query_count()) {
+      return owner->query(query_id).captures;
+    }
+    return std::nullopt;
+  };
+  bool depends = false;
+  auto visitor = [&](BoundSourceId source) { depends = depends || !is_captured(source); };
+  return !binder_detail::VisitSourceOwners(expressions, source_columns, id, lookup, visitor) ||
+         depends;
+}
+
+std::optional<SourceMask> ExpressionSourceMaskSlow(
+    std::span<const BoundExpression> expressions, std::span<const BoundSourceColumn> source_columns,
+    const BoundSelect* owner, std::span<const BoundQueryCapture> captures,
+    std::span<const BoundTableSource> sources, BoundExpressionId id) {
+  const auto is_captured = [&](BoundSourceId source) noexcept -> bool {
+    for (const BoundQueryCapture& dependency : captures) {
+      const auto* capture = std::get_if<BoundSourceCapture>(&dependency);
+      if (capture != nullptr && capture->identity.source == source) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto lookup =
+      [owner](BoundQueryId query_id) noexcept -> std::optional<std::span<const BoundQueryCapture>> {
+    if (owner != nullptr && query_id.value() < owner->query_count()) {
+      return owner->query(query_id).captures;
+    }
+    return std::nullopt;
+  };
+  SourceMask mask = 0;
+  bool valid = true;
+  auto visitor = [&](BoundSourceId source) {
+    if (is_captured(source)) {
+      return;
+    }
+    const auto position = SourcePosition(sources, source);
+    if (!position.has_value()) {
+      valid = false;
+    } else {
+      mask |= SourceBit(*position);
+    }
+  };
+  if (!binder_detail::VisitSourceOwners(expressions, source_columns, id, lookup, visitor) ||
+      !valid) {
+    return std::nullopt;
+  }
+  return mask;
+}
+
+bool ExpressionIsDeterministicSlow(std::span<const BoundExpression> expressions,
+                                   std::span<const BoundScalarFunction> functions,
+                                   BoundExpressionId id) {
+  struct Frame {
+    BoundExpressionId expression;
+    std::size_t next_child = 0;
+  };
+  compiler_detail::ContinuationStack<Frame, 8U> pending;
+  Frame current{.expression = id};
+  while (true) {
+    if (current.expression.value() >= expressions.size()) {
+      return false;
+    }
+    const BoundExpression& expression = expressions[current.expression.value()];
+    if (current.next_child == 0U) {
+      bool allowed = false;
+      switch (BoundExpressionKindOf(expression)) {
+        case BoundExpressionKind::Literal:
+        case BoundExpressionKind::LiteralToken:
+        case BoundExpressionKind::Column:
+        case BoundExpressionKind::RowId:
+        case BoundExpressionKind::Parameter:
+        case BoundExpressionKind::Unary:
+        case BoundExpressionKind::TruthTest:
+        case BoundExpressionKind::Likelihood:
+        case BoundExpressionKind::Collate:
+        case BoundExpressionKind::Cast:
+        case BoundExpressionKind::Affinity:
+        case BoundExpressionKind::Binary:
+        case BoundExpressionKind::Comparison:
+        case BoundExpressionKind::Between:
+        case BoundExpressionKind::Case:
+        case BoundExpressionKind::AliasReference:
+        case BoundExpressionKind::Coalesce:
+        case BoundExpressionKind::Conditional:
+          allowed = true;
+          break;
+        case BoundExpressionKind::In:
+          allowed = !std::get<BoundInExpression>(expression.payload).query.has_value();
+          break;
+        case BoundExpressionKind::ScalarCall: {
+          const auto& call = std::get<BoundScalarCallExpression>(expression.payload);
+          allowed = call.function.value() < functions.size() &&
+                    functions[call.function.value()].deterministic;
+          break;
+        }
+        case BoundExpressionKind::AggregateCall:
+        case BoundExpressionKind::WindowCall:
+        case BoundExpressionKind::Subquery:
+        case BoundExpressionKind::CurrentTime:
+        case BoundExpressionKind::Raise:
+          allowed = false;
+          break;
+      }
+      if (!allowed) {
+        return false;
+      }
+    }
+    const auto child = binder_detail::OrdinaryExpressionChild(expression, current.next_child);
+    if (child.has_value()) {
+      ++current.next_child;
+      if (binder_detail::OrdinaryExpressionChild(expression, current.next_child).has_value()) {
+        pending.Push(Frame{current});
+      }
+      current = Frame{.expression = *child};
+    } else if (pending.empty()) {
+      return true;
+    } else {
+      current = pending.Pop();
+    }
+  }
+}
+
 namespace {
 
 class NativeNonNullRowProof final {
@@ -835,7 +975,10 @@ OptimizerExpected<void> PrepareLoopTerms(OptimizerErrorSlot& error_slot,
                 return {};
               }
             }
-            col_out = LoopColumnReference{.source_position = *source_pos, .column = column};
+            col_out = LoopColumnReference{
+                .source_position = static_cast<std::uint32_t>(*source_pos),
+                .column = column,
+            };
             return {};
           }
         }
@@ -944,7 +1087,7 @@ ReadPredicateTermList CollectLoopTerms(const BoundQueryView& bound, const BoundS
     auto visitor = [&](BoundExpressionId predicate) {
       terms.push_back(ReadPredicateTerm{
           .predicate = predicate,
-          .conjunct_position = position++,
+          .conjunct_position = static_cast<std::uint32_t>(position++),
           .on_source = owner,
           .origin =
               owner.has_value() ? PhysicalPredicateOrigin::On : PhysicalPredicateOrigin::Where,
@@ -983,26 +1126,26 @@ bool CanFilterAutomaticIndex(const BoundQueryView& bound, const BoundSelectCore&
 SourceInfo ResolveTableSource(const BoundQueryView& bound_select, const BoundTableSource& source) {
   if (source.kind == BoundSourceKind::SchemaTable) {
     return SourceInfo{
-        .single_row = false,
-        .id = source.id,
-        .source_kind = BoundSourceKind::SchemaTable,
-        .table = std::nullopt,
-        .root_page = RootPageId{1},
         .estimated_rows = kDefaultEstimatedRows,
         .estimated_row_size = 1,
+        .table = std::nullopt,
+        .id = source.id,
+        .root_page = RootPageId{1},
+        .source_kind = BoundSourceKind::SchemaTable,
+        .single_row = false,
         .rowid_eligible = true,
     };
   }
   if (source.kind == BoundSourceKind::VirtualTable) {
     return SourceInfo{
-        .single_row = false,
-        .id = source.id,
-        .source_kind = BoundSourceKind::VirtualTable,
-        .table = std::nullopt,
-        .subquery = std::nullopt,
-        .root_page = RootPageId{},
         .estimated_rows = kDefaultEstimatedRows,
         .estimated_row_size = 1,
+        .table = std::nullopt,
+        .subquery = std::nullopt,
+        .id = source.id,
+        .root_page = RootPageId{},
+        .source_kind = BoundSourceKind::VirtualTable,
+        .single_row = false,
         .rowid_eligible = false,
     };
   }
@@ -1014,14 +1157,14 @@ SourceInfo ResolveTableSource(const BoundQueryView& bound_select, const BoundTab
             : (source.subquery.has_value() ? EstimateSubqueryRows(bound_select, *source.subquery)
                                            : kDefaultEstimatedRows);
     return SourceInfo{
-        .single_row = false,
-        .id = source.id,
-        .source_kind = source.kind,
-        .table = std::nullopt,
-        .subquery = source.subquery,
-        .root_page = RootPageId{},
         .estimated_rows = estimated,
         .estimated_row_size = 1,
+        .table = std::nullopt,
+        .subquery = source.subquery,
+        .id = source.id,
+        .root_page = RootPageId{},
+        .source_kind = source.kind,
+        .single_row = false,
         .rowid_eligible = false,
     };
   }
@@ -1040,14 +1183,14 @@ SourceInfo ResolveTableSource(const BoundQueryView& bound_select, const BoundTab
   const std::uint64_t row_size = table.statistics.average_row_size.value_or(
       table.derived_row_size != 0U ? table.derived_row_size : DerivedTableRowSize(table));
   return SourceInfo{
-      .single_row = false,
-      .id = source.id,
-      .source_kind = BoundSourceKind::CatalogTable,
-      .table = table_id,
-      .root_page = table.root_page,
       .estimated_rows = estimated_rows,
       .estimated_row_size = row_size,
+      .table = table_id,
+      .id = source.id,
+      .root_page = table.root_page,
       .estimated_row_size_log_est = std::max<LogEst>(ToLogEst(row_size), 1),
+      .source_kind = BoundSourceKind::CatalogTable,
+      .single_row = false,
       .rowid_eligible = !table.without_rowid,
   };
 }
@@ -1056,12 +1199,12 @@ SourceInfo ResolveCoreSource(const BoundQueryView& bound_select, std::size_t cor
   const auto& core = std::get<BoundSelectCore>(bound_select.query_cores()[core_index]);
   if (core.table_sources.empty()) {
     return SourceInfo{
-        .single_row = true,
-        .source_kind = BoundSourceKind::CatalogTable,
-        .table = std::nullopt,
-        .root_page = RootPageId{},
         .estimated_rows = 1,
         .estimated_row_size = 1,
+        .table = std::nullopt,
+        .root_page = RootPageId{},
+        .source_kind = BoundSourceKind::CatalogTable,
+        .single_row = true,
         .rowid_eligible = false,
     };
   }
@@ -1161,7 +1304,7 @@ ReadPredicateAnalysis AnalyzeReadPredicate(const BoundQueryView& bound_select,
     } else {
       analysis.terms.push_back(ReadPredicateTerm{
           .predicate = term,
-          .conjunct_position = pos,
+          .conjunct_position = static_cast<std::uint32_t>(pos),
       });
     }
     return true;
@@ -1224,7 +1367,10 @@ std::optional<LoopColumnReference> LoopColumnOf(const BoundQueryView& bound,
       return std::nullopt;
     }
   }
-  return LoopColumnReference{.source_position = *source, .column = column};
+  return LoopColumnReference{
+      .source_position = static_cast<std::uint32_t>(*source),
+      .column = column,
+  };
 }
 
 }  // namespace modern_sqlite::optimizer_detail

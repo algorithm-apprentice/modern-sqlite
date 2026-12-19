@@ -514,27 +514,30 @@ bool PlanLowerer::ExpressionIsHashGroupSafe(BoundExpressionId root) const {
     if (expr.properties.has_subquery_flag || expr.properties.contains_window) {
       return false;
     }
-    const bool ok = std::visit(
-        [&](const auto& payload) -> bool {
-          using Payload = std::decay_t<decltype(payload)>;
-          if constexpr (std::is_same_v<Payload, BoundSubqueryExpression> ||
-                        std::is_same_v<Payload, BoundRaiseExpression> ||
-                        std::is_same_v<Payload, BoundWindowCallExpression> ||
-                        std::is_same_v<Payload, BoundAggregateCallExpression>) {
-            return false;
-          } else if constexpr (std::is_same_v<Payload, BoundInExpression>) {
-            return !payload.query.has_value();
-          } else if constexpr (std::is_same_v<Payload, BoundScalarCallExpression>) {
-            if (payload.function.value() >= functions_.size()) {
-              return false;
-            }
-            const BoundScalarFunction& fn = functions_[payload.function.value()];
-            return fn.is_builtin && fn.deterministic;
-          } else {
-            return true;
-          }
-        },
-        expr.payload);
+    bool ok = true;
+    switch (BoundExpressionKindOf(expr)) {
+      case BoundExpressionKind::Subquery:
+      case BoundExpressionKind::Raise:
+      case BoundExpressionKind::WindowCall:
+      case BoundExpressionKind::AggregateCall:
+        ok = false;
+        break;
+      case BoundExpressionKind::In:
+        ok = !std::get<BoundInExpression>(expr.payload).query.has_value();
+        break;
+      case BoundExpressionKind::ScalarCall: {
+        const auto& call = std::get<BoundScalarCallExpression>(expr.payload);
+        if (call.function.value() >= functions_.size()) {
+          ok = false;
+        } else {
+          const BoundScalarFunction& fn = functions_[call.function.value()];
+          ok = fn.is_builtin && fn.deterministic;
+        }
+        break;
+      }
+      default:
+        break;
+    }
     if (!ok) {
       return false;
     }

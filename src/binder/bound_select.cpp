@@ -70,6 +70,136 @@ void MarkCurrentBindErrorValueRequirement(BindErrorSlot& slot) noexcept {
   }
 }
 
+std::optional<BoundExpressionId> OrdinaryExpressionChild(const BoundExpression& expression,
+                                                         std::size_t index) noexcept {
+  switch (BoundExpressionKindOf(expression)) {
+    case BoundExpressionKind::Unary: {
+      const auto* payload = std::get_if<BoundUnaryExpression>(&expression.payload);
+      return index == 0U && payload != nullptr ? std::optional{payload->operand} : std::nullopt;
+    }
+    case BoundExpressionKind::TruthTest: {
+      const auto* payload = std::get_if<BoundTruthTestExpression>(&expression.payload);
+      return index == 0U && payload != nullptr ? std::optional{payload->operand} : std::nullopt;
+    }
+    case BoundExpressionKind::Likelihood: {
+      const auto* payload = std::get_if<BoundLikelihoodExpression>(&expression.payload);
+      return index == 0U && payload != nullptr ? std::optional{payload->operand} : std::nullopt;
+    }
+    case BoundExpressionKind::Collate: {
+      const auto* payload = std::get_if<BoundCollateExpression>(&expression.payload);
+      return index == 0U && payload != nullptr ? std::optional{payload->operand} : std::nullopt;
+    }
+    case BoundExpressionKind::Cast: {
+      const auto* payload = std::get_if<BoundCastExpression>(&expression.payload);
+      return index == 0U && payload != nullptr ? std::optional{payload->operand} : std::nullopt;
+    }
+    case BoundExpressionKind::Affinity: {
+      const auto* payload = std::get_if<BoundAffinityExpression>(&expression.payload);
+      return index == 0U && payload != nullptr ? std::optional{payload->operand} : std::nullopt;
+    }
+    case BoundExpressionKind::AliasReference: {
+      const auto* payload = std::get_if<BoundAliasReferenceExpression>(&expression.payload);
+      return index == 0U && payload != nullptr ? std::optional{payload->target} : std::nullopt;
+    }
+    case BoundExpressionKind::Binary: {
+      const auto* payload = std::get_if<BoundBinaryExpression>(&expression.payload);
+      if (payload == nullptr) {
+        return std::nullopt;
+      }
+      if (index == 0U) {
+        return payload->left;
+      }
+      return index == 1U ? std::optional{payload->right} : std::nullopt;
+    }
+    case BoundExpressionKind::Comparison: {
+      const auto* payload = std::get_if<BoundComparisonExpression>(&expression.payload);
+      if (payload == nullptr) {
+        return std::nullopt;
+      }
+      if (index == 0U) {
+        return payload->left;
+      }
+      return index == 1U ? std::optional{payload->right} : std::nullopt;
+    }
+    case BoundExpressionKind::In: {
+      const auto* payload = std::get_if<BoundInExpression>(&expression.payload);
+      if (payload == nullptr) {
+        return std::nullopt;
+      }
+      if (index == 0U) {
+        return payload->operand;
+      }
+      return index - 1U < payload->values.size() ? std::optional{payload->values[index - 1U]}
+                                                 : std::nullopt;
+    }
+    case BoundExpressionKind::Between: {
+      const auto* payload = std::get_if<BoundBetweenExpression>(&expression.payload);
+      if (payload == nullptr) {
+        return std::nullopt;
+      }
+      if (index == 0U) {
+        return payload->operand;
+      }
+      if (index == 1U) {
+        return payload->low;
+      }
+      return index == 2U ? std::optional{payload->high} : std::nullopt;
+    }
+    case BoundExpressionKind::Case: {
+      const auto* payload = std::get_if<BoundCaseExpression>(&expression.payload);
+      if (payload == nullptr) {
+        return std::nullopt;
+      }
+      if (index == 0U) {
+        return payload->base;
+      }
+      const std::size_t branch_slot = index - 1U;
+      const std::size_t branch_index = branch_slot / 2U;
+      if (branch_index < payload->branches.size()) {
+        return (branch_slot % 2U == 0U) ? std::optional{payload->branches[branch_index].when}
+                                        : std::optional{payload->branches[branch_index].then};
+      }
+      if (branch_slot == payload->branches.size() * 2U) {
+        return payload->else_expression;
+      }
+      return std::nullopt;
+    }
+    case BoundExpressionKind::ScalarCall: {
+      const auto* payload = std::get_if<BoundScalarCallExpression>(&expression.payload);
+      return payload != nullptr && index < payload->arguments.size()
+                 ? std::optional{payload->arguments[index]}
+                 : std::nullopt;
+    }
+    case BoundExpressionKind::Coalesce: {
+      const auto* payload = std::get_if<BoundCoalesceExpression>(&expression.payload);
+      return payload != nullptr && index < payload->arguments.size()
+                 ? std::optional{payload->arguments[index]}
+                 : std::nullopt;
+    }
+    case BoundExpressionKind::Conditional: {
+      const auto* payload = std::get_if<BoundConditionalExpression>(&expression.payload);
+      return payload != nullptr && index < payload->arguments.size()
+                 ? std::optional{payload->arguments[index]}
+                 : std::nullopt;
+    }
+    case BoundExpressionKind::Raise: {
+      const auto* payload = std::get_if<BoundRaiseExpression>(&expression.payload);
+      return index == 0U && payload != nullptr ? payload->message : std::nullopt;
+    }
+    case BoundExpressionKind::Literal:
+    case BoundExpressionKind::Column:
+    case BoundExpressionKind::RowId:
+    case BoundExpressionKind::Parameter:
+    case BoundExpressionKind::AggregateCall:
+    case BoundExpressionKind::WindowCall:
+    case BoundExpressionKind::Subquery:
+    case BoundExpressionKind::LiteralToken:
+    case BoundExpressionKind::CurrentTime:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 }  // namespace binder_detail
 
 using binder_detail::BindErrorSlot;
@@ -338,9 +468,11 @@ std::optional<std::size_t> BoundCompoundSplit(std::span<const CompoundOperator> 
                                          : operations.size() + 1U - (inputs + 1U) / 2U;
 }
 
-BoundExpressionKind BoundExpressionKindOf(const BoundExpression& expression) noexcept {
-  return static_cast<BoundExpressionKind>(expression.payload.index());
-}
+static_assert(std::variant_size_v<BoundExpressionPayload> == 25U);
+static_assert(std::is_same_v<
+              std::variant_alternative_t<static_cast<std::size_t>(BoundExpressionKind::Affinity),
+                                         BoundExpressionPayload>,
+              BoundAffinityExpression>);
 
 std::string_view BoundExpressionKindName(BoundExpressionKind kind) noexcept {
   switch (kind) {
