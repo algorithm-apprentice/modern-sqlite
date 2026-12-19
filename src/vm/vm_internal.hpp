@@ -893,6 +893,9 @@ struct Vm::Impl {
                               VmLimits limits);
 
   [[nodiscard]] Status Initialize();
+  [[nodiscard]] Status InitializeColdDescriptorCollations();
+  [[nodiscard]] Status InitializeColdAggregateAndWindowConfigs();
+  [[nodiscard]] Status InitializeSlowInstructionScan();
 
   [[nodiscard]] Status AttachExecutionContext(VmExecutionContext context);
 
