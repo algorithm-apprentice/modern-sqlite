@@ -166,8 +166,8 @@ struct SolverLoop {
 
 template <typename OrderEvaluator, typename SortCost>
 [[nodiscard]] OptimizerExpected<void> SolveWherePathImpl(
-    OptimizerErrorSlot& error_slot, WhereLoopPlan& plan, const BoundQueryView& bound,
-    const BoundSelectCore& core, LogEst outer_loops,
+    OptimizerErrorSlot& error_slot, WhereLoopState& plan, const WhereLoopTable& loops,
+    const BoundQueryView& bound, const BoundSelectCore& core, LogEst outer_loops,
     std::span<const BoundOrderingTerm> requested_order, std::size_t width,
     OrderEvaluator& evaluate_order, SortCost& sort_cost, std::span<SolverPath> headers,
     std::span<std::uint16_t> inline_sequences, std::span<SolverLoop> inline_solver_loops,
@@ -192,7 +192,7 @@ template <typename OrderEvaluator, typename SortCost>
   }
   // NOLINTNEXTLINE(modernize-avoid-c-arrays)
   std::unique_ptr<SolverLoop[]> heap_solver_loops;
-  const std::size_t raw_loop_count = plan.loops.size();
+  const std::size_t raw_loop_count = loops.size();
   if (raw_loop_count > std::numeric_limits<std::uint16_t>::max()) {
     return std::unexpected(
         RecordInvariantFailure(error_slot, "optimizer loop count exceeds solver index capacity"));
@@ -207,21 +207,22 @@ template <typename OrderEvaluator, typename SortCost>
   }
   std::size_t loop_count = 0U;
   bool has_auto_index = false;
+  const WhereLoopHeader* const loop_hdrs = loops.headers.data();
   for (std::size_t i = 0; i < raw_loop_count; ++i) {
-    const ReadAccessCandidate& candidate = plan.loops[i];
+    const WhereLoopHeader& candidate = loop_hdrs[i];
     const SourceMask self = SourceBit(candidate.source_position);
     if ((candidate.prerequisites & self) != 0U) {
       continue;
     }
-    const bool is_auto_index = candidate.published.kind == PhysicalAccessKind::AutomaticIndex;
+    const bool is_auto_index = candidate.kind == PhysicalAccessKind::AutomaticIndex;
     has_auto_index = has_auto_index || is_auto_index;
     solver_loops[loop_count++] = SolverLoop{
         .self = self,
         .prerequisites = candidate.prerequisites,
         .req_or_self = candidate.prerequisites | self,
-        .run_log_est = candidate.published.cost.run_log_est,
-        .setup_log_est = candidate.published.cost.setup_log_est,
-        .output_log_est = candidate.published.cost.output_log_est,
+        .run_log_est = candidate.cost.run_log_est,
+        .setup_log_est = candidate.cost.setup_log_est,
+        .output_log_est = candidate.cost.output_log_est,
         .choice = static_cast<std::uint16_t>(i),
         .is_auto_index = is_auto_index,
     };
@@ -295,7 +296,7 @@ template <typename OrderEvaluator, typename SortCost>
             if (previous.cost < cost || (previous.cost == cost && previous.rows < rows) ||
                 (previous.cost == cost && previous.rows == rows && previous.unsorted < unsorted) ||
                 (previous.cost == cost && previous.rows == rows && previous.unsorted == unsorted &&
-                 LoopIsNoBetter(bound, plan.loops[choice], plan.loops[previous.loops[level]]))) {
+                 LoopIsNoBetter(bound, loop_hdrs[choice], loop_hdrs[previous.loops[level]]))) {
               continue;
             }
           }
@@ -326,7 +327,7 @@ template <typename OrderEvaluator, typename SortCost>
             if (previous.cost < cost || (previous.cost == cost && previous.rows < rows) ||
                 (previous.cost == cost && previous.rows == rows && previous.unsorted < unsorted) ||
                 (previous.cost == cost && previous.rows == rows && previous.unsorted == unsorted &&
-                 LoopIsNoBetter(bound, plan.loops[choice], plan.loops[previous.loops[level]]))) {
+                 LoopIsNoBetter(bound, loop_hdrs[choice], loop_hdrs[previous.loops[level]]))) {
               if (pruned_out != nullptr &&
                   (rows < previous.rows || (has_auto_index && previous.rows < 3 && rows >= 3))) {
                 *pruned_out = true;
@@ -381,10 +382,11 @@ template <typename OrderEvaluator, typename SortCost>
 
 template <bool kOrdered, typename OrderEvaluator, typename SortCost>
 [[nodiscard]] OptimizerExpected<void> SolveSingleSourceWherePath(
-    OptimizerErrorSlot& error_slot, WhereLoopPlan& plan, const BoundQueryView& bound,
-    LogEst outer_loops, std::span<const BoundOrderingTerm> requested_order,
-    OrderEvaluator& evaluate_order, SortCost& sort_cost) {
-  const std::size_t raw_loop_count = plan.loops.size();
+    OptimizerErrorSlot& error_slot, WhereLoopState& plan, const WhereLoopTable& loops,
+    const BoundQueryView& bound, LogEst outer_loops,
+    std::span<const BoundOrderingTerm> requested_order, OrderEvaluator& evaluate_order,
+    SortCost& sort_cost) {
+  const std::size_t raw_loop_count = loops.size();
   if (raw_loop_count > std::numeric_limits<std::uint16_t>::max()) {
     return std::unexpected(
         RecordInvariantFailure(error_slot, "optimizer loop count exceeds solver index capacity"));
@@ -406,17 +408,18 @@ template <bool kOrdered, typename OrderEvaluator, typename SortCost>
   LogEst best_unsorted = 0;
   WherePathOrder best_order{};
   std::uint16_t best_choice = 0U;
+  const WhereLoopHeader* const loop_hdrs = loops.headers.data();
   for (std::size_t i = 0U; i < raw_loop_count; ++i) {
-    const ReadAccessCandidate& candidate = plan.loops[i];
+    const WhereLoopHeader& candidate = loop_hdrs[i];
     if (candidate.prerequisites != 0U) {
       continue;
     }
-    if (candidate.published.kind == PhysicalAccessKind::AutomaticIndex && init_rows < 3) {
+    if (candidate.kind == PhysicalAccessKind::AutomaticIndex && init_rows < 3) {
       continue;
     }
-    LogEst unsorted = candidate.published.cost.run_log_est + init_rows;
-    if (candidate.published.cost.setup_log_est != 0) {
-      unsorted = AddLogEst(candidate.published.cost.setup_log_est, unsorted);
+    LogEst unsorted = candidate.cost.run_log_est + init_rows;
+    if (candidate.cost.setup_log_est != 0) {
+      unsorted = AddLogEst(candidate.cost.setup_log_est, unsorted);
     }
     unsorted = AddLogEst(unsorted, 0);
     if (has_best && unsorted > best_cost) {
@@ -441,12 +444,12 @@ template <bool kOrdered, typename OrderEvaluator, typename SortCost>
         return {WherePathOrder{}, base_cost};
       }
     }();
-    const LogEst rows = init_rows + candidate.published.cost.output_log_est;
+    const LogEst rows = init_rows + candidate.cost.output_log_est;
     if (has_best) {
       if (best_cost < cost || (best_cost == cost && best_rows < rows) ||
           (best_cost == cost && best_rows == rows && best_unsorted < unsorted) ||
           (best_cost == cost && best_rows == rows && best_unsorted == unsorted &&
-           LoopIsNoBetter(bound, candidate, plan.loops[best_choice]))) {
+           LoopIsNoBetter(bound, candidate, loop_hdrs[best_choice]))) {
         continue;
       }
     }
@@ -471,17 +474,17 @@ template <bool kOrdered, typename OrderEvaluator, typename SortCost>
 
 template <typename OrderEvaluator, typename SortCost>
 [[nodiscard]] OptimizerExpected<void> SolveWherePath(
-    OptimizerErrorSlot& error_slot, WhereLoopPlan& plan, const BoundQueryView& bound,
-    const BoundSelectCore& core, LogEst outer_loops,
+    OptimizerErrorSlot& error_slot, WhereLoopState& plan, const WhereLoopTable& loops,
+    const BoundQueryView& bound, const BoundSelectCore& core, LogEst outer_loops,
     std::span<const BoundOrderingTerm> requested_order, std::size_t width,
     OrderEvaluator& evaluate_order, SortCost& sort_cost, bool* pruned_out = nullptr) {
   if (core.table_sources.size() == 1U) {
     if (requested_order.empty()) {
-      return SolveSingleSourceWherePath<false>(error_slot, plan, bound, outer_loops,
+      return SolveSingleSourceWherePath<false>(error_slot, plan, loops, bound, outer_loops,
                                                requested_order, evaluate_order, sort_cost);
     }
-    return SolveSingleSourceWherePath<true>(error_slot, plan, bound, outer_loops, requested_order,
-                                            evaluate_order, sort_cost);
+    return SolveSingleSourceWherePath<true>(error_slot, plan, loops, bound, outer_loops,
+                                            requested_order, evaluate_order, sort_cost);
   }
   if (width <= 6U) [[likely]] {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
@@ -490,8 +493,8 @@ template <typename OrderEvaluator, typename SortCost>
     std::array<std::uint16_t, 72U> inline_sequences;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
     std::array<SolverLoop, 24U> inline_solver_loops;
-    return SolveWherePathImpl(error_slot, plan, bound, core, outer_loops, requested_order, width,
-                              evaluate_order, sort_cost, headers, inline_sequences,
+    return SolveWherePathImpl(error_slot, plan, loops, bound, core, outer_loops, requested_order,
+                              width, evaluate_order, sort_cost, headers, inline_sequences,
                               inline_solver_loops, pruned_out);
   }
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
@@ -500,18 +503,19 @@ template <typename OrderEvaluator, typename SortCost>
   std::array<std::uint16_t, 288U> inline_sequences;
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   std::array<SolverLoop, 32U> inline_solver_loops;
-  return SolveWherePathImpl(error_slot, plan, bound, core, outer_loops, requested_order, width,
-                            evaluate_order, sort_cost, headers, inline_sequences,
+  return SolveWherePathImpl(error_slot, plan, loops, bound, core, outer_loops, requested_order,
+                            width, evaluate_order, sort_cost, headers, inline_sequences,
                             inline_solver_loops, pruned_out);
 }
 
 }  // namespace
 
-WhereLoopBuilder::WhereLoopBuilder(OptimizerErrorSlot& error_slot, WhereLoopPlan& plan,
-                                   const BoundQueryView& bound, std::size_t core_index,
-                                   std::span<ReadPredicateTerm> terms, OptimizerOptions options,
-                                   LogEst outer_loops, std::optional<CoreOrderRequest> order,
-                                   ReadAccessCandidateList* recycled_loops)
+WhereLoopBuilder::WhereLoopBuilder(OptimizerErrorSlot& error_slot, WhereLoopState& plan,
+                                   WhereLoopTable& loops, const BoundQueryView& bound,
+                                   std::size_t core_index, std::span<ReadPredicateTerm> terms,
+                                   OptimizerOptions options, LogEst outer_loops,
+                                   std::optional<CoreOrderRequest> order,
+                                   WhereLoopTable* recycled_loops)
     : bound_(bound),
       catalog_(bound.catalog()),
       collations_(bound.collations()),
@@ -536,10 +540,10 @@ WhereLoopBuilder::WhereLoopBuilder(OptimizerErrorSlot& error_slot, WhereLoopPlan
           (!order_request_.terms.empty() && order_request_.terms.size() <= kMaximumOrderedTerms)),
       adjust_output_(order_candidates_),
       plan_(plan),
+      loops_(loops),
       error_slot_(error_slot) {
   if (recycled_loops != nullptr) {
-    plan_.loops = std::move(*recycled_loops);
-    plan_.loops.clear();
+    loops_.TakeRecycledFrom(*recycled_loops);
   }
 }
 
@@ -578,7 +582,7 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
       source_constrained_cols_[col.source_position] |= kColumnMaskWildcard;
     }
   };
-  const bool cache_comparisons = terms_.size() <= std::numeric_limits<std::uint16_t>::max();
+  bool cache_comparisons = terms_.size() <= std::numeric_limits<std::uint16_t>::max();
   bool has_any_comparison = false;
   for (std::size_t index = 0U; index < terms_.size(); ++index) {
     const ReadPredicateTerm& term = terms_[index];
@@ -593,25 +597,31 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
         has_range_comparison_terms_ = true;
       }
       const bool usable_cmp = op != SqlComparison::NotEqual && op != SqlComparison::IsNot;
-      if (cache_comparisons) {
-        const bool commuted = !term.left_is_column;
-        const auto col = commuted ? term.right_column : term.left_column;
-        if (col.has_value()) {
-          comparison_entries_.push_back(ComparisonEntry{
-              .term_index = static_cast<std::uint16_t>(index),
-              .source_position = static_cast<std::uint8_t>(col->source_position),
-              .commuted = commuted,
-          });
-          if (usable_cmp) {
+      if (usable_cmp) {
+        if (cache_comparisons) {
+          const bool commuted = !term.left_is_column;
+          const auto col = commuted ? term.right_column : term.left_column;
+          if (col.has_value()) {
+            if (col->column.has_value() && col->column->value >= kRowIdColumnKey) {
+              cache_comparisons = false;
+              comparison_entries_.clear();
+            } else {
+              comparison_entries_.push_back(ComparisonEntry{
+                  .column_key = ColumnKeyOf(*col),
+                  .term_index = static_cast<std::uint16_t>(index),
+                  .source_position = static_cast<std::uint8_t>(col->source_position),
+                  .commuted = commuted,
+              });
+            }
             note_constrained_col(*col);
           }
-        }
-      } else if (usable_cmp) {
-        if (term.left_column.has_value()) {
-          note_constrained_col(*term.left_column);
-        }
-        if (term.right_column.has_value()) {
-          note_constrained_col(*term.right_column);
+        } else {
+          if (term.left_column.has_value()) {
+            note_constrained_col(*term.left_column);
+          }
+          if (term.right_column.has_value()) {
+            note_constrained_col(*term.right_column);
+          }
         }
       }
       if (term.left_is_column && term.right_is_column) {
@@ -633,22 +643,32 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
       note_constrained_col(term.in_list->column);
     }
   }
-  if (has_both_col_comparisons_ && cache_comparisons) {
+  if (has_both_col_comparisons_) {
     for (std::size_t index = terms_.size(); index > 0U;) {
       const ReadPredicateTerm& term = terms_[--index];
       if (term.left_is_column && term.right_is_column && term.right_column.has_value()) {
-        comparison_entries_.push_back(ComparisonEntry{
-            .term_index = static_cast<std::uint16_t>(index),
-            .source_position = static_cast<std::uint8_t>(term.right_column->source_position),
-            .commuted = true,
-        });
         const SqlComparison op = term.comparison->comparison;
         if (op != SqlComparison::NotEqual && op != SqlComparison::IsNot) {
+          if (cache_comparisons) {
+            if (term.right_column->column.has_value() &&
+                term.right_column->column->value >= kRowIdColumnKey) {
+              cache_comparisons = false;
+              comparison_entries_.clear();
+            } else {
+              comparison_entries_.push_back(ComparisonEntry{
+                  .column_key = ColumnKeyOf(*term.right_column),
+                  .term_index = static_cast<std::uint16_t>(index),
+                  .source_position = static_cast<std::uint8_t>(term.right_column->source_position),
+                  .commuted = true,
+              });
+            }
+          }
           note_constrained_col(*term.right_column);
         }
       }
     }
   }
+  comparisons_cached_ = cache_comparisons;
   std::optional<SourceInfo> single_source_info;
   bool shortcut = false;
   if (source_count == 1U && has_any_comparison) {
@@ -767,7 +787,7 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
       }
     }
   }
-  plan_.loops.reserve(std::min<std::size_t>(estimated_loops, 32U));
+  loops_.reserve_headers(std::min<std::size_t>(estimated_loops, 32U));
   SourceMask prerequisites = 0;
   SourceMask prior = 0;
   bool first_past_right = false;
@@ -789,7 +809,7 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
     }
     prior |= SourceBit(position);
   }
-  const std::size_t width = ComputePathWidth(plan_, core_);
+  const std::size_t width = ComputePathWidth(plan_, loops_, core_);
   auto evaluate_order = [&](std::span<const std::uint16_t> prefix, std::size_t last) {
     return PathSatisfiesOrder(prefix, last, PathOrderScope::FullPath);
   };
@@ -799,8 +819,8 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
                        row_estimate);
   };
   bool pass1_pruned = false;
-  if (auto solved = SolveWherePath(error_slot_, plan_, bound_, core_, outer_loops_, {}, width,
-                                   evaluate_order, sorting_cost, &pass1_pruned);
+  if (auto solved = SolveWherePath(error_slot_, plan_, loops_, bound_, core_, outer_loops_, {},
+                                   width, evaluate_order, sorting_cost, &pass1_pruned);
       !solved.has_value()) {
     return std::unexpected(solved.error());
   }
@@ -820,14 +840,14 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
     if (!pass1_already_ordered) {
       ProtectSelectedSearches();
       row_estimate = plan_.output_log_est < 0 ? 1 : plan_.output_log_est + 1;
-      if (auto solved = SolveWherePath(error_slot_, plan_, bound_, core_, outer_loops_,
+      if (auto solved = SolveWherePath(error_slot_, plan_, loops_, bound_, core_, outer_loops_,
                                        order_terms_, width, evaluate_order, sorting_cost);
           !solved.has_value()) {
         return std::unexpected(solved.error());
       }
       if (plan_.ordered_prefix == 0U && plan_.level_count != 0U) {
         const std::size_t last = plan_.selected[plan_.level_count - 1U];
-        if (!IsOneRowLoop(plan_.loops[last])) {
+        if (!IsOneRowLoop(loops_.headers[last], loops_.payload_ptr(last))) {
           const auto inner_order = PathSatisfiesOrder(
               std::span<const std::uint16_t>{plan_.selected}.first(plan_.level_count - 1U), last,
               PathOrderScope::InnermostLoop);
@@ -849,9 +869,11 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
       (!core_.aggregate.has_value() || core_.aggregate->group_by.empty());
   SourceMask ready = 0;
   for (std::size_t level = 0; level < plan_.level_count; ++level) {
-    auto& loop = plan_.loops[plan_.selected[level]];
+    const std::uint16_t loop_idx = plan_.selected[level];
+    WhereLoopHeader& loop = loops_.headers[loop_idx];
+    ReadAccessPayload* const loop_payload = loops_.payload_ptr(loop_idx);
     const BoundSourceKind source_kind = core_.table_sources[loop.source_position].kind;
-    auto* index = std::get_if<IndexCandidatePlan>(&loop.payload);
+    auto* index = loop_payload != nullptr ? std::get_if<IndexCandidatePlan>(loop_payload) : nullptr;
     const bool reverse_loop = (plan_.reverse_mask & SourceBit(level)) != 0U ||
                               (reverse_unordered &&
                                (source_kind == BoundSourceKind::CatalogTable ||
@@ -863,17 +885,20 @@ OptimizerExpected<void> WhereLoopBuilder::Run() {
           (plan_.null_order_mask & SourceBit(level)) != 0U && !index->node.range.has_value() &&
           !index->node.like_blob_fallback && !IndexHasInSource(index->node);
     }
-    if (loop.published.kind == PhysicalAccessKind::AutomaticIndex) {
-      if (auto finalized = CompleteAutomatic(loop, ready); !finalized.has_value()) {
+    if (loop.kind == PhysicalAccessKind::AutomaticIndex) {
+      if (auto finalized = CompleteAutomatic(WhereLoopId{loop_idx}, ready);
+          !finalized.has_value()) {
         return std::unexpected(finalized.error());
       }
     }
     if (core_.table_sources[loop.source_position].kind == BoundSourceKind::VirtualTable) {
-      if (auto finalized = CompleteVirtualTable(loop, ready); !finalized.has_value()) {
+      if (auto finalized = CompleteVirtualTable(WhereLoopId{loop_idx}, ready);
+          !finalized.has_value()) {
         return std::unexpected(finalized.error());
       }
-      if (core_.table_sources.size() == 1U && loop.virtual_table.has_value() &&
-          loop.virtual_table->order_by_consumed && !order_terms_.empty()) {
+      const auto& vtab = loops_.virtual_table(loop_idx);
+      if (core_.table_sources.size() == 1U && vtab.has_value() && vtab->order_by_consumed &&
+          !order_terms_.empty()) {
         plan_.ordered_prefix = static_cast<std::uint8_t>(
             std::min<std::size_t>(order_terms_.size(), std::numeric_limits<std::uint8_t>::max()));
       }
@@ -904,12 +929,20 @@ BoundExpressionId WhereLoopBuilder::OrderExpression(const BoundOrderingTerm& ter
              : term.expression;
 }
 
-bool WhereLoopBuilder::IsOneRowLoop(const ReadAccessCandidate& loop) const {
-  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&loop.payload); rowid != nullptr) {
-    return !rowid->in_source.has_value();
+bool WhereLoopBuilder::IsOneRowLoop(const WhereLoopHeader& loop,
+                                    const ReadAccessPayload* payload) const {
+  if (payload == nullptr) {
+    return false;
   }
-  const auto* index = std::get_if<IndexCandidatePlan>(&loop.payload);
-  return index != nullptr && IsOneRowIndexLookup(bound_, index->node);
+  if (loop.kind == PhysicalAccessKind::RowIdLookup) {
+    const auto* rowid = std::get_if<RowIdCandidatePlan>(payload);
+    return rowid != nullptr && !rowid->in_source.has_value();
+  }
+  if (loop.kind == PhysicalAccessKind::IndexScan) {
+    const auto* index = std::get_if<IndexCandidatePlan>(payload);
+    return index != nullptr && IsOneRowIndexLookup(bound_, index->node);
+  }
+  return false;
 }
 
 WherePathOrder WhereLoopBuilder::PathSatisfiesOrder(std::span<const std::uint16_t> prefix,
@@ -922,7 +955,9 @@ WherePathOrder WhereLoopBuilder::PathSatisfiesOrder(std::span<const std::uint16_
   bool order_distinct = true;
   for (std::size_t depth = 0; order_distinct && satisfied != complete && depth <= prefix.size();
        ++depth) {
-    const auto& loop = plan_.loops[depth == prefix.size() ? last : prefix[depth]];
+    const std::size_t loop_idx = depth == prefix.size() ? last : prefix[depth];
+    const WhereLoopHeader& loop = loops_.headers[loop_idx];
+    const ReadAccessPayload* const loop_payload = loops_.payload_ptr(loop_idx);
     if (scope == PathOrderScope::InnermostLoop && depth < prefix.size()) {
       ready |= SourceBit(loop.source_position);
       continue;
@@ -941,16 +976,17 @@ WherePathOrder WhereLoopBuilder::PathSatisfiesOrder(std::span<const std::uint16_
             }
           }
         }
-      } else if (OrderTermFixed(order_terms_[term], loop, ready)) {
+      } else if (OrderTermFixed(order_terms_[term], loop, loop_payload, ready)) {
         satisfied |= bit;
       }
     }
-    const auto* index_plan = std::get_if<IndexCandidatePlan>(&loop.payload);
-    if (!IsOneRowLoop(loop)) {
+    const auto* index_plan =
+        loop_payload != nullptr ? std::get_if<IndexCandidatePlan>(loop_payload) : nullptr;
+    if (!IsOneRowLoop(loop, loop_payload)) {
       const SourceInfo& source = source_infos_[loop.source_position];
       const CatalogIndex* index =
           index_plan != nullptr ? &catalog_->index(index_plan->node.index) : nullptr;
-      if (loop.published.kind == PhysicalAccessKind::AutomaticIndex ||
+      if (loop.kind == PhysicalAccessKind::AutomaticIndex ||
           (index == nullptr && !source.rowid_eligible) ||
           (index != nullptr && index->statistics.unordered)) {
         result.prefix = std::uint8_t{0};
@@ -978,9 +1014,10 @@ WherePathOrder WhereLoopBuilder::PathSatisfiesOrder(std::span<const std::uint16_
         const LoopColumnReference available =
             index != nullptr ? IndexColumn(loop.source_position, index->terms[position])
                              : LoopColumnReference{.source_position = loop.source_position};
-        const CatalogColumn* column = !is_expr_term && available.column.has_value()
-                                          ? &catalog_table->columns[available.column->value]
-                                          : nullptr;
+        const CatalogColumn* column =
+            catalog_table != nullptr && !is_expr_term && available.column.has_value()
+                ? &catalog_table->columns[available.column->value]
+                : nullptr;
         if (is_expr_term ||
             (column != nullptr && !column->effective_not_null_conflict.has_value())) {
           order_distinct = false;
@@ -1115,15 +1152,14 @@ LogEst WhereLoopBuilder::SortingCost(std::span<const BoundOrderingTerm> unsorted
 
 void WhereLoopBuilder::ProtectSelectedSearches() {
   for (std::size_t level = 0; level < plan_.level_count; ++level) {
-    const auto& selected = plan_.loops[plan_.selected[level]];
-    if (selected.published.kind != PhysicalAccessKind::RowIdLookup &&
-        !(selected.published.kind == PhysicalAccessKind::IndexScan &&
-          selected.published.equality_term_count != 0U)) {
+    const WhereLoopHeader& selected = loops_.headers[plan_.selected[level]];
+    if (selected.kind != PhysicalAccessKind::RowIdLookup &&
+        !(selected.kind == PhysicalAccessKind::IndexScan && selected.equality_term_count != 0U)) {
       break;
     }
-    for (auto& loop : plan_.loops) {
+    for (WhereLoopHeader& loop : loops_.headers) {
       if (loop.source_position == selected.source_position &&
-          loop.published.kind != PhysicalAccessKind::AutomaticIndex && LoopTermCount(loop) == 0U) {
+          loop.kind != PhysicalAccessKind::AutomaticIndex && LoopTermCount(loop) == 0U) {
         loop.prerequisites = std::numeric_limits<SourceMask>::max();
       }
     }
@@ -1135,11 +1171,166 @@ namespace {
 [[nodiscard]] std::optional<std::size_t> JoinedSourceLevel(const JoinedCoreAccessAnalysis& analysis,
                                                            std::size_t source_position) noexcept {
   for (std::size_t level = 0; level < analysis.plan.level_count; ++level) {
-    if (analysis.plan.loops[analysis.plan.selected[level]].source_position == source_position) {
+    if (analysis.plan.loops.headers[analysis.plan.selected[level]].source_position ==
+        source_position) {
       return level;
     }
   }
   return std::nullopt;
+}
+
+void MarkTransitivelySatisfiedEqualities(
+    JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, const BoundSelectCore& core,
+    std::span<const SourceJoinKind> joins, bool has_right,
+    std::span<const std::optional<std::size_t>> term_eval_levels) {
+  const auto& plan = analysis.plan;
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  std::array<std::uint8_t, kMaximumSelectSources> source_level;
+  const auto sentinel_level = static_cast<std::uint8_t>(plan.level_count);
+  std::fill_n(source_level.begin(), core.table_sources.size(), sentinel_level);
+  for (std::size_t level = 0U; level < plan.level_count; ++level) {
+    source_level[plan.loops.headers[plan.selected[level]].source_position] =
+        static_cast<std::uint8_t>(level);
+  }
+  const auto has_outer_barrier = [&](std::size_t pos) noexcept -> bool {
+    return SourceJoinPreservesLeft(joins[pos]) || SourceJoinPreservesRight(joins[pos]) ||
+           (has_right && SourceIsLeftOfRightJoin(joins, pos));
+  };
+  const auto catalog_col_affinity =
+      [&](const LoopColumnReference& ref) noexcept -> std::optional<TypeAffinity> {
+    if (ref.source_position >= core.table_sources.size()) {
+      return std::nullopt;
+    }
+    const auto table_id = core.table_sources[ref.source_position].table;
+    if (!table_id.has_value()) {
+      return std::nullopt;
+    }
+    if (!ref.column.has_value()) {
+      return TypeAffinity::Integer;
+    }
+    const CatalogTable& table = bound.catalog()->table(*table_id);
+    if (ref.column->value >= table.columns.size()) {
+      return std::nullopt;
+    }
+    return table.columns[ref.column->value].affinity;
+  };
+
+  for (std::size_t term_index = 0U; term_index < analysis.terms.size(); ++term_index) {
+    ReadPredicateTerm& term = analysis.terms[term_index];
+    if (term.consumed_by_access || term.outer_on || !term_eval_levels[term_index].has_value() ||
+        term.comparison == nullptr || term.comparison->comparison != SqlComparison::Equal ||
+        term.left_is_column == term.right_is_column) {
+      continue;
+    }
+    const std::optional<LoopColumnReference> target_col =
+        term.left_is_column ? term.left_column : term.right_column;
+    const BoundExpressionId key_expr =
+        term.left_is_column ? term.comparison->right : term.comparison->left;
+    if (!target_col.has_value() || has_outer_barrier(target_col->source_position) ||
+        !ExpressionIsDeterministic(bound, key_expr)) {
+      continue;
+    }
+    const std::optional<TypeAffinity> target_aff = catalog_col_affinity(*target_col);
+    if (!target_aff.has_value()) {
+      continue;
+    }
+    const std::string_view term_coll = bound.collations()[term.comparison->collation.value()].name;
+    const std::size_t eval_level = *term_eval_levels[term_index];
+
+    std::optional<LoopColumnReference> seek_col;
+    for (std::size_t level = 0U; level < eval_level && !seek_col.has_value(); ++level) {
+      const std::uint16_t loop_idx = plan.selected[level];
+      const WhereLoopHeader& loop = plan.loops.headers[loop_idx];
+      const std::size_t src_a = loop.source_position;
+      if (src_a == target_col->source_position || has_outer_barrier(src_a) ||
+          !LoopUsesTerm(plan.loops, WhereLoopId{loop_idx}, term_index)) {
+        continue;
+      }
+      const ReadAccessPayload* const payload = plan.loops.payload_ptr(loop_idx);
+      if (payload == nullptr) {
+        continue;
+      }
+      if (const auto* rowid = std::get_if<RowIdCandidatePlan>(payload);
+          rowid != nullptr && !rowid->in_source.has_value() && rowid->selected_term == term_index) {
+        const LoopColumnReference candidate{.source_position = src_a, .column = std::nullopt};
+        if (CatalogNamesEqual("BINARY", term_coll) &&
+            catalog_col_affinity(candidate) == target_aff) {
+          seek_col = candidate;
+        }
+      } else if (const auto* idx = std::get_if<IndexCandidatePlan>(payload);
+                 idx != nullptr && core.table_sources[src_a].table.has_value()) {
+        const CatalogTable& table_a = bound.catalog()->table(*core.table_sources[src_a].table);
+        for (const PhysicalIndexEquality& eq : idx->node.equalities) {
+          if (!eq.is_expression && !eq.in_source.has_value() && eq.reject_null &&
+              eq.predicate == term.predicate && eq.conjunct_position == term.conjunct_position &&
+              CatalogNamesEqual(eq.collation_name, term_coll)) {
+            const LoopColumnReference candidate{
+                .source_position = src_a,
+                .column =
+                    table_a.rowid_alias == eq.column ? std::nullopt : std::optional{eq.column},
+            };
+            if (catalog_col_affinity(candidate) == target_aff) {
+              seek_col = candidate;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!seek_col.has_value()) {
+      continue;
+    }
+
+    // Check reachability from *seek_col to *target_col through consumed inner-join equalities
+    // enforced at or before eval_level with matching storage affinity and collation.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+    std::array<LoopColumnReference, kMaximumEquivalentColumns> visited;
+    visited[0] = *seek_col;
+    std::size_t visited_count = 1U;
+    bool reached = false;
+    for (std::size_t head = 0U; head < visited_count && !reached; ++head) {
+      const LoopColumnReference cur = visited[head];
+      for (const ReadPredicateTerm& eq : analysis.terms) {
+        if (!eq.consumed_by_access || !eq.equivalence || eq.outer_on || eq.comparison == nullptr ||
+            eq.comparison->comparison != SqlComparison::Equal || !eq.left_column.has_value() ||
+            !eq.right_column.has_value()) {
+          continue;
+        }
+        std::optional<LoopColumnReference> next;
+        if (*eq.left_column == cur) {
+          next = *eq.right_column;
+        } else if (*eq.right_column == cur) {
+          next = *eq.left_column;
+        } else {
+          continue;
+        }
+        if (has_outer_barrier(next->source_position) ||
+            source_level[next->source_position] > eval_level ||
+            !CatalogNamesEqual(bound.collations()[eq.comparison->collation.value()].name,
+                               term_coll) ||
+            catalog_col_affinity(*next) != target_aff) {
+          continue;
+        }
+        if (*next == *target_col) {
+          reached = true;
+          break;
+        }
+        bool seen = false;
+        for (std::size_t i = 0U; i < visited_count; ++i) {
+          if (visited[i] == *next) {
+            seen = true;
+            break;
+          }
+        }
+        if (!seen && visited_count < visited.size()) {
+          visited[visited_count++] = *next;
+        }
+      }
+    }
+    if (reached) {
+      term.consumed_by_access = true;
+    }
+  }
 }
 
 [[nodiscard]] OptimizerExpected<void> AssignJoinedTermPhases(OptimizerErrorSlot& error_slot,
@@ -1149,7 +1340,11 @@ namespace {
   const auto& plan = analysis.plan;
   const auto joins = plan.JoinKinds(core.table_sources.size());
   const bool has_right = std::ranges::any_of(joins, SourceJoinPreservesRight);
-  for (ReadPredicateTerm& term : analysis.terms) {
+  compiler_detail::SmallBuffer<std::optional<std::size_t>, 8U> term_eval_levels;
+  term_eval_levels.reserve(analysis.terms.size());
+  bool has_consumed_equivalence = false;
+  for (std::size_t term_index = 0U; term_index < analysis.terms.size(); ++term_index) {
+    ReadPredicateTerm& term = analysis.terms[term_index];
     std::size_t floor = 0;
     std::optional<std::size_t> owner;
     if (term.constraint_owner.has_value()) {
@@ -1172,7 +1367,7 @@ namespace {
     SourceMask ready = 0;
     std::optional<std::size_t> evaluation;
     for (std::size_t level = 0; level < plan.level_count; ++level) {
-      ready |= SourceBit(plan.loops[plan.selected[level]].source_position);
+      ready |= SourceBit(plan.loops.headers[plan.selected[level]].source_position);
       if (level >= floor && (term.prerequisites & ~ready) == 0U) {
         evaluation = level;
         break;
@@ -1198,45 +1393,52 @@ namespace {
                          (!owner.has_value() || !has_right);
     if (!preopen) {
       term.evaluation_source =
-          core.table_sources[plan.loops[plan.selected[*evaluation]].source_position].id;
+          core.table_sources[plan.loops.headers[plan.selected[*evaluation]].source_position].id;
     }
+    term_eval_levels.push_back(preopen ? std::nullopt : evaluation);
     if (preopen) {
       continue;
     }
     ready = 0;
     for (std::size_t level = 0; level <= *evaluation; ++level) {
-      const auto& loop = plan.loops[plan.selected[level]];
+      const std::uint16_t loop_idx = plan.selected[level];
+      const WhereLoopHeader& loop = plan.loops.headers[loop_idx];
       ready |= SourceBit(loop.source_position);
       if ((term.prerequisites & ~ready) == 0U &&
           (!SourceJoinPreservesLeft(joins[loop.source_position]) || term.outer_on) &&
-          (!loop.transitive || !term.equivalence)) {
-        const auto term_index = static_cast<std::size_t>(&term - analysis.terms.data());
-        term.consumed_by_access = term.consumed_by_access || LoopUsesTerm(loop, term_index);
+          (!loop.transitive() || !term.equivalence)) {
+        term.consumed_by_access =
+            term.consumed_by_access || LoopUsesTerm(plan.loops, WhereLoopId{loop_idx}, term_index);
       }
     }
+    if (term.consumed_by_access && term.equivalence) {
+      has_consumed_equivalence = true;
+    }
+  }
+  if (has_consumed_equivalence && analysis.terms.size() >= 2U) {
+    MarkTransitivelySatisfiedEqualities(analysis, bound, core, joins, has_right,
+                                        term_eval_levels.span());
   }
   return {};
 }
 
 }  // namespace
 
-OptimizerExpected<void> AnalyzeNonjoinedCoreAccessInto(OptimizerErrorSlot& error_slot,
-                                                       NonjoinedCoreAccessAnalysis& analysis,
-                                                       const BoundQueryView& bound_select,
-                                                       std::size_t core_index,
-                                                       OptimizerOptions options, LogEst outer_loops,
-                                                       std::optional<CoreOrderRequest> order,
-                                                       ReadAccessCandidateList* recycled_loops) {
+OptimizerExpected<void> AnalyzeNonjoinedCoreAccessInto(
+    OptimizerErrorSlot& error_slot, NonjoinedCoreAccessAnalysis& analysis,
+    const BoundQueryView& bound_select, std::size_t core_index, OptimizerOptions options,
+    LogEst outer_loops, std::optional<CoreOrderRequest> order, WhereLoopTable* recycled_loops) {
   const auto& core = std::get<BoundSelectCore>(bound_select.query_cores()[core_index]);
   analysis.core_index = core_index;
   analysis.source = ResolveCoreSource(bound_select, core_index);
   analysis.predicates = AnalyzeReadPredicate(bound_select, analysis.source, core.where);
   if (analysis.source.single_row) {
-    ReadAccessCandidate& entry = analysis.access_candidates.emplace_back();
-    entry.published = AccessPathCandidate{
+    WhereLoopHeader entry{};
+    entry.SetPublished(AccessPathCandidate{
         .kind = PhysicalAccessKind::SingleRow,
         .cost = AccessPathCost{},
-    };
+    });
+    analysis.access_candidates.headers.push_back(entry);
     analysis.output_log_est =
         RequestsInputDistinct(
             bound_select, core,
@@ -1246,27 +1448,30 @@ OptimizerExpected<void> AnalyzeNonjoinedCoreAccessInto(OptimizerErrorSlot& error
     return {};
   }
 
-  WhereLoopPlan planned{};
-  if (auto ran = WhereLoopBuilder{error_slot, planned, bound_select, core_index,
-                                  analysis.predicates.terms.span(), options, outer_loops, order,
-                                  recycled_loops}
+  WhereLoopState planned{};
+  if (auto ran = WhereLoopBuilder{error_slot, planned, analysis.access_candidates, bound_select,
+                                  core_index, analysis.predicates.terms.span(), options,
+                                  outer_loops, order, recycled_loops}
                      .Run();
       !ran.has_value()) {
     return std::unexpected(ran.error());
   }
   analysis.selected_access = planned.selected[0];
-  analysis.direction = planned.loops[analysis.selected_access].direction;
+  const WhereLoopHeader& selected = analysis.access_candidates.headers[analysis.selected_access];
+  analysis.direction = selected.direction;
   analysis.ordered_prefix = planned.ordered_prefix;
   analysis.output_log_est = planned.output_log_est;
   analysis.search_limited = planned.search_limited;
-  analysis.access_candidates = std::move(planned.loops);
 
   analysis.selected_terms.AssignFalse(analysis.predicates.terms.size());
-  const ReadAccessCandidate& selected = analysis.access_candidates[analysis.selected_access];
-  VisitLoopTerms(selected, [&](std::size_t term) {
-    analysis.selected_terms.Set(
-        term, !selected.transitive || !analysis.predicates.terms[term].equivalence);
-  });
+  if (const ReadAccessPayload* payload =
+          analysis.access_candidates.payload_ptr(analysis.selected_access);
+      payload != nullptr) {
+    VisitPayloadTerms(*payload, [&](std::size_t term) {
+      analysis.selected_terms.Set(
+          term, !selected.transitive() || !analysis.predicates.terms[term].equivalence);
+    });
+  }
   const std::size_t residual_count = analysis.selected_terms.CountFalse();
   if (residual_count > 0U) {
     analysis.residuals.reserve(residual_count);
@@ -1289,8 +1494,8 @@ PhysicalCoreAccessPlan PublishCoreAccessPlan(const NonjoinedCoreAccessAnalysis& 
   };
   if (publish_candidates) {
     published.candidates.reserve(analysis.access_candidates.size());
-    for (const ReadAccessCandidate& candidate : analysis.access_candidates) {
-      published.candidates.push_back(candidate.published);
+    for (const WhereLoopHeader& candidate : analysis.access_candidates.headers) {
+      published.candidates.push_back(candidate.Published());
     }
   }
   return published;
@@ -1300,37 +1505,39 @@ PhysicalNodePayload BuildNonjoinedAccessLeaf(const NonjoinedCoreAccessAnalysis& 
   if (analysis.source.single_row) {
     return PhysicalSingleRowNode{.core_index = analysis.core_index};
   }
-  const ReadAccessCandidate& selected = analysis.access_candidates[analysis.selected_access];
-  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&selected.payload); rowid != nullptr) {
-    return PhysicalRowIdLookupNode{
-        .core_index = analysis.core_index,
-        .source = analysis.source.id,
-        .source_kind = analysis.source.source_kind,
-        .table = analysis.source.table,
-        .root_page = analysis.source.root_page,
-        .key = rowid->key,
-        .constraint =
-            PhysicalAccessPredicate{
-                .predicate = rowid->constraint.predicate,
-                .conjunct_position = rowid->constraint.conjunct_position,
-                .origin = rowid->constraint.origin,
-            },
-        .in_source = rowid->in_source,
-        .direction = analysis.direction,
-    };
-  }
-  if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload);
-      range != nullptr) {
-    PhysicalRowIdRangeNode node = range->node;
-    node.core_index = analysis.core_index;
-    node.direction = analysis.direction;
-    return node;
-  }
-  if (const auto* index = std::get_if<IndexCandidatePlan>(&selected.payload); index != nullptr) {
-    PhysicalIndexScanNode node = index->node.ToPhysicalNode();
-    node.core_index = analysis.core_index;
-    node.direction = analysis.direction;
-    return node;
+  const ReadAccessPayload* const payload =
+      analysis.access_candidates.payload_ptr(analysis.selected_access);
+  if (payload != nullptr) {
+    if (const auto* rowid = std::get_if<RowIdCandidatePlan>(payload); rowid != nullptr) {
+      return PhysicalRowIdLookupNode{
+          .core_index = analysis.core_index,
+          .source = analysis.source.id,
+          .source_kind = analysis.source.source_kind,
+          .table = analysis.source.table,
+          .root_page = analysis.source.root_page,
+          .key = rowid->key,
+          .constraint =
+              PhysicalAccessPredicate{
+                  .predicate = rowid->constraint.predicate,
+                  .conjunct_position = rowid->constraint.conjunct_position,
+                  .origin = rowid->constraint.origin,
+              },
+          .in_source = rowid->in_source,
+          .direction = analysis.direction,
+      };
+    }
+    if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(payload); range != nullptr) {
+      PhysicalRowIdRangeNode node = range->node;
+      node.core_index = analysis.core_index;
+      node.direction = analysis.direction;
+      return node;
+    }
+    if (const auto* index = std::get_if<IndexCandidatePlan>(payload); index != nullptr) {
+      PhysicalIndexScanNode node = index->node.ToPhysicalNode();
+      node.core_index = analysis.core_index;
+      node.direction = analysis.direction;
+      return node;
+    }
   }
   return PhysicalTableScanNode{
       .core_index = analysis.core_index,
@@ -1340,20 +1547,20 @@ PhysicalNodePayload BuildNonjoinedAccessLeaf(const NonjoinedCoreAccessAnalysis& 
       .subquery = analysis.source.subquery,
       .root_page = analysis.source.root_page,
       .direction = analysis.direction,
-      .virtual_table = selected.virtual_table,
+      .virtual_table = analysis.access_candidates.virtual_table(analysis.selected_access),
   };
 }
 
 OptimizerExpected<void> AnalyzeJoinedCoreAccessInto(
     OptimizerErrorSlot& error_slot, JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound,
     std::size_t core_index, OptimizerOptions options, LogEst outer_loops,
-    std::optional<CoreOrderRequest> order, ReadAccessCandidateList* recycled_loops) {
+    std::optional<CoreOrderRequest> order, WhereLoopTable* recycled_loops) {
   const auto& core = std::get<BoundSelectCore>(bound.query_cores()[core_index]);
   analysis.core_index = core_index;
   analysis.terms = CollectLoopTerms(bound, core);
   if (auto ran =
-          WhereLoopBuilder{error_slot, analysis.plan, bound, core_index, analysis.terms.span(),
-                           options, outer_loops, order, recycled_loops}
+          WhereLoopBuilder{error_slot, analysis.plan, analysis.plan.loops, bound, core_index,
+                           analysis.terms.span(), options, outer_loops, order, recycled_loops}
               .Run();
       !ran.has_value()) {
     return std::unexpected(ran.error());
@@ -1387,7 +1594,9 @@ PhysicalCoreAccessPlan PublishJoinedCoreAccessPlan(const JoinedCoreAccessAnalysi
   published.source_order.reserve(analysis.plan.level_count);
   for (std::size_t level = 0; level < analysis.plan.level_count; ++level) {
     published.source_order.push_back(
-        core.table_sources[analysis.plan.loops[analysis.plan.selected[level]].source_position].id);
+        core.table_sources[analysis.plan.loops.headers[analysis.plan.selected[level]]
+                               .source_position]
+            .id);
   }
   return published;
 }
@@ -1402,46 +1611,49 @@ OptimizerExpected<PhysicalNodePayload> BuildJoinedAccessLeaf(
     return std::unexpected(
         RecordInvariantFailure(error_slot, "joined leaf has no selected access"));
   }
-  const auto& selected = analysis.plan.loops[analysis.plan.selected[*level]];
+  const std::size_t loop_idx = analysis.plan.selected[*level];
+  const WhereLoopHeader& selected = analysis.plan.loops.headers[loop_idx];
+  const ReadAccessPayload* const payload = analysis.plan.loops.payload_ptr(loop_idx);
   const SourceInfo source = ResolveTableSource(bound, core.table_sources[*position]);
-  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&selected.payload); rowid != nullptr) {
-    return PhysicalRowIdLookupNode{
-        .core_index = analysis.core_index,
-        .source = source_id,
-        .source_kind = source.source_kind,
-        .table = source.table,
-        .root_page = source.root_page,
-        .key = rowid->key,
-        .constraint =
-            PhysicalAccessPredicate{.predicate = rowid->constraint.predicate,
-                                    .conjunct_position = rowid->constraint.conjunct_position,
-                                    .origin = rowid->constraint.origin},
-        .in_source = rowid->in_source,
-        .direction = selected.direction,
-    };
-  }
-  if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload);
-      range != nullptr) {
-    PhysicalRowIdRangeNode node = range->node;
-    node.direction = selected.direction;
-    return node;
-  }
-  if (const auto* index = std::get_if<IndexCandidatePlan>(&selected.payload); index != nullptr) {
-    PhysicalIndexScanNode node = index->node.ToPhysicalNode();
-    node.direction = selected.direction;
-    return node;
-  }
-  if (const auto* automatic = std::get_if<AutomaticCandidatePlan>(&selected.payload);
-      automatic != nullptr) {
-    if (!automatic->completed.has_value()) {
-      return std::unexpected(
-          RecordInvariantFailure(error_slot, "selected automatic loop was not completed"));
+  if (payload != nullptr) {
+    if (const auto* rowid = std::get_if<RowIdCandidatePlan>(payload); rowid != nullptr) {
+      return PhysicalRowIdLookupNode{
+          .core_index = analysis.core_index,
+          .source = source_id,
+          .source_kind = source.source_kind,
+          .table = source.table,
+          .root_page = source.root_page,
+          .key = rowid->key,
+          .constraint =
+              PhysicalAccessPredicate{.predicate = rowid->constraint.predicate,
+                                      .conjunct_position = rowid->constraint.conjunct_position,
+                                      .origin = rowid->constraint.origin},
+          .in_source = rowid->in_source,
+          .direction = selected.direction,
+      };
     }
-    PhysicalAutomaticIndexNode node = *automatic->completed;
-    node.direction = selected.direction;
-    return node;
+    if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(payload); range != nullptr) {
+      PhysicalRowIdRangeNode node = range->node;
+      node.direction = selected.direction;
+      return node;
+    }
+    if (const auto* index = std::get_if<IndexCandidatePlan>(payload); index != nullptr) {
+      PhysicalIndexScanNode node = index->node.ToPhysicalNode();
+      node.direction = selected.direction;
+      return node;
+    }
+    if (const auto* automatic = std::get_if<AutomaticCandidatePlan>(payload);
+        automatic != nullptr) {
+      if (!automatic->completed.has_value()) {
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "selected automatic loop was not completed"));
+      }
+      PhysicalAutomaticIndexNode node = *automatic->completed;
+      node.direction = selected.direction;
+      return node;
+    }
   }
-  if (selected.published.kind != PhysicalAccessKind::TableScan) {
+  if (selected.kind != PhysicalAccessKind::TableScan) {
     return std::unexpected(
         RecordInvariantFailure(error_slot, "joined selected access has an unsupported payload"));
   }
@@ -1453,7 +1665,7 @@ OptimizerExpected<PhysicalNodePayload> BuildJoinedAccessLeaf(
       .subquery = source.subquery,
       .root_page = source.root_page,
       .direction = selected.direction,
-      .virtual_table = selected.virtual_table,
+      .virtual_table = analysis.plan.loops.virtual_table(loop_idx),
   };
 }
 
@@ -1469,48 +1681,55 @@ OptimizerExpected<PhysicalNodePayload> TakeJoinedAccessLeaf(OptimizerErrorSlot& 
     return std::unexpected(
         RecordInvariantFailure(error_slot, "joined leaf has no selected access"));
   }
-  auto& selected = analysis.plan.loops[analysis.plan.selected[*level]];
+  const std::size_t loop_idx = analysis.plan.selected[*level];
+  const WhereLoopHeader& selected = analysis.plan.loops.headers[loop_idx];
+  ReadAccessPayload* const payload = analysis.plan.loops.payload_ptr(loop_idx);
   const SourceInfo source = ResolveTableSource(bound, core.table_sources[*position]);
-  if (auto* rowid = std::get_if<RowIdCandidatePlan>(&selected.payload); rowid != nullptr) {
-    return PhysicalRowIdLookupNode{
-        .core_index = analysis.core_index,
-        .source = source_id,
-        .source_kind = source.source_kind,
-        .table = source.table,
-        .root_page = source.root_page,
-        .key = rowid->key,
-        .constraint =
-            PhysicalAccessPredicate{.predicate = rowid->constraint.predicate,
-                                    .conjunct_position = rowid->constraint.conjunct_position,
-                                    .origin = rowid->constraint.origin},
-        .in_source = std::move(rowid->in_source),
-        .direction = selected.direction,
-    };
-  }
-  if (auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload); range != nullptr) {
-    PhysicalRowIdRangeNode node = std::move(range->node);
-    node.direction = selected.direction;
-    return node;
-  }
-  if (auto* index = std::get_if<IndexCandidatePlan>(&selected.payload); index != nullptr) {
-    PhysicalIndexScanNode node =
-        index->node.TakePhysicalNode(pool != nullptr ? &pool->index_equalities : nullptr);
-    node.direction = selected.direction;
-    return node;
-  }
-  if (auto* automatic = std::get_if<AutomaticCandidatePlan>(&selected.payload);
-      automatic != nullptr) {
-    if (!automatic->completed.has_value()) {
-      return std::unexpected(
-          RecordInvariantFailure(error_slot, "selected automatic loop was not completed"));
+  if (payload != nullptr) {
+    if (auto* rowid = std::get_if<RowIdCandidatePlan>(payload); rowid != nullptr) {
+      return PhysicalRowIdLookupNode{
+          .core_index = analysis.core_index,
+          .source = source_id,
+          .source_kind = source.source_kind,
+          .table = source.table,
+          .root_page = source.root_page,
+          .key = rowid->key,
+          .constraint =
+              PhysicalAccessPredicate{.predicate = rowid->constraint.predicate,
+                                      .conjunct_position = rowid->constraint.conjunct_position,
+                                      .origin = rowid->constraint.origin},
+          .in_source = std::move(rowid->in_source),
+          .direction = selected.direction,
+      };
     }
-    PhysicalAutomaticIndexNode node = std::move(*automatic->completed);
-    node.direction = selected.direction;
-    return node;
+    if (auto* range = std::get_if<RowIdRangeCandidatePlan>(payload); range != nullptr) {
+      PhysicalRowIdRangeNode node = std::move(range->node);
+      node.direction = selected.direction;
+      return node;
+    }
+    if (auto* index = std::get_if<IndexCandidatePlan>(payload); index != nullptr) {
+      PhysicalIndexScanNode node =
+          index->node.TakePhysicalNode(pool != nullptr ? &pool->index_equalities : nullptr);
+      node.direction = selected.direction;
+      return node;
+    }
+    if (auto* automatic = std::get_if<AutomaticCandidatePlan>(payload); automatic != nullptr) {
+      if (!automatic->completed.has_value()) {
+        return std::unexpected(
+            RecordInvariantFailure(error_slot, "selected automatic loop was not completed"));
+      }
+      PhysicalAutomaticIndexNode node = std::move(*automatic->completed);
+      node.direction = selected.direction;
+      return node;
+    }
   }
-  if (selected.published.kind != PhysicalAccessKind::TableScan) {
+  if (selected.kind != PhysicalAccessKind::TableScan) {
     return std::unexpected(
         RecordInvariantFailure(error_slot, "joined selected access has an unsupported payload"));
+  }
+  OptionalBox<PhysicalVirtualTablePlan> vtab;
+  if (selected.has_payload()) {
+    vtab = std::move(analysis.plan.loops.mutable_virtual_table(loop_idx));
   }
   return PhysicalTableScanNode{
       .core_index = analysis.core_index,
@@ -1520,7 +1739,7 @@ OptimizerExpected<PhysicalNodePayload> TakeJoinedAccessLeaf(OptimizerErrorSlot& 
       .subquery = source.subquery,
       .root_page = source.root_page,
       .direction = selected.direction,
-      .virtual_table = std::move(selected.virtual_table),
+      .virtual_table = std::move(vtab),
   };
 }
 
@@ -1640,13 +1859,6 @@ bool MatchesIndexScan(
          actual.direction == direction &&
          actual.two_pass_null_order == expected.two_pass_null_order &&
          actual.like_blob_fallback == expected.like_blob_fallback;
-}
-
-std::optional<std::size_t> SourcePosition(std::span<const BoundTableSource> sources,
-                                          BoundSourceId source) noexcept {
-  const auto found = std::ranges::find(sources, source, &BoundTableSource::id);
-  return found == sources.end() ? std::nullopt
-                                : std::optional{static_cast<std::size_t>(found - sources.begin())};
 }
 
 OptimizerError OptimizerFailure(OptimizerErrorCode code, std::string_view detail) {

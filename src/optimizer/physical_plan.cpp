@@ -61,7 +61,7 @@ struct PhysicalPlan::Impl {
   OptimizerOptions options;
   PhysicalQueryPlan root_query;
   std::vector<PhysicalQueryPlan> nested_queries;
-  optimizer_detail::ReadAccessCandidateList recycled_where_loops;
+  optimizer_detail::WhereLoopTable recycled_where_loops;
   optimizer_detail::PhysicalPlanPool pool;
   bool pooled_reset_ = false;
 };
@@ -409,9 +409,9 @@ class PhysicalPlanBuilder final {
   [[nodiscard]] static OptimizerExpected<void> BuildQuery(
       OptimizerErrorSlot& error_slot, const LogicalQueryView& logical_plan, PhysicalQueryPlan* impl,
       OptimizerOptions options, LogEst outer_loops, std::span<std::optional<LogEst>> invocations,
-      ReadAccessCandidateList* recycled_loops = nullptr, PhysicalPlanPool* pool = nullptr) {
-    if (const auto& recursive = logical_plan.bound_select().query().recursive;
-        recursive != nullptr) {
+      WhereLoopTable* recycled_loops = nullptr, PhysicalPlanPool* pool = nullptr) {
+    const BoundQueryView bound = logical_plan.bound_select();
+    if (const auto& recursive = bound.query().recursive; recursive != nullptr) {
       if (!invocations.empty()) {
         if (recursive->base_query.value() < invocations.size() &&
             !invocations[recursive->base_query.value()].has_value()) {
@@ -425,11 +425,9 @@ class PhysicalPlanBuilder final {
         }
       }
       if (recursive->limit.has_value() &&
-          (!RecordExpressionLoops(logical_plan.bound_select(), recursive->limit->limit, outer_loops,
-                                  invocations) ||
+          (!RecordExpressionLoops(bound, recursive->limit->limit, outer_loops, invocations) ||
            (recursive->limit->offset.has_value() &&
-            !RecordExpressionLoops(logical_plan.bound_select(), *recursive->limit->offset,
-                                   outer_loops, invocations)))) {
+            !RecordExpressionLoops(bound, *recursive->limit->offset, outer_loops, invocations)))) {
         return std::unexpected(RecordInvariantFailure(
             error_slot, "recursive query limit has invalid nested dependencies"));
       }
@@ -448,18 +446,16 @@ class PhysicalPlanBuilder final {
       impl->root = PhysicalNodeId{1};
       return {};
     }
-    if (const auto& window = logical_plan.bound_select().query().window; window != nullptr) {
+    if (const auto& window = bound.query().window; window != nullptr) {
       if (!invocations.empty() && window->input_query.value() < invocations.size() &&
           !invocations[window->input_query.value()].has_value()) {
         invocations[window->input_query.value()] = outer_loops;
       }
       for (const BoundWindowInvocation& inv : window->invocations) {
         if ((inv.start_offset.has_value() &&
-             !RecordExpressionLoops(logical_plan.bound_select(), *inv.start_offset, outer_loops,
-                                    invocations)) ||
+             !RecordExpressionLoops(bound, *inv.start_offset, outer_loops, invocations)) ||
             (inv.end_offset.has_value() &&
-             !RecordExpressionLoops(logical_plan.bound_select(), *inv.end_offset, outer_loops,
-                                    invocations))) {
+             !RecordExpressionLoops(bound, *inv.end_offset, outer_loops, invocations))) {
           return std::unexpected(RecordInvariantFailure(
               error_slot, "window frame offset has invalid nested dependencies"));
         }
@@ -475,12 +471,11 @@ class PhysicalPlanBuilder final {
       impl->root = PhysicalNodeId{1};
       return {};
     }
-    if (const auto* limit = logical_plan.bound_select().limit();
-        limit != nullptr && (!RecordExpressionLoops(logical_plan.bound_select(), limit->limit,
-                                                    outer_loops, invocations) ||
-                             (limit->offset.has_value() &&
-                              !RecordExpressionLoops(logical_plan.bound_select(), *limit->offset,
-                                                     outer_loops, invocations)))) {
+    const BoundLimit* const limit = bound.limit();
+    if (limit != nullptr &&
+        (!RecordExpressionLoops(bound, limit->limit, outer_loops, invocations) ||
+         (limit->offset.has_value() &&
+          !RecordExpressionLoops(bound, *limit->offset, outer_loops, invocations)))) {
       return std::unexpected(
           RecordInvariantFailure(error_slot, "query limit has invalid nested dependencies"));
     }
@@ -490,14 +485,13 @@ class PhysicalPlanBuilder final {
     }
 
     NonjoinedCoreAccessAnalysis access{};
-    if (auto analyzed =
-            AnalyzeNonjoinedCoreAccessInto(error_slot, access, logical_plan.bound_select(), 0U,
-                                           options, outer_loops, std::nullopt, recycled_loops);
+    if (auto analyzed = AnalyzeNonjoinedCoreAccessInto(error_slot, access, bound, 0U, options,
+                                                       outer_loops, std::nullopt, recycled_loops);
         !analyzed.has_value()) {
       return std::unexpected(analyzed.error());
     }
-    if (auto recorded = RecordCoreLoops(error_slot, logical_plan.bound_select(), 0U, std::nullopt,
-                                        outer_loops, access.output_log_est, invocations);
+    if (auto recorded = RecordCoreLoops(error_slot, bound, 0U, std::nullopt, outer_loops,
+                                        access.output_log_est, invocations);
         !recorded.has_value()) {
       return recorded;
     }
@@ -508,18 +502,19 @@ class PhysicalPlanBuilder final {
     access.published_residuals = residuals;
 #endif
 
-    const bool ordered = !logical_plan.bound_select().order_by().empty();
-    const std::size_t node_count =
-        2U + static_cast<std::size_t>(!predicates.guards.empty()) +
-        static_cast<std::size_t>(!residuals.empty()) +
-        static_cast<std::size_t>(logical_plan.bound_select().limit() != nullptr) +
-        static_cast<std::size_t>(ordered);
+    const bool ordered = !bound.order_by().empty();
+    const std::size_t node_count = 2U + static_cast<std::size_t>(!predicates.guards.empty()) +
+                                   static_cast<std::size_t>(!residuals.empty()) +
+                                   static_cast<std::size_t>(limit != nullptr) +
+                                   static_cast<std::size_t>(ordered);
     impl->nodes.reserve(node_count);
 
     impl->root_core_access.emplace(
         PublishCoreAccessPlan(access, options.publish_access_candidates));
+    ReadAccessPayload* const selected_payload =
+        access.access_candidates.payload_ptr(access.selected_access);
     auto* index =
-        std::get_if<IndexCandidatePlan>(&access.access_candidates[access.selected_access].payload);
+        selected_payload != nullptr ? std::get_if<IndexCandidatePlan>(selected_payload) : nullptr;
     if (index != nullptr) {
       index->node.direction = access.direction;
 #ifndef NDEBUG
@@ -577,15 +572,15 @@ class PhysicalPlanBuilder final {
         return std::unexpected{
             RecordInvariantFailure(error_slot, "ordered logical plan has no order node")};
       }
-      auto physical_order = BuildPhysicalSortNode(
-          error_slot, *logical_order, input, logical_plan.bound_select(), access.ordered_prefix);
+      auto physical_order =
+          BuildPhysicalSortNode(error_slot, *logical_order, input, bound, access.ordered_prefix);
       if (!physical_order.has_value()) {
         return std::unexpected(physical_order.error());
       }
       impl->nodes.push_back(PhysicalNode{.payload = std::move(*physical_order)});
       input = PhysicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
     }
-    if (const BoundLimit* limit = logical_plan.bound_select().limit(); limit != nullptr) {
+    if (limit != nullptr) {
       impl->nodes.push_back(PhysicalNode{
           .payload =
               PhysicalLimitNode{
@@ -629,10 +624,8 @@ class PhysicalPlanBuilder final {
 #endif
     MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PlannerWork,
                                  1U + access.access_candidates.size());
-    if (recycled_loops != nullptr &&
-        access.access_candidates.capacity() > recycled_loops->capacity()) {
-      *recycled_loops = std::move(access.access_candidates);
-      recycled_loops->clear_and_trim(32U);
+    if (recycled_loops != nullptr) {
+      access.access_candidates.RecycleInto(*recycled_loops);
     }
     return {};
   }
@@ -649,64 +642,81 @@ class PhysicalPlanBuilder final {
 #endif
   ) {
     if (aggregate.selected_access.has_value()) {
+      const std::size_t sel = *aggregate.selected_access;
 #ifdef NDEBUG
-      ReadAccessCandidate& selected = aggregate.access_candidates[*aggregate.selected_access];
-#else
-      const ReadAccessCandidate& selected = aggregate.access_candidates[*aggregate.selected_access];
-#endif
-      if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&selected.payload);
-          rowid != nullptr) {
-        return PhysicalRowIdLookupNode{
-            .core_index = core_index,
-            .source = aggregate.source.id,
-            .source_kind = aggregate.source.source_kind,
-            .table = aggregate.source.table,
-            .root_page = aggregate.source.root_page,
-            .key = rowid->key,
-            .constraint =
-                PhysicalAccessPredicate{
-                    .predicate = rowid->constraint.predicate,
-                    .conjunct_position = rowid->constraint.conjunct_position,
-                    .origin = rowid->constraint.origin,
-                },
-            .in_source = rowid->in_source,
-            .direction = aggregate.direction,
-        };
-      }
-#ifdef NDEBUG
-      if (auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload); range != nullptr) {
-        PhysicalRowIdRangeNode scan = std::move(range->node);
-        scan.core_index = core_index;
-        scan.direction = aggregate.direction;
-        return scan;
-      }
-      if (auto* index = std::get_if<IndexCandidatePlan>(&selected.payload); index != nullptr) {
-        PhysicalIndexScanNode scan =
-            index->node.TakePhysicalNode(pool != nullptr ? &pool->index_equalities : nullptr);
-        scan.core_index = core_index;
-        scan.direction = aggregate.direction;
-        return scan;
+      ReadAccessPayload* const payload = aggregate.access_candidates.payload_ptr(sel);
+      if (payload != nullptr) {
+        if (const auto* rowid = std::get_if<RowIdCandidatePlan>(payload); rowid != nullptr) {
+          return PhysicalRowIdLookupNode{
+              .core_index = core_index,
+              .source = aggregate.source.id,
+              .source_kind = aggregate.source.source_kind,
+              .table = aggregate.source.table,
+              .root_page = aggregate.source.root_page,
+              .key = rowid->key,
+              .constraint =
+                  PhysicalAccessPredicate{
+                      .predicate = rowid->constraint.predicate,
+                      .conjunct_position = rowid->constraint.conjunct_position,
+                      .origin = rowid->constraint.origin,
+                  },
+              .in_source = rowid->in_source,
+              .direction = aggregate.direction,
+          };
+        }
+        if (auto* range = std::get_if<RowIdRangeCandidatePlan>(payload); range != nullptr) {
+          PhysicalRowIdRangeNode scan = std::move(range->node);
+          scan.core_index = core_index;
+          scan.direction = aggregate.direction;
+          return scan;
+        }
+        if (auto* index = std::get_if<IndexCandidatePlan>(payload); index != nullptr) {
+          PhysicalIndexScanNode scan =
+              index->node.TakePhysicalNode(pool != nullptr ? &pool->index_equalities : nullptr);
+          scan.core_index = core_index;
+          scan.direction = aggregate.direction;
+          return scan;
+        }
       }
 #else
-      if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload);
-          range != nullptr) {
-        PhysicalRowIdRangeNode scan = range->node;
-        scan.core_index = core_index;
-        scan.direction = aggregate.direction;
-        return scan;
-      }
-      if (const auto* index = std::get_if<IndexCandidatePlan>(&selected.payload);
-          index != nullptr) {
-        PhysicalIndexScanNode scan = index->node.ToPhysicalNode();
-        scan.core_index = core_index;
-        scan.direction = aggregate.direction;
-        return scan;
+      const ReadAccessPayload* const payload = aggregate.access_candidates.payload_ptr(sel);
+      if (payload != nullptr) {
+        if (const auto* rowid = std::get_if<RowIdCandidatePlan>(payload); rowid != nullptr) {
+          return PhysicalRowIdLookupNode{
+              .core_index = core_index,
+              .source = aggregate.source.id,
+              .source_kind = aggregate.source.source_kind,
+              .table = aggregate.source.table,
+              .root_page = aggregate.source.root_page,
+              .key = rowid->key,
+              .constraint =
+                  PhysicalAccessPredicate{
+                      .predicate = rowid->constraint.predicate,
+                      .conjunct_position = rowid->constraint.conjunct_position,
+                      .origin = rowid->constraint.origin,
+                  },
+              .in_source = rowid->in_source,
+              .direction = aggregate.direction,
+          };
+        }
+        if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(payload); range != nullptr) {
+          PhysicalRowIdRangeNode scan = range->node;
+          scan.core_index = core_index;
+          scan.direction = aggregate.direction;
+          return scan;
+        }
+        if (const auto* index = std::get_if<IndexCandidatePlan>(payload); index != nullptr) {
+          PhysicalIndexScanNode scan = index->node.ToPhysicalNode();
+          scan.core_index = core_index;
+          scan.direction = aggregate.direction;
+          return scan;
+        }
       }
 #endif
     }
     OptionalBox<PhysicalVirtualTablePlan> vtab_plan;
     if (aggregate.selected_access.has_value()) {
-      vtab_plan = aggregate.access_candidates[*aggregate.selected_access].virtual_table;
+      vtab_plan = aggregate.access_candidates.virtual_table(*aggregate.selected_access);
     }
     return PhysicalTableScanNode{
         .core_index = core_index,
@@ -809,8 +819,8 @@ class PhysicalPlanBuilder final {
         };
         if (options.publish_access_candidates) {
           published.candidates.reserve(aggregate.access_candidates.size());
-          for (const ReadAccessCandidate& candidate : aggregate.access_candidates) {
-            published.candidates.push_back(candidate.published);
+          for (const WhereLoopHeader& candidate : aggregate.access_candidates.headers) {
+            published.candidates.push_back(candidate.Published());
           }
         }
         append_access(std::move(published));
@@ -830,29 +840,23 @@ class PhysicalPlanBuilder final {
       std::span<std::optional<AggregateCorePlan>> aggregate_plans,
       std::span<std::optional<NonjoinedCoreAccessAnalysis>> nonjoined_plans,
       std::span<std::optional<JoinedCoreAccessAnalysis>> joined_plans,
-      ReadAccessCandidateList* recycled_loops) noexcept {
+      WhereLoopTable* recycled_loops) noexcept {
     if (recycled_loops == nullptr) {
       return;
     }
-    const auto keep_best = [&](ReadAccessCandidateList& candidate_loops) noexcept {
-      if (candidate_loops.capacity() > recycled_loops->capacity()) {
-        *recycled_loops = std::move(candidate_loops);
-        recycled_loops->clear_and_trim(32U);
-      }
-    };
     for (auto& jp : joined_plans) {
       if (jp.has_value()) {
-        keep_best(jp->plan.loops);
+        jp->plan.loops.RecycleInto(*recycled_loops);
       }
     }
     for (auto& ap : aggregate_plans) {
       if (ap.has_value()) {
-        keep_best(ap->access_candidates);
+        ap->access_candidates.RecycleInto(*recycled_loops);
       }
     }
     for (auto& np : nonjoined_plans) {
       if (np.has_value()) {
-        keep_best(np->access_candidates);
+        np->access_candidates.RecycleInto(*recycled_loops);
       }
     }
   }
@@ -860,8 +864,9 @@ class PhysicalPlanBuilder final {
   [[nodiscard]] static OptimizerExpected<void> BuildAdvanced(
       OptimizerErrorSlot& error_slot, const LogicalQueryView& logical_plan, PhysicalQueryPlan* impl,
       OptimizerOptions options, LogEst outer_loops, std::span<std::optional<LogEst>> invocations,
-      ReadAccessCandidateList* recycled_loops = nullptr, PhysicalPlanPool* pool = nullptr) {
-    const auto cores = logical_plan.bound_select().query_cores();
+      WhereLoopTable* recycled_loops = nullptr, PhysicalPlanPool* pool = nullptr) {
+    const BoundQueryView bound = logical_plan.bound_select();
+    const auto cores = bound.query_cores();
     auto native = NativeCompoundPlan::Build(error_slot, logical_plan);
     if (!native.has_value()) {
       return std::unexpected(native.error());
@@ -935,8 +940,7 @@ class PhysicalPlanBuilder final {
       return idx < joined_plans.size() && joined_plans[idx].has_value();
     };
     for (std::size_t core = 0; core < core_count; ++core) {
-      const auto* select =
-          std::get_if<BoundSelectCore>(&logical_plan.bound_select().query_cores()[core]);
+      const auto* select = std::get_if<BoundSelectCore>(&cores[core]);
       std::optional<CoreOrderRequest> order;
       if (native->has_value()) {
         const PhysicalCoreOrderPlan& requested = (**native).core_orders[core];
@@ -948,24 +952,24 @@ class PhysicalPlanBuilder final {
         };
       }
       if (select != nullptr && select->aggregate.has_value()) {
-        if (auto aggregate = BuildAggregateCorePlanInto(error_slot, aggregate_plans[core].emplace(),
-                                                        logical_plan.bound_select(), core, options,
-                                                        outer_loops, order, recycled_loops);
+        if (auto aggregate =
+                BuildAggregateCorePlanInto(error_slot, aggregate_plans[core].emplace(), bound, core,
+                                           options, outer_loops, order, recycled_loops);
             !aggregate.has_value()) {
           return std::unexpected(aggregate.error());
         }
       } else if (select != nullptr && select->table_sources.size() <= 1U) {
-        if (auto access = AnalyzeNonjoinedCoreAccessInto(
-                error_slot, nonjoined_plans[core].emplace(), logical_plan.bound_select(), core,
-                options, outer_loops, order, recycled_loops);
+        if (auto access =
+                AnalyzeNonjoinedCoreAccessInto(error_slot, nonjoined_plans[core].emplace(), bound,
+                                               core, options, outer_loops, order, recycled_loops);
             !access.has_value()) {
           return std::unexpected(access.error());
         }
       }
       if (select != nullptr && select->table_sources.size() > 1U) {
-        if (auto joined = AnalyzeJoinedCoreAccessInto(error_slot, joined_plans[core].emplace(),
-                                                      logical_plan.bound_select(), core, options,
-                                                      outer_loops, order, recycled_loops);
+        if (auto joined =
+                AnalyzeJoinedCoreAccessInto(error_slot, joined_plans[core].emplace(), bound, core,
+                                            options, outer_loops, order, recycled_loops);
             !joined.has_value()) {
           return std::unexpected(joined.error());
         }
@@ -979,7 +983,7 @@ class PhysicalPlanBuilder final {
         output = AssumePresent(nonjoined_plans[core]).output_log_est;
       }
       if (auto recorded = RecordCoreLoops(
-              error_slot, logical_plan.bound_select(), core,
+              error_slot, bound, core,
               has_agg(core) ? std::optional{AssumePresent(aggregate_plans[core]).strategy}
                             : std::nullopt,
               outer_loops, output, invocations);
@@ -989,9 +993,8 @@ class PhysicalPlanBuilder final {
     }
 
     if (native->has_value()) {
-      if (auto qualified =
-              QualifyNativeCoreOrders(error_slot, **native, logical_plan.bound_select(),
-                                      aggregate_plans, nonjoined_plans, joined_plans);
+      if (auto qualified = QualifyNativeCoreOrders(error_slot, **native, bound, aggregate_plans,
+                                                   nonjoined_plans, joined_plans);
           !qualified.has_value()) {
         return qualified;
       }
@@ -1006,16 +1009,14 @@ class PhysicalPlanBuilder final {
       }
     }
     const std::optional<std::size_t> ordered_union_limit_one_core =
-        advanced_order != nullptr ? OrderedUnionLimitOneCoreStart(logical_plan.bound_select(),
-                                                                  advanced_order->set_then_order)
-                                  : std::nullopt;
+        advanced_order != nullptr
+            ? OrderedUnionLimitOneCoreStart(bound, advanced_order->set_then_order)
+            : std::nullopt;
     const bool ordered_union_all_runtime_limit =
         advanced_order != nullptr &&
-        UsesOrderedUnionAllRuntimeLimit(logical_plan.bound_select(),
-                                        advanced_order->set_then_order);
+        UsesOrderedUnionAllRuntimeLimit(bound, advanced_order->set_then_order);
 
-    const std::uint32_t ordered_prefix =
-        InputOrderedPrefix(logical_plan.bound_select(), aggregate_plans, joined_plans);
+    const std::uint32_t ordered_prefix = InputOrderedPrefix(bound, aggregate_plans, joined_plans);
     std::size_t compound_index = 0;
     const auto logical_nodes = logical_plan.nodes();
     const auto push_node = [&](PhysicalNodePayload payload) -> OptimizerExpected<void> {
@@ -1048,10 +1049,10 @@ class PhysicalPlanBuilder final {
               }
 #ifdef NDEBUG
               auto selected = TakeJoinedAccessLeaf(error_slot, *joined_plans[node.core_index],
-                                                   logical_plan.bound_select(), node.source, pool);
+                                                   bound, node.source, pool);
 #else
               auto selected = BuildJoinedAccessLeaf(error_slot, *joined_plans[node.core_index],
-                                                    logical_plan.bound_select(), node.source);
+                                                    bound, node.source);
 #endif
               if (!selected.has_value()) {
                 return std::unexpected(selected.error());
@@ -1085,8 +1086,7 @@ class PhysicalPlanBuilder final {
               const LogicalNodePayload& source = logical_nodes[node.input.value()].payload;
               if (const auto* join = std::get_if<LogicalJoinNode>(&source); join != nullptr) {
                 auto published = PublishJoinedFilter(error_slot, *joined_plans[join->core_index],
-                                                     logical_plan.bound_select(),
-                                                     mapped[node.input.value()], pool);
+                                                     bound, mapped[node.input.value()], pool);
                 if (!published.has_value()) {
                   return std::unexpected(published.error());
                 }
@@ -1132,7 +1132,7 @@ class PhysicalPlanBuilder final {
               });
             } else if constexpr (std::is_same_v<Node, LogicalOrderNode>) {
               auto selected = BuildPhysicalSortNode(error_slot, node, mapped[node.input.value()],
-                                                    logical_plan.bound_select(), ordered_prefix);
+                                                    bound, ordered_prefix);
               if (!selected.has_value()) {
                 return std::unexpected(selected.error());
               }
@@ -1149,8 +1149,7 @@ class PhysicalPlanBuilder final {
                   .input = mapped[node.input.value()],
                   .core_index = node.core_index,
                   .collations = node.collations,
-                  .strategy = SelectDistinctStrategy(logical_plan.bound_select(), node,
-                                                     aggregate_plans, nonjoined_plans),
+                  .strategy = SelectDistinctStrategy(bound, node, aggregate_plans, nonjoined_plans),
               });
             } else if constexpr (std::is_same_v<Node, LogicalCompoundNode>) {
               const std::size_t current_compound = compound_index++;
@@ -1160,9 +1159,8 @@ class PhysicalPlanBuilder final {
               const PhysicalCompoundStrategy strategy =
                   node.operation == CompoundOperator::UnionAll
                       ? PhysicalCompoundStrategy::Concatenate
-                      : (UsesEphemeralSetCompound(logical_plan.bound_select())
-                             ? PhysicalCompoundStrategy::EphemeralSet
-                             : PhysicalCompoundStrategy::UnionLimitOne);
+                      : (UsesEphemeralSetCompound(bound) ? PhysicalCompoundStrategy::EphemeralSet
+                                                         : PhysicalCompoundStrategy::UnionLimitOne);
               return push_node(PhysicalCompoundNode{
                   .left = mapped[node.left.value()],
                   .right = mapped[node.right.value()],
@@ -1172,7 +1170,7 @@ class PhysicalPlanBuilder final {
               });
             } else if constexpr (std::is_same_v<Node, LogicalAdvancedOrderNode>) {
               auto built = BuildAdvancedOrderNode(
-                  error_slot, logical_plan.bound_select(), node, mapped[node.input.value()],
+                  error_slot, bound, node, mapped[node.input.value()],
                   AdvancedOrderBuildContext{
                       .ordered_prefix = ordered_prefix,
                       .has_native_compound = native->has_value(),
@@ -1212,8 +1210,8 @@ class PhysicalPlanBuilder final {
     }
 
     impl->root = mapped[logical_plan.root().value()];
-    PublishAdvancedCoreAccesses(logical_plan.bound_select(), core_count, options, aggregate_plans,
-                                nonjoined_plans, joined_plans, impl, pool);
+    PublishAdvancedCoreAccesses(bound, core_count, options, aggregate_plans, nonjoined_plans,
+                                joined_plans, impl, pool);
 #ifndef NDEBUG
     if (options.publish_access_candidates) {
       const std::span<const PhysicalCoreAccessPlan> core_accesses = CoreAccessPlans(*impl);

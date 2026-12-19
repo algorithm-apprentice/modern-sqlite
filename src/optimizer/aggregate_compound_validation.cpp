@@ -329,7 +329,7 @@ struct AggregateGroupingChoice {
 [[nodiscard]] bool GroupTermFixedByCandidate(const BoundQueryView& bound_select,
                                              const SourceInfo& source,
                                              const BoundGroupingTerm& group_term,
-                                             const ReadAccessCandidate& candidate);
+                                             const ReadAccessPayload* candidate_payload);
 
 void ConfigureSortedGrouping(const BoundAggregateProgram& aggregate, AggregateCorePlan& plan) {
   plan.strategy = PhysicalAggregateStrategy::SortedGroup;
@@ -384,12 +384,13 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     return;
   }
 
-  const ReadAccessCandidate& selected = plan->access_candidates[*plan->selected_access];
+  const ReadAccessPayload* const selected_payload =
+      plan->access_candidates.payload_ptr(*plan->selected_access);
   std::vector<std::size_t> varying_terms;
   varying_terms.reserve(aggregate.group_by.size());
   for (std::size_t term = 0; term < aggregate.group_by.size(); ++term) {
     if (!GroupTermFixedByCandidate(bound_select, plan->source, aggregate.group_by[term],
-                                   selected)) {
+                                   selected_payload)) {
       varying_terms.push_back(term);
     }
   }
@@ -432,11 +433,14 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
 }
 
 [[nodiscard]] bool CandidateHasExactOneRow(const BoundQueryView& bound_select,
-                                           const ReadAccessCandidate& candidate) noexcept {
-  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&candidate.payload); rowid != nullptr) {
+                                           const ReadAccessPayload* candidate_payload) noexcept {
+  if (candidate_payload == nullptr) {
+    return false;
+  }
+  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(candidate_payload); rowid != nullptr) {
     return !rowid->in_source.has_value();
   }
-  const auto* index = std::get_if<IndexCandidatePlan>(&candidate.payload);
+  const auto* index = std::get_if<IndexCandidatePlan>(candidate_payload);
   if (index == nullptr || (!index->node.range.has_value() && index->node.equalities.empty()) ||
       IndexHasInSource(index->node)) {
     return false;
@@ -454,13 +458,14 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
 [[nodiscard]] bool GroupTermFixedByCandidate(const BoundQueryView& bound_select,
                                              const SourceInfo& source,
                                              const BoundGroupingTerm& group_term,
-                                             const ReadAccessCandidate& candidate) {
+                                             const ReadAccessPayload* candidate_payload) {
   if (!ExpressionDependsOnSource(bound_select, group_term.expression)) {
     return ExpressionIsDeterministic(bound_select, group_term.expression);
   }
   const std::optional<DirectSourceIdentity> identity =
       ResolveDirectSourceIdentity(bound_select, source, group_term.expression);
-  const auto* index = std::get_if<IndexCandidatePlan>(&candidate.payload);
+  const auto* index =
+      candidate_payload != nullptr ? std::get_if<IndexCandidatePlan>(candidate_payload) : nullptr;
   const std::string& grouping_collation =
       bound_select.collations()[group_term.collation.value()].name;
   if (!identity.has_value()) {
@@ -484,8 +489,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     }
     return false;
   }
-  if (identity->rowid) {
-    if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&candidate.payload); rowid != nullptr) {
+  if (identity->rowid && candidate_payload != nullptr) {
+    if (const auto* rowid = std::get_if<RowIdCandidatePlan>(candidate_payload); rowid != nullptr) {
       return !rowid->in_source.has_value();
     }
   }
@@ -501,16 +506,17 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
 
 [[nodiscard]] std::optional<AggregateGroupingChoice> AnalyzeGroupingCandidate(
     const BoundQueryView& bound_select, const SourceInfo& source,
-    const BoundAggregateProgram& aggregate, const ReadAccessCandidate& candidate) {
+    const BoundAggregateProgram& aggregate, const WhereLoopHeader& header,
+    const ReadAccessPayload* candidate_payload) {
   SmallBitset fixed{aggregate.group_by.size()};
   bool all_fixed = true;
   for (std::size_t term = 0; term < aggregate.group_by.size(); ++term) {
-    const bool is_fixed =
-        GroupTermFixedByCandidate(bound_select, source, aggregate.group_by[term], candidate);
+    const bool is_fixed = GroupTermFixedByCandidate(bound_select, source, aggregate.group_by[term],
+                                                    candidate_payload);
     fixed.Set(term, is_fixed);
     all_fixed = all_fixed && is_fixed;
   }
-  if (all_fixed || CandidateHasExactOneRow(bound_select, candidate)) {
+  if (all_fixed || CandidateHasExactOneRow(bound_select, candidate_payload)) {
     return AggregateGroupingChoice{
         .order = {},
         .direction = PhysicalScanDirection::Forward,
@@ -540,8 +546,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     remaining = overflow_remaining;
   }
 
-  if (candidate.published.kind == PhysicalAccessKind::TableScan ||
-      candidate.published.kind == PhysicalAccessKind::RowIdRange) {
+  if (header.kind == PhysicalAccessKind::TableScan ||
+      header.kind == PhysicalAccessKind::RowIdRange) {
     if (remaining.size() != 1U) {
       return std::nullopt;
     }
@@ -564,7 +570,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     };
   }
 
-  const auto* index_plan = std::get_if<IndexCandidatePlan>(&candidate.payload);
+  const auto* index_plan =
+      candidate_payload != nullptr ? std::get_if<IndexCandidatePlan>(candidate_payload) : nullptr;
   if (index_plan == nullptr) {
     return std::nullopt;
   }
@@ -652,7 +659,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
 
 [[nodiscard]] std::optional<AggregateMinMaxChoice> AnalyzeMinMaxCandidate(
     const BoundQueryView& bound_select, const SourceInfo& source,
-    const BoundAggregateProgram& aggregate, const ReadAccessCandidate& candidate) {
+    const BoundAggregateProgram& aggregate, const WhereLoopHeader& header,
+    const ReadAccessPayload* candidate_payload) {
   if (aggregate.having.has_value() || aggregate.invocations.size() != 1U) {
     return std::nullopt;
   }
@@ -675,15 +683,19 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
   bool is_expression_arg = false;
 
   if (identity.has_value()) {
-    if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&candidate.payload);
+    if (const auto* rowid = candidate_payload != nullptr
+                                ? std::get_if<RowIdCandidatePlan>(candidate_payload)
+                                : nullptr;
         rowid != nullptr && !rowid->in_source.has_value() && identity->rowid) {
       fixed = true;
-    } else if (identity->rowid && (candidate.published.kind == PhysicalAccessKind::RowIdRange ||
-                                   (candidate.published.kind == PhysicalAccessKind::TableScan &&
-                                    source.rowid_eligible))) {
+    } else if (identity->rowid &&
+               (header.kind == PhysicalAccessKind::RowIdRange ||
+                (header.kind == PhysicalAccessKind::TableScan && source.rowid_eligible))) {
       direction = minimum ? PhysicalScanDirection::Forward : PhysicalScanDirection::Reverse;
     } else {
-      const auto* index_plan = std::get_if<IndexCandidatePlan>(&candidate.payload);
+      const auto* index_plan = candidate_payload != nullptr
+                                   ? std::get_if<IndexCandidatePlan>(candidate_payload)
+                                   : nullptr;
       if (index_plan == nullptr || !identity->column.has_value() ||
           index_plan->node.like_blob_fallback || IndexHasInSource(index_plan->node)) {
         return std::nullopt;
@@ -718,7 +730,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
       }
     }
   } else {
-    const auto* index_plan = std::get_if<IndexCandidatePlan>(&candidate.payload);
+    const auto* index_plan =
+        candidate_payload != nullptr ? std::get_if<IndexCandidatePlan>(candidate_payload) : nullptr;
     if (index_plan == nullptr || !source.table.has_value() || index_plan->node.like_blob_fallback ||
         IndexHasInSource(index_plan->node)) {
       return std::nullopt;
@@ -874,8 +887,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
           .search_limited = aggregate.search_limited,
       };
       published.candidates.reserve(aggregate.access_candidates.size());
-      for (const ReadAccessCandidate& candidate : aggregate.access_candidates) {
-        published.candidates.push_back(candidate.published);
+      for (const WhereLoopHeader& candidate : aggregate.access_candidates.headers) {
+        published.candidates.push_back(candidate.Published());
       }
       expected_core_accesses.push_back(std::move(published));
     } else if (!joined_plans.empty() && joined_plans[core].has_value()) {
@@ -934,40 +947,42 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
             if (has_agg(node.core_index) && !aggregate_plans[node.core_index]->joined) {
               const AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[node.core_index]);
               if (aggregate.selected_access.has_value()) {
-                const ReadAccessCandidate& selected =
-                    aggregate.access_candidates[*aggregate.selected_access];
-                if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&selected.payload);
-                    rowid != nullptr) {
-                  const auto* value = std::get_if<PhysicalRowIdLookupNode>(&physical);
-                  return value != nullptr && value->source == aggregate.source.id &&
-                         value->source_kind == aggregate.source.source_kind &&
-                         value->table == aggregate.source.table &&
-                         value->root_page == aggregate.source.root_page &&
-                         value->key == rowid->key &&
-                         value->constraint ==
-                             std::optional{PhysicalAccessPredicate{
-                                 .predicate = rowid->constraint.predicate,
-                                 .conjunct_position = rowid->constraint.conjunct_position,
-                                 .origin = rowid->constraint.origin,
-                             }} &&
-                         value->in_source == rowid->in_source &&
-                         value->direction == aggregate.direction;
-                }
-                if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload);
-                    range != nullptr) {
-                  PhysicalRowIdRangeNode expected_range = range->node;
-                  expected_range.core_index = node.core_index;
-                  expected_range.direction = aggregate.direction;
-                  const auto* value = std::get_if<PhysicalRowIdRangeNode>(&physical);
-                  return value != nullptr && *value == expected_range;
-                }
-                if (const auto* index_plan = std::get_if<IndexCandidatePlan>(&selected.payload);
-                    index_plan != nullptr) {
-                  const auto* value = std::get_if<PhysicalIndexScanNode>(&physical);
-                  return value != nullptr &&
-                         MatchesIndexScan(*value, index_plan->node, node.core_index,
-                                          aggregate.direction, index_plan->node.equalities,
-                                          index_plan->node.covering_expressions_span());
+                const ReadAccessPayload* const selected_payload =
+                    aggregate.access_candidates.payload_ptr(*aggregate.selected_access);
+                if (selected_payload != nullptr) {
+                  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(selected_payload);
+                      rowid != nullptr) {
+                    const auto* value = std::get_if<PhysicalRowIdLookupNode>(&physical);
+                    return value != nullptr && value->source == aggregate.source.id &&
+                           value->source_kind == aggregate.source.source_kind &&
+                           value->table == aggregate.source.table &&
+                           value->root_page == aggregate.source.root_page &&
+                           value->key == rowid->key &&
+                           value->constraint ==
+                               std::optional{PhysicalAccessPredicate{
+                                   .predicate = rowid->constraint.predicate,
+                                   .conjunct_position = rowid->constraint.conjunct_position,
+                                   .origin = rowid->constraint.origin,
+                               }} &&
+                           value->in_source == rowid->in_source &&
+                           value->direction == aggregate.direction;
+                  }
+                  if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(selected_payload);
+                      range != nullptr) {
+                    PhysicalRowIdRangeNode expected_range = range->node;
+                    expected_range.core_index = node.core_index;
+                    expected_range.direction = aggregate.direction;
+                    const auto* value = std::get_if<PhysicalRowIdRangeNode>(&physical);
+                    return value != nullptr && *value == expected_range;
+                  }
+                  if (const auto* index_plan = std::get_if<IndexCandidatePlan>(selected_payload);
+                      index_plan != nullptr) {
+                    const auto* value = std::get_if<PhysicalIndexScanNode>(&physical);
+                    return value != nullptr &&
+                           MatchesIndexScan(*value, index_plan->node, node.core_index,
+                                            aggregate.direction, index_plan->node.equalities,
+                                            index_plan->node.covering_expressions_span());
+                  }
                 }
               }
               const auto* value = std::get_if<PhysicalTableScanNode>(&physical);
@@ -1209,7 +1224,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
 OptimizerExpected<void> BuildAggregateCorePlanInto(
     OptimizerErrorSlot& error_slot, AggregateCorePlan& plan, const BoundQueryView& bound_select,
     std::size_t core_index, OptimizerOptions options, LogEst outer_loops,
-    std::optional<CoreOrderRequest> order, ReadAccessCandidateList* recycled_loops) {
+    std::optional<CoreOrderRequest> order, WhereLoopTable* recycled_loops) {
   const auto& core = std::get<BoundSelectCore>(bound_select.query_cores()[core_index]);
   const BoundAggregateProgram& aggregate = AssumePresent(core.aggregate);
   if (core.table_sources.size() > 1U) {
@@ -1244,19 +1259,20 @@ OptimizerExpected<void> BuildAggregateCorePlanInto(
   }
   std::optional<std::size_t> selected_ordered;
   std::optional<AggregateMinMaxChoice> min_max;
-  const bool shortcut = plan.access_candidates[normal_access].single_row_shortcut;
+  const bool shortcut = plan.access_candidates.headers[normal_access].single_row_shortcut();
   const std::size_t first_candidate = shortcut ? normal_access : 0U;
   const std::size_t candidate_end = shortcut ? normal_access + 1U : plan.access_candidates.size();
   if (aggregate.group_by.empty()) {
     for (std::size_t candidate = first_candidate; candidate < candidate_end; ++candidate) {
+      const WhereLoopHeader& hdr = plan.access_candidates.headers[candidate];
       const std::optional<AggregateMinMaxChoice> choice = AnalyzeMinMaxCandidate(
-          bound_select, plan.source, aggregate, plan.access_candidates[candidate]);
+          bound_select, plan.source, aggregate, hdr, plan.access_candidates.payload_ptr(candidate));
       if (!choice.has_value()) {
         continue;
       }
       if (!selected_ordered.has_value() ||
-          PreferCandidate(plan.access_candidates[candidate].published,
-                          plan.access_candidates[*selected_ordered].published)) {
+          PreferCandidate(hdr.Published(),
+                          plan.access_candidates.headers[*selected_ordered].Published())) {
         selected_ordered = candidate;
         min_max = choice;
       }
@@ -1275,21 +1291,22 @@ OptimizerExpected<void> BuildAggregateCorePlanInto(
   } else {
     std::optional<AggregateGroupingChoice> grouping;
     for (std::size_t candidate = first_candidate; candidate < candidate_end; ++candidate) {
-      const ReadAccessCandidate& cand = plan.access_candidates[candidate];
-      if (bound_select.query().decorrelation_helper) {
-        if (const auto* idx_plan = std::get_if<IndexCandidatePlan>(&cand.payload);
+      const WhereLoopHeader& hdr = plan.access_candidates.headers[candidate];
+      const ReadAccessPayload* const cand_payload = plan.access_candidates.payload_ptr(candidate);
+      if (bound_select.query().decorrelation_helper && cand_payload != nullptr) {
+        if (const auto* idx_plan = std::get_if<IndexCandidatePlan>(cand_payload);
             idx_plan != nullptr && !idx_plan->node.covering && idx_plan->node.equalities.empty()) {
           continue;
         }
       }
       std::optional<AggregateGroupingChoice> choice =
-          AnalyzeGroupingCandidate(bound_select, plan.source, aggregate, cand);
+          AnalyzeGroupingCandidate(bound_select, plan.source, aggregate, hdr, cand_payload);
       if (!choice.has_value()) {
         continue;
       }
       if (!selected_ordered.has_value() ||
-          PreferCandidate(plan.access_candidates[candidate].published,
-                          plan.access_candidates[*selected_ordered].published)) {
+          PreferCandidate(hdr.Published(),
+                          plan.access_candidates.headers[*selected_ordered].Published())) {
         selected_ordered = candidate;
         grouping = std::move(choice);
       }
@@ -1309,27 +1326,36 @@ OptimizerExpected<void> BuildAggregateCorePlanInto(
   }
 
   plan.selected_access = selected_ordered.value_or(normal_access);
-  SmallBitset selected_terms{plan.predicates.terms.size()};
-  const ReadAccessCandidate& selected = plan.access_candidates[*plan.selected_access];
-  VisitLoopTerms(selected, [&](std::size_t term) {
-    selected_terms.Set(term, !selected.transitive || !plan.predicates.terms[term].equivalence);
-  });
-  plan.output_log_est = selected.single_row_shortcut
-                            ? kShortcutOutput
-                            : std::min(outer_loops, kMaximumOuterLoopEstimate) +
-                                  selected.published.cost.output_log_est;
-  if (!selected.single_row_shortcut &&
+  const WhereLoopHeader& selected = plan.access_candidates.headers[*plan.selected_access];
+  plan.output_log_est =
+      selected.single_row_shortcut()
+          ? kShortcutOutput
+          : std::min(outer_loops, kMaximumOuterLoopEstimate) + selected.cost.output_log_est;
+  if (!selected.single_row_shortcut() &&
       RequestsInputDistinct(
           bound_select, core,
           order.has_value() ? order->terms.size() : bound_select.order_by().size())) {
     plan.output_log_est -= kDistinctOutputReduction;
   }
-  const std::size_t residual_count = selected_terms.CountFalse();
-  if (residual_count > 0U) {
-    plan.residuals.reserve(residual_count);
-    for (std::size_t term = 0; term < plan.predicates.terms.size(); ++term) {
-      if (!selected_terms.Test(term)) {
-        plan.residuals.push_back(plan.predicates.terms[term].predicate);
+  if (*plan.selected_access == normal_access) {
+    plan.residuals = std::move(access.residuals);
+  } else {
+    SmallBitset selected_terms{plan.predicates.terms.size()};
+    if (const ReadAccessPayload* sel_payload =
+            plan.access_candidates.payload_ptr(*plan.selected_access);
+        sel_payload != nullptr) {
+      VisitPayloadTerms(*sel_payload, [&](std::size_t term) {
+        selected_terms.Set(term,
+                           !selected.transitive() || !plan.predicates.terms[term].equivalence);
+      });
+    }
+    const std::size_t residual_count = selected_terms.CountFalse();
+    if (residual_count > 0U) {
+      plan.residuals.reserve(residual_count);
+      for (std::size_t term = 0; term < plan.predicates.terms.size(); ++term) {
+        if (!selected_terms.Test(term)) {
+          plan.residuals.push_back(plan.predicates.terms[term].predicate);
+        }
       }
     }
   }
@@ -1377,8 +1403,8 @@ PhysicalDistinctStrategy SelectDistinctStrategy(
   if (access.source.single_row || access.selected_access >= access.access_candidates.size()) {
     return PhysicalDistinctStrategy::EphemeralMembership;
   }
-  const ReadAccessCandidate& selected = access.access_candidates[access.selected_access];
-  const PhysicalAccessKind kind = selected.published.kind;
+  const WhereLoopHeader& selected = access.access_candidates.headers[access.selected_access];
+  const PhysicalAccessKind kind = selected.kind;
 
   if (kind == PhysicalAccessKind::TableScan || kind == PhysicalAccessKind::RowIdRange) {
     if (!access.source.rowid_eligible) {
@@ -1394,7 +1420,10 @@ PhysicalDistinctStrategy SelectDistinctStrategy(
     return PhysicalDistinctStrategy::EphemeralMembership;
   }
 
-  const auto* index_plan = std::get_if<IndexCandidatePlan>(&selected.payload);
+  const ReadAccessPayload* const sel_payload =
+      access.access_candidates.payload_ptr(access.selected_access);
+  const auto* index_plan =
+      sel_payload != nullptr ? std::get_if<IndexCandidatePlan>(sel_payload) : nullptr;
   if (index_plan == nullptr) {
     return PhysicalDistinctStrategy::EphemeralMembership;
   }
@@ -1891,12 +1920,14 @@ OptimizerExpected<void> ValidatePhysicalPlan(
   const SourceInfo& source = root_analysis->source;
   const PhysicalNode& leaf = nodes.front();
   const auto expected_candidates =
-      root_analysis->access_candidates |
-      std::views::transform([](const ReadAccessCandidate& loop) { return loop.published; });
+      root_analysis->access_candidates.headers |
+      std::views::transform([](const WhereLoopHeader& loop) { return loop.Published(); });
   bool matches_leaf = false;
   const auto* index_leaf = std::get_if<PhysicalIndexScanNode>(&leaf.payload);
-  const auto* index_expected = std::get_if<IndexCandidatePlan>(
-      &root_analysis->access_candidates[root_analysis->selected_access].payload);
+  const ReadAccessPayload* const sel_payload =
+      root_analysis->access_candidates.payload_ptr(root_analysis->selected_access);
+  const auto* index_expected =
+      sel_payload != nullptr ? std::get_if<IndexCandidatePlan>(sel_payload) : nullptr;
   if (index_leaf != nullptr && index_expected != nullptr) {
     matches_leaf = MatchesIndexScan(*index_leaf, index_expected->node, root_analysis->core_index,
                                     root_analysis->direction, root_analysis->published_equalities,
