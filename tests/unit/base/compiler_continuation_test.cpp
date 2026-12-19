@@ -623,5 +623,43 @@ TEST(CompilerContinuation, SmallBufferLazyInlineStorageHandlesOptionalCopyMoveRe
   EXPECT_EQ(5U, ranged_heap[4]);
 }
 
+TEST(CompilerContinuation, SmallVectorTrivialResizeAndAssignInlineAndHeap) {
+  compiler_detail::SmallVector<std::uint8_t, 8U> bytes;
+  bytes.resize(6U);
+  ASSERT_EQ(6U, bytes.size());
+  for (std::size_t i = 0U; i < 6U; ++i) {
+    EXPECT_EQ(0U, bytes[i]);
+    bytes[i] = static_cast<std::uint8_t>(i + 1U);
+  }
+  bytes.resize(3U);
+  ASSERT_EQ(3U, bytes.size());
+  EXPECT_EQ(3U, bytes[2]);
+  bytes.resize(8U);
+  ASSERT_EQ(8U, bytes.size());
+  EXPECT_EQ(1U, bytes[0]);
+  EXPECT_EQ(0U, bytes[3]);
+  EXPECT_EQ(0U, bytes[7]);
+  bytes.resize(16U);
+  ASSERT_EQ(16U, bytes.size());
+  EXPECT_EQ(3U, bytes[2]);
+  EXPECT_EQ(0U, bytes[15]);
+
+  compiler_detail::SmallVector<std::uint32_t, 4U> vals;
+  vals.assign(4U, 0x12345678U);
+  ASSERT_EQ(4U, vals.size());
+  EXPECT_EQ(0x12345678U, vals[3]);
+  // Self-aliasing assign on trivial type inline and spilling to heap.
+  vals.assign(3U, vals[2]);
+  ASSERT_EQ(3U, vals.size());
+  EXPECT_EQ(0x12345678U, vals[0]);
+  vals.assign(10U, vals[1]);
+  ASSERT_EQ(10U, vals.size());
+  EXPECT_EQ(0x12345678U, vals[9]);
+  // Heap-backed count <= capacity() trivial self-aliasing assign fast path.
+  vals.assign(5U, vals[9]);
+  ASSERT_EQ(5U, vals.size());
+  EXPECT_EQ(0x12345678U, vals[4]);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

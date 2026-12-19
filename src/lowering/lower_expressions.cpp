@@ -552,7 +552,7 @@ struct PlanLowerer::ExpressionLowering {
         }
         [[fallthrough]];
       case LeafKind::Literal: {
-        const std::optional<ConstantId>& constant = self.literal_constants_[id.value()];
+        const CompactOptionalBytecodeId<ConstantId> constant = self.literal_constants_[id.value()];
         if (!constant.has_value()) {
           return std::unexpected(self.InternalFailure("bound literal has no bytecode constant"));
         }
@@ -658,6 +658,43 @@ struct PlanLowerer::ExpressionLowering {
   [[nodiscard]] LoweringResult<void> EmitConditionalBranch(BoundExpressionId id, Label target,
                                                            ConditionalBranch branch,
                                                            bool jump_on_null) {
+    if (id.value() < self.expressions_.size()) [[likely]] {
+      const BoundExpression& expr = self.expressions_[id.value()];
+      if (const auto* cmp = std::get_if<BoundComparisonExpression>(&expr.payload);
+          cmp != nullptr && !expr.properties.has_subquery_flag &&
+          ClassifyLeaf(id) == LeafKind::None && cmp->left.value() < self.expressions_.size() &&
+          cmp->right.value() < self.expressions_.size()) [[likely]] {
+        const LeafKind left_leaf = ClassifyLeaf(cmp->left);
+        const LeafKind right_leaf = ClassifyLeaf(cmp->right);
+        if (left_leaf != LeafKind::None && right_leaf != LeafKind::None) [[likely]] {
+          auto output = self.Home(id);
+          if (!output.has_value()) {
+            return std::unexpected(output.error());
+          }
+          auto left_reg = self.Home(cmp->left);
+          if (!left_reg.has_value()) {
+            return std::unexpected(left_reg.error());
+          }
+          if (auto emitted = EmitClassifiedLeaf(left_leaf, cmp->left, *left_reg);
+              !emitted.has_value()) {
+            return emitted;
+          }
+          auto right_reg = self.Home(cmp->right);
+          if (!right_reg.has_value()) {
+            return std::unexpected(right_reg.error());
+          }
+          if (auto emitted = EmitClassifiedLeaf(right_leaf, cmp->right, *right_reg);
+              !emitted.has_value()) {
+            return emitted;
+          }
+          if (auto compared = EmitComparisonResult(*cmp, {*left_reg, *right_reg}, *output);
+              !compared.has_value()) {
+            return compared;
+          }
+          return EmitRegisterBranch(*output, target, branch, jump_on_null);
+        }
+      }
+    }
     return EmitOperationLoop(EmissionRequest{.expression = id,
                                              .factoring = self.statement_.constant_factoring,
                                              .target = target,

@@ -54,7 +54,7 @@ LoweringResult<void> PlanLowerer::SetStreamingAggregateCoreContext(const Streami
   if (global_aggregate_query_) {
     global_representative_leaves_ = core.global_representative_leaves;
     if (!global_representative_leaves_.empty()) {
-      auto& rv = read_registers_->EnsureRepVecs();
+      auto& rv = EnsureRepVecs();
       rv.global_representative_registers.assign(
           rv.streaming_global_representative_registers.begin(),
           rv.streaming_global_representative_registers.begin() +
@@ -93,7 +93,7 @@ LoweringResult<void> PlanLowerer::SetStreamingAggregateCoreContext(const Streami
           InternalFailure("streaming grouped aggregate register pool is incomplete"));
     }
     if (need_rep != 0U) {
-      auto& rv = read_registers_->EnsureRepVecs();
+      auto& rv = EnsureRepVecs();
       rv.grouped_representative_registers.assign(
           rv.streaming_grouped_representative_registers.begin(),
           rv.streaming_grouped_representative_registers.begin() +
@@ -112,7 +112,7 @@ LoweringResult<void> PlanLowerer::SetStreamingAggregateCoreContext(const Streami
     auto& agg = EnsureAgg();
     agg.grouped_retained_leaves = core.grouped_retained_leaves;
     if (need_ret != 0U) {
-      auto& rv = read_registers_->EnsureRepVecs();
+      auto& rv = EnsureRepVecs();
       rv.grouped_retained_leaf_registers.assign(
           rv.streaming_grouped_retained_registers.begin(),
           rv.streaming_grouped_retained_registers.begin() + static_cast<std::ptrdiff_t>(need_ret));

@@ -245,6 +245,9 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   [[nodiscard]] LoweringResult<void> MapAggregateLeafRegisters(
       std::span<const BoundExpressionId> leaves, std::span<const RegisterId> registers,
       AggregateLeafRegisterList& mapping);
+  [[nodiscard]] LoweringResult<void> MapAggregateLeafRegisters(
+      std::span<const BoundExpressionId> leaves, std::span<const RegisterId> registers,
+      std::vector<AggregateLeafRegister>& mapping);
 
   [[nodiscard]] bool HasAggregateRepresentativeController() const;
   [[nodiscard]] bool ExpressionIsHashGroupSafe(BoundExpressionId root) const;
@@ -497,7 +500,7 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   [[nodiscard]] LoweringResult<RegisterId> AllocateExpressionRegisters(std::size_t count);
 
   [[nodiscard]] LoweringResult<RegisterId> EnsureExpressionRegister(
-      std::optional<RegisterId>& destination, std::size_t count);
+      CompactOptionalBytecodeId<RegisterId>& destination, std::size_t count);
 
   [[nodiscard]] LoweringResult<RegisterId> ExpressionRegister(BoundExpressionId id,
                                                               ExpressionRegisterUse use);
@@ -898,6 +901,21 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
     return *agg_state_;
   }
 
+  [[nodiscard]] ReadRepresentativeVectors& EnsureRepVecs() {
+    if (read_registers_->rep_vecs != nullptr) {
+      return *read_registers_->rep_vecs;
+    }
+    if (read_registers_ == &pooled_read_registers_) {
+      auto& agg = EnsureAgg();
+      if (!agg.rep_vecs.has_value()) {
+        agg.rep_vecs.emplace();
+      }
+      read_registers_->rep_vecs = &*agg.rep_vecs;
+      return *read_registers_->rep_vecs;
+    }
+    return read_registers_->EnsureOwnedRepVecs();
+  }
+
   [[nodiscard]] LoweringResult<void> EmitMutationValueAffinity(const BoundMutationTarget& target,
                                                                RegisterId first_value,
                                                                bool skip_generated = false);
@@ -1236,12 +1254,13 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   std::size_t& next_register_;
   std::uint32_t register_count_ = 0;
   std::uint32_t parameter_count_ = 0;
-  compiler_detail::SmallVector<std::optional<RegisterId>, 32U>& expression_register_blocks_;
+  compiler_detail::SmallVector<CompactOptionalBytecodeId<RegisterId>, 32U>&
+      expression_register_blocks_;
   std::optional<AggregateLoweringState> agg_state_;
   std::span<const BoundExpressionId> global_representative_leaves_;
 
   std::optional<ProgramBuilder>& builder_;
-  compiler_detail::SmallVector<std::optional<ConstantId>, 32U>& literal_constants_;
+  compiler_detail::SmallVector<CompactOptionalBytecodeId<ConstantId>, 32U>& literal_constants_;
   std::optional<ConstantId>& null_constant_;
   std::optional<ConstantId>& zero_constant_;
   std::optional<ConstantId>& one_constant_;
@@ -1253,8 +1272,8 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   compiler_detail::SmallVector<SymbolId, 8U>& function_symbols_;
   compiler_detail::SmallVector<SymbolId, 8U>& aggregate_function_symbols_;
   std::optional<SymbolId>& binary_symbol_;
-  compiler_detail::SmallVector<std::optional<CursorFieldId>, 32U> source_cursor_fields_;
-  compiler_detail::SmallVector<std::optional<SourceCursorBinding>, 8U> source_cursor_bindings_;
+  compiler_detail::SmallVector<CompactOptionalBytecodeId<CursorFieldId>, 32U> source_cursor_fields_;
+  compiler_detail::SmallVector<std::optional<SourceCursorBinding>, 4U> source_cursor_bindings_;
   compiler_detail::SmallVector<std::uint8_t, 32U> source_field_real_affinity_;
   std::vector<RegisterId> source_snapshot_registers_;
   std::optional<RegisterId> source_rowid_register_;

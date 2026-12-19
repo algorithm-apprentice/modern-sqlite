@@ -12845,5 +12845,52 @@ TEST(PlanLowering, LowerPlanSharedReusingReusesExclusiveProgramsAndResetsMetadat
   (void)exclusive;
 }
 
+TEST_F(ReadLoweringAggregateIntegration,
+       Stage4LeafComparisonBranchFastPathAndGroupedAggregateReuse) {
+  // Exercises EmitConditionalBranch leaf-comparison fast path across column, literal, parameter,
+  // aggregate, representative-column, NULL, and non-leaf comparisons, plus CTE + GROUP BY + HAVING
+  // lowering with RecycledProgramStorage reuse across distinct query shapes.
+  const auto p3_rows = Execute(
+      "WITH sub AS (SELECT Id, Score FROM Items WHERE Id >= ?1) "
+      "SELECT Id, SUM(Score), COUNT(*) FROM sub GROUP BY Id HAVING COUNT(*) > 0 ORDER BY Id",
+      BindEnvironment::Core(), VmEnvironment::Core(), std::array{SqlValue::Integer(1)});
+  ASSERT_FALSE(p3_rows.empty());
+  for (const auto& row : p3_rows) {
+    ASSERT_EQ(3U, row.size());
+    EXPECT_GT(row[2].integer_value().value_or(0), 0);
+  }
+
+  // Leaf comparisons with NULL and IS / IS NOT / != / < / > vs compound expression fallback.
+  const auto null_eq = Execute("SELECT Id FROM Items WHERE Score = NULL ORDER BY Id");
+  EXPECT_TRUE(null_eq.empty());
+  const auto non_null_is =
+      Execute("SELECT Id FROM Items WHERE Score IS NOT NULL AND Id + 0 >= 1 ORDER BY Id");
+  const auto leaf_eq =
+      Execute("SELECT Id FROM Items WHERE Score IS NOT NULL AND Id >= 1 ORDER BY Id");
+  ASSERT_EQ(leaf_eq.size(), non_null_is.size());
+  for (std::size_t i = 0U; i < leaf_eq.size(); ++i) {
+    EXPECT_EQ(leaf_eq[i][0].integer_value(), non_null_is[i][0].integer_value());
+  }
+
+  // Many grouped expressions (> 8 expressions) exercising 32-slot inline
+  // grouped_key_expression_registers and inline ReadRepresentativeVectors with pool reuse.
+  const CatalogSnapshotPtr catalog = TestCatalog();
+  RecycledProgramStorage pool;
+  for (const std::string_view sql : {
+           std::string_view{"SELECT name FROM items WHERE id = ?1"},
+           std::string_view{"WITH s AS (SELECT id, name, score FROM items WHERE id >= ?1) "
+                            "SELECT id, name, SUM(score), COUNT(*), MIN(score), MAX(score) "
+                            "FROM s GROUP BY id, name HAVING COUNT(*) > 0 AND SUM(score) >= 0"},
+           std::string_view{"SELECT name FROM items WHERE id = ?1"},
+       }) {
+    SCOPED_TRACE(sql);
+    const PhysicalPlan plan = OptimizeOrThrow(sql, catalog);
+    auto shared = LowerPlanSharedReusing(pool, plan);
+    ASSERT_TRUE(shared.has_value()) << shared.error().detail;
+    EXPECT_FALSE((*shared)->instructions().empty());
+    pool.TryRecycle(*shared);
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

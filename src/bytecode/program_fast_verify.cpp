@@ -66,17 +66,14 @@ struct FastPackedState {
 // unreachable instruction, or post-execution register-set shrink falls back to the canonical
 // CheckInstructions + AnalyzeProgram path so error diagnostics and processed_edge_words remain
 // bit-for-bit identical.
-template <std::size_t kBitWords>
-[[nodiscard]] bool RunSinglePassVerifyAndDataflowFast(const ProgramInput& input,
-                                                      const ProgramLimits& limits,
-                                                      const FastDataflowConfig& cfg,
-                                                      std::span<FastPackedState> states,
-                                                      std::span<std::uint16_t> worklist,
-                                                      ProgramAnalysis& analysis_out) {
-  static_assert(kBitWords == 1U || kBitWords == (kMaxFastInstructions + 63U) / 64U);
+[[nodiscard]] bool RunSinglePassVerifyAndDataflowFast(
+    const ProgramInput& input, const ProgramLimits& limits, const FastDataflowConfig& cfg,
+    std::span<FastPackedState> states, std::span<std::uint16_t> worklist,
+    std::span<const std::size_t> bound_label_addresses, bool has_known_targets,
+    ProgramAnalysis& analysis_out) {
   const Instruction* const insns = input.instructions.data();
   const std::size_t n = input.instructions.size();
-  if (n > kBitWords * 64U || states.size() < n || worklist.size() < n) [[unlikely]] {
+  if (n > kMaxFastInstructions || states.size() < n || worklist.size() < n) [[unlikely]] {
     return false;
   }
   FastPackedState* const state_ptr = states.data();
@@ -128,39 +125,29 @@ template <std::size_t kBitWords>
     return first.value() <= reg_count && count <= reg_count - first.value();
   };
 
-  using BitSet =
-      std::conditional_t<kBitWords == 1U, std::uint64_t, std::array<std::uint64_t, kBitWords>>;
-  BitSet reachable{};
-  BitSet queued{};
-  BitSet jump_targets{};
-  BitSet revisited{};
+  constexpr unsigned int kFlagReachable = 1U << 0U;
+  constexpr unsigned int kFlagQueued = 1U << 1U;
+  constexpr unsigned int kFlagJumpTarget = 1U << 2U;
+  constexpr unsigned int kFlagRevisited = 1U << 3U;
+  constexpr unsigned int kFlagKnownTarget = 1U << 4U;
 
-  const auto test_bit = [](const BitSet& bits, std::size_t idx) noexcept -> bool {
-    if constexpr (kBitWords == 1U) {
-      return (bits & (std::uint64_t{1} << idx)) != 0ULL;
-    } else {
-      return (bits.data()[idx >> 6U] & (std::uint64_t{1} << (idx & 63U))) != 0ULL;
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  std::array<std::uint8_t, kMaxFastInstructions> pc_flags_buf;
+  std::uint8_t* const pc_flags = pc_flags_buf.data();
+  std::memset(pc_flags, 0, n);
+  if (has_known_targets) {
+    pc_flags[0] = static_cast<std::uint8_t>(kFlagKnownTarget);
+    for (const std::size_t addr : bound_label_addresses) {
+      if (addr < n) [[likely]] {
+        pc_flags[addr] = static_cast<std::uint8_t>(kFlagKnownTarget);
+      }
     }
-  };
-  const auto set_bit = [](BitSet& bits, std::size_t idx) noexcept {
-    if constexpr (kBitWords == 1U) {
-      bits |= (std::uint64_t{1} << idx);
-    } else {
-      bits.data()[idx >> 6U] |= (std::uint64_t{1} << (idx & 63U));
-    }
-  };
-  const auto clear_bit = [](BitSet& bits, std::size_t idx) noexcept {
-    if constexpr (kBitWords == 1U) {
-      bits &= ~(std::uint64_t{1} << idx);
-    } else {
-      bits.data()[idx >> 6U] &= ~(std::uint64_t{1} << (idx & 63U));
-    }
-  };
+  }
 
   state_ptr[0] = FastPackedState{.regs = 0ULL, .curs = 0ULL, .caps = 0ULL};
-  set_bit(reachable, 0U);
-  set_bit(queued, 0U);
-  set_bit(jump_targets, 0U);
+  pc_flags[0] = static_cast<std::uint8_t>(static_cast<unsigned int>(pc_flags[0]) | kFlagReachable |
+                                          kFlagQueued | kFlagJumpTarget);
+  std::size_t reachable_count = 1U;
   std::size_t worklist_size = 1U;
   wl_ptr[0] = 0U;
 
@@ -188,17 +175,21 @@ template <std::size_t kBitWords>
     if (target >= n || edge_words > remaining_edge_words) [[unlikely]] {
       return false;
     }
+    std::uint8_t& flags = pc_flags[target];
+    unsigned int fv = flags;
     if (is_jump) {
-      if (test_bit(revisited, target)) [[unlikely]] {
+      if ((fv & kFlagRevisited) != 0U || (has_known_targets && (fv & kFlagKnownTarget) == 0U))
+          [[unlikely]] {
         return false;
       }
-      set_bit(jump_targets, target);
+      fv |= kFlagJumpTarget;
+      flags = static_cast<std::uint8_t>(fv);
     }
     remaining_edge_words -= edge_words;
-    if (!test_bit(reachable, target)) {
-      set_bit(reachable, target);
+    if ((fv & kFlagReachable) == 0U) {
+      flags = static_cast<std::uint8_t>(fv | kFlagReachable | kFlagQueued);
+      ++reachable_count;
       state_ptr[target] = incoming;
-      set_bit(queued, target);
       wl_ptr[worklist_size++] = static_cast<std::uint16_t>(target);
       return true;
     }
@@ -209,8 +200,8 @@ template <std::size_t kBitWords>
     const std::uint64_t merged_regs = existing.regs & incoming.regs;
     if (merged_regs != existing.regs) {
       existing.regs = merged_regs;
-      if (!test_bit(queued, target)) {
-        set_bit(queued, target);
+      if ((fv & kFlagQueued) == 0U) {
+        flags = static_cast<std::uint8_t>(fv | kFlagQueued);
         wl_ptr[worklist_size++] = static_cast<std::uint16_t>(target);
       }
     }
@@ -222,7 +213,8 @@ template <std::size_t kBitWords>
 
   while (worklist_size > 0U) {
     std::size_t pc = wl_ptr[--worklist_size];
-    clear_bit(queued, pc);
+    pc_flags[pc] =
+        static_cast<std::uint8_t>(static_cast<unsigned int>(pc_flags[pc]) & ~kFlagQueued);
     std::uint64_t regs = state_ptr[pc].regs;
     std::uint64_t curs = state_ptr[pc].curs;
     std::uint64_t caps = state_ptr[pc].caps;
@@ -231,10 +223,15 @@ template <std::size_t kBitWords>
       if (target >= n || edge_words > remaining_edge_words) [[unlikely]] {
         return -1;
       }
-      if (!test_bit(reachable, target)) {
-        set_bit(jump_targets, target);
+      std::uint8_t& flags = pc_flags[target];
+      const unsigned int fv = flags;
+      if (has_known_targets && (fv & kFlagKnownTarget) == 0U) [[unlikely]] {
+        return -1;
+      }
+      if ((fv & kFlagReachable) == 0U) {
+        flags = static_cast<std::uint8_t>(fv | kFlagJumpTarget | kFlagReachable);
+        ++reachable_count;
         remaining_edge_words -= edge_words;
-        set_bit(reachable, target);
         state_ptr[target] = FastPackedState{.regs = regs, .curs = curs, .caps = caps};
         pc = target;
         return 1;
@@ -1551,24 +1548,39 @@ template <std::size_t kBitWords>
       if (next_pc >= n) [[unlikely]] {
         return false;
       }
-      if (!test_bit(reachable, next_pc)) [[likely]] {
+      const unsigned int nf = pc_flags[next_pc];
+      if (nf == 0U && has_known_targets) [[likely]] {
         if (edge_words > remaining_edge_words) [[unlikely]] {
           return false;
         }
         remaining_edge_words -= edge_words;
-        set_bit(reachable, next_pc);
+        pc_flags[next_pc] = static_cast<std::uint8_t>(kFlagReachable);
+        ++reachable_count;
+        pc = next_pc;
+        continue;
+      }
+      if ((nf & kFlagReachable) == 0U) [[likely]] {
+        if (edge_words > remaining_edge_words) [[unlikely]] {
+          return false;
+        }
+        remaining_edge_words -= edge_words;
+        pc_flags[next_pc] = static_cast<std::uint8_t>(nf | kFlagReachable);
+        ++reachable_count;
         state_ptr[next_pc] = FastPackedState{.regs = regs, .curs = curs, .caps = caps};
         pc = next_pc;
         continue;
       }
-      if (!test_bit(jump_targets, next_pc)) {
+      if ((nf & kFlagJumpTarget) == 0U) {
+        if (has_known_targets && (nf & kFlagKnownTarget) == 0U) {
+          return false;
+        }
         FastPackedState& existing = state_ptr[next_pc];
         if (edge_words > remaining_edge_words || existing.curs != curs || existing.caps != caps)
             [[unlikely]] {
           return false;
         }
         remaining_edge_words -= edge_words;
-        set_bit(revisited, next_pc);
+        pc_flags[next_pc] = static_cast<std::uint8_t>(nf | kFlagRevisited);
         existing.regs &= regs;
         pc = next_pc;
         continue;
@@ -1581,14 +1593,6 @@ template <std::size_t kBitWords>
     }
   }
 
-  std::size_t reachable_count = 0U;
-  if constexpr (kBitWords == 1U) {
-    reachable_count = static_cast<std::size_t>(std::popcount(reachable));
-  } else {
-    for (const std::uint64_t word : reachable) {
-      reachable_count += static_cast<std::size_t>(std::popcount(word));
-    }
-  }
   if (reachable_count != n) [[unlikely]] {
     return false;
   }
@@ -1620,10 +1624,26 @@ template <std::size_t kBitWords>
   return true;
 }
 
+[[nodiscard]] bool RunSinglePassVerifyLarge256(const ProgramInput& input,
+                                               const ProgramLimits& limits,
+                                               const FastDataflowConfig& cfg,
+                                               std::span<const std::size_t> bound_label_addresses,
+                                               bool has_bound_label_addresses,
+                                               ProgramAnalysis& out) {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  std::array<FastPackedState, kMaxFastInstructions> states;
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  std::array<std::uint16_t, kMaxFastInstructions> worklist;
+  return RunSinglePassVerifyAndDataflowFast(input, limits, cfg, states, worklist,
+                                            bound_label_addresses, has_bound_label_addresses, out);
+}
+
 }  // namespace
 
 bool TryVerifyAndAnalyzeSingleScopeFast(const ProgramInput& input, const ProgramLimits& limits,
-                                        std::size_t owned_bytes, ProgramAnalysis& out) {
+                                        std::size_t owned_bytes, ProgramAnalysis& out,
+                                        std::span<const std::size_t> bound_label_addresses,
+                                        bool has_bound_label_addresses) {
   const std::size_t n = input.instructions.size();
   if (n == 0U || n > kMaxFastInstructions || !input.subroutines.empty() ||
       !input.coroutines.empty() || !input.windows.empty() || !input.conflict_deletes.empty() ||
@@ -1703,27 +1723,17 @@ bool TryVerifyAndAnalyzeSingleScopeFast(const ProgramInput& input, const Program
       .has_relation_borrowers = has_relation_borrowers,
       .relation_borrower_cursor = relation_borrower_cursor,
   };
-  constexpr std::size_t kFullWords = (kMaxFastInstructions + 63U) / 64U;
   if (n <= 64U) [[likely]] {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
     std::array<FastPackedState, 64U> states;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
     std::array<std::uint16_t, 64U> worklist;
-    return RunSinglePassVerifyAndDataflowFast<1U>(input, limits, cfg, states, worklist, out);
+    return RunSinglePassVerifyAndDataflowFast(input, limits, cfg, states, worklist,
+                                              bound_label_addresses, has_bound_label_addresses,
+                                              out);
   }
-  if (n <= 128U) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-    std::array<FastPackedState, 128U> states;
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-    std::array<std::uint16_t, 128U> worklist;
-    return RunSinglePassVerifyAndDataflowFast<kFullWords>(input, limits, cfg, states, worklist,
-                                                          out);
-  }
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-  std::array<FastPackedState, kMaxFastInstructions> states;
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-  std::array<std::uint16_t, kMaxFastInstructions> worklist;
-  return RunSinglePassVerifyAndDataflowFast<kFullWords>(input, limits, cfg, states, worklist, out);
+  return RunSinglePassVerifyLarge256(input, limits, cfg, bound_label_addresses,
+                                     has_bound_label_addresses, out);
 }
 
 }  // namespace modern_sqlite::bytecode_detail

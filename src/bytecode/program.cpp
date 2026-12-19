@@ -272,72 +272,89 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
 namespace bytecode_detail {
 
 ProgramResult<void> VerifyBuilderInput(ProgramInput& input, ProgramLimits limits,
-                                       ProgramAnalysis& out) {
-  if (auto checked = CheckCounts(input, limits); !checked) {
-    return std::unexpected(checked.error());
-  }
-  if (auto checked = CheckExecutionMetadata(input); !checked) {
-    return std::unexpected(checked.error());
-  }
-  const auto shrink_vec = []<typename T>(std::vector<T>& vec) {
-    if (vec.capacity() > vec.size()) {
-      std::vector<T> exact;
-      exact.reserve(vec.size());
-      exact.insert(exact.end(), std::make_move_iterator(vec.begin()),
-                   std::make_move_iterator(vec.end()));
-      vec = std::move(exact);
-    }
-  };
-  if (!input.coroutines.empty()) {
-    shrink_vec(input.instructions);
-    shrink_vec(input.constants);
-    shrink_vec(input.symbols);
-    shrink_vec(input.cursors);
-    shrink_vec(input.write_cursors);
-  }
-  OwnedBytesSummary owned = ComputeOwnedBytesSummary(input, limits);
-  if (!owned.logical_ok) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
-  }
-  if (!owned.retained_ok) {
-    shrink_vec(input.instructions);
-    shrink_vec(input.constants);
-    shrink_vec(input.symbols);
-    shrink_vec(input.cursors);
-    for (ReadCursorDescriptor& cur : input.cursors) {
-      shrink_vec(cur.fields);
-      shrink_vec(cur.index_columns);
-    }
-    shrink_vec(input.write_cursors);
-    shrink_vec(input.sorters);
-    shrink_vec(input.top_ns);
-    shrink_vec(input.hash_groups);
-    shrink_vec(input.hash_joins);
-    shrink_vec(input.relations);
-    shrink_vec(input.record_comparisons);
-    shrink_vec(input.result_columns);
-    shrink_vec(input.aggregates);
-    shrink_vec(input.windows);
-    shrink_vec(input.conflict_deletes);
-    shrink_vec(input.subroutines);
-    shrink_vec(input.coroutines);
-    owned = ComputeOwnedBytesSummary(input, limits);
-  }
-  // ProgramBuilder::AddSymbol already validated every symbol via IsValidText.
-  if (auto checked = CheckResultColumnsTextAndMetadata(input); !checked) {
-    return std::unexpected(checked.error());
-  }
+                                       ProgramAnalysis& out,
+                                       std::span<const std::size_t> bound_label_addresses,
+                                       bool has_bound_label_addresses) {
+  OwnedBytesSummary owned{};
   bool uses_extra_databases = false;
-  if (auto checked = CheckDescriptors(input, &uses_extra_databases); !checked) {
-    return std::unexpected(checked.error());
-  }
-  if (owned.retained_ok) {
-    if (TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained, out)) [[likely]] {
+  if (TryVerifySimpleReadBuilderFrontDoor(input, limits, owned, uses_extra_databases)) [[likely]] {
+    if (TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained, out,
+                                           bound_label_addresses, has_bound_label_addresses))
+        [[likely]] {
       out.execution_summary.max_constant_bytes = owned.max_constant_bytes;
       out.execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
       out.execution_summary.uses_extra_databases = uses_extra_databases;
       NormalizeRequiresDatabaseSnapshot(input);
       return {};
+    }
+  } else {
+    if (auto checked = CheckCounts(input, limits); !checked) {
+      return std::unexpected(checked.error());
+    }
+    if (auto checked = CheckExecutionMetadata(input); !checked) {
+      return std::unexpected(checked.error());
+    }
+    const auto shrink_vec = []<typename T>(std::vector<T>& vec) {
+      if (vec.capacity() > vec.size()) {
+        std::vector<T> exact;
+        exact.reserve(vec.size());
+        exact.insert(exact.end(), std::make_move_iterator(vec.begin()),
+                     std::make_move_iterator(vec.end()));
+        vec = std::move(exact);
+      }
+    };
+    if (!input.coroutines.empty()) {
+      shrink_vec(input.instructions);
+      shrink_vec(input.constants);
+      shrink_vec(input.symbols);
+      shrink_vec(input.cursors);
+      shrink_vec(input.write_cursors);
+    }
+    owned = ComputeOwnedBytesSummary(input, limits);
+    if (!owned.logical_ok) {
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
+    }
+    if (!owned.retained_ok) {
+      shrink_vec(input.instructions);
+      shrink_vec(input.constants);
+      shrink_vec(input.symbols);
+      shrink_vec(input.cursors);
+      for (ReadCursorDescriptor& cur : input.cursors) {
+        shrink_vec(cur.fields);
+        shrink_vec(cur.index_columns);
+      }
+      shrink_vec(input.write_cursors);
+      shrink_vec(input.sorters);
+      shrink_vec(input.top_ns);
+      shrink_vec(input.hash_groups);
+      shrink_vec(input.hash_joins);
+      shrink_vec(input.relations);
+      shrink_vec(input.record_comparisons);
+      shrink_vec(input.result_columns);
+      shrink_vec(input.aggregates);
+      shrink_vec(input.windows);
+      shrink_vec(input.conflict_deletes);
+      shrink_vec(input.subroutines);
+      shrink_vec(input.coroutines);
+      owned = ComputeOwnedBytesSummary(input, limits);
+    }
+    // ProgramBuilder::AddSymbol already validated every symbol via IsValidText.
+    if (auto checked = CheckResultColumnsTextAndMetadata(input); !checked) {
+      return std::unexpected(checked.error());
+    }
+    if (auto checked = CheckDescriptors(input, &uses_extra_databases); !checked) {
+      return std::unexpected(checked.error());
+    }
+    if (owned.retained_ok) {
+      if (TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained, out,
+                                             bound_label_addresses, has_bound_label_addresses))
+          [[likely]] {
+        out.execution_summary.max_constant_bytes = owned.max_constant_bytes;
+        out.execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
+        out.execution_summary.uses_extra_databases = uses_extra_databases;
+        NormalizeRequiresDatabaseSnapshot(input);
+        return {};
+      }
     }
   }
   static constexpr std::size_t kInlineMergeTargetWords = 16U;
@@ -1375,7 +1392,16 @@ ProgramResult<void> ProgramBuilder::ReserveLabelCapacity(std::size_t count) {
 }
 
 void ProgramBuilder::HintEmissionCapacity(EmissionCapacityHint hint) {
-  if (!CheckUsable()) {
+  if (owner_ == 0U || input_ == nullptr) [[unlikely]] {
+    return;
+  }
+  if (hint.instructions <= input_->instructions.capacity() && !label_addresses_on_heap_ &&
+      !label_patches_on_heap_ &&
+      hint.labels <= std::min(kInlineLabelAddresses, kInlineLabelPatches) &&
+      hint.constants <= input_->constants.capacity() &&
+      hint.symbols <= input_->symbols.capacity() && hint.cursors <= input_->cursors.capacity() &&
+      hint.write_cursors <= input_->write_cursors.capacity() &&
+      hint.aggregates <= input_->aggregates.capacity()) [[likely]] {
     return;
   }
   if (hint.instructions > input_->instructions.capacity()) {
@@ -1462,6 +1488,14 @@ ProgramResult<void> ProgramBuilder::BindLabel(Label label) {
 
 ProgramResult<InstructionAddress> ProgramBuilder::AppendInstruction(
     const Instruction& instruction) {
+  if (fast_insn_remaining_ != 0U) [[likely]] {
+    const auto address =
+        InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size()));
+    --fast_insn_remaining_;
+    owned_bytes_ += sizeof(Instruction);
+    input_->instructions.push_back(instruction);
+    return address;
+  }
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
@@ -1908,6 +1942,12 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitOnce(OnceId site, Label al
                        already_seen_target);
 }
 
+std::span<const std::size_t> ProgramBuilder::BoundLabelAddresses() const noexcept {
+  return label_addresses_on_heap_
+             ? std::span<const std::size_t>{cold_->label_addresses_}
+             : std::span<const std::size_t>{inline_label_addresses_.data(), label_address_count_};
+}
+
 ProgramResult<void> ProgramBuilder::PrepareForBuild(
     std::vector<ResultColumnMetadata> result_columns) {
   if (auto usable = CheckUsable(); !usable) {
@@ -2155,7 +2195,9 @@ ProgramResult<std::shared_ptr<BytecodeProgram>> ProgramBuilder::BuildShared(
   }
   if (borrowed_slot_ != nullptr && input_ == &borrowed_slot_->input_) {
     bytecode_detail::ProgramAnalysis verified{};
-    if (auto status = bytecode_detail::VerifyBuilderInput(*input_, limits_, verified); !status) {
+    if (auto status = bytecode_detail::VerifyBuilderInput(*input_, limits_, verified,
+                                                          BoundLabelAddresses(), true);
+        !status) {
       owner_ = 0U;
       fast_insn_remaining_ = 0U;
       input_ = nullptr;

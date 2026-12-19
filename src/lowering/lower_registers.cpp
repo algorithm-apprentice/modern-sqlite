@@ -132,7 +132,7 @@ LoweringResult<void> PlanLowerer::AllocateGlobalRepresentativeRegisters() {
   if (!representative.has_value()) {
     return std::unexpected(representative.error());
   }
-  auto& rv = read_registers_->EnsureRepVecs();
+  auto& rv = EnsureRepVecs();
   rv.global_representative_registers.reserve(global_representative_leaves_.size());
   for (std::size_t index = 0; index < global_representative_leaves_.size(); ++index) {
     rv.global_representative_registers.emplace_back(representative->value() +
@@ -454,25 +454,47 @@ LoweringResult<void> PlanLowerer::BuildGroupedRetainedLeaves() {
   return {};
 }
 
-LoweringResult<void> PlanLowerer::MapAggregateLeafRegisters(
-    std::span<const BoundExpressionId> leaves, std::span<const RegisterId> registers,
-    AggregateLeafRegisterList& mapping) {
+namespace {
+
+template <typename OutList>
+LoweringResult<void> MapAggregateLeafRegistersImpl(std::span<const BoundExpressionId> leaves,
+                                                   std::span<const RegisterId> registers,
+                                                   OutList& mapping, auto&& resolve_identity,
+                                                   auto&& fail_internal) {
   if (leaves.size() != registers.size()) {
-    return std::unexpected(InternalFailure("grouped leaf register map is invalid"));
+    return std::unexpected(fail_internal("grouped leaf register map is invalid"));
   }
   mapping.clear();
   mapping.reserve(leaves.size());
   for (std::size_t index = 0; index < leaves.size(); ++index) {
-    const std::optional<BoundSourceLeafIdentity> identity = AggregateIdentity(leaves[index]);
+    const std::optional<BoundSourceLeafIdentity> identity = resolve_identity(leaves[index]);
     if (!identity.has_value()) {
-      return std::unexpected(InternalFailure("grouped retained leaf identity is invalid"));
+      return std::unexpected(fail_internal("grouped retained leaf identity is invalid"));
     }
     if (std::ranges::find(mapping, *identity, &AggregateLeafRegister::leaf) != mapping.end()) {
-      return std::unexpected(InternalFailure("grouped retained leaf has duplicate bindings"));
+      return std::unexpected(fail_internal("grouped retained leaf has duplicate bindings"));
     }
     mapping.push_back(AggregateLeafRegister{.leaf = *identity, .reg = registers[index]});
   }
   return {};
+}
+
+}  // namespace
+
+LoweringResult<void> PlanLowerer::MapAggregateLeafRegisters(
+    std::span<const BoundExpressionId> leaves, std::span<const RegisterId> registers,
+    AggregateLeafRegisterList& mapping) {
+  return MapAggregateLeafRegistersImpl(
+      leaves, registers, mapping, [this](BoundExpressionId id) { return AggregateIdentity(id); },
+      [this](std::string_view msg) { return InternalFailure(msg); });
+}
+
+LoweringResult<void> PlanLowerer::MapAggregateLeafRegisters(
+    std::span<const BoundExpressionId> leaves, std::span<const RegisterId> registers,
+    std::vector<AggregateLeafRegister>& mapping) {
+  return MapAggregateLeafRegistersImpl(
+      leaves, registers, mapping, [this](BoundExpressionId id) { return AggregateIdentity(id); },
+      [this](std::string_view msg) { return InternalFailure(msg); });
 }
 
 bool PlanLowerer::HasAggregateRepresentativeController() const {
@@ -953,7 +975,7 @@ LoweringResult<void> PlanLowerer::AllocateGroupedRepresentativeRegisters() {
   if (!representative.has_value()) {
     return std::unexpected(representative.error());
   }
-  auto& rv = read_registers_->EnsureRepVecs();
+  auto& rv = EnsureRepVecs();
   rv.grouped_representative_registers.reserve(aggregate_program_->representative_leaves.size());
   for (std::size_t index = 0; index < aggregate_program_->representative_leaves.size(); ++index) {
     rv.grouped_representative_registers.emplace_back(representative->value() +
@@ -1009,7 +1031,7 @@ LoweringResult<void> PlanLowerer::AllocateGroupedSortedRegisters() {
   if (retained.empty()) {
     return {};
   }
-  auto& rv = read_registers_->EnsureRepVecs();
+  auto& rv = EnsureRepVecs();
   rv.grouped_retained_leaf_registers.reserve(retained.size());
   for (std::size_t index = 0; index < retained.size(); ++index) {
     rv.grouped_retained_leaf_registers.emplace_back(retained_registers->value() +
@@ -1153,7 +1175,8 @@ LoweringResult<void> PlanLowerer::BuildReadRegisterLayout() {
       read_registers_->negative_limit_register = *negative_register;
     }
 
-    if (HasOrdering() && sort_->strategy == PhysicalSortStrategy::RuntimeLimit) {
+    if (HasOrdering() && sort_ != nullptr &&
+        sort_->strategy == PhysicalSortStrategy::RuntimeLimit) {
       auto top_n_bound = AllocateRegisters(1);
       if (!top_n_bound.has_value()) {
         return std::unexpected(top_n_bound.error());
@@ -1632,7 +1655,7 @@ LoweringResult<void> PlanLowerer::BuildNativeRegisterLayout() {
     active_core_order_ = nullptr;
     ClearStreamingAggregateContext();
     const auto allocate = [&]() -> LoweringResult<void> {
-      const auto assign = [&](std::optional<RegisterId>& slot,
+      const auto assign = [&](CompactOptionalBytecodeId<RegisterId>& slot,
                               std::size_t count = 1U) -> LoweringResult<void> {
         auto registers = AllocateRegisters(count);
         if (!registers.has_value()) {
@@ -1895,9 +1918,9 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
   }
 
   if (maximum_global_representatives != 0U) {
-    if (auto allocated = AllocateRegisterPool(
-            maximum_global_representatives,
-            &read_registers_->EnsureRepVecs().streaming_global_representative_registers);
+    if (auto allocated =
+            AllocateRegisterPool(maximum_global_representatives,
+                                 &EnsureRepVecs().streaming_global_representative_registers);
         !allocated.has_value()) {
       return allocated;
     }
@@ -1950,9 +1973,9 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
     read_registers_->grouped_comparison_register = *comparison;
   }
   if (maximum_grouped_representatives != 0U) {
-    if (auto allocated = AllocateRegisterPool(
-            maximum_grouped_representatives,
-            &read_registers_->EnsureRepVecs().streaming_grouped_representative_registers);
+    if (auto allocated =
+            AllocateRegisterPool(maximum_grouped_representatives,
+                                 &EnsureRepVecs().streaming_grouped_representative_registers);
         !allocated.has_value()) {
       return allocated;
     }
@@ -1971,8 +1994,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
   }
   if (maximum_grouped_retained != 0U) {
     if (auto allocated = AllocateRegisterPool(
-            maximum_grouped_retained,
-            &read_registers_->EnsureRepVecs().streaming_grouped_retained_registers);
+            maximum_grouped_retained, &EnsureRepVecs().streaming_grouped_retained_registers);
         !allocated.has_value()) {
       return allocated;
     }

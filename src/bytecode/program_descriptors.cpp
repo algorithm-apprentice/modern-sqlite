@@ -1514,6 +1514,232 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
   return {};
 }
 
+bool TryVerifySimpleReadBuilderFrontDoor(const ProgramInput& input, const ProgramLimits& limits,
+                                         OwnedBytesSummary& owned_out,
+                                         bool& uses_extra_databases_out) noexcept {
+  const std::size_t insn_count = input.instructions.size();
+  const std::size_t max_bytes = limits.maximum_owned_bytes;
+  if (insn_count == 0U || input.statement_kind != ProgramStatementKind::Select ||
+      input.transaction_access != ProgramTransactionAccess::Read ||
+      input.rollback_mode != ProgramRollbackMode::TransactionScope ||
+      input.write_effects.multi_write || input.write_effects.may_abort ||
+      input.mutation_result.publishes_changes ||
+      input.mutation_result.publishes_last_insert_rowid || max_bytes < (std::size_t{1} << 20U)) {
+    return false;
+  }
+  const std::size_t empty_aux_sizes = input.write_cursors.size() | input.hash_joins.size() |
+                                      input.windows.size() | input.conflict_deletes.size() |
+                                      input.subroutines.size() | input.coroutines.size() |
+                                      input.relations.size() | input.hash_groups.size();
+  const std::size_t aux_caps = input.write_cursors.capacity() | input.hash_joins.capacity() |
+                               input.record_comparisons.capacity() | input.windows.capacity() |
+                               input.conflict_deletes.capacity() | input.subroutines.capacity() |
+                               input.coroutines.capacity() | input.sorters.capacity() |
+                               input.top_ns.capacity() | input.relations.capacity() |
+                               input.hash_groups.capacity();
+  if (empty_aux_sizes != 0U || aux_caps > 64U) {
+    return false;
+  }
+  const std::size_t combined_sizes = insn_count | input.cursors.size() | input.sorters.size() |
+                                     input.top_ns.size() | input.record_comparisons.size() |
+                                     input.constants.size() | input.symbols.size() |
+                                     input.result_columns.size() | input.aggregates.size() |
+                                     static_cast<std::size_t>(input.register_count) |
+                                     static_cast<std::size_t>(input.parameter_count);
+  if (combined_sizes > 256U || input.once_site_count > insn_count ||
+      limits.maximum_instructions < 256U || limits.maximum_registers < 256U ||
+      limits.maximum_cursors < 512U || limits.maximum_sorters < 256U ||
+      limits.maximum_top_ns < 256U || limits.maximum_hash_groups < 256U ||
+      limits.maximum_hash_joins < 256U || limits.maximum_relations < 256U ||
+      limits.maximum_record_comparisons < 256U || limits.maximum_parameters < 256U ||
+      limits.maximum_constants < 256U || limits.maximum_symbols < 256U ||
+      limits.maximum_result_columns < 256U || limits.maximum_aggregates < 256U ||
+      input.instructions.capacity() > 4096U || input.constants.capacity() > 4096U ||
+      input.symbols.capacity() > 4096U || input.cursors.capacity() > 256U ||
+      input.result_columns.capacity() > 256U || input.aggregates.capacity() > 256U) {
+    return false;
+  }
+
+  std::size_t lb = (input.constants.size() * sizeof(SqlValue)) +
+                   (input.symbols.size() * sizeof(std::string)) +
+                   (input.cursors.size() * sizeof(ReadCursorDescriptor)) +
+                   (input.sorters.size() * sizeof(OrderingRecordDescriptor)) +
+                   (input.top_ns.size() * sizeof(OrderingRecordDescriptor)) +
+                   (input.record_comparisons.size() * sizeof(RecordComparisonDescriptor)) +
+                   (input.result_columns.size() * sizeof(ResultColumnMetadata)) +
+                   (input.instructions.size() * sizeof(Instruction)) +
+                   (input.aggregates.size() * sizeof(AggregateDescriptor));
+  std::size_t rb = (input.constants.capacity() * sizeof(SqlValue)) +
+                   (input.symbols.capacity() * sizeof(std::string)) +
+                   (input.cursors.capacity() * sizeof(ReadCursorDescriptor)) +
+                   (input.write_cursors.capacity() * sizeof(WriteCursorDescriptor)) +
+                   (input.sorters.capacity() * sizeof(OrderingRecordDescriptor)) +
+                   (input.top_ns.capacity() * sizeof(OrderingRecordDescriptor)) +
+                   (input.hash_groups.capacity() * sizeof(HashGroupDescriptor)) +
+                   (input.hash_joins.capacity() * sizeof(HashJoinDescriptor)) +
+                   (input.relations.capacity() * sizeof(OrderingRecordDescriptor)) +
+                   (input.record_comparisons.capacity() * sizeof(RecordComparisonDescriptor)) +
+                   (input.result_columns.capacity() * sizeof(ResultColumnMetadata)) +
+                   (input.instructions.capacity() * sizeof(Instruction)) +
+                   (input.aggregates.capacity() * sizeof(AggregateDescriptor)) +
+                   (input.windows.capacity() * sizeof(WindowDescriptor)) +
+                   (input.conflict_deletes.capacity() * sizeof(ConflictDeleteDescriptor)) +
+                   (input.subroutines.capacity() * sizeof(SubroutineDescriptor)) +
+                   (input.coroutines.capacity() * sizeof(CoroutineDescriptor));
+
+  std::size_t max_const_bytes = 0U;
+  for (const auto& value : input.constants) {
+    const SqlValueType t = value.type();
+    if (t == SqlValueType::Text || t == SqlValueType::Blob || value.has_pointer()) [[unlikely]] {
+      if (const auto text = value.text_value(); text.has_value()) {
+        max_const_bytes = std::max(max_const_bytes, text->bytes().size());
+      } else if (const auto blob = value.blob_value(); blob.has_value()) {
+        max_const_bytes = std::max(max_const_bytes, blob->size());
+      }
+      const std::size_t dyn_l = DynamicValueBytes(value, OwnedByteMeasure::LogicalSize);
+      const std::size_t dyn_r = value.owned_capacity_bytes();
+      if (dyn_l > (std::size_t{1} << 18U) || dyn_r > (std::size_t{1} << 18U)) {
+        return false;
+      }
+      lb += dyn_l;
+      rb += dyn_r;
+    }
+  }
+  const std::size_t sym_count = input.symbols.size();
+  for (const auto& symbol : input.symbols) {
+    if (symbol.capacity() > 4096U) {
+      return false;
+    }
+    lb += symbol.size();
+    rb += symbol.capacity();
+  }
+  bool uses_extra_databases = false;
+  for (const auto& cursor : input.cursors) {
+    if (cursor.database_index != 0U) {
+      uses_extra_databases = true;
+    }
+    if (cursor.root_page.value() == 0U || cursor.record_field_count == 0U ||
+        cursor.virtual_table.has_value() || cursor.relation.has_value() ||
+        cursor.fields.capacity() > 4096U || cursor.index_columns.capacity() > 4096U) {
+      return false;
+    }
+    if (cursor.storage == CursorStorageKind::RowIdTable) {
+      if (cursor.index_key_field_count != 0U || !cursor.index_columns.empty()) {
+        return false;
+      }
+    } else if (cursor.storage == CursorStorageKind::Index) {
+      if (cursor.index_key_field_count == 0U ||
+          cursor.index_key_field_count >= std::numeric_limits<std::uint16_t>::max() ||
+          cursor.index_key_field_count > cursor.index_columns.size() ||
+          cursor.index_columns.size() != cursor.record_field_count ||
+          cursor.index_columns.size() > std::numeric_limits<std::uint16_t>::max()) {
+        return false;
+      }
+      for (const auto& column : cursor.index_columns) {
+        if (column.collation.value() >= sym_count || !IsValid(column.order)) {
+          return false;
+        }
+      }
+    } else {
+      return false;
+    }
+    for (const auto& field : cursor.fields) {
+      if (field.kind == CursorFieldSourceKind::RecordField &&
+          field.missing_value_kind == MissingFieldValueKind::Null &&
+          !field.missing_value.has_value() && field.record_field < cursor.record_field_count)
+          [[likely]] {
+        continue;
+      }
+      if (field.kind == CursorFieldSourceKind::RowId &&
+          cursor.storage == CursorStorageKind::RowIdTable && field.record_field == 0U &&
+          field.missing_value_kind == MissingFieldValueKind::Null &&
+          !field.missing_value.has_value()) {
+        continue;
+      }
+      return false;
+    }
+    lb += (cursor.fields.size() * sizeof(CursorFieldSource)) +
+          (cursor.index_columns.size() * sizeof(IndexColumnMetadata));
+    rb += (cursor.fields.capacity() * sizeof(CursorFieldSource)) +
+          (cursor.index_columns.capacity() * sizeof(IndexColumnMetadata));
+  }
+  const auto check_ordering_desc = [&](const OrderingRecordDescriptor& desc) noexcept -> bool {
+    if (desc.field_count == 0U || desc.key_field_count == 0U ||
+        desc.key_field_count > desc.field_count ||
+        desc.key_columns.size() != desc.key_field_count ||
+        desc.relation_purpose != RelationPurpose::Membership || desc.track_nulls ||
+        desc.index_refill_cursor.has_value() || desc.key_columns.capacity() > 1024U) {
+      return false;
+    }
+    for (const OrderingColumnMetadata& col : desc.key_columns) {
+      if (col.collation.value() >= sym_count || !IsValid(col.order) ||
+          !IsValid(col.null_placement)) {
+        return false;
+      }
+    }
+    lb += desc.key_columns.size() * sizeof(OrderingColumnMetadata);
+    rb += desc.key_columns.capacity() * sizeof(OrderingColumnMetadata);
+    return true;
+  };
+  for (const auto& sorter : input.sorters) {
+    if (!check_ordering_desc(sorter)) {
+      return false;
+    }
+  }
+  for (const auto& top_n : input.top_ns) {
+    if (!check_ordering_desc(top_n)) {
+      return false;
+    }
+  }
+  for (const auto& cmp : input.record_comparisons) {
+    if (cmp.field_count == 0U || cmp.key_columns.empty() || cmp.key_columns.capacity() > 1024U) {
+      return false;
+    }
+    for (const RecordComparisonColumnMetadata& key : cmp.key_columns) {
+      if (key.field_index >= cmp.field_count || key.ordering.collation.value() >= sym_count ||
+          !IsValid(key.ordering.order) || !IsValid(key.ordering.null_placement)) {
+        return false;
+      }
+    }
+    lb += cmp.key_columns.size() * sizeof(RecordComparisonColumnMetadata);
+    rb += cmp.key_columns.capacity() * sizeof(RecordComparisonColumnMetadata);
+  }
+  for (const auto& agg : input.aggregates) {
+    if (agg.function.value() >= sym_count || agg.collation.value() >= sym_count) {
+      return false;
+    }
+  }
+  for (const auto& column : input.result_columns) {
+    if (column.name.capacity() > 4096U || !IsValidText(column.name, true) ||
+        !IsValid(column.affinity)) [[unlikely]] {
+      return false;
+    }
+    lb += column.name.size();
+    rb += column.name.capacity();
+    if (column.declared_type.has_value()) {
+      if (column.declared_type->capacity() > 4096U || !IsValidText(*column.declared_type, true))
+          [[unlikely]] {
+        return false;
+      }
+      lb += column.declared_type->size();
+      rb += column.declared_type->capacity();
+    }
+  }
+  if (lb > max_bytes || rb > max_bytes) [[unlikely]] {
+    return false;
+  }
+  owned_out = OwnedBytesSummary{
+      .logical = lb,
+      .retained = rb,
+      .max_constant_bytes = max_const_bytes,
+      .logical_ok = true,
+      .retained_ok = true,
+      .has_max_constant_bytes = true,
+  };
+  uses_extra_databases_out = uses_extra_databases;
+  return true;
+}
+
 ProgramResult<void> CheckResultColumnsTextAndMetadata(const ProgramInput& input) {
   for (std::size_t index = 0; index < input.result_columns.size(); ++index) {
     const auto& column = input.result_columns[index];
@@ -1666,7 +1892,8 @@ ProgramResult<std::shared_ptr<BytecodeProgram>> RecycledProgramStorage::BuildSha
     return std::unexpected(ready.error());
   }
   bytecode_detail::ProgramAnalysis verified{};
-  if (auto status = bytecode_detail::VerifyBuilderInput(*builder.input_, builder.limits_, verified);
+  if (auto status = bytecode_detail::VerifyBuilderInput(*builder.input_, builder.limits_, verified,
+                                                        builder.BoundLabelAddresses(), true);
       !status) {
     invalidate_builder();
     return std::unexpected(status.error());

@@ -191,7 +191,7 @@ class SmallVector final {
 
   template <typename InputIt>
   void assign(InputIt first, InputIt last)
-    requires std::copy_constructible<T>
+    requires std::input_iterator<InputIt> && std::copy_constructible<T>
   {
     clear();
     if constexpr (std::random_access_iterator<InputIt>) {
@@ -222,12 +222,19 @@ class SmallVector final {
     }
     if (new_size <= capacity()) {
       T* const ptr = data();
-      ConstructedGuard guard{ptr + size_, 0U};
       const std::size_t add = new_size - size_;
-      for (; guard.count < add; ++guard.count) {
-        std::construct_at(ptr + size_ + guard.count);
+      if constexpr (std::is_nothrow_default_constructible_v<T> &&
+                    std::is_trivially_destructible_v<T>) {
+        for (std::size_t i = 0U; i < add; ++i) {
+          std::construct_at(ptr + size_ + i);
+        }
+      } else {
+        ConstructedGuard guard{ptr + size_, 0U};
+        for (; guard.count < add; ++guard.count) {
+          std::construct_at(ptr + size_ + guard.count);
+        }
+        guard.Commit();
       }
-      guard.Commit();
       size_ = new_size;
       return;
     }
@@ -269,11 +276,18 @@ class SmallVector final {
     if (count <= capacity() && (heap_ == nullptr || std::is_nothrow_copy_constructible_v<T>)) {
       clear();
       T* const ptr = data();
-      ConstructedGuard guard{ptr, 0U};
-      for (; guard.count < count; ++guard.count) {
-        std::construct_at(ptr + guard.count, copy);
+      if constexpr (std::is_nothrow_copy_constructible_v<T> &&
+                    std::is_trivially_destructible_v<T>) {
+        for (std::size_t i = 0U; i < count; ++i) {
+          std::construct_at(ptr + i, copy);
+        }
+      } else {
+        ConstructedGuard guard{ptr, 0U};
+        for (; guard.count < count; ++guard.count) {
+          std::construct_at(ptr + guard.count, copy);
+        }
+        guard.Commit();
       }
-      guard.Commit();
       size_ = count;
       return;
     }
