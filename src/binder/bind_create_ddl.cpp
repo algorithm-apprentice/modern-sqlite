@@ -528,16 +528,16 @@ class StatementBinder::CreateTableBuilder final {
       }
     };
     for (std::size_t col_idx = 0; col_idx < table_.columns.size(); ++col_idx) {
-      if (!column_generated_expr_[col_idx].has_value()) {
+      const std::optional<ExpressionId> generated_expr = column_generated_expr_[col_idx];
+      if (!generated_expr.has_value()) {
         continue;
       }
-      if (auto ok = binder_.ValidateCreateGeneratedExpression(*column_generated_expr_[col_idx],
-                                                              column_names_);
+      if (auto ok = binder_.ValidateCreateGeneratedExpression(*generated_expr, column_names_);
           !ok.has_value()) {
         return ok;
       }
       gen_deps[col_idx].assign(table_.columns.size(), false);
-      std::vector<ExpressionId> stack{*column_generated_expr_[col_idx]};
+      std::vector<ExpressionId> stack{*generated_expr};
       while (!stack.empty()) {
         const ExpressionId eid = stack.back();
         stack.pop_back();
