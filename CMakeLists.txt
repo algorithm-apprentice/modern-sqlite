@@ -243,6 +243,7 @@ set(
     src/storage/btree/writer_table_ops.cpp
     src/temporary_storage/bounded_top_n.cpp
     src/temporary_storage/ephemeral_relation.cpp
+    src/temporary_storage/ephemeral_relation_queue.cpp
     src/temporary_storage/ephemeral_relation_scan.cpp
     src/temporary_storage/record_sorter.cpp
     src/temporary_storage/record_sorter_pma.cpp
@@ -1751,6 +1752,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/bounded_top_n.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/ephemeral_relation.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/ephemeral_relation_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/temporary_storage/ephemeral_relation_queue.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/ephemeral_relation_scan.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/record_sorter.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/record_sorter_pma.cpp"
