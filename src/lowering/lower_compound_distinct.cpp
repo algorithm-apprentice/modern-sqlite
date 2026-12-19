@@ -2152,11 +2152,11 @@ lowering_internal::GroupedAggregateInput PlanLowerer::MakeGroupedAggregateInput(
     };
   }
   const std::span<const RegisterId> retained_leaf_regs =
-      read_registers_->rep_vecs.has_value()
+      read_registers_->rep_vecs != nullptr
           ? std::span<const RegisterId>{read_registers_->rep_vecs->grouped_retained_leaf_registers}
           : std::span<const RegisterId>{};
   const std::span<const RegisterId> representative_regs =
-      read_registers_->rep_vecs.has_value()
+      read_registers_->rep_vecs != nullptr
           ? std::span<const RegisterId>{read_registers_->rep_vecs->grouped_representative_registers}
           : std::span<const RegisterId>{};
   return lowering_internal::GroupedAggregateInput{

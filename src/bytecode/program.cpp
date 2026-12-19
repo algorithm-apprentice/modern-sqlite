@@ -131,9 +131,9 @@ namespace {
   if (auto checked = CheckDescriptors(input); !checked) {
     return std::unexpected(checked.error());
   }
-  if (auto fast = TryVerifyAndAnalyzeSingleScopeFast(input, limits, *owned_bytes);
-      fast.has_value()) {
-    return std::move(*fast);
+  ProgramAnalysis fast{};
+  if (TryVerifyAndAnalyzeSingleScopeFast(input, limits, *owned_bytes, fast)) {
+    return fast;
   }
   static constexpr std::size_t kInlineMergeTargetWords = 16U;
   std::array<std::uint64_t, kInlineMergeTargetWords> merge_targets_buf{};
@@ -229,14 +229,14 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
     return std::unexpected(checked.error());
   }
   if (owned.retained_ok) {
-    if (auto fast = TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained);
-        fast.has_value()) {
-      fast->execution_summary.max_constant_bytes = owned.max_constant_bytes;
-      fast->execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
-      fast->execution_summary.uses_extra_databases = uses_extra_databases;
+    ProgramAnalysis fast{};
+    if (TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained, fast)) {
+      fast.execution_summary.max_constant_bytes = owned.max_constant_bytes;
+      fast.execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
+      fast.execution_summary.uses_extra_databases = uses_extra_databases;
       NormalizeRequiresDatabaseSnapshot(input);
-      return BytecodeProgram(std::move(input), fast->metrics, std::move(fast->relation_borrowers),
-                             std::move(fast->coroutine_ownership), fast->execution_summary);
+      return BytecodeProgram(std::move(input), fast.metrics, std::move(fast.relation_borrowers),
+                             std::move(fast.coroutine_ownership), fast.execution_summary);
     }
   }
   static constexpr std::size_t kInlineMergeTargetWords = 16U;
@@ -271,7 +271,8 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
 
 namespace bytecode_detail {
 
-ProgramResult<ProgramAnalysis> VerifyBuilderInput(ProgramInput& input, ProgramLimits limits) {
+ProgramResult<void> VerifyBuilderInput(ProgramInput& input, ProgramLimits limits,
+                                       ProgramAnalysis& out) {
   if (auto checked = CheckCounts(input, limits); !checked) {
     return std::unexpected(checked.error());
   }
@@ -331,13 +332,12 @@ ProgramResult<ProgramAnalysis> VerifyBuilderInput(ProgramInput& input, ProgramLi
     return std::unexpected(checked.error());
   }
   if (owned.retained_ok) {
-    if (auto fast = TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained);
-        fast.has_value()) {
-      fast->execution_summary.max_constant_bytes = owned.max_constant_bytes;
-      fast->execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
-      fast->execution_summary.uses_extra_databases = uses_extra_databases;
+    if (TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained, out)) [[likely]] {
+      out.execution_summary.max_constant_bytes = owned.max_constant_bytes;
+      out.execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
+      out.execution_summary.uses_extra_databases = uses_extra_databases;
       NormalizeRequiresDatabaseSnapshot(input);
-      return std::move(*fast);
+      return {};
     }
   }
   static constexpr std::size_t kInlineMergeTargetWords = 16U;
@@ -359,12 +359,14 @@ ProgramResult<ProgramAnalysis> VerifyBuilderInput(ProgramInput& input, ProgramLi
 
   NormalizeRequiresDatabaseSnapshot(input);
   auto analyzed = AnalyzeProgram(input, limits, owned.retained, merge_targets, has_rowid_list);
-  if (analyzed.has_value()) {
-    analyzed->execution_summary.max_constant_bytes = owned.max_constant_bytes;
-    analyzed->execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
-    analyzed->execution_summary.uses_extra_databases = uses_extra_databases;
+  if (!analyzed.has_value()) {
+    return std::unexpected(analyzed.error());
   }
-  return analyzed;
+  out = std::move(*analyzed);
+  out.execution_summary.max_constant_bytes = owned.max_constant_bytes;
+  out.execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
+  out.execution_summary.uses_extra_databases = uses_extra_databases;
+  return {};
 }
 
 }  // namespace bytecode_detail
@@ -372,25 +374,24 @@ ProgramResult<ProgramAnalysis> VerifyBuilderInput(ProgramInput& input, ProgramLi
 ProgramResult<BytecodeProgram> BytecodeProgram::CreateFromBuilder(
     ProgramInput&& input, ProgramLimits limits, bool reserved_instruction_capacity) {
   (void)reserved_instruction_capacity;
-  auto verified = bytecode_detail::VerifyBuilderInput(input, limits);
-  if (!verified) {
-    return std::unexpected(verified.error());
+  bytecode_detail::ProgramAnalysis verified{};
+  if (auto status = bytecode_detail::VerifyBuilderInput(input, limits, verified); !status) {
+    return std::unexpected(status.error());
   }
-  return BytecodeProgram(std::move(input), verified->metrics,
-                         std::move(verified->relation_borrowers),
-                         std::move(verified->coroutine_ownership), verified->execution_summary);
+  return BytecodeProgram(std::move(input), verified.metrics, std::move(verified.relation_borrowers),
+                         std::move(verified.coroutine_ownership), verified.execution_summary);
 }
 
 ProgramResult<std::shared_ptr<BytecodeProgram>> BytecodeProgram::CreateSharedFromBuilder(
     ProgramInput&& input, ProgramLimits limits, bool reserved_instruction_capacity) {
   (void)reserved_instruction_capacity;
-  auto verified = bytecode_detail::VerifyBuilderInput(input, limits);
-  if (!verified) {
-    return std::unexpected(verified.error());
+  bytecode_detail::ProgramAnalysis verified{};
+  if (auto status = bytecode_detail::VerifyBuilderInput(input, limits, verified); !status) {
+    return std::unexpected(status.error());
   }
   return std::make_shared<BytecodeProgram>(
-      ConstructTag{}, std::move(input), verified->metrics, std::move(verified->relation_borrowers),
-      std::move(verified->coroutine_ownership), verified->execution_summary);
+      ConstructTag{}, std::move(input), verified.metrics, std::move(verified.relation_borrowers),
+      std::move(verified.coroutine_ownership), verified.execution_summary);
 }
 
 bool BytecodeProgram::writes_main_database() const noexcept {
@@ -604,6 +605,27 @@ ProgramBuilder::ColdState& ProgramBuilder::EnsureColdState() {
 
 ProgramBuilder::~ProgramBuilder() noexcept = default;
 
+void ProgramBuilder::RefreshFastInsnRemaining() noexcept {
+  if (owner_ == 0U || input_ == nullptr) {
+    fast_insn_remaining_ = 0U;
+    return;
+  }
+  const std::size_t size = input_->instructions.size();
+  const std::size_t max_count = std::min({
+      input_->instructions.capacity(),
+      limits_.maximum_instructions,
+      std::size_t{std::numeric_limits<std::uint32_t>::max()},
+  });
+  if (size >= max_count || owned_bytes_ > limits_.maximum_owned_bytes) {
+    fast_insn_remaining_ = 0U;
+    return;
+  }
+  const std::size_t by_count = max_count - size;
+  const std::size_t by_bytes = (limits_.maximum_owned_bytes - owned_bytes_) / sizeof(Instruction);
+  fast_insn_remaining_ = std::min(by_count, by_bytes);
+}
+
+// NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
 ProgramBuilder::ProgramBuilder(std::uint64_t owner, SchemaVersionRequirement schema_version,
                                ProgramResourceCounts resources, ProgramLimits limits,
                                std::shared_ptr<BytecodeProgram> borrowed_slot,
@@ -622,12 +644,15 @@ ProgramBuilder::ProgramBuilder(std::uint64_t owner, SchemaVersionRequirement sch
     input_->register_count = resources.registers;
     input_->parameter_count = resources.parameters;
   }
+  RefreshFastInsnRemaining();
 }
 
+// NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
 ProgramBuilder::ProgramBuilder(ProgramBuilder&& other) noexcept
     : owner_(std::exchange(other.owner_, 0)),
       limits_(other.limits_),
       owned_bytes_(std::exchange(other.owned_bytes_, 0)),
+      fast_insn_remaining_(std::exchange(other.fast_insn_remaining_, 0U)),
       reserved_instruction_capacity_(std::exchange(other.reserved_instruction_capacity_, false)),
       owned_input_(std::move(other.owned_input_)),
       borrowed_slot_(std::move(other.borrowed_slot_)),
@@ -659,6 +684,7 @@ ProgramBuilder& ProgramBuilder::operator=(ProgramBuilder&& other) noexcept {
     owner_ = std::exchange(other.owner_, 0);
     limits_ = other.limits_;
     owned_bytes_ = std::exchange(other.owned_bytes_, 0);
+    fast_insn_remaining_ = std::exchange(other.fast_insn_remaining_, 0U);
     reserved_instruction_capacity_ = std::exchange(other.reserved_instruction_capacity_, false);
     owned_input_ = std::move(other.owned_input_);
     borrowed_slot_ = std::move(other.borrowed_slot_);
@@ -857,6 +883,10 @@ ProgramResult<void> ProgramBuilder::ReserveOwnedBytes(std::size_t bytes) noexcep
     return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   owned_bytes_ += bytes;
+  const std::size_t by_bytes = (limits_.maximum_owned_bytes - owned_bytes_) / sizeof(Instruction);
+  if (fast_insn_remaining_ > by_bytes) {
+    fast_insn_remaining_ = by_bytes;
+  }
   return {};
 }
 
@@ -1328,6 +1358,7 @@ ProgramResult<void> ProgramBuilder::ReserveInstructionCapacity(std::size_t count
   }
   input_->instructions.reserve(count);
   reserved_instruction_capacity_ = true;
+  RefreshFastInsnRemaining();
   return {};
 }
 
@@ -1355,6 +1386,7 @@ void ProgramBuilder::HintEmissionCapacity(EmissionCapacityHint hint) {
     if (insn_cap > input_->instructions.capacity()) {
       input_->instructions.reserve(insn_cap);
     }
+    RefreshFastInsnRemaining();
   }
   if (label_addresses_on_heap_ || hint.labels > kInlineLabelAddresses || label_patches_on_heap_ ||
       hint.labels > kInlineLabelPatches) {
@@ -1446,21 +1478,20 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendInstruction(
     input_->instructions.push_back(instruction);
   } catch (...) {
     owned_bytes_ -= sizeof(Instruction);
+    RefreshFastInsnRemaining();
     throw;
   }
+  RefreshFastInsnRemaining();
   return address;
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched(const Instruction& instruction,
                                                                 Label target) {
-  if (owner_ != 0U && input_ != nullptr && target.owner_ == owner_ &&
+  if (fast_insn_remaining_ != 0U && target.owner_ == owner_ &&
       target.index_ < label_address_count_ && !label_patches_on_heap_ &&
-      label_patch_count_ < kInlineLabelPatches &&
-      input_->instructions.size() < input_->instructions.capacity() &&
-      input_->instructions.size() < limits_.maximum_instructions &&
-      input_->instructions.size() < std::numeric_limits<std::uint32_t>::max() &&
-      sizeof(Instruction) <= limits_.maximum_owned_bytes - owned_bytes_) [[likely]] {
+      label_patch_count_ < kInlineLabelPatches) [[likely]] {
     const auto idx = static_cast<std::uint32_t>(input_->instructions.size());
+    --fast_insn_remaining_;
     owned_bytes_ += sizeof(Instruction);
     input_->instructions.push_back(instruction);
     inline_label_patches_[label_patch_count_++] = LabelPatch{
@@ -1601,14 +1632,6 @@ ProgramResult<InstructionAddress> ProgramBuilder::Append(Instruction instruction
   return AppendInstruction(instruction);
 }
 
-ProgramResult<InstructionAddress> ProgramBuilder::EmitRewind(CursorId cursor, Label empty_target) {
-  RewindInstruction op{.cursor = cursor, .empty_target = InstructionAddress{0}};
-  if (TryAppendPatchedFast(op, empty_target)) [[likely]] {
-    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
-  }
-  return AppendPatched(op, empty_target);
-}
-
 ProgramResult<InstructionAddress> ProgramBuilder::EmitFilterVirtualCursor(
     CursorId cursor, std::int32_t idx_num, std::optional<SymbolId> idx_str,
     RegisterId first_argument, std::uint16_t argument_count, Label empty_target) {
@@ -1623,31 +1646,6 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitFilterVirtualCursor(
           .has_idx_str = idx_str.has_value(),
       },
       empty_target);
-}
-
-ProgramResult<InstructionAddress> ProgramBuilder::EmitNext(CursorId cursor, Label next_target) {
-  NextInstruction op{.cursor = cursor, .next_target = InstructionAddress{0}};
-  if (TryAppendPatchedFast(op, next_target)) [[likely]] {
-    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
-  }
-  return AppendPatched(op, next_target);
-}
-
-ProgramResult<InstructionAddress> ProgramBuilder::EmitLast(CursorId cursor, Label empty_target) {
-  LastInstruction op{.cursor = cursor, .empty_target = InstructionAddress{0}};
-  if (TryAppendPatchedFast(op, empty_target)) [[likely]] {
-    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
-  }
-  return AppendPatched(op, empty_target);
-}
-
-ProgramResult<InstructionAddress> ProgramBuilder::EmitPrevious(CursorId cursor,
-                                                               Label previous_target) {
-  PreviousInstruction op{.cursor = cursor, .previous_target = InstructionAddress{0}};
-  if (TryAppendPatchedFast(op, previous_target)) [[likely]] {
-    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
-  }
-  return AppendPatched(op, previous_target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitRewindRowIdList(RegisterId output,
@@ -1871,57 +1869,6 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitNextRelationPrefix(CursorI
       next_target);
 }
 
-ProgramResult<InstructionAddress> ProgramBuilder::EmitSeekRowId(CursorId cursor, RegisterId key,
-                                                                Label missing_target,
-                                                                RowIdSeekMode mode) {
-  SeekRowIdInstruction op{
-      .cursor = cursor,
-      .key = key,
-      .missing_target = InstructionAddress{0},
-      .mode = mode,
-  };
-  if (TryAppendPatchedFast(op, missing_target)) [[likely]] {
-    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
-  }
-  return AppendPatched(op, missing_target);
-}
-
-ProgramResult<InstructionAddress> ProgramBuilder::EmitSeekIndex(CursorId cursor,
-                                                                RegisterId first_key,
-                                                                std::uint32_t key_count,
-                                                                Label missing_target,
-                                                                IndexSeekMode mode) {
-  SeekIndexInstruction op{
-      .cursor = cursor,
-      .first_key = first_key,
-      .key_count = key_count,
-      .missing_target = InstructionAddress{0},
-      .mode = mode,
-  };
-  if (TryAppendPatchedFast(op, missing_target)) [[likely]] {
-    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
-  }
-  return AppendPatched(op, missing_target);
-}
-
-ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckIndexRange(CursorId cursor,
-                                                                      RegisterId first_key,
-                                                                      std::uint32_t key_count,
-                                                                      Label end_target,
-                                                                      IndexRangeEndMode mode) {
-  CheckIndexRangeInstruction op{
-      .cursor = cursor,
-      .first_key = first_key,
-      .key_count = key_count,
-      .end_target = InstructionAddress{0},
-      .mode = mode,
-  };
-  if (TryAppendPatchedFast(op, end_target)) [[likely]] {
-    return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
-  }
-  return AppendPatched(op, end_target);
-}
-
 ProgramResult<InstructionAddress> ProgramBuilder::EmitDeleteCurrentTable(CursorId cursor,
                                                                          Label exhausted_target) {
   return AppendPatched(
@@ -1954,18 +1901,6 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitFindUniqueIndexConflict(
           .no_conflict_target = InstructionAddress{0},
       },
       no_conflict_target);
-}
-
-ProgramResult<InstructionAddress> ProgramBuilder::EmitJump(Label target) {
-  return AppendPatched(JumpInstruction{.target = InstructionAddress{0}}, target);
-}
-
-ProgramResult<InstructionAddress> ProgramBuilder::EmitJumpIf(RegisterId input,
-                                                             JumpCondition condition,
-                                                             Label target) {
-  return AppendPatched(
-      JumpIfInstruction{.condition = condition, .input = input, .target = InstructionAddress{0}},
-      target);
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitOnce(OnceId site, Label already_seen_target) {
@@ -2192,6 +2127,7 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
     std::vector<ResultColumnMetadata> result_columns) && {
   if (auto ready = PrepareForBuild(std::move(result_columns)); !ready) {
     owner_ = 0U;
+    fast_insn_remaining_ = 0U;
     input_ = nullptr;
     borrowed_slot_.reset();
     owned_input_.reset();
@@ -2200,6 +2136,7 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
   auto out = BytecodeProgram::CreateFromBuilder(std::move(*input_), limits_,
                                                 reserved_instruction_capacity_);
   owner_ = 0U;
+  fast_insn_remaining_ = 0U;
   input_ = nullptr;
   borrowed_slot_.reset();
   owned_input_.reset();
@@ -2210,37 +2147,41 @@ ProgramResult<std::shared_ptr<BytecodeProgram>> ProgramBuilder::BuildShared(
     std::vector<ResultColumnMetadata> result_columns) && {
   if (auto ready = PrepareForBuild(std::move(result_columns)); !ready) {
     owner_ = 0U;
+    fast_insn_remaining_ = 0U;
     input_ = nullptr;
     borrowed_slot_.reset();
     owned_input_.reset();
     return std::unexpected(ready.error());
   }
   if (borrowed_slot_ != nullptr && input_ == &borrowed_slot_->input_) {
-    auto verified = bytecode_detail::VerifyBuilderInput(*input_, limits_);
-    if (!verified) {
+    bytecode_detail::ProgramAnalysis verified{};
+    if (auto status = bytecode_detail::VerifyBuilderInput(*input_, limits_, verified); !status) {
       owner_ = 0U;
+      fast_insn_remaining_ = 0U;
       input_ = nullptr;
       borrowed_slot_.reset();
       owned_input_.reset();
-      return std::unexpected(verified.error());
+      return std::unexpected(status.error());
     }
     std::shared_ptr<BytecodeProgram> out = std::move(borrowed_slot_);
     owner_ = 0U;
+    fast_insn_remaining_ = 0U;
     input_ = nullptr;
     owned_input_.reset();
-    out->metrics_ = verified->metrics;
-    out->execution_summary_ = verified->execution_summary;
-    if (!verified->relation_borrowers.empty() || !out->relation_borrowers_.empty()) {
-      out->relation_borrowers_ = std::move(verified->relation_borrowers);
+    out->metrics_ = verified.metrics;
+    out->execution_summary_ = verified.execution_summary;
+    if (!verified.relation_borrowers.empty() || !out->relation_borrowers_.empty()) {
+      out->relation_borrowers_ = std::move(verified.relation_borrowers);
     }
-    if (!verified->coroutine_ownership.empty() || !out->coroutine_ownership_.empty()) {
-      out->coroutine_ownership_ = std::move(verified->coroutine_ownership);
+    if (!verified.coroutine_ownership.empty() || !out->coroutine_ownership_.empty()) {
+      out->coroutine_ownership_ = std::move(verified.coroutine_ownership);
     }
     return out;
   }
   auto out = BytecodeProgram::CreateSharedFromBuilder(std::move(*input_), limits_,
                                                       reserved_instruction_capacity_);
   owner_ = 0U;
+  fast_insn_remaining_ = 0U;
   input_ = nullptr;
   borrowed_slot_.reset();
   owned_input_.reset();

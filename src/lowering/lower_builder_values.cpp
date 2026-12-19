@@ -960,7 +960,7 @@ LoweringResult<SymbolId> PlanLowerer::FunctionSymbol(BoundFunctionId id) const {
 
 std::optional<RegisterId> PlanLowerer::RetainedAggregateRegister(
     const BoundSourceLeafIdentity& identity) const noexcept {
-  if (!read_registers_->rep_vecs.has_value()) {
+  if (read_registers_->rep_vecs == nullptr) {
     return std::nullopt;
   }
   const ReadRepresentativeVectors& rv = *read_registers_->rep_vecs;

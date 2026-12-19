@@ -1461,8 +1461,10 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
       input.record_comparisons.size() | input.windows.size() | input.conflict_deletes.size() |
       input.subroutines.size() | input.coroutines.size();
   if (aux_non_agg_descriptors == 0U) [[likely]] {
-    if (auto checked = CheckAggregateDescriptors(input); !checked) {
-      return checked;
+    if (!input.aggregates.empty()) {
+      if (auto checked = CheckAggregateDescriptors(input); !checked) {
+        return checked;
+      }
     }
     if (uses_extra_databases_out != nullptr) {
       *uses_extra_databases_out = uses_extra_databases;
@@ -1515,11 +1517,9 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
 ProgramResult<void> CheckResultColumnsTextAndMetadata(const ProgramInput& input) {
   for (std::size_t index = 0; index < input.result_columns.size(); ++index) {
     const auto& column = input.result_columns[index];
-    const bool declared_type_is_valid =
-        column.declared_type
-            .transform([](const std::string& value) { return IsValidText(value, true); })
-            .value_or(true);
-    if (!IsValidText(column.name, true) || !declared_type_is_valid || !IsValid(column.affinity)) {
+    if (!IsValidText(column.name, true) ||
+        (column.declared_type.has_value() && !IsValidText(*column.declared_type, true)) ||
+        !IsValid(column.affinity)) [[unlikely]] {
       return std::unexpected(
           ErrorAt(ProgramErrorCode::InvalidText, ProgramError::kNoInstruction, index));
     }
@@ -1656,6 +1656,7 @@ ProgramResult<std::shared_ptr<BytecodeProgram>> RecycledProgramStorage::BuildSha
     ProgramBuilder&& builder, std::vector<ResultColumnMetadata> result_columns) {
   const auto invalidate_builder = [&builder]() noexcept {
     builder.owner_ = 0U;
+    builder.fast_insn_remaining_ = 0U;
     builder.input_ = nullptr;
     builder.borrowed_slot_.reset();
     builder.owned_input_.reset();
@@ -1664,41 +1665,42 @@ ProgramResult<std::shared_ptr<BytecodeProgram>> RecycledProgramStorage::BuildSha
     invalidate_builder();
     return std::unexpected(ready.error());
   }
-  auto verified = bytecode_detail::VerifyBuilderInput(*builder.input_, builder.limits_);
-  if (!verified) {
+  bytecode_detail::ProgramAnalysis verified{};
+  if (auto status = bytecode_detail::VerifyBuilderInput(*builder.input_, builder.limits_, verified);
+      !status) {
     invalidate_builder();
-    return std::unexpected(verified.error());
+    return std::unexpected(status.error());
   }
   if (builder.borrowed_slot_ != nullptr && builder.input_ == &builder.borrowed_slot_->input_) {
     std::shared_ptr<BytecodeProgram> out = std::move(builder.borrowed_slot_);
     invalidate_builder();
-    out->metrics_ = verified->metrics;
-    out->execution_summary_ = verified->execution_summary;
-    if (!verified->relation_borrowers.empty() || !out->relation_borrowers_.empty()) {
-      out->relation_borrowers_ = std::move(verified->relation_borrowers);
+    out->metrics_ = verified.metrics;
+    out->execution_summary_ = verified.execution_summary;
+    if (!verified.relation_borrowers.empty() || !out->relation_borrowers_.empty()) {
+      out->relation_borrowers_ = std::move(verified.relation_borrowers);
     }
-    if (!verified->coroutine_ownership.empty() || !out->coroutine_ownership_.empty()) {
-      out->coroutine_ownership_ = std::move(verified->coroutine_ownership);
+    if (!verified.coroutine_ownership.empty() || !out->coroutine_ownership_.empty()) {
+      out->coroutine_ownership_ = std::move(verified.coroutine_ownership);
     }
     return out;
   }
   if (slot_ != nullptr && slot_.use_count() == 1L) {
     bytecode_detail::MoveProgramInputForReuse(slot_->input_, *builder.input_);
     invalidate_builder();
-    slot_->metrics_ = verified->metrics;
-    slot_->execution_summary_ = verified->execution_summary;
-    if (!verified->relation_borrowers.empty() || !slot_->relation_borrowers_.empty()) {
-      slot_->relation_borrowers_ = std::move(verified->relation_borrowers);
+    slot_->metrics_ = verified.metrics;
+    slot_->execution_summary_ = verified.execution_summary;
+    if (!verified.relation_borrowers.empty() || !slot_->relation_borrowers_.empty()) {
+      slot_->relation_borrowers_ = std::move(verified.relation_borrowers);
     }
-    if (!verified->coroutine_ownership.empty() || !slot_->coroutine_ownership_.empty()) {
-      slot_->coroutine_ownership_ = std::move(verified->coroutine_ownership);
+    if (!verified.coroutine_ownership.empty() || !slot_->coroutine_ownership_.empty()) {
+      slot_->coroutine_ownership_ = std::move(verified.coroutine_ownership);
     }
     return std::move(slot_);
   }
   auto out = std::make_shared<BytecodeProgram>(
-      BytecodeProgram::ConstructTag{}, std::move(*builder.input_), verified->metrics,
-      std::move(verified->relation_borrowers), std::move(verified->coroutine_ownership),
-      verified->execution_summary);
+      BytecodeProgram::ConstructTag{}, std::move(*builder.input_), verified.metrics,
+      std::move(verified.relation_borrowers), std::move(verified.coroutine_ownership),
+      verified.execution_summary);
   invalidate_builder();
   return out;
 }
