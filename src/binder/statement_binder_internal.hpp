@@ -1255,6 +1255,7 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
   [[nodiscard]] BindExpected<BoundExpressionId> RecordExpressionOrigin(BoundExpressionId bound,
                                                                        ExpressionId syntax);
 
+  class CreateTableBuilder;
   struct ScopedLeafBindingState;
 
   [[nodiscard]] BindExpected<BoundExpressionId> BindExecutableLeaf(ExpressionId id, BindScope scope,
