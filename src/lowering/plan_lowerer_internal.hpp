@@ -128,6 +128,19 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
     return std::ranges::contains(hoisted_read_cursors_, cursor);
   }
 
+  [[nodiscard]] LoweringResult<const RecursiveRelations*> EnsureRecursiveRelations(
+      const BoundRecursiveQuery& rec, std::size_t col_count, SymbolId binary);
+
+  [[nodiscard]] LoweringResult<void> EmitRecursiveLimitInit(const RecursiveRegisters& regs,
+                                                            const BoundLimit& limit,
+                                                            SymbolId binary, Label done);
+
+  [[nodiscard]] LoweringResult<void> EmitRecursiveStepArms(
+      const BoundRecursiveQuery& rec, const RecursiveRegisters& regs,
+      const RecursiveRelations& relations, const RecursiveQueueTarget& queue_sink,
+      std::size_t col_count, std::span<const std::uint8_t> direct_working_arms,
+      std::span<const std::vector<CursorId>> hoisted_arm_cursors);
+
   [[nodiscard]] LoweringResult<void> EmitRecursiveMaterialization(PlanLowerer& parent,
                                                                   RelationId output_relation);
 
