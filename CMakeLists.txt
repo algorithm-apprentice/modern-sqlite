@@ -240,6 +240,7 @@ set(
     src/storage/btree/writer_index_fast.cpp
     src/storage/btree/writer_index_ops.cpp
     src/storage/btree/writer_internal.cpp
+    src/storage/btree/writer_mutable_page.cpp
     src/storage/btree/writer_table_ops.cpp
     src/temporary_storage/bounded_top_n.cpp
     src/temporary_storage/ephemeral_relation.cpp
@@ -1730,6 +1731,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_internal.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_internal_helpers.hpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_mutable_page.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_table_ops.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/cache/page_cache.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/database_format.cpp"
