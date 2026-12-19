@@ -730,11 +730,17 @@ struct OwnedBytesSummary {
                                                            OwnedByteMeasure measure);
 [[nodiscard]] OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
                                                          const ProgramLimits& limits) noexcept;
+[[nodiscard]] bool TryVerifySimpleReadBuilderFrontDoor(const ProgramInput& input,
+                                                       const ProgramLimits& limits,
+                                                       OwnedBytesSummary& owned_out,
+                                                       bool& uses_extra_databases_out) noexcept;
 void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept;
 void MoveProgramInputForReuse(ProgramInput& dst, ProgramInput& src) noexcept;
 void ResetProgramInputForPool(ProgramInput& input) noexcept;
-[[nodiscard]] ProgramResult<void> VerifyBuilderInput(ProgramInput& input, ProgramLimits limits,
-                                                     ProgramAnalysis& out);
+[[nodiscard]] ProgramResult<void> VerifyBuilderInput(
+    ProgramInput& input, ProgramLimits limits, ProgramAnalysis& out,
+    std::span<const std::size_t> bound_label_addresses = {},
+    bool has_bound_label_addresses = false);
 [[nodiscard]] ProgramInput CloneProgramInput(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckCounts(const ProgramInput& input,
                                               const ProgramLimits& limits);
@@ -758,10 +764,10 @@ void ResetProgramInputForPool(ProgramInput& input) noexcept;
     const ProgramInput& input, const ProgramLimits& limits, std::size_t owned_bytes,
     std::span<const std::uint64_t> precomputed_merge_targets = {},
     std::optional<bool> precomputed_has_rowid_list = std::nullopt);
-[[nodiscard]] bool TryVerifyAndAnalyzeSingleScopeFast(const ProgramInput& input,
-                                                      const ProgramLimits& limits,
-                                                      std::size_t owned_bytes,
-                                                      ProgramAnalysis& out);
+[[nodiscard]] bool TryVerifyAndAnalyzeSingleScopeFast(
+    const ProgramInput& input, const ProgramLimits& limits, std::size_t owned_bytes,
+    ProgramAnalysis& out, std::span<const std::size_t> bound_label_addresses = {},
+    bool has_bound_label_addresses = false);
 
 class ProgramAnalyzer final {
  public:

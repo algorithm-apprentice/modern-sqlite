@@ -665,6 +665,7 @@ class ProgramBuilder final {
       std::shared_ptr<BytecodeProgram> borrowed_slot);
   [[nodiscard]] ProgramResult<void> PrepareForBuild(
       std::vector<ResultColumnMetadata> result_columns);
+  [[nodiscard]] std::span<const std::size_t> BoundLabelAddresses() const noexcept;
   [[nodiscard]] ColdState& EnsureColdState();
 
   // Intentionally no default member initializers so inline_label_patches_ is not zeroed on

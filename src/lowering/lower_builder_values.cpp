@@ -602,7 +602,7 @@ LoweringResult<RegisterId> PlanLowerer::AllocateExpressionRegisters(std::size_t 
 }
 
 LoweringResult<RegisterId> PlanLowerer::EnsureExpressionRegister(
-    std::optional<RegisterId>& destination, std::size_t count) {
+    CompactOptionalBytecodeId<RegisterId>& destination, std::size_t count) {
   if (!destination.has_value()) {
     auto allocated = AllocateExpressionRegisters(count);
     if (!allocated.has_value()) {
@@ -964,13 +964,14 @@ std::optional<RegisterId> PlanLowerer::RetainedAggregateRegister(
     return std::nullopt;
   }
   const ReadRepresentativeVectors& rv = *read_registers_->rep_vecs;
-  const auto& mapping = global_aggregate_query_ && global_representative_query_
-                            ? rv.global_representative_register_map
-                        : read_registers_->aggregate_expression_source ==
-                                lowering_internal::AggregateExpressionSource::SortedRow
-                            ? rv.grouped_sorted_register_map
-                            : rv.grouped_representative_register_map;
-  const auto* const found = std::ranges::find(mapping, identity, &AggregateLeafRegister::leaf);
+  const std::span<const AggregateLeafRegister> mapping =
+      global_aggregate_query_ && global_representative_query_
+          ? std::span<const AggregateLeafRegister>{rv.global_representative_register_map}
+      : read_registers_->aggregate_expression_source ==
+              lowering_internal::AggregateExpressionSource::SortedRow
+          ? std::span<const AggregateLeafRegister>{rv.grouped_sorted_register_map}
+          : std::span<const AggregateLeafRegister>{rv.grouped_representative_register_map};
+  const auto found = std::ranges::find(mapping, identity, &AggregateLeafRegister::leaf);
   return found != mapping.end() ? std::optional{found->reg} : std::nullopt;
 }
 

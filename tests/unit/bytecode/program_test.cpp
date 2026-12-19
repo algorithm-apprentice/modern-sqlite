@@ -7653,5 +7653,184 @@ TEST(BytecodeProgramTest, FastAppendBudgetTracksLimitsMovesAndOwnedBytes) {
   }
 }
 
+TEST(BytecodeProgramTest, Stage4UnifiedFastVerifyHandlesMediumProgramsAndLoopHeaderShrinkFallback) {
+  // 1. Medium-sized program (71 instructions, 65..256 bucket) via BuildShared with bound labels.
+  {
+    RecycledProgramStorage pool;
+    std::optional<ProgramBuilder> b;
+    ASSERT_TRUE(pool.EmplaceBuilder(b, {}, Resources(4)).has_value());
+    const auto c0 = b->AddConstant(SqlValue::Integer(1));
+    ASSERT_TRUE(c0.has_value());
+    const auto skip = b->CreateLabel();
+    ASSERT_TRUE(skip.has_value());
+    ASSERT_TRUE(b->Append(LoadConstantInstruction{.constant = *c0, .output = Reg(0)}).has_value());
+    ASSERT_TRUE(b->EmitJumpIf(Reg(0), JumpCondition::IfFalse, *skip).has_value());
+    for (int i = 0; i < 66; ++i) {
+      ASSERT_TRUE(b->Append(CopyInstruction{.input = Reg(0), .output = Reg(1)}).has_value());
+    }
+    ASSERT_TRUE(b->BindLabel(*skip).has_value());
+    ASSERT_TRUE(b->Append(CopyInstruction{.input = Reg(0), .output = Reg(2)}).has_value());
+    ASSERT_TRUE(b->Append(ResultRowInstruction{.first = Reg(2), .count = 1U}).has_value());
+    ASSERT_TRUE(b->Append(HaltInstruction{}).has_value());
+    ResultColumnMetadata col{};
+    col.name = "x";
+    col.affinity = TypeAffinity::Integer;
+    auto built = pool.BuildShared(std::move(*b), {col});
+    ASSERT_TRUE(built.has_value());
+    EXPECT_EQ(71U, (*built)->instructions().size());
+    EXPECT_EQ(71U, (*built)->verification_metrics().reachable_instruction_count);
+    pool.TryRecycle(*built);
+  }
+
+  // 2. Valid & invalid loop-header register-shrink paths routed through
+  // RecycledProgramStorage::BuildShared (has_known_targets == true):
+  // Entry falls through into header with {r0, r1} initialized; an alternate path jumps to header
+  // with only {r0} initialized, shrinking header's register mask and forcing a revisit through
+  // straight-line non-target PCs immediately after header (triggering the known_jump_targets
+  // revisit fallback to canonical verification).
+  const auto run_header_shrink_case = [](bool read_shrunk_r1) {
+    RecycledProgramStorage pool;
+    std::optional<ProgramBuilder> b;
+    const auto emplaced = pool.EmplaceBuilder(b, {}, Resources(3));
+    EXPECT_TRUE(emplaced.has_value());
+    const auto c0 = b->AddConstant(SqlValue::Integer(1));
+    EXPECT_TRUE(c0.has_value());
+    const auto header = b->CreateLabel();
+    const auto skip_r1 = b->CreateLabel();
+    const auto done = b->CreateLabel();
+    EXPECT_TRUE(header && skip_r1 && done);
+    EXPECT_TRUE(b->Append(LoadConstantInstruction{.constant = *c0, .output = Reg(0)}).has_value());
+    EXPECT_TRUE(b->EmitJumpIf(Reg(0), JumpCondition::IfTrue, *skip_r1).has_value());
+    EXPECT_TRUE(b->Append(LoadConstantInstruction{.constant = *c0, .output = Reg(1)}).has_value());
+    EXPECT_TRUE(b->BindLabel(*header).has_value());
+    // Straight-line non-target PC immediately after header.
+    EXPECT_TRUE(b->Append(CopyInstruction{.input = Reg(0), .output = Reg(2)}).has_value());
+    if (read_shrunk_r1) {
+      EXPECT_TRUE(b->Append(CopyInstruction{.input = Reg(1), .output = Reg(2)}).has_value());
+    } else {
+      EXPECT_TRUE(b->Append(CopyInstruction{.input = Reg(2), .output = Reg(0)}).has_value());
+    }
+    EXPECT_TRUE(b->EmitJump(*done).has_value());
+    EXPECT_TRUE(b->BindLabel(*skip_r1).has_value());
+    EXPECT_TRUE(b->EmitJump(*header).has_value());
+    EXPECT_TRUE(b->BindLabel(*done).has_value());
+    EXPECT_TRUE(b->Append(HaltInstruction{}).has_value());
+    return pool.BuildShared(std::move(*b), {});
+  };
+
+  auto valid_shrink = run_header_shrink_case(false);
+  ASSERT_TRUE(valid_shrink.has_value());
+  EXPECT_EQ(8U, (*valid_shrink)->instructions().size());
+  EXPECT_EQ(8U, (*valid_shrink)->verification_metrics().reachable_instruction_count);
+
+  // Verify exact parity against BytecodeProgram::Create (has_known_targets == false).
+  {
+    ProgramInput canonical_in;
+    canonical_in.register_count = 3U;
+    canonical_in.constants.push_back(SqlValue::Integer(1));
+    canonical_in.instructions.assign((*valid_shrink)->instructions().begin(),
+                                     (*valid_shrink)->instructions().end());
+    auto canonical = BytecodeProgram::Create(std::move(canonical_in));
+    ASSERT_TRUE(canonical.has_value());
+    EXPECT_EQ(canonical->verification_metrics().processed_edge_words,
+              (*valid_shrink)->verification_metrics().processed_edge_words);
+    EXPECT_EQ(canonical->verification_metrics().reachable_instruction_count,
+              (*valid_shrink)->verification_metrics().reachable_instruction_count);
+  }
+
+  auto invalid_shrink = run_header_shrink_case(true);
+  ASSERT_FALSE(invalid_shrink.has_value());
+  EXPECT_EQ(ProgramErrorCode::UninitializedRegister, invalid_shrink.error().code);
+}
+
+TEST(BytecodeProgramTest, Stage4SimpleReadFrontDoorPreservesParityAcrossDescriptorsAndErrors) {
+  RecycledProgramStorage pool;
+  // Valid SELECT exercising cursors (with extra db), sorter, top_n, record_comparison, aggregate,
+  // and text constant max_constant_bytes tracking through the fused front-door.
+  {
+    std::optional<ProgramBuilder> b;
+    ASSERT_TRUE(pool.EmplaceBuilder(b, {}, Resources(3)).has_value());
+    b->HintEmissionCapacity(EmissionCapacityHint{
+        .instructions = 32U,
+        .labels = 8U,
+        .constants = 4U,
+        .symbols = 4U,
+        .cursors = 2U,
+        .write_cursors = 0U,
+        .aggregates = 1U,
+    });
+    const auto binary = b->AddSymbol("BINARY");
+    const auto sum_fn = b->AddSymbol("sum");
+    const auto text_c = b->AddConstant(SqlValue::Text("hello_stage4"));
+    const auto int_c = b->AddConstant(SqlValue::Integer(5));
+    ASSERT_TRUE(binary && sum_fn && text_c && int_c);
+
+    ReadCursorDescriptor cur = RowIdCursorDescriptor();
+    cur.database_index = 1U;
+    ASSERT_TRUE(b->AddCursor(std::move(cur)).has_value());
+    ASSERT_TRUE(b->AddSorter(OrderingDescriptor()).has_value());
+    ASSERT_TRUE(b->AddTopN(OrderingDescriptor()).has_value());
+    ASSERT_TRUE(b
+                    ->AddRecordComparison(RecordComparisonDescriptor{
+                        .field_count = 2U,
+                        .key_columns =
+                            {
+                                RecordComparisonColumnMetadata{
+                                    .field_index = 0U,
+                                    .ordering =
+                                        OrderingColumnMetadata{
+                                            .collation = *binary,
+                                            .order = BytecodeSortOrder::Ascending,
+                                            .null_placement = BytecodeNullPlacement::First,
+                                        },
+                                },
+                            },
+                    })
+                    .has_value());
+    ASSERT_TRUE(b->AddAggregate(AggregateDescriptor{.function = *sum_fn, .collation = *binary})
+                    .has_value());
+    ASSERT_TRUE(
+        b->Append(LoadConstantInstruction{.constant = *text_c, .output = Reg(0)}).has_value());
+    ASSERT_TRUE(
+        b->Append(LoadConstantInstruction{.constant = *int_c, .output = Reg(1)}).has_value());
+    ASSERT_TRUE(b->Append(ResultRowInstruction{.first = Reg(0), .count = 2U}).has_value());
+    ASSERT_TRUE(b->Append(HaltInstruction{}).has_value());
+
+    ResultColumnMetadata c1{};
+    c1.name = "msg";
+    c1.declared_type = "TEXT";
+    c1.affinity = TypeAffinity::Text;
+    ResultColumnMetadata c2{};
+    c2.name = "val";
+    c2.affinity = TypeAffinity::Integer;
+    auto shared = pool.BuildShared(std::move(*b), {c1, c2});
+    ASSERT_TRUE(shared.has_value());
+    EXPECT_TRUE((*shared)->uses_extra_databases());
+    EXPECT_EQ(12U, (*shared)->execution_summary().max_constant_bytes);
+    EXPECT_TRUE((*shared)->execution_summary().has_max_constant_bytes);
+    pool.TryRecycle(*shared);
+  }
+
+  // Steady-state HintEmissionCapacity early-out on recycled pool + invalid result column fallback.
+  {
+    std::optional<ProgramBuilder> b;
+    ASSERT_TRUE(pool.EmplaceBuilder(b, {}, Resources(1)).has_value());
+    b->HintEmissionCapacity(
+        EmissionCapacityHint{.instructions = 8U, .labels = 4U, .constants = 1U});
+    const auto c = b->AddConstant(SqlValue::Integer(7));
+    ASSERT_TRUE(c.has_value());
+    ASSERT_TRUE(b->Append(LoadConstantInstruction{.constant = *c, .output = Reg(0)}).has_value());
+    ASSERT_TRUE(b->Append(ResultRowInstruction{.first = Reg(0), .count = 1U}).has_value());
+    ASSERT_TRUE(b->Append(HaltInstruction{}).has_value());
+
+    ResultColumnMetadata bad_col{};
+    bad_col.name = std::string("\xFF\xFE", 2U);
+    bad_col.affinity = TypeAffinity::Integer;
+    auto rejected = pool.BuildShared(std::move(*b), {bad_col});
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(ProgramErrorCode::InvalidText, rejected.error().code);
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

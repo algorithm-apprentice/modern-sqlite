@@ -1,12 +1,16 @@
 #ifndef MODERN_SQLITE_SRC_LOWERING_PLAN_LOWERER_STATE_HPP_
 #define MODERN_SQLITE_SRC_LOWERING_PLAN_LOWERER_STATE_HPP_
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <span>
+#include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -61,10 +65,93 @@ inline constexpr std::size_t kMaximumLinearMembershipTerms = 2;
 
 using ExpressionRegisterOwner = std::variant<std::monostate, SubroutineId, CoroutineId>;
 
+template <typename Id>
+class CompactOptionalBytecodeId final {
+  static constexpr std::uint32_t kEmpty = std::numeric_limits<std::uint32_t>::max();
+
+ public:
+  constexpr CompactOptionalBytecodeId() noexcept = default;
+  constexpr CompactOptionalBytecodeId(std::nullopt_t) noexcept {}
+  constexpr CompactOptionalBytecodeId(Id id) noexcept : raw_(id.value()) { assert(raw_ != kEmpty); }
+  constexpr CompactOptionalBytecodeId(std::optional<Id> opt) noexcept
+      : raw_(opt.has_value() ? opt->value() : kEmpty) {
+    assert(!opt.has_value() || raw_ != kEmpty);
+  }
+
+  constexpr CompactOptionalBytecodeId& operator=(std::nullopt_t) noexcept {
+    raw_ = kEmpty;
+    return *this;
+  }
+  constexpr CompactOptionalBytecodeId& operator=(Id id) noexcept {
+    assert(id.value() != kEmpty);
+    raw_ = id.value();
+    return *this;
+  }
+  constexpr CompactOptionalBytecodeId& operator=(std::optional<Id> opt) noexcept {
+    raw_ = opt.has_value() ? opt->value() : kEmpty;
+    assert(!opt.has_value() || raw_ != kEmpty);
+    return *this;
+  }
+
+  struct ArrowProxy {
+    Id id;
+    [[nodiscard]] constexpr const Id* operator->() const noexcept { return &id; }
+  };
+
+  [[nodiscard]] constexpr bool has_value() const noexcept { return raw_ != kEmpty; }
+  [[nodiscard]] constexpr explicit operator bool() const noexcept { return has_value(); }
+  [[nodiscard]] constexpr Id operator*() const noexcept {
+    assert(has_value());
+    return Id{raw_};
+  }
+  [[nodiscard]] constexpr ArrowProxy operator->() const noexcept {
+    assert(has_value());
+    return ArrowProxy{Id{raw_}};
+  }
+  [[nodiscard]] constexpr Id value() const noexcept {
+    assert(has_value());
+    return Id{raw_};
+  }
+  [[nodiscard]] constexpr Id value_or(Id fallback) const noexcept {
+    return has_value() ? Id{raw_} : fallback;
+  }
+  [[nodiscard]] constexpr operator std::optional<Id>() const noexcept {
+    return has_value() ? std::optional<Id>{Id{raw_}} : std::nullopt;
+  }
+  constexpr void reset() noexcept { raw_ = kEmpty; }
+  template <typename... Args>
+  constexpr Id emplace(Args&&... args) noexcept {
+    Id v{std::forward<Args>(args)...};
+    assert(v.value() != kEmpty);
+    raw_ = v.value();
+    return v;
+  }
+
+  friend constexpr bool operator==(CompactOptionalBytecodeId lhs,
+                                   CompactOptionalBytecodeId rhs) noexcept {
+    return lhs.raw_ == rhs.raw_;
+  }
+  friend constexpr bool operator==(CompactOptionalBytecodeId lhs, std::nullopt_t) noexcept {
+    return !lhs.has_value();
+  }
+  friend constexpr bool operator==(CompactOptionalBytecodeId lhs, Id rhs) noexcept {
+    return lhs.has_value() && lhs.raw_ == rhs.value();
+  }
+  friend constexpr bool operator==(CompactOptionalBytecodeId lhs, std::optional<Id> rhs) noexcept {
+    return lhs.has_value() == rhs.has_value() && (!lhs.has_value() || lhs.raw_ == rhs->value());
+  }
+
+ private:
+  std::uint32_t raw_ = kEmpty;
+};
+static_assert(sizeof(CompactOptionalBytecodeId<RegisterId>) == 4U);
+static_assert(std::is_trivially_copyable_v<CompactOptionalBytecodeId<RegisterId>>);
+static_assert(std::is_trivially_destructible_v<CompactOptionalBytecodeId<RegisterId>>);
+
 struct PrivateExpressionRegisters {
   ExpressionRegisterOwner owner{};
-  std::optional<RegisterId> home{};
-  std::optional<RegisterId> arguments{};
+  CompactOptionalBytecodeId<RegisterId> home{};
+  CompactOptionalBytecodeId<RegisterId> arguments{};
 };
 
 struct OnceCallable {
@@ -102,11 +189,12 @@ struct StatementLoweringState {
   std::size_t next_register = 0;
   bool expression_layout_initialized = false;
   bool write_statement = false;
-  compiler_detail::SmallVector<std::optional<RegisterId>, 32U> expression_register_blocks;
+  compiler_detail::SmallVector<CompactOptionalBytecodeId<RegisterId>, 32U>
+      expression_register_blocks;
   ExpressionRegisterOwner expression_register_owner{};
   std::vector<PrivateExpressionRegisters> private_expression_registers;
   std::optional<ProgramBuilder> builder;
-  compiler_detail::SmallVector<std::optional<ConstantId>, 32U> literal_constants;
+  compiler_detail::SmallVector<CompactOptionalBytecodeId<ConstantId>, 32U> literal_constants;
   std::optional<ConstantId> null_constant;
   std::optional<ConstantId> zero_constant;
   std::optional<ConstantId> one_constant;
@@ -218,25 +306,25 @@ struct JoinedSourcePlan {
   const PhysicalNode* access = nullptr;
   BoundSourceId source{0};
   const BoundTableSource* declaration = nullptr;
-  std::optional<CursorId> cursor{};
-  std::optional<CursorId> table_cursor{};
+  CompactOptionalBytecodeId<CursorId> cursor{};
+  CompactOptionalBytecodeId<CursorId> table_cursor{};
   std::uint32_t table_lookup_pk_count = 0;
-  std::optional<RegisterId> access_key_first{};
+  CompactOptionalBytecodeId<RegisterId> access_key_first{};
   std::uint32_t access_key_capacity = 0;
-  std::optional<RegisterId> index_null_pass{};
-  std::optional<RelationId> in_relation{};
-  std::optional<RegisterId> in_key_register{};
-  std::optional<RelationId> automatic_relation{};
-  std::optional<HashJoinId> hash_join{};
+  CompactOptionalBytecodeId<RegisterId> index_null_pass{};
+  CompactOptionalBytecodeId<RelationId> in_relation{};
+  CompactOptionalBytecodeId<RegisterId> in_key_register{};
+  CompactOptionalBytecodeId<RelationId> automatic_relation{};
+  CompactOptionalBytecodeId<HashJoinId> hash_join{};
   std::optional<BoundQueryId> hash_join_subquery{};
-  std::optional<CursorId> construction_cursor{};
-  std::optional<RegisterId> construction_record_first{};
+  CompactOptionalBytecodeId<CursorId> construction_cursor{};
+  CompactOptionalBytecodeId<RegisterId> construction_record_first{};
   const PhysicalNestedLoopJoinNode* join = nullptr;
-  std::optional<RegisterId> matched{};
-  std::optional<RegisterId> replay_mode{};
-  std::optional<RegisterId> right_key_first{};
+  CompactOptionalBytecodeId<RegisterId> matched{};
+  CompactOptionalBytecodeId<RegisterId> replay_mode{};
+  CompactOptionalBytecodeId<RegisterId> right_key_first{};
   std::uint32_t right_key_count = 0;
-  std::optional<RelationId> right_matches{};
+  CompactOptionalBytecodeId<RelationId> right_matches{};
   bool has_unconsumed_on = false;
   bool has_unconsumed_inner_on = false;
   bool has_filter_predicate = false;
@@ -273,8 +361,8 @@ struct JoinedLoopFrame {
 
 struct SourceCursorBinding {
   CursorId cursor{0};
-  std::optional<CursorFieldId> rowid_field{};
-  std::optional<HashJoinId> hash_join{};
+  CompactOptionalBytecodeId<CursorFieldId> rowid_field{};
+  CompactOptionalBytecodeId<HashJoinId> hash_join{};
   bool is_recursive_working = false;
 };
 
@@ -305,14 +393,14 @@ struct StreamingCorePlan {
   const PhysicalHavingNode* having = nullptr;
   const PhysicalProjectionNode* projection = nullptr;
   const PhysicalDistinctNode* distinct = nullptr;
-  std::optional<CursorId> cursor{};
-  std::optional<CursorId> index_cursor{};
+  CompactOptionalBytecodeId<CursorId> cursor{};
+  CompactOptionalBytecodeId<CursorId> index_cursor{};
   std::uint32_t index_lookup_pk_count = 0;
-  std::optional<RelationId> in_relation{};
-  std::optional<RegisterId> in_key_register{};
-  std::optional<RelationId> relation{};
-  std::optional<SorterId> group_sorter{};
-  std::optional<HashGroupId> group_hash_group{};
+  CompactOptionalBytecodeId<RelationId> in_relation{};
+  CompactOptionalBytecodeId<RegisterId> in_key_register{};
+  CompactOptionalBytecodeId<RelationId> relation{};
+  CompactOptionalBytecodeId<SorterId> group_sorter{};
+  CompactOptionalBytecodeId<HashGroupId> group_hash_group{};
   std::span<const BoundExpressionId> global_representative_leaves{};
   compiler_detail::SmallVector<BoundExpressionId, 4U> grouped_retained_leaves{};
   bool global_filtered_controller_defaults = false;
@@ -390,81 +478,83 @@ enum class OrderingRuntime : std::uint8_t {
 };
 
 struct ReadRepresentativeVectors {
-  std::vector<RegisterId> grouped_retained_leaf_registers;
-  compiler_detail::SmallVector<RegisterId, 4U> grouped_representative_registers;
+  compiler_detail::SmallVector<RegisterId, 2U> grouped_retained_leaf_registers;
+  compiler_detail::SmallVector<RegisterId, 2U> grouped_representative_registers;
   AggregateLeafRegisterList grouped_sorted_register_map;
   AggregateLeafRegisterList grouped_representative_register_map;
   std::vector<RegisterId> streaming_global_representative_registers;
   std::vector<RegisterId> streaming_grouped_representative_registers;
   std::vector<RegisterId> streaming_grouped_retained_registers;
   std::vector<RegisterId> global_representative_registers;
-  AggregateLeafRegisterList global_representative_register_map;
+  std::vector<AggregateLeafRegister> global_representative_register_map;
 };
 
 struct ReadRegisterLayout {
   ReadRegisterLayout() noexcept = default;
-  [[nodiscard]] ReadRepresentativeVectors& EnsureRepVecs() {
+  [[nodiscard]] ReadRepresentativeVectors& EnsureOwnedRepVecs() {
     if (rep_vecs == nullptr) {
-      rep_vecs = std::make_unique<ReadRepresentativeVectors>();
+      owned_rep_vecs = std::make_unique<ReadRepresentativeVectors>();
+      rep_vecs = owned_rep_vecs.get();
     }
     return *rep_vecs;
   }
   RegisterId result_block_first{0};
   std::optional<SelectOutputContext> row_destination;
-  std::optional<RegisterId> limit_input;
-  std::optional<RegisterId> limit_register;
-  std::optional<RegisterId> offset_register;
-  std::optional<RegisterId> zero_register;
-  std::optional<RegisterId> one_register;
-  std::optional<RegisterId> comparison_register;
-  std::optional<RegisterId> negative_limit_register;
-  std::optional<RegisterId> index_key_first;
+  CompactOptionalBytecodeId<RegisterId> limit_input;
+  CompactOptionalBytecodeId<RegisterId> limit_register;
+  CompactOptionalBytecodeId<RegisterId> offset_register;
+  CompactOptionalBytecodeId<RegisterId> zero_register;
+  CompactOptionalBytecodeId<RegisterId> one_register;
+  CompactOptionalBytecodeId<RegisterId> comparison_register;
+  CompactOptionalBytecodeId<RegisterId> negative_limit_register;
+  CompactOptionalBytecodeId<RegisterId> index_key_first;
   std::uint32_t index_key_capacity = 0;
-  std::optional<RegisterId> index_null_pass;
-  std::optional<RelationId> in_relation;
-  std::optional<RegisterId> in_key_register;
-  std::optional<RegisterId> index_rowid_register;
+  CompactOptionalBytecodeId<RegisterId> index_null_pass;
+  CompactOptionalBytecodeId<RelationId> in_relation;
+  CompactOptionalBytecodeId<RegisterId> in_key_register;
+  CompactOptionalBytecodeId<RegisterId> index_rowid_register;
   std::uint32_t index_lookup_pk_count = 0;
   std::uint32_t index_lookup_register_capacity = 0;
   std::optional<lowering_internal::RowIdRangeEndRegisters> rowid_range_end;
-  std::optional<RegisterId> sorter_record_first;
-  std::optional<RegisterId> top_n_bound_register;
-  std::optional<RegisterId> maximum_integer_register;
-  std::optional<RegisterId> bound_room_register;
-  std::optional<RegisterId> ordered_left_first;
-  std::optional<RegisterId> ordered_right_first;
-  std::optional<RegisterId> ordered_comparison_register;
-  std::optional<RegisterId> ordered_predicate_register;
-  std::optional<RegisterId> ephemeral_set_has_left;
-  std::optional<RegisterId> compound_previous_first;
-  std::optional<RegisterId> compound_has_previous;
-  std::optional<RegisterId> grouped_current_group_first;
-  std::optional<RegisterId> grouped_previous_group_first;
-  std::optional<RegisterId> grouped_has_group_register;
-  std::optional<RegisterId> grouped_comparison_register;
-  std::optional<RegisterId> grouped_sorter_record_first;
-  std::optional<RegisterId> grouped_representative_effect_register;
-  std::optional<RegisterId> grouped_representative_replace_register;
-  std::optional<RegisterId> global_has_representative_row_register;
-  std::optional<RegisterId> global_representative_effect_register;
-  std::optional<RegisterId> global_representative_replace_register;
-  std::optional<RegisterId> global_representative_comparison_register;
-  std::optional<RegisterId> global_modifier_seen_row_register;
-  std::unique_ptr<ReadRepresentativeVectors> rep_vecs;
-  std::optional<CursorId> cursor;
-  std::optional<CursorId> index_cursor;
-  std::optional<SorterId> sorter;
-  std::optional<SorterId> grouped_sorter;
-  std::optional<HashGroupId> grouped_hash_group;
-  std::vector<RegisterId> grouped_hash_agg_outputs;
-  std::optional<TopNId> top_n;
+  CompactOptionalBytecodeId<RegisterId> sorter_record_first;
+  CompactOptionalBytecodeId<RegisterId> top_n_bound_register;
+  CompactOptionalBytecodeId<RegisterId> maximum_integer_register;
+  CompactOptionalBytecodeId<RegisterId> bound_room_register;
+  CompactOptionalBytecodeId<RegisterId> ordered_left_first;
+  CompactOptionalBytecodeId<RegisterId> ordered_right_first;
+  CompactOptionalBytecodeId<RegisterId> ordered_comparison_register;
+  CompactOptionalBytecodeId<RegisterId> ordered_predicate_register;
+  CompactOptionalBytecodeId<RegisterId> ephemeral_set_has_left;
+  CompactOptionalBytecodeId<RegisterId> compound_previous_first;
+  CompactOptionalBytecodeId<RegisterId> compound_has_previous;
+  CompactOptionalBytecodeId<RegisterId> grouped_current_group_first;
+  CompactOptionalBytecodeId<RegisterId> grouped_previous_group_first;
+  CompactOptionalBytecodeId<RegisterId> grouped_has_group_register;
+  CompactOptionalBytecodeId<RegisterId> grouped_comparison_register;
+  CompactOptionalBytecodeId<RegisterId> grouped_sorter_record_first;
+  CompactOptionalBytecodeId<RegisterId> grouped_representative_effect_register;
+  CompactOptionalBytecodeId<RegisterId> grouped_representative_replace_register;
+  CompactOptionalBytecodeId<RegisterId> global_has_representative_row_register;
+  CompactOptionalBytecodeId<RegisterId> global_representative_effect_register;
+  CompactOptionalBytecodeId<RegisterId> global_representative_replace_register;
+  CompactOptionalBytecodeId<RegisterId> global_representative_comparison_register;
+  CompactOptionalBytecodeId<RegisterId> global_modifier_seen_row_register;
+  ReadRepresentativeVectors* rep_vecs = nullptr;
+  std::unique_ptr<ReadRepresentativeVectors> owned_rep_vecs;
+  CompactOptionalBytecodeId<CursorId> cursor;
+  CompactOptionalBytecodeId<CursorId> index_cursor;
+  CompactOptionalBytecodeId<SorterId> sorter;
+  CompactOptionalBytecodeId<SorterId> grouped_sorter;
+  CompactOptionalBytecodeId<HashGroupId> grouped_hash_group;
+  compiler_detail::SmallVector<RegisterId, 4U> grouped_hash_agg_outputs;
+  CompactOptionalBytecodeId<TopNId> top_n;
   std::optional<OrderBlockRegisters> order_block_registers;
-  std::optional<RecordComparisonId> order_prefix_comparison;
-  std::optional<RelationId> distinct_relation;
+  CompactOptionalBytecodeId<RecordComparisonId> order_prefix_comparison;
+  CompactOptionalBytecodeId<RelationId> distinct_relation;
   std::optional<StreamingDistinctRegisters> distinct_stream_registers;
-  std::optional<RecordComparisonId> distinct_comparison;
-  std::optional<RecordComparisonId> ordered_comparison;
-  std::optional<RecordComparisonId> ordered_full_comparison;
+  CompactOptionalBytecodeId<RecordComparisonId> distinct_comparison;
+  CompactOptionalBytecodeId<RecordComparisonId> ordered_comparison;
+  CompactOptionalBytecodeId<RecordComparisonId> ordered_full_comparison;
   std::optional<ActiveAggregateOutput> active_aggregate_output{};
   OrderingRuntime ordering_runtime = OrderingRuntime::None;
   lowering_internal::AggregateExpressionSource aggregate_expression_source =
@@ -489,7 +579,9 @@ struct AggregateLoweringState {
   compiler_detail::SmallVector<std::optional<lowering_internal::AggregateModifierRuntime>, 2U>
       modifier_runtimes;
   compiler_detail::SmallVector<BoundExpressionId, 4U> grouped_retained_leaves;
-  compiler_detail::SmallVector<std::optional<RegisterId>, 8U> grouped_key_expression_registers;
+  compiler_detail::SmallVector<CompactOptionalBytecodeId<RegisterId>, 32U>
+      grouped_key_expression_registers;
+  std::optional<ReadRepresentativeVectors> rep_vecs;
   std::vector<std::unique_ptr<GroupedOutputOnceDefinition>> grouped_output_once_definitions;
 };
 
