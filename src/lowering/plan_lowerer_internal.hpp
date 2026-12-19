@@ -966,6 +966,29 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
       std::optional<Label> positioned_completion, std::optional<Label> consumed_completion,
       StreamingCursorConsumer consume);
 
+  struct JoinedInLoopLabels {
+    Label loop;
+    Label advance;
+    Label done_reset;
+    RegisterId key_register;
+  };
+
+  [[nodiscard]] LoweringResult<JoinedInLoopLabels> EmitJoinedInKeyLoopStart(
+      const JoinedSourcePlan& source, const PhysicalInKeySource& in_source, bool coerce_rowid);
+
+  [[nodiscard]] LoweringResult<void> EmitJoinedAutomaticPosition(
+      const JoinedSourcePlan& source, const PhysicalAutomaticIndexNode& automatic, CursorId cursor,
+      Label done);
+
+  [[nodiscard]] LoweringResult<std::uint32_t> EmitJoinedIndexPosition(
+      const JoinedSourcePlan& source, const PhysicalIndexScanNode& index_scan,
+      const IndexTraversal& traversal, const std::optional<IndexNullScan>& null_scan,
+      CursorId cursor, Label done, bool reverse, std::optional<JoinedInLoopLabels>& in_labels);
+
+  [[nodiscard]] LoweringResult<void> EmitJoinedLoopPredicates(
+      const StreamingCorePlan& core, std::size_t depth, const JoinedSourcePlan& source,
+      const RightJoinContinuation* replay, Label skip_target, std::optional<Label> published);
+
   [[nodiscard]] LoweringResult<void> OpenJoinedLoop(const StreamingCorePlan& core,
                                                     std::size_t depth, bool always_stops,
                                                     std::span<const RightJoinContinuation> replays,
