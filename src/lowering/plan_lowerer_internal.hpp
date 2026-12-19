@@ -856,6 +856,8 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
 
   [[nodiscard]] LoweringResult<void> EmitInsertValuesInputs(const BoundMutationTarget& target);
 
+  class UpsertConflictEmitter;
+
   [[nodiscard]] LoweringResult<void> EmitInsertRow(std::optional<Label>& skip_row);
 
   [[nodiscard]] LoweringResult<void> OpenMutationWriteCursors();
