@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -1611,6 +1612,56 @@ TEST(EphemeralRelation, QueueInMemoryFifoRecyclesSlabsSpillsAndResetsCleanly) {
     ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
     EXPECT_EQ(99, out[0].integer_value());
     EXPECT_DOUBLE_EQ(3.5, *out[1].real_value());
+  }
+
+  // 1b. In-memory FIFO fast decoder round-trips every SQLite integer serial-type width,
+  // including 6-byte (st=5) and 8-byte (st=6) signed integers plus NULL.
+  {
+    RelationEnvironment environment{TemporaryStoreMode::Memory};
+    EphemeralRelation queue = TakeValue(environment.storage().CreateEphemeralRelation(fifo_desc));
+    const std::array<std::int64_t, 12> kTestInts = {
+        0,
+        1,
+        -1,
+        127,
+        -32768,
+        8388607,
+        -2147483648LL,
+        std::int64_t{1} << 40,
+        -(std::int64_t{1} << 40),
+        std::int64_t{0x7FFFFFFFFFFFLL},
+        std::numeric_limits<std::int64_t>::max(),
+        std::numeric_limits<std::int64_t>::min(),
+    };
+    for (std::size_t idx = 0U; idx < kTestInts.size(); ++idx) {
+      const std::int64_t v = kTestInts[idx];
+      const std::int64_t second = v == std::numeric_limits<std::int64_t>::min()
+                                      ? std::numeric_limits<std::int64_t>::max()
+                                      : -v;
+      const std::array<SqlValue, 2> row{
+          SqlValue::Integer(v),
+          idx % 2U == 0U ? SqlValue::Integer(second) : SqlValue{},
+      };
+      RequireStatus(queue.EnqueueRow(row));
+    }
+    EXPECT_FALSE(queue.file_backed());
+    std::array<SqlValue, 2> out{SqlValue{}, SqlValue{}};
+    for (std::size_t idx = 0U; idx < kTestInts.size(); ++idx) {
+      const std::int64_t v = kTestInts[idx];
+      const std::int64_t second = v == std::numeric_limits<std::int64_t>::min()
+                                      ? std::numeric_limits<std::int64_t>::max()
+                                      : -v;
+      ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+      ASSERT_TRUE(out[0].integer_value().has_value());
+      EXPECT_EQ(v, *out[0].integer_value());
+      if (idx % 2U == 0U) {
+        ASSERT_TRUE(out[1].integer_value().has_value());
+        EXPECT_EQ(second, *out[1].integer_value());
+      } else {
+        EXPECT_EQ(SqlValueType::Null, out[1].type());
+      }
+    }
+    EXPECT_FALSE(TakeValue(queue.PopFirst(out)));
   }
 
   // 2. Mid-stream spill from in-memory FIFO queue to B-tree preserves strict FIFO order.

@@ -2,10 +2,12 @@
 #define MODERN_SQLITE_SRC_TEMPORARY_STORAGE_EPHEMERAL_RELATION_INTERNAL_HPP_
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <optional>
@@ -15,7 +17,9 @@
 #include <string_view>
 #include <vector>
 
+#include "../runtime/sql_value_access.hpp"
 #include "modern_sqlite/base/bytes.hpp"
+#include "modern_sqlite/base/coding.hpp"
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/format/record_codec.hpp"
 #include "modern_sqlite/runtime/collation.hpp"
@@ -494,6 +498,160 @@ struct EphemeralMemoryBackend {
   return {};
 }
 
+template <bool HasSeq>
+[[nodiscard]] inline ByteView TryEncodeValuesStackImpl(std::int64_t seq,
+                                                       std::span<const SqlValue> values,
+                                                       bool allow_const,
+                                                       std::array<std::byte, 256>& buf) noexcept {
+  const std::size_t n = values.size();
+  if constexpr (HasSeq) {
+    if (n > 15U) {
+      return {};
+    }
+  } else {
+    if (n == 0U || n > 16U) {
+      return {};
+    }
+  }
+  const RecordIntSpec seq_spec = HasSeq ? SelectRecordIntSpec(seq, allow_const) : RecordIntSpec{};
+  std::size_t total_st_bytes = HasSeq ? 1U : 0U;  // seq serial_type is always <= 9 (< 0x80)
+  std::size_t total_body_bytes = HasSeq ? seq_spec.byte_len : 0U;
+  std::array<std::uint64_t, 16> serial_types;  // NOLINT(cppcoreguidelines-pro-type-member-init)
+  std::array<std::uint8_t, 16> st_vlens;       // NOLINT(cppcoreguidelines-pro-type-member-init)
+  std::array<std::uint8_t, 16> int_lens;       // NOLINT(cppcoreguidelines-pro-type-member-init)
+  for (std::size_t i = 0U; i < n; ++i) {
+    const SqlValue& v = values[i];
+    std::uint64_t st = 0U;
+    std::size_t body = 0U;
+    switch (v.type()) {
+      case SqlValueType::Null:
+        break;
+      case SqlValueType::Integer: {
+        const RecordIntSpec spec = SelectRecordIntSpec(SqlValueAccess::Integer(v), allow_const);
+        st = spec.serial_type;
+        body = spec.byte_len;
+        int_lens[i] = spec.byte_len;
+        break;
+      }
+      case SqlValueType::Real: {
+        const double d = SqlValueAccess::Real(v);
+        if (!std::isnan(d)) {
+          st = 7U;
+          body = 8U;
+        }
+        break;
+      }
+      case SqlValueType::Text: {
+        const std::size_t len = SqlValueAccess::Text(v).bytes().size();
+        if (len > 240U) {
+          return {};
+        }
+        st = 13U + (2U * len);
+        body = len;
+        break;
+      }
+      case SqlValueType::Blob: {
+        const std::size_t len = SqlValueAccess::Blob(v).size();
+        if (len > 240U) {
+          return {};
+        }
+        st = 12U + (2U * len);
+        body = len;
+        break;
+      }
+    }
+    const std::uint8_t vlen = st < 0x80U ? 1U : (st < 0x4000U ? 2U : 0U);
+    if (vlen == 0U) {
+      return {};
+    }
+    serial_types[i] = st;
+    st_vlens[i] = vlen;
+    total_st_bytes += vlen;
+    total_body_bytes += body;
+  }
+  const std::size_t hdr_vlen = (total_st_bytes + 1U) < 0x80U ? 1U : 2U;
+  const std::size_t hdr_len = hdr_vlen + total_st_bytes;
+  const std::size_t total_size = hdr_len + total_body_bytes;
+  if (total_size > buf.size()) {
+    return {};
+  }
+  std::size_t pos = 0U;
+  if (hdr_vlen == 1U) {
+    buf[pos++] = static_cast<std::byte>(hdr_len);
+  } else {
+    buf[pos++] = static_cast<std::byte>(0x80U | ((hdr_len >> 7U) & 0x7FU));
+    buf[pos++] = static_cast<std::byte>(hdr_len & 0x7FU);
+  }
+  if constexpr (HasSeq) {
+    buf[pos++] = static_cast<std::byte>(seq_spec.serial_type);
+  }
+  for (std::size_t i = 0U; i < n; ++i) {
+    const std::uint64_t st = serial_types[i];
+    if (st_vlens[i] == 1U) {
+      buf[pos++] = static_cast<std::byte>(st);
+    } else {
+      buf[pos++] = static_cast<std::byte>(0x80U | ((st >> 7U) & 0x7FU));
+      buf[pos++] = static_cast<std::byte>(st & 0x7FU);
+    }
+  }
+  if constexpr (HasSeq) {
+    EncodeRecordSignedInt(buf.data() + pos, seq, seq_spec.byte_len);
+    pos += seq_spec.byte_len;
+  }
+  for (std::size_t i = 0U; i < n; ++i) {
+    const SqlValue& v = values[i];
+    switch (v.type()) {
+      case SqlValueType::Null:
+        break;
+      case SqlValueType::Integer:
+        EncodeRecordSignedInt(buf.data() + pos, SqlValueAccess::Integer(v), int_lens[i]);
+        pos += int_lens[i];
+        break;
+      case SqlValueType::Real: {
+        const double d = SqlValueAccess::Real(v);
+        if (!std::isnan(d)) {
+          StoreBigEndian<std::uint64_t>(MutableByteView{buf}.subspan(pos, 8U).first<8U>(),
+                                        std::bit_cast<std::uint64_t>(d));
+          pos += 8U;
+        }
+        break;
+      }
+      case SqlValueType::Text: {
+        const std::string_view sv = SqlValueAccess::Text(v).bytes();
+        if (!sv.empty()) {
+          std::memcpy(buf.data() + pos, sv.data(), sv.size());
+          pos += sv.size();
+        }
+        break;
+      }
+      case SqlValueType::Blob: {
+        const ByteView bv = SqlValueAccess::Blob(v);
+        if (!bv.empty()) {
+          std::memcpy(buf.data() + pos, bv.data(), bv.size());
+          pos += bv.size();
+        }
+        break;
+      }
+    }
+  }
+  return ByteView{buf.data(), total_size};
+}
+
+[[nodiscard]] inline ByteView TryEncodeValuesStack(std::span<const SqlValue> values,
+                                                   bool allow_const,
+                                                   std::array<std::byte, 256>& buf) noexcept {
+  return TryEncodeValuesStackImpl<false>(0, values, allow_const, buf);
+}
+
+// Directly encodes `[seq, values...]` into `buf` without allocating or populating scratch
+// SqlValues.
+[[nodiscard]] inline ByteView TryEncodeSeqValuesStack(std::int64_t seq,
+                                                      std::span<const SqlValue> values,
+                                                      bool allow_const,
+                                                      std::array<std::byte, 256>& buf) noexcept {
+  return TryEncodeValuesStackImpl<true>(seq, values, allow_const, buf);
+}
+
 }  // namespace modern_sqlite::ephemeral_detail
 
 namespace modern_sqlite {
@@ -659,6 +817,12 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
   [[nodiscard]] Status LoadNullPresence();
   [[nodiscard]] Result<EphemeralInsertResult> InsertBtree(ByteView record,
                                                           EphemeralInsertMode mode);
+  [[nodiscard]] Status AppendSequencedRow(std::span<const SqlValue> values,
+                                          std::string_view duplicate_error, bool try_memory = true);
+  [[nodiscard]] Result<bool> PopFirstFromMemory(std::size_t payload_count,
+                                                std::span<SqlValue> output);
+  [[nodiscard]] Result<bool> PopFirstFromBtree(std::size_t payload_count,
+                                               std::span<SqlValue> output);
 
   EphemeralRelationDescriptor descriptor;
   temporary_storage_detail::StatementState* statement_state;
