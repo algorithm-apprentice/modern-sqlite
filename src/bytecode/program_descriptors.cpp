@@ -900,54 +900,67 @@ ProgramResult<void> CheckExecutionMetadata(const ProgramInput& input) {
   return {};
 }
 
-ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra_databases_out) {
-  bool uses_extra_databases = false;
-  const auto check_ordering_columns = [&](std::span<const OrderingColumnMetadata> columns,
-                                          std::size_t descriptor_index) -> ProgramResult<void> {
-    for (const OrderingColumnMetadata& column : columns) {
-      if (column.collation.value() >= input.symbols.size() || !IsValid(column.order) ||
-          !IsValid(column.null_placement)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor,
-                                       ProgramError::kNoInstruction, descriptor_index));
-      }
-    }
-    return {};
-  };
-  const auto check_ordering_descriptor = [&](const OrderingRecordDescriptor& descriptor,
-                                             std::size_t descriptor_index, bool relation = false,
-                                             bool sorter = false) -> ProgramResult<void> {
-    const bool probe_membership =
-        descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
-        descriptor.relation_purpose == RelationPurpose::ScopedMembership;
-    const bool lookup = descriptor.relation_purpose == RelationPurpose::Lookup ||
-                        descriptor.relation_purpose == RelationPurpose::OrderedLookup;
-    const bool materialized = descriptor.relation_purpose == RelationPurpose::Materialized;
-    const bool queue = descriptor.relation_purpose == RelationPurpose::Queue;
-    if (descriptor.field_count == 0U || descriptor.key_field_count == 0U ||
-        descriptor.key_field_count > descriptor.field_count ||
-        descriptor.key_columns.size() != descriptor.key_field_count ||
-        (lookup && descriptor.key_field_count != descriptor.field_count) ||
-        (descriptor.relation_purpose != RelationPurpose::Membership &&
-         (!relation || (!lookup && !probe_membership && !materialized && !queue))) ||
-        (descriptor.track_nulls && !probe_membership) ||
-        (probe_membership &&
-         (descriptor.field_count != 1U ||
-          descriptor.key_columns.front().order != BytecodeSortOrder::Ascending ||
-          descriptor.key_columns.front().null_placement != BytecodeNullPlacement::First)) ||
-        (materialized &&
-         (descriptor.field_count >= kMaximumRecordFieldCount || descriptor.key_field_count != 1U ||
-          descriptor.key_columns.front().order != BytecodeSortOrder::Ascending ||
-          descriptor.key_columns.front().null_placement != BytecodeNullPlacement::First)) ||
-        (queue && (descriptor.field_count >= kMaximumRecordFieldCount ||
-                   descriptor.key_columns.back().order != BytecodeSortOrder::Ascending ||
-                   descriptor.key_columns.back().null_placement != BytecodeNullPlacement::First)) ||
-        (descriptor.index_refill_cursor.has_value() && !sorter)) {
+namespace {
+
+ProgramResult<void> CheckOrderingColumns(const ProgramInput& input,
+                                         std::span<const OrderingColumnMetadata> columns,
+                                         std::size_t descriptor_index) {
+  for (const OrderingColumnMetadata& column : columns) {
+    if (column.collation.value() >= input.symbols.size() || !IsValid(column.order) ||
+        !IsValid(column.null_placement)) {
       return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor,
                                      ProgramError::kNoInstruction, descriptor_index));
     }
-    return check_ordering_columns(descriptor.key_columns, descriptor_index);
-  };
+  }
+  return {};
+}
 
+enum class OrderingDescriptorContext : std::uint8_t {
+  TopN,
+  Relation,
+  Sorter,
+};
+
+ProgramResult<void> CheckOrderingDescriptor(
+    const ProgramInput& input, const OrderingRecordDescriptor& descriptor,
+    std::size_t descriptor_index,
+    OrderingDescriptorContext context = OrderingDescriptorContext::TopN) {
+  const bool relation = context == OrderingDescriptorContext::Relation;
+  const bool sorter = context == OrderingDescriptorContext::Sorter;
+  const bool probe_membership =
+      descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
+      descriptor.relation_purpose == RelationPurpose::ScopedMembership;
+  const bool lookup = descriptor.relation_purpose == RelationPurpose::Lookup ||
+                      descriptor.relation_purpose == RelationPurpose::OrderedLookup;
+  const bool materialized = descriptor.relation_purpose == RelationPurpose::Materialized;
+  const bool queue = descriptor.relation_purpose == RelationPurpose::Queue;
+  if (descriptor.field_count == 0U || descriptor.key_field_count == 0U ||
+      descriptor.key_field_count > descriptor.field_count ||
+      descriptor.key_columns.size() != descriptor.key_field_count ||
+      (lookup && descriptor.key_field_count != descriptor.field_count) ||
+      (descriptor.relation_purpose != RelationPurpose::Membership &&
+       (!relation || (!lookup && !probe_membership && !materialized && !queue))) ||
+      (descriptor.track_nulls && !probe_membership) ||
+      (probe_membership &&
+       (descriptor.field_count != 1U ||
+        descriptor.key_columns.front().order != BytecodeSortOrder::Ascending ||
+        descriptor.key_columns.front().null_placement != BytecodeNullPlacement::First)) ||
+      (materialized &&
+       (descriptor.field_count >= kMaximumRecordFieldCount || descriptor.key_field_count != 1U ||
+        descriptor.key_columns.front().order != BytecodeSortOrder::Ascending ||
+        descriptor.key_columns.front().null_placement != BytecodeNullPlacement::First)) ||
+      (queue && (descriptor.field_count >= kMaximumRecordFieldCount ||
+                 descriptor.key_columns.back().order != BytecodeSortOrder::Ascending ||
+                 descriptor.key_columns.back().null_placement != BytecodeNullPlacement::First)) ||
+      (descriptor.index_refill_cursor.has_value() && !sorter)) {
+    return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor,
+                                   ProgramError::kNoInstruction, descriptor_index));
+  }
+  return CheckOrderingColumns(input, descriptor.key_columns, descriptor_index);
+}
+
+ProgramResult<void> CheckReadCursorDescriptors(const ProgramInput& input,
+                                               bool& uses_extra_databases) {
   for (std::size_t cursor_index = 0; cursor_index < input.cursors.size(); ++cursor_index) {
     const auto& cursor = input.cursors[cursor_index];
     if (cursor.database_index != 0U) {
@@ -1056,26 +1069,24 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
       }
     }
   }
-  const std::size_t aux_non_agg_descriptors =
-      input.write_cursors.size() | input.sorters.size() | input.top_ns.size() |
-      input.hash_groups.size() | input.hash_joins.size() | input.relations.size() |
-      input.record_comparisons.size() | input.windows.size() | input.conflict_deletes.size() |
-      input.subroutines.size() | input.coroutines.size();
-  if (aux_non_agg_descriptors == 0U) [[likely]] {
-    for (std::size_t aggregate_index = 0; aggregate_index < input.aggregates.size();
-         ++aggregate_index) {
-      const AggregateDescriptor& descriptor = input.aggregates[aggregate_index];
-      if (descriptor.function.value() >= input.symbols.size() ||
-          descriptor.collation.value() >= input.symbols.size()) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregateDescriptor,
-                                       ProgramError::kNoInstruction, aggregate_index));
-      }
+  return {};
+}
+
+ProgramResult<void> CheckAggregateDescriptors(const ProgramInput& input) {
+  for (std::size_t aggregate_index = 0; aggregate_index < input.aggregates.size();
+       ++aggregate_index) {
+    const AggregateDescriptor& descriptor = input.aggregates[aggregate_index];
+    if (descriptor.function.value() >= input.symbols.size() ||
+        descriptor.collation.value() >= input.symbols.size()) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregateDescriptor,
+                                     ProgramError::kNoInstruction, aggregate_index));
     }
-    if (uses_extra_databases_out != nullptr) {
-      *uses_extra_databases_out = uses_extra_databases;
-    }
-    return {};
   }
+  return {};
+}
+
+ProgramResult<void> CheckWriteCursorDescriptors(const ProgramInput& input,
+                                                bool& uses_extra_databases) {
   for (std::size_t cursor_index = 0; cursor_index < input.write_cursors.size(); ++cursor_index) {
     const WriteCursorDescriptor& cursor = input.write_cursors[cursor_index];
     if (cursor.database_index != 0U) {
@@ -1141,16 +1152,23 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
       }
     }
   }
+  return {};
+}
+
+ProgramResult<void> CheckSorterDescriptors(const ProgramInput& input) {
   std::vector<bool> index_refill_targets;
   for (std::size_t sorter_index = 0; sorter_index < input.sorters.size(); ++sorter_index) {
     const OrderingRecordDescriptor& sorter = input.sorters[sorter_index];
-    if (auto checked = check_ordering_descriptor(sorter, sorter_index, false, true); !checked) {
+    if (auto checked =
+            CheckOrderingDescriptor(input, sorter, sorter_index, OrderingDescriptorContext::Sorter);
+        !checked) {
       return checked;
     }
-    if (!sorter.index_refill_cursor.has_value()) {
+    const std::optional<WriteCursorId> refill = sorter.index_refill_cursor;
+    if (!refill.has_value()) {
       continue;
     }
-    const std::size_t target = sorter.index_refill_cursor->value();
+    const std::size_t target = refill->value();
     const auto invalid_refill = [&]() {
       return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor,
                                      ProgramError::kNoInstruction, sorter_index));
@@ -1195,12 +1213,10 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
     }
     index_refill_targets[target] = true;
   }
-  for (std::size_t top_n_index = 0; top_n_index < input.top_ns.size(); ++top_n_index) {
-    if (auto checked = check_ordering_descriptor(input.top_ns[top_n_index], top_n_index);
-        !checked) {
-      return checked;
-    }
-  }
+  return {};
+}
+
+ProgramResult<void> CheckHashGroupDescriptors(const ProgramInput& input) {
   for (std::size_t hg_index = 0; hg_index < input.hash_groups.size(); ++hg_index) {
     const HashGroupDescriptor& hg = input.hash_groups[hg_index];
     if (hg.key_columns.empty() ||
@@ -1210,7 +1226,7 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
       return std::unexpected(ErrorAt(ProgramErrorCode::InvalidHashGroupDescriptor,
                                      ProgramError::kNoInstruction, hg_index));
     }
-    if (auto checked = check_ordering_columns(hg.key_columns, hg_index); !checked) {
+    if (auto checked = CheckOrderingColumns(input, hg.key_columns, hg_index); !checked) {
       return checked;
     }
     std::size_t expected_step = hg.key_columns.size();
@@ -1243,6 +1259,10 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
                                      ProgramError::kNoInstruction, hg_index));
     }
   }
+  return {};
+}
+
+ProgramResult<void> CheckHashJoinDescriptors(const ProgramInput& input) {
   for (std::size_t hj_index = 0; hj_index < input.hash_joins.size(); ++hj_index) {
     const HashJoinDescriptor& hj = input.hash_joins[hj_index];
     if (hj.key_columns.empty() ||
@@ -1257,7 +1277,7 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
                                        ProgramError::kNoInstruction, hj_index));
       }
     }
-    if (auto checked = check_ordering_columns(hj.key_columns, hj_index); !checked) {
+    if (auto checked = CheckOrderingColumns(input, hj.key_columns, hj_index); !checked) {
       return checked;
     }
     std::size_t total_fields = hj.key_columns.size();
@@ -1267,13 +1287,10 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
                                      ProgramError::kNoInstruction, hj_index));
     }
   }
-  for (std::size_t relation_index = 0; relation_index < input.relations.size(); ++relation_index) {
-    if (auto checked =
-            check_ordering_descriptor(input.relations[relation_index], relation_index, true);
-        !checked) {
-      return checked;
-    }
-  }
+  return {};
+}
+
+ProgramResult<void> CheckRecordComparisonDescriptors(const ProgramInput& input) {
   for (std::size_t comparison_index = 0; comparison_index < input.record_comparisons.size();
        ++comparison_index) {
     const RecordComparisonDescriptor& descriptor = input.record_comparisons[comparison_index];
@@ -1286,21 +1303,32 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
                                      ProgramError::kNoInstruction, comparison_index));
     }
     for (const RecordComparisonColumnMetadata& key : descriptor.key_columns) {
-      if (auto checked = check_ordering_columns(std::span{&key.ordering, 1}, comparison_index);
+      if (auto checked = CheckOrderingColumns(input, std::span{&key.ordering, 1}, comparison_index);
           !checked) {
         return checked;
       }
     }
   }
-  for (std::size_t aggregate_index = 0; aggregate_index < input.aggregates.size();
-       ++aggregate_index) {
-    const AggregateDescriptor& descriptor = input.aggregates[aggregate_index];
-    if (descriptor.function.value() >= input.symbols.size() ||
-        descriptor.collation.value() >= input.symbols.size()) {
+  return {};
+}
+
+ProgramResult<void> CheckWindowColumnKeys(const ProgramInput& input, const WindowDescriptor& win,
+                                          std::span<const WindowColumnKeyDescriptor> keys,
+                                          std::size_t win_index) {
+  for (const WindowColumnKeyDescriptor& key : keys) {
+    if (!IsValid(key.order) || !IsValid(key.null_placement)) {
+      return std::unexpected(
+          ErrorAt(ProgramErrorCode::InvalidEnumValue, ProgramError::kNoInstruction, win_index));
+    }
+    if (key.field_index >= win.input_field_count || key.collation.value() >= input.symbols.size()) {
       return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregateDescriptor,
-                                     ProgramError::kNoInstruction, aggregate_index));
+                                     ProgramError::kNoInstruction, win_index));
     }
   }
+  return {};
+}
+
+ProgramResult<void> CheckWindowDescriptors(const ProgramInput& input) {
   for (std::size_t win_index = 0; win_index < input.windows.size(); ++win_index) {
     const WindowDescriptor& win = input.windows[win_index];
     if (win.input_field_count == 0U || win.passthrough_count > win.input_field_count ||
@@ -1360,27 +1388,11 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
         return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregateDescriptor,
                                        ProgramError::kNoInstruction, win_index));
       }
-      for (const WindowColumnKeyDescriptor& key : inv.partition_by) {
-        if (!IsValid(key.order) || !IsValid(key.null_placement)) {
-          return std::unexpected(
-              ErrorAt(ProgramErrorCode::InvalidEnumValue, ProgramError::kNoInstruction, win_index));
-        }
-        if (key.field_index >= win.input_field_count ||
-            key.collation.value() >= input.symbols.size()) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregateDescriptor,
-                                         ProgramError::kNoInstruction, win_index));
-        }
+      if (auto checked = CheckWindowColumnKeys(input, win, inv.partition_by, win_index); !checked) {
+        return checked;
       }
-      for (const WindowColumnKeyDescriptor& key : inv.order_by) {
-        if (!IsValid(key.order) || !IsValid(key.null_placement)) {
-          return std::unexpected(
-              ErrorAt(ProgramErrorCode::InvalidEnumValue, ProgramError::kNoInstruction, win_index));
-        }
-        if (key.field_index >= win.input_field_count ||
-            key.collation.value() >= input.symbols.size()) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregateDescriptor,
-                                         ProgramError::kNoInstruction, win_index));
-        }
+      if (auto checked = CheckWindowColumnKeys(input, win, inv.order_by, win_index); !checked) {
+        return checked;
       }
       for (const std::uint32_t arg : inv.argument_fields) {
         if (arg >= win.input_field_count) {
@@ -1390,6 +1402,10 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
       }
     }
   }
+  return {};
+}
+
+ProgramResult<void> CheckConflictDeleteDescriptors(const ProgramInput& input) {
   for (std::size_t cd_index = 0; cd_index < input.conflict_deletes.size(); ++cd_index) {
     const ConflictDeleteDescriptor& desc = input.conflict_deletes[cd_index];
     if (desc.table_cursor.value() >= input.write_cursors.size()) {
@@ -1428,6 +1444,67 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra
         }
       }
     }
+  }
+  return {};
+}
+
+}  // namespace
+
+ProgramResult<void> CheckDescriptors(const ProgramInput& input, bool* uses_extra_databases_out) {
+  bool uses_extra_databases = false;
+  if (auto checked = CheckReadCursorDescriptors(input, uses_extra_databases); !checked) {
+    return checked;
+  }
+  const std::size_t aux_non_agg_descriptors =
+      input.write_cursors.size() | input.sorters.size() | input.top_ns.size() |
+      input.hash_groups.size() | input.hash_joins.size() | input.relations.size() |
+      input.record_comparisons.size() | input.windows.size() | input.conflict_deletes.size() |
+      input.subroutines.size() | input.coroutines.size();
+  if (aux_non_agg_descriptors == 0U) [[likely]] {
+    if (auto checked = CheckAggregateDescriptors(input); !checked) {
+      return checked;
+    }
+    if (uses_extra_databases_out != nullptr) {
+      *uses_extra_databases_out = uses_extra_databases;
+    }
+    return {};
+  }
+  if (auto checked = CheckWriteCursorDescriptors(input, uses_extra_databases); !checked) {
+    return checked;
+  }
+  if (auto checked = CheckSorterDescriptors(input); !checked) {
+    return checked;
+  }
+  for (std::size_t top_n_index = 0; top_n_index < input.top_ns.size(); ++top_n_index) {
+    if (auto checked = CheckOrderingDescriptor(input, input.top_ns[top_n_index], top_n_index);
+        !checked) {
+      return checked;
+    }
+  }
+  if (auto checked = CheckHashGroupDescriptors(input); !checked) {
+    return checked;
+  }
+  if (auto checked = CheckHashJoinDescriptors(input); !checked) {
+    return checked;
+  }
+  for (std::size_t relation_index = 0; relation_index < input.relations.size(); ++relation_index) {
+    if (auto checked = CheckOrderingDescriptor(input, input.relations[relation_index],
+                                               relation_index, OrderingDescriptorContext::Relation);
+        !checked) {
+      return checked;
+    }
+  }
+  if (auto checked = CheckRecordComparisonDescriptors(input); !checked) {
+    return checked;
+  }
+  if (auto checked = CheckAggregateDescriptors(input); !checked) {
+    return checked;
+  }
+  if (auto checked = CheckWindowDescriptors(input); !checked) {
+    return checked;
+  }
+  if (auto checked = CheckConflictDeleteDescriptors(input); !checked) {
+    return checked;
   }
   if (uses_extra_databases_out != nullptr) {
     *uses_extra_databases_out = uses_extra_databases;
