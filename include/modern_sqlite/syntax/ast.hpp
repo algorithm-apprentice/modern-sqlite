@@ -486,110 +486,86 @@ struct Expression {
   ExpressionPayload payload;
 };
 
+namespace syntax_detail {
+void ForEachDirectExpressionChildErased(const Expression& expr, void* context,
+                                        void (*visit)(void*, ExpressionId));
+
+template <typename T, std::size_t I = 0U>
+consteval std::size_t ExprPayloadIndexOf() noexcept {
+  if constexpr (I >= std::variant_size_v<ExpressionPayload>) {
+    return std::variant_size_v<ExpressionPayload>;
+  } else if constexpr (std::is_same_v<T, std::variant_alternative_t<I, ExpressionPayload>>) {
+    return I;
+  } else {
+    return ExprPayloadIndexOf<T, I + 1U>();
+  }
+}
+}  // namespace syntax_detail
+
 // Visits direct ExpressionId children of expr; does not descend into SubqueryExpression::query or
 // FunctionCallExpression::over (WindowSpecification).
 template <typename Fn>
 void ForEachDirectExpressionChild(const Expression& expr, Fn&& fn) {
-  std::visit(
-      [&](const auto& payload) {
-        using P = std::decay_t<decltype(payload)>;
-        if constexpr (std::is_same_v<P, UnaryExpression> || std::is_same_v<P, CollateExpression> ||
-                      std::is_same_v<P, CastExpression> || std::is_same_v<P, NullTestExpression>) {
-          fn(payload.operand);
-        } else if constexpr (std::is_same_v<P, ParenthesizedExpression>) {
-          fn(payload.inner);
-        } else if constexpr (std::is_same_v<P, BinaryExpression>) {
-          fn(payload.left);
-          fn(payload.right);
-          if (payload.escape.has_value()) {
-            fn(*payload.escape);
-          }
-        } else if constexpr (std::is_same_v<P, BetweenExpression>) {
-          fn(payload.operand);
-          fn(payload.low);
-          fn(payload.high);
-        } else if constexpr (std::is_same_v<P, CaseExpression>) {
-          if (payload.base.has_value()) {
-            fn(*payload.base);
-          }
-          for (const CaseWhenClause& br : payload.branches) {
-            fn(br.when);
-            fn(br.then);
-          }
-          if (payload.else_expression.has_value()) {
-            fn(*payload.else_expression);
-          }
-        } else if constexpr (std::is_same_v<P, InExpression>) {
-          fn(payload.operand);
-          for (const ExpressionId v : payload.values) {
-            fn(v);
-          }
-        } else if constexpr (std::is_same_v<P, FunctionCallExpression>) {
-          for (const ExpressionId arg : payload.arguments) {
-            fn(arg);
-          }
-          for (const OrderingTerm& ord : payload.order_by) {
-            fn(ord.expression);
-          }
-          if (payload.filter.has_value()) {
-            fn(*payload.filter);
-          }
-        } else if constexpr (std::is_same_v<P, RaiseExpression>) {
-          if (payload.message.has_value()) {
-            fn(*payload.message);
-          }
-        }
-      },
-      expr.payload);
+  auto callback = [&fn](ExpressionId child) { fn(child); };
+  syntax_detail::ForEachDirectExpressionChildErased(
+      expr, &callback,
+      +[](void* ctx, ExpressionId child) { (*static_cast<decltype(callback)*>(ctx))(child); });
 }
 
 [[nodiscard]] bool IsPatternOperation(BinaryOperator operation) noexcept;
 template <typename ChildPresence>
 [[nodiscard]] bool ExpressionHasLocalFunction(const Expression& expression,
                                               const ChildPresence& child_presence) {
-  return std::visit(
-      [&](const auto& payload) -> bool {
-        using Payload = std::decay_t<decltype(payload)>;
-        if constexpr (std::is_same_v<Payload, FunctionCallExpression>) {
+  switch (expression.payload.index()) {
+    case syntax_detail::ExprPayloadIndexOf<FunctionCallExpression>():
+      return true;
+    case syntax_detail::ExprPayloadIndexOf<LiteralExpression>(): {
+      const auto kind = std::get_if<LiteralExpression>(&expression.payload)->kind;
+      return kind == LiteralKind::CurrentDate || kind == LiteralKind::CurrentTime ||
+             kind == LiteralKind::CurrentTimestamp;
+    }
+    case syntax_detail::ExprPayloadIndexOf<UnaryExpression>():
+      return child_presence(std::get_if<UnaryExpression>(&expression.payload)->operand);
+    case syntax_detail::ExprPayloadIndexOf<CastExpression>():
+      return child_presence(std::get_if<CastExpression>(&expression.payload)->operand);
+    case syntax_detail::ExprPayloadIndexOf<NullTestExpression>():
+      return child_presence(std::get_if<NullTestExpression>(&expression.payload)->operand);
+    case syntax_detail::ExprPayloadIndexOf<BetweenExpression>(): {
+      const auto& payload = *std::get_if<BetweenExpression>(&expression.payload);
+      return child_presence(payload.operand) || child_presence(payload.low) ||
+             child_presence(payload.high);
+    }
+    case syntax_detail::ExprPayloadIndexOf<CaseExpression>(): {
+      const auto& payload = *std::get_if<CaseExpression>(&expression.payload);
+      if (payload.base.has_value() && child_presence(*payload.base)) {
+        return true;
+      }
+      for (const CaseWhenClause& branch : payload.branches) {
+        if (child_presence(branch.when) || child_presence(branch.then)) {
           return true;
-        } else if constexpr (std::is_same_v<Payload, LiteralExpression>) {
-          return payload.kind == LiteralKind::CurrentDate ||
-                 payload.kind == LiteralKind::CurrentTime ||
-                 payload.kind == LiteralKind::CurrentTimestamp;
-        } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
-                             std::is_same_v<Payload, CastExpression> ||
-                             std::is_same_v<Payload, NullTestExpression>) {
-          return child_presence(payload.operand);
-        } else if constexpr (std::is_same_v<Payload, BetweenExpression>) {
-          return child_presence(payload.operand) || child_presence(payload.low) ||
-                 child_presence(payload.high);
-        } else if constexpr (std::is_same_v<Payload, CaseExpression>) {
-          if (payload.base.has_value() && child_presence(*payload.base)) {
-            return true;
-          }
-          for (const CaseWhenClause& branch : payload.branches) {
-            if (child_presence(branch.when) || child_presence(branch.then)) {
-              return true;
-            }
-          }
-          return payload.else_expression.has_value() && child_presence(*payload.else_expression);
-        } else if constexpr (std::is_same_v<Payload, CollateExpression>) {
-          // Native COLLATE initializes flags instead of propagating its operand's flags.
-          return false;
-        } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
-          return IsPatternOperation(payload.op) || child_presence(payload.left) ||
-                 child_presence(payload.right);
-        } else if constexpr (std::is_same_v<Payload, ParenthesizedExpression>) {
-          return child_presence(payload.inner);
-        } else if constexpr (std::is_same_v<Payload, InExpression>) {
-          return payload.has_local_function;
-        } else if constexpr (std::is_same_v<Payload, RaiseExpression>) {
-          return payload.message.has_value() && child_presence(*payload.message);
-        } else {
-          return false;
         }
-      },
-      expression.payload);
+      }
+      return payload.else_expression.has_value() && child_presence(*payload.else_expression);
+    }
+    case syntax_detail::ExprPayloadIndexOf<CollateExpression>():
+      // Native COLLATE initializes flags instead of propagating its operand's flags.
+      return false;
+    case syntax_detail::ExprPayloadIndexOf<BinaryExpression>(): {
+      const auto& payload = *std::get_if<BinaryExpression>(&expression.payload);
+      return IsPatternOperation(payload.op) || child_presence(payload.left) ||
+             child_presence(payload.right);
+    }
+    case syntax_detail::ExprPayloadIndexOf<ParenthesizedExpression>():
+      return child_presence(std::get_if<ParenthesizedExpression>(&expression.payload)->inner);
+    case syntax_detail::ExprPayloadIndexOf<InExpression>():
+      return std::get_if<InExpression>(&expression.payload)->has_local_function;
+    case syntax_detail::ExprPayloadIndexOf<RaiseExpression>(): {
+      const auto& payload = *std::get_if<RaiseExpression>(&expression.payload);
+      return payload.message.has_value() && child_presence(*payload.message);
+    }
+    default:
+      return false;
+  }
 }
 
 // Requires validated expression references; does not enter child SELECTs.
@@ -764,52 +740,47 @@ template <typename ExpressionHeight>
     height = std::max(height, expression_height(expression));
   };
   const auto include_core = [&include](const QueryCore& core) {
-    std::visit(
-        [&include](const auto& value) {
-          using Core = std::decay_t<decltype(value)>;
-          if constexpr (std::is_same_v<Core, SelectCore>) {
-            for (const ResultColumn& result : value.result_columns) {
-              include(result.expression);
-            }
-            for (const TableSource& source : value.from) {
-              for (const ExpressionId arg : source.function_arguments) {
-                include(arg);
-              }
-            }
-            if (value.where.has_value()) {
-              include(*value.where);
-            }
-            for (const ExpressionId group : value.group_by) {
-              include(group);
-            }
-            if (value.having.has_value()) {
-              include(*value.having);
-            }
-            for (const NamedWindowDefinition& window : value.windows) {
-              for (const ExpressionId partition : window.specification.partition_by) {
-                include(partition);
-              }
-              for (const OrderingTerm& order : window.specification.order_by) {
-                include(order.expression);
-              }
-              if (window.specification.frame.has_value()) {
-                if (window.specification.frame->start.offset.has_value()) {
-                  include(*window.specification.frame->start.offset);
-                }
-                if (window.specification.frame->end.offset.has_value()) {
-                  include(*window.specification.frame->end.offset);
-                }
-              }
-            }
-          } else {
-            for (const auto& row : value.rows) {
-              for (const ExpressionId expression : row) {
-                include(expression);
-              }
-            }
+    if (const auto* value = std::get_if<SelectCore>(&core); value != nullptr) {
+      for (const ResultColumn& result : value->result_columns) {
+        include(result.expression);
+      }
+      for (const TableSource& source : value->from) {
+        for (const ExpressionId arg : source.function_arguments) {
+          include(arg);
+        }
+      }
+      if (value->where.has_value()) {
+        include(*value->where);
+      }
+      for (const ExpressionId group : value->group_by) {
+        include(group);
+      }
+      if (value->having.has_value()) {
+        include(*value->having);
+      }
+      for (const NamedWindowDefinition& window : value->windows) {
+        for (const ExpressionId partition : window.specification.partition_by) {
+          include(partition);
+        }
+        for (const OrderingTerm& order : window.specification.order_by) {
+          include(order.expression);
+        }
+        if (window.specification.frame.has_value()) {
+          if (window.specification.frame->start.offset.has_value()) {
+            include(*window.specification.frame->start.offset);
           }
-        },
-        core);
+          if (window.specification.frame->end.offset.has_value()) {
+            include(*window.specification.frame->end.offset);
+          }
+        }
+      }
+    } else if (const auto* values = std::get_if<ValuesCore>(&core); values != nullptr) {
+      for (const auto& row : values->rows) {
+        for (const ExpressionId expression : row) {
+          include(expression);
+        }
+      }
+    }
   };
   include_core(query.first);
   for (const CompoundTerm& compound : query.compounds) {

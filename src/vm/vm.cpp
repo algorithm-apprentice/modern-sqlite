@@ -64,7 +64,10 @@ Vm::Impl::Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimi
 Vm::Impl::~Impl() { ClearExecution(); }
 
 void Vm::Impl::DetachForPool() noexcept {
-  ClearExecution();
+  if (execution_dirty_) {
+    ClearExecution();
+  }
+  deferred_sum_overflow_ = false;
   fast_ops_constants_loaded_ = false;
   for (SqlValue& value : registers_) {
     if (value.type() != SqlValueType::Null || value.subtype() != 0U || value.has_pointer()) {

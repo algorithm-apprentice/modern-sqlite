@@ -263,14 +263,14 @@ struct AcquiredDdlTransaction {
   TransactionWriter* writer = nullptr;
 };
 
-template <typename Statement, typename DescribeFn>
+template <typename Statement>
 [[nodiscard]] Result<AcquiredDdlTransaction> AcquireVersionedDdlTransaction(
     Statement& stmt, bool already_recompiled, const VersionedDdlAcquireOptions& opts,
-    DescribeFn&& describe) {
+    VersionedDdlDescriptor (*describe)(const Statement&)) {
   static_cast<void>(already_recompiled);
   bool retried_live_cookie = false;
   while (true) {
-    VersionedDdlDescriptor desc = describe();
+    VersionedDdlDescriptor desc = describe(stmt);
     if (!desc.present) {
       return std::unexpected(
           stmt.Fail(DdlStepInternal(std::string{opts.label} + " execution missing bound command"))
@@ -285,7 +285,7 @@ template <typename Statement, typename DescribeFn>
       if (auto recompiled = stmt.Recompile(); !recompiled.has_value()) {
         return std::unexpected(stmt.Fail(std::move(recompiled.error())).error());
       }
-      desc = describe();
+      desc = describe(stmt);
       if (!desc.present) {
         if (opts.allow_downgrade_to_data_statement) {
           return AcquiredDdlTransaction{.downgraded_to_data_statement = true};
@@ -378,7 +378,7 @@ template <typename Statement, typename DescribeFn>
         return std::unexpected(stmt.Fail(std::move(recompiled.error())).error());
       }
       retried_live_cookie = true;
-      if (opts.allow_downgrade_to_data_statement && !describe().present) {
+      if (opts.allow_downgrade_to_data_statement && !describe(stmt).present) {
         return AcquiredDdlTransaction{.downgraded_to_data_statement = true};
       }
       continue;

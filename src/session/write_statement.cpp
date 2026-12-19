@@ -143,12 +143,16 @@ void WriteStatement::Impl::Reinitialize(std::shared_ptr<WriteSession::State> sha
   cold = std::move(compiled.cold);
   active_statement.reset();
   active_fast_statement.reset();
-  extra_statements.Discard();
+  if (!extra_statements.empty()) [[unlikely]] {
+    extra_statements.Discard();
+  }
   pending_changes.reset();
   pending_deferred_fk.reset();
   pending_deferred_imm_fk.reset();
   candidate_generation.reset();
-  last_error.reset();
+  if (last_error.has_value()) [[unlikely]] {
+    last_error.reset();
+  }
   compiled_fk_config_generation = state != nullptr ? state->fk_config_generation : 0U;
   compiled_registration_generation = state != nullptr ? state->registrations.generation() : 0U;
   metadata_version = 1U;
@@ -1204,13 +1208,13 @@ void WriteStatement::Impl::FinalizeNoThrow(
   const bool had_active = HasActiveStatement() || lifecycle == StatementState::Row;
   deferred_done_after_fast_step = false;
   try {
-    if (execution != nullptr) {
+    if (execution != nullptr && (had_active || execution->vm.state() != VmState::Ready)) {
       [[maybe_unused]] const Status reset = execution->vm.Reset();
     }
     if (success_pending) {
       [[maybe_unused]] const Status completed = CompletePendingSuccess();
     } else {
-      if (!extra_statements.empty()) {
+      if (!extra_statements.empty()) [[unlikely]] {
         [[maybe_unused]] const Status ex_rb = extra_statements.Rollback(ErrorCode::Generic);
       }
       if (active_fast_statement.has_value()) {
@@ -1248,11 +1252,19 @@ void WriteStatement::Impl::FinalizeNoThrow(
   if (program_to_recycle != nullptr) {
     state->recycled_program.TryRecycle(program_to_recycle);
   }
-  cold.reset();
-  extra_statements.Discard();
-  parameter_names.clear();
+  if (cold != nullptr) [[unlikely]] {
+    cold.reset();
+  }
+  if (!extra_statements.empty()) [[unlikely]] {
+    extra_statements.Discard();
+  }
+  if (!parameter_names.empty()) {
+    parameter_names.clear();
+  }
   sql.clear();
-  last_error.reset();
+  if (last_error.has_value()) [[unlikely]] {
+    last_error.reset();
+  }
   lifecycle = StatementState::Finalized;
   fast_step_eligible = false;
   if (released_state != nullptr) {

@@ -202,6 +202,10 @@ struct WriteSession::State final : public session_detail::PragmaVtabSessionHost 
   [[nodiscard]] Status CleanupPreparation();
   [[nodiscard]] Status InitializePrepareCatalog();
   [[nodiscard]] Status RefreshCatalog();
+  [[nodiscard]] Result<session_detail::CompiledStatement> CompileSelectFast(
+      SyntaxTree& tree, bool* schema_check = nullptr);
+  [[nodiscard]] Result<session_detail::CompiledStatement> CompileGeneral(
+      SyntaxTree& tree, bool* schema_check = nullptr);
   [[nodiscard]] Result<session_detail::CompiledStatement> Compile(SyntaxTree& tree,
                                                                   bool* schema_check = nullptr);
 
@@ -357,19 +361,22 @@ struct WriteSession::State final : public session_detail::PragmaVtabSessionHost 
       }
     };
     for (const ReadCursorDescriptor& c : program.cursors()) {
-      if (c.database_index == kMainDatabaseIndex) {
+      if (c.database_index == kMainDatabaseIndex) [[likely]] {
         note_root(c.root_page.value());
       }
     }
-    for (const WriteCursorDescriptor& wc : program.write_cursors()) {
-      if (wc.database_index == kMainDatabaseIndex) {
-        note_root(wc.root_page.value());
+    if (!program.write_cursors().empty()) [[unlikely]] {
+      for (const WriteCursorDescriptor& wc : program.write_cursors()) {
+        if (wc.database_index == kMainDatabaseIndex) {
+          note_root(wc.root_page.value());
+        }
       }
     }
-    if (!program.mutation_result().target_table_name.empty() &&
-        (program.mutation_result().target_schema_name.empty() ||
-         CatalogNamesEqual(program.mutation_result().target_schema_name, "main"))) {
-      NoteTouchedTable(program.mutation_result().target_table_name);
+    if (!program.mutation_result().target_table_name.empty()) [[unlikely]] {
+      if (program.mutation_result().target_schema_name.empty() ||
+          CatalogNamesEqual(program.mutation_result().target_schema_name, "main")) {
+        NoteTouchedTable(program.mutation_result().target_table_name);
+      }
     }
   }
 };
