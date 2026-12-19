@@ -273,7 +273,7 @@ LoweringResult<void> PlanLowerer::InitializeGlobalRepresentatives() {
   if (!null_constant.has_value()) {
     return std::unexpected(null_constant.error());
   }
-  if (read_registers_->rep_vecs.has_value()) {
+  if (read_registers_->rep_vecs != nullptr) {
     for (const RegisterId representative :
          read_registers_->rep_vecs->global_representative_registers) {
       if (auto loaded = Append(LoadConstantInstruction{
@@ -330,7 +330,8 @@ LoweringResult<void> PlanLowerer::CaptureGlobalRepresentatives() {
   if (global_representative_leaves_.empty()) {
     return {};
   }
-  const auto& rep_regs = AssumeValue(read_registers_->rep_vecs).global_representative_registers;
+  assert(read_registers_->rep_vecs != nullptr);
+  const auto& rep_regs = read_registers_->rep_vecs->global_representative_registers;
   for (std::size_t index = 0; index < global_representative_leaves_.size(); ++index) {
     if (auto emitted =
             EmitAggregateExpression(global_representative_leaves_[index], rep_regs[index],

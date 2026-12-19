@@ -65,13 +65,13 @@ LoweringResult<void> PlanLowerer::SetStreamingAggregateCoreContext(const Streami
           !mapped.has_value()) {
         return mapped;
       }
-    } else if (read_registers_->rep_vecs.has_value()) {
+    } else if (read_registers_->rep_vecs != nullptr) {
       read_registers_->rep_vecs->global_representative_registers.clear();
       read_registers_->rep_vecs->global_representative_register_map.clear();
     }
   } else {
     global_representative_leaves_ = {};
-    if (read_registers_->rep_vecs.has_value()) {
+    if (read_registers_->rep_vecs != nullptr) {
       read_registers_->rep_vecs->global_representative_registers.clear();
       read_registers_->rep_vecs->global_representative_register_map.clear();
     }
@@ -81,11 +81,11 @@ LoweringResult<void> PlanLowerer::SetStreamingAggregateCoreContext(const Streami
     const std::size_t need_rep = aggregate_program_->representative_leaves.size();
     const std::size_t need_ret = core.grouped_retained_leaves.size();
     const std::size_t have_rep =
-        read_registers_->rep_vecs.has_value()
+        read_registers_->rep_vecs != nullptr
             ? read_registers_->rep_vecs->streaming_grouped_representative_registers.size()
             : 0U;
     const std::size_t have_ret =
-        read_registers_->rep_vecs.has_value()
+        read_registers_->rep_vecs != nullptr
             ? read_registers_->rep_vecs->streaming_grouped_retained_registers.size()
             : 0U;
     if (have_rep < need_rep || have_ret < need_ret) {
@@ -104,7 +104,7 @@ LoweringResult<void> PlanLowerer::SetStreamingAggregateCoreContext(const Streami
           !mapped.has_value()) {
         return mapped;
       }
-    } else if (read_registers_->rep_vecs.has_value()) {
+    } else if (read_registers_->rep_vecs != nullptr) {
       read_registers_->rep_vecs->grouped_representative_registers.clear();
       read_registers_->rep_vecs->grouped_representative_register_map.clear();
     }
@@ -122,13 +122,13 @@ LoweringResult<void> PlanLowerer::SetStreamingAggregateCoreContext(const Streami
           !mapped.has_value()) {
         return mapped;
       }
-    } else if (read_registers_->rep_vecs.has_value()) {
+    } else if (read_registers_->rep_vecs != nullptr) {
       read_registers_->rep_vecs->grouped_retained_leaf_registers.clear();
       read_registers_->rep_vecs->grouped_sorted_register_map.clear();
     }
     BuildGroupedKeyRegisterMap();
   } else {
-    if (read_registers_->rep_vecs.has_value()) {
+    if (read_registers_->rep_vecs != nullptr) {
       read_registers_->rep_vecs->grouped_representative_registers.clear();
       read_registers_->rep_vecs->grouped_representative_register_map.clear();
       read_registers_->rep_vecs->grouped_retained_leaf_registers.clear();

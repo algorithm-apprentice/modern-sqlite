@@ -67,14 +67,17 @@ struct FastPackedState {
 // CheckInstructions + AnalyzeProgram path so error diagnostics and processed_edge_words remain
 // bit-for-bit identical.
 template <std::size_t kBitWords>
-[[nodiscard]] std::optional<ProgramAnalysis> RunSinglePassVerifyAndDataflowFast(
-    const ProgramInput& input, const ProgramLimits& limits, const FastDataflowConfig& cfg,
-    std::span<FastPackedState> states, std::span<std::uint16_t> worklist) {
+[[nodiscard]] bool RunSinglePassVerifyAndDataflowFast(const ProgramInput& input,
+                                                      const ProgramLimits& limits,
+                                                      const FastDataflowConfig& cfg,
+                                                      std::span<FastPackedState> states,
+                                                      std::span<std::uint16_t> worklist,
+                                                      ProgramAnalysis& analysis_out) {
   static_assert(kBitWords == 1U || kBitWords == (kMaxFastInstructions + 63U) / 64U);
   const Instruction* const insns = input.instructions.data();
   const std::size_t n = input.instructions.size();
   if (n > kBitWords * 64U || states.size() < n || worklist.size() < n) [[unlikely]] {
-    return std::nullopt;
+    return false;
   }
   FastPackedState* const state_ptr = states.data();
   std::uint16_t* const wl_ptr = worklist.data();
@@ -249,7 +252,7 @@ template <std::size_t kBitWords>
             for (std::size_t a = 0U; a < agg_count; ++a) {
               if (GetCap4(caps, agg_base + a) ==
                   static_cast<std::uint8_t>(AggregateCapabilityState::Accumulating)) {
-                return std::nullopt;
+                return false;
               }
             }
           }
@@ -259,7 +262,7 @@ template <std::size_t kBitWords>
         case InstructionKind::LoadConstant: {
           const auto& op = InstructionGet<LoadConstantInstruction>(inst);
           if (op.constant.value() >= const_count || !reg_ok(op.output)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -267,7 +270,7 @@ template <std::size_t kBitWords>
         case InstructionKind::LoadParameter: {
           const auto& op = InstructionGet<LoadParameterInstruction>(inst);
           if (op.parameter.value() >= param_count || !reg_ok(op.output)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -276,7 +279,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<CopyInstruction>(inst);
           if (!reg_ok(op.input) || !reg_ok(op.output) ||
               (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -287,11 +290,11 @@ template <std::size_t kBitWords>
               !range_ok(op.first_output, op.count) ||
               (op.first_input.value() < op.first_output.value() + op.count &&
                op.first_output.value() < op.first_input.value() + op.count)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::uint64_t in_mask = RegRangeMask(op.first_input.value(), op.count);
           if ((regs & in_mask) != in_mask) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= RegRangeMask(op.first_output.value(), op.count);
           break;
@@ -300,7 +303,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<UnaryInstruction>(inst);
           if (!IsValid(op.operation) || !reg_ok(op.input) || !reg_ok(op.output) ||
               (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -309,12 +312,12 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<BinaryInstruction>(inst);
           if (!IsValid(op.operation) || !reg_ok(op.left) || !reg_ok(op.right) || !reg_ok(op.output))
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::uint64_t req =
               (std::uint64_t{1} << op.left.value()) | (std::uint64_t{1} << op.right.value());
           if ((regs & req) != req) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -323,7 +326,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<ApplyAffinityInstruction>(inst);
           if (!IsValid(op.affinity) || !reg_ok(op.input) || !reg_ok(op.output) ||
               (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -332,7 +335,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<MustBeIntegerInstruction>(inst);
           if (!reg_ok(op.input) || !reg_ok(op.output) ||
               (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -341,7 +344,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<RealAffinityInstruction>(inst);
           if (!reg_ok(op.input) || !reg_ok(op.output) ||
               (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -350,7 +353,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<RealStorageAffinityInstruction>(inst);
           if (!reg_ok(op.input) || !reg_ok(op.output) ||
               (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -359,7 +362,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<CastInstruction>(inst);
           if (!IsValid(op.target) || !reg_ok(op.input) || !reg_ok(op.output) ||
               (regs & (std::uint64_t{1} << op.input.value())) == 0ULL) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -369,7 +372,7 @@ template <std::size_t kBitWords>
           if (!IsValid(op.comparison) || !IsValid(op.affinity) ||
               op.collation.value() >= sym_count || !reg_ok(op.left) || !reg_ok(op.right) ||
               !reg_ok(op.output)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           if (op.collation.value() < 64U) [[likely]] {
             compare_collation_mask |= (std::uint64_t{1} << op.collation.value());
@@ -379,7 +382,7 @@ template <std::size_t kBitWords>
           const std::uint64_t req =
               (std::uint64_t{1} << op.left.value()) | (std::uint64_t{1} << op.right.value());
           if ((regs & req) != req) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -387,16 +390,16 @@ template <std::size_t kBitWords>
         case InstructionKind::CompareRecords: {
           const auto& op = InstructionGet<CompareRecordsInstruction>(inst);
           if (op.comparison.value() >= cmp_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const RecordComparisonDescriptor& cmp_desc = cmps_ptr[op.comparison.value()];
           if (!range_ok(op.left_first, cmp_desc.field_count) ||
               !range_ok(op.right_first, cmp_desc.field_count) || !reg_ok(op.output)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const auto& keys = cmp_desc.key_columns;
           if (keys.size() > remaining_edge_words) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           remaining_edge_words -= keys.size();
           for (const RecordComparisonColumnMetadata& key : keys) {
@@ -404,7 +407,7 @@ template <std::size_t kBitWords>
                 (std::uint64_t{1} << (op.left_first.value() + key.field_index)) |
                 (std::uint64_t{1} << (op.right_first.value() + key.field_index));
             if ((regs & req) != req) [[unlikely]] {
-              return std::nullopt;
+              return false;
             }
           }
           regs |= (std::uint64_t{1} << op.output.value());
@@ -414,12 +417,12 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<CallScalarInstruction>(inst);
           if (op.function.value() >= sym_count || op.collation.value() >= sym_count ||
               !range_ok(op.first_argument, op.argument_count) || !reg_ok(op.output)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           has_scalar_calls = true;
           const std::uint64_t req = RegRangeMask(op.first_argument.value(), op.argument_count);
           if ((regs & req) != req) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -430,7 +433,7 @@ template <std::size_t kBitWords>
               op.field.value() >= cursors_ptr[op.cursor.value()].fields.size() ||
               op.function.value() >= sym_count || !reg_ok(op.argument) || !reg_ok(op.output) ||
               GetCur2(curs, op.cursor.value()) != CursorState::Positioned) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           has_scalar_calls = true;
           regs |=
@@ -443,11 +446,11 @@ template <std::size_t kBitWords>
               !reg_ok(op.output) ||
               (op.output.value() >= op.first_value.value() &&
                op.output.value() - op.first_value.value() < op.value_count)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::uint64_t req = RegRangeMask(op.first_value.value(), op.value_count);
           if ((regs & req) != req) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -458,7 +461,7 @@ template <std::size_t kBitWords>
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -469,7 +472,7 @@ template <std::size_t kBitWords>
               (regs & (std::uint64_t{1} << op.input.value())) == 0ULL ||
               !merge_edge(op.target.value(),
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           break;
         }
@@ -478,7 +481,7 @@ template <std::size_t kBitWords>
           if (op.site.value() >= input.once_site_count ||
               !merge_edge(op.already_seen_target.value(),
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           break;
         }
@@ -486,22 +489,22 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<ResultRowInstruction>(inst);
           if (input.statement_kind != ProgramStatementKind::Select || op.count != res_col_count ||
               !range_ok(op.first, op.count)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::uint64_t req = RegRangeMask(op.first.value(), op.count);
           if ((regs & req) != req) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           break;
         }
         case InstructionKind::OpenRead: {
           const std::size_t c = InstructionGet<OpenReadCursorInstruction>(inst).cursor.value();
           if (c >= read_cursor_count || GetCur2(curs, c) != CursorState::Closed) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           if (const auto rel = cursors_ptr[c].relation; rel.has_value()) {
             if (!rel_open(caps, rel->value())) [[unlikely]] {
-              return std::nullopt;
+              return false;
             }
           }
           SetCur2(curs, c, CursorState::Unpositioned);
@@ -510,7 +513,7 @@ template <std::size_t kBitWords>
         case InstructionKind::Close: {
           const std::size_t c = InstructionGet<CloseCursorInstruction>(inst).cursor.value();
           if (c >= read_cursor_count || GetCur2(curs, c) == CursorState::Closed) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCur2(curs, c, CursorState::Closed);
           break;
@@ -519,7 +522,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<NullRowInstruction>(inst);
           const std::size_t c = op.cursor.value();
           if (c >= read_cursor_count || GetCur2(curs, c) == CursorState::Closed) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCur2(curs, c, op.enabled ? CursorState::Positioned : CursorState::Unpositioned);
           break;
@@ -530,14 +533,14 @@ template <std::size_t kBitWords>
           if (c >= read_cursor_count || cursors_ptr[c].storage == CursorStorageKind::VirtualTable ||
               cursors_ptr[c].storage == CursorStorageKind::EphemeralIndex ||
               GetCur2(curs, c) == CursorState::Closed || pc + 1U >= n) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           if (cursors_ptr[c].storage == CursorStorageKind::EphemeralTable) {
             if (const auto rel = cursors_ptr[c].relation;
                 rel.has_value() && GetCap4(caps, relation_base + rel->value()) !=
                                        static_cast<std::uint8_t>(CapabilityState::LookupReady))
                 [[unlikely]] {
-              return std::nullopt;
+              return false;
             }
           }
           peek_mask &= ~(std::uint64_t{1} << c);
@@ -545,7 +548,7 @@ template <std::size_t kBitWords>
           SetCur2(c_pos, c, CursorState::Positioned);
           if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps},
                                false)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
           const int j = jump_or_merge(op.empty_target.value());
@@ -553,7 +556,7 @@ template <std::size_t kBitWords>
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -564,14 +567,14 @@ template <std::size_t kBitWords>
           if (c >= read_cursor_count || cursors_ptr[c].storage == CursorStorageKind::VirtualTable ||
               cursors_ptr[c].storage == CursorStorageKind::EphemeralIndex ||
               GetCur2(curs, c) == CursorState::Closed || pc + 1U >= n) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           if (cursors_ptr[c].storage == CursorStorageKind::EphemeralTable) {
             if (const auto rel = cursors_ptr[c].relation;
                 rel.has_value() && GetCap4(caps, relation_base + rel->value()) !=
                                        static_cast<std::uint8_t>(CapabilityState::LookupReady))
                 [[unlikely]] {
-              return std::nullopt;
+              return false;
             }
           }
           peek_mask &= ~(std::uint64_t{1} << c);
@@ -579,7 +582,7 @@ template <std::size_t kBitWords>
           SetCur2(c_pos, c, CursorState::Positioned);
           if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps},
                                false)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
           const int j = jump_or_merge(op.empty_target.value());
@@ -587,7 +590,7 @@ template <std::size_t kBitWords>
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -596,7 +599,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<NextInstruction>(inst);
           const std::size_t c = op.cursor.value();
           if (c >= read_cursor_count || GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const ReadCursorDescriptor& cdesc = cursors_ptr[c];
           if (cdesc.storage == CursorStorageKind::EphemeralIndex) {
@@ -605,17 +608,17 @@ template <std::size_t kBitWords>
                     RelationPurpose::OrderedLookup ||
                 GetCap4(caps, relation_base + cdesc.relation->value()) !=
                     static_cast<std::uint8_t>(CapabilityState::LookupReady)) [[unlikely]] {
-              return std::nullopt;
+              return false;
             }
           } else if (cdesc.storage == CursorStorageKind::EphemeralTable &&
                      cdesc.relation.has_value() &&
                      GetCap4(caps, relation_base + cdesc.relation->value()) !=
                          static_cast<std::uint8_t>(CapabilityState::LookupReady)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           if (!merge_edge(op.next_target.value(),
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           peek_mask &= ~(std::uint64_t{1} << c);
           SetCur2(curs, c, CursorState::Unpositioned);
@@ -627,19 +630,19 @@ template <std::size_t kBitWords>
           if (c >= read_cursor_count || cursors_ptr[c].storage == CursorStorageKind::VirtualTable ||
               cursors_ptr[c].storage == CursorStorageKind::EphemeralIndex ||
               GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           if (cursors_ptr[c].storage == CursorStorageKind::EphemeralTable) {
             if (const auto rel = cursors_ptr[c].relation;
                 rel.has_value() && GetCap4(caps, relation_base + rel->value()) !=
                                        static_cast<std::uint8_t>(CapabilityState::LookupReady))
                 [[unlikely]] {
-              return std::nullopt;
+              return false;
             }
           }
           if (!merge_edge(op.previous_target.value(),
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           peek_mask &= ~(std::uint64_t{1} << c);
           SetCur2(curs, c, CursorState::Unpositioned);
@@ -652,7 +655,7 @@ template <std::size_t kBitWords>
               cursors_ptr[c].storage != CursorStorageKind::RowIdTable || !reg_ok(op.key) ||
               GetCur2(curs, c) == CursorState::Closed ||
               (regs & (std::uint64_t{1} << op.key.value())) == 0ULL || pc + 1U >= n) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           if (op.mode != RowIdSeekMode::Equal) {
             peek_mask &= ~(std::uint64_t{1} << c);
@@ -661,7 +664,7 @@ template <std::size_t kBitWords>
           SetCur2(c_pos, c, CursorState::Positioned);
           if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps},
                                false)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
           const int j = jump_or_merge(op.missing_target.value());
@@ -669,7 +672,7 @@ template <std::size_t kBitWords>
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -678,7 +681,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<SeekTableRowIdInstruction>(inst);
           const std::size_t c = op.cursor.value();
           if (c >= read_cursor_count || GetCur2(curs, c) == CursorState::Closed) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           if (peek_is_write || op.without_rowid_pk_count != 0U) {
             peek_mask &= ~(std::uint64_t{1} << c);
@@ -688,16 +691,16 @@ template <std::size_t kBitWords>
             if (desc.storage != CursorStorageKind::Index ||
                 op.without_rowid_pk_count != desc.index_key_field_count ||
                 !range_ok(op.key, op.without_rowid_pk_count)) [[unlikely]] {
-              return std::nullopt;
+              return false;
             }
             const std::uint64_t req = RegRangeMask(op.key.value(), op.without_rowid_pk_count);
             if ((regs & req) != req) [[unlikely]] {
-              return std::nullopt;
+              return false;
             }
           } else {
             if (desc.storage != CursorStorageKind::RowIdTable || !reg_ok(op.key) ||
                 (regs & (std::uint64_t{1} << op.key.value())) == 0ULL) [[unlikely]] {
-              return std::nullopt;
+              return false;
             }
           }
           SetCur2(curs, c, CursorState::Positioned);
@@ -707,7 +710,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<SeekIndexInstruction>(inst);
           const std::size_t c = op.cursor.value();
           if (c >= read_cursor_count || !IsValid(op.mode) || pc + 1U >= n) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const ReadCursorDescriptor& desc = cursors_ptr[c];
           const bool ordered_ephemeral = desc.storage == CursorStorageKind::EphemeralIndex &&
@@ -719,22 +722,22 @@ template <std::size_t kBitWords>
               op.key_count == 0U || op.key_count > key_limit ||
               !range_ok(op.first_key, op.key_count) || GetCur2(curs, c) == CursorState::Closed)
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           if (ordered_ephemeral && GetCap4(caps, relation_base + desc.relation->value()) !=
                                        static_cast<std::uint8_t>(CapabilityState::LookupReady))
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
           if ((regs & req) != req) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           std::uint64_t c_pos = curs;
           SetCur2(c_pos, c, CursorState::Positioned);
           if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps},
                                false)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
           const int j = jump_or_merge(op.missing_target.value());
@@ -742,7 +745,7 @@ template <std::size_t kBitWords>
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -751,7 +754,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<CheckIndexRangeInstruction>(inst);
           const std::size_t c = op.cursor.value();
           if (c >= read_cursor_count || !IsValid(op.mode) || pc + 1U >= n) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const ReadCursorDescriptor& desc = cursors_ptr[c];
           const bool ordered_ephemeral = desc.storage == CursorStorageKind::EphemeralIndex &&
@@ -763,18 +766,18 @@ template <std::size_t kBitWords>
               op.key_count == 0U || op.key_count > key_limit ||
               !range_ok(op.first_key, op.key_count) || GetCur2(curs, c) != CursorState::Positioned)
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           if (ordered_ephemeral && GetCap4(caps, relation_base + desc.relation->value()) !=
                                        static_cast<std::uint8_t>(CapabilityState::LookupReady))
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
           if ((regs & req) != req ||
               !merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = caps},
                                false)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
           const int j = jump_or_merge(op.end_target.value());
@@ -782,7 +785,7 @@ template <std::size_t kBitWords>
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -791,12 +794,12 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<SeekRelationPrefixInstruction>(inst);
           const std::size_t c = op.cursor.value();
           if (c >= read_cursor_count || pc + 1U >= n) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const ReadCursorDescriptor& desc = cursors_ptr[c];
           if (desc.storage != CursorStorageKind::EphemeralIndex || !desc.relation.has_value())
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t r = desc.relation->value();
           const OrderingRecordDescriptor& rdesc = relations_ptr[r];
@@ -805,17 +808,17 @@ template <std::size_t kBitWords>
               GetCap4(caps, relation_base + r) !=
                   static_cast<std::uint8_t>(CapabilityState::LookupReady) ||
               GetCur2(curs, c) == CursorState::Closed) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
           if ((regs & req) != req) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           std::uint64_t c_pos = curs;
           SetCur2(c_pos, c, CursorState::Positioned);
           if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = c_pos, .caps = caps},
                                false)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
           const int j = jump_or_merge(op.missing_target.value());
@@ -823,7 +826,7 @@ template <std::size_t kBitWords>
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -832,12 +835,12 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<NextRelationPrefixInstruction>(inst);
           const std::size_t c = op.cursor.value();
           if (c >= read_cursor_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const ReadCursorDescriptor& desc = cursors_ptr[c];
           if (desc.storage != CursorStorageKind::EphemeralIndex || !desc.relation.has_value())
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t r = desc.relation->value();
           const OrderingRecordDescriptor& rdesc = relations_ptr[r];
@@ -846,13 +849,13 @@ template <std::size_t kBitWords>
               GetCap4(caps, relation_base + r) !=
                   static_cast<std::uint8_t>(CapabilityState::LookupReady) ||
               GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
           if ((regs & req) != req ||
               !merge_edge(op.next_target.value(),
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCur2(curs, c, CursorState::Unpositioned);
           break;
@@ -863,7 +866,7 @@ template <std::size_t kBitWords>
           if (c >= read_cursor_count || op.field.value() >= cursors_ptr[c].fields.size() ||
               (op.missing_value_affinity.has_value() && !IsValid(*op.missing_value_affinity)) ||
               !reg_ok(op.output) || GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -873,12 +876,12 @@ template <std::size_t kBitWords>
           const std::size_t c = op.cursor.value();
           if (c >= read_cursor_count || !reg_ok(op.output) ||
               GetCur2(curs, c) != CursorState::Positioned) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const CursorStorageKind st = cursors_ptr[c].storage;
           if (st != CursorStorageKind::RowIdTable && st != CursorStorageKind::EphemeralTable &&
               st != CursorStorageKind::VirtualTable) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -887,7 +890,7 @@ template <std::size_t kBitWords>
           const std::size_t s = InstructionGet<OpenSorterInstruction>(inst).sorter.value();
           if (s >= sorter_count ||
               GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Closed)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, s, CapabilityState::Writing);
           break;
@@ -899,11 +902,11 @@ template <std::size_t kBitWords>
               !range_ok(op.first_value, op.value_count) ||
               GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Writing))
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::uint64_t req = RegRangeMask(op.first_value.value(), op.value_count);
           if ((regs & req) != req) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           break;
         }
@@ -913,7 +916,7 @@ template <std::size_t kBitWords>
           if (s >= sorter_count || !reg_ok(op.record) ||
               GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Writing) ||
               (regs & (std::uint64_t{1} << op.record.value())) == 0ULL) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           break;
         }
@@ -923,13 +926,13 @@ template <std::size_t kBitWords>
           if (s >= sorter_count || sorters_ptr[s].index_refill_cursor.has_value() ||
               GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Writing) ||
               pc + 1U >= n) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           std::uint64_t k_pos = caps;
           SetCap4(k_pos, s, CapabilityState::Positioned);
           if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pos},
                                false)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, s, CapabilityState::Exhausted);
           const int j = jump_or_merge(op.empty_target.value());
@@ -937,7 +940,7 @@ template <std::size_t kBitWords>
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -948,7 +951,7 @@ template <std::size_t kBitWords>
           if (s >= sorter_count || op.field >= sorters_ptr[s].field_count || !reg_ok(op.output) ||
               GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Positioned))
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -960,7 +963,7 @@ template <std::size_t kBitWords>
               GetCap4(caps, s) != static_cast<std::uint8_t>(CapabilityState::Positioned) ||
               !merge_edge(op.next_target.value(),
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, s, CapabilityState::Exhausted);
           break;
@@ -969,7 +972,7 @@ template <std::size_t kBitWords>
           const std::size_t s = InstructionGet<ResetSorterInstruction>(inst).sorter.value();
           if (s >= sorter_count || sorters_ptr[s].index_refill_cursor.has_value() ||
               GetCap4(caps, s) == static_cast<std::uint8_t>(CapabilityState::Closed)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, s, CapabilityState::Writing);
           break;
@@ -978,7 +981,7 @@ template <std::size_t kBitWords>
           const std::size_t s = InstructionGet<CloseSorterInstruction>(inst).sorter.value();
           if (s >= sorter_count ||
               GetCap4(caps, s) == static_cast<std::uint8_t>(CapabilityState::Closed)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, s, CapabilityState::Closed);
           break;
@@ -986,12 +989,12 @@ template <std::size_t kBitWords>
         case InstructionKind::OpenTopN: {
           const auto& op = InstructionGet<OpenTopNInstruction>(inst);
           if (op.top_n.value() >= top_n_count || !reg_ok(op.bound)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t t = top_n_base + op.top_n.value();
           if (GetCap4(caps, t) != static_cast<std::uint8_t>(CapabilityState::Closed) ||
               (regs & (std::uint64_t{1} << op.bound.value())) == 0ULL) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, t, CapabilityState::Writing);
           break;
@@ -1001,26 +1004,26 @@ template <std::size_t kBitWords>
           if (op.top_n.value() >= top_n_count ||
               op.key_count != top_ns_ptr[op.top_n.value()].key_field_count ||
               !range_ok(op.first_key, op.key_count) || pc + 1U >= n) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t t = top_n_base + op.top_n.value();
           const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
           if (GetCap4(caps, t) != static_cast<std::uint8_t>(CapabilityState::Writing) ||
               (regs & req) != req) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           std::uint64_t k_pend = caps;
           SetCap4(k_pend, t, CapabilityState::CandidatePending);
           if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pend},
                                false)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const int j = jump_or_merge(op.rejected_target.value());
           if (j > 0) {
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -1030,13 +1033,13 @@ template <std::size_t kBitWords>
           if (op.top_n.value() >= top_n_count ||
               op.value_count != top_ns_ptr[op.top_n.value()].field_count ||
               !range_ok(op.first_value, op.value_count)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t t = top_n_base + op.top_n.value();
           const std::uint64_t req = RegRangeMask(op.first_value.value(), op.value_count);
           if (GetCap4(caps, t) != static_cast<std::uint8_t>(CapabilityState::CandidatePending) ||
               (regs & req) != req) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, t, CapabilityState::Writing);
           break;
@@ -1044,12 +1047,12 @@ template <std::size_t kBitWords>
         case InstructionKind::InsertEncodedTopN: {
           const auto& op = InstructionGet<InsertEncodedTopNInstruction>(inst);
           if (op.top_n.value() >= top_n_count || !reg_ok(op.record)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t t = top_n_base + op.top_n.value();
           if (GetCap4(caps, t) != static_cast<std::uint8_t>(CapabilityState::CandidatePending) ||
               (regs & (std::uint64_t{1} << op.record.value())) == 0ULL) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, t, CapabilityState::Writing);
           break;
@@ -1057,18 +1060,18 @@ template <std::size_t kBitWords>
         case InstructionKind::RewindTopN: {
           const auto& op = InstructionGet<RewindTopNInstruction>(inst);
           if (op.top_n.value() >= top_n_count || pc + 1U >= n) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t t = top_n_base + op.top_n.value();
           if (GetCap4(caps, t) != static_cast<std::uint8_t>(CapabilityState::Writing))
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           std::uint64_t k_pos = caps;
           SetCap4(k_pos, t, CapabilityState::Positioned);
           if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pos},
                                false)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, t, CapabilityState::Exhausted);
           const int j = jump_or_merge(op.empty_target.value());
@@ -1076,7 +1079,7 @@ template <std::size_t kBitWords>
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -1087,7 +1090,7 @@ template <std::size_t kBitWords>
               op.field >= top_ns_ptr[op.top_n.value()].field_count || !reg_ok(op.output) ||
               GetCap4(caps, top_n_base + op.top_n.value()) !=
                   static_cast<std::uint8_t>(CapabilityState::Positioned)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -1095,13 +1098,13 @@ template <std::size_t kBitWords>
         case InstructionKind::NextTopN: {
           const auto& op = InstructionGet<NextTopNInstruction>(inst);
           if (op.top_n.value() >= top_n_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t t = top_n_base + op.top_n.value();
           if (GetCap4(caps, t) != static_cast<std::uint8_t>(CapabilityState::Positioned) ||
               !merge_edge(op.next_target.value(),
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, t, CapabilityState::Exhausted);
           break;
@@ -1110,13 +1113,13 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<ResetTopNInstruction>(inst);
           if (op.top_n.value() >= top_n_count ||
               (op.residual_bound.has_value() && !reg_ok(*op.residual_bound))) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t t = top_n_base + op.top_n.value();
           if (GetCap4(caps, t) == static_cast<std::uint8_t>(CapabilityState::Closed) ||
               (op.residual_bound.has_value() &&
                (regs & (std::uint64_t{1} << op.residual_bound->value())) == 0ULL)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, t, CapabilityState::Writing);
           break;
@@ -1124,11 +1127,11 @@ template <std::size_t kBitWords>
         case InstructionKind::CloseTopN: {
           const auto& op = InstructionGet<CloseTopNInstruction>(inst);
           if (op.top_n.value() >= top_n_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t t = top_n_base + op.top_n.value();
           if (GetCap4(caps, t) == static_cast<std::uint8_t>(CapabilityState::Closed)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, t, CapabilityState::Closed);
           break;
@@ -1136,11 +1139,11 @@ template <std::size_t kBitWords>
         case InstructionKind::OpenHashGroup: {
           const auto& op = InstructionGet<OpenHashGroupInstruction>(inst);
           if (op.hash_group.value() >= hash_group_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t h = hash_group_base + op.hash_group.value();
           if (GetCap4(caps, h) != static_cast<std::uint8_t>(CapabilityState::Closed)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, h, CapabilityState::Writing);
           break;
@@ -1150,31 +1153,31 @@ template <std::size_t kBitWords>
           if (op.hash_group.value() >= hash_group_count ||
               op.value_count != hash_groups_ptr[op.hash_group.value()].step_value_count ||
               !range_ok(op.first_value, op.value_count)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t h = hash_group_base + op.hash_group.value();
           const std::uint64_t req = RegRangeMask(op.first_value.value(), op.value_count);
           if (GetCap4(caps, h) != static_cast<std::uint8_t>(CapabilityState::Writing) ||
               (regs & req) != req) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           break;
         }
         case InstructionKind::RewindHashGroup: {
           const auto& op = InstructionGet<RewindHashGroupInstruction>(inst);
           if (op.hash_group.value() >= hash_group_count || pc + 1U >= n) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t h = hash_group_base + op.hash_group.value();
           if (GetCap4(caps, h) != static_cast<std::uint8_t>(CapabilityState::Writing))
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           std::uint64_t k_pos = caps;
           SetCap4(k_pos, h, CapabilityState::Positioned);
           if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pos},
                                false)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, h, CapabilityState::Exhausted);
           const int j = jump_or_merge(op.empty_target.value());
@@ -1182,7 +1185,7 @@ template <std::size_t kBitWords>
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -1194,7 +1197,7 @@ template <std::size_t kBitWords>
               !reg_ok(op.output) ||
               GetCap4(caps, hash_group_base + op.hash_group.value()) !=
                   static_cast<std::uint8_t>(CapabilityState::Positioned)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -1202,13 +1205,13 @@ template <std::size_t kBitWords>
         case InstructionKind::NextHashGroup: {
           const auto& op = InstructionGet<NextHashGroupInstruction>(inst);
           if (op.hash_group.value() >= hash_group_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t h = hash_group_base + op.hash_group.value();
           if (GetCap4(caps, h) != static_cast<std::uint8_t>(CapabilityState::Positioned) ||
               !merge_edge(op.next_target.value(),
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, h, CapabilityState::Exhausted);
           break;
@@ -1216,11 +1219,11 @@ template <std::size_t kBitWords>
         case InstructionKind::CloseHashGroup: {
           const auto& op = InstructionGet<CloseHashGroupInstruction>(inst);
           if (op.hash_group.value() >= hash_group_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t h = hash_group_base + op.hash_group.value();
           if (GetCap4(caps, h) == static_cast<std::uint8_t>(CapabilityState::Closed)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, h, CapabilityState::Closed);
           break;
@@ -1230,7 +1233,7 @@ template <std::size_t kBitWords>
           if (r >= relation_count || GetCap4(caps, relation_base + r) !=
                                          static_cast<std::uint8_t>(CapabilityState::Closed))
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, relation_base + r, CapabilityState::Writing);
           break;
@@ -1239,7 +1242,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<InsertRelationInstruction>(inst);
           const std::size_t r = op.relation.value();
           if (r >= relation_count || !IsValid(op.mode) || pc + 1U >= n) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const OrderingRecordDescriptor& rdesc = relations_ptr[r];
           if (((rdesc.relation_purpose == RelationPurpose::Materialized ||
@@ -1250,20 +1253,20 @@ template <std::size_t kBitWords>
               GetCap4(caps, relation_base + r) !=
                   static_cast<std::uint8_t>(CapabilityState::Writing) ||
               !rel_borrower_ok(r, false, curs)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::uint64_t req = RegRangeMask(op.first_value.value(), op.value_count);
           if ((regs & req) != req ||
               !merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = caps},
                                false)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const int j = jump_or_merge(op.duplicate_target.value());
           if (j > 0) {
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -1272,7 +1275,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<ContainsRelationInstruction>(inst);
           const std::size_t r = op.relation.value();
           if (r >= relation_count || pc + 1U >= n) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const OrderingRecordDescriptor& rdesc = relations_ptr[r];
           if (rdesc.relation_purpose == RelationPurpose::Materialized ||
@@ -1281,20 +1284,20 @@ template <std::size_t kBitWords>
               op.key_count != rdesc.key_field_count || !range_ok(op.first_key, op.key_count) ||
               GetCap4(caps, relation_base + r) !=
                   static_cast<std::uint8_t>(CapabilityState::Writing)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
           if ((regs & req) != req ||
               !merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = caps},
                                false)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const int j = jump_or_merge(op.found_target.value());
           if (j > 0) {
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -1303,7 +1306,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<DeleteRelationInstruction>(inst);
           const std::size_t r = op.relation.value();
           if (r >= relation_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const OrderingRecordDescriptor& rdesc = relations_ptr[r];
           if (rdesc.relation_purpose == RelationPurpose::Materialized ||
@@ -1312,11 +1315,11 @@ template <std::size_t kBitWords>
               op.key_count != rdesc.key_field_count || !range_ok(op.first_key, op.key_count) ||
               GetCap4(caps, relation_base + r) !=
                   static_cast<std::uint8_t>(CapabilityState::Writing)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::uint64_t req = RegRangeMask(op.first_key.value(), op.key_count);
           if ((regs & req) != req) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           break;
         }
@@ -1328,13 +1331,13 @@ template <std::size_t kBitWords>
               GetCap4(caps, relation_base + r) !=
                   static_cast<std::uint8_t>(CapabilityState::Writing) ||
               pc + 1U >= n) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           std::uint64_t k_pos = caps;
           SetCap4(k_pos, relation_base + r, CapabilityState::Positioned);
           if (!merge_edge_impl(pc + 1U, FastPackedState{.regs = regs, .curs = curs, .caps = k_pos},
                                false)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, relation_base + r, CapabilityState::Exhausted);
           const int j = jump_or_merge(op.empty_target.value());
@@ -1342,7 +1345,7 @@ template <std::size_t kBitWords>
             continue;
           }
           if (j < 0) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -1355,7 +1358,7 @@ template <std::size_t kBitWords>
               op.field >= relations_ptr[r].field_count || !reg_ok(op.output) ||
               GetCap4(caps, relation_base + r) !=
                   static_cast<std::uint8_t>(CapabilityState::Positioned)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           break;
@@ -1369,7 +1372,7 @@ template <std::size_t kBitWords>
                   static_cast<std::uint8_t>(CapabilityState::Positioned) ||
               !merge_edge(op.next_target.value(),
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, relation_base + r, CapabilityState::Exhausted);
           break;
@@ -1378,7 +1381,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<PopRelationInstruction>(inst);
           const std::size_t r = op.relation.value();
           if (r >= relation_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const OrderingRecordDescriptor& rdesc = relations_ptr[r];
           if (rdesc.relation_purpose != RelationPurpose::Queue ||
@@ -1388,7 +1391,7 @@ template <std::size_t kBitWords>
                   static_cast<std::uint8_t>(CapabilityState::Writing) ||
               !merge_edge(op.empty_target.value(),
                           FastPackedState{.regs = regs, .curs = curs, .caps = caps})) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= RegRangeMask(op.first_output.value(), op.output_count);
           break;
@@ -1396,7 +1399,7 @@ template <std::size_t kBitWords>
         case InstructionKind::SealRelation: {
           const std::size_t r = InstructionGet<SealRelationInstruction>(inst).relation.value();
           if (r >= relation_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const auto purpose = relations_ptr[r].relation_purpose;
           if ((purpose != RelationPurpose::Lookup && purpose != RelationPurpose::OrderedLookup &&
@@ -1406,7 +1409,7 @@ template <std::size_t kBitWords>
               GetCap4(caps, relation_base + r) !=
                   static_cast<std::uint8_t>(CapabilityState::Writing) ||
               !rel_borrower_ok(r, false, curs)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, relation_base + r, CapabilityState::LookupReady);
           break;
@@ -1414,17 +1417,17 @@ template <std::size_t kBitWords>
         case InstructionKind::ResetRelation: {
           const std::size_t r = InstructionGet<ResetRelationInstruction>(inst).relation.value();
           if (r >= relation_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const auto purpose = relations_ptr[r].relation_purpose;
           if ((purpose == RelationPurpose::ReusableMembership ||
                purpose == RelationPurpose::ScopedMembership) &&
               GetCap4(caps, relation_base + r) !=
                   static_cast<std::uint8_t>(CapabilityState::Writing)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           if (!rel_open(caps, r) || !rel_borrower_ok(r, true, curs)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, relation_base + r, CapabilityState::Writing);
           break;
@@ -1433,7 +1436,7 @@ template <std::size_t kBitWords>
           const std::size_t r = InstructionGet<CloseRelationInstruction>(inst).relation.value();
           if (r >= relation_count || !rel_open(caps, r) || !rel_borrower_ok(r, true, curs))
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetCap4(caps, relation_base + r, CapabilityState::Closed);
           break;
@@ -1442,7 +1445,7 @@ template <std::size_t kBitWords>
           const auto& op = InstructionGet<ProbeRelationMembershipInstruction>(inst);
           const std::size_t r = op.relation.value();
           if (r >= relation_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const OrderingRecordDescriptor& rdesc = relations_ptr[r];
           if ((rdesc.relation_purpose != RelationPurpose::ReusableMembership &&
@@ -1451,13 +1454,13 @@ template <std::size_t kBitWords>
               GetCap4(caps, relation_base + r) !=
                   static_cast<std::uint8_t>(CapabilityState::LookupReady) ||
               (regs & (std::uint64_t{1} << op.key.value())) == 0ULL) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const FastPackedState out{.regs = regs, .curs = curs, .caps = caps};
           if (!merge_edge(op.found_target.value(), out) ||
               !merge_edge(op.missing_target.value(), out) ||
               !merge_edge(op.null_target.value(), out)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           fallthrough = false;
           break;
@@ -1465,12 +1468,12 @@ template <std::size_t kBitWords>
         case InstructionKind::OpenAggregate: {
           const auto& op = InstructionGet<OpenAggregateInstruction>(inst);
           if (op.aggregate.value() >= agg_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t a = agg_base + op.aggregate.value();
           if (GetCap4(caps, a) != static_cast<std::uint8_t>(AggregateCapabilityState::Closed))
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetAggCap4(caps, a, AggregateCapabilityState::Accumulating);
           break;
@@ -1478,19 +1481,19 @@ template <std::size_t kBitWords>
         case InstructionKind::StepAggregate: {
           const auto& op = InstructionGet<StepAggregateInstruction>(inst);
           if (op.aggregate.value() >= agg_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::uint32_t arg_cnt = aggs_ptr[op.aggregate.value()].argument_count;
           if (!range_ok(op.first_argument, arg_cnt) ||
               (op.effect_output.has_value() && !reg_ok(*op.effect_output))) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t a = agg_base + op.aggregate.value();
           const std::uint64_t req = RegRangeMask(op.first_argument.value(), arg_cnt);
           if (GetCap4(caps, a) !=
                   static_cast<std::uint8_t>(AggregateCapabilityState::Accumulating) ||
               (regs & req) != req) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           if (op.effect_output.has_value()) {
             regs |= (std::uint64_t{1} << op.effect_output->value());
@@ -1500,12 +1503,12 @@ template <std::size_t kBitWords>
         case InstructionKind::FinalizeAggregate: {
           const auto& op = InstructionGet<FinalizeAggregateInstruction>(inst);
           if (op.aggregate.value() >= agg_count || !reg_ok(op.output)) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t a = agg_base + op.aggregate.value();
           if (GetCap4(caps, a) != static_cast<std::uint8_t>(AggregateCapabilityState::Accumulating))
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           regs |= (std::uint64_t{1} << op.output.value());
           SetAggCap4(caps, a, AggregateCapabilityState::Finalized);
@@ -1514,12 +1517,12 @@ template <std::size_t kBitWords>
         case InstructionKind::ResetAggregate: {
           const auto& op = InstructionGet<ResetAggregateInstruction>(inst);
           if (op.aggregate.value() >= agg_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t a = agg_base + op.aggregate.value();
           if (GetCap4(caps, a) != static_cast<std::uint8_t>(AggregateCapabilityState::Finalized))
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetAggCap4(caps, a, AggregateCapabilityState::Accumulating);
           break;
@@ -1527,18 +1530,18 @@ template <std::size_t kBitWords>
         case InstructionKind::CloseAggregate: {
           const auto& op = InstructionGet<CloseAggregateInstruction>(inst);
           if (op.aggregate.value() >= agg_count) [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           const std::size_t a = agg_base + op.aggregate.value();
           if (GetCap4(caps, a) != static_cast<std::uint8_t>(AggregateCapabilityState::Finalized))
               [[unlikely]] {
-            return std::nullopt;
+            return false;
           }
           SetAggCap4(caps, a, AggregateCapabilityState::Closed);
           break;
         }
         default:
-          return std::nullopt;
+          return false;
       }
 
       if (!fallthrough) {
@@ -1546,11 +1549,11 @@ template <std::size_t kBitWords>
       }
       const std::size_t next_pc = pc + 1U;
       if (next_pc >= n) [[unlikely]] {
-        return std::nullopt;
+        return false;
       }
       if (!test_bit(reachable, next_pc)) [[likely]] {
         if (edge_words > remaining_edge_words) [[unlikely]] {
-          return std::nullopt;
+          return false;
         }
         remaining_edge_words -= edge_words;
         set_bit(reachable, next_pc);
@@ -1562,7 +1565,7 @@ template <std::size_t kBitWords>
         FastPackedState& existing = state_ptr[next_pc];
         if (edge_words > remaining_edge_words || existing.curs != curs || existing.caps != caps)
             [[unlikely]] {
-          return std::nullopt;
+          return false;
         }
         remaining_edge_words -= edge_words;
         set_bit(revisited, next_pc);
@@ -1572,7 +1575,7 @@ template <std::size_t kBitWords>
       }
       if (!merge_edge_impl(next_pc, FastPackedState{.regs = regs, .curs = curs, .caps = caps},
                            false)) [[unlikely]] {
-        return std::nullopt;
+        return false;
       }
       break;
     }
@@ -1587,59 +1590,51 @@ template <std::size_t kBitWords>
     }
   }
   if (reachable_count != n) [[unlikely]] {
-    return std::nullopt;
+    return false;
   }
 
-  std::vector<std::optional<CursorId>> relation_borrowers;
   if (cfg.has_relation_borrowers) {
-    relation_borrowers.resize(relation_count);
+    analysis_out.relation_borrowers.resize(relation_count);
     for (std::size_t r = 0U; r < relation_count; ++r) {
       if (cfg.relation_borrower_cursor[r] != FastDataflowConfig::kNoBorrower) {
-        relation_borrowers[r] = CursorId{cfg.relation_borrower_cursor[r]};
+        analysis_out.relation_borrowers[r] = CursorId{cfg.relation_borrower_cursor[r]};
       }
     }
   }
-
-  return ProgramAnalysis{
-      .metrics =
-          ProgramVerificationMetrics{
-              .owned_bytes = cfg.owned_bytes,
-              .analysis_words = cfg.analysis_words,
-              .processed_edge_words = limits.maximum_analysis_edge_words - remaining_edge_words,
-              .reachable_instruction_count = reachable_count,
-              .maximum_subroutine_depth = 0U,
-          },
-      .execution_summary =
-          ProgramExecutionSummary{
-              .peek_single_row_cursor_mask = peek_mask,
-              .compare_collation_mask = compare_collation_mask,
-              .max_constant_bytes = 0U,
-              .instruction_summary_valid = true,
-              .compare_collation_overflow = compare_collation_overflow,
-              .has_scalar_calls = has_scalar_calls,
-              .has_max_constant_bytes = false,
-          },
-      .relation_borrowers = std::move(relation_borrowers),
-      .coroutine_ownership = {},
+  analysis_out.metrics = ProgramVerificationMetrics{
+      .owned_bytes = cfg.owned_bytes,
+      .analysis_words = cfg.analysis_words,
+      .processed_edge_words = limits.maximum_analysis_edge_words - remaining_edge_words,
+      .reachable_instruction_count = reachable_count,
+      .maximum_subroutine_depth = 0U,
   };
+  analysis_out.execution_summary = ProgramExecutionSummary{
+      .peek_single_row_cursor_mask = peek_mask,
+      .compare_collation_mask = compare_collation_mask,
+      .max_constant_bytes = 0U,
+      .instruction_summary_valid = true,
+      .compare_collation_overflow = compare_collation_overflow,
+      .has_scalar_calls = has_scalar_calls,
+      .has_max_constant_bytes = false,
+  };
+  return true;
 }
 
 }  // namespace
 
-std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramInput& input,
-                                                                  const ProgramLimits& limits,
-                                                                  std::size_t owned_bytes) {
+bool TryVerifyAndAnalyzeSingleScopeFast(const ProgramInput& input, const ProgramLimits& limits,
+                                        std::size_t owned_bytes, ProgramAnalysis& out) {
   const std::size_t n = input.instructions.size();
   if (n == 0U || n > kMaxFastInstructions || !input.subroutines.empty() ||
       !input.coroutines.empty() || !input.windows.empty() || !input.conflict_deletes.empty() ||
       input.register_count > 64U) {
-    return std::nullopt;
+    return false;
   }
   const std::size_t read_cursor_count = input.cursors.size();
   const std::size_t write_cursor_count = input.write_cursors.size();
   const std::size_t storage_cursor_count = read_cursor_count + write_cursor_count;
   if (storage_cursor_count > 32U) {
-    return std::nullopt;
+    return false;
   }
   const std::size_t sorter_count = input.sorters.size();
   const std::size_t top_n_count = input.top_ns.size();
@@ -1648,12 +1643,12 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
   const std::size_t hash_join_count = input.hash_joins.size();
   const std::size_t agg_count = input.aggregates.size();
   if (hash_join_count != 0U) {
-    return std::nullopt;
+    return false;
   }
   const std::size_t total_caps =
       sorter_count + top_n_count + relation_count + hash_group_count + agg_count;
   if (total_caps > 16U) {
-    return std::nullopt;
+    return false;
   }
   bool has_relation_borrowers = false;
   std::array<std::uint8_t, 16U> relation_borrower_cursor{};
@@ -1666,15 +1661,15 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
     if (IsEphemeralCursor(cursor.storage)) {
       has_relation_borrowers = true;
       if (!cursor.relation.has_value() || cursor.relation->value() >= relation_count) {
-        return std::nullopt;
+        return false;
       }
       std::uint8_t& slot = relation_borrower_cursor.data()[cursor.relation->value()];
       if (slot != FastDataflowConfig::kNoBorrower) {
-        return std::nullopt;
+        return false;
       }
       slot = static_cast<std::uint8_t>(i);
     } else if (cursor.relation.has_value()) {
-      return std::nullopt;
+      return false;
     }
   }
   const std::size_t top_n_base = sorter_count;
@@ -1693,7 +1688,7 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
                                      CeilingDivide(n, 2U) + state_words +
                                      CeilingDivide(borrower_bytes, sizeof(std::uint64_t));
   if (analysis_words > limits.maximum_analysis_words) {
-    return std::nullopt;
+    return false;
   }
 
   const FastDataflowConfig cfg{
@@ -1714,20 +1709,21 @@ std::optional<ProgramAnalysis> TryVerifyAndAnalyzeSingleScopeFast(const ProgramI
     std::array<FastPackedState, 64U> states;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
     std::array<std::uint16_t, 64U> worklist;
-    return RunSinglePassVerifyAndDataflowFast<1U>(input, limits, cfg, states, worklist);
+    return RunSinglePassVerifyAndDataflowFast<1U>(input, limits, cfg, states, worklist, out);
   }
   if (n <= 128U) {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
     std::array<FastPackedState, 128U> states;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
     std::array<std::uint16_t, 128U> worklist;
-    return RunSinglePassVerifyAndDataflowFast<kFullWords>(input, limits, cfg, states, worklist);
+    return RunSinglePassVerifyAndDataflowFast<kFullWords>(input, limits, cfg, states, worklist,
+                                                          out);
   }
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   std::array<FastPackedState, kMaxFastInstructions> states;
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   std::array<std::uint16_t, kMaxFastInstructions> worklist;
-  return RunSinglePassVerifyAndDataflowFast<kFullWords>(input, limits, cfg, states, worklist);
+  return RunSinglePassVerifyAndDataflowFast<kFullWords>(input, limits, cfg, states, worklist, out);
 }
 
 }  // namespace modern_sqlite::bytecode_detail

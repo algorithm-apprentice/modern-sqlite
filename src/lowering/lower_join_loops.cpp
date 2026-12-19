@@ -1209,8 +1209,13 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
           !cleared.has_value()) {
         return cleared;
       }
-      if (auto finished = EmitJump(loop.in_advance.value_or(*done)); !finished.has_value()) {
-        return finished;
+      const bool needs_done_jump = ordered_rejected.has_value() || positioned_end.has_value() ||
+                                   (!loop.in_advance.has_value() &&
+                                    (loop.in_done_reset.has_value() || null_scan.has_value()));
+      if (needs_done_jump) {
+        if (auto finished = EmitJump(loop.in_advance.value_or(*done)); !finished.has_value()) {
+          return finished;
+        }
       }
     } else if (automatic != nullptr) {
       auto next =
@@ -1236,10 +1241,15 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
         return std::unexpected(next.error());
       }
       if (index_scan != nullptr || positioned_end.has_value()) {
-        const Label exhaust_target =
-            null_scan.has_value() ? null_scan->exhausted : loop.in_advance.value_or(*done);
-        if (auto finished = EmitJump(exhaust_target); !finished.has_value()) {
-          return finished;
+        const bool needs_exhaust_jump =
+            null_scan.has_value() || ordered_rejected.has_value() || positioned_end.has_value() ||
+            (!loop.in_advance.has_value() && loop.in_done_reset.has_value());
+        if (needs_exhaust_jump) {
+          const Label exhaust_target =
+              null_scan.has_value() ? null_scan->exhausted : loop.in_advance.value_or(*done);
+          if (auto finished = EmitJump(exhaust_target); !finished.has_value()) {
+            return finished;
+          }
         }
       }
     }

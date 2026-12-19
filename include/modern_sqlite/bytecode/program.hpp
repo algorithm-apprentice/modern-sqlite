@@ -473,42 +473,52 @@ class ProgramBuilder final {
     return true;
   }
   [[nodiscard]] ProgramResult<InstructionAddress> Append(Instruction instruction);
-  [[nodiscard]] bool CanFastAppendInsn() const noexcept {
-    return owner_ != 0U && input_ != nullptr &&
-           input_->instructions.size() < input_->instructions.capacity() &&
-           input_->instructions.size() < limits_.maximum_instructions &&
-           input_->instructions.size() < std::numeric_limits<std::uint32_t>::max() &&
-           sizeof(Instruction) <= limits_.maximum_owned_bytes - owned_bytes_;
-  }
+  [[nodiscard]] bool CanFastAppendInsn() const noexcept { return fast_insn_remaining_ != 0U; }
   template <NonBranchInstructionOp Op>
   [[nodiscard]] bool TryAppendSimpleFast(Op&& op) noexcept {
-    if (!CanFastAppendInsn()) [[unlikely]] {
+    if (fast_insn_remaining_ == 0U) [[unlikely]] {
       return false;
     }
+    --fast_insn_remaining_;
     owned_bytes_ += sizeof(Instruction);
     input_->instructions.emplace_back(std::in_place_type<std::decay_t<Op>>, std::forward<Op>(op));
     return true;
   }
   template <typename Op>
   [[nodiscard]] bool TryAppendPatchedFast(Op&& op, Label target) noexcept {
-    if (!CanFastAppendInsn() || target.owner_ != owner_ || target.index_ >= label_address_count_ ||
-        label_patches_on_heap_ || label_patch_count_ >= kInlineLabelPatches) [[unlikely]] {
+    if (fast_insn_remaining_ == 0U || target.owner_ != owner_ ||
+        target.index_ >= label_address_count_ || label_patches_on_heap_ ||
+        label_patch_count_ >= kInlineLabelPatches) [[unlikely]] {
       return false;
     }
     const auto idx = static_cast<std::uint32_t>(input_->instructions.size());
+    --fast_insn_remaining_;
     owned_bytes_ += sizeof(Instruction);
     input_->instructions.emplace_back(std::in_place_type<std::decay_t<Op>>, std::forward<Op>(op));
     inline_label_patches_[label_patch_count_++] = {idx, target.index_, 0U};
     return true;
   }
-  [[nodiscard]] ProgramResult<InstructionAddress> EmitRewind(CursorId cursor, Label empty_target);
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitRewind(CursorId cursor, Label empty_target) {
+    return EmitPatchedInline(
+        RewindInstruction{.cursor = cursor, .empty_target = InstructionAddress{0}}, empty_target);
+  }
   [[nodiscard]] ProgramResult<InstructionAddress> EmitFilterVirtualCursor(
       CursorId cursor, std::int32_t idx_num, std::optional<SymbolId> idx_str,
       RegisterId first_argument, std::uint16_t argument_count, Label empty_target);
-  [[nodiscard]] ProgramResult<InstructionAddress> EmitNext(CursorId cursor, Label next_target);
-  [[nodiscard]] ProgramResult<InstructionAddress> EmitLast(CursorId cursor, Label empty_target);
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitNext(CursorId cursor, Label next_target) {
+    return EmitPatchedInline(
+        NextInstruction{.cursor = cursor, .next_target = InstructionAddress{0}}, next_target);
+  }
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitLast(CursorId cursor, Label empty_target) {
+    return EmitPatchedInline(
+        LastInstruction{.cursor = cursor, .empty_target = InstructionAddress{0}}, empty_target);
+  }
   [[nodiscard]] ProgramResult<InstructionAddress> EmitPrevious(CursorId cursor,
-                                                               Label previous_target);
+                                                               Label previous_target) {
+    return EmitPatchedInline(
+        PreviousInstruction{.cursor = cursor, .previous_target = InstructionAddress{0}},
+        previous_target);
+  }
   [[nodiscard]] ProgramResult<InstructionAddress> EmitRewindRowIdList(RegisterId output,
                                                                       Label empty_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitNextRowIdList(RegisterId output,
@@ -572,13 +582,42 @@ class ProgramBuilder final {
                                                                          Label next_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitSeekRowId(
       CursorId cursor, RegisterId key, Label missing_target,
-      RowIdSeekMode mode = RowIdSeekMode::Equal);
+      RowIdSeekMode mode = RowIdSeekMode::Equal) {
+    return EmitPatchedInline(
+        SeekRowIdInstruction{
+            .cursor = cursor,
+            .key = key,
+            .missing_target = InstructionAddress{0},
+            .mode = mode,
+        },
+        missing_target);
+  }
   [[nodiscard]] ProgramResult<InstructionAddress> EmitSeekIndex(
       CursorId cursor, RegisterId first_key, std::uint32_t key_count, Label missing_target,
-      IndexSeekMode mode = IndexSeekMode::Equal);
+      IndexSeekMode mode = IndexSeekMode::Equal) {
+    return EmitPatchedInline(
+        SeekIndexInstruction{
+            .cursor = cursor,
+            .first_key = first_key,
+            .key_count = key_count,
+            .missing_target = InstructionAddress{0},
+            .mode = mode,
+        },
+        missing_target);
+  }
   [[nodiscard]] ProgramResult<InstructionAddress> EmitCheckIndexRange(
       CursorId cursor, RegisterId first_key, std::uint32_t key_count, Label end_target,
-      IndexRangeEndMode mode = IndexRangeEndMode::Inclusive);
+      IndexRangeEndMode mode = IndexRangeEndMode::Inclusive) {
+    return EmitPatchedInline(
+        CheckIndexRangeInstruction{
+            .cursor = cursor,
+            .first_key = first_key,
+            .key_count = key_count,
+            .end_target = InstructionAddress{0},
+            .mode = mode,
+        },
+        end_target);
+  }
   [[nodiscard]] ProgramResult<InstructionAddress> EmitDeleteCurrentTable(CursorId cursor,
                                                                          Label exhausted_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitCheckRowIdExists(
@@ -587,9 +626,16 @@ class ProgramBuilder final {
   [[nodiscard]] ProgramResult<InstructionAddress> EmitFindUniqueIndexConflict(
       WriteCursorId cursor, RegisterId first_key, std::optional<RegisterId> ignored_rowid,
       RegisterId conflict_rowid_output, Label no_conflict_target);
-  [[nodiscard]] ProgramResult<InstructionAddress> EmitJump(Label target);
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitJump(Label target) {
+    return EmitPatchedInline(JumpInstruction{.target = InstructionAddress{0}}, target);
+  }
   [[nodiscard]] ProgramResult<InstructionAddress> EmitJumpIf(RegisterId input,
-                                                             JumpCondition condition, Label target);
+                                                             JumpCondition condition,
+                                                             Label target) {
+    return EmitPatchedInline(
+        JumpIfInstruction{.condition = condition, .input = input, .target = InstructionAddress{0}},
+        target);
+  }
   [[nodiscard]] ProgramResult<InstructionAddress> EmitOnce(OnceId site, Label already_seen_target);
 
  private:
@@ -621,16 +667,26 @@ class ProgramBuilder final {
       std::vector<ResultColumnMetadata> result_columns);
   [[nodiscard]] ColdState& EnsureColdState();
 
+  // Intentionally no default member initializers so inline_label_patches_ is not zeroed on
+  // construction; every slot in [0, label_patch_count_) is written before being read.
   struct LabelPatch {
-    std::uint32_t instruction_index = 0;
-    std::uint32_t label_index = 0;
-    std::uint8_t slot = 0;
+    std::uint32_t instruction_index;
+    std::uint32_t label_index;
+    std::uint8_t slot;
   };
 
   ProgramBuilder(std::uint64_t owner, SchemaVersionRequirement schema_version,
                  ProgramResourceCounts resources, ProgramLimits limits,
                  std::shared_ptr<BytecodeProgram> borrowed_slot,
                  std::unique_ptr<ProgramInput> owned_input) noexcept;
+
+  template <typename Op>
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitPatchedInline(const Op& op, Label target) {
+    if (TryAppendPatchedFast(op, target)) [[likely]] {
+      return InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size() - 1U));
+    }
+    return AppendPatched(op, target);
+  }
 
   [[nodiscard]] ProgramResult<void> CheckLabel(Label label) const noexcept;
   [[nodiscard]] ProgramResult<void> CheckUsable() const noexcept;
@@ -643,6 +699,7 @@ class ProgramBuilder final {
                                                                  Label target0, Label target1,
                                                                  Label target2);
   [[nodiscard]] ProgramResult<void> ReserveOwnedBytes(std::size_t bytes) noexcept;
+  void RefreshFastInsnRemaining() noexcept;
   void ReserveLabelAddresses(std::size_t count);
   void PushLabelAddress(std::size_t address);
   void ReserveLabelPatches(std::size_t count);
@@ -655,6 +712,7 @@ class ProgramBuilder final {
   std::uint64_t owner_;
   ProgramLimits limits_;
   std::size_t owned_bytes_ = 0;
+  std::size_t fast_insn_remaining_ = 0;
   bool reserved_instruction_capacity_ = false;
   std::unique_ptr<ProgramInput> owned_input_;
   std::shared_ptr<BytecodeProgram> borrowed_slot_;

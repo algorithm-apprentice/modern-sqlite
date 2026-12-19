@@ -314,7 +314,7 @@ struct StreamingCorePlan {
   std::optional<SorterId> group_sorter{};
   std::optional<HashGroupId> group_hash_group{};
   std::span<const BoundExpressionId> global_representative_leaves{};
-  compiler_detail::SmallVector<BoundExpressionId, 8U> grouped_retained_leaves{};
+  compiler_detail::SmallVector<BoundExpressionId, 4U> grouped_retained_leaves{};
   bool global_filtered_controller_defaults = false;
   std::optional<std::size_t> native_scope{};
 };
@@ -403,9 +403,9 @@ struct ReadRepresentativeVectors {
 
 struct ReadRegisterLayout {
   ReadRegisterLayout() noexcept = default;
-  [[nodiscard]] ReadRepresentativeVectors& EnsureRepVecs() noexcept {
-    if (!rep_vecs.has_value()) {
-      rep_vecs.emplace();
+  [[nodiscard]] ReadRepresentativeVectors& EnsureRepVecs() {
+    if (rep_vecs == nullptr) {
+      rep_vecs = std::make_unique<ReadRepresentativeVectors>();
     }
     return *rep_vecs;
   }
@@ -450,7 +450,7 @@ struct ReadRegisterLayout {
   std::optional<RegisterId> global_representative_replace_register;
   std::optional<RegisterId> global_representative_comparison_register;
   std::optional<RegisterId> global_modifier_seen_row_register;
-  std::optional<ReadRepresentativeVectors> rep_vecs;
+  std::unique_ptr<ReadRepresentativeVectors> rep_vecs;
   std::optional<CursorId> cursor;
   std::optional<CursorId> index_cursor;
   std::optional<SorterId> sorter;
@@ -483,13 +483,13 @@ struct GroupedOutputOnceDefinition {
 };
 
 struct AggregateLoweringState {
-  compiler_detail::SmallVector<std::optional<RegisterId>, 8U> argument_blocks;
-  compiler_detail::SmallVector<std::optional<RegisterId>, 8U> result_registers;
-  compiler_detail::SmallVector<std::optional<AggregateId>, 8U> descriptors;
+  compiler_detail::SmallVector<std::optional<RegisterId>, 4U> argument_blocks;
+  compiler_detail::SmallVector<std::optional<RegisterId>, 4U> result_registers;
+  compiler_detail::SmallVector<std::optional<AggregateId>, 4U> descriptors;
   compiler_detail::SmallVector<std::optional<lowering_internal::AggregateModifierRuntime>, 2U>
       modifier_runtimes;
-  compiler_detail::SmallVector<BoundExpressionId, 8U> grouped_retained_leaves;
-  compiler_detail::SmallVector<std::optional<RegisterId>, 32U> grouped_key_expression_registers;
+  compiler_detail::SmallVector<BoundExpressionId, 4U> grouped_retained_leaves;
+  compiler_detail::SmallVector<std::optional<RegisterId>, 8U> grouped_key_expression_registers;
   std::vector<std::unique_ptr<GroupedOutputOnceDefinition>> grouped_output_once_definitions;
 };
 

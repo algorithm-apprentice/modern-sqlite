@@ -7593,5 +7593,65 @@ TEST(BytecodeProgramTest, FastVerifierBitSetMatchesAcross64InstructionBoundaryAn
   }
 }
 
+TEST(BytecodeProgramTest, FastAppendBudgetTracksLimitsMovesAndOwnedBytes) {
+  // 1. Instruction count limit must stop fast append cleanly and report InstructionLimitExceeded.
+  {
+    ProgramLimits lim{};
+    lim.maximum_instructions = 3U;
+    auto b = ProgramBuilder::Create({}, Resources(2), lim);
+    ASSERT_TRUE(b.has_value());
+    b->HintEmissionCapacity(EmissionCapacityHint{.instructions = 3U, .labels = 2U});
+    const auto lbl = b->CreateLabel();
+    ASSERT_TRUE(lbl.has_value());
+    EXPECT_TRUE(b->CanFastAppendInsn());
+    ASSERT_TRUE(b->EmitJump(*lbl).has_value());
+    ASSERT_TRUE(b->BindLabel(*lbl).has_value());
+    ASSERT_TRUE(b->Append(HaltInstruction{}).has_value());
+    ASSERT_TRUE(b->Append(HaltInstruction{}).has_value());
+    EXPECT_FALSE(b->CanFastAppendInsn());
+    const auto over = b->Append(HaltInstruction{});
+    ASSERT_FALSE(over.has_value());
+    EXPECT_EQ(ProgramErrorCode::InstructionLimitExceeded, over.error().code);
+  }
+
+  // 2. Owned-bytes limit must shrink fast_insn_remaining_ immediately when AddConstant consumes
+  //    bytes mid-stream, and reject the next instruction cleanly.
+  {
+    ProgramLimits lim{};
+    lim.maximum_owned_bytes = sizeof(SqlValue) + (2U * sizeof(Instruction)) + 16U;
+    auto b = ProgramBuilder::Create({}, Resources(2), lim);
+    ASSERT_TRUE(b.has_value());
+    ASSERT_TRUE(b->ReserveInstructionCapacity(4U).has_value());
+    EXPECT_TRUE(b->CanFastAppendInsn());
+    const auto c0 = b->AddConstant(SqlValue::Text("0123456789abcdef"));
+    ASSERT_TRUE(c0.has_value());
+    ASSERT_TRUE(b->Append(LoadConstantInstruction{.constant = *c0, .output = Reg(0)}).has_value());
+    ASSERT_TRUE(b->Append(HaltInstruction{}).has_value());
+    EXPECT_FALSE(b->CanFastAppendInsn());
+    const auto over = b->Append(HaltInstruction{});
+    ASSERT_FALSE(over.has_value());
+    EXPECT_EQ(ProgramErrorCode::OwnedBytesLimitExceeded, over.error().code);
+  }
+
+  // 3. Moving a builder transfers fast_insn_remaining_ and leaves the moved-from builder inert.
+  {
+    auto b1 = ProgramBuilder::Create({}, Resources(1));
+    ASSERT_TRUE(b1.has_value());
+    b1->HintEmissionCapacity(EmissionCapacityHint{.instructions = 4U, .labels = 1U});
+    EXPECT_TRUE(b1->CanFastAppendInsn());
+    ProgramBuilder b2 = std::move(*b1);
+    EXPECT_FALSE(b1->CanFastAppendInsn());
+    EXPECT_TRUE(b2.CanFastAppendInsn());
+    const auto lbl = b2.CreateLabel();
+    ASSERT_TRUE(lbl.has_value());
+    ASSERT_TRUE(b2.EmitJump(*lbl).has_value());
+    ASSERT_TRUE(b2.BindLabel(*lbl).has_value());
+    ASSERT_TRUE(b2.Append(HaltInstruction{}).has_value());
+    const auto built = std::move(b2).Build({});
+    ASSERT_TRUE(built.has_value());
+    EXPECT_FALSE(b2.CanFastAppendInsn());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

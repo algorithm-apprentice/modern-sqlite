@@ -435,19 +435,19 @@ LoweringResult<void> PlanLowerer::PrepareReadLayout() {
   }
   std::optional<PhysicalNodeId> compound_root;
   bool native = false;
-  for (std::size_t index = 0; index < read_plan_->nodes().size(); ++index) {
-    if (const auto* compound =
-            std::get_if<PhysicalCompoundNode>(&read_plan_->nodes()[index].payload)) {
+  bool has_aggregate = false;
+  const auto plan_nodes = read_plan_->nodes();
+  for (std::size_t index = 0; index < plan_nodes.size(); ++index) {
+    if (const auto* compound = std::get_if<PhysicalCompoundNode>(&plan_nodes[index].payload)) {
       compound_root = PhysicalNodeId{static_cast<std::uint32_t>(index)};
       native = native || compound->strategy == PhysicalCompoundStrategy::OrderedMerge;
+    } else if (std::holds_alternative<PhysicalAggregateNode>(plan_nodes[index].payload)) {
+      has_aggregate = true;
     }
   }
   if (native) {
     native_compound_root_ = compound_root;
   }
-  const bool has_aggregate = std::ranges::any_of(read_plan_->nodes(), [](const PhysicalNode& node) {
-    return std::holds_alternative<PhysicalAggregateNode>(node.payload);
-  });
   const bool advanced_aggregate =
       has_aggregate &&
       (bound_select_->query_cores().size() != 1U || !bound_select_->compound_operators().empty() ||
@@ -837,17 +837,23 @@ LoweringResult<std::vector<ResultColumnMetadata>> PlanLowerer::EmitReadToBuilder
   if (!initialization.has_value()) {
     return std::unexpected(initialization.error());
   }
-  if (auto opened = EmitOpenDecorrelatedHashJoins(); !opened.has_value()) {
-    return std::unexpected(opened.error());
+  if (!owned_decorrelated_queries_.empty()) {
+    if (auto opened = EmitOpenDecorrelatedHashJoins(); !opened.has_value()) {
+      return std::unexpected(opened.error());
+    }
   }
   if (auto emitted = EmitReadPlan(); !emitted.has_value()) {
     return std::unexpected(emitted.error());
   }
-  if (auto producers = EmitNativeCoroutineBodies(); !producers.has_value()) {
-    return std::unexpected(producers.error());
+  if (!native_producers_.empty()) {
+    if (auto producers = EmitNativeCoroutineBodies(); !producers.has_value()) {
+      return std::unexpected(producers.error());
+    }
   }
-  if (auto bodies = EmitSubqueryBodies(); !bodies.has_value()) {
-    return std::unexpected(bodies.error());
+  if (!statement_.query_frames.empty() || statement_.original_values_once.has_value()) {
+    if (auto bodies = EmitSubqueryBodies(); !bodies.has_value()) {
+      return std::unexpected(bodies.error());
+    }
   }
   if (auto caches = EmitInvocationValueInitialization(*initialization); !caches.has_value()) {
     return std::unexpected(caches.error());

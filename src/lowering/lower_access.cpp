@@ -1558,34 +1558,43 @@ LoweringResult<void> PlanLowerer::EmitRowIdLookup(const PhysicalRowIdLookupNode&
     return std::unexpected(key.error());
   }
   auto missing = CreateLabel();
-  auto positioned = CreateLabel();
   if (!missing.has_value()) {
     return std::unexpected(missing.error());
   }
+  if (auto sought = ConvertProgramStatus(
+          AssumeValue(builder_).EmitSeekRowId(AssumeValue(read_registers_->cursor), *key,
+                                              AssumeValue(missing)),
+          "unable to emit rowid seek");
+      !sought.has_value()) {
+    return sought;
+  }
+  if (filter_ == nullptr && !HasLimit() && !HasOrdering() && !grouped_aggregate_query_ &&
+      !closed_completion.has_value() &&
+      bound_select_->query().destination == BoundQueryDestination::Client) [[likely]] {
+    if (auto projection = EmitProjection(*missing); !projection.has_value()) {
+      return projection;
+    }
+    if (auto halted = Append(HaltInstruction{}); !halted.has_value()) {
+      return halted;
+    }
+    if (auto bound = BindLabel(*missing); !bound.has_value()) {
+      return bound;
+    }
+    return Append(HaltInstruction{});
+  }
+  auto positioned = CreateLabel();
   if (!positioned.has_value()) {
     return std::unexpected(positioned.error());
   }
-  if (!AssumeValue(builder_).TryAppendPatchedFast(
-          SeekRowIdInstruction{
-              .cursor = AssumeValue(read_registers_->cursor),
-              .key = *key,
-              .missing_target = InstructionAddress{0},
-              .mode = RowIdSeekMode::Equal,
-          },
-          AssumeValue(missing))) [[unlikely]] {
-    if (auto sought = ConvertProgramStatus(
-            AssumeValue(builder_).EmitSeekRowId(AssumeValue(read_registers_->cursor), *key,
-                                                AssumeValue(missing)),
-            "unable to emit rowid seek");
-        !sought.has_value()) {
-      return sought;
+  if (filter_ != nullptr) {
+    if (auto filters = EmitFilters(*positioned); !filters.has_value()) {
+      return filters;
     }
   }
-  if (auto filters = EmitFilters(*positioned); !filters.has_value()) {
-    return filters;
-  }
-  if (auto offset = EmitOffset(*positioned); !offset.has_value()) {
-    return offset;
+  if (HasLimit()) {
+    if (auto offset = EmitOffset(*positioned); !offset.has_value()) {
+      return offset;
+    }
   }
   if (auto projection = EmitProjection(*positioned); !projection.has_value()) {
     return projection;
