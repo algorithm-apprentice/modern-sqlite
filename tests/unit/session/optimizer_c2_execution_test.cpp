@@ -2969,14 +2969,24 @@ TEST(OptimizerC2ExecutionTest, Phase29CompilePipelineAndVmAggregateFastPaths) {
   // Lowered FunctionArg limit (< 8) must still reject functions with <= 8 arguments.
   {
     const int prev_limit = db.Limit(WriteSession::LimitId::FunctionArg, 1);
-    auto too_many = db.Prepare(Utf8View{"SELECT COALESCE(1, 2);"});
+    const auto too_many = db.Prepare(Utf8View{"SELECT COALESCE(1, 2);"});
     EXPECT_FALSE(too_many.has_value());
+    const auto agg_too_many = db.Prepare(Utf8View{"SELECT group_concat(c, ',') FROM p29_t;"});
+    EXPECT_FALSE(agg_too_many.has_value());
     auto one_ok = db.Prepare(Utf8View{"SELECT ABS(-3);"});
     ASSERT_TRUE(one_ok.has_value() && one_ok->statement.has_value());
-    EXPECT_TRUE(one_ok->statement->Finalize().has_value());
+    EXPECT_TRUE(one_ok->statement.value().Finalize().has_value());
+    auto agg_one_ok = db.Prepare(Utf8View{"SELECT SUM(b) FROM p29_t;"});
+    ASSERT_TRUE(agg_one_ok.has_value() && agg_one_ok->statement.has_value());
+    EXPECT_TRUE(agg_one_ok->statement.value().Finalize().has_value());
     (void)db.Limit(WriteSession::LimitId::FunctionArg, 0);
-    auto zero_fail = db.Prepare(Utf8View{"SELECT ABS(-3);"});
+    const auto zero_fail = db.Prepare(Utf8View{"SELECT ABS(-3);"});
     EXPECT_FALSE(zero_fail.has_value());
+    const auto agg_zero_fail = db.Prepare(Utf8View{"SELECT SUM(b) FROM p29_t;"});
+    EXPECT_FALSE(agg_zero_fail.has_value());
+    auto agg_zero_ok = db.Prepare(Utf8View{"SELECT COUNT(*) FROM p29_t;"});
+    ASSERT_TRUE(agg_zero_ok.has_value() && agg_zero_ok->statement.has_value());
+    EXPECT_TRUE(agg_zero_ok->statement.value().Finalize().has_value());
     (void)db.Limit(WriteSession::LimitId::FunctionArg, prev_limit);
   }
 

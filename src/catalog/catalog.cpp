@@ -581,6 +581,7 @@ class CatalogBuilder final {
           storage_index = next_storage_index++;
         }
 
+        const bool binary_collation = (column.collation_name == "BINARY");
         columns.push_back(CatalogColumn{
             .name = std::move(column.name),
             .declared_type = std::move(column.declared_type),
@@ -594,6 +595,7 @@ class CatalogBuilder final {
             .generated_kind = column.generated_kind,
             .generated_expression = column.generated_expression,
             .storage_index = storage_index,
+            .binary_collation = binary_collation,
         });
       }
       if (non_generated_count == 0U) {
@@ -1693,7 +1695,43 @@ CatalogSnapshotResult CatalogSnapshot::Create(CatalogInput input) {
                 .has_temp_triggers = data.has_temp_triggers,
                 .has_temp_tables = data.has_temp_tables,
                 .has_extra_db_objects = data.has_extra_db_objects})};
+  snapshot->BuildColumnNameViews();
   return CatalogSnapshotPtr{std::move(snapshot)};
+}
+
+void CatalogSnapshot::BuildColumnNameViews() {
+  std::size_t total_columns = 0U;
+  for (const CatalogTable& tbl : tables_) {
+    total_columns += tbl.columns.size();
+  }
+  column_name_views_.reserve(total_columns);
+  column_hot_views_.reserve(total_columns);
+  table_column_name_ranges_.reserve(tables_.size());
+  for (CatalogTable& tbl : tables_) {
+    tbl.effective_database_name =
+        tbl.database_index == kMainDatabaseIndex
+            ? std::string_view{schema_name_}
+            : SchemaNameForDatabase(tbl.database_index).value_or(std::string_view{tbl.schema_name});
+    const std::size_t begin = column_name_views_.size();
+    const bool has_rid = tbl.rowid_alias.has_value();
+    const std::size_t rid_idx = has_rid ? tbl.rowid_alias->value : 0U;
+    for (std::size_t idx = 0U; idx < tbl.columns.size(); ++idx) {
+      const CatalogColumn& col = tbl.columns[idx];
+      column_name_views_.emplace_back(col.name);
+      column_hot_views_.push_back(CatalogColumnHotView{
+          .name = col.name,
+          .collation_name = col.collation_name,
+          .declared_type_data = col.declared_type.has_value() ? col.declared_type->data() : nullptr,
+          .declared_type_size = col.declared_type.has_value() ? col.declared_type->size() : 0U,
+          .affinity = col.affinity,
+          .rowid_alias = has_rid && rid_idx == idx,
+          .is_virtual = col.is_virtual(),
+          .binary_collation = col.binary_collation,
+      });
+    }
+    table_column_name_ranges_.push_back(
+        ColumnNameRange{.begin = begin, .count = tbl.columns.size()});
+  }
 }
 
 CatalogSnapshot::CatalogSnapshot(
@@ -1744,6 +1782,13 @@ const Expression& CatalogSnapshot::expression(SchemaExpression expression_ref) c
 const CatalogTable& CatalogSnapshot::table(TableId id) const noexcept {
   assert(id.value < tables_.size());
   return tables_[id.value];
+}
+
+std::span<const CatalogColumnHotView> CatalogSnapshot::table_column_hot_views(
+    TableId id) const noexcept {
+  assert(id.value < table_column_name_ranges_.size());
+  const ColumnNameRange range = table_column_name_ranges_[id.value];
+  return std::span<const CatalogColumnHotView>{column_hot_views_.data() + range.begin, range.count};
 }
 
 const CatalogColumn& CatalogSnapshot::column(TableId table_id, ColumnId column_id) const noexcept {
@@ -1927,13 +1972,13 @@ std::optional<VirtualTableId> CatalogSnapshot::FindVirtualTable(
 
 std::optional<ColumnId> CatalogSnapshot::FindColumn(TableId table_id,
                                                     std::string_view name) const noexcept {
-  assert(table_id.value < column_lookups_.size());
-  const CatalogTable& catalog_table = table(table_id);
-  const auto& columns = catalog_table.columns;
-  if (columns.size() <= 16U) [[likely]] {
+  assert(table_id.value < table_column_name_ranges_.size());
+  const ColumnNameRange range = table_column_name_ranges_[table_id.value];
+  const std::string_view* const views = column_name_views_.data() + range.begin;
+  if (range.count <= 16U) [[likely]] {
     const std::size_t target_len = name.size();
-    for (std::size_t idx = 0U; idx < columns.size(); ++idx) {
-      const std::string& col_name = columns[idx].name;
+    for (std::size_t idx = 0U; idx < range.count; ++idx) {
+      const std::string_view col_name = views[idx];
       if (col_name.size() == target_len && EqualAsciiCaseInsensitive(col_name, name)) {
         return ColumnId{idx};
       }
@@ -1942,9 +1987,7 @@ std::optional<ColumnId> CatalogSnapshot::FindColumn(TableId table_id,
   }
   const std::vector<ColumnId>& lookup = column_lookups_[table_id.value];
   return FindLookup(std::span<const ColumnId>{lookup}, name,
-                    [&catalog_table](ColumnId id) -> std::string_view {
-                      return catalog_table.columns[id.value].name;
-                    });
+                    [views](ColumnId id) noexcept -> std::string_view { return views[id.value]; });
 }
 
 }  // namespace modern_sqlite

@@ -1884,7 +1884,7 @@ bool PartialIndexImpliedByTerms(const BoundQueryView& bound, const BoundSelectCo
     return false;
   }
   const BoundTableSource& source = core.table_sources[position];
-  if (!source.table.has_value() || source.table->value >= bound.catalog()->tables().size()) {
+  if (!source.table.has_value() || (*source.table).value >= bound.catalog()->tables().size()) {
     return false;
   }
   const CatalogTable& table = bound.catalog()->table(*source.table);

@@ -24,8 +24,8 @@ void DiscoverAllCatalogRequiredSourceValues(const BoundQueryView& bound_select,
         out[pos].rowid = true;
       } else {
         const auto column = src_cols[identity.column->value()].catalog_column;
-        if (column.has_value() && column->value < out[pos].columns.size()) {
-          out[pos].columns.Set(column->value);
+        if (column.has_value() && (*column).value < out[pos].columns.size()) {
+          out[pos].columns.Set((*column).value);
         }
       }
       return true;
@@ -43,8 +43,8 @@ void DiscoverAllCatalogRequiredSourceValues(const BoundQueryView& bound_select,
               if (sc.rowid_alias) {
                 out[pos].rowid = true;
               } else if (sc.catalog_column.has_value() &&
-                         sc.catalog_column->value < out[pos].columns.size()) {
-                out[pos].columns.Set(sc.catalog_column->value);
+                         (*sc.catalog_column).value < out[pos].columns.size()) {
+                out[pos].columns.Set((*sc.catalog_column).value);
               }
             }
             break;
@@ -94,7 +94,7 @@ void DiscoverAllCatalogRequiredSourceValues(const BoundQueryView& bound_select,
   const bool joined = source_count > 1U;
   if (joined) {
     for (const BoundTableSource& source : select_core.table_sources) {
-      for (const BoundVirtualArgument& arg : source.virtual_arguments) {
+      for (const BoundVirtualArgument& arg : source.virtual_arguments()) {
         mark(arg.expression);
       }
       if (const std::optional<BoundExpressionId> on_expr = source.on; on_expr.has_value()) {

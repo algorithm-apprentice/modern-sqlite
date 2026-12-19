@@ -2,11 +2,13 @@
 #define MODERN_SQLITE_BINDER_BOUND_SELECT_HPP_
 
 #include <algorithm>
+#include <cassert>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -70,6 +72,213 @@ using BoundAggregateInvocationId = BoundId<BoundAggregateInvocationIdTag>;
 using BoundQueryId = BoundId<BoundQueryIdTag>;
 using BoundValuesProducerId = BoundId<BoundValuesProducerIdTag>;
 
+class OptionalStringView final {
+ public:
+  constexpr OptionalStringView() noexcept = default;
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  constexpr OptionalStringView(std::nullopt_t) noexcept {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  constexpr OptionalStringView(std::string_view sv) noexcept
+      : data_(sv.data() != nullptr ? sv.data() : kEmptySentinel), size_(sv.size()) {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  constexpr OptionalStringView(const char* text) noexcept
+      : data_(text != nullptr ? text : kEmptySentinel),
+        size_(text != nullptr ? std::char_traits<char>::length(text) : 0U) {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  constexpr OptionalStringView(std::optional<std::string_view> opt) noexcept {
+    if (opt.has_value()) {
+      data_ = opt->data() != nullptr ? opt->data() : kEmptySentinel;
+      size_ = opt->size();
+    }
+  }
+  OptionalStringView(std::nullptr_t) = delete;
+
+  [[nodiscard]] constexpr bool has_value() const noexcept { return data_ != nullptr; }
+  [[nodiscard]] constexpr explicit operator bool() const noexcept { return has_value(); }
+  [[nodiscard]] constexpr std::string_view operator*() const noexcept {
+    assert(has_value());
+    return std::string_view{data_, size_};
+  }
+  [[nodiscard]] constexpr std::string_view value() const noexcept {
+    assert(has_value());
+    return std::string_view{data_, size_};
+  }
+  [[nodiscard]] constexpr std::string_view value_or(std::string_view fallback) const noexcept {
+    return has_value() ? std::string_view{data_, size_} : fallback;
+  }
+  constexpr void reset() noexcept {
+    data_ = nullptr;
+    size_ = 0U;
+  }
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  [[nodiscard]] constexpr operator std::optional<std::string_view>() const noexcept {
+    return has_value() ? std::optional<std::string_view>{std::string_view{data_, size_}}
+                       : std::nullopt;
+  }
+
+  [[nodiscard]] friend constexpr bool operator==(OptionalStringView lhs,
+                                                 OptionalStringView rhs) noexcept {
+    return lhs.has_value() == rhs.has_value() && (!lhs.has_value() || (*lhs == *rhs));
+  }
+  [[nodiscard]] friend constexpr bool operator==(OptionalStringView lhs, std::nullopt_t) noexcept {
+    return !lhs.has_value();
+  }
+  [[nodiscard]] friend constexpr bool operator==(OptionalStringView lhs,
+                                                 std::string_view rhs) noexcept {
+    return lhs.has_value() && (*lhs == rhs);
+  }
+  [[nodiscard]] friend constexpr bool operator==(OptionalStringView lhs, const char* rhs) noexcept {
+    return lhs.has_value() && rhs != nullptr && (*lhs == std::string_view{rhs});
+  }
+  [[nodiscard]] friend constexpr bool operator==(
+      OptionalStringView lhs, const std::optional<std::string_view>& rhs) noexcept {
+    return lhs.has_value() == rhs.has_value() && (!lhs.has_value() || (*lhs == *rhs));
+  }
+  [[nodiscard]] friend constexpr bool operator==(OptionalStringView lhs,
+                                                 const std::optional<std::string>& rhs) noexcept {
+    return lhs.has_value() == rhs.has_value() && (!lhs.has_value() || (*lhs == *rhs));
+  }
+
+ private:
+  static constexpr const char kEmptySentinel[1] = {'\0'};
+  const char* data_ = nullptr;
+  std::size_t size_ = 0U;
+};
+static_assert(sizeof(OptionalStringView) == 16U);
+static_assert(std::is_trivially_copyable_v<OptionalStringView>);
+static_assert(std::is_trivially_destructible_v<OptionalStringView>);
+
+template <typename Tag>
+class CompactOptionalBoundId final {
+ public:
+  static constexpr std::uint32_t kNone = std::numeric_limits<std::uint32_t>::max();
+
+  constexpr CompactOptionalBoundId() noexcept = default;
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  constexpr CompactOptionalBoundId(std::nullopt_t) noexcept {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  constexpr CompactOptionalBoundId(BoundId<Tag> id) noexcept : value_(id) {
+    assert(id.value() != kNone);
+  }
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  constexpr CompactOptionalBoundId(std::optional<BoundId<Tag>> opt) noexcept
+      : value_(opt.has_value() ? *opt : BoundId<Tag>{kNone}) {
+    assert(!opt.has_value() || opt->value() != kNone);
+  }
+
+  [[nodiscard]] constexpr bool has_value() const noexcept { return value_.value() != kNone; }
+  [[nodiscard]] constexpr explicit operator bool() const noexcept { return has_value(); }
+  [[nodiscard]] constexpr const BoundId<Tag>& operator*() const noexcept {
+    assert(has_value());
+    return value_;
+  }
+  [[nodiscard]] constexpr BoundId<Tag>& operator*() noexcept {
+    assert(has_value());
+    return value_;
+  }
+  [[nodiscard]] constexpr const BoundId<Tag>* operator->() const noexcept {
+    assert(has_value());
+    return &value_;
+  }
+  [[nodiscard]] constexpr BoundId<Tag>* operator->() noexcept {
+    assert(has_value());
+    return &value_;
+  }
+  [[nodiscard]] constexpr BoundId<Tag> value() const noexcept {
+    assert(has_value());
+    return value_;
+  }
+  [[nodiscard]] constexpr BoundId<Tag> value_or(BoundId<Tag> fallback) const noexcept {
+    return has_value() ? value_ : fallback;
+  }
+  constexpr void reset() noexcept { value_ = BoundId<Tag>{kNone}; }
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  [[nodiscard]] constexpr operator std::optional<BoundId<Tag>>() const noexcept {
+    return has_value() ? std::optional<BoundId<Tag>>{value_} : std::nullopt;
+  }
+
+  [[nodiscard]] friend constexpr bool operator==(CompactOptionalBoundId lhs,
+                                                 CompactOptionalBoundId rhs) noexcept {
+    return lhs.value_ == rhs.value_;
+  }
+  [[nodiscard]] friend constexpr bool operator==(CompactOptionalBoundId lhs,
+                                                 std::nullopt_t) noexcept {
+    return !lhs.has_value();
+  }
+  [[nodiscard]] friend constexpr bool operator==(CompactOptionalBoundId lhs,
+                                                 BoundId<Tag> rhs) noexcept {
+    return lhs.has_value() && lhs.value_ == rhs;
+  }
+  [[nodiscard]] friend constexpr bool operator==(CompactOptionalBoundId lhs,
+                                                 const std::optional<BoundId<Tag>>& rhs) noexcept {
+    return lhs.has_value() == rhs.has_value() && (!lhs.has_value() || lhs.value_ == *rhs);
+  }
+
+ private:
+  BoundId<Tag> value_{kNone};
+};
+static_assert(sizeof(CompactOptionalBoundId<BoundExpressionIdTag>) == 4U);
+static_assert(std::is_trivially_copyable_v<CompactOptionalBoundId<BoundExpressionIdTag>>);
+
+template <typename Id>
+class CompactOptionalCatalogId final {
+ public:
+  static constexpr std::uint32_t kNone = std::numeric_limits<std::uint32_t>::max();
+
+  constexpr CompactOptionalCatalogId() noexcept = default;
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  constexpr CompactOptionalCatalogId(std::nullopt_t) noexcept {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  constexpr CompactOptionalCatalogId(Id id) noexcept : raw_(static_cast<std::uint32_t>(id.value)) {
+    assert(id.value < kNone);
+  }
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  constexpr CompactOptionalCatalogId(std::optional<Id> opt) noexcept
+      : raw_(opt.has_value() ? static_cast<std::uint32_t>(opt->value) : kNone) {
+    assert(!opt.has_value() || opt->value < kNone);
+  }
+
+  [[nodiscard]] constexpr bool has_value() const noexcept { return raw_ != kNone; }
+  [[nodiscard]] constexpr explicit operator bool() const noexcept { return has_value(); }
+  [[nodiscard]] constexpr Id operator*() const noexcept {
+    assert(has_value());
+    return Id{raw_};
+  }
+  [[nodiscard]] constexpr Id value() const noexcept {
+    assert(has_value());
+    return Id{raw_};
+  }
+  [[nodiscard]] constexpr Id value_or(Id fallback) const noexcept {
+    return has_value() ? Id{raw_} : fallback;
+  }
+  constexpr void reset() noexcept { raw_ = kNone; }
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  [[nodiscard]] constexpr operator std::optional<Id>() const noexcept {
+    return has_value() ? std::optional<Id>{Id{raw_}} : std::nullopt;
+  }
+
+  [[nodiscard]] friend constexpr bool operator==(CompactOptionalCatalogId lhs,
+                                                 CompactOptionalCatalogId rhs) noexcept {
+    return lhs.raw_ == rhs.raw_;
+  }
+  [[nodiscard]] friend constexpr bool operator==(CompactOptionalCatalogId lhs,
+                                                 std::nullopt_t) noexcept {
+    return !lhs.has_value();
+  }
+  [[nodiscard]] friend constexpr bool operator==(CompactOptionalCatalogId lhs, Id rhs) noexcept {
+    return lhs.has_value() && lhs.raw_ == rhs.value;
+  }
+  [[nodiscard]] friend constexpr bool operator==(CompactOptionalCatalogId lhs,
+                                                 const std::optional<Id>& rhs) noexcept {
+    return lhs.has_value() == rhs.has_value() && (!lhs.has_value() || lhs.raw_ == rhs->value);
+  }
+
+ private:
+  std::uint32_t raw_ = kNone;
+};
+static_assert(sizeof(CompactOptionalCatalogId<TableId>) == 4U);
+static_assert(std::is_trivially_copyable_v<CompactOptionalCatalogId<TableId>>);
+
 enum class BoundSourceKind : std::uint8_t {
   CatalogTable,
   SchemaTable,
@@ -122,48 +331,78 @@ enum class BoundSubqueryRewritePolicy : std::uint8_t {
   NotMaterialized,
 };
 
-struct BoundTableSource {
-  BoundSourceId id{0};
-  BoundSourceKind kind = BoundSourceKind::CatalogTable;
-  std::optional<TableId> table{};
-  std::optional<BoundQueryId> subquery{};
+struct BoundVirtualSourceInfo {
   std::optional<VirtualTableId> virtual_table{};
-  std::string_view virtual_table_name{};
-  std::string_view virtual_module_name{};
-  bool virtual_eponymous = false;
-  bool virtual_without_rowid = false;
-  std::vector<BoundVirtualArgument> virtual_arguments{};
-  SourceSpan span{};
-  SourceJoinKind join = SourceJoinKind::First;
-  bool not_indexed = false;
-  std::optional<IndexId> indexed_by{};
-  std::size_t source_column_begin = 0;
-  std::size_t source_column_count = 0;
-  std::optional<BoundExpressionId> on{};
-  BoundSubqueryRewritePolicy subquery_rewrite_policy = BoundSubqueryRewritePolicy::Default;
-  std::uint32_t cte_group_id = 0U;
+  std::string_view table_name{};
+  std::string_view module_name{};
+  bool eponymous = false;
+  bool without_rowid = false;
+  std::vector<BoundVirtualArgument> arguments{};
 };
 
+struct BoundTableSource {
+  SourceSpan span{};
+  OptionalBox<BoundVirtualSourceInfo> virtual_info{};
+  BoundSourceId id{0};
+  CompactOptionalCatalogId<TableId> table{};
+  CompactOptionalBoundId<BoundQueryIdTag> subquery{};
+  CompactOptionalCatalogId<IndexId> indexed_by{};
+  CompactOptionalBoundId<BoundExpressionIdTag> on{};
+  std::uint32_t source_column_begin = 0;
+  std::uint32_t source_column_count = 0;
+  std::uint32_t cte_group_id = 0U;
+  BoundSourceKind kind = BoundSourceKind::CatalogTable;
+  SourceJoinKind join = SourceJoinKind::First;
+  bool not_indexed = false;
+  BoundSubqueryRewritePolicy subquery_rewrite_policy = BoundSubqueryRewritePolicy::Default;
+
+  [[nodiscard]] std::optional<VirtualTableId> virtual_table() const noexcept {
+    return virtual_info.has_value() ? virtual_info->virtual_table : std::nullopt;
+  }
+  [[nodiscard]] std::string_view virtual_table_name() const noexcept {
+    return virtual_info.has_value() ? virtual_info->table_name : std::string_view{};
+  }
+  [[nodiscard]] std::string_view virtual_module_name() const noexcept {
+    return virtual_info.has_value() ? virtual_info->module_name : std::string_view{};
+  }
+  [[nodiscard]] bool virtual_eponymous() const noexcept {
+    return virtual_info.has_value() && virtual_info->eponymous;
+  }
+  [[nodiscard]] bool virtual_without_rowid() const noexcept {
+    return virtual_info.has_value() && virtual_info->without_rowid;
+  }
+  [[nodiscard]] std::span<const BoundVirtualArgument> virtual_arguments() const noexcept {
+    return virtual_info.has_value() ? std::span<const BoundVirtualArgument>{virtual_info->arguments}
+                                    : std::span<const BoundVirtualArgument>{};
+  }
+  [[nodiscard]] std::span<BoundVirtualArgument> mutable_virtual_arguments() noexcept {
+    return virtual_info.has_value() ? std::span<BoundVirtualArgument>{virtual_info->arguments}
+                                    : std::span<BoundVirtualArgument>{};
+  }
+};
+static_assert(sizeof(BoundTableSource) == 64U);
+
 struct BoundSourceColumn {
-  BoundSourceId source{0};
-  bool rowid_alias = false;
   std::string_view name{};
-  std::optional<std::string_view> declared_type{};
-  TypeAffinity affinity = TypeAffinity::None;
   std::string_view collation_name{};
-  std::optional<ColumnId> catalog_column{};
-  std::optional<TableId> catalog_table{};
-  std::size_t source_column_begin = 0;
+  BoundSourceId source{0};
+  std::uint32_t source_column_begin = 0;
+  CompactOptionalCatalogId<TableId> catalog_table{};
+  CompactOptionalCatalogId<ColumnId> catalog_column{};
+  // A direct link to the visible USING/NATURAL representative in this core.
+  CompactOptionalBoundId<BoundSourceColumnIdTag> merged_into{};
+  CompactOptionalBoundId<BoundExpressionIdTag> joined_value{};
+  TypeAffinity affinity = TypeAffinity::None;
+  bool rowid_alias = false;
   bool source_nullable = false;
   bool hidden = false;
   bool is_virtual_column = false;
-  // A direct link to the visible USING/NATURAL representative in this core.
-  std::optional<BoundSourceColumnId> merged_into{};
-  std::optional<BoundExpressionId> joined_value{};
-  std::optional<std::string_view> origin_database{};
-  std::optional<std::string_view> origin_table{};
-  std::optional<std::string_view> origin_column{};
+  bool is_binary_collation = false;
+  bool has_catalog_origin = false;
 };
+static_assert(sizeof(BoundSourceColumn) == 64U);
+static_assert(std::is_trivially_copyable_v<BoundSourceColumn>);
+static_assert(std::is_trivially_destructible_v<BoundSourceColumn>);
 
 struct BoundCollation {
   std::string name{};
@@ -746,14 +985,15 @@ enum class BoundExpressionKind : std::uint8_t {
 [[nodiscard]] std::string_view BoundExpressionKindName(BoundExpressionKind kind) noexcept;
 
 struct BoundResultColumn {
-  BoundExpressionId expression;
-  std::string_view name{};
-  std::optional<std::string_view> declared_type{};
+  BoundExpressionId expression{0};
   TypeAffinity affinity = TypeAffinity::None;
-  std::optional<std::string_view> database_name{};
-  std::optional<std::string_view> table_name{};
-  std::optional<std::string_view> origin_name{};
+  std::string_view name{};
+  OptionalStringView declared_type{};
+  OptionalStringView database_name{};
+  OptionalStringView table_name{};
+  OptionalStringView origin_name{};
 };
+static_assert(sizeof(BoundResultColumn) == 88U);
 static_assert(std::is_trivially_copyable_v<BoundResultColumn>);
 static_assert(std::is_trivially_destructible_v<BoundResultColumn>);
 
@@ -1199,6 +1439,7 @@ class BoundSelect final {
   [[nodiscard]] std::span<const BoundCollationId> compound_collations() const noexcept;
   [[nodiscard]] std::span<const BoundResultColumn> result_columns() const noexcept;
   [[nodiscard]] std::size_t max_scalar_arg_count() const noexcept;
+  [[nodiscard]] std::size_t max_aggregate_arg_count() const noexcept;
   [[nodiscard]] std::optional<BoundExpressionId> where_expression() const noexcept;
   [[nodiscard]] std::span<const BoundOrderingTerm> order_by() const noexcept;
   [[nodiscard]] const BoundLimit* limit() const noexcept;

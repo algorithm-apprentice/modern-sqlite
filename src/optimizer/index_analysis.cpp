@@ -173,8 +173,8 @@ void MarkRequiredSourceValues(
       }
     } else {
       const auto column = bound_select.source_columns()[identity.column->value()].catalog_column;
-      if (column.has_value() && column->value < columns->size()) {
-        columns->Set(column->value);
+      if (column.has_value() && (*column).value < columns->size()) {
+        columns->Set((*column).value);
       }
     }
     return true;
@@ -440,7 +440,7 @@ void AdjustLoopSubsetCost(const WhereLoopTable& loops, WhereLoopHeader& candidat
   }
   if (joined) {
     for (const BoundTableSource& source : select_core->table_sources) {
-      for (const BoundVirtualArgument& arg : source.virtual_arguments) {
+      for (const BoundVirtualArgument& arg : source.virtual_arguments()) {
         mark(arg.expression);
       }
       if (const std::optional<BoundExpressionId> on_expr = source.on; on_expr.has_value()) {

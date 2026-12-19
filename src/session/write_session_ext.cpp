@@ -193,8 +193,8 @@ constexpr int kAuthSavepoint = 32;
                               SchemaNameForDatabaseIndex(catalog, tbl->database_index));
       }
     }
-    if (!src.virtual_table_name.empty()) {
-      return std::make_pair(std::string{src.virtual_table_name}, std::string{"main"});
+    if (!src.virtual_table_name().empty()) {
+      return std::make_pair(std::string{src.virtual_table_name()}, std::string{"main"});
     }
     return std::nullopt;
   };
@@ -1214,7 +1214,8 @@ Status ValidateSelectLimits(const SessionLimitsState& limits, const BoundSelect&
       return st;
     }
   }
-  if (fn_arg_limit >= 0) {
+  if (fn_arg_limit >= 0 && sel.max_aggregate_arg_count() > static_cast<std::size_t>(fn_arg_limit))
+      [[unlikely]] {
     const auto max_args = static_cast<std::size_t>(fn_arg_limit);
     const auto agg_fns = sel.aggregate_functions();
     for (const BoundAggregateInvocation& inv : sel.aggregate_invocations()) {

@@ -312,6 +312,27 @@ class SmallVector final {
     static_cast<void>(GrowAndEmplace(std::move(value)));
   }
 
+  void ensure_spare_capacity() {
+    if (size_ == capacity()) [[unlikely]] {
+      const std::size_t current_cap = capacity();
+      const std::size_t max_cap = max_size();
+      if (current_cap >= max_cap) {
+        throw std::bad_alloc{};
+      }
+      const std::size_t next_cap =
+          current_cap == 0U ? 1U : (current_cap > max_cap / 2U ? max_cap : current_cap * 2U);
+      ReallocateToHeap(next_cap);
+    }
+  }
+
+  template <typename... Args>
+  T& emplace_back_unchecked(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
+    assert(size_ < capacity());
+    T* const slot = std::construct_at(data() + size_, std::forward<Args>(args)...);
+    ++size_;
+    return *slot;
+  }
+
   template <typename... Args>
   T& emplace_back(Args&&... args) {
     T* const ptr = data();

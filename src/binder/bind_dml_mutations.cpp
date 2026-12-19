@@ -219,7 +219,7 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
       return std::unexpected(BinderError(BindErrorCode::InvalidInput, select_source->span,
                                          "INSERT SELECT query reference is out of range"));
     }
-    if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
+    if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max() - 1U) {
       return std::unexpected(BinderError(BindErrorCode::InternalInvariant, select_source->span,
                                          "bound query identity overflow"));
     }
@@ -810,36 +810,42 @@ BindExpected<void> StatementBinder::PublishMutationSource(const BoundMutationTar
   }
   const CatalogTable& table = catalog_->table(target.table);
   const std::size_t col_begin = impl_->source_columns.size();
+  const auto col_begin_u32 = static_cast<std::uint32_t>(col_begin);
+  const auto col_count_u32 = static_cast<std::uint32_t>(target.columns.size());
   source_scope_.states.push_back(SourceState{
       .id = *id,
       .name = table.name,
       .alias = decoded_alias,
+      .effective_qualifier =
+          decoded_alias.has_value() ? *decoded_alias : std::string_view{table.name},
       .table = target.table,
       .schema_table = false,
       .source_column_begin = col_begin,
       .source_column_count = target.columns.size(),
   });
+  NoteSourceStateAdded(source_scope_.states.back());
   source_scope_.table_sources.push_back(BoundTableSource{
-      .id = *id,
-      .kind = BoundSourceKind::CatalogTable,
-      .table = target.table,
       .span = target.span,
-      .source_column_count = target.columns.size(),
+      .id = *id,
+      .table = target.table,
+      .source_column_count = col_count_u32,
+      .kind = BoundSourceKind::CatalogTable,
   });
   impl_->source_columns.reserve(col_begin + target.columns.size());
   for (const BoundMutationColumn& column : target.columns) {
     const CatalogColumn& cat_col = catalog_->column(target.table, column.column);
     impl_->source_columns.push_back(BoundSourceColumn{
-        .source = *id,
-        .rowid_alias = target.rowid_alias == column.column,
         .name = column.name,
-        .declared_type = column.declared_type,
-        .affinity = column.affinity,
         .collation_name = cat_col.collation_name,
-        .catalog_column = column.column,
+        .source = *id,
+        .source_column_begin = col_begin_u32,
         .catalog_table = target.table,
-        .source_column_begin = col_begin,
+        .catalog_column = column.column,
+        .affinity = column.affinity,
+        .rowid_alias = target.rowid_alias == column.column,
         .is_virtual_column = cat_col.is_virtual(),
+        .is_binary_collation = cat_col.binary_collation,
+        .has_catalog_origin = false,
     });
   }
   return {};
@@ -851,36 +857,48 @@ BindExpected<void> StatementBinder::PublishUpsertExcludedSource(const BoundMutat
     return std::unexpected(id.error());
   }
   const std::size_t col_begin = impl_->source_columns.size();
+  const auto col_begin_u32 = static_cast<std::uint32_t>(col_begin);
+  const auto col_count_u32 = static_cast<std::uint32_t>(target.columns.size());
   source_scope_.states.push_back(SourceState{
       .id = *id,
       .name = "excluded",
       .alias = std::nullopt,
+      .effective_qualifier = "excluded",
       .table = target.table,
       .schema_table = false,
       .upsert_excluded = true,
       .source_column_begin = col_begin,
       .source_column_count = target.columns.size(),
   });
+  NoteSourceStateAdded(source_scope_.states.back());
   source_scope_.table_sources.push_back(BoundTableSource{
-      .id = *id,
-      .kind = BoundSourceKind::CatalogTable,
-      .table = target.table,
       .span = target.span,
-      .source_column_count = target.columns.size(),
+      .id = *id,
+      .table = target.table,
+      .source_column_count = col_count_u32,
+      .kind = BoundSourceKind::CatalogTable,
   });
   impl_->source_columns.reserve(col_begin + target.columns.size());
   for (const BoundMutationColumn& column : target.columns) {
+    const CatalogColumn& cat_col = catalog_->column(target.table, column.column);
+    const BoundSourceColumnId col_id{static_cast<std::uint32_t>(impl_->source_columns.size())};
     impl_->source_columns.push_back(BoundSourceColumn{
-        .source = *id,
-        .rowid_alias = target.rowid_alias == column.column,
         .name = column.name,
-        .declared_type = column.declared_type,
-        .affinity = column.affinity,
-        .collation_name = catalog_->column(target.table, column.column).collation_name,
-        .catalog_column = column.column,
+        .collation_name = cat_col.collation_name,
+        .source = *id,
+        .source_column_begin = col_begin_u32,
         .catalog_table = std::nullopt,
-        .source_column_begin = col_begin,
+        .catalog_column = column.column,
+        .affinity = column.affinity,
+        .rowid_alias = target.rowid_alias == column.column,
+        .is_binary_collation = cat_col.binary_collation,
     });
+    if (column.declared_type.has_value()) {
+      RecordNonCatalogColumnMeta(NonCatalogColumnMeta{
+          .column = col_id,
+          .declared_type = column.declared_type,
+      });
+    }
   }
   return {};
 }

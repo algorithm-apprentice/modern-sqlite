@@ -829,7 +829,7 @@ OptimizerExpected<void> PrepareLoopTerms(OptimizerErrorSlot& error_slot,
                         declaration.kind == BoundSourceKind::VirtualTable)
                            ? std::optional{ColumnId{identity->column->value() -
                                                     declaration.source_column_begin}}
-                           : bound_column.catalog_column;
+                           : std::optional<ColumnId>{bound_column.catalog_column};
               if (!column.has_value()) {
                 col_out = std::nullopt;
                 return {};
@@ -1219,7 +1219,7 @@ std::optional<LoopColumnReference> LoopColumnOf(const BoundQueryView& bound,
          declaration.kind == BoundSourceKind::RecursiveWorkingTable ||
          declaration.kind == BoundSourceKind::VirtualTable)
             ? std::optional{ColumnId{identity->column->value() - declaration.source_column_begin}}
-            : bound_column.catalog_column;
+            : std::optional<ColumnId>{bound_column.catalog_column};
     if (!column.has_value()) {
       return std::nullopt;
     }

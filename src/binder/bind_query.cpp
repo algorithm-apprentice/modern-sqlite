@@ -353,7 +353,7 @@ BindExpected<void> StatementBinder::FinalizeQueryCaptures() {
             }
           }
         }
-        for (const BoundVirtualArgument& arg : source.virtual_arguments) {
+        for (const BoundVirtualArgument& arg : source.virtual_arguments()) {
           consume(arg.expression);
         }
         if (const auto on = source.on; on.has_value()) {
@@ -897,6 +897,10 @@ void StatementBinder::RestoreBindingArena(const BindingArenaCheckpoint& checkpoi
   impl_->query_cores.resize(checkpoint.cores);
   core_metadata_.resize(checkpoint.cores);
   impl_->source_columns.resize(checkpoint.source_columns);
+  auto& meta = impl_->non_catalog_column_meta;
+  while (!meta.empty() && meta.back().column.value() >= checkpoint.source_columns) {
+    meta.pop_back();
+  }
   while (impl_->aggregate_invocations.size() > checkpoint.aggregate_invocations) {
     impl_->aggregate_invocations.pop_back();
   }
@@ -1029,6 +1033,7 @@ NameScopeView StatementBinder::CurrentNameScope(BindScope scope) const noexcept 
       .aggregate_phase = active_aggregate_phase_,
       .aggregate_permission = scope.aggregates,
       .aggregate_was_established = active_core_is_aggregate_,
+      .simple_unique_qualifiers = source_scope_.IsSimpleUniqueQualifiers(),
   };
 }
 
@@ -1050,6 +1055,7 @@ NameScopeView StatementBinder::QueryCoreNameScope(std::size_t core_index, BindSc
       .aggregate_phase = phase,
       .aggregate_permission = scope.aggregates,
       .aggregate_was_established = select != nullptr && select->aggregate.has_value(),
+      .simple_unique_qualifiers = metadata.simple_unique_qualifiers,
   };
 }
 
@@ -1256,7 +1262,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSubquery(const SubqueryExpr
   }
   const std::size_t binding_index = query_binding_base_ + syntax.query.value;
   if (!query_bindings_[binding_index].has_value()) {
-    if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
+    if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max() - 1U) {
       return std::unexpected(
           BinderError(BindErrorCode::InternalInvariant, span, "bound query identity overflow"));
     }
@@ -1306,7 +1312,7 @@ std::optional<std::string_view> StatementBinder::ExpressionDeclaredType(
     }
     if (const auto* column = std::get_if<BoundColumnExpression>(&expression.payload);
         column != nullptr) {
-      return impl_->source_columns[column->column.value()].declared_type;
+      return ResolveSourceColumnMetadata(column->column).declared_type;
     }
     if (const auto* aff = std::get_if<BoundAffinityExpression>(&expression.payload);
         aff != nullptr) {
@@ -1321,10 +1327,15 @@ std::optional<std::string_view> StatementBinder::ExpressionDeclaredType(
     }
     if (const auto* rowid = std::get_if<BoundRowIdExpression>(&expression.payload);
         rowid != nullptr) {
-      for (const BoundSourceColumn& column : impl_->source_columns) {
-        if (column.source == rowid->source && column.rowid_alias &&
-            column.declared_type.has_value()) {
-          return column.declared_type;
+      for (std::size_t col_idx = 0U; col_idx < impl_->source_columns.size(); ++col_idx) {
+        const BoundSourceColumn& column = impl_->source_columns[col_idx];
+        if (column.source == rowid->source && column.rowid_alias) {
+          const OptionalStringView dt =
+              ResolveSourceColumnMetadata(BoundSourceColumnId{static_cast<std::uint32_t>(col_idx)})
+                  .declared_type;
+          if (dt.has_value()) {
+            return dt;
+          }
         }
       }
       return std::string_view{"INTEGER"};
@@ -1353,6 +1364,7 @@ void StatementBinder::BeginQueryCore() {
   }
   impl_->where.reset();
   source_scope_.states.clear();
+  source_scope_.ResetFlags();
   if (source_scope_.states.capacity() == 0U && impl_->recycled_source_states_count != 0U) {
     source_scope_.states = impl_->TakeRecycledSourceStates();
   }
@@ -1407,6 +1419,7 @@ BindExpected<void> StatementBinder::FinishSelectQueryCore(SelectQuantifier quant
         .source_column_begin = source_scope_.column_begin,
         .source_column_count = source_scope_.column_count,
         .result_definitions = std::move(impl_->result_definitions),
+        .simple_unique_qualifiers = source_scope_.IsSimpleUniqueQualifiers(),
     };
     impl_->query_cores[active_core_] = BoundSelectCore{
         .quantifier = ActiveQuery().destination == BoundQueryDestination::Exists
@@ -1461,6 +1474,7 @@ BindExpected<void> StatementBinder::FinishSelectQueryCore(SelectQuantifier quant
       .source_column_begin = source_scope_.column_begin,
       .source_column_count = source_scope_.column_count,
       .result_definitions = std::move(impl_->result_definitions),
+      .simple_unique_qualifiers = source_scope_.IsSimpleUniqueQualifiers(),
   };
   impl_->query_cores[active_core_] = BoundSelectCore{
       .quantifier = ActiveQuery().destination == BoundQueryDestination::Exists
@@ -1587,7 +1601,9 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
     if (!arg_status.has_value()) {
       return arg_status;
     }
-    source_scope_.table_sources[index].virtual_arguments = std::move(bound_args);
+    if (source_scope_.table_sources[index].virtual_info.has_value()) {
+      source_scope_.table_sources[index].virtual_info->arguments = std::move(bound_args);
+    }
   }
   if (!core.windows.empty() || HasActiveNamedWindows()) {
     if (auto windows = PrepareNamedWindows(core); !windows.has_value()) {
@@ -1797,9 +1813,9 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
             : InternSourceString("column" + std::to_string(index + 1U));
     results.push_back(BoundResultColumn{
         .expression = expression,
+        .affinity = Properties(expression).affinity,
         .name = col_name,
         .declared_type = ExpressionDeclaredType(expression),
-        .affinity = Properties(expression).affinity,
     });
   }
 

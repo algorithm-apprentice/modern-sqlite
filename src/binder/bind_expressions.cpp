@@ -972,6 +972,43 @@ StatementBinder::BindingStepResult StatementBinder::ResumeBinding(
                                           "binding continuation phase is invalid"));
 }
 
+BindExpected<BoundExpressionId> StatementBinder::AppendExpressionSlow(
+    SourceSpan span, BoundExpressionPayload payload, ExpressionProperties properties,
+    ExpressionFlagSource flag_source) {
+  if (impl_->expressions.size() >= std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(
+        BinderError(BindErrorCode::InternalInvariant, span, "bound expression ID overflow"));
+  }
+  const ConstructionProperties construction =
+      flag_source == ExpressionFlagSource::ExplicitProperties
+          ? ConstructionProperties{.has_subquery_flag = properties.has_subquery_flag,
+                                   .has_function_flag = properties.has_function_flag,
+                                   .on_origin = properties.on_origin}
+          : ActiveConstruction();
+  const BoundExpressionProperties published_properties{
+      .affinity = properties.affinity,
+      .has_subquery_flag = construction.has_subquery_flag,
+      .has_function_flag = construction.has_function_flag,
+      .contains_window = properties.contains_window,
+      .on_origin = construction.on_origin,
+      .collation = properties.collation,
+      .has_explicit_collation = properties.explicit_collation,
+      .truth_hint = properties.truth_hint,
+      .contains_aggregate = properties.contains_aggregate,
+      .references_aggregate = properties.references_aggregate,
+  };
+  const BoundExpressionId id{static_cast<std::uint32_t>(impl_->expressions.size())};
+  impl_->expressions.ensure_spare_capacity();
+  impl_->expression_origins.ensure_spare_capacity();
+  impl_->expressions.emplace_back_unchecked(BoundExpression{
+      .span = span,
+      .properties = published_properties,
+      .payload = std::move(payload),
+  });
+  impl_->expression_origins.emplace_back_unchecked();
+  return id;
+}
+
 BindExpected<BoundExpressionId> StatementBinder::AppendLiteralToken(
     const LiteralExpression& literal, SourceSpan span, ExpressionProperties properties) {
   const auto owned = Slice(tree_.source(), literal.token);
@@ -1081,10 +1118,9 @@ BindExpected<BoundExpressionId> StatementBinder::BindVariable(ExpressionId id,
     return std::unexpected(
         BinderError(BindErrorCode::InternalInvariant, span, "parameter was not assigned"));
   }
-  const std::optional<BoundParameterId>& parameter = parameter_bindings_[id.value];
-  return AppendExpression(
-      span, BoundParameterExpression{.parameter = parameter.value_or(BoundParameterId{0})}, {},
-      ExpressionFlagSource::Syntax);
+  const BoundParameterId parameter = parameter_bindings_[id.value].value_or(BoundParameterId{0});
+  return AppendExpression(span, BoundParameterExpression{.parameter = parameter}, {},
+                          ExpressionFlagSource::Syntax);
 }
 
 BindExpected<std::optional<BoundExpressionId>> StatementBinder::BindUnaryLiteral(

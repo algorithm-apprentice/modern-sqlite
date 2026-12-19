@@ -655,14 +655,15 @@ BindExpected<void> StatementBinder::BindTargetGeneratedColumns(BoundMutationTarg
     target.check_source_column_begin = impl_->source_columns.size();
     impl_->source_columns.reserve(impl_->source_columns.size() + target.columns.size());
     for (const BoundMutationColumn& col : target.columns) {
+      const CatalogColumn& cat_col = catalog_->column(target.table, col.column);
       impl_->source_columns.push_back(BoundSourceColumn{
-          .source = *id,
-          .rowid_alias = target.rowid_alias == col.column,
           .name = col.name,
-          .declared_type = col.declared_type,
-          .affinity = col.affinity,
-          .collation_name = catalog_->column(target.table, col.column).collation_name,
+          .collation_name = cat_col.collation_name,
+          .source = *id,
           .catalog_column = col.column,
+          .affinity = col.affinity,
+          .rowid_alias = target.rowid_alias == col.column,
+          .is_binary_collation = cat_col.binary_collation,
       });
     }
   }
@@ -761,14 +762,15 @@ BindExpected<void> StatementBinder::BindTargetCheckConstraints(BoundMutationTarg
     target.check_source_column_begin = impl_->source_columns.size();
     impl_->source_columns.reserve(impl_->source_columns.size() + target.columns.size());
     for (const BoundMutationColumn& col : target.columns) {
+      const CatalogColumn& cat_col = catalog_->column(target.table, col.column);
       impl_->source_columns.push_back(BoundSourceColumn{
-          .source = *id,
-          .rowid_alias = target.rowid_alias == col.column,
           .name = col.name,
-          .declared_type = col.declared_type,
-          .affinity = col.affinity,
-          .collation_name = catalog_->column(target.table, col.column).collation_name,
+          .collation_name = cat_col.collation_name,
+          .source = *id,
           .catalog_column = col.column,
+          .affinity = col.affinity,
+          .rowid_alias = target.rowid_alias == col.column,
+          .is_binary_collation = cat_col.binary_collation,
       });
     }
   }
@@ -819,14 +821,15 @@ BindExpected<void> StatementBinder::BindTargetPartialIndexPredicates(BoundMutati
     target.check_source_column_begin = impl_->source_columns.size();
     impl_->source_columns.reserve(impl_->source_columns.size() + target.columns.size());
     for (const BoundMutationColumn& col : target.columns) {
+      const CatalogColumn& cat_col = catalog_->column(target.table, col.column);
       impl_->source_columns.push_back(BoundSourceColumn{
-          .source = *id,
-          .rowid_alias = target.rowid_alias == col.column,
           .name = col.name,
-          .declared_type = col.declared_type,
-          .affinity = col.affinity,
-          .collation_name = catalog_->column(target.table, col.column).collation_name,
+          .collation_name = cat_col.collation_name,
+          .source = *id,
           .catalog_column = col.column,
+          .affinity = col.affinity,
+          .rowid_alias = target.rowid_alias == col.column,
+          .is_binary_collation = cat_col.binary_collation,
       });
     }
   }
@@ -927,14 +930,15 @@ BindExpected<void> StatementBinder::BindCreateIndexTargetAndPartial(
     target.check_source_column_begin = impl_->source_columns.size();
     impl_->source_columns.reserve(impl_->source_columns.size() + target.columns.size());
     for (const BoundMutationColumn& col : target.columns) {
+      const CatalogColumn& cat_col = catalog_->column(target.table, col.column);
       impl_->source_columns.push_back(BoundSourceColumn{
-          .source = *id,
-          .rowid_alias = target.rowid_alias == col.column,
           .name = col.name,
-          .declared_type = col.declared_type,
-          .affinity = col.affinity,
-          .collation_name = catalog_->column(target.table, col.column).collation_name,
+          .collation_name = cat_col.collation_name,
+          .source = *id,
           .catalog_column = col.column,
+          .affinity = col.affinity,
+          .rowid_alias = target.rowid_alias == col.column,
+          .is_binary_collation = cat_col.binary_collation,
       });
     }
   }

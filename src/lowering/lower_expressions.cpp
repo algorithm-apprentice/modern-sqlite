@@ -348,11 +348,11 @@ struct PlanLowerer::ExpressionLowering {
       return true;
     }
     const CatalogTable& table = self.bound_select_->catalog()->table(*source->table);
-    if (source_column.catalog_column->value >= table.columns.size()) {
+    const std::size_t col_idx = (*source_column.catalog_column).value;
+    if (col_idx >= table.columns.size()) {
       return true;
     }
-    return !table.columns[source_column.catalog_column->value]
-                .effective_not_null_conflict.has_value();
+    return !table.columns[col_idx].effective_not_null_conflict.has_value();
   }
 
   [[nodiscard]] LoweringResult<void> EmitRegisterBranch(RegisterId value, Label target,

@@ -512,6 +512,7 @@ BindExpected<std::size_t> StatementBinder::BindUsingColumn(std::size_t source_in
     condition = *equality;
   }
   impl_->source_columns[right.value()].merged_into = left;
+  source_scope_.has_merged_columns = true;
   const std::string_view merged_name = impl_->source_columns[right.value()].name;
   const auto link_paren_qualified_only = [&](std::size_t src_idx) {
     const SourceState& state = source_scope_.states[src_idx];
@@ -1051,6 +1052,13 @@ BindExpected<std::vector<std::string>> StatementBinder::PrepareDerivedTableColum
     }
     if (const auto* ident = std::get_if<IdentifierExpression>(&tree_.expression(unwrapped).payload);
         ident != nullptr) {
+      if (ident->name.parts.size() == 1U) {
+        const std::string_view raw = SpanText(ident->name.parts.front());
+        if (!IsQuotedToken(raw)) [[likely]] {
+          names.emplace_back(raw);
+          continue;
+        }
+      }
       auto parts = NameParts(ident->name);
       if (!parts.has_value()) {
         return std::unexpected(parts.error());
@@ -1559,13 +1567,13 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     return TableSourceDefinition{
         .kind = BoundSourceKind::VirtualTable,
         .table = std::nullopt,
-        .virtual_table = id,
-        .virtual_eponymous = eponymous,
-        .virtual_without_rowid = vschema.without_rowid,
         .name = InternSourceString(vname),
         .alias = alias,
         .cold =
             TableSourceColdMetadata{
+                .virtual_table = id,
+                .virtual_eponymous = eponymous,
+                .virtual_without_rowid = vschema.without_rowid,
                 .virtual_module_name = std::move(mod_name),
                 .virtual_columns = vschema.columns,
             },
@@ -1639,63 +1647,86 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           : (vtab_source ? definition.virtual_columns().size()
                          : (table != nullptr ? table->columns.size() : kSchemaColumns.size()));
   const std::size_t column_begin = impl_->source_columns.size();
+  if (column_begin > std::numeric_limits<std::uint32_t>::max() ||
+      column_count > std::numeric_limits<std::uint32_t>::max() - column_begin) {
+    return std::unexpected(
+        BinderError(BindErrorCode::InternalInvariant, source.span, "source column count overflow"));
+  }
+  const auto column_begin_u32 = static_cast<std::uint32_t>(column_begin);
+  const auto column_count_u32 = static_cast<std::uint32_t>(column_count);
+  const std::string_view effective_qualifier =
+      definition.alias.has_value() ? *definition.alias : definition.name;
   source_scope_.states.push_back(SourceState{
       .id = *source_id,
       .name = definition.name,
       .alias = definition.alias,
+      .effective_qualifier = effective_qualifier,
       .table = definition.table,
       .view = definition.view,
       .schema_table = schema_table,
       .subquery = virtual_source,
       .virtual_table = vtab_source,
-      .virtual_without_rowid = definition.virtual_without_rowid,
+      .virtual_without_rowid = definition.virtual_without_rowid(),
       .source_column_begin = column_begin,
       .source_column_count = column_count,
       .paren_columns = definition.cold.has_value() ? definition.cold->paren_columns
                                                    : OptionalBox<SourceStateParenthesizedColumns>{},
   });
+  NoteSourceStateAdded(source_scope_.states.back());
+  OptionalBox<BoundVirtualSourceInfo> virtual_info{};
+  if (vtab_source) {
+    virtual_info.emplace(BoundVirtualSourceInfo{
+        .virtual_table = definition.virtual_table(),
+        .table_name = definition.name,
+        .module_name = InternSourceString(definition.virtual_module_name()),
+        .eponymous = definition.virtual_eponymous(),
+        .without_rowid = definition.virtual_without_rowid(),
+        .arguments = {},
+    });
+  }
   source_scope_.table_sources.push_back(BoundTableSource{
+      .span = source.span,
+      .virtual_info = std::move(virtual_info),
       .id = *source_id,
-      .kind = definition.kind,
       .table = definition.table,
       .subquery = bound_subquery,
-      .virtual_table = definition.virtual_table,
-      .virtual_table_name = vtab_source ? definition.name : std::string_view{},
-      .virtual_module_name =
-          vtab_source ? InternSourceString(definition.virtual_module_name()) : std::string_view{},
-      .virtual_eponymous = definition.virtual_eponymous,
-      .virtual_without_rowid = definition.virtual_without_rowid,
-      .span = source.span,
+      .indexed_by = indexed_by,
+      .on = std::nullopt,
+      .source_column_begin = column_begin_u32,
+      .source_column_count = column_count_u32,
+      .cte_group_id = definition.cte_group_id,
+      .kind = definition.kind,
       .join = source.join,
       .not_indexed = not_indexed,
-      .indexed_by = indexed_by,
-      .source_column_begin = column_begin,
-      .source_column_count = column_count,
       .subquery_rewrite_policy = definition.subquery_rewrite_policy,
-      .cte_group_id = definition.cte_group_id,
   });
   impl_->source_columns.reserve(column_begin + column_count);
   if (vtab_source) {
+    const std::string_view origin_tbl = InternSourceString(definition.name);
     for (const VirtualTableColumnSpec& col : definition.virtual_columns()) {
       const std::string_view col_name = InternSourceString(col.name);
       std::optional<std::string_view> decl_type;
       if (col.declared_type.has_value()) {
         decl_type = InternSourceString(*col.declared_type);
       }
-      const std::string_view coll_name = col.collation_name.empty()
-                                             ? std::string_view{"BINARY"}
-                                             : InternSourceString(col.collation_name);
+      const bool is_bin = col.collation_name.empty() || col.collation_name == "BINARY";
+      const std::string_view coll_name =
+          is_bin ? std::string_view{"BINARY"} : InternSourceString(col.collation_name);
+      const BoundSourceColumnId col_id{static_cast<std::uint32_t>(impl_->source_columns.size())};
       impl_->source_columns.push_back(BoundSourceColumn{
-          .source = *source_id,
-          .rowid_alias = false,
           .name = col_name,
-          .declared_type = decl_type,
-          .affinity = DetermineTypeAffinity(decl_type),
           .collation_name = coll_name,
-          .catalog_column = std::nullopt,
+          .source = *source_id,
+          .source_column_begin = column_begin_u32,
+          .affinity = DetermineTypeAffinity(decl_type),
           .hidden = col.hidden,
+          .is_binary_collation = is_bin,
+      });
+      RecordNonCatalogColumnMeta(NonCatalogColumnMeta{
+          .column = col_id,
+          .declared_type = decl_type,
           .origin_database = std::string_view{"main"},
-          .origin_table = InternSourceString(definition.name),
+          .origin_table = origin_tbl,
           .origin_column = col_name,
       });
     }
@@ -1713,17 +1744,25 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           output_type.has_value()) {
         declared_type = InternSourceString(*output_type);
       }
+      const bool is_bin = active_rec->column_collations[index] == "BINARY";
       const std::string_view collation_name =
-          InternSourceString(active_rec->column_collations[index]);
+          is_bin ? std::string_view{"BINARY"}
+                 : InternSourceString(active_rec->column_collations[index]);
+      const BoundSourceColumnId col_id{static_cast<std::uint32_t>(impl_->source_columns.size())};
       impl_->source_columns.push_back(BoundSourceColumn{
-          .source = *source_id,
-          .rowid_alias = false,
           .name = column_name,
-          .declared_type = declared_type,
-          .affinity = active_rec->column_affinities[index],
           .collation_name = collation_name,
-          .catalog_column = std::nullopt,
+          .source = *source_id,
+          .source_column_begin = column_begin_u32,
+          .affinity = active_rec->column_affinities[index],
+          .is_binary_collation = is_bin,
       });
+      if (declared_type.has_value()) {
+        RecordNonCatalogColumnMeta(NonCatalogColumnMeta{
+            .column = col_id,
+            .declared_type = declared_type,
+        });
+      }
     }
   } else if (subquery_source) {
     if (!bound_subquery.has_value()) {
@@ -1742,18 +1781,22 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
         BoundCoreResultColumns(impl_->query_cores[leftmost_owner.core_begin]);
     for (std::size_t index = 0; index < column_count; ++index) {
       const std::string_view column_name = InternSourceString(definition.subquery_columns[index]);
-      const std::optional<std::string_view> declared_type =
-          subquery.output_columns[index].declared_type;
+      const OptionalStringView declared_type = subquery.output_columns[index].declared_type;
       std::string_view collation_name = "BINARY";
+      bool is_bin = true;
       if (index < leftmost.size()) {
         if (const auto collation = Properties(leftmost[index].expression).collation;
             collation.has_value()) {
-          collation_name = InternSourceString(impl_->collations[collation->value()].name);
+          const std::string& coll = impl_->collations[collation->value()].name;
+          if (coll != "BINARY") {
+            collation_name = InternSourceString(coll);
+            is_bin = false;
+          }
         }
       }
-      std::optional<std::string_view> origin_db;
-      std::optional<std::string_view> origin_tbl;
-      std::optional<std::string_view> origin_col;
+      OptionalStringView origin_db;
+      OptionalStringView origin_tbl;
+      OptionalStringView origin_col;
       if (definition.schema_table_db_index.has_value()) {
         const std::string_view schema_db =
             catalog_->SchemaNameForDatabase(*definition.schema_table_db_index)
@@ -1771,19 +1814,26 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
       const auto sub_visibility = definition.subquery_column_visibility();
       const bool hidden = index < sub_visibility.size() &&
                           sub_visibility[index] == ParenthesizedColumnVisibility::QualifiedOnly;
+      const BoundSourceColumnId col_id{static_cast<std::uint32_t>(impl_->source_columns.size())};
       impl_->source_columns.push_back(BoundSourceColumn{
-          .source = *source_id,
-          .rowid_alias = false,
           .name = column_name,
-          .declared_type = declared_type,
-          .affinity = DerivedColumnAffinity(subquery, index),
           .collation_name = collation_name,
-          .catalog_column = std::nullopt,
+          .source = *source_id,
+          .source_column_begin = column_begin_u32,
+          .affinity = DerivedColumnAffinity(subquery, index),
           .hidden = hidden,
-          .origin_database = origin_db,
-          .origin_table = origin_tbl,
-          .origin_column = origin_col,
+          .is_binary_collation = is_bin,
       });
+      if (declared_type.has_value() || origin_db.has_value() || origin_tbl.has_value() ||
+          origin_col.has_value()) {
+        RecordNonCatalogColumnMeta(NonCatalogColumnMeta{
+            .column = col_id,
+            .declared_type = declared_type,
+            .origin_database = origin_db,
+            .origin_table = origin_tbl,
+            .origin_column = origin_col,
+        });
+      }
     }
   } else if (table == nullptr) {
     const std::string_view schema_db =
@@ -1793,47 +1843,44 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
             : catalog_->schema_name();
     const std::string_view interned_schema_db = InternSourceString(schema_db);
     for (const SchemaColumnDefinition& column : kSchemaColumns) {
+      const BoundSourceColumnId col_id{static_cast<std::uint32_t>(impl_->source_columns.size())};
       impl_->source_columns.push_back(BoundSourceColumn{
-          .source = *source_id,
           .name = column.name,
-          .declared_type = column.declared_type,
-          .affinity = column.affinity,
           .collation_name = "BINARY",
-          .catalog_column = std::nullopt,
+          .source = *source_id,
+          .source_column_begin = column_begin_u32,
+          .affinity = column.affinity,
+          .is_binary_collation = true,
+      });
+      RecordNonCatalogColumnMeta(NonCatalogColumnMeta{
+          .column = col_id,
+          .declared_type = column.declared_type,
           .origin_database = interned_schema_db,
           .origin_table = std::string_view{"sqlite_master"},
           .origin_column = column.name,
       });
     }
   } else {
-    const std::string_view table_db =
-        table->database_index == kMainDatabaseIndex
-            ? catalog_->schema_name()
-            : catalog_->SchemaNameForDatabase(table->database_index).value_or(table->schema_name);
-    const CatalogColumn* const cols_ptr = table->columns.data();
-    const std::size_t col_n = table->columns.size();
-    const bool has_rid_alias = table->rowid_alias.has_value();
-    const std::size_t rid_alias_val = has_rid_alias ? table->rowid_alias->value : 0U;
+    const std::span<const CatalogColumnHotView> hot_cols =
+        catalog_->table_column_hot_views(*definition.table);
+    const CatalogColumnHotView* const cols_ptr = hot_cols.data();
+    const std::size_t col_n = hot_cols.size();
     const BoundSourceId sid = *source_id;
-    const std::string_view tbl_name = table->name;
+    const CompactOptionalCatalogId<TableId> cat_table{definition.table};
     for (std::size_t index = 0; index < col_n; ++index) {
-      const CatalogColumn& column = cols_ptr[index];
-      impl_->source_columns.emplace_back(BoundSourceColumn{
-          .source = sid,
-          .rowid_alias = has_rid_alias && rid_alias_val == index,
+      const CatalogColumnHotView& column = cols_ptr[index];
+      impl_->source_columns.emplace_back_unchecked(BoundSourceColumn{
           .name = column.name,
-          .declared_type = column.declared_type.has_value()
-                               ? std::optional<std::string_view>{*column.declared_type}
-                               : std::nullopt,
-          .affinity = column.affinity,
           .collation_name = column.collation_name,
+          .source = sid,
+          .source_column_begin = column_begin_u32,
+          .catalog_table = cat_table,
           .catalog_column = ColumnId{index},
-          .catalog_table = definition.table,
-          .source_column_begin = column_begin,
-          .is_virtual_column = column.is_virtual(),
-          .origin_database = table_db,
-          .origin_table = tbl_name,
-          .origin_column = column.name,
+          .affinity = column.affinity,
+          .rowid_alias = column.rowid_alias,
+          .is_virtual_column = column.is_virtual,
+          .is_binary_collation = column.binary_collation,
+          .has_catalog_origin = true,
       });
     }
   }
@@ -1956,6 +2003,65 @@ BindExpected<void> StatementBinder::BindResults(const SelectCore& select,
   return {};
 }
 
+void StatementBinder::NoteSourceStateAdded(const SourceState& added) noexcept {
+  if (!added.column_qualifiers().empty()) {
+    source_scope_.has_paren_columns = true;
+  }
+  if (added.upsert_excluded || added.schema_table || added.virtual_table ||
+      added.effective_qualifier.empty()) {
+    source_scope_.has_special_sources = true;
+  }
+  if (!source_scope_.has_duplicate_qualifiers && !added.effective_qualifier.empty()) {
+    const std::size_t count = source_scope_.states.size();
+    for (std::size_t index = 0U; index + 1U < count; ++index) {
+      if (NamesEqual(source_scope_.states[index].effective_qualifier, added.effective_qualifier)) {
+        source_scope_.has_duplicate_qualifiers = true;
+        break;
+      }
+    }
+  }
+}
+
+void StatementBinder::RecordNonCatalogColumnMeta(NonCatalogColumnMeta meta) {
+  auto& entries = impl_->non_catalog_column_meta;
+  assert(entries.empty() || entries.back().column < meta.column);
+  entries.push_back(meta);
+}
+
+ResolvedSourceColumnMetadata StatementBinder::ResolveSourceColumnMetadata(
+    BoundSourceColumnId id) const noexcept {
+  const BoundSourceColumn& source = impl_->source_columns[id.value()];
+  if (source.catalog_table.has_value() && source.catalog_column.has_value() &&
+      catalog_ != nullptr) {
+    const CatalogTable& table = catalog_->table(*source.catalog_table);
+    const CatalogColumnHotView& column =
+        catalog_->table_column_hot_views(*source.catalog_table)[(*source.catalog_column).value];
+    ResolvedSourceColumnMetadata meta{
+        .declared_type = column.has_declared_type() ? OptionalStringView{column.declared_type()}
+                                                    : OptionalStringView{},
+    };
+    if (source.has_catalog_origin) {
+      meta.origin_database = table.effective_database_name;
+      meta.origin_table = std::string_view{table.name};
+      meta.origin_column = column.name;
+    }
+    return meta;
+  }
+  const auto& entries = impl_->non_catalog_column_meta;
+  if (!entries.empty()) {
+    const auto it = std::ranges::lower_bound(entries, id, {}, &NonCatalogColumnMeta::column);
+    if (it != entries.end() && it->column == id) {
+      return ResolvedSourceColumnMetadata{
+          .declared_type = it->declared_type,
+          .origin_database = it->origin_database,
+          .origin_table = it->origin_table,
+          .origin_column = it->origin_column,
+      };
+    }
+  }
+  return {};
+}
+
 void StatementBinder::PopulateImplicitResultMetadata(
     BoundExpressionId expression, SourceSpan span, BoundResultColumn& result,
     std::optional<std::string_view> synthetic_name) {
@@ -1966,11 +2072,26 @@ void StatementBinder::PopulateImplicitResultMetadata(
   const BoundExpression& bound = impl_->expressions[expression.value()];
   if (const auto* column = std::get_if<BoundColumnExpression>(&bound.payload); column != nullptr) {
     const BoundSourceColumn& source = impl_->source_columns[column->column.value()];
-    result.declared_type = source.declared_type;
+    if (source.has_catalog_origin && source.catalog_table.has_value() &&
+        source.catalog_column.has_value() && catalog_ != nullptr) [[likely]] {
+      const CatalogTable& table = catalog_->table(*source.catalog_table);
+      const CatalogColumnHotView& cat_col =
+          catalog_->table_column_hot_views(*source.catalog_table)[(*source.catalog_column).value];
+      result.declared_type = cat_col.has_declared_type()
+                                 ? OptionalStringView{cat_col.declared_type()}
+                                 : OptionalStringView{};
+      result.name = synthetic_name.value_or(source.name);
+      result.database_name = table.effective_database_name;
+      result.table_name = std::string_view{table.name};
+      result.origin_name = source.name;
+      return;
+    }
+    const ResolvedSourceColumnMetadata meta = ResolveSourceColumnMetadata(column->column);
+    result.declared_type = meta.declared_type;
     result.name = synthetic_name.value_or(source.name);
-    result.database_name = source.origin_database;
-    result.table_name = source.origin_table;
-    result.origin_name = source.origin_column;
+    result.database_name = meta.origin_database;
+    result.table_name = meta.origin_table;
+    result.origin_name = meta.origin_column;
     return;
   }
   result.declared_type = ExpressionDeclaredType(expression);
@@ -1982,7 +2103,7 @@ void StatementBinder::PopulateImplicitResultMetadata(
         const std::string_view db_name =
             catalog_->SchemaNameForDatabase(table.database_index).value_or(table.schema_name);
         result.database_name = db_name;
-        result.table_name = table.name;
+        result.table_name = std::string_view{table.name};
         if (table.rowid_alias.has_value() &&
             table.rowid_alias->value < owner->source_column_count) {
           const BoundSourceColumn& source =
@@ -2013,8 +2134,8 @@ void StatementBinder::PopulateImplicitResultMetadata(
         const std::string_view db_name =
             catalog_->SchemaNameForDatabase(table.database_index).value_or(table.schema_name);
         result.database_name = db_name;
-        result.table_name = table.name;
-        result.origin_name = col.name;
+        result.table_name = std::string_view{table.name};
+        result.origin_name = std::string_view{col.name};
         result.name = synthetic_name.value_or(col.name);
         return;
       }

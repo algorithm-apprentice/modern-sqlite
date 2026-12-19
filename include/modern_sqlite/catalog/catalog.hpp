@@ -243,6 +243,7 @@ struct CatalogColumn {
   // Dense on-disk B-tree record index for non-virtual (ordinary and STORED) columns; nullopt for
   // VIRTUAL columns.
   std::optional<std::uint32_t> storage_index{};
+  bool binary_collation = true;
 
   [[nodiscard]] bool is_generated() const noexcept {
     return generated_kind != GeneratedColumnKind::None;
@@ -255,12 +256,32 @@ struct CatalogColumn {
   }
 };
 
+struct CatalogColumnHotView {
+  std::string_view name{};
+  std::string_view collation_name{};
+  const char* declared_type_data = nullptr;
+  std::size_t declared_type_size = 0U;
+  TypeAffinity affinity = TypeAffinity::Blob;
+  bool rowid_alias = false;
+  bool is_virtual = false;
+  bool binary_collation = true;
+
+  [[nodiscard]] constexpr bool has_declared_type() const noexcept {
+    return declared_type_data != nullptr;
+  }
+  [[nodiscard]] constexpr std::string_view declared_type() const noexcept {
+    return std::string_view{declared_type_data, declared_type_size};
+  }
+};
+static_assert(sizeof(CatalogColumnHotView) <= 64U);
+
 struct CatalogTable {
   SchemaDefinitionId definition{};
   std::string name{};
   RootPageId root_page{};
   std::uint16_t database_index = kMainDatabaseIndex;
   std::string schema_name = "main";
+  std::string_view effective_database_name{};
   std::vector<CatalogColumn> columns{};
   std::vector<SchemaExpression> check_constraints{};
   std::vector<CatalogForeignKey> foreign_keys{};
@@ -406,6 +427,8 @@ class CatalogSnapshot final {
   [[nodiscard]] const SyntaxTree& definition(SchemaDefinitionId id) const noexcept;
   [[nodiscard]] const Expression& expression(SchemaExpression expression) const noexcept;
   [[nodiscard]] const CatalogTable& table(TableId id) const noexcept;
+  [[nodiscard]] std::span<const CatalogColumnHotView> table_column_hot_views(
+      TableId table) const noexcept;
   [[nodiscard]] const CatalogColumn& column(TableId table, ColumnId column) const noexcept;
   [[nodiscard]] const CatalogIndex& index(IndexId id) const noexcept;
   [[nodiscard]] const CatalogView& view(ViewId id) const noexcept;
@@ -447,6 +470,13 @@ class CatalogSnapshot final {
     bool has_extra_db_objects = false;
   };
 
+  struct ColumnNameRange {
+    std::size_t begin = 0U;
+    std::size_t count = 0U;
+  };
+
+  void BuildColumnNameViews();
+
   CatalogSnapshot(std::string schema_name, CatalogVersion version,
                   std::vector<SyntaxTree> definitions, std::vector<CatalogTable> tables,
                   std::vector<CatalogIndex> indexes, std::vector<CatalogView> views,
@@ -479,6 +509,9 @@ class CatalogSnapshot final {
   std::vector<TriggerId> temp_trigger_lookup_;
   std::vector<VirtualTableId> virtual_table_lookup_;
   std::vector<std::vector<ColumnId>> column_lookups_;
+  std::vector<std::string_view> column_name_views_;
+  std::vector<CatalogColumnHotView> column_hot_views_;
+  std::vector<ColumnNameRange> table_column_name_ranges_;
   std::vector<std::vector<IndexId>> table_indexes_;
   std::vector<std::optional<IndexId>> primary_key_indexes_;
   bool has_temp_views_ = false;

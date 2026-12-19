@@ -888,7 +888,7 @@ struct SubqueryDecorrelator final : protected BindErrorContext {
       if (ts.on.has_value() && !verify_inner_only(*ts.on, false)) {
         return false;
       }
-      for (const BoundVirtualArgument& va : ts.virtual_arguments) {
+      for (const BoundVirtualArgument& va : ts.virtual_arguments()) {
         if (!verify_inner_only(va.expression, false)) {
           return false;
         }
@@ -930,7 +930,7 @@ struct SubqueryDecorrelator final : protected BindErrorContext {
     }
 
     // All checks passed — synthesize uncorrelated companion `build_query`!
-    if (impl->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
+    if (impl->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max() - 1U) {
       return false;
     }
     const BoundQueryId build_qid{static_cast<std::uint32_t>(impl->nested_queries.size() + 1U)};
@@ -1039,8 +1039,8 @@ struct SubqueryDecorrelator final : protected BindErrorContext {
       }
       build_core.result_columns.push_back(BoundResultColumn{
           .expression = key_out_expr,
-          .name = "",
           .affinity = impl->expressions[key_out_expr.value()].properties.affinity,
+          .name = "",
       });
       plan_keys.push_back(BoundDecorrelatedKey{
           .outer_expression = k.outer_expr,
@@ -1086,6 +1086,8 @@ struct SubqueryDecorrelator final : protected BindErrorContext {
             static_cast<std::uint32_t>(impl->aggregate_invocations.size())};
         const SourceSpan inv_span = cloned_inv.span;
         const EmptyGroupAggregateDefault def = ClassifyEmptyGroupAggregate(fn);
+        impl->max_aggregate_arg_count =
+            std::max(impl->max_aggregate_arg_count, cloned_inv.arguments.size());
         impl->aggregate_invocations.push_back(std::move(cloned_inv));
         new_inv_ids.push_back(new_inv_id);
 

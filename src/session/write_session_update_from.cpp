@@ -346,7 +346,7 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
           bound_src.kind == BoundSourceKind::CatalogTable && tbl_id.has_value()) {
         has_rid = !catalog->table(*tbl_id).without_rowid;
       } else if (bound_src.kind == BoundSourceKind::VirtualTable) {
-        has_rid = !bound_src.virtual_without_rowid;
+        has_rid = !bound_src.virtual_without_rowid();
       }
     }
     flat_sources.push_back(FlatSourceInfo{
@@ -494,7 +494,7 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
         bound_src.kind == BoundSourceKind::CatalogTable && tbl_id.has_value()) {
       schema.base_table_name = catalog->table(*tbl_id).name;
     } else if (bound_src.kind == BoundSourceKind::VirtualTable) {
-      schema.base_table_name = std::string{bound_src.virtual_table_name};
+      schema.base_table_name = std::string{bound_src.virtual_table_name()};
     } else {
       schema.base_table_name = schema.qualifier;
     }
@@ -593,7 +593,7 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
         }
       }
     } else if (!inside_paren_join && bound_src.kind == BoundSourceKind::VirtualTable &&
-               !bound_src.virtual_without_rowid) {
+               !bound_src.virtual_without_rowid()) {
       schema.has_rowid = true;
       std::string_view rref;
       for (const std::string_view candidate : {"_rowid_", "rowid", "oid"}) {
@@ -861,11 +861,11 @@ Result<std::vector<IgnoredOuterColumn>> CollectIgnoredOuterSubqueryColumns(
       } else if (const std::size_t sid = cols[ci].source.value();
                  sid < source_by_id.size() && source_by_id[sid] != nullptr &&
                  source_by_id[sid]->kind == BoundSourceKind::VirtualTable &&
-                 !source_by_id[sid]->virtual_table_name.empty()) {
+                 !source_by_id[sid]->virtual_table_name().empty()) {
         tracked.push_back(TrackedExpr{
             .expr_idx = ei,
             .schema_name = "main",
-            .table_name = std::string{source_by_id[sid]->virtual_table_name},
+            .table_name = std::string{source_by_id[sid]->virtual_table_name()},
             .col_name = std::string{cols[ci].name},
         });
       }

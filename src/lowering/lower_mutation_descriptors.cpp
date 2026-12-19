@@ -43,7 +43,7 @@ LoweringResult<void> PlanLowerer::AddMutationReadCursorDescriptor(const BoundMut
   for (std::size_t index = 0; index < source_columns_.size(); ++index) {
     const BoundSourceColumn& source_column = source_columns_[index];
     if (!source_column.catalog_column.has_value() ||
-        source_column.catalog_column->value >= table.columns.size()) {
+        (*source_column.catalog_column).value >= table.columns.size()) {
       return std::unexpected(InternalFailure("bound mutation source column is invalid"));
     }
     const ColumnId column_id = *source_column.catalog_column;

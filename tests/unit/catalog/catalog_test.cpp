@@ -822,5 +822,85 @@ TEST(CatalogSnapshot, PrecomputesDerivedTableAndIndexRowSizes) {
   }
 }
 
+TEST(CatalogSnapshot, HotColumnViewsAndWideTableColumnLookupMatchCatalogColumns) {
+  CatalogInput input{
+      .schema_name = "main",
+      .version = CatalogVersion{.schema_cookie = 1, .generation = 1},
+  };
+  std::string create_sql = "CREATE TABLE Wide(id INTEGER PRIMARY KEY";
+  std::vector<CatalogColumnInput> cols;
+  cols.push_back(CatalogColumnInput{
+      .name = "id",
+      .declared_type = "INTEGER",
+      .collation_name = "BINARY",
+      .primary_key = true,
+  });
+  for (std::size_t i = 1U; i <= 20U; ++i) {
+    const std::string cname = "c" + std::to_string(i);
+    create_sql += ", " + cname + (i == 2U ? "" : (i % 2U == 0U ? " TEXT COLLATE NOCASE" : " REAL"));
+    cols.push_back(CatalogColumnInput{
+        .name = cname,
+        .declared_type =
+            i == 2U ? std::optional<std::string>{}
+                    : (i == 3U ? std::optional<std::string>{""}
+                               : std::optional<std::string>{i % 2U == 0U ? "TEXT" : "REAL"}),
+        .collation_name = i % 2U == 0U ? "NOCASE" : "BINARY",
+    });
+  }
+  create_sql.push_back(')');
+  input.definitions.push_back(ParseDefinition(create_sql));
+  input.definitions.push_back(ParseDefinition("CREATE TEMP TABLE TmpT(x INT)"));
+  input.definitions.push_back(ParseDefinition("CREATE TABLE AuxT(y TEXT)"));
+  input.attached_schemas.push_back(CatalogAttachedSchema{
+      .database_index = 2U,
+      .schema_name = "aux",
+      .file_path = ":memory:",
+  });
+  input.tables.push_back(CatalogTableInput{
+      .definition = SchemaDefinitionId{0},
+      .name = "Wide",
+      .root_page = RootPageId{2},
+      .columns = std::move(cols),
+      .rowid_alias = ColumnId{0},
+  });
+  input.tables.push_back(CatalogTableInput{
+      .definition = SchemaDefinitionId{1},
+      .name = "TmpT",
+      .root_page = RootPageId{3},
+      .database_index = kTempDatabaseIndex,
+      .schema_name = "temp",
+      .columns = {CatalogColumnInput{.name = "x", .declared_type = "INT"}},
+  });
+  input.tables.push_back(CatalogTableInput{
+      .definition = SchemaDefinitionId{2},
+      .name = "AuxT",
+      .root_page = RootPageId{4},
+      .database_index = 2U,
+      .schema_name = "aux",
+      .columns = {CatalogColumnInput{.name = "y", .declared_type = "TEXT"}},
+  });
+  const CatalogSnapshotPtr snap = Build(std::move(input));
+  const CatalogTable& tbl = snap->table(TableId{0});
+  EXPECT_EQ("main", tbl.effective_database_name);
+  EXPECT_EQ("temp", snap->table(TableId{1}).effective_database_name);
+  EXPECT_EQ("aux", snap->table(TableId{2}).effective_database_name);
+  const auto hot = snap->table_column_hot_views(TableId{0});
+  ASSERT_EQ(21U, hot.size());
+  EXPECT_TRUE(hot[0].rowid_alias);
+  EXPECT_TRUE(hot[0].binary_collation);
+  EXPECT_TRUE(hot[0].has_declared_type());
+  EXPECT_EQ("INTEGER", hot[0].declared_type());
+  EXPECT_FALSE(hot[2].has_declared_type());
+  EXPECT_FALSE(hot[2].binary_collation);
+  EXPECT_TRUE(hot[3].has_declared_type());
+  EXPECT_EQ("", hot[3].declared_type());
+  EXPECT_TRUE(hot[3].binary_collation);
+  for (std::size_t i = 0U; i < hot.size(); ++i) {
+    const std::string probe = i == 0U ? "ID" : ("C" + std::to_string(i));
+    EXPECT_EQ(ColumnId{i}, snap->FindColumn(TableId{0}, probe));
+  }
+  EXPECT_FALSE(snap->FindColumn(TableId{0}, "missing").has_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

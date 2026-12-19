@@ -22,7 +22,8 @@ std::optional<CteRef> StatementBinder::LookupCte(std::string_view name) const no
     const ActiveCteScope& current = cte_->scopes[*scope];
     for (std::size_t index = 0; index < current.entries.size(); ++index) {
       if (NamesEqual(current.entries[index].name, name)) {
-        return CteRef{.scope_id = *scope, .entry_index = index};
+        return CteRef{.scope_id = static_cast<std::uint32_t>(*scope),
+                      .entry_index = static_cast<std::uint32_t>(index)};
       }
     }
     scope = current.parent;
@@ -729,7 +730,7 @@ BindExpected<BoundQueryId> StatementBinder::BindDerivedTableQuery(SelectQueryId 
   }
   const std::size_t binding_index = query_binding_base_ + syntax_query.value;
   if (!query_bindings_[binding_index].has_value()) {
-    if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
+    if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max() - 1U) {
       return std::unexpected(
           BinderError(BindErrorCode::InternalInvariant, span, "bound query identity overflow"));
     }
@@ -794,7 +795,7 @@ BindExpected<BoundQueryId> StatementBinder::BindNonRecursiveCteQuery(CteRef cte_
     return std::unexpected(BinderError(BindErrorCode::ExpressionDepthExceeded, span,
                                        "CTE expansion depth limit exceeded"));
   }
-  if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max() - 1U) {
     return std::unexpected(
         BinderError(BindErrorCode::InternalInvariant, span, "bound query identity overflow"));
   }
