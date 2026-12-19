@@ -280,6 +280,7 @@ set(
     src/binder/expression_comparison.cpp
     src/catalog/catalog.cpp
     src/catalog/catalog_loader.cpp
+    src/catalog/catalog_loader_tables.cpp
     src/optimizer/aggregate_compound_validation.cpp
     src/optimizer/index_analysis.cpp
     src/optimizer/partial_index_implication.cpp
@@ -1581,6 +1582,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/bytecode/program_validation.cpp"
   "${PROJECT_SOURCE_DIR}/src/catalog/catalog.cpp"
   "${PROJECT_SOURCE_DIR}/src/catalog/catalog_loader.cpp"
+  "${PROJECT_SOURCE_DIR}/src/catalog/catalog_loader_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/catalog/catalog_loader_tables.cpp"
   "${PROJECT_SOURCE_DIR}/src/diagnostics/storage_inspector.cpp"
   "${PROJECT_SOURCE_DIR}/src/format/record_codec.cpp"
   "${PROJECT_SOURCE_DIR}/src/format/record_codec_internal.hpp"
