@@ -2172,5 +2172,86 @@ TEST(ParserTest, BatchRefillPreservesContextualKeywordsAcrossSixtyFourTokenBound
   ASSERT_TRUE(after_trig->tree.has_value());
 }
 
+TEST(ParserTest, SingleBatchPrefixExplainRebaseAndFastFunctionPaths) {
+  // Leading semicolons, comments, whitespace, and EXPLAIN / EXPLAIN QUERY PLAN rebase offsets.
+  {
+    const std::string_view sql = " ; ; -- lead\n  EXPLAIN QUERY PLAN SELECT 'a'.'b', 'lit' FROM t;";
+    auto res = ParseOne(Utf8View{sql});
+    ASSERT_TRUE(res.has_value());
+    ASSERT_TRUE(res->tree.has_value());
+    EXPECT_EQ(ExplainMode::QueryPlan, res->tree->explain_mode());
+    EXPECT_EQ(sql.find("SELECT"), res->tree->source_offset().value());
+    EXPECT_EQ("SELECT 'a'.'b', 'lit' FROM t;", res->tree->source().bytes());
+    EXPECT_EQ(sql.size(), res->next_offset.value());
+    const auto& select = std::get<SelectStatement>(res->tree->statement());
+    const auto& core = std::get<SelectCore>(select.first);
+    ASSERT_EQ(2U, core.result_columns.size());
+    EXPECT_TRUE(std::holds_alternative<IdentifierExpression>(
+        res->tree->expression(core.result_columns[0].expression).payload));
+    EXPECT_TRUE(std::holds_alternative<LiteralExpression>(
+        res->tree->expression(core.result_columns[1].expression).payload));
+  }
+
+  // Malformed EXPLAIN prefixes return exact error codes, actual tokens, and offsets.
+  struct ExplainErrorCase {
+    std::string_view sql;
+    ParseErrorCode code;
+    TokenKind actual;
+    std::size_t begin;
+    std::size_t end;
+  };
+  for (const ExplainErrorCase& tc : std::initializer_list<ExplainErrorCase>{
+           {"EXPLAIN", ParseErrorCode::UnexpectedToken, TokenKind::EndOfInput, 7U, 7U},
+           {"EXPLAIN ;", ParseErrorCode::UnexpectedToken, TokenKind::Semicolon, 8U, 9U},
+           {"EXPLAIN EXPLAIN SELECT 1", ParseErrorCode::UnexpectedToken, TokenKind::Explain, 8U,
+            15U},
+           {"EXPLAIN QUERY SELECT 1", ParseErrorCode::UnexpectedToken, TokenKind::Select, 14U, 20U},
+           {"EXPLAIN @", ParseErrorCode::IllegalToken, TokenKind::Illegal, 8U, 9U},
+           {"EXPLAIN QUERY @", ParseErrorCode::IllegalToken, TokenKind::Illegal, 14U, 15U},
+           {"EXPLAIN QUERY PLAN @", ParseErrorCode::IllegalToken, TokenKind::Illegal, 19U, 20U},
+           {"EXPLAIN QUERY PLAN ;", ParseErrorCode::UnexpectedToken, TokenKind::Semicolon, 19U,
+            20U},
+       }) {
+    SCOPED_TRACE(tc.sql);
+    auto res = ParseOne(Utf8View{tc.sql});
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(tc.code, res.error().code);
+    EXPECT_EQ(tc.actual, res.error().actual);
+    EXPECT_EQ(ByteOffset{tc.begin}, res.error().span.begin());
+    EXPECT_EQ(ByteOffset{tc.end}, res.error().span.end());
+    EXPECT_EQ(ByteOffset{tc.begin}, res.error().next_offset);
+  }
+
+  // EXPLAIN CREATE TRIGGER with internal semicolons and > 64 tokens across batch boundary.
+  {
+    std::string sql = "  EXPLAIN CREATE TRIGGER tr AFTER INSERT ON t BEGIN ";
+    for (int i = 0; i < 16; ++i) {
+      sql += "INSERT INTO log VALUES (new.a, " + std::to_string(i) + "); ";
+    }
+    sql += "END; SELECT 1;";
+    auto res = ParseOne(Utf8View{sql});
+    ASSERT_TRUE(res.has_value());
+    ASSERT_TRUE(res->tree.has_value());
+    EXPECT_EQ(ExplainMode::Bytecode, res->tree->explain_mode());
+    EXPECT_TRUE(std::holds_alternative<CreateTriggerStatement>(res->tree->statement()));
+    ASSERT_LT(res->next_offset.value(), sql.size());
+  }
+
+  // Plain and modifier-bearing function calls straddling the 64-token refill boundary.
+  for (int pad = 28; pad <= 33; ++pad) {
+    std::string sql = "SELECT ";
+    for (int i = 0; i < pad; ++i) {
+      sql += "c" + std::to_string(i) + ", ";
+    }
+    sql += "SUM(x), COUNT(*), SUM(y ORDER BY z) FILTER (WHERE z > 0) FROM t";
+    auto res = ParseOne(Utf8View{sql});
+    ASSERT_TRUE(res.has_value()) << "pad=" << pad;
+    ASSERT_TRUE(res->tree.has_value()) << "pad=" << pad;
+    const auto& select = std::get<SelectStatement>(res->tree->statement());
+    const auto& core = std::get<SelectCore>(select.first);
+    ASSERT_EQ(static_cast<std::size_t>(pad) + 3U, core.result_columns.size());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

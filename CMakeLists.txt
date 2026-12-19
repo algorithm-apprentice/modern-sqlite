@@ -1753,6 +1753,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/syntax/ast_statements.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/ast_validator_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/lexer.cpp"
+  "${PROJECT_SOURCE_DIR}/src/syntax/lexer_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/literal_expression.hpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/parser.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/parser_ddl.cpp"

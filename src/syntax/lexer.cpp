@@ -8,7 +8,9 @@
 #include <cstring>
 #include <limits>
 #include <string_view>
+#include <type_traits>
 
+#include "lexer_internal.hpp"
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/text/text.hpp"
 
@@ -261,21 +263,38 @@ inline constexpr std::array kKeywords{
     KeywordEntry{.text = "WITHOUT", .kind = TokenKind::Without},
 };
 
-constexpr std::size_t kKeywordHashSize = 512;
-constexpr std::size_t kMaxKeywordLength = 17;
+constexpr std::size_t kShortKeywordHashSize = 256U;
+constexpr std::size_t kShortKeywordHashMask = kShortKeywordHashSize - 1U;
+constexpr std::uint64_t kShortKeywordMagic = 0xF1EEDBA313432E61ULL;
+constexpr std::size_t kLongKeywordHashSize = 32U;
+constexpr std::size_t kLongKeywordHashMask = kLongKeywordHashSize - 1U;
+constexpr std::size_t kMaxKeywordLength = 17U;
 
-[[nodiscard]] constexpr std::size_t KeywordHash(std::string_view text) noexcept {
+[[nodiscard]] constexpr std::size_t ShortKeywordHash(std::uint64_t packed_word) noexcept {
+  return static_cast<std::size_t>((packed_word * kShortKeywordMagic) >> 56U);
+}
+
+[[nodiscard]] constexpr std::size_t LongKeywordHash(std::string_view text) noexcept {
   const auto first = static_cast<std::uint32_t>(static_cast<unsigned char>(text.front())) | 0x20U;
   const auto last = static_cast<std::uint32_t>(static_cast<unsigned char>(text.back())) | 0x20U;
   const auto second = static_cast<std::uint32_t>(static_cast<unsigned char>(text[1])) | 0x20U;
   return (((first * 37U) ^ (second * 13U) ^ (last * 7U) ^
            (static_cast<std::uint32_t>(text.size()) * 53U)) +
           (first >> 2U)) &
-         (kKeywordHashSize - 1U);
+         kLongKeywordHashMask;
 }
 
-struct KeywordHashSlot {
-  std::uint64_t packed_word = 0ULL;
+struct ShortKeywordMeta {
+  TokenKind kind = TokenKind::Identifier;
+  std::uint8_t length = 0U;
+};
+
+struct ShortKeywordTables {
+  std::array<std::uint64_t, kShortKeywordHashSize> words{};
+  std::array<ShortKeywordMeta, kShortKeywordHashSize> meta{};
+};
+
+struct LongKeywordSlot {
   std::uint8_t length = 0U;
   std::uint8_t index = 0U;
   TokenKind kind = TokenKind::Identifier;
@@ -290,15 +309,37 @@ struct KeywordHashSlot {
   return word;
 }
 
-[[nodiscard]] consteval std::array<KeywordHashSlot, kKeywordHashSize> BuildKeywordHashTable() {
-  std::array<KeywordHashSlot, kKeywordHashSize> table{};
-  for (std::size_t index = 0; index < kKeywords.size(); ++index) {
-    std::size_t slot = KeywordHash(kKeywords[index].text);
-    while (table[slot].length != 0U) {
-      slot = (slot + 1U) & (kKeywordHashSize - 1U);
+[[nodiscard]] consteval ShortKeywordTables BuildShortKeywordTables() {
+  ShortKeywordTables tables{};
+  for (const auto& kw : kKeywords) {
+    if (kw.text.size() > 8U) {
+      continue;
     }
-    table[slot] = KeywordHashSlot{
-        .packed_word = PackKeywordWord(kKeywords[index].text),
+    const std::uint64_t word = PackKeywordWord(kw.text);
+    std::size_t slot = ShortKeywordHash(word);
+    while (tables.words[slot] != 0ULL) {
+      slot = (slot + 1U) & kShortKeywordHashMask;
+    }
+    tables.words[slot] = word;
+    tables.meta[slot] = ShortKeywordMeta{
+        .kind = kw.kind,
+        .length = static_cast<std::uint8_t>(kw.text.size()),
+    };
+  }
+  return tables;
+}
+
+[[nodiscard]] consteval std::array<LongKeywordSlot, kLongKeywordHashSize> BuildLongKeywordTable() {
+  std::array<LongKeywordSlot, kLongKeywordHashSize> table{};
+  for (std::size_t index = 0; index < kKeywords.size(); ++index) {
+    if (kKeywords[index].text.size() <= 8U) {
+      continue;
+    }
+    std::size_t slot = LongKeywordHash(kKeywords[index].text);
+    while (table[slot].length != 0U) {
+      slot = (slot + 1U) & kLongKeywordHashMask;
+    }
+    table[slot] = LongKeywordSlot{
         .length = static_cast<std::uint8_t>(kKeywords[index].text.size()),
         .index = static_cast<std::uint8_t>(index),
         .kind = kKeywords[index].kind,
@@ -306,6 +347,9 @@ struct KeywordHashSlot {
   }
   return table;
 }
+
+inline constexpr auto kShortKeywordTables = BuildShortKeywordTables();
+inline constexpr auto kLongKeywordTable = BuildLongKeywordTable();
 
 static_assert([]() consteval {
   for (const auto& kw : kKeywords) {
@@ -318,12 +362,37 @@ static_assert([]() consteval {
           return false;
         }
       }
+      const std::uint64_t word = PackKeywordWord(kw.text);
+      if (word == 0ULL) {
+        return false;
+      }
+      std::size_t slot = ShortKeywordHash(word);
+      std::size_t probes = 0U;
+      while (true) {
+        ++probes;
+        if (probes > 3U || kShortKeywordTables.words[slot] == 0ULL) {
+          return false;
+        }
+        if (kShortKeywordTables.words[slot] == word) {
+          if (kShortKeywordTables.meta[slot].kind != kw.kind ||
+              kShortKeywordTables.meta[slot].length != kw.text.size()) {
+            return false;
+          }
+          break;
+        }
+        slot = (slot + 1U) & kShortKeywordHashMask;
+      }
     }
   }
   return true;
 }());
 
-inline constexpr auto kKeywordHashTable = BuildKeywordHashTable();
+static_assert(kCharacterClasses[static_cast<std::uint8_t>('W')] == CharacterClass::Keyword &&
+              kCharacterClasses[static_cast<std::uint8_t>('w')] == CharacterClass::Keyword &&
+              kCharacterClasses[static_cast<std::uint8_t>('O')] == CharacterClass::Keyword &&
+              kCharacterClasses[static_cast<std::uint8_t>('o')] == CharacterClass::Keyword &&
+              kCharacterClasses[static_cast<std::uint8_t>('F')] == CharacterClass::Keyword &&
+              kCharacterClasses[static_cast<std::uint8_t>('f')] == CharacterClass::Keyword);
 
 inline constexpr std::array<std::uint64_t, 9U> kUpperKeywordMasks{
     0x0000000000000000ULL, 0x00000000000000DFULL, 0x000000000000DFDFULL,
@@ -347,19 +416,20 @@ inline constexpr std::array<std::uint64_t, 9U> kUpperKeywordMasks{
   return true;
 }
 
-[[nodiscard]] TokenKind LookupLongKeyword(std::string_view source, std::size_t slot) noexcept {
+[[nodiscard]] TokenKind LookupLongKeyword(std::string_view source) noexcept {
   const std::size_t len = source.size();
-  const KeywordHashSlot* const table = kKeywordHashTable.data();
+  std::size_t slot = LongKeywordHash(source);
+  const LongKeywordSlot* const table = kLongKeywordTable.data();
   const KeywordEntry* const kws = kKeywords.data();
   while (true) {
-    const KeywordHashSlot& entry = table[slot];
+    const LongKeywordSlot& entry = table[slot];
     if (entry.length == 0U) [[likely]] {
       return TokenKind::Identifier;
     }
     if (entry.length == len && KeywordEqualsSameLength(source, kws[entry.index].text)) {
       return entry.kind;
     }
-    slot = (slot + 1U) & (kKeywordHashSize - 1U);
+    slot = (slot + 1U) & kLongKeywordHashMask;
   }
 }
 
@@ -374,7 +444,6 @@ struct KeywordSpanView {
   if (len < 2U || len > kMaxKeywordLength) {
     return TokenKind::Identifier;
   }
-  std::size_t slot = KeywordHash(source);
   if constexpr (std::endian::native == std::endian::little) {
     if (len <= 8U) [[likely]] {
       std::uint64_t word = 0ULL;
@@ -385,20 +454,29 @@ struct KeywordSpanView {
         std::memcpy(&word, source.data(), len);
         word &= 0xDFDFDFDFDFDFDFDFULL;
       }
-      const KeywordHashSlot* const table = kKeywordHashTable.data();
+      const std::uint64_t* const words = kShortKeywordTables.words.data();
+      std::size_t slot = ShortKeywordHash(word);
       while (true) {
-        const KeywordHashSlot& entry = table[slot];
-        if (entry.length == 0U) [[likely]] {
+        const std::uint64_t candidate = words[slot];
+        if (candidate == word) {
+          const ShortKeywordMeta& meta = kShortKeywordTables.meta.data()[slot];
+          return meta.length == len ? meta.kind : TokenKind::Identifier;
+        }
+        if (candidate == 0ULL) [[likely]] {
           return TokenKind::Identifier;
         }
-        if (entry.length == len && entry.packed_word == word) {
-          return entry.kind;
-        }
-        slot = (slot + 1U) & (kKeywordHashSize - 1U);
+        slot = (slot + 1U) & kShortKeywordHashMask;
       }
     }
+    return LookupLongKeyword(source);
+  } else {
+    for (const auto& kw : kKeywords) {
+      if (kw.text.size() == len && KeywordEqualsSameLength(source, kw.text)) {
+        return kw.kind;
+      }
+    }
+    return TokenKind::Identifier;
   }
-  return LookupLongKeyword(source, slot);
 }
 
 [[nodiscard]] inline TokenKind LookupKeyword(std::string_view source) noexcept {
@@ -590,130 +668,37 @@ static_assert(kKeywords.size() == 147U);
 static_assert(static_cast<std::size_t>(TokenKind::Without) <
               static_cast<std::size_t>(std::numeric_limits<std::uint8_t>::max()));
 
-[[nodiscard]] inline Token ScanOneToken(const char* data, std::size_t size, std::size_t& pos,
-                                        std::size_t start, std::uint8_t first,
-                                        CharacterClass cls) noexcept {
-  const auto byte_at = [data, size](std::size_t off) noexcept -> std::uint8_t {
-    return off < size ? static_cast<std::uint8_t>(static_cast<unsigned char>(data[off]))
-                      : std::uint8_t{0U};
-  };
-  if (first == 0U) [[unlikely]] {
-    pos = start;
-    return MakeToken(TokenKind::EndOfInput, start, start);
-  }
-  const auto emit = [&pos, start](TokenKind kind, std::size_t end) noexcept {
-    pos = end;
-    return MakeToken(kind, start, end);
-  };
-  switch (cls) {
-    case CharacterClass::Keyword: {
-      std::size_t end = start + 1U;
-      while (end < size && IsSqliteIdentifierByte(
-                               static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
-        ++end;
-      }
-      return emit(LookupKeywordSpan(KeywordSpanView{
-                      .token = std::string_view{data + start, end - start},
-                      .has_8_readable_bytes = (size - start) >= 8U,
-                  }),
-                  end);
-    }
-    case CharacterClass::Identifier: {
-      std::size_t end = start + 1U;
-      while (end < size && IsSqliteIdentifierByte(
-                               static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
-        ++end;
-      }
-      return emit(TokenKind::Identifier, end);
-    }
-    case CharacterClass::Digit: {
-      std::size_t end = start + 1U;
-      while (end < size &&
-             IsSqliteDigit(static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
-        ++end;
-      }
-      const std::uint8_t next = byte_at(end);
-      if (next != static_cast<std::uint8_t>('.') && next != static_cast<std::uint8_t>('e') &&
-          next != static_cast<std::uint8_t>('E') && next != static_cast<std::uint8_t>('x') &&
-          next != static_cast<std::uint8_t>('X') && !IsSqliteIdentifierByte(next)) [[likely]] {
-        return emit(TokenKind::Integer, end);
-      }
-      return Token{.kind = TokenKind::Illegal, .span = SourceSpan{}};
-    }
-    case CharacterClass::Comma:
-      return emit(TokenKind::Comma, start + 1U);
-    case CharacterClass::Dot:
-      if (!IsSqliteDigit(byte_at(start + 1U))) [[likely]] {
-        return emit(TokenKind::Dot, start + 1U);
-      }
-      return Token{.kind = TokenKind::Illegal, .span = SourceSpan{}};
-    case CharacterClass::Equality:
-      return emit(TokenKind::Equality,
-                  start + (byte_at(start + 1U) == static_cast<std::uint8_t>('=') ? 2U : 1U));
-    case CharacterClass::LeftParenthesis:
-      return emit(TokenKind::LeftParenthesis, start + 1U);
-    case CharacterClass::RightParenthesis:
-      return emit(TokenKind::RightParenthesis, start + 1U);
-    case CharacterClass::Asterisk:
-      return emit(TokenKind::Asterisk, start + 1U);
-    case CharacterClass::Semicolon:
-      return emit(TokenKind::Semicolon, start + 1U);
-    case CharacterClass::Plus:
-      return emit(TokenKind::Plus, start + 1U);
-    case CharacterClass::VariableNumeric:
-      if (!IsSqliteDigit(byte_at(start + 1U))) {
-        return emit(TokenKind::Variable, start + 1U);
-      }
-      return Token{.kind = TokenKind::Illegal, .span = SourceSpan{}};
-    case CharacterClass::GreaterThan: {
-      const std::uint8_t n1 = byte_at(start + 1U);
-      if (n1 == static_cast<std::uint8_t>('=')) {
-        return emit(TokenKind::GreaterThanOrEqual, start + 2U);
-      }
-      if (n1 == static_cast<std::uint8_t>('>')) {
-        return emit(TokenKind::RightShift, start + 2U);
-      }
-      return emit(TokenKind::GreaterThan, start + 1U);
-    }
-    case CharacterClass::LessThan: {
-      const std::uint8_t n1 = byte_at(start + 1U);
-      if (n1 == static_cast<std::uint8_t>('=')) {
-        return emit(TokenKind::LessThanOrEqual, start + 2U);
-      }
-      if (n1 == static_cast<std::uint8_t>('>')) {
-        return emit(TokenKind::NotEqual, start + 2U);
-      }
-      if (n1 == static_cast<std::uint8_t>('<')) {
-        return emit(TokenKind::LeftShift, start + 2U);
-      }
-      return emit(TokenKind::LessThan, start + 1U);
-    }
-    default:
-      return Token{.kind = TokenKind::Illegal, .span = SourceSpan{}};
+template <typename Slot>
+inline void WriteTokenSlot(Slot& slot, TokenKind kind, std::size_t begin,
+                           std::size_t end) noexcept {
+  if constexpr (std::is_same_v<Slot, Token>) {
+    slot = MakeToken(kind, begin, end);
+  } else {
+    slot.kind = kind;
+    slot.begin = begin;
+    slot.end = end;
   }
 }
 
-}  // namespace
-
-Token Lexer::NextSignificant() noexcept {
-  Token tok{};
-  static_cast<void>(NextSignificantBatch(std::span<Token>{&tok, 1U}, false));
-  return tok;
-}
-
-Lexer::SignificantBatchResult Lexer::NextSignificantBatch(std::span<Token> out,
-                                                          bool stop_at_semicolon) noexcept {
-  SignificantBatchResult result{};
+template <typename Slot>
+[[nodiscard]] Lexer::SignificantBatchResult ScanSignificantBatchImpl(
+    Utf8View source, ByteOffset& position, std::span<Slot> out, bool stop_at_semicolon) noexcept {
+  Lexer::SignificantBatchResult result{};
   const std::size_t limit = out.size();
   if (limit == 0U) {
     return result;
   }
-  const char* const data = source_.data();
-  const std::size_t size = source_.size_bytes();
-  Token* const dst = out.data();
-  std::size_t pos = position_.value();
+  const char* const data = source.data();
+  const std::size_t size = source.size_bytes();
+  Slot* const dst = out.data();
+  std::size_t pos = position.value();
   std::size_t count = 0U;
   const CharacterClass* const char_classes = kCharacterClasses.data();
+  const auto byte_at = [data, size](std::size_t off) noexcept -> std::uint8_t {
+    return off < size ? static_cast<std::uint8_t>(static_cast<unsigned char>(data[off]))
+                      : std::uint8_t{0U};
+  };
+  static_assert(TokenKind::Filter <= TokenKind::Over && TokenKind::Filter <= TokenKind::Window);
   while (count < limit) {
     std::size_t start = pos;
     if (start < size && data[start] == ' ') [[likely]] {
@@ -731,26 +716,155 @@ Lexer::SignificantBatchResult Lexer::NextSignificantBatch(std::span<Token> out,
     }
     if (start >= size) {
       pos = start;
-      dst[count++] = MakeToken(TokenKind::EndOfInput, start, start);
+      WriteTokenSlot(dst[count++], TokenKind::EndOfInput, start, start);
       result.hit_eof = true;
       break;
     }
-    Token tok = ScanOneToken(data, size, pos, start, first, cls);
-    if (tok.kind == TokenKind::Illegal && tok.span.length().value() == 0U) [[unlikely]] {
-      position_ = ByteOffset{start};
-      tok = Next();
-      pos = position_.value();
-      if (IsTrivia(tok.kind)) {
+    if (first == 0U) [[unlikely]] {
+      pos = start;
+      WriteTokenSlot(dst[count++], TokenKind::EndOfInput, start, start);
+      result.hit_eof = true;
+      break;
+    }
+    switch (cls) {
+      case CharacterClass::Keyword: {
+        std::size_t end = start + 1U;
+        while (end < size && IsSqliteIdentifierByte(static_cast<std::uint8_t>(
+                                 static_cast<unsigned char>(data[end])))) {
+          ++end;
+        }
+        const TokenKind kind = LookupKeywordSpan(KeywordSpanView{
+            .token = std::string_view{data + start, end - start},
+            .has_8_readable_bytes = (size - start) >= 8U,
+        });
+        if (kind >= TokenKind::Filter && (kind == TokenKind::Window || kind == TokenKind::Over ||
+                                          kind == TokenKind::Filter)) [[unlikely]] {
+          result.has_contextual_keyword = true;
+        }
+        pos = end;
+        WriteTokenSlot(dst[count++], kind, start, end);
         continue;
       }
+      case CharacterClass::Identifier: {
+        std::size_t end = start + 1U;
+        while (end < size && IsSqliteIdentifierByte(static_cast<std::uint8_t>(
+                                 static_cast<unsigned char>(data[end])))) {
+          ++end;
+        }
+        pos = end;
+        WriteTokenSlot(dst[count++], TokenKind::Identifier, start, end);
+        continue;
+      }
+      case CharacterClass::Digit: {
+        std::size_t end = start + 1U;
+        while (end < size &&
+               IsSqliteDigit(static_cast<std::uint8_t>(static_cast<unsigned char>(data[end])))) {
+          ++end;
+        }
+        const std::uint8_t next = byte_at(end);
+        if (next != static_cast<std::uint8_t>('.') && next != static_cast<std::uint8_t>('e') &&
+            next != static_cast<std::uint8_t>('E') && next != static_cast<std::uint8_t>('x') &&
+            next != static_cast<std::uint8_t>('X') && !IsSqliteIdentifierByte(next)) [[likely]] {
+          pos = end;
+          WriteTokenSlot(dst[count++], TokenKind::Integer, start, end);
+          continue;
+        }
+        break;
+      }
+      case CharacterClass::Comma:
+        pos = start + 1U;
+        WriteTokenSlot(dst[count++], TokenKind::Comma, start, pos);
+        continue;
+      case CharacterClass::Dot:
+        if (!IsSqliteDigit(byte_at(start + 1U))) [[likely]] {
+          pos = start + 1U;
+          WriteTokenSlot(dst[count++], TokenKind::Dot, start, pos);
+          continue;
+        }
+        break;
+      case CharacterClass::Equality:
+        pos = start + (byte_at(start + 1U) == static_cast<std::uint8_t>('=') ? 2U : 1U);
+        WriteTokenSlot(dst[count++], TokenKind::Equality, start, pos);
+        continue;
+      case CharacterClass::LeftParenthesis:
+        pos = start + 1U;
+        WriteTokenSlot(dst[count++], TokenKind::LeftParenthesis, start, pos);
+        continue;
+      case CharacterClass::RightParenthesis:
+        pos = start + 1U;
+        WriteTokenSlot(dst[count++], TokenKind::RightParenthesis, start, pos);
+        continue;
+      case CharacterClass::Asterisk:
+        pos = start + 1U;
+        WriteTokenSlot(dst[count++], TokenKind::Asterisk, start, pos);
+        continue;
+      case CharacterClass::Semicolon:
+        pos = start + 1U;
+        WriteTokenSlot(dst[count++], TokenKind::Semicolon, start, pos);
+        if (stop_at_semicolon) [[unlikely]] {
+          position = ByteOffset{pos};
+          result.count = count;
+          return result;
+        }
+        continue;
+      case CharacterClass::Plus:
+        pos = start + 1U;
+        WriteTokenSlot(dst[count++], TokenKind::Plus, start, pos);
+        continue;
+      case CharacterClass::VariableNumeric:
+        if (!IsSqliteDigit(byte_at(start + 1U))) {
+          pos = start + 1U;
+          WriteTokenSlot(dst[count++], TokenKind::Variable, start, pos);
+          continue;
+        }
+        break;
+      case CharacterClass::GreaterThan: {
+        const std::uint8_t n1 = byte_at(start + 1U);
+        if (n1 == static_cast<std::uint8_t>('=')) {
+          pos = start + 2U;
+          WriteTokenSlot(dst[count++], TokenKind::GreaterThanOrEqual, start, pos);
+        } else if (n1 == static_cast<std::uint8_t>('>')) {
+          pos = start + 2U;
+          WriteTokenSlot(dst[count++], TokenKind::RightShift, start, pos);
+        } else {
+          pos = start + 1U;
+          WriteTokenSlot(dst[count++], TokenKind::GreaterThan, start, pos);
+        }
+        continue;
+      }
+      case CharacterClass::LessThan: {
+        const std::uint8_t n1 = byte_at(start + 1U);
+        if (n1 == static_cast<std::uint8_t>('=')) {
+          pos = start + 2U;
+          WriteTokenSlot(dst[count++], TokenKind::LessThanOrEqual, start, pos);
+        } else if (n1 == static_cast<std::uint8_t>('>')) {
+          pos = start + 2U;
+          WriteTokenSlot(dst[count++], TokenKind::NotEqual, start, pos);
+        } else if (n1 == static_cast<std::uint8_t>('<')) {
+          pos = start + 2U;
+          WriteTokenSlot(dst[count++], TokenKind::LeftShift, start, pos);
+        } else {
+          pos = start + 1U;
+          WriteTokenSlot(dst[count++], TokenKind::LessThan, start, pos);
+        }
+        continue;
+      }
+      default:
+        break;
     }
-    static_assert(TokenKind::Filter <= TokenKind::Over && TokenKind::Filter <= TokenKind::Window);
+
+    Lexer slow{source, ByteOffset{start}};
+    const Token tok = slow.Next();
+    pos = slow.position().value();
+    if (IsTrivia(tok.kind)) {
+      continue;
+    }
     if (tok.kind >= TokenKind::Filter &&
         (tok.kind == TokenKind::Window || tok.kind == TokenKind::Over ||
          tok.kind == TokenKind::Filter)) [[unlikely]] {
       result.has_contextual_keyword = true;
     }
-    dst[count++] = tok;
+    WriteTokenSlot(dst[count++], tok.kind, tok.span.begin().value(), tok.span.end().value());
     if (tok.kind == TokenKind::EndOfInput) [[unlikely]] {
       result.hit_eof = true;
       break;
@@ -759,10 +873,33 @@ Lexer::SignificantBatchResult Lexer::NextSignificantBatch(std::span<Token> out,
       break;
     }
   }
-  position_ = ByteOffset{pos};
+  position = ByteOffset{pos};
   result.count = count;
   return result;
 }
+
+}  // namespace
+
+Token Lexer::NextSignificant() noexcept {
+  Token tok{};
+  static_cast<void>(NextSignificantBatch(std::span<Token>{&tok, 1U}, false));
+  return tok;
+}
+
+Lexer::SignificantBatchResult Lexer::NextSignificantBatch(std::span<Token> out,
+                                                          bool stop_at_semicolon) noexcept {
+  return ScanSignificantBatchImpl(source_, position_, out, stop_at_semicolon);
+}
+
+namespace syntax_detail {
+
+Lexer::SignificantBatchResult LexSignificantBatchRaw(Utf8View source, ByteOffset& position,
+                                                     std::span<RawToken> out,
+                                                     bool stop_at_semicolon) noexcept {
+  return ScanSignificantBatchImpl(source, position, out, stop_at_semicolon);
+}
+
+}  // namespace syntax_detail
 
 Token Lexer::Next() noexcept {
   const std::size_t start = position_.value();

@@ -414,5 +414,22 @@ TEST(LexerTest, PackedKeywordHashAndLongKeywordEdges) {
   EXPECT_EQ(TokenKind::EndOfInput, batch[14].kind);
 }
 
+TEST(LexerTest, IsSqliteKeywordRejectsTrailingSpacesAndEmbeddedNuls) {
+  EXPECT_TRUE(IsSqliteKeyword("AS"));
+  EXPECT_TRUE(IsSqliteKeyword("as"));
+  EXPECT_TRUE(IsSqliteKeyword("IF"));
+  EXPECT_TRUE(IsSqliteKeyword("SELECT"));
+  EXPECT_TRUE(IsSqliteKeyword("CURRENT_TIMESTAMP"));
+  EXPECT_FALSE(IsSqliteKeyword("AS "));
+  EXPECT_FALSE(IsSqliteKeyword(" AS"));
+  EXPECT_FALSE(IsSqliteKeyword("A S"));
+  EXPECT_FALSE(IsSqliteKeyword("SELECT  "));
+  EXPECT_FALSE(IsSqliteKeyword("IF      "));
+  EXPECT_FALSE(IsSqliteKeyword(std::string_view{"IF\0", 3}));
+  EXPECT_FALSE(IsSqliteKeyword(std::string_view{"AS\0 ", 4}));
+  EXPECT_FALSE(IsSqliteKeyword(std::string_view{"SELECT\0\0", 8}));
+  EXPECT_FALSE(IsSqliteKeyword(std::string_view{"\0SELECT", 7}));
+}
+
 }  // namespace
 }  // namespace modern_sqlite
