@@ -262,6 +262,7 @@ set(
     src/binder/rewrite_subqueries.cpp
     src/binder/bind_create_ddl.cpp
     src/binder/bind_ddl_dml.cpp
+    src/binder/bind_dml_mutations.cpp
     src/binder/bind_drop_ctas_vtab.cpp
     src/binder/bind_expressions.cpp
     src/binder/bind_names.cpp
@@ -1550,6 +1551,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/binder/rewrite_subqueries.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_create_ddl.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_ddl_dml.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_dml_mutations.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_drop_ctas_vtab.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_schema_constraints.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_schema_expressions.cpp"

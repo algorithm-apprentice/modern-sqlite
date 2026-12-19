@@ -131,6 +131,15 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
   [[nodiscard]] BindExpected<void> BindInsertUpserts(const InsertStatement& insert,
                                                      BoundInsert::Impl& output);
 
+  [[nodiscard]] BindExpected<void> ResolveUpsertConflictTarget(const UpsertClause& clause,
+                                                               const BoundMutationTarget& target,
+                                                               const SourceState& target_state,
+                                                               BoundUpsertClause& bound_clause);
+
+  [[nodiscard]] BindExpected<void> BindUpsertDoUpdate(const UpsertClause& clause,
+                                                      const BoundMutationTarget& target,
+                                                      BoundUpsertClause& bound_clause);
+
   [[nodiscard]] BindExpected<std::optional<BoundMutationField>> LookupMutationField(
       const BoundMutationTarget& target, SourceSpan name_span);
 
