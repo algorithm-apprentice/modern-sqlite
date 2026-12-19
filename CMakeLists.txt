@@ -325,6 +325,7 @@ set(
     src/vm/vm_fast_ops_postpass.cpp
     src/vm/vm_hash_group.cpp
     src/vm/vm_hash_join.cpp
+    src/vm/vm_lifecycle.cpp
     src/vm/vm_step.cpp
     src/vm/vm_window.cpp
     src/vm/vm_window_eval.cpp
@@ -1782,6 +1783,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_group.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_join.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_join.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_lifecycle.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_record_fast.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_step.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_window.cpp"
