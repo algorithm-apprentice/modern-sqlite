@@ -9044,5 +9044,71 @@ TEST(Binder, FastNameResolutionPreservesAmbiguityAliasesRowidAndRecycledMetadata
   EXPECT_EQ(1U, third.max_aggregate_arg_count());
 }
 
+TEST(BoundSelectTest, AggregateWorkStorageReuseOverflowAndSimpleCallSyntaxHeight) {
+  const CatalogSnapshotPtr catalog = TestCatalog();
+
+  // Sibling aggregates within one expression reuse the primary AggregateWorkStorage slot, and
+  // simple-call binary expressions exercise ExpressionSyntaxHeight fast paths.
+  const BoundSelect siblings = BindOrThrow(
+      "SELECT SUM(Score) + COUNT(*) + MIN(Items.Score) + MAX(Score), "
+      "       SUM(Score) FILTER (WHERE id > 0), "
+      "       group_concat(Name, ',' ORDER BY id DESC) "
+      "FROM Items GROUP BY id HAVING COUNT(*) > 0 AND SUM(Items.Score) >= 0",
+      catalog);
+  ASSERT_EQ(3U, siblings.result_columns().size());
+  EXPECT_GE(siblings.aggregate_invocations().size(), 6U);
+
+  // Nested aggregate misuse exercises AggregateWorkStorage overflow (depth >= 2) and unwinds
+  // cleanly without corrupting subsequent recycled bindings.
+  SyntaxTree::RecycledStorage syn_pool;
+  BoundSelect::RecycledStorage bind_pool;
+  const auto try_bind = [&](std::string_view sql) {
+    ParseResult parsed = ParseOneReusing(syn_pool, Utf8View{sql});
+    EXPECT_TRUE(parsed.has_value() && parsed->tree.has_value());
+    return BindSelectStatementReusing(bind_pool, std::move(*parsed->tree), catalog,
+                                      BindEnvironment::Core());
+  };
+  for (const std::string_view bad_sql : {
+           std::string_view{"SELECT SUM(COUNT(Score)) FROM Items"},
+           std::string_view{"SELECT SUM(AVG(COUNT(Score))) FROM Items"},
+           std::string_view{"SELECT SUM(COUNT(*)) + MAX(MIN(Score)) FROM Items"},
+       }) {
+    SCOPED_TRACE(bad_sql);
+    auto failed = try_bind(bad_sql);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(BindErrorCode::AggregateMisuse, failed.error().code);
+  }
+
+  // Re-entrant BindExpressionLoopCore via scalar subquery inside an aggregate argument.
+  auto reentrant =
+      try_bind("SELECT SUM((SELECT MAX(i.Score) FROM Items i WHERE i.id = o.id)) FROM Items o");
+  ASSERT_TRUE(reentrant.has_value()) << reentrant.error().detail;
+  EXPECT_EQ(1U, reentrant->result_columns().size());
+  bind_pool = std::move(*reentrant).ReleaseStorageForReuse(&syn_pool);
+
+  // Verify ExpressionSyntaxHeight fast path for simple function calls and binary expressions
+  // matches canonical depth accounting (e.g. COUNT(*) has height 2, SUM(Items.Score) height 3,
+  // COUNT(*) > 0 height 3) across nested SELECT cumulative resolution height boundaries.
+  std::string inner_count = "SELECT COUNT(*) FROM Items";
+  std::string inner_qual = "SELECT SUM(Items.Score) FROM Items";
+  std::string inner_having = "SELECT id FROM Items GROUP BY id HAVING COUNT(*) > 0";
+  for (std::size_t depth = 0; depth < 40U; ++depth) {
+    inner_count = "SELECT (" + inner_count + ")";
+    inner_qual = "SELECT (" + inner_qual + ")";
+    inner_having = "SELECT (" + inner_having + ")";
+  }
+  EXPECT_TRUE(BindSelectStatement(ParseTree(inner_count), catalog).has_value());
+  EXPECT_TRUE(BindSelectStatement(ParseTree(inner_qual), catalog).has_value());
+  EXPECT_TRUE(BindSelectStatement(ParseTree(inner_having), catalog).has_value());
+
+  std::string deep_count = "SELECT COUNT(*) FROM Items";
+  for (std::size_t depth = 0; depth < 44U; ++depth) {
+    deep_count = "SELECT (" + deep_count + ")";
+  }
+  const auto deep_bound = BindSelectStatement(ParseTree(deep_count), catalog);
+  ASSERT_FALSE(deep_bound.has_value());
+  EXPECT_EQ(BindErrorCode::ExpressionDepthExceeded, deep_bound.error().code);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

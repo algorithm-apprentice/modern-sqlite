@@ -551,29 +551,55 @@ BindExpected<std::size_t> StatementBinder::BindUsingColumn(std::size_t source_in
   return equality_height;
 }
 
+namespace {
+
+[[nodiscard]] inline std::size_t SimpleLeafSyntaxHeight(const SyntaxTree& tree,
+                                                        ExpressionId expr_id) noexcept {
+  const auto& payload = tree.expression(expr_id).payload;
+  if (std::holds_alternative<LiteralExpression>(payload) ||
+      std::holds_alternative<VariableExpression>(payload) ||
+      std::holds_alternative<WildcardExpression>(payload)) {
+    return 1U;
+  }
+  if (const auto* ident = std::get_if<IdentifierExpression>(&payload); ident != nullptr) {
+    return ident->name.parts.size();
+  }
+  return 0U;
+}
+
+[[nodiscard]] inline std::size_t SimpleExprSyntaxHeight(const SyntaxTree& tree,
+                                                        ExpressionId expr_id) noexcept {
+  if (const std::size_t h = SimpleLeafSyntaxHeight(tree, expr_id); h != 0U) {
+    return h;
+  }
+  if (const auto* call = std::get_if<FunctionCallExpression>(&tree.expression(expr_id).payload);
+      call != nullptr && !call->over.has_value() && !call->filter.has_value() &&
+      call->order_by.empty()) {
+    if (call->arguments.empty()) {
+      return 1U;
+    }
+    if (call->arguments.size() == 1U) {
+      if (const std::size_t ah = SimpleLeafSyntaxHeight(tree, call->arguments.front()); ah != 0U) {
+        return std::min(ah + 1U, kMaximumExpressionConstructionDepth + 1U);
+      }
+    }
+  }
+  return 0U;
+}
+
+}  // namespace
+
 std::size_t StatementBinder::ExpressionSyntaxHeight(ExpressionId id) const {
   if (!syntax_normalization_.empty()) {
     return syntax_normalization_[id.value].construction_height;
   }
-  const auto leaf_height = [this](ExpressionId expr_id) noexcept -> std::size_t {
-    const auto& payload = tree_.expression(expr_id).payload;
-    if (std::holds_alternative<LiteralExpression>(payload) ||
-        std::holds_alternative<VariableExpression>(payload) ||
-        std::holds_alternative<WildcardExpression>(payload)) {
-      return 1U;
-    }
-    if (const auto* ident = std::get_if<IdentifierExpression>(&payload); ident != nullptr) {
-      return ident->name.parts.size();
-    }
-    return 0U;
-  };
-  if (const std::size_t h = leaf_height(id); h != 0U) {
+  if (const std::size_t h = SimpleExprSyntaxHeight(tree_, id); h != 0U) {
     return h;
   }
   if (const auto* bin = std::get_if<BinaryExpression>(&tree_.expression(id).payload);
       bin != nullptr && !bin->escape.has_value()) {
-    const std::size_t lh = leaf_height(bin->left);
-    const std::size_t rh = leaf_height(bin->right);
+    const std::size_t lh = SimpleExprSyntaxHeight(tree_, bin->left);
+    const std::size_t rh = SimpleExprSyntaxHeight(tree_, bin->right);
     if (lh != 0U && rh != 0U) {
       return std::min(std::max(lh, rh) + 1U, kMaximumExpressionConstructionDepth + 1U);
     }

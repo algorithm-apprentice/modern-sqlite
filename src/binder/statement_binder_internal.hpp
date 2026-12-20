@@ -1189,6 +1189,8 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
     std::optional<BoundExpressionId> filter{};
   };
 
+  static constexpr std::uint32_t kNoAggregateWork = std::numeric_limits<std::uint32_t>::max();
+
   struct BindingFrame {
     ExpressionId syntax;
     BindScope scope;
@@ -1205,7 +1207,48 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
     bool children_have_function = false;
     bool nonvalue_child = false;
     const AggregateFunction* aggregate = nullptr;
-    std::optional<AggregateBindingWork> aggregate_work{};
+    std::uint32_t aggregate_work_index = kNoAggregateWork;
+  };
+
+  struct AggregateWorkStorage {
+    std::optional<AggregateBindingWork> primary{};
+    std::vector<AggregateBindingWork> overflow{};
+
+    [[nodiscard]] std::uint32_t depth() const noexcept {
+      return primary.has_value() ? static_cast<std::uint32_t>(1U + overflow.size()) : 0U;
+    }
+
+    [[nodiscard]] std::pair<std::uint32_t, AggregateBindingWork&> Push() {
+      if (!primary.has_value()) {
+        return {0U, primary.emplace(AggregateBindingWork{})};
+      }
+      const auto index = static_cast<std::uint32_t>(1U + overflow.size());
+      overflow.push_back(AggregateBindingWork{});
+      return {index, overflow.back()};
+    }
+
+    [[nodiscard]] AggregateBindingWork* Lookup(std::uint32_t index) noexcept {
+      if (index == kNoAggregateWork) {
+        return nullptr;
+      }
+      if (index == 0U) {
+        return primary.has_value() ? &*primary : nullptr;
+      }
+      const std::size_t slot = static_cast<std::size_t>(index) - 1U;
+      return slot < overflow.size() ? &overflow[slot] : nullptr;
+    }
+
+    void Truncate(std::uint32_t saved_depth) noexcept {
+      if (saved_depth == 0U) {
+        overflow.clear();
+        primary.reset();
+        return;
+      }
+      const std::size_t keep_overflow = static_cast<std::size_t>(saved_depth) - 1U;
+      if (overflow.size() > keep_overflow) {
+        overflow.resize(keep_overflow);
+      }
+    }
   };
 
   struct BindingChild {
@@ -1831,6 +1874,7 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
   bool has_parameters_ = true;
   bool has_subquery_expressions_ = true;
   std::optional<BoundCollationId> binary_collation_id_{};
+  AggregateWorkStorage aggregate_work_;
   OptionalBox<ColdBinderState> cold_;
   std::size_t virtual_expansion_steps_ = 0U;
 };

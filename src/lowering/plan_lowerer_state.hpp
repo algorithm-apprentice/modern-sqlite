@@ -562,6 +562,7 @@ struct ReadRegisterLayout {
   bool grouped_output_phase = false;
   bool global_filtered_controller_defaults = false;
   bool limit_initialized = false;
+  bool limit_known_positive = false;
 };
 
 struct GroupedOutputOnceDefinition {

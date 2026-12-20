@@ -563,22 +563,28 @@ LoweringResult<void> PlanLowerer::EmitNativeProducerBody(std::size_t index) {
         return merged;
       }
       if (producer.source_count != 0U && HasLimit()) {
-        auto remaining = CreateLabel();
-        if (!remaining.has_value()) {
-          return std::unexpected(remaining.error());
-        }
-        if (auto unlimited = EmitJumpIf(*read_registers_->negative_limit_register,
-                                        JumpCondition::IfTrue, *remaining);
-            !unlimited.has_value()) {
-          return unlimited;
-        }
-        if (auto exhausted =
-                EmitJumpIf(*read_registers_->limit_register, JumpCondition::IfFalse, *completed);
-            !exhausted.has_value()) {
+        if (read_registers_->negative_limit_register.has_value()) {
+          auto remaining = CreateLabel();
+          if (!remaining.has_value()) {
+            return std::unexpected(remaining.error());
+          }
+          if (auto unlimited = EmitJumpIf(*read_registers_->negative_limit_register,
+                                          JumpCondition::IfTrue, *remaining);
+              !unlimited.has_value()) {
+            return unlimited;
+          }
+          if (auto exhausted =
+                  EmitJumpIf(*read_registers_->limit_register, JumpCondition::IfFalse, *completed);
+              !exhausted.has_value()) {
+            return exhausted;
+          }
+          if (auto bound = BindLabel(*remaining); !bound.has_value()) {
+            return bound;
+          }
+        } else if (auto exhausted = EmitJumpIf(*read_registers_->limit_register,
+                                               JumpCondition::IfFalse, *completed);
+                   !exhausted.has_value()) {
           return exhausted;
-        }
-        if (auto bound = BindLabel(*remaining); !bound.has_value()) {
-          return bound;
         }
       }
     }
@@ -1169,16 +1175,19 @@ LoweringResult<void> PlanLowerer::EmitDistinctLimitAfterRow(DistinctLimitTargets
   if (!HasLimit()) {
     return {};
   }
-  if (!read_registers_->negative_limit_register.has_value() ||
+  if ((!read_registers_->limit_known_positive &&
+       !read_registers_->negative_limit_register.has_value()) ||
       !read_registers_->limit_register.has_value() || !read_registers_->one_register.has_value()) {
     return std::unexpected(InternalFailure("DISTINCT LIMIT has no row-loop counters"));
   }
-  const RegisterId negative = AssumeValue(read_registers_->negative_limit_register);
   const RegisterId limit = AssumeValue(read_registers_->limit_register);
   const RegisterId one = AssumeValue(read_registers_->one_register);
-  if (auto jumped = EmitJumpIf(negative, JumpCondition::IfTrue, targets.advance);
-      !jumped.has_value()) {
-    return jumped;
+  if (read_registers_->negative_limit_register.has_value()) {
+    const RegisterId negative = AssumeValue(read_registers_->negative_limit_register);
+    if (auto jumped = EmitJumpIf(negative, JumpCondition::IfTrue, targets.advance);
+        !jumped.has_value()) {
+      return jumped;
+    }
   }
   if (auto decremented = Append(BinaryInstruction{
           .operation = BinaryOperation::Subtract,
@@ -1260,17 +1269,21 @@ LoweringResult<void> PlanLowerer::EmitDistinctSorterDrain() {
     return result;
   }
   if (HasLimit()) {
-    if (!read_registers_->negative_limit_register.has_value() ||
+    if ((!read_registers_->limit_known_positive &&
+         !read_registers_->negative_limit_register.has_value()) ||
         !read_registers_->limit_register.has_value() ||
         !read_registers_->one_register.has_value() || !positioned_completion.has_value()) {
       return std::unexpected(InternalFailure("DISTINCT ordered LIMIT has no counters"));
     }
-    const RegisterId negative = AssumeValue(read_registers_->negative_limit_register);
     const RegisterId limit = AssumeValue(read_registers_->limit_register);
     const RegisterId one = AssumeValue(read_registers_->one_register);
     const Label completion = AssumeValue(positioned_completion);
-    if (auto jumped = EmitJumpIf(negative, JumpCondition::IfTrue, *advance); !jumped.has_value()) {
-      return jumped;
+    if (read_registers_->negative_limit_register.has_value()) {
+      const RegisterId negative = AssumeValue(read_registers_->negative_limit_register);
+      if (auto jumped = EmitJumpIf(negative, JumpCondition::IfTrue, *advance);
+          !jumped.has_value()) {
+        return jumped;
+      }
     }
     if (auto decremented = Append(BinaryInstruction{
             .operation = BinaryOperation::Subtract,
@@ -1360,7 +1373,8 @@ LoweringResult<void> PlanLowerer::EmitDistinctTableScan() {
     return std::unexpected(InternalFailure("DISTINCT cursor resources are incomplete"));
   }
   std::optional<Label> closed_completion;
-  if (HasLimit() || (filter_ != nullptr && !filter_->guards.empty())) {
+  if ((HasLimit() && !read_registers_->limit_known_positive) ||
+      (filter_ != nullptr && !filter_->guards.empty())) {
     auto label = CreateLabel();
     if (!label.has_value()) {
       return std::unexpected(label.error());
@@ -1511,7 +1525,8 @@ LoweringResult<void> PlanLowerer::EmitDistinctSingleRow() {
   }
   const RelationId relation = AssumeValue(read_registers_->distinct_relation);
   std::optional<Label> closed_completion;
-  if (HasLimit() || (filter_ != nullptr && !filter_->guards.empty())) {
+  if ((HasLimit() && !read_registers_->limit_known_positive) ||
+      (filter_ != nullptr && !filter_->guards.empty())) {
     auto label = CreateLabel();
     if (!label.has_value()) {
       return std::unexpected(label.error());
@@ -1659,14 +1674,18 @@ LoweringResult<void> PlanLowerer::EmitAccessPlan() {
 }
 
 LoweringResult<void> PlanLowerer::EmitFiniteLimitBound(Label unbounded) {
-  if (!HasLimit() || !read_registers_->negative_limit_register.has_value() ||
+  if (!HasLimit() ||
+      (!read_registers_->limit_known_positive &&
+       !read_registers_->negative_limit_register.has_value()) ||
       !read_registers_->top_n_bound_register.has_value()) {
     return std::unexpected(InternalFailure("finite row bound has incomplete counters"));
   }
-  if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                               JumpCondition::IfTrue, unbounded);
-      !jumped.has_value()) {
-    return jumped;
+  if (read_registers_->negative_limit_register.has_value()) {
+    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
+                                 JumpCondition::IfTrue, unbounded);
+        !jumped.has_value()) {
+      return jumped;
+    }
   }
 
   if (read_registers_->offset_register.has_value()) {
@@ -1737,8 +1756,19 @@ LoweringResult<void> PlanLowerer::EmitFiniteLimitBound(Label unbounded) {
 }
 
 LoweringResult<void> PlanLowerer::EmitNativeInputBound() {
-  if (!read_registers_->zero_register.has_value() || !read_registers_->one_register.has_value() ||
-      !read_registers_->top_n_bound_register.has_value()) {
+  if (!read_registers_->top_n_bound_register.has_value()) {
+    return std::unexpected(InternalFailure("native input bound has no control constants"));
+  }
+  if (read_registers_->limit_known_positive) {
+    if (!read_registers_->limit_register.has_value()) {
+      return std::unexpected(InternalFailure("native input bound has no limit counter"));
+    }
+    return Append(CopyInstruction{
+        .input = *read_registers_->limit_register,
+        .output = *read_registers_->top_n_bound_register,
+    });
+  }
+  if (!read_registers_->zero_register.has_value() || !read_registers_->one_register.has_value()) {
     return std::unexpected(InternalFailure("native input bound has no control constants"));
   }
   auto unbounded = CreateLabel();
@@ -1770,6 +1800,42 @@ LoweringResult<void> PlanLowerer::EmitNativeInputBound() {
   return BindLabel(*ready);
 }
 
+std::optional<std::int64_t> PlanLowerer::TryParseLiteralInteger(
+    BoundExpressionId expr_id) const noexcept {
+  if (expr_id.value() >= expressions_.size()) {
+    return std::nullopt;
+  }
+  const BoundExpression& expr = expressions_[expr_id.value()];
+  if (const auto* lit = std::get_if<BoundLiteralExpression>(&expr.payload); lit != nullptr) {
+    return lit->value.integer_value();
+  }
+  if (const auto* tok = std::get_if<BoundLiteralTokenExpression>(&expr.payload);
+      tok != nullptr && tok->kind == LiteralKind::Integer && !tok->token.bytes().empty()) {
+    std::int64_t value = 0;
+    const std::string_view text = tok->token.bytes();
+    const char* const begin = text.data();
+    const char* const end = begin + text.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, value);
+    if (ec == std::errc{} && ptr == end) {
+      return value;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::int64_t> PlanLowerer::KnownPositiveLiteralLimit() const noexcept {
+  if (limit_ == nullptr || limit_->offset.has_value() || read_registers_->limit_input.has_value() ||
+      bound_select_ == nullptr ||
+      bound_select_->query().destination != BoundQueryDestination::Client) {
+    return std::nullopt;
+  }
+  const auto lim = TryParseLiteralInteger(limit_->limit);
+  if (!lim.has_value() || *lim <= 0) {
+    return std::nullopt;
+  }
+  return lim;
+}
+
 std::optional<std::int64_t> PlanLowerer::KnownFiniteOrderingBound() const noexcept {
   if (!HasOrdering() || !HasLimit() || limit_ == nullptr ||
       read_registers_->limit_input.has_value() ||
@@ -1777,35 +1843,13 @@ std::optional<std::int64_t> PlanLowerer::KnownFiniteOrderingBound() const noexce
        read_registers_->row_destination->coroutine.has_value())) {
     return std::nullopt;
   }
-  const auto parse_literal_int =
-      [&](BoundExpressionId expr_id) noexcept -> std::optional<std::int64_t> {
-    if (expr_id.value() >= expressions_.size()) {
-      return std::nullopt;
-    }
-    const BoundExpression& expr = expressions_[expr_id.value()];
-    if (const auto* lit = std::get_if<BoundLiteralExpression>(&expr.payload); lit != nullptr) {
-      return lit->value.integer_value();
-    }
-    if (const auto* tok = std::get_if<BoundLiteralTokenExpression>(&expr.payload);
-        tok != nullptr && tok->kind == LiteralKind::Integer && !tok->token.bytes().empty()) {
-      std::int64_t value = 0;
-      const std::string_view text = tok->token.bytes();
-      const char* const begin = text.data();
-      const char* const end = begin + text.size();
-      const auto [ptr, ec] = std::from_chars(begin, end, value);
-      if (ec == std::errc{} && ptr == end) {
-        return value;
-      }
-    }
-    return std::nullopt;
-  };
-  const auto lim = parse_literal_int(limit_->limit);
+  const auto lim = TryParseLiteralInteger(limit_->limit);
   if (!lim.has_value() || *lim <= 0) {
     return std::nullopt;
   }
   std::int64_t effective_offset = 0;
   if (limit_->offset.has_value()) {
-    const auto off = parse_literal_int(*limit_->offset);
+    const auto off = TryParseLiteralInteger(*limit_->offset);
     if (!off.has_value()) {
       return std::nullopt;
     }
@@ -1830,15 +1874,20 @@ LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
   if (!runtime_limit || !HasLimit() || (!known_bound.has_value() && !sorter.has_value()) ||
       !top_n.has_value() || !read_registers_->top_n_bound_register.has_value() ||
       !read_registers_->limit_register.has_value() ||
-      !read_registers_->negative_limit_register.has_value()) {
+      (!read_registers_->limit_known_positive &&
+       !read_registers_->negative_limit_register.has_value())) {
     return std::unexpected(InternalFailure("runtime LIMIT ORDER BY resources are incomplete"));
   }
 
-  auto completion = CreateLabel();
-  if (!completion.has_value()) {
-    return std::unexpected(completion.error());
+  std::optional<Label> completion;
+  if (!read_registers_->limit_known_positive) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(label.error());
+    }
+    completion = *label;
   }
-  if (auto initialized = EmitLimitInitialization(*completion); !initialized.has_value()) {
+  if (auto initialized = EmitLimitInitialization(completion); !initialized.has_value()) {
     return initialized;
   }
   if (known_bound.has_value()) {
@@ -1872,10 +1921,13 @@ LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
     if (auto emitted = EmitAccessPlan(); !emitted.has_value()) {
       return emitted;
     }
-    if (auto bound = BindLabel(*completion); !bound.has_value()) {
-      return bound;
+    if (completion.has_value()) {
+      if (auto bound = BindLabel(*completion); !bound.has_value()) {
+        return bound;
+      }
+      return Append(HaltInstruction{});
     }
-    return Append(HaltInstruction{});
+    return {};
   }
 
   auto external = CreateLabel();
@@ -1909,10 +1961,13 @@ LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
     return emitted;
   }
 
-  if (auto bound = BindLabel(*completion); !bound.has_value()) {
-    return bound;
+  if (completion.has_value()) {
+    if (auto bound = BindLabel(*completion); !bound.has_value()) {
+      return bound;
+    }
+    return Append(HaltInstruction{});
   }
-  return Append(HaltInstruction{});
+  return {};
 }
 
 LoweringResult<void> PlanLowerer::EmitGlobalAggregatePlan() {
@@ -2209,7 +2264,7 @@ LoweringResult<void> PlanLowerer::EmitGroupedAggregatePlan() {
   }
 
   std::optional<Label> limit_zero;
-  if (HasLimit()) {
+  if (HasLimit() && !read_registers_->limit_known_positive) {
     auto label = CreateLabel();
     if (!label.has_value()) {
       return std::unexpected(label.error());

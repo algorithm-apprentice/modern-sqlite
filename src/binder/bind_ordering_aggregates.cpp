@@ -1469,11 +1469,12 @@ BindExpected<void> StatementBinder::BindOrderBy(const SelectStatement& select) {
 StatementBinder::BindingStepResult StatementBinder::ResumeAggregateBinding(
     BindingFrame& frame, const BoundExpressionId* child) {
   const Expression& expression = tree_.expression(frame.syntax);
-  if (!frame.aggregate_work.has_value()) {
+  AggregateBindingWork* const work_ptr = aggregate_work_.Lookup(frame.aggregate_work_index);
+  if (work_ptr == nullptr) {
     return CompleteBinding(RejectExpression(BindErrorCode::InternalInvariant, expression.span,
                                             "aggregate continuation has no work owner"));
   }
-  auto& work = *frame.aggregate_work;
+  auto& work = *work_ptr;
   const auto& call = std::get<FunctionCallExpression>(expression.payload);
   if (frame.phase == BindingPhase::AggregateArguments) {
     if (child != nullptr) {
@@ -1517,7 +1518,8 @@ StatementBinder::BindingStepResult StatementBinder::BeginAggregateBinding(
       return std::unexpected(recorded.error());
     }
   }
-  auto& work = frame.aggregate_work.emplace(AggregateBindingWork{});
+  const auto [work_index, work] = aggregate_work_.Push();
+  frame.aggregate_work_index = work_index;
   if (frame.scope.purpose == BindingPurpose::ComparisonNames &&
       frame.scope.aggregates != AggregatePermission::Prohibited) {
     comparison_names_->encountered_aggregate = true;
