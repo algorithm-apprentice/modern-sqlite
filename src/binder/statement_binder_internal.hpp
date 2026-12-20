@@ -662,10 +662,6 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
   [[nodiscard]] BindExpected<BoundExpressionId> RecordExpressionOrigin(BoundExpressionId bound,
                                                                        ExpressionId syntax);
 
-  using RecursiveCteAnalysis = binder_detail::RecursiveCteAnalysis;
-  using SourcePreparationStep = binder_detail::SourcePreparationStep;
-  using HavingTransfer = binder_detail::HavingTransfer;
-
   class CreateTableBuilder;
   class WindowSelectCoreRewriter;
   struct ScopedLeafBindingState;

@@ -652,8 +652,6 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
       std::optional<Label> positioned_completion, std::optional<Label> consumed_completion,
       StreamingCursorConsumer consume);
 
-  using JoinedInLoopLabels = lowering_detail::JoinedInLoopLabels;
-
   [[nodiscard]] LoweringResult<JoinedInLoopLabels> EmitJoinedInKeyLoopStart(
       const JoinedSourcePlan& source, const PhysicalInKeySource& in_source, bool coerce_rowid);
   [[nodiscard]] LoweringResult<void> EmitJoinedAutomaticPosition(

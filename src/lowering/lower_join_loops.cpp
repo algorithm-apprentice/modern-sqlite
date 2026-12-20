@@ -536,7 +536,7 @@ LoweringResult<void> PlanLowerer::EmitAutomaticIndexBuild(
   return Append(SealRelationInstruction{.relation = *source.automatic_relation});
 }
 
-LoweringResult<PlanLowerer::JoinedInLoopLabels> PlanLowerer::EmitJoinedInKeyLoopStart(
+LoweringResult<JoinedInLoopLabels> PlanLowerer::EmitJoinedInKeyLoopStart(
     const JoinedSourcePlan& source, const PhysicalInKeySource& in_source, bool coerce_rowid) {
   if (!source.in_relation.has_value() || !source.in_key_register.has_value()) {
     return std::unexpected(InternalFailure(coerce_rowid
