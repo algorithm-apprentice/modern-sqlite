@@ -201,7 +201,441 @@ struct Wal::GroupCommitQueue final {
   std::atomic<std::uint64_t> transactions_committed{0U};
   std::atomic<std::uint64_t> syncs_performed{0U};
   std::atomic<std::uint64_t> max_batch_size{0U};
+  struct BatchValidationResult {
+    std::vector<AcceptedTx> accepted{};
+    std::vector<PageNumber> batch_written_pages{};
+    std::uint32_t running_max_frame = 0U;
+    std::uint32_t batch_commit_page_count = 0U;
+    std::optional<SyncMode> strongest_sync = std::nullopt;
+  };
+
+  [[nodiscard]] Result<std::optional<WalConcurrentGroupCommitResult>>
+  AcquireLeadershipOrCompleteFollower(Wal& wal, PendingEntry& self,
+                                      const WalConcurrentGroupCommitRequest& request,
+                                      bool& holds_leadership);
+  void ValidateBatch(Wal& wal, const WalIndexHeader& live, std::uint16_t leader_encoded_page_size,
+                     std::span<PendingEntry* const> batch, BatchValidationResult& out);
+  void FlushAcceptedBatch(Wal& wal, BatchValidationResult& validated);
 };
+
+Result<std::optional<WalConcurrentGroupCommitResult>>
+Wal::GroupCommitQueue::AcquireLeadershipOrCompleteFollower(
+    Wal& wal, PendingEntry& self, const WalConcurrentGroupCommitRequest& request,
+    bool& holds_leadership) {
+  std::uint32_t busy_attempts = 0U;
+  std::uint32_t spin_attempts = 0U;
+
+  while (true) {
+    if (IsFlagInterrupted(request.interrupt_flag)) {
+      return std::unexpected(Interrupted("concurrent commit was interrupted"));
+    }
+
+    bool promoted_attempt = false;
+    std::uint64_t epoch_before = 0U;
+    {
+      std::unique_lock lock{mu};
+      if (active_leader != nullptr) {
+        self.promoted_leader = false;
+        self.retry_loop = false;
+        self.completed = false;
+        pending.push_back(&self);
+        self.cv.wait(lock, [&]() noexcept {
+          return self.completed || self.promoted_leader || self.retry_loop;
+        });
+        if (self.completed) {
+          if (self.outcome.has_value() && self.outcome->committed) {
+            wal.hdr_ = self.final_hdr;
+            wal.write_start_hdr_ = wal.hdr_;
+            wal.has_valid_header_ = true;
+            wal.CacheHeaderWords();
+          }
+          if (!self.outcome.has_value()) {
+            return std::unexpected(std::move(self.outcome.error()));
+          }
+          return std::optional<WalConcurrentGroupCommitResult>{std::move(*self.outcome)};
+        }
+        if (self.retry_loop) {
+          continue;
+        }
+        // Promoted from previous wave: `active_leader` was set to `&self`.
+        promoted_attempt = true;
+      }
+      epoch_before = leadership_epoch;
+    }
+
+    // Guard promoted leadership across wal.LockSlots() so even a throwing custom VFS never strands
+    // `active_leader` and pending waiters.
+    struct PromotedGuard final {
+      GroupCommitQueue* queue = nullptr;
+      PendingEntry* self_entry = nullptr;
+      bool active = false;
+
+      ~PromotedGuard() noexcept {
+        if (active) {
+          const std::scoped_lock lock{queue->mu};
+          [[maybe_unused]] const bool released =
+              queue->ReleaseAllForExternalContentionLocked(self_entry);
+        }
+      }
+    };
+    PromotedGuard promoted_guard{
+        .queue = this,
+        .self_entry = &self,
+        .active = promoted_attempt,
+    };
+
+    // Attempt one non-blocking acquisition of OS WAL_WRITE_LOCK.
+    auto locked = wal.LockSlots(kWalWriteLock, 1U, SharedMemoryLockMode::Exclusive);
+    if (locked.has_value()) {
+      wal.write_lock_ = true;
+      {
+        const std::scoped_lock lock{mu};
+        ClaimLeadershipLocked(&self);
+      }
+      promoted_guard.active = false;
+      holds_leadership = true;
+      return std::nullopt;
+    }
+
+    // Lock acquisition failed. Atomically release our promoted slot (if we still own it) and check
+    // whether an in-process group-commit Leader is active or ran concurrently.
+    bool displaced_by_in_process_leader = false;
+    bool in_process_leader = false;
+    bool epoch_advanced = false;
+    {
+      const std::scoped_lock lock{mu};
+      if (promoted_attempt) {
+        promoted_guard.active = false;
+        displaced_by_in_process_leader = !ReleaseAllForExternalContentionLocked(&self);
+      }
+      in_process_leader = (active_leader != nullptr);
+      epoch_advanced = (leadership_epoch != epoch_before);
+    }
+
+    if (locked.error().code() == ErrorCode::Busy) {
+      // If an in-process group-commit Leader currently holds WAL_WRITE_LOCK or completed a wave
+      // while we attempted to lock, loop immediately to join its queue (or retry cleanly) instead
+      // of returning spurious Busy or sleeping in our busy_handler.
+      if (in_process_leader || displaced_by_in_process_leader || epoch_advanced) {
+        continue;
+      }
+
+      // External WAL_WRITE_LOCK holder: apply THIS connection's own busy_handler / interrupt_flag.
+      if (request.busy_handler != nullptr && *request.busy_handler) {
+        if (spin_attempts < kMaxLockYieldSpins) {
+          ++spin_attempts;
+          std::this_thread::yield();
+          continue;
+        }
+        const bool retry = (*request.busy_handler)(busy_attempts);
+        if (IsFlagInterrupted(request.interrupt_flag)) {
+          return std::unexpected(Interrupted("concurrent commit was interrupted"));
+        }
+        if (retry) {
+          if (busy_attempts < std::numeric_limits<std::uint32_t>::max()) {
+            ++busy_attempts;
+          }
+          continue;
+        }
+      }
+    }
+    return std::unexpected(std::move(locked.error()));
+  }
+}
+
+void Wal::GroupCommitQueue::ValidateBatch(Wal& wal, const WalIndexHeader& live,
+                                          std::uint16_t leader_encoded_page_size,
+                                          std::span<PendingEntry* const> batch,
+                                          BatchValidationResult& out) {
+  out.accepted.reserve(batch.size());
+  out.running_max_frame = live.max_frame;
+  const std::uint32_t live_backfill = wal.LoadBackfill();
+  const bool leader_page_size_matches_live = live.encoded_page_size == leader_encoded_page_size;
+
+  for (PendingEntry* const entry : batch) {
+    const WalConcurrentGroupCommitRequest& req = *entry->req;
+    const WalIndexHeader& snap = entry->snapshot_hdr;
+    WalConcurrentCommitValidation validation{};
+
+    bool rejected = false;
+    if (live != snap) {
+      const bool salt_broken = snap.max_frame > 0U
+                                   ? (live.salt != snap.salt)
+                                   : ((!IsAllZeroSalt(snap.salt) && live.salt != snap.salt) ||
+                                      live_backfill != 0U || live.max_frame == 0U);
+      if (live.max_frame <= snap.max_frame || live.encoded_page_size != snap.encoded_page_size ||
+          live.big_endian_checksum != snap.big_endian_checksum || salt_broken ||
+          live.page_count == 0U || live.page_count < req.snapshot_page_count) {
+        entry->outcome =
+            std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+        rejected = true;
+      } else if (live.page_count != req.snapshot_page_count) {
+        // Database size grew since this snapshot; delegate to solo path for Page 1 verification.
+        entry->outcome = WalConcurrentGroupCommitResult{.fallback_solo = true};
+        rejected = true;
+      }
+
+      if (!rejected) {
+        validation.other_committed = true;
+        validation.live_page_count = live.page_count;
+        std::uint32_t frame = snap.max_frame + 1U;
+        while (frame <= live.max_frame && !rejected) {
+          const std::uint32_t region = WalFrameRegion(frame);
+          auto mapped = wal.MapRegion(region, false);
+          if (!mapped.has_value()) {
+            entry->outcome = std::unexpected(std::move(mapped.error()));
+            rejected = true;
+            break;
+          }
+          if (mapped->empty()) {
+            entry->outcome =
+                std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+            rejected = true;
+            break;
+          }
+          const std::uint32_t i_zero = WalRegionZeroFrame(region);
+          const std::uint32_t cap = RegionCapacity(region);
+          const auto region_last_frame = static_cast<std::uint32_t>(
+              std::min<std::uint64_t>(live.max_frame, static_cast<std::uint64_t>(i_zero) + cap));
+          for (std::uint32_t f = frame;; ++f) {
+            const std::uint32_t slot = f - i_zero;
+            const std::size_t pgno_offset =
+                RegionPgnoByteOffset(SharedMemoryRegionIndex{region}, slot);
+            const std::uint32_t pgno =
+                AtomicLoadU32(*mapped, ByteOffset{pgno_offset}, std::memory_order_acquire);
+            if (pgno == 0U) {
+              entry->outcome =
+                  std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+              rejected = true;
+              break;
+            }
+            if (pgno == 1U) {
+              if (req.read_page1 || req.dirty_page1 || req.image_size_changed) {
+                entry->outcome =
+                    std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+              } else {
+                // Page 1 changed without touching our read set; let solo path verify schema
+                // compatibility against Page 1 header.
+                entry->outcome = WalConcurrentGroupCommitResult{.fallback_solo = true};
+              }
+              rejected = true;
+              break;
+            }
+            if (PageConflictsWithRequest(req, PageNumber{pgno})) {
+              entry->outcome =
+                  std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+              rejected = true;
+              break;
+            }
+            RecordOtherWrittenPage(validation, PageNumber{pgno});
+            if (f == region_last_frame) {
+              break;
+            }
+          }
+          if (region_last_frame == std::numeric_limits<std::uint32_t>::max()) {
+            break;
+          }
+          frame = region_last_frame + 1U;
+        }
+      }
+    } else {
+      validation.live_page_count = live.page_count;
+    }
+
+    // Check compatibility with Leader's page size, batch commit page count, and intra-batch
+    // conflict sets from earlier out.accepted transactions in this same wave.
+    if (!rejected) {
+      const std::uint32_t tx_page_count =
+          validation.other_committed ? live.page_count : req.current_page_count;
+      if (!leader_page_size_matches_live || tx_page_count == 0U ||
+          (!out.accepted.empty() && tx_page_count != out.batch_commit_page_count)) {
+        entry->outcome = WalConcurrentGroupCommitResult{.fallback_solo = true};
+        rejected = true;
+      }
+      if (!rejected) {
+        for (const PageNumber pg : out.batch_written_pages) {
+          if (PageConflictsWithRequest(req, pg)) {
+            entry->outcome =
+                std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+            rejected = true;
+            break;
+          }
+        }
+      }
+      if (!rejected) {
+        if (req.frames.size() > std::numeric_limits<std::uint32_t>::max() - out.running_max_frame) {
+          entry->outcome = std::unexpected(Full("WAL frame count exceeds 32-bit limit"));
+          rejected = true;
+        } else {
+          for (const WalFrameWrite& fw : req.frames) {
+            if (fw.bytes.size() != wal.page_size_.value()) {
+              entry->outcome =
+                  std::unexpected(Misuse("WAL frame payload size does not match page size"));
+              rejected = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!rejected) {
+        if (out.accepted.empty()) {
+          out.batch_commit_page_count = tx_page_count;
+        }
+        const std::size_t written_begin = out.batch_written_pages.size();
+        for (const WalFrameWrite& fw : req.frames) {
+          out.batch_written_pages.push_back(fw.page_number);
+        }
+        const std::size_t written_end = out.batch_written_pages.size();
+        out.running_max_frame += static_cast<std::uint32_t>(req.frames.size());
+        out.strongest_sync = MergeSyncMode(out.strongest_sync, req.sync_mode);
+        out.accepted.push_back(AcceptedTx{
+            .entry = entry,
+            .validation = std::move(validation),
+            .written_begin = written_begin,
+            .written_end = written_end,
+        });
+      }
+    }
+  }
+}
+
+void Wal::GroupCommitQueue::FlushAcceptedBatch(Wal& wal, BatchValidationResult& validated) {
+  Status io_status{};
+  if (!validated.accepted.empty()) {
+    io_status = wal.EnsureWalFileOpen(true);
+    if (io_status.has_value() && wal.hdr_.max_frame == 0U) {
+      io_status = wal.WriteWalFileHeader();
+    }
+    if (io_status.has_value()) {
+      std::vector<BatchFrame> flat_frames;
+      flat_frames.reserve(validated.batch_written_pages.size());
+      for (const AcceptedTx& tx : validated.accepted) {
+        const auto frames = tx.entry->req->frames;
+        for (std::size_t j = 0U; j < frames.size(); ++j) {
+          flat_frames.push_back(BatchFrame{
+              .page_number = frames[j].page_number,
+              .bytes = frames[j].bytes,
+              .commit_db_size = (j + 1U == frames.size()) ? validated.batch_commit_page_count : 0U,
+          });
+        }
+      }
+
+      const WalChecksumByteOrder order = wal.hdr_.big_endian_checksum != 0U
+                                             ? WalChecksumByteOrder::BigEndian
+                                             : WalChecksumByteOrder::LittleEndian;
+      const std::size_t frame_size = kWalFrameHeaderSize + wal.page_size_.value();
+      const std::size_t target_chunk = std::min(flat_frames.size(), kMaxCoalescedBatchFrames);
+      const std::size_t desired_bytes = target_chunk * frame_size;
+      std::size_t max_chunk = 1U;
+      if (wal.frame_write_scratch_.size().value() < desired_bytes) {
+        try {
+          wal.frame_write_scratch_ = ByteBuffer{ByteCount{desired_bytes}};
+          max_chunk = target_chunk;
+        } catch (const std::bad_alloc&) {
+          if (wal.frame_write_scratch_.size().value() < frame_size) {
+            wal.frame_write_scratch_ = ByteBuffer{ByteCount{frame_size}};
+          }
+          max_chunk = 1U;
+        }
+      } else {
+        max_chunk = std::min(target_chunk, wal.frame_write_scratch_.size().value() / frame_size);
+        if (max_chunk == 0U) {
+          max_chunk = 1U;
+        }
+      }
+
+      std::array<WalChecksum, kMaxCoalescedBatchFrames> chunk_cksums{};
+      std::size_t pos = 0U;
+      while (pos < flat_frames.size() && io_status.has_value()) {
+        const std::size_t count = std::min(max_chunk, flat_frames.size() - pos);
+        const std::uint32_t first_frame_no = wal.hdr_.max_frame + 1U;
+        WalChecksum running_cksum = wal.hdr_.frame_checksum;
+        const MutableByteView scratch = wal.frame_write_scratch_.mutable_view();
+        for (std::size_t b = 0U; b < count; ++b) {
+          const BatchFrame& bf = flat_frames[pos + b];
+          const std::size_t slot_offset = b * frame_size;
+          io_status = EncodeWalFrameHeader(
+              bf.page_number, bf.commit_db_size, wal.hdr_.salt, order, running_cksum, bf.bytes,
+              scratch.subspan(slot_offset, kWalFrameHeaderSize).first<24U>());
+          if (!io_status.has_value()) {
+            break;
+          }
+          std::memcpy(scratch.data() + slot_offset + kWalFrameHeaderSize, bf.bytes.data(),
+                      bf.bytes.size());
+          chunk_cksums[b] = running_cksum;
+        }
+        if (!io_status.has_value()) {
+          break;
+        }
+        const std::uint64_t offset = WalFrameOffset(first_frame_no, wal.page_size_);
+        io_status = wal.wal_file_->WriteAt(
+            wal.frame_write_scratch_.view().first(count * frame_size), FileOffset{offset});
+        if (!io_status.has_value()) {
+          break;
+        }
+        for (std::size_t b = 0U; b < count; ++b) {
+          const std::uint32_t frame_no = first_frame_no + static_cast<std::uint32_t>(b);
+          io_status = wal.AppendToIndex(frame_no, flat_frames[pos + b].page_number);
+          if (!io_status.has_value()) {
+            break;
+          }
+          wal.hdr_.max_frame = frame_no;
+          wal.hdr_.frame_checksum = chunk_cksums[b];
+        }
+        pos += count;
+      }
+    }
+
+    if (io_status.has_value() && validated.strongest_sync.has_value()) {
+      io_status =
+          wal.wal_file_->Sync(SyncOptions{.mode = *validated.strongest_sync, .data_only = false});
+    }
+
+    if (io_status.has_value()) {
+      wal.hdr_.page_count = validated.batch_commit_page_count;
+      ++wal.hdr_.change_counter;
+      io_status = wal.WriteIndexHeader();
+    }
+
+    if (!io_status.has_value()) {
+      if (wal.hdr_.max_frame != wal.write_start_hdr_.max_frame) {
+        wal.hdr_ = wal.write_start_hdr_;
+        [[maybe_unused]] const auto cleaned = wal.CleanupHash();
+      }
+      for (const AcceptedTx& tx : validated.accepted) {
+        tx.entry->outcome = std::unexpected(io_status.error());
+      }
+    } else {
+      const WalIndexHeader published_hdr = wal.hdr_;
+      batches_committed.fetch_add(1U, std::memory_order_relaxed);
+      transactions_committed.fetch_add(validated.accepted.size(), std::memory_order_relaxed);
+      if (validated.strongest_sync.has_value()) {
+        syncs_performed.fetch_add(1U, std::memory_order_relaxed);
+      }
+      UpdateAtomicMax(max_batch_size, validated.accepted.size());
+
+      const bool multi_tx_batch = validated.accepted.size() > 1U;
+      for (AcceptedTx& tx : validated.accepted) {
+        if (multi_tx_batch) {
+          tx.validation.other_committed = true;
+          for (std::size_t idx = 0U; idx < validated.batch_written_pages.size(); ++idx) {
+            if (idx >= tx.written_begin && idx < tx.written_end) {
+              continue;
+            }
+            RecordOtherWrittenPage(tx.validation, validated.batch_written_pages[idx]);
+          }
+        }
+        tx.entry->final_hdr = published_hdr;
+        tx.entry->outcome = WalConcurrentGroupCommitResult{
+            .committed = true,
+            .fallback_solo = false,
+            .validation = std::move(tx.validation),
+            .commit_page_count = validated.batch_commit_page_count,
+        };
+      }
+    }
+  }
+}
 
 std::shared_ptr<Wal::GroupCommitQueue> Wal::EnsureGroupCommitQueue() {
   if (heap_shm_mode_ || shm_regions_.empty() || shm_regions_[0].empty()) {
@@ -283,122 +717,14 @@ Result<WalConcurrentGroupCommitResult> Wal::CommitConcurrentGrouped(
   //    (BEGIN IMMEDIATE, CHECKPOINT, or another process) holds WAL_WRITE_LOCK, leadership is
   //    released and queued followers wake to enforce their own `busy_timeout` / `busy_handler` /
   //    `interrupt_flag` independently — preventing cross-connection deadlocks and starvation.
-  std::uint32_t busy_attempts = 0U;
-  std::uint32_t spin_attempts = 0U;
   bool holds_leadership = false;
-
-  while (true) {
-    if (IsFlagInterrupted(request.interrupt_flag)) {
-      return std::unexpected(Interrupted("concurrent commit was interrupted"));
-    }
-
-    bool promoted_attempt = false;
-    std::uint64_t epoch_before = 0U;
-    {
-      std::unique_lock lock{queue->mu};
-      if (queue->active_leader != nullptr) {
-        self.promoted_leader = false;
-        self.retry_loop = false;
-        self.completed = false;
-        queue->pending.push_back(&self);
-        self.cv.wait(lock, [&]() noexcept {
-          return self.completed || self.promoted_leader || self.retry_loop;
-        });
-        if (self.completed) {
-          if (self.outcome.has_value() && self.outcome->committed) {
-            hdr_ = self.final_hdr;
-            write_start_hdr_ = hdr_;
-            has_valid_header_ = true;
-            CacheHeaderWords();
-          }
-          return std::move(self.outcome);
-        }
-        if (self.retry_loop) {
-          continue;
-        }
-        // Promoted from previous wave: `queue->active_leader` was set to `&self`.
-        promoted_attempt = true;
-      }
-      epoch_before = queue->leadership_epoch;
-    }
-
-    // Guard promoted leadership across LockSlots() so even a throwing custom VFS never strands
-    // `queue->active_leader` and pending waiters.
-    struct PromotedGuard final {
-      GroupCommitQueue* queue = nullptr;
-      PendingEntry* self_entry = nullptr;
-      bool active = false;
-
-      ~PromotedGuard() noexcept {
-        if (active) {
-          const std::scoped_lock lock{queue->mu};
-          [[maybe_unused]] const bool released =
-              queue->ReleaseAllForExternalContentionLocked(self_entry);
-        }
-      }
-    };
-    PromotedGuard promoted_guard{
-        .queue = queue.get(),
-        .self_entry = &self,
-        .active = promoted_attempt,
-    };
-
-    // Attempt one non-blocking acquisition of OS WAL_WRITE_LOCK.
-    auto locked = LockSlots(kWalWriteLock, 1U, SharedMemoryLockMode::Exclusive);
-    if (locked.has_value()) {
-      write_lock_ = true;
-      {
-        const std::scoped_lock lock{queue->mu};
-        queue->ClaimLeadershipLocked(&self);
-      }
-      promoted_guard.active = false;
-      holds_leadership = true;
-      break;
-    }
-
-    // Lock acquisition failed. Atomically release our promoted slot (if we still own it) and check
-    // whether an in-process group-commit Leader is active or ran concurrently.
-    bool displaced_by_in_process_leader = false;
-    bool in_process_leader = false;
-    bool epoch_advanced = false;
-    {
-      const std::scoped_lock lock{queue->mu};
-      if (promoted_attempt) {
-        promoted_guard.active = false;
-        displaced_by_in_process_leader = !queue->ReleaseAllForExternalContentionLocked(&self);
-      }
-      in_process_leader = (queue->active_leader != nullptr);
-      epoch_advanced = (queue->leadership_epoch != epoch_before);
-    }
-
-    if (locked.error().code() == ErrorCode::Busy) {
-      // If an in-process group-commit Leader currently holds WAL_WRITE_LOCK or completed a wave
-      // while we attempted to lock, loop immediately to join its queue (or retry cleanly) instead
-      // of returning spurious Busy or sleeping in our busy_handler.
-      if (in_process_leader || displaced_by_in_process_leader || epoch_advanced) {
-        continue;
-      }
-
-      // External WAL_WRITE_LOCK holder: apply THIS connection's own busy_handler / interrupt_flag.
-      if (request.busy_handler != nullptr && *request.busy_handler) {
-        if (spin_attempts < kMaxLockYieldSpins) {
-          ++spin_attempts;
-          std::this_thread::yield();
-          continue;
-        }
-        const bool retry = (*request.busy_handler)(busy_attempts);
-        if (IsFlagInterrupted(request.interrupt_flag)) {
-          return std::unexpected(Interrupted("concurrent commit was interrupted"));
-        }
-        if (retry) {
-          if (busy_attempts < std::numeric_limits<std::uint32_t>::max()) {
-            ++busy_attempts;
-          }
-          continue;
-        }
-      }
-    }
-    return std::unexpected(std::move(locked.error()));
+  auto acquired =
+      queue->AcquireLeadershipOrCompleteFollower(*this, self, request, holds_leadership);
+  if (!acquired.has_value()) {
+    return std::unexpected(std::move(acquired.error()));
+  }
+  if (acquired->has_value()) {
+    return std::move(**acquired);
   }
 
   // Phase 2: We now hold BOTH OS WAL_WRITE_LOCK (`write_lock_ == true`) AND
@@ -487,299 +813,9 @@ Result<WalConcurrentGroupCommitResult> Wal::CommitConcurrentGrouped(
     hdr_ = live;
     write_start_hdr_ = live;
 
-    // Validate each queued transaction against intervening -shm frames AND earlier accepted
-    // transactions in this same batch (preserving exact SSI snapshot isolation).
-    std::vector<AcceptedTx> accepted;
-    accepted.reserve(batch.size());
-    std::vector<PageNumber> batch_written_pages;
-    std::uint32_t running_max_frame = live.max_frame;
-    std::uint32_t batch_commit_page_count = 0U;
-    std::optional<SyncMode> strongest_sync = std::nullopt;
-    const std::uint32_t live_backfill = LoadBackfill();
-    const bool leader_page_size_matches_live = live.encoded_page_size == leader_encoded_page_size;
-
-    for (PendingEntry* const entry : batch) {
-      const WalConcurrentGroupCommitRequest& req = *entry->req;
-      const WalIndexHeader& snap = entry->snapshot_hdr;
-      WalConcurrentCommitValidation validation{};
-
-      bool rejected = false;
-      if (live != snap) {
-        const bool salt_broken = snap.max_frame > 0U
-                                     ? (live.salt != snap.salt)
-                                     : ((!IsAllZeroSalt(snap.salt) && live.salt != snap.salt) ||
-                                        live_backfill != 0U || live.max_frame == 0U);
-        if (live.max_frame <= snap.max_frame || live.encoded_page_size != snap.encoded_page_size ||
-            live.big_endian_checksum != snap.big_endian_checksum || salt_broken ||
-            live.page_count == 0U || live.page_count < req.snapshot_page_count) {
-          entry->outcome =
-              std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
-          rejected = true;
-        } else if (live.page_count != req.snapshot_page_count) {
-          // Database size grew since this snapshot; delegate to solo path for Page 1 verification.
-          entry->outcome = WalConcurrentGroupCommitResult{.fallback_solo = true};
-          rejected = true;
-        }
-
-        if (!rejected) {
-          validation.other_committed = true;
-          validation.live_page_count = live.page_count;
-          std::uint32_t frame = snap.max_frame + 1U;
-          while (frame <= live.max_frame && !rejected) {
-            const std::uint32_t region = WalFrameRegion(frame);
-            auto mapped = MapRegion(region, false);
-            if (!mapped.has_value()) {
-              entry->outcome = std::unexpected(std::move(mapped.error()));
-              rejected = true;
-              break;
-            }
-            if (mapped->empty()) {
-              entry->outcome =
-                  std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
-              rejected = true;
-              break;
-            }
-            const std::uint32_t i_zero = WalRegionZeroFrame(region);
-            const std::uint32_t cap = RegionCapacity(region);
-            const auto region_last_frame = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(live.max_frame, static_cast<std::uint64_t>(i_zero) + cap));
-            for (std::uint32_t f = frame;; ++f) {
-              const std::uint32_t slot = f - i_zero;
-              const std::size_t pgno_offset =
-                  RegionPgnoByteOffset(SharedMemoryRegionIndex{region}, slot);
-              const std::uint32_t pgno =
-                  AtomicLoadU32(*mapped, ByteOffset{pgno_offset}, std::memory_order_acquire);
-              if (pgno == 0U) {
-                entry->outcome =
-                    std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
-                rejected = true;
-                break;
-              }
-              if (pgno == 1U) {
-                if (req.read_page1 || req.dirty_page1 || req.image_size_changed) {
-                  entry->outcome = std::unexpected(
-                      Busy("concurrent transaction conflict (snapshot out of date)"));
-                } else {
-                  // Page 1 changed without touching our read set; let solo path verify schema
-                  // compatibility against Page 1 header.
-                  entry->outcome = WalConcurrentGroupCommitResult{.fallback_solo = true};
-                }
-                rejected = true;
-                break;
-              }
-              if (PageConflictsWithRequest(req, PageNumber{pgno})) {
-                entry->outcome =
-                    std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
-                rejected = true;
-                break;
-              }
-              RecordOtherWrittenPage(validation, PageNumber{pgno});
-              if (f == region_last_frame) {
-                break;
-              }
-            }
-            if (region_last_frame == std::numeric_limits<std::uint32_t>::max()) {
-              break;
-            }
-            frame = region_last_frame + 1U;
-          }
-        }
-      } else {
-        validation.live_page_count = live.page_count;
-      }
-
-      // Check compatibility with Leader's page size, batch commit page count, and intra-batch
-      // conflict sets from earlier accepted transactions in this same wave.
-      if (!rejected) {
-        const std::uint32_t tx_page_count =
-            validation.other_committed ? live.page_count : req.current_page_count;
-        if (!leader_page_size_matches_live || tx_page_count == 0U ||
-            (!accepted.empty() && tx_page_count != batch_commit_page_count)) {
-          entry->outcome = WalConcurrentGroupCommitResult{.fallback_solo = true};
-          rejected = true;
-        }
-        if (!rejected) {
-          for (const PageNumber pg : batch_written_pages) {
-            if (PageConflictsWithRequest(req, pg)) {
-              entry->outcome =
-                  std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
-              rejected = true;
-              break;
-            }
-          }
-        }
-        if (!rejected) {
-          if (req.frames.size() > std::numeric_limits<std::uint32_t>::max() - running_max_frame) {
-            entry->outcome = std::unexpected(Full("WAL frame count exceeds 32-bit limit"));
-            rejected = true;
-          } else {
-            for (const WalFrameWrite& fw : req.frames) {
-              if (fw.bytes.size() != page_size_.value()) {
-                entry->outcome =
-                    std::unexpected(Misuse("WAL frame payload size does not match page size"));
-                rejected = true;
-                break;
-              }
-            }
-          }
-        }
-        if (!rejected) {
-          if (accepted.empty()) {
-            batch_commit_page_count = tx_page_count;
-          }
-          const std::size_t written_begin = batch_written_pages.size();
-          for (const WalFrameWrite& fw : req.frames) {
-            batch_written_pages.push_back(fw.page_number);
-          }
-          const std::size_t written_end = batch_written_pages.size();
-          running_max_frame += static_cast<std::uint32_t>(req.frames.size());
-          strongest_sync = MergeSyncMode(strongest_sync, req.sync_mode);
-          accepted.push_back(AcceptedTx{
-              .entry = entry,
-              .validation = std::move(validation),
-              .written_begin = written_begin,
-              .written_end = written_end,
-          });
-        }
-      }
-    }
-
-    // Write ALL accepted transactions' frames in coalesced I/O + ONE Sync() + ONE
-    // WriteIndexHeader() publish.
-    Status io_status{};
-    if (!accepted.empty()) {
-      io_status = EnsureWalFileOpen(true);
-      if (io_status.has_value() && hdr_.max_frame == 0U) {
-        io_status = WriteWalFileHeader();
-      }
-      if (io_status.has_value()) {
-        std::vector<BatchFrame> flat_frames;
-        flat_frames.reserve(batch_written_pages.size());
-        for (const AcceptedTx& tx : accepted) {
-          const auto frames = tx.entry->req->frames;
-          for (std::size_t j = 0U; j < frames.size(); ++j) {
-            flat_frames.push_back(BatchFrame{
-                .page_number = frames[j].page_number,
-                .bytes = frames[j].bytes,
-                .commit_db_size = (j + 1U == frames.size()) ? batch_commit_page_count : 0U,
-            });
-          }
-        }
-
-        const WalChecksumByteOrder order = hdr_.big_endian_checksum != 0U
-                                               ? WalChecksumByteOrder::BigEndian
-                                               : WalChecksumByteOrder::LittleEndian;
-        const std::size_t frame_size = kWalFrameHeaderSize + page_size_.value();
-        const std::size_t target_chunk = std::min(flat_frames.size(), kMaxCoalescedBatchFrames);
-        const std::size_t desired_bytes = target_chunk * frame_size;
-        std::size_t max_chunk = 1U;
-        if (frame_write_scratch_.size().value() < desired_bytes) {
-          try {
-            frame_write_scratch_ = ByteBuffer{ByteCount{desired_bytes}};
-            max_chunk = target_chunk;
-          } catch (const std::bad_alloc&) {
-            if (frame_write_scratch_.size().value() < frame_size) {
-              frame_write_scratch_ = ByteBuffer{ByteCount{frame_size}};
-            }
-            max_chunk = 1U;
-          }
-        } else {
-          max_chunk = std::min(target_chunk, frame_write_scratch_.size().value() / frame_size);
-          if (max_chunk == 0U) {
-            max_chunk = 1U;
-          }
-        }
-
-        std::array<WalChecksum, kMaxCoalescedBatchFrames> chunk_cksums{};
-        std::size_t pos = 0U;
-        while (pos < flat_frames.size() && io_status.has_value()) {
-          const std::size_t count = std::min(max_chunk, flat_frames.size() - pos);
-          const std::uint32_t first_frame_no = hdr_.max_frame + 1U;
-          WalChecksum running_cksum = hdr_.frame_checksum;
-          const MutableByteView scratch = frame_write_scratch_.mutable_view();
-          for (std::size_t b = 0U; b < count; ++b) {
-            const BatchFrame& bf = flat_frames[pos + b];
-            const std::size_t slot_offset = b * frame_size;
-            io_status = EncodeWalFrameHeader(
-                bf.page_number, bf.commit_db_size, hdr_.salt, order, running_cksum, bf.bytes,
-                scratch.subspan(slot_offset, kWalFrameHeaderSize).first<24U>());
-            if (!io_status.has_value()) {
-              break;
-            }
-            std::memcpy(scratch.data() + slot_offset + kWalFrameHeaderSize, bf.bytes.data(),
-                        bf.bytes.size());
-            chunk_cksums[b] = running_cksum;
-          }
-          if (!io_status.has_value()) {
-            break;
-          }
-          const std::uint64_t offset = WalFrameOffset(first_frame_no, page_size_);
-          io_status = wal_file_->WriteAt(frame_write_scratch_.view().first(count * frame_size),
-                                         FileOffset{offset});
-          if (!io_status.has_value()) {
-            break;
-          }
-          for (std::size_t b = 0U; b < count; ++b) {
-            const std::uint32_t frame_no = first_frame_no + static_cast<std::uint32_t>(b);
-            io_status = AppendToIndex(frame_no, flat_frames[pos + b].page_number);
-            if (!io_status.has_value()) {
-              break;
-            }
-            hdr_.max_frame = frame_no;
-            hdr_.frame_checksum = chunk_cksums[b];
-          }
-          pos += count;
-        }
-      }
-
-      if (io_status.has_value() && strongest_sync.has_value()) {
-        io_status = wal_file_->Sync(SyncOptions{.mode = *strongest_sync, .data_only = false});
-      }
-
-      if (io_status.has_value()) {
-        hdr_.page_count = batch_commit_page_count;
-        ++hdr_.change_counter;
-        io_status = WriteIndexHeader();
-      }
-
-      if (!io_status.has_value()) {
-        if (hdr_.max_frame != write_start_hdr_.max_frame) {
-          hdr_ = write_start_hdr_;
-          [[maybe_unused]] const auto cleaned = CleanupHash();
-        }
-        for (const AcceptedTx& tx : accepted) {
-          tx.entry->outcome = std::unexpected(io_status.error());
-        }
-      } else {
-        const WalIndexHeader published_hdr = hdr_;
-        queue->batches_committed.fetch_add(1U, std::memory_order_relaxed);
-        queue->transactions_committed.fetch_add(accepted.size(), std::memory_order_relaxed);
-        if (strongest_sync.has_value()) {
-          queue->syncs_performed.fetch_add(1U, std::memory_order_relaxed);
-        }
-        UpdateAtomicMax(queue->max_batch_size, accepted.size());
-
-        const bool multi_tx_batch = accepted.size() > 1U;
-        for (AcceptedTx& tx : accepted) {
-          if (multi_tx_batch) {
-            tx.validation.other_committed = true;
-            for (std::size_t idx = 0U; idx < batch_written_pages.size(); ++idx) {
-              if (idx >= tx.written_begin && idx < tx.written_end) {
-                continue;
-              }
-              RecordOtherWrittenPage(tx.validation, batch_written_pages[idx]);
-            }
-          }
-          tx.entry->final_hdr = published_hdr;
-          tx.entry->outcome = WalConcurrentGroupCommitResult{
-              .committed = true,
-              .fallback_solo = false,
-              .validation = std::move(tx.validation),
-              .commit_page_count = batch_commit_page_count,
-          };
-        }
-      }
-    }
+    GroupCommitQueue::BatchValidationResult validated{};
+    queue->ValidateBatch(*this, live, leader_encoded_page_size, batch, validated);
+    queue->FlushAcceptedBatch(*this, validated);
   }
 
   // Release OS WAL_WRITE_LOCK and synchronize leader's local header & cached header words!

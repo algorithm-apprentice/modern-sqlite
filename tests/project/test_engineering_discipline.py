@@ -7,9 +7,11 @@ import unittest
 from tools.check_engineering_discipline import (
     MAX_INTERNAL_HPP_LINES,
     MAX_PRODUCTION_CPP_LINES,
+    MAX_PRODUCTION_FUNCTION_LINES,
     MAX_PRODUCTION_HPP_LINES,
     MAX_TEST_CPP_LINES,
     MAX_TEST_HPP_LINES,
+    check_production_function_line_limits,
     check_production_tu_line_limits,
     check_test_tu_line_limits,
 )
@@ -77,6 +79,75 @@ class ProductionHeaderLineLimitRatchetTest(unittest.TestCase):
             self.assertTrue(any("too_big_internal.hpp" in err for err in errors))
             self.assertTrue(any("too_big_tu.cpp" in err for err in errors))
             self.assertTrue(any("public_too_big.hpp" in err for err in errors))
+
+
+class ProductionFunctionLineLimitRatchetTest(unittest.TestCase):
+    def test_repository_production_functions_satisfy_line_limit(self) -> None:
+        self.assertEqual([], check_production_function_line_limits())
+
+    def test_live_repository_exemption_is_actively_exercised(self) -> None:
+        # Without exemptions, TryRunFastOps MUST be caught (proving digit separators like 50'000U
+        # do not corrupt brace scanning and the exemption is actively enforced).
+        unexempted = check_production_function_line_limits(exemptions={})
+        self.assertEqual(1, len(unexempted), unexempted)
+        self.assertIn("src/vm/vm_fast_ops_exec.cpp", unexempted[0])
+        self.assertIn("TryRunFastOps", unexempted[0])
+
+    def test_function_ratchet_enforces_500_line_ceiling_and_cpp23_syntax(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            src_dir = root / "src" / "sample"
+            src_dir.mkdir(parents=True)
+            # Exact boundary: 500 lines (open + 498 body + close) passes; 501 lines fails.
+            ok_body = "  ++x;\n" * (MAX_PRODUCTION_FUNCTION_LINES - 2)
+            too_big_body = "  ++x;\n" * (MAX_PRODUCTION_FUNCTION_LINES - 1)
+            code = (
+                "namespace demo {\n"
+                "int BoundaryOk(int x) {\n"
+                f"{ok_body}"
+                "}\n"
+                "int TooBigWithDigitSepAndRawStr(int x = {}) {\n"
+                "  constexpr unsigned kLimit = 50'000U + 1'000'000'000U;\n"
+                '  const char* raw = R"SQL( } { )SQL";\n'
+                "  (void)kLimit;\n"
+                "  (void)raw;\n"
+                + "  ++x;\n" * (MAX_PRODUCTION_FUNCTION_LINES - 5)
+                + "}\n"
+                "auto TooBigTrailingReturn(struct Tag* p) -> int\n"
+                "{\n"
+                "  (void)p;\n"
+                + "  int x = 0;\n"
+                + "  ++x;\n" * (MAX_PRODUCTION_FUNCTION_LINES - 3)
+                + "}\n"
+                "class Derived final :\n"
+                "    public Base {\n"
+                " public:\n"
+                "  int TooBigMethod(int x) const & {\n"
+                f"{too_big_body}"
+                "  }\n"
+                "};\n"
+                "int ExemptedInterpreter(int x) {\n"
+                f"{too_big_body}"
+                "}\n"
+                "}  // namespace demo\n"
+                'extern "C" {\n'
+                "int TooBigExternC(int x) {\n"
+                f"{too_big_body}"
+                "}\n"
+                "}\n"
+            )
+            (src_dir / "sample.cpp").write_text(code, encoding="utf-8")
+
+            errors = check_production_function_line_limits(
+                root,
+                exemptions={("src/sample/sample.cpp", "ExemptedInterpreter"): "test exemption"},
+            )
+            self.assertEqual(4, len(errors), errors)
+            joined = "\n".join(errors)
+            self.assertIn("TooBigWithDigitSepAndRawStr", joined)
+            self.assertIn("TooBigTrailingReturn", joined)
+            self.assertIn("TooBigMethod", joined)
+            self.assertIn("TooBigExternC", joined)
 
 
 class RunClangFormatScriptTest(unittest.TestCase):

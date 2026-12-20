@@ -686,48 +686,66 @@ struct SubqueryDecorrelator final : protected BindErrorContext {
     return false;
   }
 
-  [[nodiscard]] BindExpected<bool> TryDecorrelateQuery(
+  struct ExtractedKey {
+    BoundExpressionId inner_expr{0};
+    BoundExpressionId outer_expr{0};
+    BoundCollationId collation{0};
+    TypeAffinity build_affinity = TypeAffinity::None;
+    TypeAffinity probe_affinity = TypeAffinity::None;
+    bool reject_null = true;
+  };
+
+  struct DecorrelationPlan {
+    BoundQueryId parent_qid{0};
+    BoundDecorrelationKind kind = BoundDecorrelationKind::Exists;
+    std::unordered_set<std::uint32_t> inner_sources{};
+    std::unordered_set<std::uint32_t> parent_sources{};
+    std::vector<ExtractedKey> extracted_keys{};
+    std::vector<BoundExpressionId> residual_where{};
+  };
+
+  [[nodiscard]] std::optional<DecorrelationPlan> ValidateAndPlanDecorrelation(
       BoundQueryId qid, const std::unordered_set<std::uint32_t>& recursive_step_queries) {
     if (qid.value() == 0U || qid.value() >= QueryCount()) {
-      return false;
+      return std::nullopt;
     }
     const BoundQuery& q = Query(qid);
     if (q.elided || q.decorrelation_helper || q.decorrelated.has_value() || q.captures.empty() ||
         !q.parent.has_value() || q.parent->value() >= QueryCount() || q.recursive != nullptr ||
         q.window != nullptr || q.core_count != 1U || !q.compound_operators.empty() ||
         q.references_outer_trigger_row || q.core_begin >= impl->query_cores.size()) {
-      return false;
+      return std::nullopt;
     }
     if (q.destination != BoundQueryDestination::Exists &&
         q.destination != BoundQueryDestination::Scalar) {
-      return false;
+      return std::nullopt;
     }
     if (!BoundQueryHasSingleRowDemand(q, impl->expressions)) {
-      return false;
+      return std::nullopt;
     }
     const BoundQueryId parent_qid = *q.parent;
     if (recursive_step_queries.contains(parent_qid.value())) {
-      return false;
+      return std::nullopt;
     }
     const BoundQuery& parent = Query(parent_qid);
     if (parent.elided || !parent.captures.empty() || parent.recursive != nullptr ||
         parent.window != nullptr || parent.core_count != 1U || !parent.compound_operators.empty() ||
         parent.core_begin >= impl->query_cores.size()) {
-      return false;
+      return std::nullopt;
     }
     const auto* parent_core = std::get_if<BoundSelectCore>(&impl->query_cores[parent.core_begin]);
     const auto* inner_core = std::get_if<BoundSelectCore>(&impl->query_cores[q.core_begin]);
     if (parent_core == nullptr || inner_core == nullptr || inner_core->table_sources.empty() ||
         !inner_core->where.has_value()) {
-      return false;
+      return std::nullopt;
     }
     if (AnyChildQueryHasParent(qid)) {
-      return false;
+      return std::nullopt;
     }
     for (const BoundTableSource& ts : inner_core->table_sources) {
       if (ts.kind == BoundSourceKind::RecursiveWorkingTable ||
           ts.kind == BoundSourceKind::VirtualTable || ts.kind == BoundSourceKind::Subquery) {
-        return false;
+        return std::nullopt;
       }
     }
 
@@ -735,34 +753,34 @@ struct SubqueryDecorrelator final : protected BindErrorContext {
     BoundDecorrelationKind kind = BoundDecorrelationKind::Exists;
     if (q.destination == BoundQueryDestination::Exists) {
       if (inner_core->aggregate.has_value()) {
-        return false;
+        return std::nullopt;
       }
       kind = BoundDecorrelationKind::Exists;
     } else {
       if (inner_core->result_columns.size() != 1U || q.output_columns.size() != 1U) {
-        return false;
+        return std::nullopt;
       }
       if (inner_core->aggregate.has_value()) {
         const BoundAggregateProgram& agg = *inner_core->aggregate;
         if (!agg.group_by.empty() || !agg.representative_leaves.empty() ||
             agg.invocations.empty() || !q.order_by.empty()) {
-          return false;
+          return std::nullopt;
         }
         for (const BoundAggregateInvocationId inv_id : agg.invocations) {
           if (inv_id.value() >= impl->aggregate_invocations.size()) {
-            return false;
+            return std::nullopt;
           }
           const BoundAggregateInvocation& inv = impl->aggregate_invocations[inv_id.value()];
           if (inv.function.value() >= impl->aggregate_functions.size() ||
               ClassifyEmptyGroupAggregate(impl->aggregate_functions[inv.function.value()]) ==
                   EmptyGroupAggregateDefault::Unsupported) {
-            return false;
+            return std::nullopt;
           }
         }
         kind = BoundDecorrelationKind::ScalarAggregate;
       } else {
         if (inner_core->quantifier == SelectQuantifier::Distinct) {
-          return false;
+          return std::nullopt;
         }
         kind = BoundDecorrelationKind::ScalarFirstRow;
       }
@@ -784,27 +802,19 @@ struct SubqueryDecorrelator final : protected BindErrorContext {
     for (const BoundQueryCapture& capture : q.captures) {
       if (const auto* sc = std::get_if<BoundSourceCapture>(&capture); sc != nullptr) {
         if (!parent_sources.contains(sc->identity.source.value())) {
-          return false;
+          return std::nullopt;
         }
       } else if (const auto* ac = std::get_if<BoundAggregateContextCapture>(&capture);
                  ac != nullptr) {
         if (ac->query != parent_qid) {
-          return false;
+          return std::nullopt;
         }
       } else {
-        return false;
+        return std::nullopt;
       }
     }
 
     // Split inner WHERE conjuncts and extract equi-correlation keys.
-    struct ExtractedKey {
-      BoundExpressionId inner_expr{0};
-      BoundExpressionId outer_expr{0};
-      BoundCollationId collation{0};
-      TypeAffinity build_affinity = TypeAffinity::None;
-      TypeAffinity probe_affinity = TypeAffinity::None;
-      bool reject_null = true;
-    };
     std::vector<BoundExpressionId> conjuncts;
     CollectAndConjuncts(*inner_core->where, &conjuncts);
     std::vector<ExtractedKey> extracted_keys;
@@ -813,7 +823,7 @@ struct SubqueryDecorrelator final : protected BindErrorContext {
 
     for (const BoundExpressionId conj : conjuncts) {
       if (conj.value() >= impl->expressions.size()) {
-        return false;
+        return std::nullopt;
       }
       const auto* cmp =
           std::get_if<BoundComparisonExpression>(&impl->expressions[conj.value()].payload);
@@ -865,7 +875,7 @@ struct SubqueryDecorrelator final : protected BindErrorContext {
 
     // Leave room for up to 1 payload column + 2 disk-spill columns (seq + subtype/overflow marker).
     if (extracted_keys.empty() || extracted_keys.size() + 3U > kMaximumRecordFieldCount) {
-      return false;
+      return std::nullopt;
     }
 
     // Verify ZERO outer captures and ZERO non-deterministic / fallible / subquery / deep
@@ -881,54 +891,76 @@ struct SubqueryDecorrelator final : protected BindErrorContext {
     };
     for (const BoundExpressionId r : residual_where) {
       if (!verify_inner_only(r, false)) {
-        return false;
+        return std::nullopt;
       }
     }
     for (const BoundTableSource& ts : inner_core->table_sources) {
       if (ts.on.has_value() && !verify_inner_only(*ts.on, false)) {
-        return false;
+        return std::nullopt;
       }
       for (const BoundVirtualArgument& va : ts.virtual_arguments()) {
         if (!verify_inner_only(va.expression, false)) {
-          return false;
+          return std::nullopt;
         }
       }
     }
     if (kind == BoundDecorrelationKind::ScalarFirstRow) {
       if (!verify_inner_only(inner_core->result_columns[0].expression, false)) {
-        return false;
+        return std::nullopt;
       }
       for (const BoundOrderingTerm& ot : q.order_by) {
         if (!verify_inner_only(ot.expression, false)) {
-          return false;
+          return std::nullopt;
         }
       }
     } else if (kind == BoundDecorrelationKind::ScalarAggregate) {
       if (!verify_inner_only(inner_core->result_columns[0].expression, true)) {
-        return false;
+        return std::nullopt;
       }
       const BoundAggregateProgram& agg = *inner_core->aggregate;
       if (agg.having.has_value() && !verify_inner_only(*agg.having, true)) {
-        return false;
+        return std::nullopt;
       }
       for (const BoundAggregateInvocationId inv_id : agg.invocations) {
         const BoundAggregateInvocation& inv = impl->aggregate_invocations[inv_id.value()];
         for (const BoundExpressionId arg : inv.arguments) {
           if (!verify_inner_only(arg, false)) {
-            return false;
+            return std::nullopt;
           }
         }
         if (inv.filter.has_value() && !verify_inner_only(*inv.filter, false)) {
-          return false;
+          return std::nullopt;
         }
         for (const BoundOrderingTerm& ot : inv.order_by) {
           if (!verify_inner_only(ot.expression, false)) {
-            return false;
+            return std::nullopt;
           }
         }
       }
     }
+    return DecorrelationPlan{
+        .parent_qid = parent_qid,
+        .kind = kind,
+        .inner_sources = std::move(inner_sources),
+        .parent_sources = std::move(parent_sources),
+        .extracted_keys = std::move(extracted_keys),
+        .residual_where = std::move(residual_where),
+    };
+  }
 
+  [[nodiscard]] BindExpected<bool> SynthesizeDecorrelatedCompanionQuery(
+      BoundQueryId qid, const DecorrelationPlan& plan) {
+    const BoundQuery& q = Query(qid);
+    const BoundQueryId parent_qid = plan.parent_qid;
+    const BoundDecorrelationKind kind = plan.kind;
+    const auto& inner_sources = plan.inner_sources;
+    const auto& parent_sources = plan.parent_sources;
+    const auto& extracted_keys = plan.extracted_keys;
+    const auto& residual_where = plan.residual_where;
+    const auto* inner_core = std::get_if<BoundSelectCore>(&impl->query_cores[q.core_begin]);
+    if (inner_core == nullptr) {
+      return false;
+    }
     // All checks passed — synthesize uncorrelated companion `build_query`!
     if (impl->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max() - 1U) {
       return false;
@@ -1065,6 +1097,9 @@ struct SubqueryDecorrelator final : protected BindErrorContext {
         }
       }
     } else if (kind == BoundDecorrelationKind::ScalarAggregate) {
+      if (!inner_copy.aggregate.has_value()) {
+        return false;
+      }
       const BoundAggregateProgram& old_agg = *inner_copy.aggregate;
       std::unordered_map<std::uint32_t, BoundExpressionId> new_agg_calls;
       std::unordered_map<std::uint32_t, BoundExpressionId> empty_agg_lits;
@@ -1270,6 +1305,15 @@ struct SubqueryDecorrelator final : protected BindErrorContext {
     };
     rollback.committed = true;
     return true;
+  }
+
+  [[nodiscard]] BindExpected<bool> TryDecorrelateQuery(
+      BoundQueryId qid, const std::unordered_set<std::uint32_t>& recursive_step_queries) {
+    auto plan = ValidateAndPlanDecorrelation(qid, recursive_step_queries);
+    if (!plan.has_value()) {
+      return false;
+    }
+    return SynthesizeDecorrelatedCompanionQuery(qid, *plan);
   }
 
   [[nodiscard]] BindExpected<void> Run() {

@@ -734,6 +734,9 @@ struct PlanLowerer::ExpressionLowering {
       EmissionFrame& frame, const BoundComparisonExpression& comparison);
   [[nodiscard]] EmissionStepResult ResumeEmission(EmissionFrame& frame,
                                                   std::optional<RegisterId> child_value);
+  [[nodiscard]] EmissionStepResult ResumeMembershipEmission(EmissionFrame& frame,
+                                                            const BoundExpressionPayload& payload,
+                                                            std::optional<RegisterId> child_value);
   [[nodiscard]] EmissionStepResult FinishMembershipValue(EmissionFrame& frame);
   [[nodiscard]] EmissionStepResult FinishQueryLogicalEmission(EmissionFrame& frame,
                                                               RegisterId second);
@@ -1917,6 +1920,26 @@ PlanLowerer::ExpressionLowering::EmissionStepResult PlanLowerer::ExpressionLower
       return frame.local.has_value() ? CompleteEmission(self.BindLabel(AssumeValue(frame.local)))
                                      : CompleteEmission();
     }
+    case EmissionPhase::MembershipBuildValue:
+    case EmissionPhase::MembershipOperand:
+    case EmissionPhase::MembershipLinearValue:
+    case EmissionPhase::MembershipValueResult:
+    case EmissionPhase::MembershipBranchResult:
+      return ResumeMembershipEmission(frame, payload, child_value);
+    case EmissionPhase::Enter:
+      return CompleteEmission(
+          std::unexpected(self.InternalFailure("emission continuation has no parent operation")));
+  }
+  return CompleteEmission(
+      std::unexpected(self.InternalFailure("emission continuation phase is invalid")));
+}
+
+PlanLowerer::ExpressionLowering::EmissionStepResult
+PlanLowerer::ExpressionLowering::ResumeMembershipEmission(EmissionFrame& frame,
+                                                          const BoundExpressionPayload& payload,
+                                                          std::optional<RegisterId> child_value) {
+  const auto output = frame.request.output;
+  switch (frame.phase) {
     case EmissionPhase::MembershipBuildValue: {
       const auto& membership = std::get<BoundInExpression>(payload);
       const RegisterId value = AssumeValue(child_value);
@@ -2071,9 +2094,8 @@ PlanLowerer::ExpressionLowering::EmissionStepResult PlanLowerer::ExpressionLower
       return FinishMembershipValue(frame);
     case EmissionPhase::MembershipBranchResult:
       return CompleteEmission(self.BindLabel(AssumeValue(frame.end)));
-    case EmissionPhase::Enter:
-      return CompleteEmission(
-          std::unexpected(self.InternalFailure("emission continuation has no parent operation")));
+    default:
+      break;
   }
   return CompleteEmission(
       std::unexpected(self.InternalFailure("emission continuation phase is invalid")));

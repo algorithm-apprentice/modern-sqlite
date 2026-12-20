@@ -1154,6 +1154,117 @@ LoweringResult<void> PlanLowerer::EmitJoinedSourceRowsImpl(const StreamingCorePl
   return BindLabel(*after);
 }
 
+LoweringResult<void> PlanLowerer::EmitStreamingRowIdLookupRows(
+    const StreamingCorePlan& core, CursorId cursor, Label unpositioned_completion,
+    std::optional<Label> positioned_completion, std::optional<Label> consumed_completion,
+    StreamingCursorConsumer consume) {
+  if (core.rowid_lookup->in_source.has_value()) {
+    if (!core.in_relation.has_value() || !read_registers_->in_key_register.has_value()) {
+      return std::unexpected(InternalFailure("streaming rowid IN lookup resources are incomplete"));
+    }
+    const bool may_reject = core.filter != nullptr && !core.filter->predicates.empty();
+    const bool needs_adv_pos = !consumed_completion.has_value() || may_reject;
+    auto in_loop = CreateLabel();
+    std::optional<Label> in_adv_pos;
+    if (needs_adv_pos) {
+      auto lbl = CreateLabel();
+      if (!lbl.has_value()) {
+        return std::unexpected(lbl.error());
+      }
+      in_adv_pos = *lbl;
+    }
+    auto in_adv_unpos = CreateLabel();
+    if (!in_loop.has_value() || !in_adv_unpos.has_value()) {
+      return std::unexpected(InternalFailure("unable to create streaming rowid IN labels"));
+    }
+    if (auto populated =
+            EmitPopulateInKeyRelation(*core.in_relation, *read_registers_->in_key_register,
+                                      *core.rowid_lookup->in_source, true, true);
+        !populated.has_value()) {
+      return populated;
+    }
+    auto rewound = ConvertProgramResult(
+        AssumeValue(builder_).EmitRewindRelation(*core.in_relation, unpositioned_completion),
+        "unable to rewind streaming rowid IN relation");
+    if (!rewound.has_value()) {
+      return std::unexpected(rewound.error());
+    }
+    if (auto bound = BindLabel(*in_loop); !bound.has_value()) {
+      return bound;
+    }
+    if (auto read_key = Append(ReadRelationFieldInstruction{
+            .relation = *core.in_relation,
+            .field = 0,
+            .output = *read_registers_->in_key_register,
+        });
+        !read_key.has_value()) {
+      return read_key;
+    }
+    if (auto skipped =
+            EmitJumpIf(*read_registers_->in_key_register, JumpCondition::IfNull, *in_adv_unpos);
+        !skipped.has_value()) {
+      return skipped;
+    }
+    auto sought =
+        ConvertProgramResult(AssumeValue(builder_).EmitSeekRowId(
+                                 cursor, *read_registers_->in_key_register, *in_adv_unpos),
+                             "unable to emit streaming rowid IN seek");
+    if (!sought.has_value()) {
+      return std::unexpected(sought.error());
+    }
+    const Label rejected = in_adv_pos.has_value() ? *in_adv_pos : AssumeValue(consumed_completion);
+    if (auto consumed = consume(rejected); !consumed.has_value()) {
+      return consumed;
+    }
+    if (consumed_completion.has_value()) {
+      if (auto jumped = EmitJump(*consumed_completion); !jumped.has_value()) {
+        return jumped;
+      }
+    }
+    if (in_adv_pos.has_value()) {
+      if (auto bound = BindLabel(*in_adv_pos); !bound.has_value()) {
+        return bound;
+      }
+      if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
+          !cleared.has_value()) {
+        return cleared;
+      }
+    }
+    if (auto bound = BindLabel(*in_adv_unpos); !bound.has_value()) {
+      return bound;
+    }
+    auto next_in =
+        ConvertProgramResult(AssumeValue(builder_).EmitNextRelation(*core.in_relation, *in_loop),
+                             "unable to advance streaming rowid IN relation");
+    if (!next_in.has_value()) {
+      return std::unexpected(next_in.error());
+    }
+    return EmitJump(unpositioned_completion);
+  }
+  auto key = EmitRowIdLookupKey(core.rowid_lookup->key);
+  if (!key.has_value()) {
+    return std::unexpected(key.error());
+  }
+  auto sought = ConvertProgramResult(
+      AssumeValue(builder_).EmitSeekRowId(cursor, *key, unpositioned_completion),
+      "unable to emit streaming rowid seek");
+  if (!sought.has_value()) {
+    return std::unexpected(sought.error());
+  }
+  const bool may_reject = core.filter != nullptr && !core.filter->predicates.empty();
+  if (!positioned_completion.has_value() && (!consumed_completion.has_value() || may_reject)) {
+    return std::unexpected(InternalFailure("streaming rowid seek has no positioned completion"));
+  }
+  const Label rejected =
+      positioned_completion.has_value() ? *positioned_completion : AssumeValue(consumed_completion);
+  if (auto consumed = consume(rejected); !consumed.has_value()) {
+    return consumed;
+  }
+  const Label completed =
+      consumed_completion.has_value() ? *consumed_completion : AssumeValue(positioned_completion);
+  return EmitJump(completed);
+}
+
 LoweringResult<void> PlanLowerer::EmitStreamingCursorRowsImpl(
     const StreamingCorePlan& core, Label unpositioned_completion,
     std::optional<Label> positioned_completion, std::optional<Label> consumed_completion,
@@ -1183,113 +1294,8 @@ LoweringResult<void> PlanLowerer::EmitStreamingCursorRowsImpl(
     }
   }
   if (core.rowid_lookup != nullptr) {
-    if (core.rowid_lookup->in_source.has_value()) {
-      if (!core.in_relation.has_value() || !read_registers_->in_key_register.has_value()) {
-        return std::unexpected(
-            InternalFailure("streaming rowid IN lookup resources are incomplete"));
-      }
-      const bool may_reject = core.filter != nullptr && !core.filter->predicates.empty();
-      const bool needs_adv_pos = !consumed_completion.has_value() || may_reject;
-      auto in_loop = CreateLabel();
-      std::optional<Label> in_adv_pos;
-      if (needs_adv_pos) {
-        auto lbl = CreateLabel();
-        if (!lbl.has_value()) {
-          return std::unexpected(lbl.error());
-        }
-        in_adv_pos = *lbl;
-      }
-      auto in_adv_unpos = CreateLabel();
-      if (!in_loop.has_value() || !in_adv_unpos.has_value()) {
-        return std::unexpected(InternalFailure("unable to create streaming rowid IN labels"));
-      }
-      if (auto populated =
-              EmitPopulateInKeyRelation(*core.in_relation, *read_registers_->in_key_register,
-                                        *core.rowid_lookup->in_source, true, true);
-          !populated.has_value()) {
-        return populated;
-      }
-      auto rewound = ConvertProgramResult(
-          AssumeValue(builder_).EmitRewindRelation(*core.in_relation, unpositioned_completion),
-          "unable to rewind streaming rowid IN relation");
-      if (!rewound.has_value()) {
-        return std::unexpected(rewound.error());
-      }
-      if (auto bound = BindLabel(*in_loop); !bound.has_value()) {
-        return bound;
-      }
-      if (auto read_key = Append(ReadRelationFieldInstruction{
-              .relation = *core.in_relation,
-              .field = 0,
-              .output = *read_registers_->in_key_register,
-          });
-          !read_key.has_value()) {
-        return read_key;
-      }
-      if (auto skipped =
-              EmitJumpIf(*read_registers_->in_key_register, JumpCondition::IfNull, *in_adv_unpos);
-          !skipped.has_value()) {
-        return skipped;
-      }
-      auto sought =
-          ConvertProgramResult(AssumeValue(builder_).EmitSeekRowId(
-                                   cursor, *read_registers_->in_key_register, *in_adv_unpos),
-                               "unable to emit streaming rowid IN seek");
-      if (!sought.has_value()) {
-        return std::unexpected(sought.error());
-      }
-      const Label rejected =
-          in_adv_pos.has_value() ? *in_adv_pos : AssumeValue(consumed_completion);
-      if (auto consumed = consume(rejected); !consumed.has_value()) {
-        return consumed;
-      }
-      if (consumed_completion.has_value()) {
-        if (auto jumped = EmitJump(*consumed_completion); !jumped.has_value()) {
-          return jumped;
-        }
-      }
-      if (in_adv_pos.has_value()) {
-        if (auto bound = BindLabel(*in_adv_pos); !bound.has_value()) {
-          return bound;
-        }
-        if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
-            !cleared.has_value()) {
-          return cleared;
-        }
-      }
-      if (auto bound = BindLabel(*in_adv_unpos); !bound.has_value()) {
-        return bound;
-      }
-      auto next_in =
-          ConvertProgramResult(AssumeValue(builder_).EmitNextRelation(*core.in_relation, *in_loop),
-                               "unable to advance streaming rowid IN relation");
-      if (!next_in.has_value()) {
-        return std::unexpected(next_in.error());
-      }
-      return EmitJump(unpositioned_completion);
-    }
-    auto key = EmitRowIdLookupKey(core.rowid_lookup->key);
-    if (!key.has_value()) {
-      return std::unexpected(key.error());
-    }
-    auto sought = ConvertProgramResult(
-        AssumeValue(builder_).EmitSeekRowId(cursor, *key, unpositioned_completion),
-        "unable to emit streaming rowid seek");
-    if (!sought.has_value()) {
-      return std::unexpected(sought.error());
-    }
-    const bool may_reject = core.filter != nullptr && !core.filter->predicates.empty();
-    if (!positioned_completion.has_value() && (!consumed_completion.has_value() || may_reject)) {
-      return std::unexpected(InternalFailure("streaming rowid seek has no positioned completion"));
-    }
-    const Label rejected = positioned_completion.has_value() ? *positioned_completion
-                                                             : AssumeValue(consumed_completion);
-    if (auto consumed = consume(rejected); !consumed.has_value()) {
-      return consumed;
-    }
-    const Label completed =
-        consumed_completion.has_value() ? *consumed_completion : AssumeValue(positioned_completion);
-    return EmitJump(completed);
+    return EmitStreamingRowIdLookupRows(core, cursor, unpositioned_completion,
+                                        positioned_completion, consumed_completion, consume);
   }
 
   auto row = CreateLabel();

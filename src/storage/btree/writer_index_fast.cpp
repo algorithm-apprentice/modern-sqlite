@@ -1315,6 +1315,479 @@ struct BtreeWriterCore::IndexFastOps {
     return StatusKind::Done;
   }
 
+  struct FastIndexLeafContext {
+    BtreeWriterCore& core;
+    PageNumber root_page;
+    const BtreePageGeometry& geom;
+    const PreparedIndexKey& prepared_key;
+    ByteView record;
+    std::span<const SqlValue> values;
+    std::span<const IndexColumnOrder> columns;
+    std::optional<std::size_t> unique_key_count;
+    const FastRootEntry* root_entry;
+    PageNumber cur_page;
+    PageCache::BorrowableSlot cur_slot;
+    const PageFrame* peek;
+    ByteView ro;
+    std::uint64_t hint_key;
+    std::size_t depth;
+    std::size_t usable_size;
+    std::size_t max_index_local;
+    std::size_t hdr;
+    std::size_t pointer_end;
+    std::size_t cell_count;
+    std::size_t content_offset;
+    std::size_t first_fb;
+    std::size_t fragments;
+    std::optional<std::size_t> cached_free;
+    BtreePageSearchResult search;
+  };
+
+  [[nodiscard]] static StatusKind ApplyFastIndexLeafInsert(
+      const FastIndexLeafContext& ctx) noexcept {
+    const BtreeWriterCore& core = ctx.core;
+    const BtreePageGeometry& geom = ctx.geom;
+    const ByteView record = ctx.record;
+    const std::span<const SqlValue> values = ctx.values;
+    const std::span<const IndexColumnOrder> columns = ctx.columns;
+    const std::optional<std::size_t> unique_key_count = ctx.unique_key_count;
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    const PageNumber root_page = ctx.root_page;
+    const PreparedIndexKey& prepared_key = ctx.prepared_key;
+    const FastRootEntry* const root_entry = ctx.root_entry;
+#endif
+    const PageNumber cur_page = ctx.cur_page;
+    const PageCache::BorrowableSlot cur_slot = ctx.cur_slot;
+    const PageFrame* const peek = ctx.peek;
+    const ByteView ro = ctx.ro;
+    const std::uint64_t hint_key = ctx.hint_key;
+    const std::size_t depth = ctx.depth;
+    const std::size_t usable_size = ctx.usable_size;
+    const std::size_t hdr = ctx.hdr;
+    const std::size_t pointer_end = ctx.pointer_end;
+    const std::size_t cell_count = ctx.cell_count;
+    const std::size_t content_offset = ctx.content_offset;
+    const std::size_t first_fb = ctx.first_fb;
+    const std::size_t fragments = ctx.fragments;
+    const std::optional<std::size_t> cached_free = ctx.cached_free;
+    const BtreePageSearchResult search = ctx.search;
+    if (search.comparison == 0) {
+      return StatusKind::Fallback;
+    }
+    if (unique_key_count.has_value()) {
+      const StatusKind ust =
+          CheckUniqueNeighbors(core, UniqueCheckRequest{
+                                         .peek = peek,
+                                         .ro = ro,
+                                         .cur_page = cur_page,
+                                         .geom = geom,
+                                         .depth = depth,
+                                         .cell_count = cell_count,
+                                         .insertion_index = search.insertion_index,
+                                         .unique_key_count = *unique_key_count,
+                                         .values = values,
+                                         .columns = columns,
+                                     });
+      if (ust != StatusKind::Done) {
+        return ust;
+      }
+    }
+    const std::size_t rec_size = record.size();
+    const std::size_t payload_vlen =
+        rec_size < 0x80U ? 1U : (rec_size < 0x4000U ? 2U : (rec_size < 0x200000U ? 3U : 4U));
+    const std::size_t unpadded = payload_vlen + rec_size;
+    const std::size_t cell_size = unpadded < 4U ? 4U : unpadded;
+    std::optional<std::size_t> updated_free =
+        (cached_free.has_value() && *cached_free >= cell_size + 2U)
+            ? std::optional<std::size_t>{*cached_free - (cell_size + 2U)}
+            : std::nullopt;
+    std::size_t new_offset = 0U;
+    std::size_t updated_content_offset = 0U;
+    std::size_t updated_first_fb = first_fb;
+    std::size_t updated_fragments = fragments;
+    enum class FastAllocKind : std::uint8_t {
+      BumpUnallocated,
+      HeadUnlink,
+      HeadShrink,
+      Planned,
+    };
+    FastAllocKind alloc_kind = FastAllocKind::Planned;
+    std::size_t head_patch_val = 0U;
+    bool head_update_frags = false;
+    LeafAllocPlan alloc{};
+    if (first_fb == 0U) {
+      if (content_offset >= pointer_end && cell_size + 2U <= content_offset - pointer_end)
+          [[likely]] {
+        alloc_kind = FastAllocKind::BumpUnallocated;
+        new_offset = content_offset - cell_size;
+        updated_content_offset = new_offset;
+        updated_free = (content_offset - pointer_end) + updated_fragments - (cell_size + 2U);
+      }
+    } else if (content_offset >= pointer_end + 2U && first_fb >= content_offset &&
+               first_fb <= usable_size - 4U) [[likely]] {
+      std::uint32_t fb_hdr = 0U;
+      std::memcpy(&fb_hdr, ro.data() + first_fb, sizeof(fb_hdr));
+      if constexpr (std::endian::native == std::endian::little) {
+        fb_hdr = std::byteswap(fb_hdr);
+      }
+      const std::size_t fb_next = fb_hdr >> 16U;
+      const std::size_t fb_size = fb_hdr & 0xFFFFU;
+      if (fb_size >= cell_size && fb_size <= usable_size - first_fb &&
+          (fb_next == 0U || (fb_next >= first_fb + fb_size + 4U && fb_next <= usable_size - 4U)))
+          [[likely]] {
+        const std::size_t excess = fb_size - cell_size;
+        if (excess >= 4U) {
+          alloc_kind = FastAllocKind::HeadShrink;
+          new_offset = first_fb + excess;
+          updated_content_offset = content_offset;
+          head_patch_val = excess;
+        } else if (updated_fragments <= 57U) {
+          alloc_kind = FastAllocKind::HeadUnlink;
+          new_offset = first_fb;
+          updated_content_offset = content_offset;
+          updated_first_fb = fb_next;
+          updated_fragments += excess;
+          head_patch_val = fb_next;
+          head_update_frags = (excess != 0U);
+        }
+      }
+    }
+    if (alloc_kind == FastAllocKind::Planned) {
+      if (!PlanLeafAllocateSpace(ro,
+                                 LeafAllocRequest{
+                                     .header_offset = hdr,
+                                     .usable_size = usable_size,
+                                     .cell_count = cell_count,
+                                     .cell_size = cell_size,
+                                     .adding_cell = true,
+                                 },
+                                 alloc)) {
+        return StatusKind::Fallback;
+      }
+      new_offset = alloc.alloc_offset;
+      updated_content_offset = alloc.updated_content_offset;
+      updated_first_fb = alloc.updated_first_freeblock;
+      updated_fragments = alloc.updated_fragments;
+    }
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    bool keep_leaf_bounds = false;
+    PageFrame::IndexPivotHint& leaf_hint = peek->index_pivot_hint();
+    if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
+      const PivotHintIdentity hid{
+          .key = PivotHintKey(hint_key, kPivotTagInt64Leaf, prepared_key.desc0),
+          .cell_count = static_cast<std::uint32_t>(cell_count)};
+      keep_leaf_bounds = MatchesPivotHint(leaf_hint, kPivotStateInt64Leaf, hid);
+    } else if (prepared_key.kind == PreparedIndexKey::Kind::TextBinary) {
+      const PivotHintIdentity hid{
+          .key = PivotHintKey(hint_key, kPivotTagTextLeaf, prepared_key.desc0),
+          .cell_count = static_cast<std::uint32_t>(cell_count)};
+      if (MatchesPivotHint(leaf_hint, kPivotStateTextLeaf, hid)) {
+        const bool interior_insert =
+            search.insertion_index > 0U && search.insertion_index < cell_count;
+        keep_leaf_bounds = interior_insert || TextMatchesPrefix(prepared_key, leaf_hint.prefix_len,
+                                                                leaf_hint.prefix_word);
+      }
+    }
+#else
+    constexpr bool keep_leaf_bounds = false;
+#endif
+    const MutableByteView writable = core.pager_->TryBorrowUnpinnedWritableSlot(
+        cur_slot, cur_page,
+        keep_leaf_bounds ? Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot
+                         : Pager::UnpinnedWritableHintPolicy::PreserveHeader);
+    if (writable.empty()) {
+      return StatusKind::Fallback;
+    }
+    std::byte* const dst = writable.data();
+    if (alloc_kind == FastAllocKind::BumpUnallocated) {
+      StoreBe16Unchecked(dst + hdr + 5U,
+                         static_cast<std::uint16_t>(new_offset == 65536U ? 0U : new_offset));
+    } else if (alloc_kind == FastAllocKind::HeadUnlink) {
+      StoreBe16Unchecked(dst + hdr + 1U, static_cast<std::uint16_t>(head_patch_val));
+      if (head_update_frags) {
+        dst[hdr + 7U] = static_cast<std::byte>(updated_fragments);
+      }
+    } else if (alloc_kind == FastAllocKind::HeadShrink) {
+      StoreBe16Unchecked(dst + first_fb + 2U, static_cast<std::uint16_t>(head_patch_val));
+    } else {
+      ApplyLeafAllocateSpace(writable, hdr, alloc);
+    }
+    if (payload_vlen == 1U) [[likely]] {
+      dst[new_offset] = static_cast<std::byte>(rec_size);
+    } else {
+      const auto enc =
+          EncodeSqliteVarint(rec_size, MutableByteView{dst + new_offset, payload_vlen});
+      assert(enc.has_value() && enc->value() == payload_vlen);
+      (void)enc;
+    }
+    CopySmallCellBytes(dst + new_offset + payload_vlen, record.data(), rec_size);
+    if (unpadded < cell_size) {
+      std::memset(dst + new_offset + unpadded, 0, cell_size - unpadded);
+    }
+    const std::size_t ptr_off = hdr + 8U + (search.insertion_index * 2U);
+    if (search.insertion_index < cell_count) {
+      std::memmove(dst + static_cast<std::ptrdiff_t>(ptr_off + 2U),
+                   dst + static_cast<std::ptrdiff_t>(ptr_off),
+                   2U * (cell_count - search.insertion_index));
+    }
+    StoreBe16Unchecked(dst + ptr_off, static_cast<std::uint16_t>(new_offset));
+    StoreBe16Unchecked(dst + hdr + 3U, static_cast<std::uint16_t>(cell_count + 1U));
+    UpdateLeafHeaderHintWithKey(*peek, hint_key, BtreePageType::LeafIndex, hdr, cell_count + 1U,
+                                updated_content_offset, updated_first_fb, updated_fragments,
+                                updated_free);
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    if (keep_leaf_bounds) [[likely]] {
+      std::int64_t* const piv = leaf_hint.pivots.data();
+      if (leaf_hint.state == kPivotStateInt64Leaf) {
+        if (search.insertion_index == 0U) {
+          piv[0] = prepared_key.target0;
+        } else if (search.insertion_index == cell_count) {
+          piv[1] = prepared_key.target0;
+        }
+        RecordLastIndexLeaf(core, root_page, root_entry, cur_page, leaf_hint, prepared_key.desc0);
+      } else if (leaf_hint.state == kPivotStateTextLeaf) {
+        const std::uint64_t inserted_w = PreparedTextWordAt(prepared_key, leaf_hint.prefix_len);
+        if (search.insertion_index == 0U) {
+          piv[0] = std::bit_cast<std::int64_t>(inserted_w);
+        } else if (search.insertion_index == cell_count) {
+          piv[1] = std::bit_cast<std::int64_t>(inserted_w);
+        }
+        if (piv[9] != 0) [[likely]] {
+          UpdateTextLeafSamplesOnInsert(leaf_hint, search.insertion_index);
+        } else if (piv[4] != 0) {
+          const auto hlen = static_cast<std::size_t>(static_cast<std::uint64_t>(piv[4]) & 0xFFFFU);
+          const bool same_text =
+              prepared_key.has_second_int64 && !prepared_key.has_third_int64 &&
+              prepared_key.text.size() == hlen &&
+              inserted_w == std::bit_cast<std::uint64_t>(piv[0]) &&
+              TextMatchesPrefix(prepared_key, leaf_hint.prefix_len, leaf_hint.prefix_word);
+          if (!same_text) {
+            piv[4] = 0;
+          } else if (search.insertion_index == 0U) {
+            piv[2] = prepared_key.target1;
+          } else if (search.insertion_index == cell_count) {
+            piv[3] = prepared_key.target1;
+          }
+        }
+        RecordLastIndexLeaf(core, root_page, root_entry, cur_page, leaf_hint, prepared_key.desc0);
+      }
+      leaf_hint.cell_count = static_cast<std::uint16_t>(cell_count + 1U);
+    }
+#endif
+    return StatusKind::Done;
+  }
+
+  [[nodiscard]] static StatusKind ApplyFastIndexLeafDelete(
+      const FastIndexLeafContext& ctx) noexcept {
+    const BtreeWriterCore& core = ctx.core;
+    const BtreePageGeometry& geom = ctx.geom;
+    const std::span<const SqlValue> values = ctx.values;
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    const PageNumber root_page = ctx.root_page;
+    const PreparedIndexKey& prepared_key = ctx.prepared_key;
+    const FastRootEntry* const root_entry = ctx.root_entry;
+#endif
+    const PageNumber cur_page = ctx.cur_page;
+    const PageCache::BorrowableSlot cur_slot = ctx.cur_slot;
+    const PageFrame* const peek = ctx.peek;
+    const ByteView ro = ctx.ro;
+    const std::uint64_t hint_key = ctx.hint_key;
+    const std::size_t depth = ctx.depth;
+    const std::size_t usable_size = ctx.usable_size;
+    const std::size_t max_index_local = ctx.max_index_local;
+    const std::size_t hdr = ctx.hdr;
+    const std::size_t pointer_end = ctx.pointer_end;
+    const std::size_t cell_count = ctx.cell_count;
+    const std::size_t content_offset = ctx.content_offset;
+    const std::size_t first_fb = ctx.first_fb;
+    const std::size_t fragments = ctx.fragments;
+    const std::optional<std::size_t> cached_free = ctx.cached_free;
+    const BtreePageSearchResult search = ctx.search;
+    if (search.comparison != 0) {
+      return StatusKind::NotFound;
+    }
+    const std::size_t ptr_off = hdr + 8U + (search.cell_index * 2U);
+    if (ptr_off + 2U > ro.size()) {
+      return StatusKind::Fallback;
+    }
+    const std::size_t cell_offset = LoadBe16Unchecked(ro.data() + ptr_off);
+    std::size_t cell_size = 0U;
+    bool fast_cell_ok = false;
+    if (values.size() == 2U && cell_offset >= content_offset && cell_offset + 4U <= usable_size)
+        [[likely]] {
+      const std::byte* const cp = ro.data() + cell_offset;
+      const auto ps = std::to_integer<std::uint8_t>(cp[0]);
+      if (ps < 0x80U && ps >= 3U && ps <= max_index_local && cell_offset + 1U + ps <= usable_size &&
+          std::to_integer<std::uint8_t>(cp[1]) == 3U &&
+          std::to_integer<std::uint8_t>(cp[2]) < 0x80U &&
+          std::to_integer<std::uint8_t>(cp[3]) < 0x80U) [[likely]] {
+        cell_size = std::max<std::size_t>(4U, 1U + static_cast<std::size_t>(ps));
+        fast_cell_ok = true;
+      }
+    }
+    if (!fast_cell_ok && !TryDeleteIndexLeafCellSizeFallback(
+                             DeleteIndexLeafCellSizeRequest{
+                                 .peek = peek,
+                                 .ro = ro,
+                                 .cur_page = cur_page,
+                                 .geom = &geom,
+                                 .hint_key = hint_key,
+                                 .cell_index = search.cell_index,
+                                 .cell_offset = cell_offset,
+                                 .expected_fields = values.size(),
+                             },
+                             cell_size)) {
+      return StatusKind::Fallback;
+    }
+    LeafFreeSpacePlan plan{};
+    bool fast_free_ready = false;
+    if (cached_free.has_value() && cell_count > 1U && content_offset >= pointer_end &&
+        content_offset <= usable_size && cell_size >= 4U && cell_offset >= content_offset &&
+        cell_offset <= usable_size - 4U && cell_size <= usable_size - cell_offset) [[likely]] {
+      const std::size_t new_free = *cached_free + cell_size + 2U;
+      if (depth == 0U || new_free * 3U <= usable_size * 2U) [[likely]] {
+        if (first_fb == 0U) {
+          const std::size_t end = cell_offset + cell_size;
+          const bool merges = (cell_offset == content_offset);
+          plan = LeafFreeSpacePlan{
+              .start = cell_offset,
+              .end = end,
+              .prev_link = hdr + 1U,
+              .next_link = 0U,
+              .new_fragments = fragments,
+              .new_free_bytes = new_free,
+              .content_offset = content_offset,
+              .updated_content_offset = merges ? end : content_offset,
+              .updated_first_freeblock = merges ? 0U : cell_offset,
+              .cell_count = cell_count,
+              .coalesced_with_prev = false,
+              .merges_into_content = merges,
+              .empties_root = false,
+          };
+          fast_free_ready = true;
+        } else if (cell_offset + cell_size <= first_fb && first_fb >= content_offset &&
+                   first_fb <= usable_size - 4U) {
+          std::uint32_t fb_hdr = 0U;
+          std::memcpy(&fb_hdr, ro.data() + first_fb, sizeof(fb_hdr));
+          if constexpr (std::endian::native == std::endian::little) {
+            fb_hdr = std::byteswap(fb_hdr);
+          }
+          const std::size_t fb_next = fb_hdr >> 16U;
+          const std::size_t fb_size = fb_hdr & 0xFFFFU;
+          if (fb_size >= 4U && fb_size <= usable_size - first_fb &&
+              (fb_next == 0U ||
+               (fb_next >= first_fb + fb_size + 4U && fb_next <= usable_size - 4U))) [[likely]] {
+            std::size_t end = cell_offset + cell_size;
+            std::size_t frags = 0U;
+            std::size_t final_next = first_fb;
+            if (end + 3U >= first_fb) {
+              frags = first_fb - end;
+              end = first_fb + fb_size;
+              final_next = fb_next;
+            }
+            if (frags <= fragments) [[likely]] {
+              const bool merges = (cell_offset == content_offset);
+              plan = LeafFreeSpacePlan{
+                  .start = cell_offset,
+                  .end = end,
+                  .prev_link = hdr + 1U,
+                  .next_link = final_next,
+                  .new_fragments = fragments - frags,
+                  .new_free_bytes = new_free,
+                  .content_offset = content_offset,
+                  .updated_content_offset = merges ? end : content_offset,
+                  .updated_first_freeblock = merges ? final_next : cell_offset,
+                  .cell_count = cell_count,
+                  .coalesced_with_prev = false,
+                  .merges_into_content = merges,
+                  .empties_root = false,
+              };
+              fast_free_ready = true;
+            }
+          }
+        }
+      } else {
+        return StatusKind::Fallback;
+      }
+    }
+    if (!fast_free_ready && !PlanLeafFreeSpace(ro,
+                                               LeafFreeSpaceRequest{
+                                                   .header_offset = hdr,
+                                                   .usable_size = usable_size,
+                                                   .cell_offset = cell_offset,
+                                                   .cell_size = cell_size,
+                                                   .is_root = (depth == 0U),
+                                                   .removing_cell = true,
+                                                   .known_free_bytes = cached_free,
+                                               },
+                                               plan)) {
+      return StatusKind::Fallback;
+    }
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    bool keep_leaf_bounds = false;
+    PageFrame::IndexPivotHint& leaf_hint = peek->index_pivot_hint();
+    if (!plan.empties_root && search.cell_index > 0U && search.cell_index + 1U < plan.cell_count) {
+      if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
+        const PivotHintIdentity hid{
+            .key = PivotHintKey(hint_key, kPivotTagInt64Leaf, prepared_key.desc0),
+            .cell_count = static_cast<std::uint32_t>(plan.cell_count)};
+        keep_leaf_bounds = MatchesPivotHint(leaf_hint, kPivotStateInt64Leaf, hid);
+      } else if (prepared_key.kind == PreparedIndexKey::Kind::TextBinary) {
+        const PivotHintIdentity hid{
+            .key = PivotHintKey(hint_key, kPivotTagTextLeaf, prepared_key.desc0),
+            .cell_count = static_cast<std::uint32_t>(plan.cell_count)};
+        keep_leaf_bounds = MatchesPivotHint(leaf_hint, kPivotStateTextLeaf, hid);
+      }
+    }
+#else
+    constexpr bool keep_leaf_bounds = false;
+#endif
+    const MutableByteView writable = core.pager_->TryBorrowUnpinnedWritableSlot(
+        cur_slot, cur_page,
+        keep_leaf_bounds ? Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot
+                         : Pager::UnpinnedWritableHintPolicy::PreserveHeader);
+    if (writable.empty()) {
+      return StatusKind::Fallback;
+    }
+    std::byte* const dst = writable.data();
+    if (plan.empties_root) {
+      std::memset(dst + static_cast<std::ptrdiff_t>(hdr + 1U), 0, 4U);
+      dst[hdr + 7U] = std::byte{0};
+      StoreBe16Unchecked(dst + hdr + 5U,
+                         static_cast<std::uint16_t>(usable_size == 65536U ? 0U : usable_size));
+      UpdateLeafHeaderHintWithKey(*peek, hint_key, BtreePageType::LeafIndex, hdr, 0U, usable_size,
+                                  0U, 0U, usable_size - (hdr + 8U));
+    } else {
+      ApplyLeafFreeSpace(writable, hdr, plan);
+      const std::size_t new_count = plan.cell_count - 1U;
+      if (search.cell_index < new_count) {
+        std::memmove(dst + static_cast<std::ptrdiff_t>(ptr_off),
+                     dst + static_cast<std::ptrdiff_t>(ptr_off + 2U),
+                     2U * (new_count - search.cell_index));
+      }
+      StoreBe16Unchecked(dst + hdr + 3U, static_cast<std::uint16_t>(new_count));
+      UpdateLeafHeaderHintWithKey(*peek, hint_key, BtreePageType::LeafIndex, hdr, new_count,
+                                  plan.updated_content_offset, plan.updated_first_freeblock,
+                                  plan.new_fragments, plan.new_free_bytes);
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+      if (keep_leaf_bounds) [[likely]] {
+        leaf_hint.cell_count = static_cast<std::uint16_t>(new_count);
+        if (leaf_hint.state == kPivotStateTextLeaf) {
+          UpdateTextLeafSamplesOnDelete(leaf_hint, search.cell_index);
+        }
+        if (leaf_hint.state == kPivotStateInt64Leaf || leaf_hint.state == kPivotStateTextLeaf) {
+          RecordLastIndexLeaf(core, root_page, root_entry, cur_page, leaf_hint, prepared_key.desc0);
+        }
+      } else if (root_entry != nullptr &&
+                 (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64 ||
+                  prepared_key.kind == PreparedIndexKey::Kind::TextBinary)) {
+        root_entry->last_index_leaf_valid = false;
+      }
+#endif
+    }
+    return StatusKind::Done;
+  }
+
   template <bool IsInsert>
   [[nodiscard]] static StatusKind RunFastIndexLeafMutation(
       BtreeWriterCore& core, PageNumber root_page, const BtreePageGeometry& geom,
@@ -1340,6 +1813,7 @@ struct BtreeWriterCore::IndexFastOps {
     }
 #else
     (void)known_entry;
+    const FastRootEntry* const root_entry = nullptr;
     constexpr std::size_t start_depth = 0U;
     const PageCache::BorrowableSlot matched_slot{};
 #endif
@@ -1488,401 +1962,37 @@ struct BtreeWriterCore::IndexFastOps {
 
       const std::size_t hdr = cur_page == PageNumber{1} ? 100U : 0U;
       const std::size_t pointer_end = hdr + 8U + (cell_count * 2U);
+      const FastIndexLeafContext leaf_ctx{
+          .core = core,
+          .root_page = root_page,
+          .geom = geom,
+          .prepared_key = prepared_key,
+          .record = record,
+          .values = values,
+          .columns = columns,
+          .unique_key_count = unique_key_count,
+          .root_entry = root_entry,
+          .cur_page = cur_page,
+          .cur_slot = cur_slot,
+          .peek = peek,
+          .ro = ro,
+          .hint_key = hint_key,
+          .depth = depth,
+          .usable_size = usable_size,
+          .max_index_local = max_index_local,
+          .hdr = hdr,
+          .pointer_end = pointer_end,
+          .cell_count = cell_count,
+          .content_offset = content_offset,
+          .first_fb = first_fb,
+          .fragments = fragments,
+          .cached_free = cached_free,
+          .search = search,
+      };
       if constexpr (IsInsert) {
-        if (search.comparison == 0) {
-          return StatusKind::Fallback;
-        }
-        if (unique_key_count.has_value()) {
-          const StatusKind ust =
-              CheckUniqueNeighbors(core, UniqueCheckRequest{
-                                             .peek = peek,
-                                             .ro = ro,
-                                             .cur_page = cur_page,
-                                             .geom = geom,
-                                             .depth = depth,
-                                             .cell_count = cell_count,
-                                             .insertion_index = search.insertion_index,
-                                             .unique_key_count = *unique_key_count,
-                                             .values = values,
-                                             .columns = columns,
-                                         });
-          if (ust != StatusKind::Done) {
-            return ust;
-          }
-        }
-        const std::size_t rec_size = record.size();
-        const std::size_t payload_vlen =
-            rec_size < 0x80U ? 1U : (rec_size < 0x4000U ? 2U : (rec_size < 0x200000U ? 3U : 4U));
-        const std::size_t unpadded = payload_vlen + rec_size;
-        const std::size_t cell_size = unpadded < 4U ? 4U : unpadded;
-        std::optional<std::size_t> updated_free =
-            (cached_free.has_value() && *cached_free >= cell_size + 2U)
-                ? std::optional<std::size_t>{*cached_free - (cell_size + 2U)}
-                : std::nullopt;
-        std::size_t new_offset = 0U;
-        std::size_t updated_content_offset = 0U;
-        std::size_t updated_first_fb = first_fb;
-        std::size_t updated_fragments = fragments;
-        enum class FastAllocKind : std::uint8_t {
-          BumpUnallocated,
-          HeadUnlink,
-          HeadShrink,
-          Planned,
-        };
-        FastAllocKind alloc_kind = FastAllocKind::Planned;
-        std::size_t head_patch_val = 0U;
-        bool head_update_frags = false;
-        LeafAllocPlan alloc{};
-        if (first_fb == 0U) {
-          if (content_offset >= pointer_end && cell_size + 2U <= content_offset - pointer_end)
-              [[likely]] {
-            alloc_kind = FastAllocKind::BumpUnallocated;
-            new_offset = content_offset - cell_size;
-            updated_content_offset = new_offset;
-            updated_free = (content_offset - pointer_end) + updated_fragments - (cell_size + 2U);
-          }
-        } else if (content_offset >= pointer_end + 2U && first_fb >= content_offset &&
-                   first_fb <= usable_size - 4U) [[likely]] {
-          std::uint32_t fb_hdr = 0U;
-          std::memcpy(&fb_hdr, ro.data() + first_fb, sizeof(fb_hdr));
-          if constexpr (std::endian::native == std::endian::little) {
-            fb_hdr = std::byteswap(fb_hdr);
-          }
-          const std::size_t fb_next = fb_hdr >> 16U;
-          const std::size_t fb_size = fb_hdr & 0xFFFFU;
-          if (fb_size >= cell_size && fb_size <= usable_size - first_fb &&
-              (fb_next == 0U ||
-               (fb_next >= first_fb + fb_size + 4U && fb_next <= usable_size - 4U))) [[likely]] {
-            const std::size_t excess = fb_size - cell_size;
-            if (excess >= 4U) {
-              alloc_kind = FastAllocKind::HeadShrink;
-              new_offset = first_fb + excess;
-              updated_content_offset = content_offset;
-              head_patch_val = excess;
-            } else if (updated_fragments <= 57U) {
-              alloc_kind = FastAllocKind::HeadUnlink;
-              new_offset = first_fb;
-              updated_content_offset = content_offset;
-              updated_first_fb = fb_next;
-              updated_fragments += excess;
-              head_patch_val = fb_next;
-              head_update_frags = (excess != 0U);
-            }
-          }
-        }
-        if (alloc_kind == FastAllocKind::Planned) {
-          if (!PlanLeafAllocateSpace(ro,
-                                     LeafAllocRequest{
-                                         .header_offset = hdr,
-                                         .usable_size = usable_size,
-                                         .cell_count = cell_count,
-                                         .cell_size = cell_size,
-                                         .adding_cell = true,
-                                     },
-                                     alloc)) {
-            return StatusKind::Fallback;
-          }
-          new_offset = alloc.alloc_offset;
-          updated_content_offset = alloc.updated_content_offset;
-          updated_first_fb = alloc.updated_first_freeblock;
-          updated_fragments = alloc.updated_fragments;
-        }
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-        bool keep_leaf_bounds = false;
-        PageFrame::IndexPivotHint& leaf_hint = peek->index_pivot_hint();
-        if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
-          const PivotHintIdentity hid{
-              .key = PivotHintKey(hint_key, kPivotTagInt64Leaf, prepared_key.desc0),
-              .cell_count = static_cast<std::uint32_t>(cell_count)};
-          keep_leaf_bounds = MatchesPivotHint(leaf_hint, kPivotStateInt64Leaf, hid);
-        } else if (prepared_key.kind == PreparedIndexKey::Kind::TextBinary) {
-          const PivotHintIdentity hid{
-              .key = PivotHintKey(hint_key, kPivotTagTextLeaf, prepared_key.desc0),
-              .cell_count = static_cast<std::uint32_t>(cell_count)};
-          if (MatchesPivotHint(leaf_hint, kPivotStateTextLeaf, hid)) {
-            const bool interior_insert =
-                search.insertion_index > 0U && search.insertion_index < cell_count;
-            keep_leaf_bounds =
-                interior_insert ||
-                TextMatchesPrefix(prepared_key, leaf_hint.prefix_len, leaf_hint.prefix_word);
-          }
-        }
-#else
-        constexpr bool keep_leaf_bounds = false;
-#endif
-        const MutableByteView writable = core.pager_->TryBorrowUnpinnedWritableSlot(
-            cur_slot, cur_page,
-            keep_leaf_bounds ? Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot
-                             : Pager::UnpinnedWritableHintPolicy::PreserveHeader);
-        if (writable.empty()) {
-          return StatusKind::Fallback;
-        }
-        std::byte* const dst = writable.data();
-        if (alloc_kind == FastAllocKind::BumpUnallocated) {
-          StoreBe16Unchecked(dst + hdr + 5U,
-                             static_cast<std::uint16_t>(new_offset == 65536U ? 0U : new_offset));
-        } else if (alloc_kind == FastAllocKind::HeadUnlink) {
-          StoreBe16Unchecked(dst + hdr + 1U, static_cast<std::uint16_t>(head_patch_val));
-          if (head_update_frags) {
-            dst[hdr + 7U] = static_cast<std::byte>(updated_fragments);
-          }
-        } else if (alloc_kind == FastAllocKind::HeadShrink) {
-          StoreBe16Unchecked(dst + first_fb + 2U, static_cast<std::uint16_t>(head_patch_val));
-        } else {
-          ApplyLeafAllocateSpace(writable, hdr, alloc);
-        }
-        if (payload_vlen == 1U) [[likely]] {
-          dst[new_offset] = static_cast<std::byte>(rec_size);
-        } else {
-          const auto enc =
-              EncodeSqliteVarint(rec_size, MutableByteView{dst + new_offset, payload_vlen});
-          assert(enc.has_value() && enc->value() == payload_vlen);
-          (void)enc;
-        }
-        CopySmallCellBytes(dst + new_offset + payload_vlen, record.data(), rec_size);
-        if (unpadded < cell_size) {
-          std::memset(dst + new_offset + unpadded, 0, cell_size - unpadded);
-        }
-        const std::size_t ptr_off = hdr + 8U + (search.insertion_index * 2U);
-        if (search.insertion_index < cell_count) {
-          std::memmove(dst + static_cast<std::ptrdiff_t>(ptr_off + 2U),
-                       dst + static_cast<std::ptrdiff_t>(ptr_off),
-                       2U * (cell_count - search.insertion_index));
-        }
-        StoreBe16Unchecked(dst + ptr_off, static_cast<std::uint16_t>(new_offset));
-        StoreBe16Unchecked(dst + hdr + 3U, static_cast<std::uint16_t>(cell_count + 1U));
-        UpdateLeafHeaderHintWithKey(*peek, hint_key, BtreePageType::LeafIndex, hdr, cell_count + 1U,
-                                    updated_content_offset, updated_first_fb, updated_fragments,
-                                    updated_free);
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-        if (keep_leaf_bounds) [[likely]] {
-          std::int64_t* const piv = leaf_hint.pivots.data();
-          if (leaf_hint.state == kPivotStateInt64Leaf) {
-            if (search.insertion_index == 0U) {
-              piv[0] = prepared_key.target0;
-            } else if (search.insertion_index == cell_count) {
-              piv[1] = prepared_key.target0;
-            }
-            RecordLastIndexLeaf(core, root_page, root_entry, cur_page, leaf_hint,
-                                prepared_key.desc0);
-          } else if (leaf_hint.state == kPivotStateTextLeaf) {
-            const std::uint64_t inserted_w = PreparedTextWordAt(prepared_key, leaf_hint.prefix_len);
-            if (search.insertion_index == 0U) {
-              piv[0] = std::bit_cast<std::int64_t>(inserted_w);
-            } else if (search.insertion_index == cell_count) {
-              piv[1] = std::bit_cast<std::int64_t>(inserted_w);
-            }
-            if (piv[9] != 0) [[likely]] {
-              UpdateTextLeafSamplesOnInsert(leaf_hint, search.insertion_index);
-            } else if (piv[4] != 0) {
-              const auto hlen =
-                  static_cast<std::size_t>(static_cast<std::uint64_t>(piv[4]) & 0xFFFFU);
-              const bool same_text =
-                  prepared_key.has_second_int64 && !prepared_key.has_third_int64 &&
-                  prepared_key.text.size() == hlen &&
-                  inserted_w == std::bit_cast<std::uint64_t>(piv[0]) &&
-                  TextMatchesPrefix(prepared_key, leaf_hint.prefix_len, leaf_hint.prefix_word);
-              if (!same_text) {
-                piv[4] = 0;
-              } else if (search.insertion_index == 0U) {
-                piv[2] = prepared_key.target1;
-              } else if (search.insertion_index == cell_count) {
-                piv[3] = prepared_key.target1;
-              }
-            }
-            RecordLastIndexLeaf(core, root_page, root_entry, cur_page, leaf_hint,
-                                prepared_key.desc0);
-          }
-          leaf_hint.cell_count = static_cast<std::uint16_t>(cell_count + 1U);
-        }
-#endif
-        return StatusKind::Done;
+        return ApplyFastIndexLeafInsert(leaf_ctx);
       } else {
-        if (search.comparison != 0) {
-          return StatusKind::NotFound;
-        }
-        const std::size_t ptr_off = hdr + 8U + (search.cell_index * 2U);
-        if (ptr_off + 2U > ro.size()) {
-          return StatusKind::Fallback;
-        }
-        const std::size_t cell_offset = LoadBe16Unchecked(ro.data() + ptr_off);
-        std::size_t cell_size = 0U;
-        bool fast_cell_ok = false;
-        if (values.size() == 2U && cell_offset >= content_offset && cell_offset + 4U <= usable_size)
-            [[likely]] {
-          const std::byte* const cp = ro.data() + cell_offset;
-          const auto ps = std::to_integer<std::uint8_t>(cp[0]);
-          if (ps < 0x80U && ps >= 3U && ps <= max_index_local &&
-              cell_offset + 1U + ps <= usable_size && std::to_integer<std::uint8_t>(cp[1]) == 3U &&
-              std::to_integer<std::uint8_t>(cp[2]) < 0x80U &&
-              std::to_integer<std::uint8_t>(cp[3]) < 0x80U) [[likely]] {
-            cell_size = std::max<std::size_t>(4U, 1U + static_cast<std::size_t>(ps));
-            fast_cell_ok = true;
-          }
-        }
-        if (!fast_cell_ok && !TryDeleteIndexLeafCellSizeFallback(
-                                 DeleteIndexLeafCellSizeRequest{
-                                     .peek = peek,
-                                     .ro = ro,
-                                     .cur_page = cur_page,
-                                     .geom = &geom,
-                                     .hint_key = hint_key,
-                                     .cell_index = search.cell_index,
-                                     .cell_offset = cell_offset,
-                                     .expected_fields = values.size(),
-                                 },
-                                 cell_size)) {
-          return StatusKind::Fallback;
-        }
-        LeafFreeSpacePlan plan{};
-        bool fast_free_ready = false;
-        if (cached_free.has_value() && cell_count > 1U && content_offset >= pointer_end &&
-            content_offset <= usable_size && cell_size >= 4U && cell_offset >= content_offset &&
-            cell_offset <= usable_size - 4U && cell_size <= usable_size - cell_offset) [[likely]] {
-          const std::size_t new_free = *cached_free + cell_size + 2U;
-          if (depth == 0U || new_free * 3U <= usable_size * 2U) [[likely]] {
-            if (first_fb == 0U) {
-              const std::size_t end = cell_offset + cell_size;
-              const bool merges = (cell_offset == content_offset);
-              plan = LeafFreeSpacePlan{
-                  .start = cell_offset,
-                  .end = end,
-                  .prev_link = hdr + 1U,
-                  .next_link = 0U,
-                  .new_fragments = fragments,
-                  .new_free_bytes = new_free,
-                  .content_offset = content_offset,
-                  .updated_content_offset = merges ? end : content_offset,
-                  .updated_first_freeblock = merges ? 0U : cell_offset,
-                  .cell_count = cell_count,
-                  .coalesced_with_prev = false,
-                  .merges_into_content = merges,
-                  .empties_root = false,
-              };
-              fast_free_ready = true;
-            } else if (cell_offset + cell_size <= first_fb && first_fb >= content_offset &&
-                       first_fb <= usable_size - 4U) {
-              std::uint32_t fb_hdr = 0U;
-              std::memcpy(&fb_hdr, ro.data() + first_fb, sizeof(fb_hdr));
-              if constexpr (std::endian::native == std::endian::little) {
-                fb_hdr = std::byteswap(fb_hdr);
-              }
-              const std::size_t fb_next = fb_hdr >> 16U;
-              const std::size_t fb_size = fb_hdr & 0xFFFFU;
-              if (fb_size >= 4U && fb_size <= usable_size - first_fb &&
-                  (fb_next == 0U || (fb_next >= first_fb + fb_size + 4U &&
-                                     fb_next <= usable_size - 4U))) [[likely]] {
-                std::size_t end = cell_offset + cell_size;
-                std::size_t frags = 0U;
-                std::size_t final_next = first_fb;
-                if (end + 3U >= first_fb) {
-                  frags = first_fb - end;
-                  end = first_fb + fb_size;
-                  final_next = fb_next;
-                }
-                if (frags <= fragments) [[likely]] {
-                  const bool merges = (cell_offset == content_offset);
-                  plan = LeafFreeSpacePlan{
-                      .start = cell_offset,
-                      .end = end,
-                      .prev_link = hdr + 1U,
-                      .next_link = final_next,
-                      .new_fragments = fragments - frags,
-                      .new_free_bytes = new_free,
-                      .content_offset = content_offset,
-                      .updated_content_offset = merges ? end : content_offset,
-                      .updated_first_freeblock = merges ? final_next : cell_offset,
-                      .cell_count = cell_count,
-                      .coalesced_with_prev = false,
-                      .merges_into_content = merges,
-                      .empties_root = false,
-                  };
-                  fast_free_ready = true;
-                }
-              }
-            }
-          } else {
-            return StatusKind::Fallback;
-          }
-        }
-        if (!fast_free_ready && !PlanLeafFreeSpace(ro,
-                                                   LeafFreeSpaceRequest{
-                                                       .header_offset = hdr,
-                                                       .usable_size = usable_size,
-                                                       .cell_offset = cell_offset,
-                                                       .cell_size = cell_size,
-                                                       .is_root = (depth == 0U),
-                                                       .removing_cell = true,
-                                                       .known_free_bytes = cached_free,
-                                                   },
-                                                   plan)) {
-          return StatusKind::Fallback;
-        }
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-        bool keep_leaf_bounds = false;
-        PageFrame::IndexPivotHint& leaf_hint = peek->index_pivot_hint();
-        if (!plan.empties_root && search.cell_index > 0U &&
-            search.cell_index + 1U < plan.cell_count) {
-          if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
-            const PivotHintIdentity hid{
-                .key = PivotHintKey(hint_key, kPivotTagInt64Leaf, prepared_key.desc0),
-                .cell_count = static_cast<std::uint32_t>(plan.cell_count)};
-            keep_leaf_bounds = MatchesPivotHint(leaf_hint, kPivotStateInt64Leaf, hid);
-          } else if (prepared_key.kind == PreparedIndexKey::Kind::TextBinary) {
-            const PivotHintIdentity hid{
-                .key = PivotHintKey(hint_key, kPivotTagTextLeaf, prepared_key.desc0),
-                .cell_count = static_cast<std::uint32_t>(plan.cell_count)};
-            keep_leaf_bounds = MatchesPivotHint(leaf_hint, kPivotStateTextLeaf, hid);
-          }
-        }
-#else
-        constexpr bool keep_leaf_bounds = false;
-#endif
-        const MutableByteView writable = core.pager_->TryBorrowUnpinnedWritableSlot(
-            cur_slot, cur_page,
-            keep_leaf_bounds ? Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot
-                             : Pager::UnpinnedWritableHintPolicy::PreserveHeader);
-        if (writable.empty()) {
-          return StatusKind::Fallback;
-        }
-        std::byte* const dst = writable.data();
-        if (plan.empties_root) {
-          std::memset(dst + static_cast<std::ptrdiff_t>(hdr + 1U), 0, 4U);
-          dst[hdr + 7U] = std::byte{0};
-          StoreBe16Unchecked(dst + hdr + 5U,
-                             static_cast<std::uint16_t>(usable_size == 65536U ? 0U : usable_size));
-          UpdateLeafHeaderHintWithKey(*peek, hint_key, BtreePageType::LeafIndex, hdr, 0U,
-                                      usable_size, 0U, 0U, usable_size - (hdr + 8U));
-        } else {
-          ApplyLeafFreeSpace(writable, hdr, plan);
-          const std::size_t new_count = plan.cell_count - 1U;
-          if (search.cell_index < new_count) {
-            std::memmove(dst + static_cast<std::ptrdiff_t>(ptr_off),
-                         dst + static_cast<std::ptrdiff_t>(ptr_off + 2U),
-                         2U * (new_count - search.cell_index));
-          }
-          StoreBe16Unchecked(dst + hdr + 3U, static_cast<std::uint16_t>(new_count));
-          UpdateLeafHeaderHintWithKey(*peek, hint_key, BtreePageType::LeafIndex, hdr, new_count,
-                                      plan.updated_content_offset, plan.updated_first_freeblock,
-                                      plan.new_fragments, plan.new_free_bytes);
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-          if (keep_leaf_bounds) [[likely]] {
-            leaf_hint.cell_count = static_cast<std::uint16_t>(new_count);
-            if (leaf_hint.state == kPivotStateTextLeaf) {
-              UpdateTextLeafSamplesOnDelete(leaf_hint, search.cell_index);
-            }
-            if (leaf_hint.state == kPivotStateInt64Leaf || leaf_hint.state == kPivotStateTextLeaf) {
-              RecordLastIndexLeaf(core, root_page, root_entry, cur_page, leaf_hint,
-                                  prepared_key.desc0);
-            }
-          } else if (root_entry != nullptr &&
-                     (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64 ||
-                      prepared_key.kind == PreparedIndexKey::Kind::TextBinary)) {
-            root_entry->last_index_leaf_valid = false;
-          }
-#endif
-        }
-        return StatusKind::Done;
+        return ApplyFastIndexLeafDelete(leaf_ctx);
       }
     }
     return StatusKind::Fallback;

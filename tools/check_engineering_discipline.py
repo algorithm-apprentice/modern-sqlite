@@ -22,8 +22,18 @@ RAW_BYTE_VECTOR = "std::vector<std::byte>"
 MAX_PRODUCTION_CPP_LINES = 2500
 MAX_PRODUCTION_HPP_LINES = 2200
 MAX_INTERNAL_HPP_LINES = 1200
+MAX_PRODUCTION_FUNCTION_LINES = 500
 MAX_TEST_CPP_LINES = 2500
 MAX_TEST_HPP_LINES = 2200
+
+# Explicitly exempted production functions allowed to exceed MAX_PRODUCTION_FUNCTION_LINES.
+# Only true VM bytecode interpreter dispatch loops belong here.
+FUNCTION_LINE_LIMIT_EXEMPTIONS: dict[tuple[str, str], str] = {
+    (
+        "src/vm/vm_fast_ops_exec.cpp",
+        "TryRunFastOps",
+    ): "VM fast-op bytecode interpreter dispatch loop",
+}
 
 # Acyclic CMake layer DAG matching docs/architecture.md and CMakeLists.txt.
 # Each layer maps to the exact set of direct+transitive lower layers its sources/headers may include.
@@ -367,6 +377,348 @@ def check_production_tu_line_limits(root: Path = ROOT) -> list[str]:
     return errors
 
 
+_NS_DECL_RE = re.compile(r"^(?:inline\s+)?namespace\b")
+_EXTERN_LINKAGE_RE = re.compile(r"^extern\b")
+_TYPE_DEF_RE = re.compile(r"\b(?:struct|class|enum|union)\b")
+_ATTR_RE = re.compile(r"\[\[[^\]]*\]\]")
+_ALIGNAS_RE = re.compile(r"\balignas\s*\([^)]*\)")
+_FUNC_NAME_RE = re.compile(
+    r"(operator\s*(?:\(\)|\[\]|new\[\]|delete\[\]|new|delete|<=>|<<=|>>=|->\*|->|[+\-*/%^&|~!=<>]=?|&&|\|\||\+\+|--|,)"
+    r"|[A-Za-z_~][A-Za-z0-9_]*)\s*$"
+)
+_CONTROL_KEYWORDS = frozenset({"if", "for", "while", "switch", "catch", "else", "do"})
+
+
+def _strip_cpp_comments_and_strings(text: str) -> str:
+    """Strip C++ comments, preprocessor lines, and string/char literals while preserving line numbers
+    and safely skipping C++14/23 numeric digit separators like 50'000U or 0xFF'FF."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    at_line_start = True
+    while i < n:
+        ch = text[i]
+        # Preprocessor directive line (with optional backslash line continuations)
+        if at_line_start and ch == "#":
+            while i < n:
+                if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
+                    out.append("\n")
+                    i += 2
+                    continue
+                if text[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                    break
+                i += 1
+            at_line_start = True
+            continue
+        if ch == "\n":
+            out.append("\n")
+            at_line_start = True
+            i += 1
+            continue
+        if ch not in (" ", "\t", "\r"):
+            at_line_start = False
+        # Line comment
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            out.append(" ")
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        # Block comment
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out.append(" ")
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            continue
+        # Raw string literal R"delim(...)delim"
+        if ch == "R" and i + 1 < n and text[i + 1] == '"':
+            j = i + 2
+            while j < n and text[j] != "(" and text[j] != "\n":
+                j += 1
+            if j < n and text[j] == "(":
+                delim = text[i + 2 : j]
+                end_marker = f'){delim}"'
+                end_pos = text.find(end_marker, j + 1)
+                if end_pos != -1:
+                    out.append(" ")
+                    out.append("\n" * text[i : end_pos + len(end_marker)].count("\n"))
+                    i = end_pos + len(end_marker)
+                    continue
+        # Numeric literal (pp-number): consume digit separators like 50'000U / 0xFF'FF / 1.5e+1'0
+        if ch.isdigit() and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                if c in ("e", "E", "p", "P") and i + 1 < n and text[i + 1] in ("+", "-"):
+                    out.append(c)
+                    out.append(text[i + 1])
+                    i += 2
+                elif c.isalnum() or c in ("_", "'", "."):
+                    out.append(c)
+                    i += 1
+                else:
+                    break
+            continue
+        # Normal string or character literal
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    if i + 1 < n and text[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                elif text[i] == quote:
+                    i += 1
+                    break
+                else:
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_leading_templates(header: str) -> str:
+    s = header.lstrip()
+    while s.startswith("template"):
+        rest = s[len("template") :].lstrip()
+        if not rest.startswith("<"):
+            break
+        depth = 0
+        end = -1
+        for idx, ch in enumerate(rest):
+            if ch == "<":
+                depth += 1
+            elif ch == ">":
+                depth -= 1
+                if depth == 0:
+                    end = idx
+                    break
+        if end == -1:
+            break
+        s = rest[end + 1 :].lstrip()
+    return s
+
+
+def _classify_declaration_header(header: str) -> tuple[str, str]:
+    """Classify the declaration header immediately before `{` at namespace/type scope.
+    Returns (kind, fn_name) where kind is one of: 'ns', 'type', 'fn', 'block'."""
+    h = _ATTR_RE.sub(" ", header)
+    h = _ALIGNAS_RE.sub(" ", h)
+    h = _strip_leading_templates(h).strip()
+    if not h:
+        return ("block", "")
+    # Strip leading access specifiers (e.g. `public: void Foo()`)
+    while True:
+        m = re.match(r"^(?:public|private|protected)\s*:\s*", h)
+        if not m:
+            break
+        h = _strip_leading_templates(h[m.end() :]).strip()
+    if not h:
+        return ("block", "")
+    if _NS_DECL_RE.match(h) and "(" not in h:
+        return ("ns", "")
+    if _EXTERN_LINKAGE_RE.match(h) and "(" not in h:
+        return ("ns", "")
+
+    # Find top-level parentheses and check for top-level `=` before any `(`.
+    paren_depth = 0
+    angle_depth = 0
+    first_open = -1
+    matching_close = -1
+    for idx, ch in enumerate(h):
+        if ch == "(":
+            if paren_depth == 0 and first_open == -1:
+                first_open = idx
+            paren_depth += 1
+        elif ch == ")":
+            if paren_depth > 0:
+                paren_depth -= 1
+                if paren_depth == 0 and matching_close == -1:
+                    matching_close = idx
+        elif paren_depth == 0:
+            if ch == "<":
+                angle_depth += 1
+            elif ch == ">" and angle_depth > 0:
+                angle_depth -= 1
+            elif ch == "=" and first_open == -1 and angle_depth == 0:
+                # Variable initializer like `const Foo x = { ... }` or `const auto fn = ...`
+                return ("block", "")
+
+    if first_open == -1 or matching_close == -1:
+        if _TYPE_DEF_RE.search(h):
+            return ("type", "")
+        return ("block", "")
+
+    prefix = h[:first_open].strip()
+    # Reject control statements or variable initializers `Foo x(1){}`
+    first_word_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\b", prefix)
+    if first_word_m and first_word_m.group(1) in _CONTROL_KEYWORDS:
+        return ("block", "")
+
+    # Check if there is a top-level `=` outside `(...)` (e.g. `auto f = Foo() { ... }` isn't valid,
+    # while `int f(int a = {})` has `=` inside parens). Also handle `operator=` / `operator==`.
+    # Reject class/struct definition where `(` only appeared in a base-class decltype(...)!
+    if re.match(r"^(?:struct|class|enum|union)\b", prefix) and ":" in prefix:
+        return ("type", "")
+
+    # Strip trailing template arguments on function name like `Foo<T>(`
+    name_prefix = prefix
+    if name_prefix.endswith(">"):
+        depth = 0
+        for idx in range(len(name_prefix) - 1, -1, -1):
+            if name_prefix[idx] == ">":
+                depth += 1
+            elif name_prefix[idx] == "<":
+                depth -= 1
+                if depth == 0:
+                    name_prefix = name_prefix[:idx].rstrip()
+                    break
+    m = _FUNC_NAME_RE.search(name_prefix)
+    fn_name = m.group(1) if m else "<unknown>"
+    return ("fn", fn_name)
+
+
+def check_production_function_line_limits(
+    root: Path = ROOT,
+    exemptions: dict[tuple[str, str], str] | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    allowed = FUNCTION_LINE_LIMIT_EXEMPTIONS if exemptions is None else exemptions
+    src_dir = root / "src"
+    if not src_dir.is_dir():
+        return errors
+    for path in sorted(src_dir.rglob("*.cpp")):
+        rel = path.relative_to(root).as_posix()
+        raw_text = path.read_text(encoding="utf-8")
+        cleaned = _strip_cpp_comments_and_strings(raw_text)
+
+        stack: list[str] = []
+        fn_start: int | None = None
+        fn_name = ""
+        decl_chars: list[str] = []
+        paren_depth = 0
+        line_no = 1
+        in_ctor_init = False
+        n = len(cleaned)
+        i = 0
+
+        while i < n:
+            ch = cleaned[i]
+            if ch == "\n":
+                line_no += 1
+                if fn_start is None:
+                    decl_chars.append(" ")
+                i += 1
+                continue
+
+            if fn_start is not None:
+                if ch == "{":
+                    stack.append("block")
+                elif ch == "}":
+                    if stack:
+                        popped = stack.pop()
+                        if popped == "fn":
+                            fn_lines = line_no - fn_start + 1
+                            if (
+                                fn_lines > MAX_PRODUCTION_FUNCTION_LINES
+                                and (rel, fn_name) not in allowed
+                            ):
+                                errors.append(
+                                    f"{rel}:{fn_start}: function '{fn_name}' is {fn_lines} lines, "
+                                    f"exceeding the {MAX_PRODUCTION_FUNCTION_LINES}-line function limit"
+                                )
+                            fn_start = None
+                            fn_name = ""
+                            decl_chars.clear()
+                            paren_depth = 0
+                            in_ctor_init = False
+                i += 1
+                continue
+
+            # Outside any function body: track declaration buffer when inside ns/type scopes.
+            at_decl_scope = all(kind in ("ns", "type") for kind in stack)
+            if ch == "(":
+                paren_depth += 1
+                if at_decl_scope:
+                    decl_chars.append(ch)
+            elif ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                if at_decl_scope:
+                    decl_chars.append(ch)
+            elif ch == ":" and at_decl_scope and paren_depth == 0:
+                # Distinguish `::` scope resolution from constructor member-initializer `:`
+                prev_c = cleaned[i - 1] if i > 0 else ""
+                next_c = cleaned[i + 1] if i + 1 < n else ""
+                if prev_c != ":" and next_c != ":":
+                    header_so_far = "".join(decl_chars).strip()
+                    if header_so_far.endswith(")"):
+                        in_ctor_init = True
+                decl_chars.append(ch)
+            elif ch == ";" and paren_depth == 0:
+                decl_chars.clear()
+                in_ctor_init = False
+            elif ch == "{":
+                if at_decl_scope and paren_depth > 0:
+                    # Brace inside parameter list (e.g. default argument `= {}`)
+                    stack.append("param_brace")
+                    decl_chars.append(ch)
+                elif at_decl_scope and in_ctor_init:
+                    # Check whether this `{` is a member initializer `member_{...}` or the ctor body `{`.
+                    tail = "".join(decl_chars).rstrip()
+                    if tail and (tail[-1].isalnum() or tail[-1] == "_"):
+                        stack.append("init_brace")
+                        decl_chars.append(ch)
+                    else:
+                        kind, name = _classify_declaration_header("".join(decl_chars))
+                        decl_chars.clear()
+                        in_ctor_init = False
+                        if kind == "fn":
+                            fn_start = line_no
+                            fn_name = name
+                            stack.append("fn")
+                        else:
+                            stack.append(kind)
+                elif at_decl_scope:
+                    kind, name = _classify_declaration_header("".join(decl_chars))
+                    decl_chars.clear()
+                    in_ctor_init = False
+                    if kind == "fn":
+                        fn_start = line_no
+                        fn_name = name
+                        stack.append("fn")
+                    else:
+                        stack.append(kind)
+                else:
+                    stack.append("block")
+            elif ch == "}":
+                if stack:
+                    popped = stack.pop()
+                    if popped in ("param_brace", "init_brace"):
+                        decl_chars.append(ch)
+                    else:
+                        decl_chars.clear()
+                        paren_depth = 0
+                        in_ctor_init = False
+            else:
+                if at_decl_scope:
+                    decl_chars.append(ch)
+            i += 1
+    return errors
+
+
 def check_test_tu_line_limits(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
     tests_dir = root / "tests"
@@ -416,6 +768,7 @@ def main() -> int:
     for path in BTREE_WRITER_TESTS:
         errors.extend(check_byte_ownership(path))
     errors.extend(check_production_tu_line_limits())
+    errors.extend(check_production_function_line_limits())
     errors.extend(check_test_tu_line_limits())
     errors.extend(check_architecture_dag())
 

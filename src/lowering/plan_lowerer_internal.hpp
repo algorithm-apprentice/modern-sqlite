@@ -647,6 +647,10 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
       const StreamingCorePlan& core, JoinedRowConsumer consume, bool always_stops,
       std::optional<Label> final_completion, std::optional<RelationId> membership,
       std::optional<TopNId> ordered_top_n = {});
+  [[nodiscard]] LoweringResult<void> EmitStreamingRowIdLookupRows(
+      const StreamingCorePlan& core, CursorId cursor, Label unpositioned_completion,
+      std::optional<Label> positioned_completion, std::optional<Label> consumed_completion,
+      StreamingCursorConsumer consume);
   [[nodiscard]] LoweringResult<void> EmitStreamingCursorRowsImpl(
       const StreamingCorePlan& core, Label unpositioned_completion,
       std::optional<Label> positioned_completion, std::optional<Label> consumed_completion,
