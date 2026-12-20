@@ -771,6 +771,42 @@ void Vm::Impl::InitWindowSubtypeTracking() noexcept {
     }
   }
 }
+Status Vm::Impl::RecordRelationRowSubtypesSlow(WindowRelationSubtypeState& st,
+                                               std::span<const SqlValue> values) noexcept {
+  try {
+    if (st.subtypes.empty()) {
+      bool any_nonzero = false;
+      for (const SqlValue& v : values) {
+        if (v.subtype() != 0U) {
+          any_nonzero = true;
+          break;
+        }
+      }
+      if (!any_nonzero) {
+        ++st.row_count;
+        return {};
+      }
+      st.field_count = static_cast<std::uint32_t>(values.size());
+      if (st.field_count != 0U &&
+          st.row_count > (std::numeric_limits<std::size_t>::max() / st.field_count) - 1U) {
+        return std::unexpected(Error::OutOfMemory());
+      }
+      st.subtypes.assign(st.row_count * st.field_count, 0U);
+    } else if (st.field_count != 0U &&
+               st.row_count >= std::numeric_limits<std::size_t>::max() / st.field_count) {
+      return std::unexpected(Error::OutOfMemory());
+    }
+    for (std::size_t i = 0U; i < st.field_count; ++i) {
+      st.subtypes.push_back(i < values.size() ? values[i].subtype() : 0U);
+    }
+    ++st.row_count;
+    return {};
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
 void Vm::Impl::MoveRegisters(RegisterId first_input, RegisterId first_output,
                              std::uint32_t count) noexcept {
   for (std::uint32_t index = 0; index < count; ++index) {

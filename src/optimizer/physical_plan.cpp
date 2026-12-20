@@ -1,5 +1,105 @@
 #include "physical_plan_internal.hpp"
 
+namespace modern_sqlite::optimizer_detail {
+
+void PhysicalPlanPool::HarvestQuery(PhysicalQueryPlan& query) noexcept {
+  constexpr std::size_t kIndexScanIdx = PayloadIndexOf<PhysicalIndexScanNode>();
+  constexpr std::size_t kJoinIdx = PayloadIndexOf<PhysicalNestedLoopJoinNode>();
+  constexpr std::size_t kFilterIdx = PayloadIndexOf<PhysicalFilterNode>();
+  constexpr std::size_t kAdvOrderIdx = PayloadIndexOf<PhysicalAdvancedOrderNode>();
+  const bool need_node_harvest =
+      index_equalities.capacity() == 0U || join_predicates_count < join_predicates.size() ||
+      filter_predicates.capacity() == 0U || filter_sources.capacity() == 0U ||
+      order_terms_count < order_terms.size();
+  if (need_node_harvest) {
+    for (PhysicalNode& node : query.nodes) {
+      switch (node.payload.index()) {
+        case kIndexScanIdx: {
+          auto& idx = *std::get_if<kIndexScanIdx>(&node.payload);
+          if (index_equalities.capacity() == 0U && idx.equalities.capacity() > 0U &&
+              idx.equalities.capacity() <= 8U) {
+            idx.equalities.clear();
+            index_equalities = std::move(idx.equalities);
+          }
+          break;
+        }
+        case kJoinIdx: {
+          auto& join = *std::get_if<kJoinIdx>(&node.payload);
+          if (join_predicates_count < join_predicates.size() && join.predicates.capacity() > 0U &&
+              join.predicates.capacity() <= 16U) {
+            join.predicates.clear();
+            join_predicates[join_predicates_count++] = std::move(join.predicates);
+          }
+          break;
+        }
+        case kFilterIdx: {
+          auto& filt = *std::get_if<kFilterIdx>(&node.payload);
+          if (filter_predicates.capacity() == 0U && filt.predicates.capacity() > 0U &&
+              filt.predicates.capacity() <= 16U) {
+            filt.predicates.clear();
+            filter_predicates = std::move(filt.predicates);
+          }
+          if (filter_sources.capacity() == 0U && filt.predicate_sources.capacity() > 0U &&
+              filt.predicate_sources.capacity() <= 16U) {
+            filt.predicate_sources.clear();
+            filter_sources = std::move(filt.predicate_sources);
+          }
+          break;
+        }
+        case kAdvOrderIdx: {
+          auto& adv = *std::get_if<kAdvOrderIdx>(&node.payload);
+          if (order_terms_count < order_terms.size() && adv.terms.capacity() > 0U &&
+              adv.terms.capacity() <= 16U) {
+            adv.terms.clear();
+            order_terms[order_terms_count++] = std::move(adv.terms);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+  if (!query.core_orders.empty()) {
+    PhysicalCoreOrderPlan& first = query.core_orders.front();
+    if (order_key_values.capacity() == 0U && first.layout.key_values.capacity() > 0U &&
+        first.layout.key_values.capacity() <= 16U) {
+      first.layout.key_values.clear();
+      order_key_values = std::move(first.layout.key_values);
+    }
+    if (order_payload_values.capacity() == 0U && first.layout.payload_values.capacity() > 0U &&
+        first.layout.payload_values.capacity() <= 32U) {
+      first.layout.payload_values.clear();
+      order_payload_values = std::move(first.layout.payload_values);
+    }
+    if (order_output_fields.capacity() == 0U && first.layout.output_fields.capacity() > 0U &&
+        first.layout.output_fields.capacity() <= 32U) {
+      first.layout.output_fields.clear();
+      order_output_fields = std::move(first.layout.output_fields);
+    }
+    if (order_terms_count < order_terms.size() && first.terms.capacity() > 0U &&
+        first.terms.capacity() <= 16U) {
+      first.terms.clear();
+      order_terms[order_terms_count++] = std::move(first.terms);
+    }
+  }
+  if (query.root_core_access.has_value()) {
+    auto& first_src = query.root_core_access->source_order;
+    if (source_order.capacity() == 0U && first_src.capacity() > 0U && first_src.capacity() <= 16U) {
+      first_src.clear();
+      source_order = std::move(first_src);
+    }
+  } else if (!query.core_accesses.empty()) {
+    auto& first_src = query.core_accesses.front().source_order;
+    if (source_order.capacity() == 0U && first_src.capacity() > 0U && first_src.capacity() <= 16U) {
+      first_src.clear();
+      source_order = std::move(first_src);
+    }
+  }
+}
+
+}  // namespace modern_sqlite::optimizer_detail
+
 namespace modern_sqlite {
 
 struct PhysicalPlan::Impl {
