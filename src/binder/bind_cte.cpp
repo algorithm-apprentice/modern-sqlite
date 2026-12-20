@@ -517,12 +517,13 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
           }
         }
       };
+      auto* const recursive_table = frame.allow_recursive_from ? ActiveRecursiveTable() : nullptr;
       const RestoreDirectFrom restore_direct{
           .binder = *this,
-          .active = frame.allow_recursive_from && ActiveRecursiveTable() != nullptr,
+          .active = recursive_table != nullptr,
       };
-      if (restore_direct.active) {
-        ActiveRecursiveTable()->direct_from_allowed = true;
+      if (recursive_table != nullptr) {
+        recursive_table->direct_from_allowed = true;
       }
       if (auto prepared = PrepareSelectCoreSources(*select, *frame.prepared, pending_error);
           !prepared.has_value()) {
