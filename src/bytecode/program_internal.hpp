@@ -730,6 +730,17 @@ struct OwnedBytesSummary {
                                                            OwnedByteMeasure measure);
 [[nodiscard]] OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
                                                          const ProgramLimits& limits) noexcept;
+struct TrustedBuilderSummary {
+  std::uint64_t peek_disqualified_mask = 0U;
+  std::uint64_t compare_collation_mask = 0U;
+  bool compare_collation_overflow = false;
+  bool has_scalar_calls = false;
+};
+
+[[nodiscard]] bool TryFinalizeTrustedSimpleRead(ProgramInput& input, ProgramLimits limits,
+                                                const TrustedBuilderSummary& tracked,
+                                                ProgramAnalysis& out) noexcept;
+
 [[nodiscard]] bool TryVerifySimpleReadBuilderFrontDoor(const ProgramInput& input,
                                                        const ProgramLimits& limits,
                                                        OwnedBytesSummary& owned_out,

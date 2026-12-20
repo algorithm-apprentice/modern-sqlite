@@ -53,7 +53,8 @@ class RecycledProgramStorage final {
                                                    ProgramLimits limits = {});
 
   [[nodiscard]] ProgramResult<std::shared_ptr<BytecodeProgram>> BuildShared(
-      ProgramBuilder&& builder, std::vector<ResultColumnMetadata> result_columns);
+      ProgramBuilder&& builder, std::vector<ResultColumnMetadata> result_columns,
+      ProgramVerificationMode verification = ProgramVerificationMode::Full);
 
   [[nodiscard]] std::vector<ResultColumnMetadata> TakeResultColumnsBuffer() noexcept;
   [[nodiscard]] std::vector<CursorFieldSource> TakeCursorFieldsBuffer(

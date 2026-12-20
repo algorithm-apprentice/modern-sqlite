@@ -213,6 +213,7 @@ struct StatementLoweringState {
   // Borrows the active logical definition's stack-local traversal.
   OnceGenerationTraversal* once_generation = nullptr;
   RecycledProgramStorage* program_pool = nullptr;
+  ProgramVerificationMode verification = ProgramVerificationMode::Full;
 };
 
 struct RestoreExpressionRegisterOwner {

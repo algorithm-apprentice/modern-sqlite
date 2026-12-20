@@ -677,6 +677,10 @@ ProgramBuilder::ProgramBuilder(ProgramBuilder&& other) noexcept
       label_patches_on_heap_(std::exchange(other.label_patches_on_heap_, false)),
       label_address_count_(std::exchange(other.label_address_count_, 0U)),
       label_addresses_on_heap_(std::exchange(other.label_addresses_on_heap_, false)),
+      peek_disqualified_mask_(std::exchange(other.peek_disqualified_mask_, 0U)),
+      compare_collation_mask_(std::exchange(other.compare_collation_mask_, 0U)),
+      compare_collation_overflow_(std::exchange(other.compare_collation_overflow_, false)),
+      has_scalar_calls_(std::exchange(other.has_scalar_calls_, false)),
       cold_(std::move(other.cold_)) {
   if (borrowed_slot_ != nullptr) {
     input_ = &borrowed_slot_->input_;
@@ -725,6 +729,10 @@ ProgramBuilder& ProgramBuilder::operator=(ProgramBuilder&& other) noexcept {
         inline_label_addresses_[i] = other.inline_label_addresses_[i];
       }
     }
+    peek_disqualified_mask_ = std::exchange(other.peek_disqualified_mask_, 0U);
+    compare_collation_mask_ = std::exchange(other.compare_collation_mask_, 0U);
+    compare_collation_overflow_ = std::exchange(other.compare_collation_overflow_, false);
+    has_scalar_calls_ = std::exchange(other.has_scalar_calls_, false);
     cold_ = std::move(other.cold_);
   }
   return *this;
@@ -1486,6 +1494,40 @@ ProgramResult<void> ProgramBuilder::BindLabel(Label label) {
   return {};
 }
 
+void ProgramBuilder::NoteSummaryForInstruction(const Instruction& instruction) noexcept {
+  switch (InstructionKindOf(instruction)) {
+    case InstructionKind::Compare:
+      NoteSummaryForOp(InstructionGet<CompareInstruction>(instruction));
+      break;
+    case InstructionKind::CallScalar:
+      NoteSummaryForOp(InstructionGet<CallScalarInstruction>(instruction));
+      break;
+    case InstructionKind::CallColumnScalar:
+      NoteSummaryForOp(InstructionGet<CallColumnScalarInstruction>(instruction));
+      break;
+    case InstructionKind::Rewind:
+      NoteSummaryForOp(InstructionGet<RewindInstruction>(instruction));
+      break;
+    case InstructionKind::Last:
+      NoteSummaryForOp(InstructionGet<LastInstruction>(instruction));
+      break;
+    case InstructionKind::Next:
+      NoteSummaryForOp(InstructionGet<NextInstruction>(instruction));
+      break;
+    case InstructionKind::Previous:
+      NoteSummaryForOp(InstructionGet<PreviousInstruction>(instruction));
+      break;
+    case InstructionKind::SeekRowId:
+      NoteSummaryForOp(InstructionGet<SeekRowIdInstruction>(instruction));
+      break;
+    case InstructionKind::SeekTableRowId:
+      NoteSummaryForOp(InstructionGet<SeekTableRowIdInstruction>(instruction));
+      break;
+    default:
+      break;
+  }
+}
+
 ProgramResult<InstructionAddress> ProgramBuilder::AppendInstruction(
     const Instruction& instruction) {
   if (fast_insn_remaining_ != 0U) [[likely]] {
@@ -1493,6 +1535,7 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendInstruction(
         InstructionAddress(static_cast<std::uint32_t>(input_->instructions.size()));
     --fast_insn_remaining_;
     owned_bytes_ += sizeof(Instruction);
+    NoteSummaryForInstruction(instruction);
     input_->instructions.push_back(instruction);
     return address;
   }
@@ -1515,6 +1558,7 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendInstruction(
     RefreshFastInsnRemaining();
     throw;
   }
+  NoteSummaryForInstruction(instruction);
   RefreshFastInsnRemaining();
   return address;
 }
@@ -1527,6 +1571,7 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched(const Instructio
     const auto idx = static_cast<std::uint32_t>(input_->instructions.size());
     --fast_insn_remaining_;
     owned_bytes_ += sizeof(Instruction);
+    NoteSummaryForInstruction(instruction);
     input_->instructions.push_back(instruction);
     inline_label_patches_[label_patch_count_++] = LabelPatch{
         .instruction_index = idx,

@@ -903,7 +903,8 @@ LowerPlanSharedResult PlanLowerer::RunReadShared() {
   }
   auto built = ConvertProgramResult(
       statement_.program_pool != nullptr
-          ? statement_.program_pool->BuildShared(std::move(AssumeValue(builder_)), std::move(*cols))
+          ? statement_.program_pool->BuildShared(std::move(AssumeValue(builder_)), std::move(*cols),
+                                                 statement_.verification)
           : std::move(AssumeValue(builder_)).BuildShared(std::move(*cols)),
       "lowered bytecode failed verification");
   if (!built.has_value()) {
@@ -1640,7 +1641,8 @@ LowerPlanSharedResult LowerPlanShared(const PhysicalPlan& plan, ProgramLimits li
 }
 
 LowerPlanSharedResult LowerPlanSharedReusing(RecycledProgramStorage& pool, const PhysicalPlan& plan,
-                                             ProgramLimits limits) {
+                                             ProgramLimits limits,
+                                             ProgramVerificationMode verification) {
   if (!plan.valid()) {
     return std::unexpected(PlanLoweringError{
         .code = PlanLoweringErrorCode::InvalidInput,
@@ -1649,6 +1651,7 @@ LowerPlanSharedResult LowerPlanSharedReusing(RecycledProgramStorage& pool, const
   }
   lowering_detail::StatementLoweringState state;
   state.program_pool = &pool;
+  state.verification = verification;
   return lowering_detail::PlanLowerer(plan, limits, state).RunReadShared();
 }
 
