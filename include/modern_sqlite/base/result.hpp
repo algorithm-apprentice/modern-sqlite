@@ -108,6 +108,12 @@ enum class SqliteCodeMappingError {
 
 class Error final {
  public:
+  Error(const Error& other);
+  Error(Error&& other) noexcept;
+  Error& operator=(const Error& other);
+  Error& operator=(Error&& other) noexcept;
+  ~Error() noexcept;
+
   [[nodiscard]] static Error Create(
       ErrorCode code, std::string message,
       std::source_location location = std::source_location::current());
@@ -221,15 +227,8 @@ class Error final {
       const Error& cleanup, std::string_view context,
       std::source_location location = std::source_location::current()) const noexcept;
 
-  [[nodiscard]] Error WithErrorOffset(int offset) && noexcept {
-    error_offset_ = offset;
-    return std::move(*this);
-  }
-  [[nodiscard]] Error WithErrorOffset(int offset) const& {
-    Error copy = *this;
-    copy.error_offset_ = offset;
-    return copy;
-  }
+  [[nodiscard]] Error WithErrorOffset(int offset) && noexcept;
+  [[nodiscard]] Error WithErrorOffset(int offset) const&;
 
   [[nodiscard]] ErrorCode code() const noexcept { return code_; }
   [[nodiscard]] int primary_sqlite_code() const noexcept { return ToSqlitePrimaryCode(code_); }

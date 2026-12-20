@@ -8,6 +8,7 @@
 #include <expected>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace modern_sqlite {
@@ -15,6 +16,18 @@ namespace {
 
 static_assert(std::same_as<Result<int>, std::expected<int, Error>>);
 static_assert(std::same_as<Status, std::expected<void, Error>>);
+static_assert(!std::is_default_constructible_v<Error>);
+static_assert(std::is_copy_constructible_v<Error>);
+static_assert(std::is_copy_assignable_v<Error>);
+static_assert(std::is_nothrow_move_constructible_v<Error>);
+static_assert(std::is_nothrow_move_assignable_v<Error>);
+static_assert(std::is_nothrow_destructible_v<Error>);
+static_assert(std::is_nothrow_move_constructible_v<Status>);
+static_assert(std::is_nothrow_move_assignable_v<Status>);
+static_assert(std::is_nothrow_move_constructible_v<Result<int>>);
+static_assert(std::is_nothrow_move_assignable_v<Result<int>>);
+static_assert(noexcept(std::declval<Error&&>().WithErrorOffset(0)));
+static_assert(!noexcept(std::declval<const Error&>().WithErrorOffset(0)));
 
 constexpr int ExtendedSqliteCode(int primary_code, int extension) {
   return primary_code + (extension * 256);
@@ -222,6 +235,81 @@ TEST(Error, NamedNoexceptFactoriesAndWithCleanupFailurePreserveCodeAndLocation) 
   EXPECT_EQ(516, combined.sqlite_code());
   EXPECT_EQ("primary abort; rollback failed with io: disk sync failed", combined.message());
   EXPECT_EQ(cleanup_line, combined.location().line());
+}
+
+TEST(Error, OutOfLineSpecialMembersAndWithErrorOffsetPreserveState) {
+  constexpr int kExtendedCode = ExtendedSqliteCode(19, 8);
+  const std::string long_message(128U, 'x');
+  const std::uint_least32_t expected_line = __LINE__ + 1;
+  const auto mapped = Error::FromSqliteCode(kExtendedCode, long_message);
+  ASSERT_TRUE(mapped.has_value());
+  const Error original = mapped->WithErrorOffset(11);
+  EXPECT_EQ(11, original.error_offset());
+  EXPECT_EQ(kExtendedCode, original.sqlite_code());
+  EXPECT_EQ(expected_line, original.location().line());
+
+  Error copied(original);
+  EXPECT_EQ(ErrorCode::Constraint, copied.code());
+  EXPECT_EQ(kExtendedCode, copied.sqlite_code());
+  EXPECT_EQ(11, copied.error_offset());
+  EXPECT_EQ(long_message, copied.message());
+  EXPECT_EQ(expected_line, copied.location().line());
+
+  const Error& self_ref = copied;
+  copied = self_ref;
+  EXPECT_EQ(kExtendedCode, copied.sqlite_code());
+  EXPECT_EQ(11, copied.error_offset());
+  EXPECT_EQ(long_message, copied.message());
+
+  copied = Error::Generic("short");
+  EXPECT_EQ(ErrorCode::Generic, copied.code());
+  copied = original;
+  EXPECT_EQ(ErrorCode::Constraint, copied.code());
+  EXPECT_EQ(kExtendedCode, copied.sqlite_code());
+  EXPECT_EQ(11, copied.error_offset());
+  EXPECT_EQ(long_message, copied.message());
+  EXPECT_EQ(expected_line, copied.location().line());
+
+  const Error with_lvalue_offset = original.WithErrorOffset(17);
+  EXPECT_EQ(11, original.error_offset());
+  EXPECT_EQ(17, with_lvalue_offset.error_offset());
+  EXPECT_EQ(kExtendedCode, with_lvalue_offset.sqlite_code());
+  EXPECT_EQ(long_message, with_lvalue_offset.message());
+  EXPECT_EQ(expected_line, with_lvalue_offset.location().line());
+
+  Error moved(std::move(copied));
+  EXPECT_EQ(ErrorCode::Constraint, moved.code());
+  EXPECT_EQ(kExtendedCode, moved.sqlite_code());
+  EXPECT_EQ(11, moved.error_offset());
+  EXPECT_EQ(long_message, moved.message());
+  EXPECT_EQ(expected_line, moved.location().line());
+
+  copied = Error::Io("reassigned after move");
+  EXPECT_EQ(ErrorCode::Io, copied.code());
+  EXPECT_EQ("reassigned after move", copied.message());
+
+  Error move_assigned = Error::Io("io");
+  move_assigned = std::move(moved).WithErrorOffset(42);
+  EXPECT_EQ(ErrorCode::Constraint, move_assigned.code());
+  EXPECT_EQ(kExtendedCode, move_assigned.sqlite_code());
+  EXPECT_EQ(42, move_assigned.error_offset());
+  EXPECT_EQ(long_message, move_assigned.message());
+  EXPECT_EQ(expected_line, move_assigned.location().line());
+
+  Status failed_status = std::unexpected(original);
+  const Status copied_status = failed_status;
+  ASSERT_FALSE(copied_status.has_value());
+  EXPECT_EQ(11, copied_status.error().error_offset());
+  EXPECT_EQ(kExtendedCode, copied_status.error().sqlite_code());
+  failed_status = Status{};
+  EXPECT_TRUE(failed_status.has_value());
+
+  Result<int> failed = std::unexpected(std::move(move_assigned));
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(42, failed.error().error_offset());
+  EXPECT_EQ(kExtendedCode, failed.error().sqlite_code());
+  EXPECT_EQ(long_message, failed.error().message());
+  EXPECT_EQ(expected_line, failed.error().location().line());
 }
 
 }  // namespace

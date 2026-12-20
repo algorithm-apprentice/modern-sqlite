@@ -87,6 +87,23 @@ constexpr int kSqliteDone = 101;
 
 }  // namespace
 
+Error::Error(const Error&) = default;
+Error::Error(Error&&) noexcept = default;
+Error& Error::operator=(const Error&) = default;
+Error& Error::operator=(Error&&) noexcept = default;
+Error::~Error() noexcept = default;
+
+Error Error::WithErrorOffset(int offset) && noexcept {
+  error_offset_ = offset;
+  return std::move(*this);
+}
+
+Error Error::WithErrorOffset(int offset) const& {
+  Error copy = *this;
+  copy.error_offset_ = offset;
+  return copy;
+}
+
 Error Error::Create(ErrorCode code, std::string message, std::source_location location) {
   return Error{
       code,
