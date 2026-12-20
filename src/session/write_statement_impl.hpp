@@ -5,7 +5,11 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "modern_sqlite/binder/bound_statement.hpp"
@@ -16,6 +20,7 @@
 #include "prepared_statement_cache.hpp"
 #include "session_internal.hpp"
 #include "write_session_attached.hpp"
+#include "write_session_ddl_helpers.hpp"
 #include "write_session_drop_ctas.hpp"
 #include "write_session_explain.hpp"
 #include "write_session_state.hpp"
@@ -26,6 +31,24 @@ namespace modern_sqlite {
 
 struct WriteStatement::Impl final {
   using StatementExecution = session_detail::PreparedStatementExecution;
+
+  struct FastStepError final {
+    std::optional<Error> begin_error;
+    std::optional<Error> end_error;
+  };
+
+  struct StatementVtabSavepointGuard final {
+    WriteSession::State* state = nullptr;
+    int savepoint_id = session_detail::kStatementTriggerVtabSavepointId;
+    std::size_t created_watermark = 0U;
+    std::size_t dropped_watermark = 0U;
+    bool armed = false;
+
+    void Release() noexcept;
+    void RollbackAndRelease() noexcept;
+    void Disarm() noexcept { armed = false; }
+    ~StatementVtabSavepointGuard() noexcept { RollbackAndRelease(); }
+  };
 
   Impl(std::shared_ptr<WriteSession::State> shared_state, std::string retained_sql,
        session_detail::CompiledStatement compiled, bool allow_vtabs = true) noexcept;
@@ -65,7 +88,10 @@ struct WriteStatement::Impl final {
   [[nodiscard]] Status ExecuteTransactionCommand();
   [[nodiscard]] Result<WriteStep> ContinueFailedRollback();
   [[nodiscard]] Result<WriteStep> Step();
+  [[nodiscard]] bool TryStepFast(WriteStep& out, std::span<const SqlValue>* row_out = nullptr,
+                                 FastStepError* fast_err = nullptr) noexcept;
   [[nodiscard]] Result<WriteStep> StepPragmaHeaderWrite();
+  [[nodiscard]] Result<WriteStep> StepPragmaAutoVacuumWrite();
   [[nodiscard]] Result<WriteStep> StepAlterTable(bool already_recompiled = false);
   [[nodiscard]] Result<WriteStep> StepDropObject(bool already_recompiled = false);
   [[nodiscard]] Result<WriteStep> StepTempSchemaDdl(bool already_recompiled = false);
@@ -74,6 +100,8 @@ struct WriteStatement::Impl final {
   [[nodiscard]] Result<WriteStep> StepVirtualTableMutation(bool already_recompiled = false);
   [[nodiscard]] Result<WriteStep> StepCreateTableAsSelect(bool already_recompiled = false);
   [[nodiscard]] Result<WriteStep> StepTriggered(bool already_recompiled = false);
+  [[nodiscard]] Result<WriteStep> StepAttachDetach();
+  [[nodiscard]] Result<WriteStep> StepVacuum();
   [[nodiscard]] Status ReprepareAfterSchemaError(const Error& primary);
   [[nodiscard]] Result<WriteStep> StepExecution();
   [[nodiscard]] Result<WriteStep> FinishSteppedExecution(Result<VmStep> stepped);
@@ -84,6 +112,49 @@ struct WriteStatement::Impl final {
   void FinalizeNoThrow(std::shared_ptr<WriteSession::State>* released_state = nullptr) noexcept;
   static void TryRecycle(std::shared_ptr<WriteSession::State>& pool_state,
                          std::unique_ptr<WriteStatement::Impl>& impl) noexcept;
+
+  static void InvalidateCatalog(WriteSession::State& state) noexcept {
+    state.expired_catalog_generation = state.catalog_generation;
+    state.catalog_initialized = false;
+  }
+
+  [[nodiscard]] static Status SyncShadowTablesIfCurrentSchema(WriteSession::State& state);
+  [[nodiscard]] static Status SyncVirtualTablesBeforeCommit(WriteSession::State& state);
+
+  template <typename Fn, typename OnOom>
+  [[nodiscard]] static Result<WriteStep> WithDdlOomGuard(Impl& stmt, Fn&& fn, OnOom&& on_oom) {
+    try {
+      return fn();
+    } catch (const std::bad_alloc&) {
+      on_oom();
+      return std::unexpected(stmt.FailForOutOfMemory(true));
+    } catch (const std::length_error&) {
+      on_oom();
+      return std::unexpected(stmt.FailForOutOfMemory(true));
+    }
+  }
+
+  template <typename Fn>
+  [[nodiscard]] static Result<WriteStep> WithDdlOomGuard(Impl& stmt, Fn&& fn) {
+    return WithDdlOomGuard(stmt, std::forward<Fn>(fn), []() noexcept {});
+  }
+
+  [[nodiscard]] static Status BeginStatementOrFail(Impl& stmt,
+                                                   const TransactionStatementOptions& opts);
+  [[nodiscard]] static Result<WriteStep> FailRollbackCombined(Impl& stmt, Error primary,
+                                                              std::string_view rollback_ctx);
+  [[nodiscard]] static session_detail::DropExecutionContext BuildDropExecutionContext(
+      WriteSession::State& state, BtreeDatabase* database, TransactionWriter* writer,
+      std::uint32_t schema_format, const session_detail::SessionRegistrationSnapshot* reg_snap,
+      std::span<const VmAttachedDatabase> extra_databases = {},
+      TransactionWriter* main_writer = nullptr) noexcept;
+  [[nodiscard]] static Result<session_detail::AcquiredDdlTransaction>
+  AcquireVersionedDdlTransaction(Impl& stmt, bool already_recompiled,
+                                 const session_detail::VersionedDdlAcquireOptions& opts,
+                                 session_detail::VersionedDdlDescriptor (*describe)(const Impl&));
+  [[nodiscard]] static Status EvaluateScalarExpressionVm(Impl& stmt, void* ctx,
+                                                         void (*visit_value)(void*,
+                                                                             const SqlValue&));
 
   std::shared_ptr<WriteSession::State> state;
   std::string sql;

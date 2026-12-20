@@ -371,12 +371,16 @@ set(
     src/session/write_session_attached.cpp
     src/session/write_session_drop_ctas.cpp
     src/session/write_session_blob_serialize.cpp
+    src/session/write_session_command_steps.cpp
+    src/session/write_session_ddl_helpers.cpp
+    src/session/write_session_ddl_steps.cpp
     src/session/write_session_ext.cpp
     src/session/write_session_fk.cpp
     src/session/write_session_explain.cpp
     src/session/write_session_integrity.cpp
     src/session/write_session_metadata.cpp
     src/session/write_session_pragma.cpp
+    src/session/write_session_pragma_av.cpp
     src/session/write_session_pragma_vtab.cpp
     src/session/write_session_optimize.cpp
     src/session/write_session_trigger_storage.cpp

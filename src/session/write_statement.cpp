@@ -34,13 +34,12 @@
 #include "session_registrations.hpp"
 #include "write_session_alter.hpp"
 #include "write_session_attached.hpp"
-#include "write_session_ddl_steps.hpp"
+#include "write_session_ddl_helpers.hpp"
 #include "write_session_drop_ctas.hpp"
 #include "write_session_explain.hpp"
 #include "write_session_ext.hpp"
 #include "write_session_optimize.hpp"
 #include "write_session_pragma.hpp"
-#include "write_session_pragma_av.hpp"
 #include "write_session_pragma_vtab.hpp"
 #include "write_session_state.hpp"
 #include "write_session_triggers.hpp"
@@ -612,10 +611,6 @@ Error WriteStatement::Impl::FormatTransactionError(Error error) const {
   return SqlTransactionError(std::move(error));
 }
 
-Status WriteStatement::Impl::ExecuteTransactionCommand() {
-  return session_detail::ExecuteTransactionCommandImpl(*this);
-}
-
 Result<WriteStep> WriteStatement::Impl::ContinueFailedRollback() {
   auto continued = HasActiveStatement() ? RollbackActiveStatement() : state->coordinator.Rollback();
   if (state != nullptr && state->coordinator.autocommit()) {
@@ -806,7 +801,7 @@ Result<WriteStep> WriteStatement::Impl::Step() {
       }
       if ((cold->pragma->has_argument && cold->pragma->kind == BoundPragmaKind::AutoVacuum) ||
           cold->pragma->kind == BoundPragmaKind::IncrementalVacuum) {
-        return session_detail::StepPragmaAutoVacuumWriteImpl(*this);
+        return StepPragmaAutoVacuumWrite();
       }
       if (cold->pragma->kind == BoundPragmaKind::Optimize) {
         if (auto refreshed = state->RefreshCatalog(); !refreshed.has_value()) {
@@ -927,45 +922,14 @@ Result<WriteStep> WriteStatement::Impl::Step() {
       return StepCreateTableAsSelect(prepared_before_entry);
     }
     if (cold->attach_detach.has_value()) {
-      return session_detail::StepAttachDetachImpl(*this);
+      return StepAttachDetach();
     }
     if (cold->vacuum.has_value()) {
-      return session_detail::StepVacuumImpl(*this);
+      return StepVacuum();
     }
   }
 
   return session_detail::StepDataStatement(*this, prepared_before_entry);
-}
-
-Result<WriteStep> WriteStatement::Impl::StepPragmaHeaderWrite() {
-  return session_detail::StepPragmaHeaderWriteImpl(*this);
-}
-
-Result<WriteStep> WriteStatement::Impl::StepAlterTable(bool already_recompiled) {
-  return session_detail::StepAlterTableImpl(*this, already_recompiled);
-}
-Result<WriteStep> WriteStatement::Impl::StepDropObject(bool already_recompiled) {
-  return session_detail::StepDropObjectImpl(*this, already_recompiled);
-}
-Result<WriteStep> WriteStatement::Impl::StepTempSchemaDdl(bool already_recompiled) {
-  return session_detail::StepTempSchemaDdlImpl(*this, already_recompiled);
-}
-
-Result<WriteStep> WriteStatement::Impl::StepReindex(bool already_recompiled) {
-  return session_detail::StepReindexImpl(*this, already_recompiled);
-}
-Result<WriteStep> WriteStatement::Impl::StepCreateVirtualTable(bool already_recompiled) {
-  return session_detail::StepCreateVirtualTableImpl(*this, already_recompiled);
-}
-Result<WriteStep> WriteStatement::Impl::StepVirtualTableMutation(bool already_recompiled) {
-  return session_detail::StepVirtualTableMutationImpl(*this, already_recompiled);
-}
-Result<WriteStep> WriteStatement::Impl::StepCreateTableAsSelect(bool already_recompiled) {
-  return session_detail::StepCreateTableAsSelectImpl(*this, already_recompiled);
-}
-
-Result<WriteStep> WriteStatement::Impl::StepTriggered(bool already_recompiled) {
-  return session_detail::StepTriggeredImpl(*this, already_recompiled);
 }
 
 Status WriteStatement::Impl::ReprepareAfterSchemaError(const Error& primary) {
@@ -981,14 +945,6 @@ Status WriteStatement::Impl::ReprepareAfterSchemaError(const Error& primary) {
     return std::unexpected(CombineErrors(primary, cleanup.error(), "runtime preparation cleanup"));
   }
   return Recompile();
-}
-
-Result<WriteStep> WriteStatement::Impl::StepExecution() {
-  return session_detail::StepExecutionImpl(*this);
-}
-
-Result<WriteStep> WriteStatement::Impl::FinishSteppedExecution(Result<VmStep> stepped) {
-  return session_detail::FinishSteppedExecutionImpl(*this, std::move(stepped));
 }
 
 Status WriteStatement::Impl::ResetForReexecution(bool report_previous_error) {
@@ -1658,15 +1614,173 @@ Status WriteStatement::ClearBindings() {
   }
 }
 
+bool WriteStatement::Impl::TryStepFast(WriteStep& out, std::span<const SqlValue>* row_out,
+                                       FastStepError* fast_err) noexcept {
+  Impl& stmt = *this;
+  if (!stmt.fast_step_eligible || stmt.deferred_done_after_fast_step ||
+      stmt.active_statement.has_value() || stmt.pending_deferred_fk.has_value() ||
+      stmt.pending_deferred_imm_fk.has_value() || stmt.execution->vm.has_pending_fast_error()) {
+    return false;
+  }
+  auto& session = *stmt.state;
+  if (session.progress_handler.callback != nullptr || session.tx_hooks.has_any_tx_hook()) {
+    return false;
+  }
+  const BytecodeProgram& program = *stmt.execution->program;
+  if (stmt.lifecycle == StatementState::Row) {
+    VmStep vm_step = VmStep::Done;
+    if (!stmt.execution->vm.TryStepFast(vm_step, row_out)) {
+      return false;
+    }
+    if (vm_step == VmStep::Row) {
+      out = WriteStep::Row;
+      return true;
+    }
+    if (const auto event = stmt.execution->vm.last_insert_rowid_event(); event.has_value()) {
+      session.last_insert_rowid = *event;
+    }
+    if (!stmt.execution->vm.TryDetachExecutionContextFast()) {
+      stmt.deferred_done_after_fast_step = true;
+      return false;
+    }
+    std::optional<Error>* const end_err = fast_err != nullptr ? &fast_err->end_error : nullptr;
+    if (!stmt.active_fast_statement.has_value() ||
+        (!session.coordinator.pending_completion().has_value() &&
+         session.coordinator.TrySucceedStatementFast(stmt.active_fast_statement->token, end_err))) {
+      if (program.mutation_result().publishes_changes) {
+        const std::uint64_t ch = stmt.execution->vm.change_count();
+        session.changes = ch;
+        session.total_changes += ch;
+        ++session.mutation_generation;
+      }
+      stmt.active_fast_statement.reset();
+      stmt.lifecycle = StatementState::Done;
+      out = WriteStep::Done;
+      return true;
+    }
+    if (end_err != nullptr && end_err->has_value()) {
+      stmt.success_pending = true;
+      return false;
+    }
+    stmt.deferred_done_after_fast_step = true;
+    return false;
+  }
+  if (stmt.lifecycle != StatementState::Ready) {
+    return false;
+  }
+  if (session.prepare_read.active()) {
+    return false;
+  }
+  if (session.coordinator.TakeSchemaResetRequest()) {
+    session.expired_catalog_generation = session.catalog_generation;
+    session.catalog_initialized = false;
+  }
+  if (stmt.execution->vm.schema_expired() ||
+      program.schema_version().generation <= session.expired_catalog_generation ||
+      stmt.compiled_fk_config_generation != session.fk_config_generation ||
+      stmt.compiled_registration_generation != session.registrations.generation() ||
+      session.coordinator.pending_completion().has_value() || !session.catalog_initialized) {
+    return false;
+  }
+  const StatementAccess access = program.transaction_access() == ProgramTransactionAccess::Write
+                                     ? StatementAccess::Write
+                                     : StatementAccess::Read;
+  const bool needs_txn = program.requires_database_snapshot() || access == StatementAccess::Write;
+  if (session.registrations.has_shadow_tables()) {
+    return false;
+  }
+  TransactionCoordinator::FastStatementToken fast_token{};
+  if (needs_txn) {
+    const StatementRollbackMode rollback_mode =
+        (access == StatementAccess::Read ||
+         program.rollback_mode() == ProgramRollbackMode::StatementScope)
+            ? StatementRollbackMode::StatementScope
+            : StatementRollbackMode::TransactionScope;
+    const TransactionStatementOptions stmt_options{
+        .access = access,
+        .rollback = rollback_mode,
+        .uses_statement_journal = program.uses_statement_journal(),
+        .read_only = program.read_only(),
+    };
+    std::optional<Error>* const begin_err = fast_err != nullptr ? &fast_err->begin_error : nullptr;
+    if (!session.coordinator.TryBeginStatementFast(stmt_options, fast_token, begin_err)) {
+      return false;
+    }
+    stmt.active_fast_statement = fast_token;
+  }
+  const std::optional<std::uint64_t> generation{session.catalog_generation};
+  bool attached_fast = false;
+  if (access == StatementAccess::Write) {
+    if (!stmt.active_fast_statement.has_value() || stmt.active_fast_statement->writer == nullptr) {
+      return false;
+    }
+    const VmExecutionContext ctx = VmExecutionContext::ForWriteFast(
+        *session.database, session.database->pager(), *stmt.active_fast_statement->writer,
+        generation, session.temporary_storage, &session.interrupted);
+    attached_fast = stmt.execution->vm.TryAttachExecutionContextFast(ctx);
+  } else {
+    const VmExecutionContext ctx =
+        VmExecutionContext::ForReadFast(*session.database, session.database->pager(), generation,
+                                        session.temporary_storage, &session.interrupted);
+    attached_fast = stmt.execution->vm.TryAttachExecutionContextFast(ctx);
+  }
+  if (!attached_fast) {
+    if (stmt.active_fast_statement.has_value()) {
+      if (!session.coordinator.TrySucceedStatementFast(stmt.active_fast_statement->token)) {
+        [[maybe_unused]] const Status finished =
+            session.coordinator.SucceedFastStatement(stmt.active_fast_statement->token);
+      }
+      stmt.active_fast_statement.reset();
+    }
+    return false;
+  }
+  VmStep vm_step = VmStep::Done;
+  if (!stmt.execution->vm.TryStepFast(vm_step, row_out)) {
+    return false;
+  }
+  if (vm_step == VmStep::Row) {
+    stmt.lifecycle = StatementState::Row;
+    out = WriteStep::Row;
+    return true;
+  }
+  if (const auto event = stmt.execution->vm.last_insert_rowid_event(); event.has_value()) {
+    session.last_insert_rowid = *event;
+  }
+  if (!stmt.execution->vm.TryDetachExecutionContextFast()) {
+    stmt.deferred_done_after_fast_step = true;
+    return false;
+  }
+  std::optional<Error>* const end_err = fast_err != nullptr ? &fast_err->end_error : nullptr;
+  if (!stmt.active_fast_statement.has_value() ||
+      session.coordinator.TrySucceedStatementFast(stmt.active_fast_statement->token, end_err)) {
+    if (program.mutation_result().publishes_changes) {
+      const std::uint64_t ch = stmt.execution->vm.change_count();
+      session.changes = ch;
+      session.total_changes += ch;
+      ++session.mutation_generation;
+    }
+    stmt.active_fast_statement.reset();
+    stmt.lifecycle = StatementState::Done;
+    out = WriteStep::Done;
+    return true;
+  }
+  if (end_err != nullptr && end_err->has_value()) {
+    stmt.success_pending = true;
+    return false;
+  }
+  stmt.deferred_done_after_fast_step = true;
+  return false;
+}
+
 bool WriteStatement::TryStepFast(WriteStep& out, std::span<const SqlValue>* row_out) noexcept {
-  return impl_ != nullptr && session_detail::TryStepFastImpl(*impl_, out, row_out);
+  return impl_ != nullptr && impl_->TryStepFast(out, row_out);
 }
 
 Result<WriteStep> WriteStatement::Step() {
-  session_detail::FastStepError fast_err{};
+  WriteStatement::Impl::FastStepError fast_err{};
   if (impl_ != nullptr) {
     WriteStep fast_out = WriteStep::Done;
-    if (session_detail::TryStepFastImpl(*impl_, fast_out, nullptr, &fast_err)) {
+    if (impl_->TryStepFast(fast_out, nullptr, &fast_err)) {
       return fast_out;
     }
   }
