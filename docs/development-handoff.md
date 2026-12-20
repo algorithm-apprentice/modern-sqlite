@@ -17,6 +17,7 @@ Ongoing maintenance and future features follow [ROADMAP.md](../ROADMAP.md) and
 | Topic | Canonical File |
 |---|---|
 | Engineering rules & compatibility tiers | [AGENTS.md](../AGENTS.md) |
+| Single-page codebase navigation map & ratchets | [docs/codebase-map.md](codebase-map.md), [tools/README.md](../tools/README.md) |
 | Roadmap & completed releases (`v1.0.0`–`v1.7.0`) | [ROADMAP.md](../ROADMAP.md), [CHANGELOG.md](../CHANGELOG.md) |
 | Non-blocking P1/P2 divergences | [docs/known-divergences.md](known-divergences.md) |
 | Architecture & layering | [docs/architecture.md](architecture.md) |

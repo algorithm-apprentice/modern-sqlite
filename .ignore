@@ -1,0 +1,21 @@
+# Search-tool exclusions for ripgrep (rg), fd, and coding agents.
+# This file does NOT affect git tracking or builds; pass `--no-ignore` or an
+# explicit path (e.g. `rg foo docs/adr/`) when searching archived artifacts.
+
+# Historical architecture decision records and pre-V1.0 handoff ledger
+docs/adr/
+docs/history/
+
+# Large binary fixtures, raw fuzz seeds, and verbatim upstream test suites
+tests/fixtures/
+tests/fuzz/corpus/
+tests/sqllogictest/official/
+
+# Generated compatibility oracle / corpus JSON snapshots (C++ tests stay indexed)
+tests/compatibility/*-oracle-*.json
+tests/compatibility/*-corpus-*.json
+tests/compatibility/profile-history/
+
+# Frozen benchmark baseline JSON trees (C++ benchmarks & markdown notes stay indexed)
+benchmarks/*-baseline-v*/
+benchmarks/*-v1.json
