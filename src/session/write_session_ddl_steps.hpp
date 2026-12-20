@@ -10,12 +10,13 @@ template <typename Statement>
                                                    bool already_recompiled = false) {
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
     auto acquired = AcquireVersionedDdlTransaction(
-        stmt, already_recompiled, VersionedDdlAcquireOptions{.label = "ALTER TABLE"}, [&]() {
-          return stmt.cold != nullptr && stmt.cold->alter.has_value()
+        stmt, already_recompiled, VersionedDdlAcquireOptions{.label = "ALTER TABLE"},
+        +[](const Statement& s) {
+          return s.cold != nullptr && s.cold->alter.has_value()
                      ? VersionedDdlDescriptor{
                            .present = true,
-                           .required_version = stmt.cold->alter->required_catalog_version,
-                           .target_db = stmt.cold->alter->database_index,
+                           .required_version = s.cold->alter->required_catalog_version,
+                           .target_db = s.cold->alter->database_index,
                        }
                      : VersionedDdlDescriptor{};
         });
@@ -74,15 +75,14 @@ template <typename Statement>
             .write_all_extra_writable = stmt.state->foreign_keys,
             .sync_shadow_tables = stmt.state->foreign_keys,
         },
-        [&]() {
-          return stmt.cold != nullptr && stmt.cold->drop_object.has_value()
+        +[](const Statement& s) {
+          return s.cold != nullptr && s.cold->drop_object.has_value()
                      ? VersionedDdlDescriptor{
                            .present = true,
-                           .required_version = stmt.cold->drop_object->required_catalog_version,
-                           .target_db = stmt.cold->drop_object->database_index,
-                           .no_op = stmt.cold->drop_object->no_op,
-                           .always_write_main =
-                               stmt.state->foreign_keys && !stmt.state->read_only,
+                           .required_version = s.cold->drop_object->required_catalog_version,
+                           .target_db = s.cold->drop_object->database_index,
+                           .no_op = s.cold->drop_object->no_op,
+                           .always_write_main = s.state->foreign_keys && !s.state->read_only,
                        }
                      : VersionedDdlDescriptor{};
         });
@@ -212,22 +212,22 @@ template <typename Statement>
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepReindexImpl(Statement& stmt, bool already_recompiled = false) {
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
-    auto acquired = AcquireVersionedDdlTransaction(stmt, already_recompiled,
-                                                   VersionedDdlAcquireOptions{
-                                                       .label = "REINDEX",
-                                                       .begin_extra_when_any_attached = true,
-                                                       .write_all_extra_writable = true,
-                                                   },
-                                                   [&]() {
-                                                     return stmt.cold != nullptr &&
-                                                                    stmt.cold->reindex.has_value()
+    auto acquired = AcquireVersionedDdlTransaction(
+        stmt, already_recompiled,
+        VersionedDdlAcquireOptions{
+            .label = "REINDEX",
+            .begin_extra_when_any_attached = true,
+            .write_all_extra_writable = true,
+        },
+        +[](const Statement& s) {
+          return s.cold != nullptr && s.cold->reindex.has_value()
                      ? VersionedDdlDescriptor{
                            .present = true,
-                           .required_version = stmt.cold->reindex->required_catalog_version,
-                           .no_op = stmt.cold->reindex->indexes.empty(),
+                           .required_version = s.cold->reindex->required_catalog_version,
+                           .no_op = s.cold->reindex->indexes.empty(),
                        }
                      : VersionedDdlDescriptor{};
-                                                   });
+        });
     if (!acquired.has_value()) {
       return std::unexpected(std::move(acquired.error()));
     }
@@ -256,23 +256,22 @@ template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepCreateVirtualTableImpl(Statement& stmt,
                                                            bool already_recompiled = false) {
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
-    auto acquired = AcquireVersionedDdlTransaction(stmt, already_recompiled,
-                                                   VersionedDdlAcquireOptions{
-                                                       .label = "CREATE VIRTUAL TABLE",
-                                                       .check_interrupted_before_tx = true,
-                                                   },
-                                                   [&]() {
-                                                     return stmt.cold != nullptr &&
-                                                                    stmt.cold->create_vtab
-                                                                        .has_value()
+    auto acquired = AcquireVersionedDdlTransaction(
+        stmt, already_recompiled,
+        VersionedDdlAcquireOptions{
+            .label = "CREATE VIRTUAL TABLE",
+            .check_interrupted_before_tx = true,
+        },
+        +[](const Statement& s) {
+          return s.cold != nullptr && s.cold->create_vtab.has_value()
                      ? VersionedDdlDescriptor{
                            .present = true,
-                           .required_version = stmt.cold->create_vtab->required_catalog_version,
-                           .no_op = stmt.cold->create_vtab->no_op,
+                           .required_version = s.cold->create_vtab->required_catalog_version,
+                           .no_op = s.cold->create_vtab->no_op,
                            .always_write_main = true,
                        }
                      : VersionedDdlDescriptor{};
-                                                   });
+        });
     if (!acquired.has_value()) {
       return std::unexpected(std::move(acquired.error()));
     }
@@ -337,25 +336,24 @@ template <typename Statement>
   return WithDdlOomGuard(
       stmt,
       [&]() -> Result<WriteStep> {
-        auto acquired = AcquireVersionedDdlTransaction(stmt, already_recompiled,
-                                                       VersionedDdlAcquireOptions{
-                                                           .label = "virtual table mutation",
-                                                           .check_interrupted_before_tx = true,
-                                                           .begin_extra_when_any_attached = true,
-                                                           .sync_shadow_tables = true,
-                                                       },
-                                                       [&]() {
-                                                         return stmt.cold != nullptr &&
-                                                                        stmt.cold->vtab_mutation !=
-                                                                            nullptr
+        auto acquired = AcquireVersionedDdlTransaction(
+            stmt, already_recompiled,
+            VersionedDdlAcquireOptions{
+                .label = "virtual table mutation",
+                .check_interrupted_before_tx = true,
+                .begin_extra_when_any_attached = true,
+                .sync_shadow_tables = true,
+            },
+            +[](const Statement& s) {
+              return s.cold != nullptr && s.cold->vtab_mutation != nullptr
                          ? VersionedDdlDescriptor{
                                .present = true,
                                .required_version =
-                                   stmt.cold->vtab_mutation->required_catalog_version,
+                                   s.cold->vtab_mutation->required_catalog_version,
                                .always_write_main = true,
                            }
                          : VersionedDdlDescriptor{};
-                                                       });
+            });
         if (!acquired.has_value()) {
           return std::unexpected(std::move(acquired.error()));
         }
@@ -491,24 +489,24 @@ template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepCreateTableAsSelectImpl(Statement& stmt,
                                                             bool already_recompiled = false) {
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
-    auto acquired = AcquireVersionedDdlTransaction(stmt, already_recompiled,
-                                                   VersionedDdlAcquireOptions{
-                                                       .label = "CREATE TABLE AS SELECT",
-                                                       .ensure_temp_database = true,
-                                                       .begin_extra_when_any_attached = true,
-                                                       .sync_shadow_tables = true,
-                                                   },
-                                                   [&]() {
-                                                     return stmt.cold != nullptr &&
-                                                                    stmt.cold->ctas.has_value()
+    auto acquired = AcquireVersionedDdlTransaction(
+        stmt, already_recompiled,
+        VersionedDdlAcquireOptions{
+            .label = "CREATE TABLE AS SELECT",
+            .ensure_temp_database = true,
+            .begin_extra_when_any_attached = true,
+            .sync_shadow_tables = true,
+        },
+        +[](const Statement& s) {
+          return s.cold != nullptr && s.cold->ctas.has_value()
                      ? VersionedDdlDescriptor{
                            .present = true,
-                           .required_version = stmt.cold->ctas->required_catalog_version,
-                           .target_db = stmt.cold->ctas->database_index,
-                           .no_op = stmt.cold->ctas->no_op,
+                           .required_version = s.cold->ctas->required_catalog_version,
+                           .target_db = s.cold->ctas->database_index,
+                           .no_op = s.cold->ctas->no_op,
                        }
                      : VersionedDdlDescriptor{};
-                                                   });
+        });
     if (!acquired.has_value()) {
       return std::unexpected(std::move(acquired.error()));
     }
@@ -544,30 +542,29 @@ template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepTriggeredImpl(Statement& stmt,
                                                   bool already_recompiled = false) {
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
-    auto acquired = AcquireVersionedDdlTransaction(stmt, already_recompiled,
-                                                   VersionedDdlAcquireOptions{
-                                                       .label = "triggered write",
-                                                       .begin_extra_when_any_attached = true,
-                                                       .sync_shadow_tables = true,
-                                                       .allow_downgrade_to_data_statement = true,
-                                                   },
-                                                   [&]() {
-                                                     const bool trig_active =
-                                                         stmt.state->catalog != nullptr &&
-                                                         !stmt.state->catalog->triggers().empty();
-                                                     return stmt.cold != nullptr &&
-                                                                    stmt.cold->triggered != nullptr
+    auto acquired = AcquireVersionedDdlTransaction(
+        stmt, already_recompiled,
+        VersionedDdlAcquireOptions{
+            .label = "triggered write",
+            .begin_extra_when_any_attached = true,
+            .sync_shadow_tables = true,
+            .allow_downgrade_to_data_statement = true,
+        },
+        +[](const Statement& s) {
+          const bool trig_active =
+              s.state->catalog != nullptr && !s.state->catalog->triggers().empty();
+          return s.cold != nullptr && s.cold->triggered != nullptr
                      ? VersionedDdlDescriptor{
                            .present = true,
-                           .required_version = stmt.cold->triggered->required_catalog_version,
-                           .target_db = stmt.cold->triggered->target_database_index,
+                           .required_version = s.cold->triggered->required_catalog_version,
+                           .target_db = s.cold->triggered->target_database_index,
                            .always_write_main =
-                               stmt.cold->triggered->target_database_index == kMainDatabaseIndex ||
-                               (trig_active && !stmt.state->read_only),
+                               s.cold->triggered->target_database_index == kMainDatabaseIndex ||
+                               (trig_active && !s.state->read_only),
                            .write_all_extra_writable = trig_active,
                        }
                      : VersionedDdlDescriptor{};
-                                                   });
+        });
     if (!acquired.has_value()) {
       return std::unexpected(std::move(acquired.error()));
     }

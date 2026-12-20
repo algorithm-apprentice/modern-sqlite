@@ -4655,5 +4655,75 @@ TEST(WriteSession, CanonicalStepFailClosedInvalidationPointerCopyAndWriteSession
   EXPECT_EQ(3, wrows[1][0].integer_value());
 }
 
+TEST(WriteSessionTest, Stage5SelectFastPathCacheAdmissionUnsteppedFinalizeAndVersionedDdl) {
+  auto db = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
+  ExecuteDone(db, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)");
+
+  // 1. Prepare-only (unstepped destructor FinalizeNoThrow fast path) across both uncached unique
+  // SQL and cached parameterized SQL with Bind() called, followed by recycled statement reuse.
+  {
+    auto unstepped_uncached = TakeValue(db.Prepare(Utf8View{"SELECT v FROM t WHERE id = 1"}));
+    ASSERT_TRUE(unstepped_uncached.statement.has_value());
+    // Let unstepped_uncached destruct without Finalize() or Step() -> FinalizeNoThrow fast path.
+  }
+  for (int rep = 0; rep < 3; ++rep) {
+    const auto rows = QueryRows(db, "SELECT v FROM t WHERE id = 2");
+    ASSERT_EQ(1U, rows.size());
+    EXPECT_EQ(20, rows[0][0].integer_value());
+  }
+  for (int rep = 0; rep < 3; ++rep) {
+    auto cached_param = TakeValue(db.Prepare(Utf8View{"SELECT v FROM t WHERE id = ?1"}));
+    ASSERT_TRUE(cached_param.statement.has_value());
+    RequireStatus(cached_param.statement->Bind(1, SqlValue::Integer(rep + 1)));
+    if (rep == 2) {
+      // Unstepped bound statement hitting PreparedReadCache::TryRecycle + ClearBindings().
+      break;
+    }
+    ASSERT_EQ(WriteStep::Row, TakeValue(cached_param.statement->Step()));
+    EXPECT_EQ((rep + 1) * 10, cached_param.statement->row()[0].integer_value());
+    ASSERT_EQ(WriteStep::Done, TakeValue(cached_param.statement->Step()));
+  }
+  {
+    // Verify ClearBindings() cleared previous binding on the recycled cached VM.
+    auto recycled = TakeValue(db.Prepare(Utf8View{"SELECT v FROM t WHERE id = ?1"}));
+    ASSERT_TRUE(recycled.statement.has_value());
+    ASSERT_EQ(WriteStep::Done, TakeValue(recycled.statement->Step()));
+  }
+
+  // 2. Toggle allow_virtual_tables = false on Prepare (CompileVtabScope mutation/restore) and
+  // exercise CompileGeneral via EXPLAIN QUERY PLAN and all transaction commands.
+  {
+    auto restricted = TakeValue(db.Prepare(Utf8View{"SELECT id, v FROM t WHERE id = 3"},
+                                           WritePrepareOptions{.allow_virtual_tables = false}));
+    ASSERT_TRUE(restricted.statement.has_value());
+    ASSERT_EQ(WriteStep::Row, TakeValue(restricted.statement->Step()));
+    EXPECT_EQ(30, restricted.statement->row()[1].integer_value());
+    ASSERT_EQ(WriteStep::Done, TakeValue(restricted.statement->Step()));
+  }
+  const auto eqp = QueryRows(db, "EXPLAIN QUERY PLAN SELECT v FROM t WHERE id = 1");
+  ASSERT_FALSE(eqp.empty());
+  ExecuteDone(db, "BEGIN");
+  ExecuteDone(db, "SAVEPOINT sp1");
+  ExecuteDone(db, "INSERT INTO t VALUES (4, 40)");
+  ExecuteDone(db, "ROLLBACK TO sp1");
+  ExecuteDone(db, "RELEASE sp1");
+  ExecuteDone(db, "COMMIT");
+  ExecuteDone(db, "BEGIN");
+  ExecuteDone(db, "INSERT INTO t VALUES (5, 50)");
+  ExecuteDone(db, "ROLLBACK");
+  EXPECT_EQ(3U, QueryRows(db, "SELECT id FROM t").size());
+
+  // 3. Exercise de-templatized AcquireVersionedDdlTransaction across ALTER, REINDEX, CTAS, DROP.
+  ExecuteDone(db, "ALTER TABLE t ADD COLUMN w INT DEFAULT 7");
+  ExecuteDone(db, "CREATE INDEX idx_t_v ON t(v)");
+  ExecuteDone(db, "REINDEX");
+  ExecuteDone(db, "CREATE TABLE t_copy AS SELECT id, v, w FROM t ORDER BY id");
+  const auto copied = QueryRows(db, "SELECT id, v, w FROM t_copy ORDER BY id");
+  ASSERT_EQ(3U, copied.size());
+  EXPECT_EQ(7, copied[0][2].integer_value());
+  ExecuteDone(db, "DROP TABLE t_copy");
+}
+
 }  // namespace
 }  // namespace modern_sqlite

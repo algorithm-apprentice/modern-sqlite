@@ -263,16 +263,18 @@ template <typename State>
   using CompilationResult = decltype(state.Compile(tree, nullptr));
   constexpr std::size_t kMaximumSchemaRetries = 1U;
   const auto finish_prepare_reads = [&]() -> Status {
-    Status main_done = state.prepare_read.Finish(*state.pager);
+    Status main_done =
+        state.prepare_read.active() ? state.prepare_read.Finish(*state.pager) : Status{};
     if constexpr (requires { state.attached_dbs.FinishPrepareReads(); }) {
-      Status ex_done = state.attached_dbs.FinishPrepareReads();
-      if (!main_done.has_value()) {
-        return main_done;
+      if (!state.attached_dbs.empty()) [[unlikely]] {
+        Status ex_done = state.attached_dbs.FinishPrepareReads();
+        if (!main_done.has_value()) {
+          return main_done;
+        }
+        return ex_done;
       }
-      return ex_done;
-    } else {
-      return main_done;
     }
+    return main_done;
   };
   for (std::size_t attempt = 0U;; ++attempt) {
     auto initialized = state.InitializePrepareCatalog();

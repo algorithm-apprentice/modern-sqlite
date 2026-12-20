@@ -2630,5 +2630,165 @@ TEST(SyntaxAstTest, SmallSpanVectorDirectConstructorsAndOptionalBoxOrdering) {
   EXPECT_FALSE(created->needs_construction_normalization());
 }
 
+TEST(SyntaxAstTest, Stage5ErasedExpressionChildWalkAndLocalFunctionSwitchParity) {
+  auto collect_children = [](const Expression& expr) {
+    std::vector<ExpressionId> out;
+    ForEachDirectExpressionChild(expr, [&](ExpressionId id) { out.push_back(id); });
+    return out;
+  };
+  const Expression unary{
+      .span = Span(0, 2),
+      .payload =
+          UnaryExpression{
+              .op = UnaryOperator::Negative,
+              .operator_span = Span(0, 1),
+              .operand = ExpressionId{1},
+          },
+  };
+  EXPECT_EQ((std::vector<ExpressionId>{ExpressionId{1}}), collect_children(unary));
+
+  const Expression binary_esc{
+      .span = Span(0, 10),
+      .payload =
+          BinaryExpression{
+              .op = BinaryOperator::Like,
+              .operator_span = Span(2, 6),
+              .left = ExpressionId{2},
+              .right = ExpressionId{3},
+              .escape = ExpressionId{4},
+          },
+  };
+  EXPECT_EQ((std::vector<ExpressionId>{ExpressionId{2}, ExpressionId{3}, ExpressionId{4}}),
+            collect_children(binary_esc));
+  EXPECT_TRUE(ExpressionHasLocalFunction(binary_esc, [](ExpressionId) { return false; }));
+
+  const Expression between{
+      .span = Span(0, 10),
+      .payload =
+          BetweenExpression{
+              .operand = ExpressionId{5},
+              .low = ExpressionId{6},
+              .high = ExpressionId{7},
+              .operator_span = Span(1, 8),
+              .and_span = Span(8, 10),
+          },
+  };
+  EXPECT_EQ((std::vector<ExpressionId>{ExpressionId{5}, ExpressionId{6}, ExpressionId{7}}),
+            collect_children(between));
+
+  const Expression case_expr{
+      .span = Span(0, 20),
+      .payload =
+          CaseExpression{
+              .base = ExpressionId{8},
+              .branches = {{.when = ExpressionId{9}, .then = ExpressionId{10}}},
+              .else_expression = ExpressionId{11},
+          },
+  };
+  EXPECT_EQ((std::vector<ExpressionId>{ExpressionId{8}, ExpressionId{9}, ExpressionId{10},
+                                       ExpressionId{11}}),
+            collect_children(case_expr));
+
+  const Expression fn_call{
+      .span = Span(0, 20),
+      .payload =
+          FunctionCallExpression{
+              .name = QualifiedName{.span = Span(0, 3), .parts = {Span(0, 3)}},
+              .arguments = {ExpressionId{12}, ExpressionId{13}},
+              .order_by = {{.span = Span(4, 6), .expression = ExpressionId{14}}},
+              .filter = ExpressionId{15},
+          },
+  };
+  EXPECT_EQ((std::vector<ExpressionId>{ExpressionId{12}, ExpressionId{13}, ExpressionId{14},
+                                       ExpressionId{15}}),
+            collect_children(fn_call));
+  EXPECT_TRUE(ExpressionHasLocalFunction(fn_call, [](ExpressionId) { return false; }));
+
+  const Expression collate{
+      .span = Span(0, 10),
+      .payload =
+          CollateExpression{
+              .operand = ExpressionId{16},
+              .keyword = Span(1, 8),
+              .collation = Span(8, 10),
+          },
+  };
+  EXPECT_EQ((std::vector<ExpressionId>{ExpressionId{16}}), collect_children(collate));
+  EXPECT_FALSE(ExpressionHasLocalFunction(collate, [](ExpressionId) { return true; }));
+
+  const Expression leaf{
+      .span = Span(0, 1),
+      .payload = LiteralExpression{.kind = LiteralKind::CurrentTime, .token = Span(0, 1)},
+  };
+  EXPECT_TRUE(collect_children(leaf).empty());
+  EXPECT_TRUE(ExpressionHasLocalFunction(leaf, [](ExpressionId) { return false; }));
+
+  const Expression raise_msg{
+      .span = Span(0, 10),
+      .payload = RaiseExpression{.action = RaiseAction::Abort, .message = ExpressionId{17}},
+  };
+  EXPECT_EQ((std::vector<ExpressionId>{ExpressionId{17}}), collect_children(raise_msg));
+  EXPECT_TRUE(ExpressionHasLocalFunction(raise_msg, [](ExpressionId) { return true; }));
+
+  const Expression cast_expr{
+      .span = Span(0, 10),
+      .payload =
+          CastExpression{
+              .operand = ExpressionId{18},
+              .as_keyword = Span(4, 6),
+              .type_name = Span(7, 10),
+          },
+  };
+  const Expression null_test{
+      .span = Span(0, 10),
+      .payload =
+          NullTestExpression{
+              .operand = ExpressionId{19},
+              .operator_span = Span(2, 10),
+              .negated = true,
+          },
+  };
+  const Expression paren{
+      .span = Span(0, 3),
+      .payload = ParenthesizedExpression{.inner = ExpressionId{20}},
+  };
+  const Expression in_list{
+      .span = Span(0, 12),
+      .payload =
+          InExpression{
+              .operand = ExpressionId{21},
+              .values = {ExpressionId{22}, ExpressionId{23}},
+              .operator_span = Span(2, 4),
+              .list_span = Span(5, 12),
+              .has_local_function = true,
+          },
+  };
+  EXPECT_EQ((std::vector<ExpressionId>{ExpressionId{18}}), collect_children(cast_expr));
+  EXPECT_EQ((std::vector<ExpressionId>{ExpressionId{19}}), collect_children(null_test));
+  EXPECT_EQ((std::vector<ExpressionId>{ExpressionId{20}}), collect_children(paren));
+  EXPECT_EQ((std::vector<ExpressionId>{ExpressionId{21}, ExpressionId{22}, ExpressionId{23}}),
+            collect_children(in_list));
+  EXPECT_TRUE(ExpressionHasLocalFunction(in_list, [](ExpressionId) { return false; }));
+
+  // Mutable lambda callable with ForEachDirectExpressionChild.
+  std::size_t visit_count = 0U;
+  ForEachDirectExpressionChild(in_list, [visit_count](ExpressionId) mutable { ++visit_count; });
+  EXPECT_EQ(0U, visit_count);
+  ForEachDirectExpressionChild(in_list, [&visit_count](ExpressionId) { ++visit_count; });
+  EXPECT_EQ(3U, visit_count);
+
+  // SelectExpressionHeight across both SelectCore and ValuesCore.
+  const SelectStatement select_stmt{
+      .span = Span(0, 10),
+      .first = SelectCore{.span = Span(0, 10),
+                          .result_columns = {{.span = Span(0, 1), .expression = ExpressionId{3}}}},
+      .compounds = {{.span = Span(0, 10),
+                     .operation = CompoundOperator::UnionAll,
+                     .core = ValuesCore{.span = Span(0, 10), .rows = {{ExpressionId{7}}}}}},
+  };
+  EXPECT_EQ(8U, SelectExpressionHeight(
+                    select_stmt, [](ExpressionId id) -> std::size_t { return id.value + 1U; }));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

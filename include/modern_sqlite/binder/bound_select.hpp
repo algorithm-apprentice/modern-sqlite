@@ -726,6 +726,18 @@ enum class ExpressionWalkControl : std::uint8_t { Continue, Prune, Abort };
 [[nodiscard]] std::optional<BoundExpressionId> OrdinaryExpressionChild(
     const BoundExpression& expression, std::size_t index) noexcept;
 
+template <typename T, std::size_t I = 0U>
+consteval std::size_t BoundExprPayloadIndexOf() noexcept {
+  using Payload = decltype(BoundExpression::payload);
+  if constexpr (I >= std::variant_size_v<Payload>) {
+    return std::variant_size_v<Payload>;
+  } else if constexpr (std::is_same_v<T, std::variant_alternative_t<I, Payload>>) {
+    return I;
+  } else {
+    return BoundExprPayloadIndexOf<T, I + 1U>();
+  }
+}
+
 template <typename CaptureLookup, typename Visitor, typename NodeVisitor = std::nullptr_t>
 [[nodiscard]] ExpressionWalkControl EnterQueryDependencyNode(
     std::span<const BoundExpression> expressions, std::span<const BoundSourceColumn> columns,
@@ -746,82 +758,94 @@ template <typename CaptureLookup, typename Visitor, typename NodeVisitor = std::
                ? ExpressionWalkControl::Prune
                : ExpressionWalkControl::Abort;
   }
-  return std::visit(
-      [&](const auto& payload) {
-        using Payload = std::decay_t<decltype(payload)>;
-        if constexpr (std::is_same_v<Payload, BoundLiteralExpression> ||
-                      std::is_same_v<Payload, BoundLiteralTokenExpression> ||
-                      std::is_same_v<Payload, BoundParameterExpression> ||
-                      std::is_same_v<Payload, BoundCurrentTimeExpression> ||
-                      std::is_same_v<Payload, BoundWindowCallExpression>) {
-          return ExpressionWalkControl::Prune;
-        } else if constexpr (std::is_same_v<Payload, BoundRaiseExpression>) {
-          return payload.message.has_value() ? ExpressionWalkControl::Continue
-                                             : ExpressionWalkControl::Prune;
-        } else if constexpr (std::is_same_v<Payload, BoundAggregateCallExpression>) {
-          return visitor(BoundQueryCapture{BoundAggregateContextCapture{
-                     .query = payload.owner,
-                     .expression = id,
-                 }})
-                     ? ExpressionWalkControl::Prune
-                     : ExpressionWalkControl::Abort;
-        } else if constexpr (std::is_same_v<Payload, BoundSubqueryExpression>) {
-          const auto inputs = captures(payload.query);
-          if (!inputs.has_value()) {
-            return ExpressionWalkControl::Abort;
-          }
-          for (const BoundQueryCapture& capture : *inputs) {
-            const auto* source = std::get_if<BoundSourceCapture>(&capture);
-            if ((dependency == BoundSourceDependency::Binding || source == nullptr ||
-                 source->value.has_value()) &&
-                !visitor(capture)) {
-              return ExpressionWalkControl::Abort;
-            }
-          }
-          return ExpressionWalkControl::Prune;
-        } else if constexpr (std::is_same_v<Payload, BoundInExpression>) {
-          if (payload.query.has_value()) {
-            const auto inputs = captures(*payload.query);
-            if (!inputs.has_value()) {
-              return ExpressionWalkControl::Abort;
-            }
-            for (const BoundQueryCapture& capture : *inputs) {
-              const auto* source = std::get_if<BoundSourceCapture>(&capture);
-              if ((dependency == BoundSourceDependency::Binding || source == nullptr ||
-                   source->value.has_value()) &&
-                  !visitor(capture)) {
-                return ExpressionWalkControl::Abort;
-              }
-            }
-          }
-          return ExpressionWalkControl::Continue;
-        } else if constexpr (std::is_same_v<Payload, BoundUnaryExpression> ||
-                             std::is_same_v<Payload, BoundTruthTestExpression> ||
-                             std::is_same_v<Payload, BoundLikelihoodExpression> ||
-                             std::is_same_v<Payload, BoundCollateExpression> ||
-                             std::is_same_v<Payload, BoundCastExpression> ||
-                             std::is_same_v<Payload, BoundAffinityExpression> ||
-                             std::is_same_v<Payload, BoundBetweenExpression> ||
-                             std::is_same_v<Payload, BoundCaseExpression> ||
-                             std::is_same_v<Payload, BoundBinaryExpression> ||
-                             std::is_same_v<Payload, BoundComparisonExpression>) {
-          return ExpressionWalkControl::Continue;
-        } else if constexpr (std::is_same_v<Payload, BoundScalarCallExpression> ||
-                             std::is_same_v<Payload, BoundCoalesceExpression> ||
-                             std::is_same_v<Payload, BoundConditionalExpression>) {
-          return payload.arguments.empty() ? ExpressionWalkControl::Prune
-                                           : ExpressionWalkControl::Continue;
-        } else if constexpr (std::is_same_v<Payload, BoundAliasReferenceExpression>) {
-          if (payload.context.has_value() &&
-              !visitor(BoundQueryCapture{BoundQueryContextCapture{.query = *payload.context}})) {
-            return ExpressionWalkControl::Abort;
-          }
-          return ExpressionWalkControl::Continue;
-        } else {
+  switch (expression.payload.index()) {
+    case BoundExprPayloadIndexOf<BoundLiteralExpression>():
+    case BoundExprPayloadIndexOf<BoundLiteralTokenExpression>():
+    case BoundExprPayloadIndexOf<BoundParameterExpression>():
+    case BoundExprPayloadIndexOf<BoundCurrentTimeExpression>():
+    case BoundExprPayloadIndexOf<BoundWindowCallExpression>():
+      return ExpressionWalkControl::Prune;
+    case BoundExprPayloadIndexOf<BoundRaiseExpression>():
+      return std::get_if<BoundRaiseExpression>(&expression.payload)->message.has_value()
+                 ? ExpressionWalkControl::Continue
+                 : ExpressionWalkControl::Prune;
+    case BoundExprPayloadIndexOf<BoundAggregateCallExpression>(): {
+      const auto& payload = *std::get_if<BoundAggregateCallExpression>(&expression.payload);
+      return visitor(BoundQueryCapture{BoundAggregateContextCapture{
+                 .query = payload.owner,
+                 .expression = id,
+             }})
+                 ? ExpressionWalkControl::Prune
+                 : ExpressionWalkControl::Abort;
+    }
+    case BoundExprPayloadIndexOf<BoundSubqueryExpression>(): {
+      const auto& payload = *std::get_if<BoundSubqueryExpression>(&expression.payload);
+      const auto inputs = captures(payload.query);
+      if (!inputs.has_value()) {
+        return ExpressionWalkControl::Abort;
+      }
+      for (const BoundQueryCapture& capture : *inputs) {
+        const auto* source = std::get_if<BoundSourceCapture>(&capture);
+        if ((dependency == BoundSourceDependency::Binding || source == nullptr ||
+             source->value.has_value()) &&
+            !visitor(capture)) {
           return ExpressionWalkControl::Abort;
         }
-      },
-      expression.payload);
+      }
+      return ExpressionWalkControl::Prune;
+    }
+    case BoundExprPayloadIndexOf<BoundInExpression>(): {
+      const auto& payload = *std::get_if<BoundInExpression>(&expression.payload);
+      if (payload.query.has_value()) {
+        const auto inputs = captures(*payload.query);
+        if (!inputs.has_value()) {
+          return ExpressionWalkControl::Abort;
+        }
+        for (const BoundQueryCapture& capture : *inputs) {
+          const auto* source = std::get_if<BoundSourceCapture>(&capture);
+          if ((dependency == BoundSourceDependency::Binding || source == nullptr ||
+               source->value.has_value()) &&
+              !visitor(capture)) {
+            return ExpressionWalkControl::Abort;
+          }
+        }
+      }
+      return ExpressionWalkControl::Continue;
+    }
+    case BoundExprPayloadIndexOf<BoundUnaryExpression>():
+    case BoundExprPayloadIndexOf<BoundTruthTestExpression>():
+    case BoundExprPayloadIndexOf<BoundLikelihoodExpression>():
+    case BoundExprPayloadIndexOf<BoundCollateExpression>():
+    case BoundExprPayloadIndexOf<BoundCastExpression>():
+    case BoundExprPayloadIndexOf<BoundAffinityExpression>():
+    case BoundExprPayloadIndexOf<BoundBetweenExpression>():
+    case BoundExprPayloadIndexOf<BoundCaseExpression>():
+    case BoundExprPayloadIndexOf<BoundBinaryExpression>():
+    case BoundExprPayloadIndexOf<BoundComparisonExpression>():
+      return ExpressionWalkControl::Continue;
+    case BoundExprPayloadIndexOf<BoundScalarCallExpression>():
+      return std::get_if<BoundScalarCallExpression>(&expression.payload)->arguments.empty()
+                 ? ExpressionWalkControl::Prune
+                 : ExpressionWalkControl::Continue;
+    case BoundExprPayloadIndexOf<BoundCoalesceExpression>():
+      return std::get_if<BoundCoalesceExpression>(&expression.payload)->arguments.empty()
+                 ? ExpressionWalkControl::Prune
+                 : ExpressionWalkControl::Continue;
+    case BoundExprPayloadIndexOf<BoundConditionalExpression>():
+      return std::get_if<BoundConditionalExpression>(&expression.payload)->arguments.empty()
+                 ? ExpressionWalkControl::Prune
+                 : ExpressionWalkControl::Continue;
+    case BoundExprPayloadIndexOf<BoundAliasReferenceExpression>(): {
+      const auto& payload = *std::get_if<BoundAliasReferenceExpression>(&expression.payload);
+      if (payload.context.has_value() &&
+          !visitor(BoundQueryCapture{BoundQueryContextCapture{.query = *payload.context}})) {
+        return ExpressionWalkControl::Abort;
+      }
+      return ExpressionWalkControl::Continue;
+    }
+    default:
+      return ExpressionWalkControl::Abort;
+  }
 }
 
 template <typename CaptureLookup, typename Visitor, typename NodeVisitor = std::nullptr_t>

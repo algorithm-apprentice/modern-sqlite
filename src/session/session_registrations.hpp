@@ -123,6 +123,9 @@ class SessionRegistrationTable final {
   [[nodiscard]] std::optional<ConnectedVirtualTableSnapshot> FindConnectedVirtualTableSnapshot(
       std::string_view table_name) const;
   [[nodiscard]] bool has_shadow_tables() const noexcept { return has_shadow_tables_; }
+  [[nodiscard]] bool has_connected_virtual_tables() const noexcept {
+    return !connected_tables_.empty();
+  }
   [[nodiscard]] bool NeedsShadowVirtualTableSync(
       std::uint64_t live_data_version,
       std::optional<std::uint64_t> live_mutation_generation = std::nullopt) const noexcept;

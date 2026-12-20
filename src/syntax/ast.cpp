@@ -1385,4 +1385,89 @@ void SyntaxTree::ReleaseStorageForReuse(RecycledStorage& storage) && noexcept {
   retain_vec(storage.select_queries_, select_queries_, 8U);
 }
 
+namespace syntax_detail {
+
+void ForEachDirectExpressionChildErased(const Expression& expr, void* context,
+                                        void (*visit)(void*, ExpressionId)) {
+  switch (expr.payload.index()) {
+    case ExprPayloadIndexOf<UnaryExpression>():
+      visit(context, std::get_if<UnaryExpression>(&expr.payload)->operand);
+      return;
+    case ExprPayloadIndexOf<CollateExpression>():
+      visit(context, std::get_if<CollateExpression>(&expr.payload)->operand);
+      return;
+    case ExprPayloadIndexOf<CastExpression>():
+      visit(context, std::get_if<CastExpression>(&expr.payload)->operand);
+      return;
+    case ExprPayloadIndexOf<NullTestExpression>():
+      visit(context, std::get_if<NullTestExpression>(&expr.payload)->operand);
+      return;
+    case ExprPayloadIndexOf<ParenthesizedExpression>():
+      visit(context, std::get_if<ParenthesizedExpression>(&expr.payload)->inner);
+      return;
+    case ExprPayloadIndexOf<BinaryExpression>(): {
+      const auto& payload = *std::get_if<BinaryExpression>(&expr.payload);
+      visit(context, payload.left);
+      visit(context, payload.right);
+      if (payload.escape.has_value()) {
+        visit(context, *payload.escape);
+      }
+      return;
+    }
+    case ExprPayloadIndexOf<BetweenExpression>(): {
+      const auto& payload = *std::get_if<BetweenExpression>(&expr.payload);
+      visit(context, payload.operand);
+      visit(context, payload.low);
+      visit(context, payload.high);
+      return;
+    }
+    case ExprPayloadIndexOf<CaseExpression>(): {
+      const auto& payload = *std::get_if<CaseExpression>(&expr.payload);
+      if (payload.base.has_value()) {
+        visit(context, *payload.base);
+      }
+      for (const CaseWhenClause& br : payload.branches) {
+        visit(context, br.when);
+        visit(context, br.then);
+      }
+      if (payload.else_expression.has_value()) {
+        visit(context, *payload.else_expression);
+      }
+      return;
+    }
+    case ExprPayloadIndexOf<InExpression>(): {
+      const auto& payload = *std::get_if<InExpression>(&expr.payload);
+      visit(context, payload.operand);
+      for (const ExpressionId v : payload.values) {
+        visit(context, v);
+      }
+      return;
+    }
+    case ExprPayloadIndexOf<FunctionCallExpression>(): {
+      const auto& payload = *std::get_if<FunctionCallExpression>(&expr.payload);
+      for (const ExpressionId arg : payload.arguments) {
+        visit(context, arg);
+      }
+      for (const OrderingTerm& ord : payload.order_by) {
+        visit(context, ord.expression);
+      }
+      if (payload.filter.has_value()) {
+        visit(context, *payload.filter);
+      }
+      return;
+    }
+    case ExprPayloadIndexOf<RaiseExpression>(): {
+      const auto& payload = *std::get_if<RaiseExpression>(&expr.payload);
+      if (payload.message.has_value()) {
+        visit(context, *payload.message);
+      }
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+}  // namespace syntax_detail
+
 }  // namespace modern_sqlite

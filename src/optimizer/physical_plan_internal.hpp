@@ -1841,38 +1841,73 @@ struct PhysicalPlanPool {
   std::size_t order_terms_count = 0U;
   std::vector<BoundSourceId> source_order{};
 
+  template <typename T, std::size_t I = 0U>
+  static consteval std::size_t PayloadIndexOf() noexcept {
+    using Payload = decltype(PhysicalNode::payload);
+    if constexpr (I >= std::variant_size_v<Payload>) {
+      return std::variant_size_v<Payload>;
+    } else if constexpr (std::is_same_v<T, std::variant_alternative_t<I, Payload>>) {
+      return I;
+    } else {
+      return PayloadIndexOf<T, I + 1U>();
+    }
+  }
+
   void HarvestQuery(PhysicalQueryPlan& query) noexcept {
-    for (PhysicalNode& node : query.nodes) {
-      if (auto* idx = std::get_if<PhysicalIndexScanNode>(&node.payload); idx != nullptr) {
-        if (index_equalities.capacity() == 0U && idx->equalities.capacity() > 0U &&
-            idx->equalities.capacity() <= 8U) {
-          idx->equalities.clear();
-          index_equalities = std::move(idx->equalities);
-        }
-      } else if (auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&node.payload);
-                 join != nullptr) {
-        if (join_predicates_count < join_predicates.size() && join->predicates.capacity() > 0U &&
-            join->predicates.capacity() <= 16U) {
-          join->predicates.clear();
-          join_predicates[join_predicates_count++] = std::move(join->predicates);
-        }
-      } else if (auto* filt = std::get_if<PhysicalFilterNode>(&node.payload); filt != nullptr) {
-        if (filter_predicates.capacity() == 0U && filt->predicates.capacity() > 0U &&
-            filt->predicates.capacity() <= 16U) {
-          filt->predicates.clear();
-          filter_predicates = std::move(filt->predicates);
-        }
-        if (filter_sources.capacity() == 0U && filt->predicate_sources.capacity() > 0U &&
-            filt->predicate_sources.capacity() <= 16U) {
-          filt->predicate_sources.clear();
-          filter_sources = std::move(filt->predicate_sources);
-        }
-      } else if (auto* adv = std::get_if<PhysicalAdvancedOrderNode>(&node.payload);
-                 adv != nullptr) {
-        if (order_terms_count < order_terms.size() && adv->terms.capacity() > 0U &&
-            adv->terms.capacity() <= 16U) {
-          adv->terms.clear();
-          order_terms[order_terms_count++] = std::move(adv->terms);
+    constexpr std::size_t kIndexScanIdx = PayloadIndexOf<PhysicalIndexScanNode>();
+    constexpr std::size_t kJoinIdx = PayloadIndexOf<PhysicalNestedLoopJoinNode>();
+    constexpr std::size_t kFilterIdx = PayloadIndexOf<PhysicalFilterNode>();
+    constexpr std::size_t kAdvOrderIdx = PayloadIndexOf<PhysicalAdvancedOrderNode>();
+    const bool need_node_harvest =
+        index_equalities.capacity() == 0U || join_predicates_count < join_predicates.size() ||
+        filter_predicates.capacity() == 0U || filter_sources.capacity() == 0U ||
+        order_terms_count < order_terms.size();
+    if (need_node_harvest) {
+      for (PhysicalNode& node : query.nodes) {
+        switch (node.payload.index()) {
+          case kIndexScanIdx: {
+            auto& idx = *std::get_if<kIndexScanIdx>(&node.payload);
+            if (index_equalities.capacity() == 0U && idx.equalities.capacity() > 0U &&
+                idx.equalities.capacity() <= 8U) {
+              idx.equalities.clear();
+              index_equalities = std::move(idx.equalities);
+            }
+            break;
+          }
+          case kJoinIdx: {
+            auto& join = *std::get_if<kJoinIdx>(&node.payload);
+            if (join_predicates_count < join_predicates.size() && join.predicates.capacity() > 0U &&
+                join.predicates.capacity() <= 16U) {
+              join.predicates.clear();
+              join_predicates[join_predicates_count++] = std::move(join.predicates);
+            }
+            break;
+          }
+          case kFilterIdx: {
+            auto& filt = *std::get_if<kFilterIdx>(&node.payload);
+            if (filter_predicates.capacity() == 0U && filt.predicates.capacity() > 0U &&
+                filt.predicates.capacity() <= 16U) {
+              filt.predicates.clear();
+              filter_predicates = std::move(filt.predicates);
+            }
+            if (filter_sources.capacity() == 0U && filt.predicate_sources.capacity() > 0U &&
+                filt.predicate_sources.capacity() <= 16U) {
+              filt.predicate_sources.clear();
+              filter_sources = std::move(filt.predicate_sources);
+            }
+            break;
+          }
+          case kAdvOrderIdx: {
+            auto& adv = *std::get_if<kAdvOrderIdx>(&node.payload);
+            if (order_terms_count < order_terms.size() && adv.terms.capacity() > 0U &&
+                adv.terms.capacity() <= 16U) {
+              adv.terms.clear();
+              order_terms[order_terms_count++] = std::move(adv.terms);
+            }
+            break;
+          }
+          default:
+            break;
         }
       }
     }
