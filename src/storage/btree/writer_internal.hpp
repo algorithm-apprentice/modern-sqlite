@@ -470,6 +470,8 @@ class MutableBtreePage final {
   friend class CellArray;
   friend class WritableCursor;
 
+  struct NonrootBalancer;
+
   struct Metadata {
     std::size_t header_offset;
     std::size_t cell_pointer_offset;

@@ -147,208 +147,11 @@ Status MutableBtreePage::BalanceQuick(MutableBtreePage& parent, MutableBtreePage
   return {};
 }
 
-Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePage& page,
-                                        std::size_t parent_child_index,
-                                        MutableByteView parent_overflow,
-                                        BtreeWriteWorkspace& workspace, bool parent_is_root,
-                                        bool bulk_load) {
-  constexpr std::size_t kNeighborCount = 1U;
-  constexpr std::size_t kMaximumOldPages = kNeighborCount * 2U + 1U;
-  constexpr std::size_t kMaximumNewPages = kMaximumOldPages + 2U;
-  constexpr PageNumber kBulkNearbyPage{1};
-
-  if (parent.owner_ == nullptr || page.owner_ == nullptr) {
-    return std::unexpected(Misuse("non-root balance requires live mutable B-tree pages"));
-  }
-  if (parent.owner_ != page.owner_ || parent.owner_slot_ == page.owner_slot_ ||
-      parent.geometry_.page_size() != page.geometry_.page_size() ||
-      parent.geometry_.usable_size() != page.geometry_.usable_size()) {
-    return std::unexpected(Misuse("non-root balance pages do not share one mutation owner"));
-  }
-  if (parent.is_leaf() || parent.type_ != (page.is_table() ? BtreePageType::InteriorTable
-                                                           : BtreePageType::InteriorIndex)) {
-    return std::unexpected(Misuse("non-root balance parent and child page kinds do not match"));
-  }
-  if (parent_overflow.size() != parent.geometry_.page_size().value()) {
-    return std::unexpected(Misuse("non-root balance parent overflow storage has the wrong size"));
-  }
-
-  const std::size_t parent_cell_count = parent.cell_count_ + parent.staged_count_;
-  if (parent_child_index > parent_cell_count) {
-    return std::unexpected(Misuse("non-root balance child index is out of range"));
-  }
-  if (parent.staged_count_ > 1U) {
-    return std::unexpected(Corruption("non-root balance parent has too many staged cells"));
-  }
-  if (parent.staged_count_ == 1U) {
-    const std::optional<StagedCell>& staged = parent.staged_cells_[0];
-    if (!staged.has_value() || staged->index != parent_child_index) {
-      return std::unexpected(
-          Corruption("non-root balance parent staged cell is at the wrong index"));
-    }
-  }
-
-  auto parent_bytes = std::as_const(parent).Bytes();
-  auto page_bytes = std::as_const(page).Bytes();
-  if (!parent_bytes.has_value()) {
-    return std::unexpected(std::move(parent_bytes.error()));
-  }
-  if (!page_bytes.has_value()) {
-    return std::unexpected(std::move(page_bytes.error()));
-  }
-  const std::less<> before;
-  const auto overlaps = [&before](ByteView left, ByteView right) noexcept {
-    return !left.empty() && !right.empty() &&
-           before(left.data(), right.data() + static_cast<std::ptrdiff_t>(right.size())) &&
-           before(right.data(), left.data() + static_cast<std::ptrdiff_t>(left.size()));
-  };
-  if (overlaps(ByteView{parent_overflow}, *parent_bytes) ||
-      overlaps(ByteView{parent_overflow}, *page_bytes)) {
-    return std::unexpected(
-        Misuse("non-root balance parent overflow storage aliases a balanced page"));
-  }
-  for (std::size_t index = 0U; index < parent.staged_count_; ++index) {
-    const std::optional<StagedCell>& staged = parent.staged_cells_[index];
-    if (!staged.has_value()) {
-      return std::unexpected(Corruption("non-root balance parent staged state is inconsistent"));
-    }
-    if (overlaps(ByteView{parent_overflow}, staged->bytes)) {
-      return std::unexpected(
-          Misuse("non-root balance parent overflow storage aliases a staged divider"));
-    }
-  }
-  for (std::size_t index = 0U; index < page.staged_count_; ++index) {
-    const std::optional<StagedCell>& staged = page.staged_cells_[index];
-    if (!staged.has_value()) {
-      return std::unexpected(Corruption("non-root balance child staged state is inconsistent"));
-    }
-    if (overlaps(ByteView{parent_overflow}, staged->bytes)) {
-      return std::unexpected(
-          Misuse("non-root balance parent overflow storage aliases a staged child cell"));
-    }
-  }
-
-  std::optional<BtreePageView> parent_view;
-  if (const auto pf = parent.owner_->Frame(parent.owner_slot_); pf.has_value()) {
-    (void)TryParseFrameHeaderCached(pf->get(), parent.page_number_, parent.geometry_, parent_view);
-  }
-  if (!parent_view.has_value()) {
-    auto parsed_parent = BtreePageView::Parse(*parent_bytes, parent.page_number_, parent.geometry_);
-    if (!parsed_parent.has_value()) {
-      return std::unexpected(std::move(parsed_parent.error()));
-    }
-    parent_view.emplace(*parsed_parent);
-  }
-
-  const auto parent_logical_cell = [&](std::size_t index) -> Result<ByteView> {
-    if (index >= parent_cell_count) {
-      return std::unexpected(Misuse("logical B-tree cell index is out of range"));
-    }
-    std::size_t persisted_index = index;
-    for (std::size_t si = 0U; si < parent.staged_count_; ++si) {
-      const std::optional<StagedCell>& staged = parent.staged_cells_[si];
-      if (!staged.has_value()) {
-        return std::unexpected(Corruption("staged B-tree cell state is inconsistent"));
-      }
-      if (staged->index == index) {
-        return staged->bytes;
-      }
-      if (staged->index < index) {
-        if (persisted_index == 0U) {
-          return std::unexpected(Corruption("staged B-tree cell indexes are inconsistent"));
-        }
-        --persisted_index;
-      }
-    }
-    auto span = parent_view->cell_span(persisted_index);
-    if (!span.has_value()) {
-      return std::unexpected(std::move(span.error()));
-    }
-    return parent_bytes->subspan(span->offset.value(), span->encoded_size.value());
-  };
-
-  const auto child_at = [&](std::size_t child_index) -> Result<PageNumber> {
-    if (child_index > parent_cell_count) {
-      return std::unexpected(Misuse("non-root balance child slot is out of range"));
-    }
-    PageNumber child;
-    if (child_index == parent_cell_count) {
-      child = parent_view->rightmost_child().value_or(PageNumber{});
-    } else {
-      std::size_t persisted_index = child_index;
-      bool from_staged = false;
-      for (std::size_t si = 0U; si < parent.staged_count_; ++si) {
-        const std::optional<StagedCell>& staged = parent.staged_cells_[si];
-        if (!staged.has_value()) {
-          return std::unexpected(Corruption("staged B-tree cell state is inconsistent"));
-        }
-        if (staged->index == child_index) {
-          if (staged->bytes.size() < sizeof(std::uint32_t)) {
-            return std::unexpected(Corruption("non-root balance parent divider is truncated"));
-          }
-          child = PageNumber{Load32(staged->bytes, 0U)};
-          from_staged = true;
-          break;
-        }
-        if (staged->index < child_index) {
-          if (persisted_index == 0U) {
-            return std::unexpected(Corruption("staged B-tree cell indexes are inconsistent"));
-          }
-          --persisted_index;
-        }
-      }
-      if (!from_staged && (persisted_index >= parent_view->cell_count() ||
-                           !parent_view->TryReadInteriorChild(persisted_index, child))) {
-        auto cell = parent_logical_cell(child_index);
-        if (!cell.has_value()) {
-          return std::unexpected(std::move(cell.error()));
-        }
-        if (cell->size() < sizeof(std::uint32_t)) {
-          return std::unexpected(Corruption("non-root balance parent divider is truncated"));
-        }
-        child = PageNumber{Load32(*cell, 0U)};
-      }
-    }
-    if (!IsValidPageReference(child, parent.geometry_) || child == parent.page_number_) {
-      return std::unexpected(Corruption("non-root balance parent has an invalid child"));
-    }
-    return child;
-  };
-
-  auto current_child = child_at(parent_child_index);
-  if (!current_child.has_value()) {
-    return std::unexpected(std::move(current_child.error()));
-  }
-  if (*current_child != page.page_number_) {
-    return std::unexpected(Corruption("non-root balance page is not the selected parent child"));
-  }
-
-  // SQLite's bulk hint selects two siblings instead of the ordinary three.
-  std::size_t first_divider = 0U;
-  std::size_t old_page_count = 0U;
-  if (parent_cell_count < 2U) {
-    old_page_count = parent_cell_count + 1U;
-  } else {
-    if (parent_child_index == 0U) {
-      first_divider = 0U;
-    } else if (parent_child_index == parent_cell_count) {
-      first_divider = parent_cell_count - 2U + static_cast<std::size_t>(bulk_load);
-    } else {
-      first_divider = parent_child_index - 1U;
-    }
-    old_page_count = kMaximumOldPages - static_cast<std::size_t>(bulk_load);
-  }
-  if (old_page_count == 0U || old_page_count > kMaximumOldPages ||
-      parent_child_index < first_divider || parent_child_index >= first_divider + old_page_count) {
-    return std::unexpected(Corruption("non-root balance sibling selection is inconsistent"));
-  }
-
-  MutationPageOwner& owner = *parent.owner_;
-  const std::uint64_t checkpoint = owner.mutation_sequence();
-  const auto fail = [&owner, checkpoint](Error error) -> Status {
-    owner.MarkRollbackRequiredAfter(error.code(), checkpoint);
-    return std::unexpected(std::move(error));
-  };
+struct MutableBtreePage::NonrootBalancer final {
+  static constexpr std::size_t kNeighborCount = 1U;
+  static constexpr std::size_t kMaximumOldPages = kNeighborCount * 2U + 1U;
+  static constexpr std::size_t kMaximumNewPages = kMaximumOldPages + 2U;
+  static constexpr PageNumber kBulkNearbyPage{1};
 
   class TemporarySlots final {
    public:
@@ -378,21 +181,274 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
     std::array<std::size_t, kMaximumNewPages> slots_{};
     std::size_t count_ = 0U;
   };
-  TemporarySlots temporary_slots{owner};
 
-  // Copy dividers before dropLogicalCell() reuses their first four bytes as
-  // freeblock metadata. The caller buffer also retains any new parent overflow.
+  struct Inputs {
+    MutableBtreePage& parent;
+    MutableBtreePage& page;
+    std::size_t parent_child_index;
+    MutableByteView parent_overflow;
+    BtreeWriteWorkspace& workspace;
+    bool parent_is_root;
+    bool bulk_load;
+  };
+
+  explicit NonrootBalancer(Inputs inputs) noexcept
+      : parent(inputs.parent),
+        page(inputs.page),
+        parent_child_index(inputs.parent_child_index),
+        parent_overflow(inputs.parent_overflow),
+        workspace(inputs.workspace),
+        parent_is_root(inputs.parent_is_root),
+        bulk_load(inputs.bulk_load),
+        leaf_data(inputs.page.type_ == BtreePageType::LeafTable),
+        owner(*inputs.parent.owner_),
+        checkpoint(owner.mutation_sequence()),
+        temporary_slots(owner) {}
+
+  [[nodiscard]] Status Fail(Error error) const {
+    owner.MarkRollbackRequiredAfter(error.code(), checkpoint);
+    return std::unexpected(std::move(error));
+  }
+
+  [[nodiscard]] Result<ByteView> ParentLogicalCell(std::size_t index) const;
+  [[nodiscard]] Result<PageNumber> ChildAt(std::size_t child_index) const;
+  [[nodiscard]] Status ValidateAndSelectSiblings();
+  [[nodiscard]] Status AcquireSiblingsAndCopyDividers();
+  [[nodiscard]] Status AssembleAndPackCells(CellArray& cells);
+  [[nodiscard]] Status AllocateAndPermuteNewPages(
+      CellArray& cells,
+      std::array<std::optional<MutableBtreePage>, kMaximumNewPages>& page_storage);
+  [[nodiscard]] Status RebuildDividersAndEditPages(CellArray& cells);
+  [[nodiscard]] Status FinishShallowerAndHints();
+  [[nodiscard]] Status Run();
+
+  MutableBtreePage& parent;
+  MutableBtreePage& page;
+  std::size_t parent_child_index;
+  MutableByteView parent_overflow;
+  BtreeWriteWorkspace& workspace;
+  bool parent_is_root;
+  bool bulk_load;
+  bool leaf_data;
+  MutationPageOwner& owner;
+  std::uint64_t checkpoint;
+  TemporarySlots temporary_slots;
+
+  std::size_t parent_cell_count = 0U;
+  ByteView parent_bytes{};
+  std::optional<BtreePageView> parent_view{};
+  std::size_t first_divider = 0U;
+  std::size_t old_page_count = 0U;
+  std::size_t new_page_count = 0U;
+
   std::array<std::size_t, kMaximumOldPages - 1U> divider_offsets{};
   std::array<std::size_t, kMaximumOldPages - 1U> divider_sizes{};
+  std::array<PageNumber, kMaximumOldPages> old_page_numbers{};
+  std::array<std::size_t, kMaximumOldPages> old_slots{};
+  std::array<bool, kMaximumOldPages> old_is_current{};
+  std::array<bool, kMaximumOldPages> old_trusted{};
+  std::array<std::optional<BtreePageView>, kMaximumOldPages> old_views{};
+  std::array<std::size_t, kMaximumOldPages> old_free_bytes{};
+  bool all_siblings_trusted = true;
+  std::optional<PageNumber> original_rightmost_child{};
+
+  std::array<std::size_t, kMaximumNewPages> old_cell_ends{};
+  std::array<std::size_t, kMaximumNewPages> new_cell_ends{};
+  std::array<std::int64_t, kMaximumNewPages> new_sizes{};
+  std::array<MutableBtreePage*, kMaximumNewPages> new_pages{};
+};
+
+Result<ByteView> MutableBtreePage::NonrootBalancer::ParentLogicalCell(std::size_t index) const {
+  if (index >= parent_cell_count) {
+    return std::unexpected(Misuse("logical B-tree cell index is out of range"));
+  }
+  std::size_t persisted_index = index;
+  for (std::size_t si = 0U; si < parent.staged_count_; ++si) {
+    const std::optional<StagedCell>& staged = parent.staged_cells_[si];
+    if (!staged.has_value()) {
+      return std::unexpected(Corruption("staged B-tree cell state is inconsistent"));
+    }
+    if (staged->index == index) {
+      return staged->bytes;
+    }
+    if (staged->index < index) {
+      if (persisted_index == 0U) {
+        return std::unexpected(Corruption("staged B-tree cell indexes are inconsistent"));
+      }
+      --persisted_index;
+    }
+  }
+  if (!parent_view.has_value()) {
+    return std::unexpected(Internal("non-root balance parent view is unavailable"));
+  }
+  auto span = parent_view->cell_span(persisted_index);
+  if (!span.has_value()) {
+    return std::unexpected(std::move(span.error()));
+  }
+  return parent_bytes.subspan(span->offset.value(), span->encoded_size.value());
+}
+
+Result<PageNumber> MutableBtreePage::NonrootBalancer::ChildAt(std::size_t child_index) const {
+  if (child_index > parent_cell_count) {
+    return std::unexpected(Misuse("non-root balance child slot is out of range"));
+  }
+  if (!parent_view.has_value()) {
+    return std::unexpected(Internal("non-root balance parent view is unavailable"));
+  }
+  const BtreePageView& pview = *parent_view;
+  PageNumber child;
+  if (child_index == parent_cell_count) {
+    child = pview.rightmost_child().value_or(PageNumber{});
+  } else {
+    std::size_t persisted_index = child_index;
+    bool from_staged = false;
+    for (std::size_t si = 0U; si < parent.staged_count_; ++si) {
+      const std::optional<StagedCell>& staged = parent.staged_cells_[si];
+      if (!staged.has_value()) {
+        return std::unexpected(Corruption("staged B-tree cell state is inconsistent"));
+      }
+      if (staged->index == child_index) {
+        if (staged->bytes.size() < sizeof(std::uint32_t)) {
+          return std::unexpected(Corruption("non-root balance parent divider is truncated"));
+        }
+        child = PageNumber{Load32(staged->bytes, 0U)};
+        from_staged = true;
+        break;
+      }
+      if (staged->index < child_index) {
+        if (persisted_index == 0U) {
+          return std::unexpected(Corruption("staged B-tree cell indexes are inconsistent"));
+        }
+        --persisted_index;
+      }
+    }
+    if (!from_staged && (persisted_index >= pview.cell_count() ||
+                         !pview.TryReadInteriorChild(persisted_index, child))) {
+      auto cell = ParentLogicalCell(child_index);
+      if (!cell.has_value()) {
+        return std::unexpected(std::move(cell.error()));
+      }
+      if (cell->size() < sizeof(std::uint32_t)) {
+        return std::unexpected(Corruption("non-root balance parent divider is truncated"));
+      }
+      child = PageNumber{Load32(*cell, 0U)};
+    }
+  }
+  if (!IsValidPageReference(child, parent.geometry_) || child == parent.page_number_) {
+    return std::unexpected(Corruption("non-root balance parent has an invalid child"));
+  }
+  return child;
+}
+
+Status MutableBtreePage::NonrootBalancer::ValidateAndSelectSiblings() {
+  parent_cell_count = parent.cell_count_ + parent.staged_count_;
+  if (parent_child_index > parent_cell_count) {
+    return std::unexpected(Misuse("non-root balance child index is out of range"));
+  }
+  if (parent.staged_count_ > 1U) {
+    return std::unexpected(Corruption("non-root balance parent has too many staged cells"));
+  }
+  if (parent.staged_count_ == 1U) {
+    const std::optional<StagedCell>& staged = parent.staged_cells_[0];
+    if (!staged.has_value() || staged->index != parent_child_index) {
+      return std::unexpected(
+          Corruption("non-root balance parent staged cell is at the wrong index"));
+    }
+  }
+
+  auto pb = std::as_const(parent).Bytes();
+  auto page_bytes = std::as_const(page).Bytes();
+  if (!pb.has_value()) {
+    return std::unexpected(std::move(pb.error()));
+  }
+  if (!page_bytes.has_value()) {
+    return std::unexpected(std::move(page_bytes.error()));
+  }
+  const std::less<> before;
+  const auto overlaps = [&before](ByteView left, ByteView right) noexcept {
+    return !left.empty() && !right.empty() &&
+           before(left.data(), right.data() + static_cast<std::ptrdiff_t>(right.size())) &&
+           before(right.data(), left.data() + static_cast<std::ptrdiff_t>(left.size()));
+  };
+  if (overlaps(ByteView{parent_overflow}, *pb) ||
+      overlaps(ByteView{parent_overflow}, *page_bytes)) {
+    return std::unexpected(
+        Misuse("non-root balance parent overflow storage aliases a balanced page"));
+  }
+  for (std::size_t index = 0U; index < parent.staged_count_; ++index) {
+    const std::optional<StagedCell>& staged = parent.staged_cells_[index];
+    if (!staged.has_value()) {
+      return std::unexpected(Corruption("non-root balance parent staged state is inconsistent"));
+    }
+    if (overlaps(ByteView{parent_overflow}, staged->bytes)) {
+      return std::unexpected(
+          Misuse("non-root balance parent overflow storage aliases a staged divider"));
+    }
+  }
+  for (std::size_t index = 0U; index < page.staged_count_; ++index) {
+    const std::optional<StagedCell>& staged = page.staged_cells_[index];
+    if (!staged.has_value()) {
+      return std::unexpected(Corruption("non-root balance child staged state is inconsistent"));
+    }
+    if (overlaps(ByteView{parent_overflow}, staged->bytes)) {
+      return std::unexpected(
+          Misuse("non-root balance parent overflow storage aliases a staged child cell"));
+    }
+  }
+
+  parent_bytes = *pb;
+  if (const auto pf = parent.owner_->Frame(parent.owner_slot_); pf.has_value()) {
+    (void)TryParseFrameHeaderCached(pf->get(), parent.page_number_, parent.geometry_, parent_view);
+  }
+  if (!parent_view.has_value()) {
+    auto parsed_parent = BtreePageView::Parse(*pb, parent.page_number_, parent.geometry_);
+    if (!parsed_parent.has_value()) {
+      return std::unexpected(std::move(parsed_parent.error()));
+    }
+    parent_view.emplace(*parsed_parent);
+  }
+  auto current_child = ChildAt(parent_child_index);
+  if (!current_child.has_value()) {
+    return std::unexpected(std::move(current_child.error()));
+  }
+  if (*current_child != page.page_number_) {
+    return std::unexpected(Corruption("non-root balance page is not the selected parent child"));
+  }
+
+  // SQLite's bulk hint selects two siblings instead of the ordinary three.
+  first_divider = 0U;
+  old_page_count = 0U;
+  if (parent_cell_count < 2U) {
+    old_page_count = parent_cell_count + 1U;
+  } else {
+    if (parent_child_index == 0U) {
+      first_divider = 0U;
+    } else if (parent_child_index == parent_cell_count) {
+      first_divider = parent_cell_count - 2U + static_cast<std::size_t>(bulk_load);
+    } else {
+      first_divider = parent_child_index - 1U;
+    }
+    old_page_count = kMaximumOldPages - static_cast<std::size_t>(bulk_load);
+  }
+  if (old_page_count == 0U || old_page_count > kMaximumOldPages ||
+      parent_child_index < first_divider || parent_child_index >= first_divider + old_page_count) {
+    return std::unexpected(Corruption("non-root balance sibling selection is inconsistent"));
+  }
+  return {};
+}
+
+Status MutableBtreePage::NonrootBalancer::AcquireSiblingsAndCopyDividers() {
+  // Copy dividers before dropLogicalCell() reuses their first four bytes as
+  // freeblock metadata. The caller buffer also retains any new parent overflow.
   std::size_t copied_divider_bytes = 0U;
   for (std::size_t index = 0U; index + 1U < old_page_count; ++index) {
-    auto divider = parent_logical_cell(first_divider + index);
+    auto divider = ParentLogicalCell(first_divider + index);
     if (!divider.has_value()) {
-      return fail(std::move(divider.error()));
+      return Fail(std::move(divider.error()));
     }
     if (divider->size() < sizeof(std::uint32_t) ||
         divider->size() > parent_overflow.size() - copied_divider_bytes) {
-      return fail(Corruption("non-root balance divider copies exceed one page"));
+      return Fail(Corruption("non-root balance divider copies exceed one page"));
     }
     divider_offsets[index] = copied_divider_bytes;
     divider_sizes[index] = divider->size();
@@ -401,156 +457,141 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
     copied_divider_bytes += divider->size();
   }
 
-  std::array<PageNumber, kMaximumOldPages> old_page_numbers{};
-  std::array<std::size_t, kMaximumOldPages> old_slots{};
-  std::array<bool, kMaximumOldPages> old_is_current{};
-  std::array<bool, kMaximumOldPages> old_trusted{};
-  std::array<std::optional<BtreePageView>, kMaximumOldPages> old_views{};
-  std::array<std::size_t, kMaximumOldPages> old_free_bytes{};
-  bool all_siblings_trusted = true;
   std::size_t current_old_index = old_page_count;
   for (std::size_t index = old_page_count; index > 0U; --index) {
     const std::size_t old_index = index - 1U;
-    auto child = child_at(first_divider + old_index);
+    auto child = ChildAt(first_divider + old_index);
     if (!child.has_value()) {
-      return fail(std::move(child.error()));
+      return Fail(std::move(child.error()));
     }
     old_page_numbers[old_index] = *child;
     if (*child == page.page_number_) {
       if (current_old_index != old_page_count) {
-        return fail(Corruption("non-root balance selected the current page more than once"));
+        return Fail(Corruption("non-root balance selected the current page more than once"));
       }
       current_old_index = old_index;
       old_slots[old_index] = page.owner_slot_;
       old_is_current[old_index] = true;
     } else {
       if (owner.Find(*child).has_value()) {
-        return fail(Corruption("non-root balance sibling aliases another mutation page"));
+        return Fail(Corruption("non-root balance sibling aliases another mutation page"));
       }
       auto acquired = owner.AcquireRead(*child);
       if (!acquired.has_value()) {
-        return fail(std::move(acquired.error()));
+        return Fail(std::move(acquired.error()));
       }
       auto retained = temporary_slots.Add(*acquired);
       if (!retained.has_value()) {
         owner.Release(*acquired);
-        return fail(std::move(retained.error()));
+        return Fail(std::move(retained.error()));
       }
       old_slots[old_index] = *acquired;
     }
 
     auto frame = owner.Frame(old_slots[old_index]);
     if (!frame.has_value()) {
-      return fail(std::move(frame.error()));
+      return Fail(std::move(frame.error()));
     }
     std::optional<BtreePageView> view;
     std::optional<std::size_t> cached_free;
-    if (!TryParseFrameHeaderCached(frame->get(), *child, parent.geometry_, view, &cached_free)) {
+    if (!TryParseFrameHeaderCached(frame->get(), *child, parent.geometry_, view, &cached_free) ||
+        !view.has_value()) {
       auto parsed = BtreePageView::Parse(frame->get().bytes(), *child, parent.geometry_);
       if (!parsed.has_value()) {
-        return fail(std::move(parsed.error()));
+        return Fail(std::move(parsed.error()));
       }
       view.emplace(*parsed);
     }
-    if (view->type() != page.type_ || child->value() == 1U) {
-      return fail(Corruption("non-root balance siblings have inconsistent page kinds"));
+    const BtreePageView& sibling_view = *view;
+    if (sibling_view.type() != page.type_ || child->value() == 1U) {
+      return Fail(Corruption("non-root balance siblings have inconsistent page kinds"));
     }
     if (cached_free.has_value()) {
       old_free_bytes[old_index] = *cached_free;
       old_trusted[old_index] = true;
-    } else if (view->first_freeblock() == 0U) {
+    } else if (sibling_view.first_freeblock() == 0U) {
       all_siblings_trusted = false;
-      const std::size_t ptr_end = (view->is_leaf() ? 8U : 12U) + view->cell_count() * 2U;
+      const std::size_t ptr_end =
+          (sibling_view.is_leaf() ? 8U : 12U) + sibling_view.cell_count() * 2U;
       const std::size_t content_plus_frag =
-          view->cell_content_offset().value() + view->fragmented_free_bytes().value();
+          sibling_view.cell_content_offset().value() + sibling_view.fragmented_free_bytes().value();
       if (content_plus_frag > parent.geometry_.usable_size().value() ||
           content_plus_frag < ptr_end) {
-        return fail(Corruption("B-tree free-space total is inconsistent"));
+        return Fail(Corruption("B-tree free-space total is inconsistent"));
       }
       old_free_bytes[old_index] = content_plus_frag - ptr_end;
     } else {
       all_siblings_trusted = false;
-      auto free_space = view->AnalyzeFreeSpace();
+      auto free_space = sibling_view.AnalyzeFreeSpace();
       if (!free_space.has_value()) {
-        return fail(std::move(free_space.error()));
+        return Fail(std::move(free_space.error()));
       }
       old_free_bytes[old_index] = free_space->total().value();
     }
-    old_views[old_index] = *view;
+    old_views[old_index] = sibling_view;
   }
   if (current_old_index == old_page_count) {
-    return fail(Corruption("non-root balance did not select the current page"));
+    return Fail(Corruption("non-root balance did not select the current page"));
   }
 
-  std::optional<PageNumber> original_rightmost_child;
   if (!page.is_leaf()) {
     const std::optional<BtreePageView>& last_old_view = old_views[old_page_count - 1U];
     if (!last_old_view.has_value()) {
-      return fail(Internal("non-root balance lost its final sibling view"));
+      return Fail(Internal("non-root balance lost its final sibling view"));
     }
     original_rightmost_child = last_old_view->rightmost_child();
     if (!original_rightmost_child.has_value() ||
         !IsValidPageReference(*original_rightmost_child, page.geometry_)) {
-      return fail(Corruption("non-root balance interior sibling has no rightmost child"));
+      return Fail(Corruption("non-root balance interior sibling has no rightmost child"));
     }
   }
 
   for (std::size_t index = old_page_count - 1U; index > 0U; --index) {
     auto dropped = parent.DropLogicalCell(first_divider + index - 1U);
     if (!dropped.has_value()) {
-      return fail(std::move(dropped.error()));
+      return Fail(std::move(dropped.error()));
     }
   }
+  return {};
+}
 
-  auto cells = CellArray::CreateFromWorkspace(page.geometry_, workspace);
-  if (!cells.has_value()) {
-    return fail(std::move(cells.error()));
-  }
-  const struct ReturnCellsGuard {
-    CellArray& array;
-    BtreeWriteWorkspace& ws;
-    ~ReturnCellsGuard() { array.ReturnToWorkspace(ws); }
-  } return_cells_guard{.array = *cells, .ws = workspace};
-  const bool leaf_data = page.type_ == BtreePageType::LeafTable;
+Status MutableBtreePage::NonrootBalancer::AssembleAndPackCells(CellArray& cells) {
   const std::size_t leaf_correction = page.is_leaf() ? sizeof(std::uint32_t) : 0U;
   const std::size_t usable_space = page.geometry_.usable_size().value() - 12U + leaf_correction;
   const auto signed_usable_space = static_cast<std::int64_t>(usable_space);
-  std::array<std::size_t, kMaximumNewPages> old_cell_ends{};
-  std::array<std::size_t, kMaximumNewPages> new_cell_ends{};
-  std::array<std::int64_t, kMaximumNewPages> new_sizes{};
 
   for (std::size_t index = 0U; index < old_page_count; ++index) {
     const std::optional<BtreePageView>& old_view = old_views[index];
     if (!old_view.has_value()) {
-      return fail(Internal("non-root balance lost a sibling view"));
+      return Fail(Internal("non-root balance lost a sibling view"));
     }
-    const std::size_t cells_before = cells->size();
+    const std::size_t cells_before = cells.size();
     Status appended;
     if (old_is_current[index]) {
-      appended = old_trusted[index] ? cells->AppendPageLazy(page, *old_view)
-                                    : cells->AppendPage(page, *old_view);
+      appended = old_trusted[index] ? cells.AppendPageLazy(page, *old_view)
+                                    : cells.AppendPage(page, *old_view);
     } else {
       auto frame = owner.Frame(old_slots[index]);
       if (!frame.has_value()) {
-        return fail(std::move(frame.error()));
+        return Fail(std::move(frame.error()));
       }
       appended =
           old_trusted[index]
-              ? cells->AppendPageLazy(frame->get().bytes(), old_page_numbers[index], *old_view)
-              : cells->AppendPage(frame->get().bytes(), old_page_numbers[index], *old_view);
+              ? cells.AppendPageLazy(frame->get().bytes(), old_page_numbers[index], *old_view)
+              : cells.AppendPage(frame->get().bytes(), old_page_numbers[index], *old_view);
     }
     if (!appended.has_value()) {
-      return fail(std::move(appended.error()));
+      return Fail(std::move(appended.error()));
     }
     const std::size_t logical_count =
         old_view->cell_count() + (old_is_current[index] ? page.staged_count_ : 0U);
-    if (cells->size() - cells_before != logical_count) {
-      return fail(Corruption("non-root balance assembled the wrong sibling cell count"));
+    if (cells.size() - cells_before != logical_count) {
+      return Fail(Corruption("non-root balance assembled the wrong sibling cell count"));
     }
-    old_cell_ends[index] = cells->size();
-    new_cell_ends[index] = cells->size();
+    old_cell_ends[index] = cells.size();
+    new_cell_ends[index] = cells.size();
     if (old_free_bytes[index] > usable_space) {
-      return fail(Corruption("non-root balance sibling free space exceeds its page"));
+      return Fail(Corruption("non-root balance sibling free space exceeds its page"));
     }
     new_sizes[index] = static_cast<std::int64_t>(usable_space - old_free_bytes[index]);
     if (old_is_current[index]) {
@@ -559,7 +600,7 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
         if (!staged.has_value() ||
             staged->bytes.size() >
                 static_cast<std::size_t>((std::numeric_limits<std::int64_t>::max)() - 2)) {
-          return fail(Corruption("non-root balance staged cell size is inconsistent"));
+          return Fail(Corruption("non-root balance staged cell size is inconsistent"));
         }
         new_sizes[index] += static_cast<std::int64_t>(staged->bytes.size() + 2U);
       }
@@ -570,37 +611,37 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
           parent_overflow.subspan(divider_offsets[index], divider_sizes[index]);
       if (page.is_leaf()) {
         if (divider.size() < sizeof(std::uint32_t)) {
-          return fail(Corruption("non-root balance leaf divider is truncated"));
+          return Fail(Corruption("non-root balance leaf divider is truncated"));
         }
         const std::size_t stripped_size = divider.size() - sizeof(std::uint32_t);
         const std::size_t leaf_size = std::max<std::size_t>(4U, stripped_size);
         Status copied;
         if (leaf_size == stripped_size) {
-          copied = cells->AppendCopied(ByteView{divider}.subspan(sizeof(std::uint32_t)));
+          copied = cells.AppendCopied(ByteView{divider}.subspan(sizeof(std::uint32_t)));
         } else {
           std::array<std::byte, 4> padded{};
           std::ranges::copy(ByteView{divider}.subspan(sizeof(std::uint32_t)), padded.begin());
-          copied = cells->AppendCopied(padded);
+          copied = cells.AppendCopied(padded);
         }
         if (!copied.has_value()) {
-          return fail(std::move(copied.error()));
+          return Fail(std::move(copied.error()));
         }
       } else {
         const std::optional<PageNumber> rightmost = old_view->rightmost_child();
         if (!rightmost.has_value() || !IsValidPageReference(*rightmost, page.geometry_)) {
-          return fail(Corruption("non-root balance interior sibling has no rightmost child"));
+          return Fail(Corruption("non-root balance interior sibling has no rightmost child"));
         }
         Store32(divider, 0U, rightmost->value());
-        auto copied = cells->AppendCopied(ByteView{divider});
+        auto copied = cells.AppendCopied(ByteView{divider});
         if (!copied.has_value()) {
-          return fail(std::move(copied.error()));
+          return Fail(std::move(copied.error()));
         }
       }
     }
   }
 
-  std::size_t new_page_count = old_page_count;
-  auto packed = cells->PackBalanceRanges(
+  new_page_count = old_page_count;
+  auto packed = cells.PackBalanceRanges(
       CellArray::BalancePackRequest{
           .old_page_count = old_page_count,
           .maximum_new_pages = kMaximumNewPages,
@@ -610,14 +651,18 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
       },
       new_cell_ends, new_sizes, new_page_count);
   if (!packed.has_value()) {
-    return fail(std::move(packed.error()));
+    return Fail(std::move(packed.error()));
   }
 
   if (new_cell_ends[0] == 0U &&
       !(parent.page_number_ == PageNumber{1} && parent_cell_count == 0U)) {
-    return fail(Corruption("non-root balance produced an empty first sibling"));
+    return Fail(Corruption("non-root balance produced an empty first sibling"));
   }
+  return {};
+}
 
+Status MutableBtreePage::NonrootBalancer::AllocateAndPermuteNewPages(
+    CellArray& cells, std::array<std::optional<MutableBtreePage>, kMaximumNewPages>& page_storage) {
   // Reuse old pages first, allocate only the surplus, then assign ascending
   // page numbers through Pager's allocation-free permutation seam.
   std::array<std::size_t, kMaximumNewPages> new_slots{};
@@ -626,21 +671,21 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
       new_slots[index] = old_slots[index];
       auto promoted = owner.Promote(new_slots[index]);
       if (!promoted.has_value()) {
-        return fail(std::move(promoted.error()));
+        return Fail(std::move(promoted.error()));
       }
     } else {
       auto allocated = AllocateBtreePage(owner, page.geometry_,
                                          bulk_load ? std::optional{kBulkNearbyPage} : std::nullopt);
       if (!allocated.has_value()) {
-        return fail(std::move(allocated.error()));
+        return Fail(std::move(allocated.error()));
       }
       auto retained = temporary_slots.Add(allocated->owner_slot);
       if (!retained.has_value()) {
         owner.Release(allocated->owner_slot);
-        return fail(std::move(retained.error()));
+        return Fail(std::move(retained.error()));
       }
       new_slots[index] = allocated->owner_slot;
-      old_cell_ends[index] = cells->size();
+      old_cell_ends[index] = cells.size();
     }
   }
 
@@ -649,7 +694,7 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
   for (std::size_t index = 0U; index < new_page_count; ++index) {
     auto frame = owner.Frame(new_slots[index]);
     if (!frame.has_value()) {
-      return fail(std::move(frame.error()));
+      return Fail(std::move(frame.error()));
     }
     sorted_page_numbers[index] = frame->get().page_number();
   }
@@ -662,31 +707,32 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
   }
   auto permuted = owner.PermutePageNumbers(std::span{rekeys}.first(new_page_count));
   if (!permuted.has_value()) {
-    return fail(std::move(permuted.error()));
+    return Fail(std::move(permuted.error()));
   }
   auto current_frame = owner.Frame(page.owner_slot_);
   if (!current_frame.has_value()) {
-    return fail(std::move(current_frame.error()));
+    return Fail(std::move(current_frame.error()));
   }
   page.page_number_ = current_frame->get().page_number();
 
-  std::array<std::optional<MutableBtreePage>, kMaximumNewPages> page_storage{};
-  std::array<MutableBtreePage*, kMaximumNewPages> new_pages{};
   for (std::size_t index = 0U; index < new_page_count; ++index) {
     if (new_slots[index] == page.owner_slot_) {
       new_pages[index] = &page;
       continue;
     }
-    Result<MutableBtreePage> opened =
-        (index < old_page_count && old_views[index].has_value())
-            ? MutableBtreePage::OpenParsed(owner, new_slots[index], page.geometry_,
-                                           *old_views[index], old_free_bytes[index])
-            : (index < old_page_count
-                   ? MutableBtreePage::Open(owner, new_slots[index], page.geometry_)
-                   : MutableBtreePage::Initialize(owner, new_slots[index], page.geometry_,
-                                                  page.type_));
+    Result<MutableBtreePage> opened = [&]() -> Result<MutableBtreePage> {
+      if (index < old_page_count) {
+        if (const std::optional<BtreePageView>& cached_view = old_views[index];
+            cached_view.has_value()) {
+          return MutableBtreePage::OpenParsed(owner, new_slots[index], page.geometry_, *cached_view,
+                                              old_free_bytes[index]);
+        }
+        return MutableBtreePage::Open(owner, new_slots[index], page.geometry_);
+      }
+      return MutableBtreePage::Initialize(owner, new_slots[index], page.geometry_, page.type_);
+    }();
     if (!opened.has_value()) {
-      return fail(std::move(opened.error()));
+      return Fail(std::move(opened.error()));
     }
     MutableBtreePage& stored = page_storage[index].emplace(std::move(*opened));
     new_pages[index] = &stored;
@@ -694,15 +740,18 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
 
   auto linked = parent.SetChildAt(first_divider, new_pages[new_page_count - 1U]->page_number_);
   if (!linked.has_value()) {
-    return fail(std::move(linked.error()));
+    return Fail(std::move(linked.error()));
   }
   if (original_rightmost_child.has_value()) {
     auto rightmost = new_pages[new_page_count - 1U]->SetRightmostChild(*original_rightmost_child);
     if (!rightmost.has_value()) {
-      return fail(std::move(rightmost.error()));
+      return Fail(std::move(rightmost.error()));
     }
   }
+  return {};
+}
 
+Status MutableBtreePage::NonrootBalancer::RebuildDividersAndEditPages(CellArray& cells) {
   const auto table_leaf_rowid = [](ByteView cell) -> Result<std::uint64_t> {
     const auto payload = DecodeSqliteVarint(cell);
     if (!payload.has_value() || payload->bytes_consumed.value() >= cell.size()) {
@@ -720,43 +769,43 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
   std::size_t output_offset = 0U;
   for (std::size_t index = 0U; index + 1U < new_page_count; ++index) {
     const std::size_t boundary = new_cell_ends[index];
-    if (boundary >= cells->size()) {
-      return fail(Corruption("non-root balance divider index is out of range"));
+    if (boundary >= cells.size()) {
+      return Fail(Corruption("non-root balance divider index is out of range"));
     }
     ByteView divider;
     if (!page.is_leaf()) {
-      auto boundary_cell = cells->CellEnsure(boundary);
+      auto boundary_cell = cells.CellEnsure(boundary);
       if (!boundary_cell.has_value() || boundary_cell->size() < sizeof(std::uint32_t)) {
-        return fail(boundary_cell.has_value()
+        return Fail(boundary_cell.has_value()
                         ? Corruption("non-root balance interior divider is truncated")
                         : std::move(boundary_cell.error()));
       }
       const PageNumber right_child{Load32(*boundary_cell, 0U)};
       auto rightmost = new_pages[index]->SetRightmostChild(right_child);
       if (!rightmost.has_value()) {
-        return fail(std::move(rightmost.error()));
+        return Fail(std::move(rightmost.error()));
       }
       divider = *boundary_cell;
     } else if (leaf_data) {
       if (boundary == 0U) {
-        return fail(Corruption("non-root balance table divider has no left cell"));
+        return Fail(Corruption("non-root balance table divider has no left cell"));
       }
-      auto boundary_cell = cells->CellEnsure(boundary - 1U);
+      auto boundary_cell = cells.CellEnsure(boundary - 1U);
       if (!boundary_cell.has_value()) {
-        return fail(std::move(boundary_cell.error()));
+        return Fail(std::move(boundary_cell.error()));
       }
       auto rowid = table_leaf_rowid(*boundary_cell);
       if (!rowid.has_value()) {
-        return fail(std::move(rowid.error()));
+        return Fail(std::move(rowid.error()));
       }
       std::array<std::byte, 9> encoded_rowid{};
       auto encoded = EncodeSqliteVarint(*rowid, MutableByteView{encoded_rowid});
       if (!encoded.has_value()) {
-        return fail(Internal("non-root balance table rowid could not be encoded"));
+        return Fail(Internal("non-root balance table rowid could not be encoded"));
       }
       const std::size_t divider_size = sizeof(std::uint32_t) + encoded->value();
       if (divider_size > parent_overflow.size() - output_offset) {
-        return fail(Corruption("non-root balance parent dividers exceed one page"));
+        return Fail(Corruption("non-root balance parent dividers exceed one page"));
       }
       const MutableByteView output = parent_overflow.subspan(output_offset, divider_size);
       Store32(output, 0U, new_pages[index]->page_number_.value());
@@ -764,17 +813,17 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
                         output.begin() + static_cast<std::ptrdiff_t>(sizeof(std::uint32_t)));
       divider = ByteView{output};
     } else {
-      auto boundary_cell = cells->CellEnsure(boundary);
+      auto boundary_cell = cells.CellEnsure(boundary);
       if (!boundary_cell.has_value()) {
-        return fail(std::move(boundary_cell.error()));
+        return Fail(std::move(boundary_cell.error()));
       }
       auto unpadded_size = IndexLeafUnpaddedCellSize(*boundary_cell, page.geometry_);
       if (!unpadded_size.has_value()) {
-        return fail(std::move(unpadded_size.error()));
+        return Fail(std::move(unpadded_size.error()));
       }
       const std::size_t divider_size = sizeof(std::uint32_t) + *unpadded_size;
       if (divider_size > parent_overflow.size() - output_offset) {
-        return fail(Corruption("non-root balance parent dividers exceed one page"));
+        return Fail(Corruption("non-root balance parent dividers exceed one page"));
       }
       const MutableByteView output = parent_overflow.subspan(output_offset, divider_size);
       Store32(output, 0U, new_pages[index]->page_number_.value());
@@ -784,13 +833,13 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
     }
 
     if (divider.size() > parent_overflow.size() - output_offset) {
-      return fail(Corruption("non-root balance parent dividers exceed one page"));
+      return Fail(Corruption("non-root balance parent dividers exceed one page"));
     }
     const MutableByteView staged_copy = parent_overflow.subspan(output_offset, divider.size());
     auto inserted = parent.InsertCell(first_divider + index, divider,
                                       new_pages[index]->page_number_, staged_copy, workspace);
     if (!inserted.has_value()) {
-      return fail(std::move(inserted.error()));
+      return Fail(std::move(inserted.error()));
     }
     output_offset += divider.size();
   }
@@ -814,56 +863,59 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
         new_cell_ends[page_index] >= old_cell_ends[page_index] ||
         (page_index + 1U < new_page_count && edited[page_index + 1U]);
     if (!left_dependency_satisfied || !right_dependency_satisfied) {
-      return fail(Corruption("non-root balance page edit dependency is inconsistent"));
+      return Fail(Corruption("non-root balance page edit dependency is inconsistent"));
     }
 
     const std::size_t old_first =
         page_index == 0U
             ? 0U
             : (page_index < old_page_count ? old_cell_ends[page_index - 1U] + (leaf_data ? 0U : 1U)
-                                           : cells->size());
+                                           : cells.size());
     const std::size_t new_first =
         page_index == 0U ? 0U : new_cell_ends[page_index - 1U] + (leaf_data ? 0U : 1U);
     if (new_cell_ends[page_index] < new_first) {
-      return fail(Corruption("non-root balance page cell range is inverted"));
+      return Fail(Corruption("non-root balance page cell range is inverted"));
     }
     const std::size_t count = new_cell_ends[page_index] - new_first;
     std::optional<std::size_t> known_total;
     if (all_siblings_trusted && std::cmp_greater_equal(new_sizes[page_index], count * 2U)) {
       known_total = static_cast<std::size_t>(new_sizes[page_index]) - (count * 2U);
     }
-    auto edited_page = new_pages[page_index]->EditImpl(*cells, old_first, new_first, count,
-                                                       workspace, true, &*cells, known_total);
+    auto edited_page = new_pages[page_index]->EditImpl(cells, old_first, new_first, count,
+                                                       workspace, true, &cells, known_total);
     if (!edited_page.has_value()) {
-      return fail(std::move(edited_page.error()));
+      return Fail(std::move(edited_page.error()));
     }
     edited[page_index] = true;
   }
   for (std::size_t index = 0U; index < new_page_count; ++index) {
     if (!edited[index]) {
-      return fail(Corruption("non-root balance did not edit every output page"));
+      return Fail(Corruption("non-root balance did not edit every output page"));
     }
   }
+  return {};
+}
 
+Status MutableBtreePage::NonrootBalancer::FinishShallowerAndHints() {
   // balance-shallower: defragment before copying because page 1 has a
   // 100-byte database-header prefix that ordinary child pages do not.
   bool balanced_shallower = false;
   if (parent_is_root && parent.cell_count_ + parent.staged_count_ == 0U &&
       parent.header_offset_ <= new_pages[0]->free_bytes_) {
     if (new_page_count != 1U) {
-      return fail(Corruption("non-root balance empty root has multiple children"));
+      return Fail(Corruption("non-root balance empty root has multiple children"));
     }
     auto defragmented = new_pages[0]->Defragment(0U, workspace);
     if (!defragmented.has_value()) {
-      return fail(std::move(defragmented.error()));
+      return Fail(std::move(defragmented.error()));
     }
     auto child_bytes = new_pages[0]->Bytes();
     auto target_bytes = parent.Bytes();
     if (!child_bytes.has_value()) {
-      return fail(std::move(child_bytes.error()));
+      return Fail(std::move(child_bytes.error()));
     }
     if (!target_bytes.has_value()) {
-      return fail(std::move(target_bytes.error()));
+      return Fail(std::move(target_bytes.error()));
     }
     std::size_t content = Load16(*child_bytes, new_pages[0]->header_offset_ + 5U);
     if (content == 0U && parent.geometry_.usable_size().value() == 65536U) {
@@ -872,7 +924,7 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
     const std::size_t prefix = new_pages[0]->cell_pointer_offset_ + new_pages[0]->cell_count_ * 2U;
     if (content > parent.geometry_.usable_size().value() || prefix > content ||
         parent.header_offset_ > parent.geometry_.usable_size().value() - prefix) {
-      return fail(Corruption("non-root balance child cannot be copied into the root"));
+      return Fail(Corruption("non-root balance child cannot be copied into the root"));
     }
     owner.NoteMutation();
     std::memmove(target_bytes->data() + static_cast<std::ptrdiff_t>(content),
@@ -883,11 +935,11 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
                  prefix);
     auto root_view = BtreePageView::Parse(*target_bytes, parent.page_number_, parent.geometry_);
     if (!root_view.has_value()) {
-      return fail(std::move(root_view.error()));
+      return Fail(std::move(root_view.error()));
     }
     auto root_free = root_view->AnalyzeFreeSpace();
     if (!root_free.has_value()) {
-      return fail(std::move(root_free.error()));
+      return Fail(std::move(root_free.error()));
     }
     parent.type_ = root_view->type();
     parent.cell_pointer_offset_ = parent.header_offset_ + (root_view->is_leaf() ? 8U : 12U);
@@ -898,12 +950,12 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
       if (auto pm = UpdatePageOwnedPointerMaps(owner, parent.geometry_, parent.page_number_,
                                                *target_bytes);
           !pm.has_value()) {
-        return fail(std::move(pm.error()));
+        return Fail(std::move(pm.error()));
       }
     }
     auto freed = FreeBtreePage(owner, parent.geometry_, new_pages[0]->page_number_);
     if (!freed.has_value()) {
-      return fail(std::move(freed.error()));
+      return Fail(std::move(freed.error()));
     }
     balanced_shallower = true;
   } else if (IsAutoVacuumActive(owner)) {
@@ -911,27 +963,27 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
       if (auto pm = PutPointerMapEntry(owner, parent.geometry_, new_pages[index]->page_number_,
                                        PointerMapType::BtreeChild, parent.page_number_);
           !pm.has_value()) {
-        return fail(std::move(pm.error()));
+        return Fail(std::move(pm.error()));
       }
       auto np_bytes = new_pages[index]->Bytes();
       if (!np_bytes.has_value()) {
-        return fail(std::move(np_bytes.error()));
+        return Fail(std::move(np_bytes.error()));
       }
       if (auto pm = UpdatePageOwnedPointerMaps(owner, parent.geometry_,
                                                new_pages[index]->page_number_, *np_bytes);
           !pm.has_value()) {
-        return fail(std::move(pm.error()));
+        return Fail(std::move(pm.error()));
       }
     }
     if (parent.type_ != BtreePageType::InteriorTable) {
       auto p_bytes = parent.Bytes();
       if (!p_bytes.has_value()) {
-        return fail(std::move(p_bytes.error()));
+        return Fail(std::move(p_bytes.error()));
       }
       if (auto pm =
               UpdatePageOwnedPointerMaps(owner, parent.geometry_, parent.page_number_, *p_bytes);
           !pm.has_value()) {
-        return fail(std::move(pm.error()));
+        return Fail(std::move(pm.error()));
       }
     }
   }
@@ -971,11 +1023,11 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
   for (std::size_t index = new_page_count; index < old_page_count; ++index) {
     auto frame = owner.Frame(old_slots[index]);
     if (!frame.has_value()) {
-      return fail(std::move(frame.error()));
+      return Fail(std::move(frame.error()));
     }
     auto freed = FreeBtreePage(owner, parent.geometry_, frame->get().page_number());
     if (!freed.has_value()) {
-      return fail(std::move(freed.error()));
+      return Fail(std::move(freed.error()));
     }
     if (old_is_current[index]) {
       page.ClearStagedCells();
@@ -1001,6 +1053,67 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
     }
   }
   return {};
+}
+
+Status MutableBtreePage::NonrootBalancer::Run() {
+  if (auto selected = ValidateAndSelectSiblings(); !selected.has_value()) {
+    return std::unexpected(std::move(selected.error()));
+  }
+  if (auto acquired = AcquireSiblingsAndCopyDividers(); !acquired.has_value()) {
+    return std::unexpected(std::move(acquired.error()));
+  }
+  auto cells = CellArray::CreateFromWorkspace(page.geometry_, workspace);
+  if (!cells.has_value()) {
+    return Fail(std::move(cells.error()));
+  }
+  const struct ReturnCellsGuard {
+    CellArray& array;
+    BtreeWriteWorkspace& ws;
+    ~ReturnCellsGuard() { array.ReturnToWorkspace(ws); }
+  } return_cells_guard{.array = *cells, .ws = workspace};
+  if (auto packed = AssembleAndPackCells(*cells); !packed.has_value()) {
+    return std::unexpected(std::move(packed.error()));
+  }
+  std::array<std::optional<MutableBtreePage>, kMaximumNewPages> page_storage{};
+  if (auto allocated = AllocateAndPermuteNewPages(*cells, page_storage); !allocated.has_value()) {
+    return std::unexpected(std::move(allocated.error()));
+  }
+  if (auto rebuilt = RebuildDividersAndEditPages(*cells); !rebuilt.has_value()) {
+    return std::unexpected(std::move(rebuilt.error()));
+  }
+  return FinishShallowerAndHints();
+}
+
+Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePage& page,
+                                        std::size_t parent_child_index,
+                                        MutableByteView parent_overflow,
+                                        BtreeWriteWorkspace& workspace, bool parent_is_root,
+                                        bool bulk_load) {
+  if (parent.owner_ == nullptr || page.owner_ == nullptr) {
+    return std::unexpected(Misuse("non-root balance requires live mutable B-tree pages"));
+  }
+  if (parent.owner_ != page.owner_ || parent.owner_slot_ == page.owner_slot_ ||
+      parent.geometry_.page_size() != page.geometry_.page_size() ||
+      parent.geometry_.usable_size() != page.geometry_.usable_size()) {
+    return std::unexpected(Misuse("non-root balance pages do not share one mutation owner"));
+  }
+  if (parent.is_leaf() || parent.type_ != (page.is_table() ? BtreePageType::InteriorTable
+                                                           : BtreePageType::InteriorIndex)) {
+    return std::unexpected(Misuse("non-root balance parent and child page kinds do not match"));
+  }
+  if (parent_overflow.size() != parent.geometry_.page_size().value()) {
+    return std::unexpected(Misuse("non-root balance parent overflow storage has the wrong size"));
+  }
+  NonrootBalancer balancer(NonrootBalancer::Inputs{
+      .parent = parent,
+      .page = page,
+      .parent_child_index = parent_child_index,
+      .parent_overflow = parent_overflow,
+      .workspace = workspace,
+      .parent_is_root = parent_is_root,
+      .bulk_load = bulk_load,
+  });
+  return balancer.Run();
 }
 
 Result<MutableBtreePage> MutableBtreePage::BalanceDeeper(MutableBtreePage& root) {

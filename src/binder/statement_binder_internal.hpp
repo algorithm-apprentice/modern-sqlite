@@ -665,6 +665,7 @@ class StatementBinder final : private OwnedBindErrorSlot, protected BindErrorCon
   class CreateTableBuilder;
   class WindowSelectCoreRewriter;
   struct ScopedLeafBindingState;
+  struct SchemaExpressionBinder;
 
   [[nodiscard]] BindExpected<BoundExpressionId> BindExecutableLeaf(ExpressionId id, BindScope scope,
                                                                    std::size_t root_height);
