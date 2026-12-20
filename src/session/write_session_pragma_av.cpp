@@ -1,6 +1,3 @@
-#ifndef MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_PRAGMA_AV_HPP_
-#define MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_PRAGMA_AV_HPP_
-
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -9,18 +6,18 @@
 #include <string_view>
 #include <utility>
 
-#include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/pager/pager.hpp"
-#include "modern_sqlite/session/write_session.hpp"
 #include "modern_sqlite/storage/database_format.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
-#include "write_session_ddl_steps.hpp"
+#include "write_session_ddl_helpers.hpp"
+#include "write_statement_impl.hpp"
 
-namespace modern_sqlite::session_detail {
+namespace modern_sqlite {
+namespace {
 
-[[nodiscard]] inline std::optional<AutoVacuumMode> ParseAutoVacuumModeArg(
+[[nodiscard]] std::optional<AutoVacuumMode> ParseAutoVacuumModeArg(
     const BoundPragma& pragma) noexcept {
   if (pragma.text_value.has_value()) {
     const std::string_view sv = *pragma.text_value;
@@ -48,8 +45,12 @@ namespace modern_sqlite::session_detail {
   return std::nullopt;
 }
 
-template <typename Statement>
-[[nodiscard]] Result<WriteStep> StepPragmaAutoVacuumWriteImpl(Statement& stmt) {
+}  // namespace
+
+using namespace session_detail;
+
+Result<WriteStep> WriteStatement::Impl::StepPragmaAutoVacuumWrite() {
+  Impl& stmt = *this;
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
     if (stmt.cold == nullptr || !stmt.cold->pragma.has_value()) {
       return stmt.Fail(DdlStepInternal("auto_vacuum PRAGMA missing bound command"));
@@ -68,7 +69,7 @@ template <typename Statement>
       if (pragma.attached_schema_name.has_value()) {
         auto resolved = stmt.state->ResolveTargetSchema(*pragma.attached_schema_name);
         if (!resolved.has_value()) {
-          stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+          stmt.lifecycle = StatementState::Done;
           return WriteStep::Done;
         }
         target_pager = resolved->pager;
@@ -161,7 +162,7 @@ template <typename Statement>
         if (auto completed = stmt.CompletePendingSuccess(); !completed.has_value()) {
           return stmt.Fail(std::move(completed.error()));
         }
-        stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+        stmt.lifecycle = StatementState::Done;
         return WriteStep::Done;
       }
       auto write_stmt = target_coordinator->BeginStatement(TransactionStatementOptions{
@@ -191,14 +192,14 @@ template <typename Statement>
       if (auto done = guard.tx->Succeed(); !done.has_value()) {
         return stmt.Fail(std::move(done.error()));
       }
-      stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+      stmt.lifecycle = StatementState::Done;
       return WriteStep::Done;
     };
 
     if (pragma.kind == BoundPragmaKind::AutoVacuum) {
       const std::optional<AutoVacuumMode> requested = ParseAutoVacuumModeArg(pragma);
       if (!requested.has_value() || target_is_temp_unopened) {
-        stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+        stmt.lifecycle = StatementState::Done;
         return WriteStep::Done;
       }
       std::uint32_t pages = 0U;
@@ -216,7 +217,7 @@ template <typename Statement>
         }
       }
       target_coordinator->SetPendingAutoVacuumMode(*requested);
-      stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+      stmt.lifecycle = StatementState::Done;
       return WriteStep::Done;
     }
 
@@ -227,7 +228,7 @@ template <typename Statement>
       return stmt.Fail(std::move(probed.error()));
     }
     if (pages <= 1U || current != AutoVacuumMode::Incremental) {
-      stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+      stmt.lifecycle = StatementState::Done;
       return WriteStep::Done;
     }
     std::uint32_t max_pages = 0U;
@@ -247,6 +248,4 @@ template <typename Statement>
   });
 }
 
-}  // namespace modern_sqlite::session_detail
-
-#endif  // MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_PRAGMA_AV_HPP_
+}  // namespace modern_sqlite
