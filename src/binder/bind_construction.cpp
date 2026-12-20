@@ -2,6 +2,39 @@
 
 namespace modern_sqlite::binder_detail {
 
+void StatementBinder::AppendValuesTypeInfoRange(ValuesTypeInfoRange& target,
+                                                ValuesTypeInfoRange added) noexcept {
+  if (added.first == kNoValuesTypeInfoWork) {
+    return;
+  }
+  auto& work = EnsureCold().values_type_info_work;
+  assert(added.first < work.size());
+  assert(added.last < work.size());
+  if (target.first == kNoValuesTypeInfoWork) {
+    target = added;
+    return;
+  }
+  assert(target.last < work.size());
+  assert(work[target.last].next == kNoValuesTypeInfoWork);
+  work[target.last].next = added.first;
+  target.last = added.last;
+}
+
+CteBinderState& StatementBinder::EnsureCte() {
+  if (!cte_.has_value()) {
+    if (impl_->recycled_cte_state.has_value()) {
+      cte_ = std::move(impl_->recycled_cte_state);
+      cte_->scopes.clear();
+      cte_->expanding.clear();
+      cte_->prep_stack.clear();
+      cte_->recursive_tables.clear();
+    } else {
+      cte_.emplace();
+    }
+  }
+  return *cte_;
+}
+
 BindExpected<void> StatementBinder::AssignParameter(const ParameterOccurrence& occurrence,
                                                     ParameterAssignmentState& assignment) {
   auto& named_slots = assignment.named_slots;

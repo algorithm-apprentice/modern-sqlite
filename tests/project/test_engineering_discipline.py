@@ -5,8 +5,12 @@ import tempfile
 import unittest
 
 from tools.check_engineering_discipline import (
+    MAX_INTERNAL_HPP_LINES,
+    MAX_PRODUCTION_CPP_LINES,
+    MAX_PRODUCTION_HPP_LINES,
     MAX_TEST_CPP_LINES,
     MAX_TEST_HPP_LINES,
+    check_production_tu_line_limits,
     check_test_tu_line_limits,
 )
 
@@ -35,6 +39,44 @@ class TestTuLineLimitRatchetTest(unittest.TestCase):
             self.assertEqual(2, len(errors), errors)
             self.assertTrue(any("too_big_test.cpp" in err for err in errors))
             self.assertTrue(any("too_big_support.hpp" in err for err in errors))
+
+
+class ProductionHeaderLineLimitRatchetTest(unittest.TestCase):
+    def test_repository_production_files_satisfy_line_limits(self) -> None:
+        self.assertEqual([], check_production_tu_line_limits())
+
+    def test_internal_header_ratchet_enforces_1200_line_ceiling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            src_dir = root / "src" / "binder"
+            inc_dir = root / "include" / "modern_sqlite" / "binder"
+            src_dir.mkdir(parents=True)
+            inc_dir.mkdir(parents=True)
+            (src_dir / "ok_internal.hpp").write_text(
+                "\n" * MAX_INTERNAL_HPP_LINES, encoding="utf-8"
+            )
+            (src_dir / "too_big_internal.hpp").write_text(
+                "\n" * (MAX_INTERNAL_HPP_LINES + 1), encoding="utf-8"
+            )
+            (src_dir / "ok_tu.cpp").write_text(
+                "\n" * MAX_PRODUCTION_CPP_LINES, encoding="utf-8"
+            )
+            (src_dir / "too_big_tu.cpp").write_text(
+                "\n" * (MAX_PRODUCTION_CPP_LINES + 1), encoding="utf-8"
+            )
+            # Public API header up to MAX_PRODUCTION_HPP_LINES remains allowed.
+            (inc_dir / "public_ok.hpp").write_text(
+                "\n" * MAX_PRODUCTION_HPP_LINES, encoding="utf-8"
+            )
+            (inc_dir / "public_too_big.hpp").write_text(
+                "\n" * (MAX_PRODUCTION_HPP_LINES + 1), encoding="utf-8"
+            )
+
+            errors = check_production_tu_line_limits(root)
+            self.assertEqual(3, len(errors), errors)
+            self.assertTrue(any("too_big_internal.hpp" in err for err in errors))
+            self.assertTrue(any("too_big_tu.cpp" in err for err in errors))
+            self.assertTrue(any("public_too_big.hpp" in err for err in errors))
 
 
 class RunClangFormatScriptTest(unittest.TestCase):
