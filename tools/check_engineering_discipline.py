@@ -10,7 +10,11 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 BTREE_WRITER_TESTS = (
-    ROOT / "tests/unit/storage/btree/writer_internal_test.cpp",
+    ROOT / "tests/unit/storage/btree/writer_internal_test_support.hpp",
+    ROOT / "tests/unit/storage/btree/writer_internal_test_support.cpp",
+    ROOT / "tests/unit/storage/btree/writer_internal_cursors_and_bounds_test.cpp",
+    ROOT / "tests/unit/storage/btree/writer_internal_dividers_and_roots_test.cpp",
+    ROOT / "tests/unit/storage/btree/writer_internal_ownership_and_balance_test.cpp",
     ROOT / "tests/unit/storage/btree/writer_internal_oom_test.cpp",
 )
 MARKER = "BYTE_VECTOR_RESIZABLE_SCRATCH"

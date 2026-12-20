@@ -1,0 +1,1416 @@
+#include "tests/unit/storage/btree/writer_test_support.hpp"
+
+namespace modern_sqlite {
+namespace {
+
+using namespace btree_writer_test_support;
+
+TEST(BtreeWriter, MutatesAndReadsAnEphemeralPagerWithoutDurabilityState) {
+  test::WritePagerFixedVfs vfs{false};
+  auto opened = BtreeDatabase::OpenEphemeral(
+      vfs, PagerOptions{
+               .empty_database_page_size = ByteCount{test::kWritePagerPageSize},
+               .cache_capacity_pages = 1,
+           });
+  ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+  std::unique_ptr<BtreeDatabase> pager_database = std::move(*opened);
+  Pager* const pager = &pager_database->pager();
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+
+  PageNumber root;
+  const std::array<IndexColumnOrder, 1> columns{
+      IndexColumnOrder{BinaryCollation()},
+  };
+  {
+    BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+    RequireStatus(session.InitializeDatabase());
+    IndexBtreeWriter index = TakeValue(modern_sqlite::test::CreateIndexBtree(
+        session, columns,
+        modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                     .all_field_count = (columns).size()}));
+    root = index.root_page();
+    EXPECT_EQ(PageNumber{2}, root);
+    for (std::int64_t value = 63; value >= 0; --value) {
+      std::array<SqlValue, 1> key{SqlValue::Integer(value)};
+      RequireStatus(index.Insert(key));
+    }
+  }
+
+  {
+    IndexBtreeCursor cursor = TakeValue(modern_sqlite::test::OpenIndexCursor(
+        *pager_database, root, columns,
+        modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                     .all_field_count = (columns).size()}));
+    bool present = TakeValue(cursor.First());
+    std::int64_t expected = 0;
+    while (present) {
+      const ByteBuffer record = TakeValue(cursor.CopyPayload());
+      const std::vector<SqlValue> values = TakeValue(DecodeRecord(record.view()));
+      ASSERT_EQ(1U, values.size());
+      EXPECT_EQ(expected, values[0].integer_value());
+      ++expected;
+      present = TakeValue(cursor.Next());
+    }
+    EXPECT_EQ(64, expected);
+  }
+
+  EXPECT_GT(vfs.total_subjournal_writes(), 0U);
+  EXPECT_FALSE(vfs.journal_present());
+  EXPECT_EQ(DatabaseLock::None, vfs.database_lock());
+  ASSERT_TRUE(vfs.pathless_file_present());
+  pager_database.reset();
+  EXPECT_FALSE(vfs.pathless_file_present());
+}
+
+TEST(BtreeWriter, StoresEncodedPayloadSuffixOutsideTheComparisonPrefix) {
+  test::WritePagerFixedVfs vfs{false};
+  auto opened = BtreeDatabase::OpenEphemeral(
+      vfs, PagerOptions{
+               .empty_database_page_size = ByteCount{test::kWritePagerPageSize},
+               .cache_capacity_pages = 4,
+           });
+  ASSERT_TRUE(opened.has_value());
+  std::unique_ptr<BtreeDatabase> pager_database = std::move(*opened);
+  Pager* const pager = &pager_database->pager();
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+
+  const std::array<IndexColumnOrder, 2> columns{
+      IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Ascending, IndexNullPlacement::Last},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                       IndexNullPlacement::First},
+  };
+  struct RecordSpec {
+    std::optional<std::string_view> text;
+    std::int64_t number;
+    std::size_t payload_size;
+    std::byte fill;
+  };
+  const auto make_record = [](RecordSpec spec) {
+    ByteBuffer payload{ByteCount{spec.payload_size}};
+    std::ranges::fill(payload.mutable_view(), spec.fill);
+    std::array<SqlValue, 3> values{
+        spec.text.has_value() ? SqlValue::Text(std::string{*spec.text}) : SqlValue{},
+        SqlValue::Integer(spec.number),
+        SqlValue::Blob(std::move(payload)),
+    };
+    return TakeValue(EncodeRecord(values));
+  };
+
+  PageNumber root;
+  {
+    BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+    RequireStatus(session.InitializeDatabase());
+    IndexBtreeWriter index = TakeValue(modern_sqlite::test::CreateIndexBtree(
+        session, columns,
+        modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(), .all_field_count = 3U}));
+    root = index.root_page();
+    const ByteBuffer incomplete = TakeValue(EncodeRecord(std::array{SqlValue::Integer(1)}));
+    const auto incomplete_insert = index.InsertEncoded(incomplete.view());
+    ASSERT_FALSE(incomplete_insert.has_value());
+    EXPECT_EQ(ErrorCode::Misuse, incomplete_insert.error().code());
+    const auto incomplete_delete = index.DeleteEncoded(incomplete.view());
+    ASSERT_FALSE(incomplete_delete.has_value());
+    EXPECT_EQ(ErrorCode::Misuse, incomplete_delete.error().code());
+    const std::array records{
+        make_record(
+            RecordSpec{.text = "beta", .number = 2, .payload_size = 12U, .fill = std::byte{0x22}}),
+        make_record(RecordSpec{
+            .text = "Alpha", .number = 1, .payload_size = 900U, .fill = std::byte{0x11}}),
+        make_record(
+            RecordSpec{.text = "alpha", .number = 3, .payload_size = 24U, .fill = std::byte{0x33}}),
+        make_record(RecordSpec{
+            .text = std::nullopt, .number = 0, .payload_size = 8U, .fill = std::byte{0x44}}),
+    };
+    for (const ByteBuffer& record : records) {
+      RequireStatus(index.InsertEncoded(record.view()));
+    }
+
+    const ByteBuffer duplicate = make_record(
+        RecordSpec{.text = "ALPHA", .number = 3, .payload_size = 1U, .fill = std::byte{0x7f}});
+    const auto rejected = index.InsertEncoded(duplicate.view());
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(ErrorCode::Constraint, rejected.error().code());
+
+    const ByteBuffer removed = make_record(
+        RecordSpec{.text = "aLpHa", .number = 3, .payload_size = 0U, .fill = std::byte{}});
+    EXPECT_TRUE(TakeValue(index.DeleteEncoded(removed.view())));
+    EXPECT_FALSE(TakeValue(index.DeleteEncoded(removed.view())));
+  }
+
+  IndexBtreeCursor cursor = TakeValue(modern_sqlite::test::OpenIndexCursor(
+      *pager_database, root, columns,
+      modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(), .all_field_count = 3U}));
+  std::vector<std::pair<std::optional<std::string>, std::int64_t>> actual;
+  bool present = TakeValue(cursor.First());
+  while (present) {
+    const ByteBuffer encoded = TakeValue(cursor.CopyPayload());
+    const std::vector<SqlValue> fields = TakeValue(DecodeRecord(encoded.view()));
+    ASSERT_EQ(3U, fields.size());
+    std::optional<std::string> text;
+    if (fields[0].type() != SqlValueType::Null) {
+      const std::optional<Utf8View> value = fields[0].text_value();
+      ASSERT_TRUE(value.has_value());
+      text = std::string{value->bytes()};
+    }
+    const std::optional<std::int64_t> number = fields[1].integer_value();
+    ASSERT_TRUE(number.has_value());
+    actual.emplace_back(std::move(text), *number);
+    present = TakeValue(cursor.Next());
+  }
+  EXPECT_EQ((std::vector<std::pair<std::optional<std::string>, std::int64_t>>{
+                {std::string{"Alpha"}, 1},
+                {std::string{"beta"}, 2},
+                {std::nullopt, 0},
+            }),
+            actual);
+}
+
+TEST(BtreeWriter, FindsAndReplacesComparatorEquivalentEncodedRecords) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<BtreeDatabase> pager_database = TakeValue(BtreeDatabase::OpenEphemeral(
+      vfs, PagerOptions{
+               .empty_database_page_size = ByteCount{test::kWritePagerPageSize},
+               .cache_capacity_pages = 4,
+           }));
+  Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+
+  const std::array<IndexColumnOrder, 1> columns{
+      IndexColumnOrder{NoCaseCollation()},
+  };
+  const auto record = [](std::string_view key, std::int64_t payload) {
+    const std::array<SqlValue, 2> values{
+        SqlValue::Text(std::string{key}),
+        SqlValue::Integer(payload),
+    };
+    return TakeValue(EncodeRecord(values));
+  };
+  const auto key = [](std::string_view value) {
+    const std::array<SqlValue, 1> fields{
+        SqlValue::Text(std::string{value}),
+    };
+    return TakeValue(EncodeRecord(fields));
+  };
+
+  PageNumber root;
+  {
+    BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+    RequireStatus(session.InitializeDatabase());
+    IndexBtreeWriter index = TakeValue(modern_sqlite::test::CreateIndexBtree(
+        session, columns,
+        modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(), .all_field_count = 2U}));
+    root = index.root_page();
+    const ByteBuffer original = record("Alpha", 1);
+    RequireStatus(index.InsertEncoded(original.view()));
+    const ByteBuffer equivalent = key("aLPHa");
+    const ByteBuffer missing = key("beta");
+    EXPECT_TRUE(TakeValue(index.ContainsEncoded(equivalent.view())));
+    EXPECT_FALSE(TakeValue(index.ContainsEncoded(missing.view())));
+    const ByteBuffer replacement = record("ALPHA", 2);
+    RequireStatus(index.ReplaceEncoded(replacement.view()));
+  }
+
+  IndexBtreeCursor cursor = TakeValue(modern_sqlite::test::OpenIndexCursor(
+      *pager_database, root, columns,
+      modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(), .all_field_count = 2U}));
+  ASSERT_TRUE(TakeValue(cursor.First()));
+  const ByteBuffer encoded = TakeValue(cursor.CopyPayload());
+  const std::vector<SqlValue> fields = TakeValue(DecodeRecord(encoded.view()));
+  ASSERT_EQ(2U, fields.size());
+  const std::optional<Utf8View> text = fields[0].text_value();
+  ASSERT_TRUE(text.has_value());
+  EXPECT_EQ("ALPHA", text->bytes());
+  EXPECT_EQ(2, fields[1].integer_value());
+  EXPECT_FALSE(TakeValue(cursor.Next()));
+}
+
+TEST(BtreeWriter, PublishesEncodedUpsertOutcomesAndRetainsLegacyContracts) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<BtreeDatabase> database = TakeValue(BtreeDatabase::OpenEphemeral(
+      vfs, PagerOptions{
+               .empty_database_page_size = ByteCount{test::kWritePagerPageSize},
+               .cache_capacity_pages = 4,
+           }));
+  RequireStatus(database->pager().BeginRead());
+  RequireStatus(database->pager().BeginWrite());
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+  RequireStatus(session.InitializeDatabase());
+  const std::array columns{IndexColumnOrder{NoCaseCollation()}};
+  IndexBtreeWriter index = TakeValue(test::CreateIndexBtree(
+      session, columns, IndexKeyShape{.key_field_count = 1U, .all_field_count = 2U}));
+  const auto record = [](std::string_view key, std::int64_t payload) {
+    return TakeValue(
+        EncodeRecord(std::array{SqlValue::Text(std::string{key}), SqlValue::Integer(payload)}));
+  };
+  const ByteBuffer original = record("Alpha", 1);
+  const ByteBuffer replacement = record("ALPHA", 2);
+  const ByteBuffer missing = record("beta", 3);
+  EXPECT_TRUE(TakeValue(index.InsertOrReplaceEncoded(original.view())));
+  {
+    IndexBtreeCursor peer = TakeValue(
+        test::OpenIndexCursor(*database, index.root_page(), columns,
+                              IndexKeyShape{.key_field_count = 1U, .all_field_count = 2U}));
+    ASSERT_TRUE(TakeValue(peer.First()));
+    EXPECT_FALSE(TakeValue(index.InsertIfAbsentEncoded(replacement.view())));
+    EXPECT_FALSE(peer.HasMoved());
+    EXPECT_TRUE(std::ranges::equal(original.view(), TakeValue(peer.CopyPayload()).view()));
+  }
+  EXPECT_FALSE(TakeValue(index.InsertOrReplaceEncoded(replacement.view())));
+  const auto duplicate = index.InsertEncoded(original.view());
+  ASSERT_FALSE(duplicate.has_value());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate.error().code());
+  const auto absent = index.ReplaceEncoded(missing.view());
+  ASSERT_FALSE(absent.has_value());
+  EXPECT_EQ(ErrorCode::NotFound, absent.error().code());
+  EXPECT_TRUE(TakeValue(index.InsertOrReplaceEncoded(missing.view())));
+  const ByteBuffer additional = record("gamma", 4);
+  EXPECT_TRUE(TakeValue(index.InsertIfAbsentEncoded(additional.view())));
+  EXPECT_TRUE(TakeValue(index.DeleteEncoded(additional.view())));
+
+  IndexBtreeCursor cursor =
+      TakeValue(test::OpenIndexCursor(*database, index.root_page(), columns,
+                                      IndexKeyShape{.key_field_count = 1U, .all_field_count = 2U}));
+  ASSERT_TRUE(TakeValue(cursor.First()));
+  EXPECT_TRUE(std::ranges::equal(replacement.view(), TakeValue(cursor.CopyPayload()).view()));
+  ASSERT_TRUE(TakeValue(cursor.Next()));
+  EXPECT_TRUE(std::ranges::equal(missing.view(), TakeValue(cursor.CopyPayload()).view()));
+  EXPECT_FALSE(TakeValue(cursor.Next()));
+}
+
+TEST(BtreeWriter, RejectsMalformedEncodedUpsertsAndObsoleteOwners) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<BtreeDatabase> database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+  ASSERT_NE(nullptr, database);
+  Pager& pager = database->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+  RequireStatus(session.InitializeDatabase());
+  const std::array columns{IndexColumnOrder{BinaryCollation()},
+                           IndexColumnOrder{BinaryCollation()}};
+  IndexBtreeWriter index = TakeValue(test::CreateIndexBtree(
+      session, columns, IndexKeyShape{.key_field_count = 2U, .all_field_count = 2U}));
+  const std::array operations{&IndexBtreeWriter::InsertOrReplaceEncoded,
+                              &IndexBtreeWriter::InsertIfAbsentEncoded};
+  const std::array malformed{std::byte{0xff}};
+  const ByteBuffer incomplete = TakeValue(EncodeRecord(std::array{SqlValue::Integer(1)}));
+  const ByteBuffer excessive = TakeValue(
+      EncodeRecord(std::array{SqlValue::Integer(1), SqlValue::Integer(2), SqlValue::Integer(3)}));
+  for (const auto operation : operations) {
+    const auto malformed_result = (index.*operation)(malformed);
+    ASSERT_FALSE(malformed_result.has_value());
+    EXPECT_EQ(ErrorCode::Corruption, malformed_result.error().code());
+    const auto incomplete_result = (index.*operation)(incomplete.view());
+    ASSERT_FALSE(incomplete_result.has_value());
+    EXPECT_EQ(ErrorCode::Misuse, incomplete_result.error().code());
+    const auto excessive_result = (index.*operation)(excessive.view());
+    ASSERT_FALSE(excessive_result.has_value());
+    EXPECT_EQ(ErrorCode::Misuse, excessive_result.error().code());
+  }
+  EXPECT_FALSE(session.requires_rollback());
+  const ByteBuffer valid =
+      TakeValue(EncodeRecord(std::array{SqlValue::Integer(1), SqlValue::Integer(2)}));
+  IndexBtreeWriter moved = std::move(index);
+  for (const auto operation : operations) {
+    const auto moved_result = (index.*operation)(valid.view());
+    ASSERT_FALSE(moved_result.has_value());
+    EXPECT_EQ(ErrorCode::Misuse, moved_result.error().code());
+  }
+  EXPECT_TRUE(TakeValue(moved.InsertOrReplaceEncoded(valid.view())));
+  EXPECT_FALSE(TakeValue(moved.InsertIfAbsentEncoded(valid.view())));
+  RequireStatus(pager.Rollback());
+  RequireStatus(pager.BeginWrite());
+  for (const auto operation : operations) {
+    const auto stale_result = (moved.*operation)(valid.view());
+    ASSERT_FALSE(stale_result.has_value());
+    EXPECT_EQ(ErrorCode::SchemaChanged, stale_result.error().code());
+  }
+  RequireStatus(pager.Rollback());
+}
+
+TEST(BtreeWriter, ComparesBorrowedPrefixesAndDeletesTheLastIndexRecord) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<BtreeDatabase> pager_database = TakeValue(BtreeDatabase::OpenEphemeral(
+      vfs, PagerOptions{
+               .empty_database_page_size = ByteCount{test::kWritePagerPageSize},
+               .cache_capacity_pages = 64,
+           }));
+  Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+
+  const std::array<IndexColumnOrder, 2> columns{
+      IndexColumnOrder{BinaryCollation()},
+      IndexColumnOrder{BinaryCollation()},
+  };
+  PageNumber root;
+  {
+    BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+    RequireStatus(session.InitializeDatabase());
+    IndexBtreeWriter index = TakeValue(modern_sqlite::test::CreateIndexBtree(
+        session, columns,
+        modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(), .all_field_count = 3U}));
+    root = index.root_page();
+    EXPECT_FALSE(TakeValue(index.DeleteLast()));
+    for (std::int64_t key = 0; key < 256; ++key) {
+      ByteBuffer payload{ByteCount{key % 17 == 0 ? 700U : 32U}};
+      std::ranges::fill(payload.mutable_view(),
+                        static_cast<std::byte>(static_cast<std::uint8_t>(key)));
+      const ByteBuffer record = TakeValue(EncodeRecord(std::array{
+          SqlValue::Integer(key),
+          SqlValue::Integer(key),
+          SqlValue::Blob(std::move(payload)),
+      }));
+      RequireStatus(index.InsertEncoded(record.view()));
+    }
+
+    {
+      IndexBtreeCursor cursor = TakeValue(modern_sqlite::test::OpenIndexCursor(
+          *pager_database, root, columns,
+          modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                       .all_field_count = 3U}));
+      ASSERT_TRUE(TakeValue(cursor.Last()));
+      const ByteBuffer smaller = TakeValue(EncodeRecord(std::array{SqlValue::Integer(254)}));
+      const ByteBuffer equal = TakeValue(EncodeRecord(std::array{SqlValue::Integer(255)}));
+      EXPECT_EQ(std::weak_ordering::greater,
+                TakeValue(cursor.CompareCurrentRecordPrefix(
+                    TakeValue(RecordView::Parse(smaller.view())), 1U)));
+      EXPECT_EQ(std::weak_ordering::equivalent,
+                TakeValue(cursor.CompareCurrentRecordPrefix(
+                    TakeValue(RecordView::Parse(equal.view())), 1U)));
+    }
+
+    for (std::int64_t key = 255; key >= 128; --key) {
+      SCOPED_TRACE(key);
+      EXPECT_TRUE(TakeValue(index.DeleteLast()));
+    }
+  }
+
+  IndexBtreeCursor cursor = TakeValue(modern_sqlite::test::OpenIndexCursor(
+      *pager_database, root, columns,
+      modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(), .all_field_count = 3U}));
+  ASSERT_TRUE(TakeValue(cursor.Last()));
+  const ByteBuffer last = TakeValue(cursor.CopyPayload());
+  const RecordView record = TakeValue(RecordView::Parse(last.view()));
+  EXPECT_EQ(127, TakeValue(record.field(0U)).integer_value());
+}
+
+TEST(BtreeWriter, AppendsEncodedSortedKeysThroughRetainedBulkCursor) {
+  class CountingBinary final : public Collation {
+   public:
+    [[nodiscard]] std::string_view name() const noexcept override { return "counting-binary"; }
+    [[nodiscard]] std::weak_ordering Compare(Utf8View left,
+                                             Utf8View right) const noexcept override {
+      ++comparisons;
+      return BinaryCollation().Compare(left, right);
+    }
+    mutable std::size_t comparisons = 0;
+  };
+  constexpr std::int64_t kRowCount = 1'024;
+  constexpr std::int64_t kFirstRowid = -kRowCount / 2;
+  constexpr std::int64_t kRowsPerKey = 4;
+  constexpr std::size_t kKeyWidth = 4;
+  const auto key_for = [](std::int64_t ordinal) {
+    const std::string digits = std::to_string(ordinal / kRowsPerKey);
+    return std::string{"key"} + std::string(kKeyWidth - digits.size(), '0') + digits;
+  };
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<BtreeDatabase> pager_database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+  Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+  CountingBinary collation;
+  const std::array<IndexColumnOrder, 2> columns{
+      IndexColumnOrder{collation},
+      IndexColumnOrder{BinaryCollation()},
+  };
+  PageNumber root;
+  {
+    BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+    RequireStatus(session.InitializeDatabase());
+    IndexBtreeWriter index = TakeValue(modern_sqlite::test::CreateIndexBtree(
+        session, columns,
+        modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                     .all_field_count = (columns).size()}));
+    root = index.root_page();
+    {
+      auto append = TakeValue(index.OpenAppendCursor());
+      for (std::int64_t ordinal = 0; ordinal < kRowCount; ++ordinal) {
+        const ByteBuffer encoded = TakeValue(EncodeRecord(std::array{
+            SqlValue::Text(key_for(ordinal)),
+            SqlValue::Integer(kFirstRowid + ordinal),
+        }));
+        RequireStatus(append.AppendSorted(TakeValue(RecordView::Parse(encoded.view()))));
+      }
+      EXPECT_EQ(0U, collation.comparisons);
+    }
+  }
+  RequireStatus(pager->Commit());
+  IndexBtreeCursor cursor = TakeValue(modern_sqlite::test::OpenIndexCursor(
+      *pager_database, root, columns,
+      modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                   .all_field_count = (columns).size()}));
+  ASSERT_TRUE(TakeValue(cursor.First()));
+  for (std::int64_t ordinal = 0; ordinal < kRowCount; ++ordinal) {
+    const ByteBuffer encoded = TakeValue(cursor.CopyPayload());
+    const RecordView record = TakeValue(RecordView::Parse(encoded.view()));
+    const auto key = TakeValue(record.field(0U)).text_value();
+    ASSERT_TRUE(key.has_value());
+    EXPECT_EQ(key_for(ordinal), key->bytes());
+    EXPECT_EQ(kFirstRowid + ordinal, TakeValue(record.field(1U)).integer_value());
+    EXPECT_EQ(ordinal + 1 < kRowCount, TakeValue(cursor.Next()));
+  }
+  ASSERT_NE(nullptr, pager->header());
+  const auto geometry = TakeValue(
+      BtreePageGeometry::Create(pager->header()->page_size(), pager->header()->usable_size()));
+  std::vector<std::size_t> leaf_cells;
+  std::vector<std::size_t> interior_cells;
+  const auto visit = [&](auto&& self, PageNumber number) -> void {
+    const auto pin = TakeValue(pager->ReadPage(number));
+    const auto page = TakeValue(BtreePageView::Parse(pin.frame().bytes(), number, geometry));
+    if (page.is_leaf()) {
+      leaf_cells.push_back(page.cell_count());
+      return;
+    }
+    interior_cells.push_back(page.cell_count());
+    for (std::size_t cell = 0; cell < page.cell_count(); ++cell) {
+      const auto child = TakeValue(page.cell(cell)).left_child();
+      ASSERT_TRUE(child.has_value());
+      self(self, *child);
+    }
+    const auto right = page.rightmost_child();
+    ASSERT_TRUE(right.has_value());
+    self(self, *right);
+  };
+  visit(visit, root);
+  EXPECT_EQ((std::vector<std::size_t>{1, 26, 2}), interior_cells);
+  EXPECT_EQ((std::vector<std::size_t>{33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 35, 36, 36, 36,
+                                      36, 36, 36, 34, 33, 33, 33, 33, 33, 33, 33, 33, 33, 32, 18}),
+            leaf_cells);
+}
+
+TEST(BtreeWriter, ValidatesAppendShapeMovesAndEmptyRootAdmission) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<BtreeDatabase> pager_database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+  Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+  RequireStatus(session.InitializeDatabase());
+  const std::array columns{
+      IndexColumnOrder{BinaryCollation()},
+      IndexColumnOrder{BinaryCollation()},
+  };
+  IndexBtreeWriter index = TakeValue(modern_sqlite::test::CreateIndexBtree(
+      session, columns,
+      modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                   .all_field_count = (columns).size()}));
+  const ByteBuffer invalid = TakeValue(EncodeRecord(std::array{SqlValue::Integer(1)}));
+  const ByteBuffer valid =
+      TakeValue(EncodeRecord(std::array{SqlValue::Integer(1), SqlValue::Integer(-1)}));
+  {
+    auto cursor = TakeValue(index.OpenAppendCursor());
+    const auto rejected = cursor.AppendSorted(TakeValue(RecordView::Parse(invalid.view())));
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
+    EXPECT_FALSE(index.requires_rollback());
+    auto moved = std::move(cursor);
+    const auto moved_from = cursor.AppendSorted(TakeValue(RecordView::Parse(valid.view())));
+    ASSERT_FALSE(moved_from.has_value());
+    EXPECT_EQ(ErrorCode::Misuse, moved_from.error().code());
+    RequireStatus(moved.AppendSorted(TakeValue(RecordView::Parse(valid.view()))));
+  }
+  const auto nonempty = index.OpenAppendCursor();
+  ASSERT_FALSE(nonempty.has_value());
+  EXPECT_EQ(ErrorCode::Misuse, nonempty.error().code());
+}
+
+TEST(BtreeWriter, RetainsAppendOwnershipUntilReleasedForCommit) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<BtreeDatabase> pager_database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+  Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+  std::optional<IndexBtreeAppendCursor> cursor;
+  {
+    BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+    RequireStatus(session.InitializeDatabase());
+    const std::array columns{IndexColumnOrder{BinaryCollation()}};
+    IndexBtreeWriter index = TakeValue(modern_sqlite::test::CreateIndexBtree(
+        session, columns,
+        modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                     .all_field_count = (columns).size()}));
+    cursor.emplace(TakeValue(index.OpenAppendCursor()));
+  }
+  const ByteBuffer encoded = TakeValue(EncodeRecord(std::array{SqlValue::Integer(1)}));
+  RequireStatus(cursor->AppendSorted(TakeValue(RecordView::Parse(encoded.view()))));
+  const auto pinned = pager->Commit();
+  ASSERT_FALSE(pinned.has_value());
+  EXPECT_EQ(ErrorCode::Busy, pinned.error().code());
+  cursor.reset();
+  RequireStatus(pager->Commit());
+}
+
+TEST(BtreeWriter, AppendsBorrowedOverflowRecordsWithBoundedRetainedPins) {
+  constexpr std::int64_t kRowCount = 24;
+  constexpr std::size_t kPayloadSize = 1'400;
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<BtreeDatabase> pager_database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 4U);
+  Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+  const std::array columns{
+      IndexColumnOrder{BinaryCollation()},
+      IndexColumnOrder{BinaryCollation()},
+  };
+  PageNumber root;
+  {
+    BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+    RequireStatus(session.InitializeDatabase());
+    IndexBtreeWriter index = TakeValue(modern_sqlite::test::CreateIndexBtree(
+        session, columns,
+        modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                     .all_field_count = (columns).size()}));
+    root = index.root_page();
+    auto cursor = TakeValue(index.OpenAppendCursor());
+    for (std::int64_t rowid = 0; rowid < kRowCount; ++rowid) {
+      const ByteBuffer encoded = TakeValue(EncodeRecord(std::array{
+          SqlValue::Blob(FilledBuffer(kPayloadSize, std::byte{0x41})),
+          SqlValue::Integer(rowid),
+      }));
+      RequireStatus(cursor.AppendSorted(TakeValue(RecordView::Parse(encoded.view()))));
+    }
+  }
+  RequireStatus(pager->Commit());
+  IndexBtreeCursor reader = TakeValue(modern_sqlite::test::OpenIndexCursor(
+      *pager_database, root, columns,
+      modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                   .all_field_count = (columns).size()}));
+  ASSERT_TRUE(TakeValue(reader.First()));
+  for (std::int64_t rowid = 0; rowid < kRowCount; ++rowid) {
+    const ByteBuffer encoded = TakeValue(reader.CopyPayload());
+    const RecordView record = TakeValue(RecordView::Parse(encoded.view()));
+    const auto payload = TakeValue(record.field(0U)).blob_value();
+    ASSERT_TRUE(payload.has_value());
+    ASSERT_EQ(kPayloadSize, payload->size());
+    EXPECT_TRUE(std::ranges::all_of(*payload, [](std::byte b) { return b == std::byte{0x41}; }));
+    EXPECT_EQ(rowid, TakeValue(record.field(1U)).integer_value());
+    EXPECT_EQ(rowid + 1 < kRowCount, TakeValue(reader.Next()));
+  }
+}
+
+TEST(BtreeWriter, IgnoresInvalidUnusedOverflowLinksInEncodedLookup) {
+  for (const std::size_t size : {200U, 1'400U}) {
+    const OverflowFixture fixture = MakeOverflowFixture(BtreePageType::LeafIndex, size);
+    ASSERT_EQ(size == 200U, fixture.overflow_pages.size() == 1U);
+    for (const std::uint32_t next : UnusedOverflowLinks(fixture)) {
+      SCOPED_TRACE(size);
+      SCOPED_TRACE(next);
+      const ByteBuffer image = WithOverflowLink(fixture, fixture.overflow_pages.back(), next);
+      test::WritePagerFixedVfs vfs{false};
+      vfs.LoadDatabase(image.view());
+      std::unique_ptr<BtreeDatabase> pager_database =
+          test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+      Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+      ASSERT_NE(nullptr, pager);
+      RequireStatus(pager->BeginRead());
+      RequireStatus(pager->BeginWrite());
+      const std::array<IndexColumnOrder, 2> columns{
+          IndexColumnOrder{BinaryCollation()},
+          IndexColumnOrder{BinaryCollation()},
+      };
+      const std::array key{SqlValue::Text(std::string(size, 'm'))};
+      const ByteBuffer missing = TakeValue(
+          EncodeRecord(std::array{SqlValue::Text(std::string(size, 'n')), SqlValue::Integer(7)}));
+      {
+        BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+        IndexBtreeWriter index = TakeValue(modern_sqlite::test::OpenIndexBtree(
+            session, fixture.root_page, columns,
+            modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                         .all_field_count = (columns).size()}));
+        const std::size_t writes = vfs.total_database_writes();
+        EXPECT_TRUE(TakeValue(index.ContainsEncoded(fixture.record.view())));
+        EXPECT_FALSE(TakeValue(index.ContainsEncoded(missing.view())));
+        EXPECT_EQ(std::optional<std::int64_t>{7}, TakeValue(index.FindPrefixRowId(key)));
+        EXPECT_EQ(writes, vfs.total_database_writes());
+        EXPECT_FALSE(index.requires_rollback());
+        const auto duplicate = index.InsertEncoded(fixture.record.view());
+        ASSERT_FALSE(duplicate.has_value());
+        EXPECT_EQ(ErrorCode::Constraint, duplicate.error().code());
+        EXPECT_FALSE(index.requires_rollback());
+        RequireStatus(index.ReplaceEncoded(fixture.record.view()));
+        EXPECT_EQ(std::optional<std::int64_t>{7}, TakeValue(index.FindPrefixRowId(key)));
+        EXPECT_TRUE(TakeValue(index.DeleteEncoded(fixture.record.view())));
+        EXPECT_FALSE(TakeValue(index.DeleteEncoded(fixture.record.view())));
+        RequireStatus(index.InsertEncoded(fixture.record.view()));
+        EXPECT_TRUE(TakeValue(index.ContainsEncoded(fixture.record.view())));
+      }
+      RequireStatus(pager->Rollback());
+      EXPECT_TRUE(std::ranges::equal(image.view(), vfs.database_bytes()));
+      RequireStatus(pager->EndRead());
+    }
+  }
+}
+
+TEST(BtreeWriter, ReadsAndMutatesRowsWithoutConsumingUnusedFinalOverflowLinks) {
+  for (const std::size_t size : {600U, 1'400U}) {
+    const OverflowFixture fixture = MakeOverflowFixture(BtreePageType::LeafTable, size);
+    ASSERT_EQ(size == 600U, fixture.overflow_pages.size() == 1U);
+    for (const std::uint32_t next : UnusedOverflowLinks(fixture)) {
+      SCOPED_TRACE(next);
+      const ByteBuffer image = WithOverflowLink(fixture, fixture.overflow_pages.back(), next);
+      test::WritePagerFixedVfs vfs{false};
+      vfs.LoadDatabase(image.view());
+      std::unique_ptr<BtreeDatabase> pager_database =
+          test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+      Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+      ASSERT_NE(nullptr, pager);
+      RequireStatus(pager->BeginRead());
+      RequireStatus(pager->BeginWrite());
+      ByteBuffer replacement = ByteBuffer::CopyOf(fixture.record.view());
+      replacement.mutable_view().back() = std::byte{8};
+      {
+        BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+        TableBtreeWriter table = TakeValue(session.OpenTableBtree(fixture.root_page));
+        TableBtreeMutationCursor cursor = TakeValue(table.OpenMutationCursor());
+        ASSERT_TRUE(TakeValue(cursor.First()));
+        const std::size_t writes = vfs.total_database_writes();
+        const TableBtreeMutationRow row = TakeValue(cursor.row());
+        EXPECT_EQ(7, row.rowid);
+        EXPECT_TRUE(std::ranges::equal(fixture.record.view(), row.payload));
+        EXPECT_TRUE(std::ranges::equal(fixture.record.view(), TakeValue(cursor.row()).payload));
+        EXPECT_EQ(writes, vfs.total_database_writes());
+        EXPECT_FALSE(table.requires_rollback());
+        RequireStatus(cursor.ReplaceCurrent(replacement.view()));
+        EXPECT_TRUE(std::ranges::equal(replacement.view(), TakeValue(cursor.row()).payload));
+        EXPECT_FALSE(TakeValue(cursor.DeleteAndNext()));
+        EXPECT_FALSE(cursor.valid());
+      }
+      RequireStatus(pager->Rollback());
+      EXPECT_TRUE(std::ranges::equal(image.view(), vfs.database_bytes()));
+      RequireStatus(pager->EndRead());
+    }
+  }
+}
+
+TEST(BtreeWriter, RejectsConsumedInvalidOverflowLinksWithoutPoisoningTheTransaction) {
+  for (const BtreePageType type : {BtreePageType::LeafIndex, BtreePageType::LeafTable}) {
+    const OverflowFixture fixture = MakeOverflowFixture(type, 1'400U);
+    ASSERT_GT(fixture.overflow_pages.size(), 1U);
+    const std::array<std::uint32_t, 4> invalid{
+        0U,
+        0xffffffffU,
+        fixture.geometry.locking_page().value(),
+        static_cast<std::uint32_t>(
+            fixture.image.size().value() / fixture.geometry.page_size().value() + 1U),
+    };
+    for (const std::uint32_t next : invalid) {
+      SCOPED_TRACE(static_cast<std::uint8_t>(type));
+      SCOPED_TRACE(next);
+      const ByteBuffer image = WithOverflowLink(fixture, fixture.overflow_pages.front(), next);
+      test::WritePagerFixedVfs vfs{false};
+      vfs.LoadDatabase(image.view());
+      std::unique_ptr<BtreeDatabase> pager_database =
+          test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+      Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+      ASSERT_NE(nullptr, pager);
+      RequireStatus(pager->BeginRead());
+      RequireStatus(pager->BeginWrite());
+      {
+        BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+        if (type == BtreePageType::LeafIndex) {
+          const std::array<IndexColumnOrder, 2> columns{
+              IndexColumnOrder{BinaryCollation()},
+              IndexColumnOrder{BinaryCollation()},
+          };
+          IndexBtreeWriter index = TakeValue(modern_sqlite::test::OpenIndexBtree(
+              session, fixture.root_page, columns,
+              modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                           .all_field_count = (columns).size()}));
+          const auto found = index.ContainsEncoded(fixture.record.view());
+          ASSERT_FALSE(found.has_value());
+          EXPECT_EQ(ErrorCode::Corruption, found.error().code());
+        } else {
+          TableBtreeWriter table = TakeValue(session.OpenTableBtree(fixture.root_page));
+          TableBtreeMutationCursor cursor = TakeValue(table.OpenMutationCursor());
+          ASSERT_TRUE(TakeValue(cursor.First()));
+          const auto row = cursor.row();
+          ASSERT_FALSE(row.has_value());
+          EXPECT_EQ(ErrorCode::Corruption, row.error().code());
+          EXPECT_FALSE(cursor.valid());
+        }
+        EXPECT_FALSE(session.requires_rollback());
+      }
+      RequireStatus(pager->Rollback());
+      EXPECT_TRUE(std::ranges::equal(image.view(), vfs.database_bytes()));
+      RequireStatus(pager->EndRead());
+    }
+  }
+}
+
+TEST(BtreeWriter, ReturnsLateOverflowIoFailureAndReleasesPinsForRetry) {
+  const OverflowFixture fixture = MakeOverflowFixture(BtreePageType::LeafIndex, 1'400U);
+  ASSERT_GT(fixture.overflow_pages.size(), 1U);
+  const ByteBuffer image = WithOverflowLink(fixture, fixture.overflow_pages.back(), 0xffffffffU);
+  test::WritePagerFixedVfs vfs{false};
+  vfs.LoadDatabase(image.view());
+  std::unique_ptr<BtreeDatabase> pager_database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+  Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+  {
+    BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+    const std::array<IndexColumnOrder, 2> columns{
+        IndexColumnOrder{BinaryCollation()},
+        IndexColumnOrder{BinaryCollation()},
+    };
+    IndexBtreeWriter index = TakeValue(modern_sqlite::test::OpenIndexBtree(
+        session, fixture.root_page, columns,
+        modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                     .all_field_count = (columns).size()}));
+    static_cast<void>(TakeValue(pager->ReadPage(fixture.root_page)));
+    vfs.FailDatabaseReadAfter(fixture.overflow_pages.size() - 1U, ErrorCode::Io);
+    const auto failed = index.ContainsEncoded(fixture.record.view());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
+    EXPECT_FALSE(index.requires_rollback());
+    EXPECT_TRUE(TakeValue(index.ContainsEncoded(fixture.record.view())));
+  }
+  RequireStatus(pager->Rollback());
+  EXPECT_TRUE(std::ranges::equal(image.view(), vfs.database_bytes()));
+  RequireStatus(pager->EndRead());
+}
+
+TEST(BtreeWriter, SplitsRebalancesAndDeletesEncodedPrefixRecords) {
+  test::WritePagerFixedVfs vfs{false};
+  auto opened = BtreeDatabase::OpenEphemeral(
+      vfs, PagerOptions{
+               .empty_database_page_size = ByteCount{test::kWritePagerPageSize},
+               .cache_capacity_pages = 4,
+           });
+  ASSERT_TRUE(opened.has_value());
+  std::unique_ptr<BtreeDatabase> pager_database = std::move(*opened);
+  Pager* const pager = &pager_database->pager();
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+
+  const std::array<IndexColumnOrder, 1> columns{
+      IndexColumnOrder{BinaryCollation()},
+  };
+  struct RecordSpec {
+    std::int64_t key;
+    std::size_t payload_size;
+  };
+  const auto make_record = [](RecordSpec spec) {
+    ByteBuffer payload{ByteCount{spec.payload_size}};
+    std::ranges::fill(payload.mutable_view(),
+                      static_cast<std::byte>(static_cast<std::uint8_t>(spec.key)));
+    std::array<SqlValue, 2> values{
+        SqlValue::Integer(spec.key),
+        SqlValue::Blob(std::move(payload)),
+    };
+    return TakeValue(EncodeRecord(values));
+  };
+
+  PageNumber root;
+  {
+    BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+    RequireStatus(session.InitializeDatabase());
+    IndexBtreeWriter index = TakeValue(modern_sqlite::test::CreateIndexBtree(
+        session, columns,
+        modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(), .all_field_count = 2U}));
+    root = index.root_page();
+    for (std::int64_t key = 127; key >= 0; --key) {
+      const ByteBuffer record =
+          make_record(RecordSpec{.key = key, .payload_size = key % 17 == 0 ? 700U : 80U});
+      RequireStatus(index.InsertEncoded(record.view()));
+    }
+    for (std::int64_t key = 0; key < 128; ++key) {
+      const ByteBuffer record =
+          make_record(RecordSpec{.key = key, .payload_size = key % 11 == 0 ? 900U : 32U});
+      EXPECT_FALSE(TakeValue(index.InsertOrReplaceEncoded(record.view())));
+    }
+    const ByteBuffer additional = make_record(RecordSpec{.key = 128, .payload_size = 700U});
+    EXPECT_TRUE(TakeValue(index.InsertOrReplaceEncoded(additional.view())));
+    EXPECT_TRUE(TakeValue(index.DeleteEncoded(additional.view())));
+    for (std::int64_t key = 0; key < 128; key += 2) {
+      const ByteBuffer key_only = make_record(RecordSpec{.key = key, .payload_size = 0U});
+      EXPECT_TRUE(TakeValue(index.DeleteEncoded(key_only.view())));
+    }
+    const std::array malformed{std::byte{0xff}};
+    EXPECT_FALSE(index.InsertEncoded(malformed).has_value());
+    EXPECT_FALSE(index.DeleteEncoded(malformed).has_value());
+  }
+
+  IndexBtreeCursor cursor = TakeValue(modern_sqlite::test::OpenIndexCursor(
+      *pager_database, root, columns,
+      modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(), .all_field_count = 2U}));
+  bool present = TakeValue(cursor.First());
+  std::int64_t expected = 1;
+  while (present) {
+    const ByteBuffer encoded = TakeValue(cursor.CopyPayload());
+    const std::vector<SqlValue> fields = TakeValue(DecodeRecord(encoded.view()));
+    ASSERT_EQ(2U, fields.size());
+    EXPECT_EQ(expected, fields[0].integer_value());
+    expected += 2;
+    present = TakeValue(cursor.Next());
+  }
+  EXPECT_EQ(129, expected);
+}
+
+TEST(BtreeWriter, InitializesDatabaseAndCoordinatesTypedWriters) {
+  test::WritePagerMemoryVfs<test::kWritePagerFileCapacity> vfs{false};
+  std::unique_ptr<BtreeDatabase> pager_database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+  Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+  const auto duplicate_session = BtreeWriteSession::Open(*pager_database);
+  ASSERT_FALSE(duplicate_session.has_value());
+  EXPECT_EQ(ErrorCode::Locked, duplicate_session.error().code());
+  RequireStatus(session.InitializeDatabase(BtreeDatabaseOptions{
+      .reserved_bytes = ByteCount{8},
+      .schema_format = DatabaseSchemaFormat::Four,
+      .text_encoding = DatabaseTextEncoding::Utf8,
+  }));
+
+  {
+    const auto page_one = TakeValue(pager->ReadPage(PageNumber{1}));
+    const ByteView bytes = page_one.frame().bytes();
+    EXPECT_EQ(std::byte{8}, bytes[20]);
+    EXPECT_EQ(1U, Load32(bytes, 28U));
+    EXPECT_EQ(4U, Load32(bytes, 44U));
+    EXPECT_EQ(1U, Load32(bytes, 56U));
+    const BtreePageGeometry geometry =
+        TakeValue(BtreePageGeometry::Create(ByteCount{512}, ByteCount{504}));
+    const BtreePageView root = TakeValue(BtreePageView::Parse(bytes, PageNumber{1}, geometry));
+    EXPECT_EQ(BtreePageType::LeafTable, root.type());
+  }
+
+  TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+  const std::array<IndexColumnOrder, 1> columns{
+      IndexColumnOrder{BinaryCollation()},
+  };
+  const std::uint32_t pages_before_invalid_metadata = pager->page_count();
+  const auto invalid_index = modern_sqlite::test::CreateIndexBtree(
+      session, std::span<const IndexColumnOrder>{},
+      modern_sqlite::IndexKeyShape{
+          .key_field_count = (std::span<const IndexColumnOrder>{}).size(),
+          .all_field_count = (std::span<const IndexColumnOrder>{}).size()});
+  ASSERT_FALSE(invalid_index.has_value());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_index.error().code());
+  EXPECT_EQ(pages_before_invalid_metadata, pager->page_count());
+  IndexBtreeWriter index = TakeValue(modern_sqlite::test::CreateIndexBtree(
+      session, columns,
+      modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                   .all_field_count = (columns).size()}));
+  const PageNumber table_root = table.root_page();
+  const PageNumber index_root = index.root_page();
+
+  const std::array payload_one{std::byte{0x11}, std::byte{0x12}};
+  const std::array payload_two{std::byte{0x21}, std::byte{0x22}};
+  RequireStatus(table.Insert(2, payload_two));
+  RequireStatus(table.Insert(1, payload_one));
+  EXPECT_TRUE(TakeValue(table.Delete(2)));
+  EXPECT_FALSE(TakeValue(table.Delete(2)));
+
+  std::array<SqlValue, 1> key_one{SqlValue::Integer(1)};
+  std::array<SqlValue, 1> key_two{SqlValue::Integer(2)};
+  RequireStatus(index.Insert(key_two));
+  RequireStatus(index.Insert(key_one));
+  const auto duplicate = index.Insert(key_one);
+  ASSERT_FALSE(duplicate.has_value());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate.error().code());
+  EXPECT_TRUE(TakeValue(index.Delete(key_two)));
+  EXPECT_FALSE(TakeValue(index.Delete(key_two)));
+
+  EXPECT_EQ(1U, TakeValue(table.Clear()));
+  EXPECT_EQ(1U, TakeValue(index.Clear()));
+  EXPECT_FALSE(session.requires_rollback());
+  EXPECT_FALSE(table.requires_rollback());
+  EXPECT_FALSE(index.requires_rollback());
+
+  TableBtreeWriter stale_table = TakeValue(session.OpenTableBtree(table_root));
+  IndexBtreeWriter stale_index = TakeValue(modern_sqlite::test::OpenIndexBtree(
+      session, index_root, columns,
+      modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                   .all_field_count = (columns).size()}));
+  RequireStatus(table.Drop());
+  RequireStatus(index.Drop());
+  const auto stale_table_clear = stale_table.Clear();
+  const auto stale_index_clear = stale_index.Clear();
+  ASSERT_FALSE(stale_table_clear.has_value());
+  ASSERT_FALSE(stale_index_clear.has_value());
+  EXPECT_EQ(ErrorCode::SchemaChanged, stale_table_clear.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, stale_index_clear.error().code());
+
+  RequireStatus(pager->Rollback());
+}
+
+TEST(BtreeWriter, FindsIndexPrefixRowidsAndRejectsMalformedSuffixes) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<BtreeDatabase> pager_database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 512U);
+  Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+  RequireStatus(session.InitializeDatabase());
+
+  const std::array<IndexColumnOrder, 2> columns{
+      IndexColumnOrder{BinaryCollation()},
+      IndexColumnOrder{BinaryCollation()},
+  };
+  IndexBtreeWriter index = TakeValue(modern_sqlite::test::CreateIndexBtree(
+      session, columns,
+      modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
+                                   .all_field_count = (columns).size()}));
+  std::array<SqlValue, 2> first{SqlValue::Text("key"), SqlValue::Integer(7)};
+  std::array<SqlValue, 2> second{SqlValue::Text("key"), SqlValue::Integer(9)};
+  std::array<SqlValue, 2> other{SqlValue::Text("other"), SqlValue::Integer(5)};
+  std::array<SqlValue, 2> malformed{SqlValue::Text("bad"), SqlValue::Text("rowid")};
+  RequireStatus(index.Insert(first));
+  RequireStatus(index.Insert(second));
+  RequireStatus(index.Insert(other));
+  RequireStatus(index.Insert(malformed));
+
+  std::array<SqlValue, 1> key{SqlValue::Text("key")};
+  EXPECT_EQ(std::optional<std::int64_t>{7}, TakeValue(index.FindPrefixRowId(key)));
+  std::array<SqlValue, 1> missing{SqlValue::Text("missing")};
+  EXPECT_FALSE(TakeValue(index.FindPrefixRowId(missing)).has_value());
+
+  std::array<SqlValue, 1> bad{SqlValue::Text("bad")};
+  const auto invalid = index.FindPrefixRowId(bad);
+  ASSERT_FALSE(invalid.has_value());
+  EXPECT_EQ(ErrorCode::Corruption, invalid.error().code());
+}
+
+TEST(BtreeWriter, ReadsMutationPayloadRangesWithoutAssemblingCompleteRows) {
+  test::WritePagerFixedVfs vfs{false};
+  auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 4U);
+  ASSERT_NE(nullptr, database);
+  RequireStatus(database->pager().BeginRead());
+  RequireStatus(database->pager().BeginWrite());
+  PageNumber root;
+  const ByteBuffer bytes = FilledBuffer(3'000U, std::byte{0x5a});
+  {
+    auto session = TakeValue(BtreeWriteSession::Open(*database));
+    RequireStatus(session.InitializeDatabase());
+    auto table = TakeValue(session.CreateTableBtree());
+    root = table.root_page();
+    RequireStatus(table.Insert(7, bytes.view()));
+  }
+  RequireStatus(database->pager().Commit());
+  RequireStatus(database->pager().EndRead());
+  database.reset();
+  database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 4U);
+  ASSERT_NE(nullptr, database);
+  RequireStatus(database->pager().BeginRead());
+  RequireStatus(database->pager().BeginWrite());
+  {
+    auto session = TakeValue(BtreeWriteSession::Open(*database));
+    auto table = TakeValue(session.OpenTableBtree(root));
+    auto cursor = TakeValue(table.OpenMutationCursor());
+    ASSERT_TRUE(TakeValue(cursor.First()));
+    EXPECT_EQ(7, TakeValue(cursor.rowid()));
+    const auto payload = TakeValue(cursor.payload());
+    EXPECT_EQ(bytes.size(), payload.size());
+    ASSERT_FALSE(payload.is_fully_local());
+    {
+      auto reader = TakeValue(TableBtreeCursor::Open(*database, root));
+      ASSERT_TRUE(TakeValue(reader.First()));
+      EXPECT_EQ(TakeValue(reader.payload_offset()), TakeValue(cursor.payload_offset()));
+    }
+    const auto reads = vfs.total_database_reads();
+    const auto pins = database->pager().cache_pin_count();
+    std::array<std::byte, 1> output{};
+    vfs.FailDatabaseReadAfter(0U, ErrorCode::Io);
+    const auto failed = cursor.ReadPayload(ByteOffset{payload.local_bytes().size()}, output);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
+    EXPECT_TRUE(cursor.valid());
+    EXPECT_EQ(reads + 1U, vfs.total_database_reads());
+    EXPECT_EQ(pins, database->pager().cache_pin_count());
+    RequireStatus(cursor.ReadPayload(ByteOffset{payload.local_bytes().size()}, output));
+    EXPECT_EQ(std::byte{0x5a}, output.front());
+    const auto outside = cursor.ReadPayload(ByteOffset{bytes.size().value()}, output);
+    ASSERT_FALSE(outside.has_value());
+    EXPECT_EQ(ErrorCode::OutOfRange, outside.error().code());
+    EXPECT_TRUE(cursor.valid());
+    EXPECT_EQ(7, TakeValue(cursor.rowid()));
+  }
+  RequireStatus(database->pager().Rollback());
+  RequireStatus(database->pager().EndRead());
+}
+
+TEST(BtreeWriter, OnePassCursorDeletesCurrentRowsWithoutSkippingSuccessors) {
+  test::WritePagerMemoryVfs<test::kWritePagerFileCapacity> vfs{false};
+  std::unique_ptr<BtreeDatabase> pager_database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+  Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+  RequireStatus(session.InitializeDatabase());
+  TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+  for (std::int64_t rowid = 1; rowid <= 128; ++rowid) {
+    ByteBuffer payload{ByteCount{380}};
+    std::ranges::fill(payload.mutable_view(),
+                      static_cast<std::byte>(static_cast<std::uint8_t>(rowid)));
+    RequireStatus(table.Insert(rowid, payload.view()));
+  }
+
+  std::uint64_t deleted = 0;
+  {
+    TableBtreeMutationCursor opened = TakeValue(table.OpenMutationCursor());
+    TableBtreeMutationCursor cursor = std::move(opened);
+    // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+    const auto moved_from = opened.First();
+    // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+    ASSERT_FALSE(moved_from.has_value());
+    EXPECT_EQ(ErrorCode::Misuse, moved_from.error().code());
+    ASSERT_TRUE(TakeValue(cursor.First()));
+    while (cursor.valid()) {
+      const TableBtreeMutationRow row = TakeValue(cursor.row());
+      const auto expected_rowid = static_cast<std::int64_t>(deleted) + 1;
+      EXPECT_EQ(expected_rowid, row.rowid);
+      ASSERT_EQ(380U, row.payload.size());
+      EXPECT_EQ(static_cast<std::byte>(static_cast<std::uint8_t>(expected_rowid)), row.payload[0]);
+      ++deleted;
+      const bool has_next = TakeValue(cursor.DeleteAndNext());
+      EXPECT_EQ(deleted < 128U, has_next);
+    }
+  }
+  EXPECT_EQ(128U, deleted);
+  {
+    TableBtreeMutationCursor empty = TakeValue(table.OpenMutationCursor());
+    EXPECT_FALSE(TakeValue(empty.First()));
+    const auto row = empty.row();
+    const auto deleted_empty = empty.DeleteAndNext();
+    ASSERT_FALSE(row.has_value());
+    ASSERT_FALSE(deleted_empty.has_value());
+    EXPECT_EQ(ErrorCode::Misuse, row.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, deleted_empty.error().code());
+  }
+  EXPECT_EQ(0U, TakeValue(table.Clear()));
+  RequireStatus(pager->Rollback());
+}
+
+TEST(BtreeWriter, OnePassCursorReplacesCurrentRowsWithoutLosingPosition) {
+  test::WritePagerMemoryVfs<test::kWritePagerFileCapacity> vfs{false};
+  std::unique_ptr<BtreeDatabase> pager_database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+  Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginRead());
+  RequireStatus(pager->BeginWrite());
+
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
+  RequireStatus(session.InitializeDatabase());
+  TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+  const PageNumber root_page = table.root_page();
+  constexpr std::int64_t kRowCount = 24;
+  for (std::int64_t rowid = 1; rowid <= kRowCount; ++rowid) {
+    const ByteBuffer payload = FilledBuffer(380U, std::byte{0x11});
+    RequireStatus(table.Insert(rowid, payload.view()));
+  }
+
+  std::int64_t expected_rowid = 1;
+  {
+    TableBtreeMutationCursor cursor = TakeValue(table.OpenMutationCursor());
+    ASSERT_TRUE(TakeValue(cursor.First()));
+    while (cursor.valid()) {
+      const TableBtreeMutationRow before = TakeValue(cursor.row());
+      ASSERT_EQ(expected_rowid, before.rowid);
+      const std::size_t size =
+          expected_rowid % 3 == 0 ? 2'000U : (expected_rowid % 3 == 1 ? 380U : 32U);
+      const auto fill = ReplacementFill(expected_rowid);
+      const ByteBuffer replacement = FilledBuffer(size, fill);
+      RequireStatus(cursor.ReplaceCurrent(replacement.view()));
+
+      const TableBtreeMutationRow after = TakeValue(cursor.row());
+      EXPECT_EQ(expected_rowid, after.rowid);
+      ASSERT_EQ(size, after.payload.size());
+      EXPECT_TRUE(
+          std::ranges::all_of(after.payload, [fill](std::byte value) { return value == fill; }));
+      ++expected_rowid;
+      EXPECT_EQ(expected_rowid <= kRowCount, TakeValue(cursor.Next()));
+    }
+  }
+  EXPECT_EQ(kRowCount + 1, expected_rowid);
+  RequireStatus(pager->Commit());
+  {
+    TableBtreeCursor reader = TakeValue(TableBtreeCursor::Open(*pager_database, root_page));
+    ASSERT_TRUE(TakeValue(reader.First()));
+    expected_rowid = 1;
+    do {
+      EXPECT_EQ(expected_rowid, TakeValue(reader.rowid()));
+      const std::size_t size =
+          expected_rowid % 3 == 0 ? 2'000U : (expected_rowid % 3 == 1 ? 380U : 32U);
+      const auto fill = ReplacementFill(expected_rowid);
+      const ByteBuffer payload = TakeValue(reader.CopyPayload());
+      ASSERT_EQ(size, payload.size().value());
+      EXPECT_TRUE(
+          std::ranges::all_of(payload.view(), [fill](std::byte value) { return value == fill; }));
+      ++expected_rowid;
+    } while (TakeValue(reader.Next()));
+  }
+  EXPECT_EQ(kRowCount + 1, expected_rowid);
+  RequireStatus(pager->EndRead());
+}
+
+TEST(BtreeWriter, SavesReadAndWritableTablePeersBeforeInsertionAndResumesAtSuccessor) {
+  for (const bool writable_peer : {false, true}) {
+    SCOPED_TRACE(writable_peer);
+    test::WritePagerFixedVfs vfs{false};
+    auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+    ASSERT_NE(nullptr, database);
+    Pager& pager = database->pager();
+    RequireStatus(pager.BeginRead());
+    RequireStatus(pager.BeginWrite());
+    BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+    RequireStatus(session.InitializeDatabase());
+    TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+    const ByteBuffer record = TakeValue(EncodeRecord(std::array{SqlValue::Integer(1)}));
+    RequireStatus(table.Insert(1, record.view()));
+    RequireStatus(table.Insert(3, record.view()));
+    if (writable_peer) {
+      TableBtreeMutationCursor cursor = TakeValue(table.OpenMutationCursor());
+      ASSERT_TRUE(TakeValue(cursor.First()));
+
+      const auto inserted = table.Insert(2, record.view());
+
+      ASSERT_TRUE(inserted.has_value());
+      EXPECT_EQ(0U, pager.cache_pin_count());
+      ASSERT_TRUE(TakeValue(cursor.Next()));
+      EXPECT_EQ(2, TakeValue(cursor.row()).rowid);
+    } else {
+      TableBtreeCursor cursor = TakeValue(TableBtreeCursor::Open(*database, table.root_page()));
+      ASSERT_TRUE(TakeValue(cursor.First()));
+
+      const auto inserted = table.Insert(2, record.view());
+
+      ASSERT_TRUE(inserted.has_value());
+      EXPECT_EQ(0U, pager.cache_pin_count());
+      ASSERT_TRUE(TakeValue(cursor.Next()));
+      EXPECT_EQ(2, TakeValue(cursor.rowid()));
+    }
+    RequireStatus(pager.Rollback());
+  }
+}
+
+TEST(BtreeWriter, RestoresDeletedTablePeersWithNativeDirectionalAndRepeatedSkips) {
+  struct Deletion {
+    std::int64_t rowid;
+    std::optional<std::int64_t> next;
+    std::optional<std::int64_t> previous;
+  };
+  constexpr std::array cases{
+      Deletion{1, 3, std::nullopt},
+      Deletion{3, 5, 1},
+      Deletion{5, 7, 3},
+  };
+  for (const auto& deletion : cases) {
+    SCOPED_TRACE(deletion.rowid);
+    for (const bool reverse : {false, true}) {
+      SCOPED_TRACE(reverse);
+      test::WritePagerFixedVfs vfs{false};
+      auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+      ASSERT_NE(nullptr, database);
+      Pager& pager = database->pager();
+      RequireStatus(pager.BeginRead());
+      RequireStatus(pager.BeginWrite());
+      BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+      RequireStatus(session.InitializeDatabase());
+      TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+      const ByteBuffer record = TakeValue(EncodeRecord(std::array{SqlValue::Integer(1)}));
+      for (const std::int64_t rowid : {1, 3, 5}) {
+        RequireStatus(table.Insert(rowid, record.view()));
+      }
+      {
+        TableBtreeCursor cursor = TakeValue(TableBtreeCursor::Open(*database, table.root_page()));
+        ASSERT_TRUE(TakeValue(cursor.Seek(deletion.rowid, BtreeSeekMode::Equal)));
+        std::optional<TableBtreeMutationCursor> writable;
+        if (!reverse) {
+          writable.emplace(TakeValue(table.OpenMutationCursor()));
+          ASSERT_TRUE(TakeValue(writable->First()));
+          while (TakeValue(writable->row()).rowid != deletion.rowid) {
+            ASSERT_TRUE(TakeValue(writable->Next()));
+          }
+        }
+        ASSERT_TRUE(TakeValue(table.Delete(deletion.rowid)));
+        EXPECT_TRUE(cursor.HasMoved());
+        EXPECT_FALSE(TakeValue(cursor.RestorePosition()));
+        EXPECT_TRUE(cursor.HasPosition());
+        if (writable.has_value()) {
+          EXPECT_TRUE(writable->HasMoved());
+          EXPECT_FALSE(TakeValue(writable->RestorePosition()));
+          EXPECT_TRUE(writable->HasPosition());
+        }
+        RequireStatus(table.Insert(7, record.view()));
+        EXPECT_TRUE(cursor.HasMoved());
+        const auto expected = reverse ? deletion.previous : deletion.next;
+        const bool positioned = TakeValue(reverse ? cursor.Previous() : cursor.Next());
+        ASSERT_EQ(expected.has_value(), positioned);
+        if (expected.has_value()) {
+          EXPECT_EQ(*expected, TakeValue(cursor.rowid()));
+        }
+        if (writable.has_value()) {
+          ASSERT_TRUE(TakeValue(writable->Next()));
+          EXPECT_EQ(*deletion.next, TakeValue(writable->row()).rowid);
+        }
+      }
+      RequireStatus(pager.Rollback());
+    }
+  }
+}
+
+TEST(BtreeWriter, RestoresSavedPageOneBeforeRetainedMutationHeaderSnapshot) {
+  test::WritePagerFixedVfs vfs{false};
+  auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+  ASSERT_NE(nullptr, database);
+  Pager& pager = database->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+  RequireStatus(session.InitializeDatabase());
+  TableBtreeWriter table = TakeValue(session.OpenTableBtree(PageNumber{1}));
+  const ByteBuffer record = TakeValue(EncodeRecord(std::array{SqlValue::Integer(1)}));
+  RequireStatus(table.Insert(1, record.view()));
+  RequireStatus(table.Insert(3, record.view()));
+  {
+    TableBtreeMutationCursor cursor = TakeValue(table.OpenMutationCursor());
+    ASSERT_TRUE(TakeValue(cursor.First()));
+    RequireStatus(table.Insert(2, record.view()));
+    EXPECT_TRUE(cursor.HasMoved());
+    RequireStatus(cursor.ReplaceCurrent(record.view()));
+    EXPECT_TRUE(cursor.valid());
+    EXPECT_EQ(1, TakeValue(cursor.row()).rowid);
+    EXPECT_GT(pager.cache_pin_count(), 0U);
+    RequireStatus(table.Insert(4, record.view()));
+    EXPECT_TRUE(cursor.HasMoved());
+    ASSERT_TRUE(TakeValue(cursor.DeleteAndNext()));
+    EXPECT_EQ(2, TakeValue(cursor.row()).rowid);
+    EXPECT_GT(pager.cache_pin_count(), 0U);
+    const auto root_drop = table.Drop();
+    ASSERT_FALSE(root_drop.has_value());
+    EXPECT_EQ(ErrorCode::Misuse, root_drop.error().code());
+    EXPECT_FALSE(table.requires_rollback());
+    const auto pinned = pager.Commit();
+    ASSERT_FALSE(pinned.has_value());
+    EXPECT_EQ(ErrorCode::Busy, pinned.error().code());
+  }
+  RequireStatus(pager.Rollback());
+}
+
+TEST(BtreeWriter, DoesNotReplaceTheNeighborOfADeletedSavedRow) {
+  test::WritePagerFixedVfs vfs{false};
+  auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+  ASSERT_NE(nullptr, database);
+  Pager& pager = database->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+  RequireStatus(session.InitializeDatabase());
+  TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+  const ByteBuffer record = TakeValue(EncodeRecord(std::array{SqlValue::Integer(1)}));
+  RequireStatus(table.Insert(1, record.view()));
+  RequireStatus(table.Insert(3, record.view()));
+  {
+    TableBtreeMutationCursor cursor = TakeValue(table.OpenMutationCursor());
+    ASSERT_TRUE(TakeValue(cursor.First()));
+    ASSERT_TRUE(TakeValue(table.Delete(1)));
+    const auto replaced = cursor.ReplaceCurrent(record.view());
+    ASSERT_FALSE(replaced.has_value());
+    EXPECT_EQ(ErrorCode::NotFound, replaced.error().code());
+    ASSERT_TRUE(TakeValue(cursor.Next()));
+    EXPECT_EQ(3, TakeValue(cursor.row()).rowid);
+  }
+  RequireStatus(pager.Rollback());
+}
+
+TEST(BtreeWriter, ReleasesEveryPeerPathPageWithoutMovingUnrelatedRoots) {
+  test::WritePagerFixedVfs vfs{false};
+  auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+  ASSERT_NE(nullptr, database);
+  Pager& pager = database->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+  RequireStatus(session.InitializeDatabase());
+  TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+  TableBtreeWriter other = TakeValue(session.CreateTableBtree());
+  const ByteBuffer record =
+      TakeValue(EncodeRecord(std::array{SqlValue::Text(std::string(32, 'p'))}));
+  constexpr std::int64_t kLastRowid = 399;
+  for (std::int64_t rowid = 1; rowid <= kLastRowid; rowid += 2) {
+    RequireStatus(table.Insert(rowid, record.view()));
+  }
+  RequireStatus(other.Insert(1, record.view()));
+  {
+    TableBtreeCursor unrelated = TakeValue(TableBtreeCursor::Open(*database, other.root_page()));
+    ASSERT_TRUE(TakeValue(unrelated.First()));
+    const std::size_t unrelated_pins = pager.cache_pin_count();
+    TableBtreeCursor reader = TakeValue(TableBtreeCursor::Open(*database, table.root_page()));
+    TableBtreeMutationCursor writer = TakeValue(table.OpenMutationCursor());
+    ASSERT_TRUE(TakeValue(reader.First()));
+    ASSERT_TRUE(TakeValue(writer.First()));
+    EXPECT_GT(pager.cache_pin_count(), unrelated_pins + 2U);
+
+    RequireStatus(table.Insert(2, record.view()));
+
+    EXPECT_EQ(unrelated_pins, pager.cache_pin_count());
+    EXPECT_FALSE(unrelated.HasMoved());
+    EXPECT_EQ(1, TakeValue(unrelated.rowid()));
+    ASSERT_TRUE(TakeValue(reader.Next()));
+    ASSERT_TRUE(TakeValue(writer.Next()));
+    EXPECT_EQ(2, TakeValue(reader.rowid()));
+    EXPECT_EQ(2, TakeValue(writer.row()).rowid);
+  }
+  RequireStatus(pager.Rollback());
+}
+
+TEST(BtreeWriter, RestoresDeletedSignedExtremaAndEndsAnEmptySavedScan) {
+  for (const bool reverse : {false, true}) {
+    SCOPED_TRACE(reverse);
+    test::WritePagerFixedVfs vfs{false};
+    auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+    ASSERT_NE(nullptr, database);
+    Pager& pager = database->pager();
+    RequireStatus(pager.BeginRead());
+    RequireStatus(pager.BeginWrite());
+    BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+    RequireStatus(session.InitializeDatabase());
+    TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+    const ByteBuffer record = TakeValue(EncodeRecord(std::array{SqlValue::Integer(1)}));
+    constexpr auto kMinimum = std::numeric_limits<std::int64_t>::min();
+    constexpr auto kMaximum = std::numeric_limits<std::int64_t>::max();
+    RequireStatus(table.Insert(kMinimum, record.view()));
+    RequireStatus(table.Insert(0, record.view()));
+    RequireStatus(table.Insert(kMaximum, record.view()));
+    {
+      TableBtreeCursor cursor = TakeValue(TableBtreeCursor::Open(*database, table.root_page()));
+      ASSERT_TRUE(TakeValue(cursor.Seek(reverse ? kMaximum : kMinimum, BtreeSeekMode::Equal)));
+      ASSERT_TRUE(TakeValue(table.Delete(reverse ? kMaximum : kMinimum)));
+      ASSERT_TRUE(TakeValue(reverse ? cursor.Previous() : cursor.Next()));
+      EXPECT_EQ(0, TakeValue(cursor.rowid()));
+      ASSERT_TRUE(TakeValue(table.Delete(reverse ? kMinimum : kMaximum)));
+      ASSERT_TRUE(TakeValue(table.Delete(0)));
+      EXPECT_FALSE(TakeValue(reverse ? cursor.Previous() : cursor.Next()));
+      EXPECT_FALSE(cursor.HasPosition());
+    }
+    RequireStatus(pager.Rollback());
+  }
+}
+}  // namespace
+}  // namespace modern_sqlite
