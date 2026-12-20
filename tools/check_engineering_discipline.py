@@ -21,6 +21,8 @@ MARKER = "BYTE_VECTOR_RESIZABLE_SCRATCH"
 RAW_BYTE_VECTOR = "std::vector<std::byte>"
 MAX_PRODUCTION_CPP_LINES = 2500
 MAX_PRODUCTION_HPP_LINES = 2200
+MAX_TEST_CPP_LINES = 2500
+MAX_TEST_HPP_LINES = 2200
 
 # Acyclic CMake layer DAG matching docs/architecture.md and CMakeLists.txt.
 # Each layer maps to the exact set of direct+transitive lower layers its sources/headers may include.
@@ -354,6 +356,31 @@ def check_production_tu_line_limits() -> list[str]:
     return errors
 
 
+def check_test_tu_line_limits(root: Path = ROOT) -> list[str]:
+    errors: list[str] = []
+    tests_dir = root / "tests"
+    if not tests_dir.is_dir():
+        return errors
+    for path in sorted(tests_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix in (".cpp", ".c"):
+            line_count = len(path.read_text(encoding="utf-8").splitlines())
+            if line_count > MAX_TEST_CPP_LINES:
+                errors.append(
+                    f"{path.relative_to(root).as_posix()}: {line_count} lines exceeds "
+                    f"the {MAX_TEST_CPP_LINES}-line test translation unit limit"
+                )
+        elif path.suffix in (".hpp", ".h"):
+            line_count = len(path.read_text(encoding="utf-8").splitlines())
+            if line_count > MAX_TEST_HPP_LINES:
+                errors.append(
+                    f"{path.relative_to(root).as_posix()}: {line_count} lines exceeds "
+                    f"the {MAX_TEST_HPP_LINES}-line test header limit"
+                )
+    return errors
+
+
 def check_byte_ownership(path: Path) -> list[str]:
     if not path.exists():
         return []
@@ -378,6 +405,7 @@ def main() -> int:
     for path in BTREE_WRITER_TESTS:
         errors.extend(check_byte_ownership(path))
     errors.extend(check_production_tu_line_limits())
+    errors.extend(check_test_tu_line_limits())
     errors.extend(check_architecture_dag())
 
     cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")

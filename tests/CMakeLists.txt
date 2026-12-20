@@ -68,7 +68,9 @@ add_executable(
   unit/runtime/math_string_functions_test.cpp
   unit/runtime/sql_value_test.cpp
   unit/session/concurrency_locking_test.cpp
-  unit/session/core_expressions_test.cpp
+  unit/session/core_expressions_test_support.cpp
+  unit/session/core_expressions_joins_and_aggregates_test.cpp
+  unit/session/core_expressions_scalars_and_subqueries_test.cpp
   unit/session/wal_mode_test.cpp
   unit/session/wal_concurrent_scaling_test.cpp
   unit/session/wal_begin_concurrent_test.cpp
@@ -94,7 +96,9 @@ add_executable(
   unit/session/in_memory_and_extensions_test.cpp
   unit/session/json1_test.cpp
   unit/session/fts5_test.cpp
-  unit/session/optimizer_c2_execution_test.cpp
+  unit/session/optimizer_c2_execution_test_support.cpp
+  unit/session/optimizer_c2_aggregates_and_pipeline_test.cpp
+  unit/session/optimizer_c2_queries_and_fast_ops_test.cpp
   unit/session/virtual_table_test.cpp
   unit/session/window_function_test.cpp
   unit/session/read_session_test_support.cpp
@@ -106,7 +110,9 @@ add_executable(
   unit/session/write_session_dml_and_catalog_test.cpp
   unit/session/write_session_fast_paths_and_caching_test.cpp
   unit/session/write_session_transactions_and_wal_test.cpp
-  unit/storage/btree/cursor_test.cpp
+  unit/storage/btree/cursor_test_support.cpp
+  unit/storage/btree/cursor_navigation_and_prefix_test.cpp
+  unit/storage/btree/cursor_overflow_and_instrumentation_test.cpp
   unit/storage/btree/database_test.cpp
   unit/storage/btree/page_test.cpp
   unit/storage/btree/writer_internal_test_support.cpp
@@ -120,10 +126,14 @@ add_executable(
   unit/storage/cache/page_cache_test.cpp
   unit/storage/database_format_test.cpp
   unit/storage/journal/journal_test.cpp
-  unit/storage/journal/rollback_journal_test.cpp
+  unit/storage/journal/rollback_journal_unit_test_support.cpp
+  unit/storage/journal/rollback_journal_failures_and_savepoints_test.cpp
+  unit/storage/journal/rollback_journal_header_and_playback_test.cpp
   unit/storage/journal/wal_format_test.cpp
   unit/storage/page_bitvec_test.cpp
-  unit/syntax/ast_test.cpp
+  unit/syntax/ast_test_support.cpp
+  unit/syntax/ast_ddl_and_validation_test.cpp
+  unit/syntax/ast_expressions_and_tables_test.cpp
   unit/syntax/lexer_test.cpp
   unit/syntax/parser_test.cpp
   unit/temporary_storage/bounded_top_n_test.cpp
@@ -1640,7 +1650,9 @@ add_executable(
   unit/api/c_api_ecosystem_test.cpp
   unit/api/c_api_loadext_test.cpp
   unit/api/c_api_metadata_vfs_test.cpp
-  unit/api/c_api_test.cpp
+  unit/api/c_api_test_support.cpp
+  unit/api/c_api_core_and_statements_test.cpp
+  unit/api/c_api_indexes_and_concurrency_test.cpp
 )
 add_dependencies(
   modern_sqlite_c_api_tests
@@ -2339,6 +2351,10 @@ if(TARGET modern_sqlite_benchmark_sqlite)
   add_executable(
     modern_sqlite_write_session_sqlite_compatibility
     compatibility/write_session_crash_harness.cpp
+    compatibility/write_session_sqlite_compatibility_support.cpp
+    compatibility/write_session_sqlite_compatibility_core.cpp
+    compatibility/write_session_sqlite_compatibility_dml.cpp
+    compatibility/write_session_sqlite_compatibility_ddl.cpp
     compatibility/write_session_sqlite_compatibility.cpp
   )
   target_include_directories(
