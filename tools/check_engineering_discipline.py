@@ -21,6 +21,7 @@ MARKER = "BYTE_VECTOR_RESIZABLE_SCRATCH"
 RAW_BYTE_VECTOR = "std::vector<std::byte>"
 MAX_PRODUCTION_CPP_LINES = 2500
 MAX_PRODUCTION_HPP_LINES = 2200
+MAX_INTERNAL_HPP_LINES = 1200
 MAX_TEST_CPP_LINES = 2500
 MAX_TEST_HPP_LINES = 2200
 
@@ -336,21 +337,31 @@ def check_architecture_dag() -> list[str]:
     return errors
 
 
-def check_production_tu_line_limits() -> list[str]:
+def check_production_tu_line_limits(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
-    for path in sorted((ROOT / "src").rglob("*.cpp")):
-        line_count = len(path.read_text(encoding="utf-8").splitlines())
-        if line_count > MAX_PRODUCTION_CPP_LINES:
-            errors.append(
-                f"{path.relative_to(ROOT).as_posix()}: {line_count} lines exceeds "
-                f"the {MAX_PRODUCTION_CPP_LINES}-line translation unit limit"
-            )
-    for root in (ROOT / "include/modern_sqlite", ROOT / "src"):
-        for path in sorted(root.rglob("*.hpp")):
+    src_dir = root / "src"
+    if src_dir.is_dir():
+        for path in sorted(src_dir.rglob("*.cpp")):
+            line_count = len(path.read_text(encoding="utf-8").splitlines())
+            if line_count > MAX_PRODUCTION_CPP_LINES:
+                errors.append(
+                    f"{path.relative_to(root).as_posix()}: {line_count} lines exceeds "
+                    f"the {MAX_PRODUCTION_CPP_LINES}-line translation unit limit"
+                )
+        for path in sorted(src_dir.rglob("*.hpp")):
+            line_count = len(path.read_text(encoding="utf-8").splitlines())
+            if line_count > MAX_INTERNAL_HPP_LINES:
+                errors.append(
+                    f"{path.relative_to(root).as_posix()}: {line_count} lines exceeds "
+                    f"the {MAX_INTERNAL_HPP_LINES}-line internal header limit"
+                )
+    include_dir = root / "include/modern_sqlite"
+    if include_dir.is_dir():
+        for path in sorted(include_dir.rglob("*.hpp")):
             line_count = len(path.read_text(encoding="utf-8").splitlines())
             if line_count > MAX_PRODUCTION_HPP_LINES:
                 errors.append(
-                    f"{path.relative_to(ROOT).as_posix()}: {line_count} lines exceeds "
+                    f"{path.relative_to(root).as_posix()}: {line_count} lines exceeds "
                     f"the {MAX_PRODUCTION_HPP_LINES}-line header limit"
                 )
     return errors

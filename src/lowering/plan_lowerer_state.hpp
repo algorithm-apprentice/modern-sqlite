@@ -655,6 +655,13 @@ struct ConsumerRef {
 using JoinedRowConsumer = ConsumerRef<const JoinedRowTargets&>;
 using StreamingCursorConsumer = ConsumerRef<Label>;
 
+struct JoinedInLoopLabels {
+  Label loop;
+  Label advance;
+  Label done_reset;
+  RegisterId key_register;
+};
+
 }  // namespace modern_sqlite::lowering_detail
 
 #endif  // MODERN_SQLITE_SRC_LOWERING_PLAN_LOWERER_STATE_HPP_

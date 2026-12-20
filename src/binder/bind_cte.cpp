@@ -35,7 +35,7 @@ bool StatementBinder::IsExpandingCte(SelectQueryId query) const noexcept {
   return cte_.has_value() && std::ranges::find(cte_->expanding, query) != cte_->expanding.end();
 }
 
-BindExpected<StatementBinder::RecursiveCteAnalysis> StatementBinder::AnalyzeRecursiveCteArms(
+BindExpected<RecursiveCteAnalysis> StatementBinder::AnalyzeRecursiveCteArms(
     const SelectStatement& query, std::string_view name) const {
   RecursiveCteAnalysis result;
   if (query.compounds.empty()) {
@@ -309,7 +309,7 @@ std::optional<ExpressionId> StatementBinder::SourceCoreChild(const SelectCore& c
   return tail != nullptr ? SourceQueryTailChild(*tail, false, index) : std::nullopt;
 }
 
-StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation(
+SourcePreparationStep StatementBinder::AdvanceSourcePreparation(
     SourceQueryPreparation& frame, std::optional<BindError>& pending_error) {
   if (!frame.entered) {
     if (frame.prepared->expanded) {
@@ -442,7 +442,7 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
   return std::nullopt;
 }
 
-StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation(
+SourcePreparationStep StatementBinder::AdvanceSourcePreparation(
     SourceCorePreparation& frame, std::optional<BindError>& pending_error) {
   if (const auto* select = std::get_if<SelectCore>(frame.syntax); select != nullptr) {
     if (!frame.entered) {
@@ -601,8 +601,8 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
   return std::nullopt;
 }
 
-StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation(
-    SourceExpressionPreparation& frame, std::optional<BindError>&) {
+SourcePreparationStep StatementBinder::AdvanceSourcePreparation(SourceExpressionPreparation& frame,
+                                                                std::optional<BindError>&) {
   if (!syntax_normalization_.empty() &&
       syntax_normalization_[frame.syntax.value].constant != ParserConstant::None) {
     return std::nullopt;
@@ -625,8 +625,8 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
   return std::nullopt;
 }
 
-StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation(
-    SourceRowPreparation& frame, std::optional<BindError>&) {
+SourcePreparationStep StatementBinder::AdvanceSourcePreparation(SourceRowPreparation& frame,
+                                                                std::optional<BindError>&) {
   if (frame.next_child == frame.expressions.size()) {
     return std::nullopt;
   }

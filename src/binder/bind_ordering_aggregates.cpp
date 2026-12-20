@@ -64,8 +64,7 @@ BindExpected<BoundExpressionId> StatementBinder::AppendLogicalAnd(BoundExpressio
                            InputConstruction(left, right, std::nullopt));
 }
 
-BindExpected<StatementBinder::HavingTransfer> StatementBinder::TransferHavingLeaf(
-    BoundExpressionId id) {
+BindExpected<HavingTransfer> StatementBinder::TransferHavingLeaf(BoundExpressionId id) {
   const SourceSpan span = impl_->expressions[id.value()].span;
   const ExpressionProperties properties = Properties(id);
   if (properties.truth_hint == BoundTruthHint::AlwaysFalse || properties.contains_aggregate) {
@@ -94,8 +93,7 @@ BindExpected<StatementBinder::HavingTransfer> StatementBinder::TransferHavingLea
   return HavingTransfer{.expression = *one, .replaced_with_one = true};
 }
 
-BindExpected<StatementBinder::HavingTransfer> StatementBinder::TransferHavingExpression(
-    BoundExpressionId id) {
+BindExpected<HavingTransfer> StatementBinder::TransferHavingExpression(BoundExpressionId id) {
   struct Frame {
     BoundExpressionId expression{0};
     std::optional<HavingTransfer> left{};

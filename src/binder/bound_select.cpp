@@ -702,6 +702,125 @@ BoundSelect& BoundSelect::operator=(BoundSelect&& other) noexcept {
 
 BoundSelect::~BoundSelect() = default;
 
+void BoundSelect::Impl::ResetForPool(SyntaxTree::RecycledStorage* syntax_storage) noexcept {
+  if (pooled_reset_) {
+    if (syntax.has_value() && syntax_storage != nullptr) {
+      std::move(*syntax).ReleaseStorageForReuse(*syntax_storage);
+    }
+    syntax.reset();
+    return;
+  }
+  const auto trim_vec = [](auto& vec, std::size_t max_cap) noexcept {
+    const std::size_t cap = vec.capacity();
+    if (cap == 0U) [[likely]] {
+      return;
+    }
+    vec.clear();
+    if (cap > max_cap) [[unlikely]] {
+      std::remove_reference_t<decltype(vec)>{}.swap(vec);
+    }
+  };
+  const auto push_slot = [](auto& slots, std::size_t& count, auto& src,
+                            std::size_t max_cap) noexcept -> bool {
+    if (count < slots.size() && src.capacity() > 0U && src.capacity() <= max_cap) {
+      src.clear();
+      slots[count++] = std::move(src);
+      return true;
+    }
+    return false;
+  };
+  if (syntax.has_value() && syntax_storage != nullptr) {
+    std::move(*syntax).ReleaseStorageForReuse(*syntax_storage);
+  }
+  syntax.reset();
+  catalog.reset();
+  registration_generation = 0U;
+  inline_source_strings_used_ = 0U;
+  if (!owned_source_strings.empty()) {
+    owned_source_strings.clear();
+  }
+  source_columns.clear_and_trim(64U);
+  collations.clear_and_trim(16U);
+  trim_vec(functions, 32U);
+  trim_vec(parameters, 32U);
+  expressions.clear_and_trim(128U);
+  expression_origins.clear_and_trim(128U);
+  trim_vec(native_values_generation_roots, 16U);
+  trim_vec(registered_collations, 16U);
+  core_registered_collations = {};
+  aggregate_functions.clear_and_trim(16U);
+  for (BoundAggregateInvocation& inv : aggregate_invocations) {
+    push_slot(recycled_expr_id_vecs, recycled_expr_id_vecs_count, inv.arguments, 16U);
+  }
+  aggregate_invocations.clear_and_trim(32U);
+  for (BoundQueryCore& core : query_cores) {
+    if (auto* sel = std::get_if<BoundSelectCore>(&core); sel != nullptr) {
+      push_slot(recycled_result_columns, recycled_result_columns_count, sel->result_columns, 32U);
+      push_slot(recycled_table_sources, recycled_table_sources_count, sel->table_sources, 16U);
+      if (sel->aggregate.has_value()) {
+        if (recycled_group_by.capacity() == 0U && sel->aggregate->group_by.capacity() > 0U &&
+            sel->aggregate->group_by.capacity() <= 16U) {
+          sel->aggregate->group_by.clear();
+          recycled_group_by = std::move(sel->aggregate->group_by);
+        }
+        if (recycled_agg_invocations.capacity() == 0U &&
+            sel->aggregate->invocations.capacity() > 0U &&
+            sel->aggregate->invocations.capacity() <= 16U) {
+          sel->aggregate->invocations.clear();
+          recycled_agg_invocations = std::move(sel->aggregate->invocations);
+        }
+        push_slot(recycled_expr_id_vecs, recycled_expr_id_vecs_count, sel->aggregate->source_leaves,
+                  16U);
+        push_slot(recycled_expr_id_vecs, recycled_expr_id_vecs_count,
+                  sel->aggregate->representative_leaves, 16U);
+      }
+    }
+  }
+  query_cores.clear_and_trim(16U);
+  root_query.id = BoundQueryId{0};
+  root_query.parent.reset();
+  root_query.destination = BoundQueryDestination::Client;
+  trim_vec(root_query.captures, 16U);
+  root_query.core_begin = 0U;
+  root_query.core_count = 0U;
+  trim_vec(root_query.compound_operators, 8U);
+  trim_vec(root_query.compound_collations, 8U);
+  trim_vec(root_query.output_columns, 32U);
+  trim_vec(root_query.order_by, 16U);
+  root_query.limit.reset();
+  root_query.recursive.reset();
+  root_query.window.reset();
+  root_query.references_outer_trigger_row = false;
+  root_query.elided = false;
+  root_query.decorrelation_helper = false;
+  root_query.decorrelated.reset();
+  for (BoundQuery& nested : nested_queries) {
+    push_slot(recycled_result_columns, recycled_result_columns_count, nested.output_columns, 32U);
+  }
+  nested_queries.clear_and_trim(8U);
+  if (!push_slot(recycled_result_columns, recycled_result_columns_count, result_columns, 32U)) {
+    trim_vec(result_columns, 32U);
+  }
+  if (!push_slot(recycled_result_definitions, recycled_result_definitions_count, result_definitions,
+                 32U)) {
+    trim_vec(result_definitions, 32U);
+  }
+  trim_vec(recycled_query_source_preparations, 4U);
+  trim_vec(non_catalog_column_meta, 32U);
+  trim_vec(recycled_pending_aggregates, 16U);
+  if (recycled_cte_state.has_value()) {
+    recycled_cte_state->scopes.clear_and_trim(4U);
+    recycled_cte_state->expanding.clear_and_trim(8U);
+    recycled_cte_state->prep_stack.clear_and_trim(8U);
+    trim_vec(recycled_cte_state->recursive_tables, 4U);
+  }
+  where.reset();
+  max_scalar_arg_count = 0U;
+  max_aggregate_arg_count = 0U;
+  hot_spans = {};
+  pooled_reset_ = true;
+}
+
 BoundSelect::RecycledStorage BoundSelect::ReleaseStorageForReuse(
     SyntaxTree::RecycledStorage* syntax_storage) && noexcept {
   hot_spans_ = &kEmptyHotSpans;

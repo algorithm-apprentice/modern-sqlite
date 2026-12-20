@@ -250,6 +250,21 @@ LoweringResult<void> EmitIndexTableLookup(ProgramBuilder& builder, LoweringError
 
 namespace modern_sqlite::lowering_detail {
 
+ReadRepresentativeVectors& PlanLowerer::EnsureRepVecs() {
+  if (read_registers_->rep_vecs != nullptr) {
+    return *read_registers_->rep_vecs;
+  }
+  if (read_registers_ == &pooled_read_registers_) {
+    auto& agg = EnsureAgg();
+    if (!agg.rep_vecs.has_value()) {
+      agg.rep_vecs.emplace();
+    }
+    read_registers_->rep_vecs = &*agg.rep_vecs;
+    return *read_registers_->rep_vecs;
+  }
+  return read_registers_->EnsureOwnedRepVecs();
+}
+
 PlanLowerer::PlanLowerer(const PhysicalPlan& plan, ProgramLimits limits,
                          StatementLoweringState& state, BoundQueryId query) noexcept
     : PlanLowerer(PhysicalQueryView{plan, query}, limits, state) {
