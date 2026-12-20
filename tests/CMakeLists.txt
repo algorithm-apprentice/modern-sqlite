@@ -27,13 +27,30 @@ add_executable(
   unit/base/compiler_arena_test.cpp
   unit/base/compiler_continuation_test.cpp
   unit/base/result_test.cpp
-  unit/binder/bound_select_test.cpp
-  unit/bytecode/program_test.cpp
+  unit/binder/bound_select_test_support.cpp
+  unit/binder/bound_select_aggregates_and_clauses_test.cpp
+  unit/binder/bound_select_aliases_and_storage_test.cpp
+  unit/binder/bound_select_ddl_and_dml_test.cpp
+  unit/binder/bound_select_indexes_and_joins_test.cpp
+  unit/binder/bound_select_names_and_compounds_test.cpp
+  unit/bytecode/program_test_support.cpp
+  unit/bytecode/program_capabilities_and_relations_test.cpp
+  unit/bytecode/program_coroutines_and_subroutines_test.cpp
+  unit/bytecode/program_fast_verify_test.cpp
+  unit/bytecode/program_limits_and_builder_test.cpp
+  unit/bytecode/program_refill_and_dataflow_test.cpp
   unit/catalog/catalog_test.cpp
   unit/catalog/catalog_loader_test.cpp
   unit/diagnostics/storage_inspector_test.cpp
   unit/format/record_codec_test.cpp
-  unit/lowering/plan_lowering_test.cpp
+  unit/lowering/plan_lowering_test_support.cpp
+  unit/lowering/plan_lowering_compounds_and_streaming_test.cpp
+  unit/lowering/plan_lowering_expressions_and_aggregates_test.cpp
+  unit/lowering/plan_lowering_joined_phases_test.cpp
+  unit/lowering/plan_lowering_joins_and_ordering_test.cpp
+  unit/lowering/plan_lowering_mutations_and_indexes_test.cpp
+  unit/lowering/plan_lowering_schema_and_limits_test.cpp
+  unit/lowering/plan_lowering_values_and_dml_core_test.cpp
   unit/optimizer/physical_plan_test.cpp
   unit/optimizer/optimizer_c2_test.cpp
   unit/pager/pager_test.cpp
@@ -97,7 +114,11 @@ add_executable(
   unit/temporary_storage/temporary_storage_test.cpp
   unit/text/text_test.cpp
   unit/transaction/transaction_coordinator_test.cpp
-  unit/vm/vm_test.cpp
+  unit/vm/vm_test_support.cpp
+  unit/vm/vm_cursors_and_aggregates_test.cpp
+  unit/vm/vm_expressions_and_coroutines_test.cpp
+  unit/vm/vm_relations_and_hash_ops_test.cpp
+  unit/vm/vm_subroutines_and_mutations_test.cpp
   format/record_codec_golden_test.cpp
 )
 target_include_directories(
