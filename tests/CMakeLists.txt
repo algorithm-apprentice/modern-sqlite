@@ -313,28 +313,51 @@ set_tests_properties(
     TIMEOUT 120
     ${_modern_sqlite_sanitizer_serial_properties}
 )
-add_executable(
-  modern_sqlite_compiler_continuation_allocation_test
-  unit/base/compiler_continuation_allocation_test.cpp
-)
-target_include_directories(
-  modern_sqlite_compiler_continuation_allocation_test PRIVATE "${PROJECT_SOURCE_DIR}"
-)
-target_link_libraries(
-  modern_sqlite_compiler_continuation_allocation_test PRIVATE modern_sqlite::base
-)
-modern_sqlite_set_project_warnings(modern_sqlite_compiler_continuation_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_compiler_continuation_allocation_test)
-add_test(
-  NAME base.compiler_continuation_allocation
-  COMMAND modern_sqlite_compiler_continuation_allocation_test
-)
-set_tests_properties(
-  base.compiler_continuation_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
+function(modern_sqlite_add_standalone_test target)
+  cmake_parse_arguments(
+    ARG
+    ""
+    "TEST_NAME;TIMEOUT"
+    "SOURCES;INCLUDE_DIRS;LIBS;ARGS;LABELS;EXTRA_PROPERTIES"
+    ${ARGN}
+  )
+  if(ARG_UNPARSED_ARGUMENTS)
+    message(
+      FATAL_ERROR
+      "modern_sqlite_add_standalone_test(${target}): unexpected arguments: ${ARG_UNPARSED_ARGUMENTS}"
+    )
+  endif()
+  if(NOT ARG_TEST_NAME OR NOT ARG_SOURCES OR NOT ARG_LIBS)
+    message(
+      FATAL_ERROR
+      "modern_sqlite_add_standalone_test(${target}): TEST_NAME, SOURCES, and LIBS are required"
+    )
+  endif()
+  if(NOT ARG_LABELS)
+    set(ARG_LABELS unit)
+  endif()
+  if(NOT ARG_TIMEOUT)
+    set(ARG_TIMEOUT 10)
+  endif()
+
+  add_executable("${target}" ${ARG_SOURCES})
+  if(ARG_INCLUDE_DIRS)
+    target_include_directories("${target}" PRIVATE ${ARG_INCLUDE_DIRS})
+  endif()
+  target_link_libraries("${target}" PRIVATE ${ARG_LIBS})
+  modern_sqlite_set_project_warnings("${target}" PRIVATE)
+  modern_sqlite_enable_clang_tidy("${target}")
+
+  add_test(NAME "${ARG_TEST_NAME}" COMMAND "${target}" ${ARG_ARGS})
+  set_tests_properties(
+    "${ARG_TEST_NAME}"
+    PROPERTIES
+      LABELS "${ARG_LABELS}"
+      TIMEOUT "${ARG_TIMEOUT}"
+      ${ARG_EXTRA_PROPERTIES}
+  )
+endfunction()
+
 set_tests_properties(
   format.record_codec_allocation
   PROPERTIES
@@ -342,260 +365,100 @@ set_tests_properties(
     TIMEOUT 10
 )
 
-add_executable(
+modern_sqlite_add_standalone_test(
+  modern_sqlite_compiler_continuation_allocation_test
+  SOURCES unit/base/compiler_continuation_allocation_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
+  LIBS modern_sqlite::base
+  TEST_NAME base.compiler_continuation_allocation
+)
+modern_sqlite_add_standalone_test(
   modern_sqlite_sql_value_allocation_test
-  unit/runtime/sql_value_allocation_test.cpp
+  SOURCES unit/runtime/sql_value_allocation_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
+  LIBS modern_sqlite::runtime
+  TEST_NAME runtime.sql_value_allocation
 )
-target_include_directories(
-  modern_sqlite_sql_value_allocation_test
-  PRIVATE "${PROJECT_SOURCE_DIR}"
-)
-target_link_libraries(
-  modern_sqlite_sql_value_allocation_test
-  PRIVATE modern_sqlite::runtime
-)
-modern_sqlite_set_project_warnings(modern_sqlite_sql_value_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_sql_value_allocation_test)
-add_test(
-  NAME runtime.sql_value_allocation
-  COMMAND modern_sqlite_sql_value_allocation_test
-)
-set_tests_properties(runtime.sql_value_allocation PROPERTIES LABELS unit TIMEOUT 10)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_aggregate_function_oom_test
-  unit/runtime/aggregate_function_oom_test.cpp
+  SOURCES unit/runtime/aggregate_function_oom_test.cpp
+  LIBS modern_sqlite::runtime
+  TEST_NAME runtime.aggregate_function_oom
 )
-target_link_libraries(
-  modern_sqlite_aggregate_function_oom_test
-  PRIVATE modern_sqlite::runtime
-)
-modern_sqlite_set_project_warnings(modern_sqlite_aggregate_function_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_aggregate_function_oom_test)
-add_test(
-  NAME runtime.aggregate_function_oom
-  COMMAND modern_sqlite_aggregate_function_oom_test
-)
-set_tests_properties(
-  runtime.aggregate_function_oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_record_sorter_oom_test
-  unit/temporary_storage/record_sorter_oom_test.cpp
+  SOURCES unit/temporary_storage/record_sorter_oom_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
+  LIBS modern_sqlite::storage
+  TEST_NAME temporary_storage.record_sorter_oom
 )
-target_include_directories(
-  modern_sqlite_record_sorter_oom_test
-  PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
-)
-target_link_libraries(
-  modern_sqlite_record_sorter_oom_test
-  PRIVATE modern_sqlite::storage
-)
-modern_sqlite_set_project_warnings(modern_sqlite_record_sorter_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_record_sorter_oom_test)
-add_test(
-  NAME temporary_storage.record_sorter_oom
-  COMMAND modern_sqlite_record_sorter_oom_test
-)
-set_tests_properties(
-  temporary_storage.record_sorter_oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_record_sorter_allocation_test
-  unit/temporary_storage/record_sorter_allocation_test.cpp
+  SOURCES unit/temporary_storage/record_sorter_allocation_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
+  LIBS modern_sqlite::storage
+  TEST_NAME temporary_storage.record_sorter_allocation
 )
-target_include_directories(
-  modern_sqlite_record_sorter_allocation_test
-  PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
-)
-target_link_libraries(
-  modern_sqlite_record_sorter_allocation_test
-  PRIVATE modern_sqlite::storage
-)
-modern_sqlite_set_project_warnings(modern_sqlite_record_sorter_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_record_sorter_allocation_test)
-add_test(
-  NAME temporary_storage.record_sorter_allocation
-  COMMAND modern_sqlite_record_sorter_allocation_test
-)
-set_tests_properties(
-  temporary_storage.record_sorter_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_bounded_top_n_oom_test
-  unit/temporary_storage/bounded_top_n_oom_test.cpp
+  SOURCES unit/temporary_storage/bounded_top_n_oom_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
+  LIBS modern_sqlite::storage
+  TEST_NAME temporary_storage.bounded_top_n_oom
 )
-target_include_directories(
-  modern_sqlite_bounded_top_n_oom_test
-  PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
-)
-target_link_libraries(
-  modern_sqlite_bounded_top_n_oom_test
-  PRIVATE modern_sqlite::storage
-)
-modern_sqlite_set_project_warnings(modern_sqlite_bounded_top_n_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_bounded_top_n_oom_test)
-add_test(
-  NAME temporary_storage.bounded_top_n_oom
-  COMMAND modern_sqlite_bounded_top_n_oom_test
-)
-set_tests_properties(
-  temporary_storage.bounded_top_n_oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
 foreach(kind allocation oom)
-  add_executable(
+  modern_sqlite_add_standalone_test(
     modern_sqlite_ephemeral_relation_${kind}_test
-    unit/temporary_storage/ephemeral_relation_${kind}_test.cpp
-  )
-  target_include_directories(
-    modern_sqlite_ephemeral_relation_${kind}_test
-    PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
-  )
-  target_link_libraries(
-    modern_sqlite_ephemeral_relation_${kind}_test
-    PRIVATE modern_sqlite::storage
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_ephemeral_relation_${kind}_test PRIVATE)
-  modern_sqlite_enable_clang_tidy(modern_sqlite_ephemeral_relation_${kind}_test)
-  add_test(
-    NAME temporary_storage.ephemeral_relation_${kind}
-    COMMAND modern_sqlite_ephemeral_relation_${kind}_test
-  )
-  set_tests_properties(
-    temporary_storage.ephemeral_relation_${kind}
-    PROPERTIES
-      LABELS unit
-      TIMEOUT 20
+    SOURCES unit/temporary_storage/ephemeral_relation_${kind}_test.cpp
+    INCLUDE_DIRS "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
+    LIBS modern_sqlite::storage
+    TEST_NAME temporary_storage.ephemeral_relation_${kind}
+    TIMEOUT 20
   )
 endforeach()
-
 foreach(kind allocation oom)
-  add_executable(
+  modern_sqlite_add_standalone_test(
     modern_sqlite_page_bitvec_${kind}_test
-    unit/storage/page_bitvec_${kind}_test.cpp
+    SOURCES unit/storage/page_bitvec_${kind}_test.cpp
+    LIBS modern_sqlite::pager
+    TEST_NAME storage.page_bitvec_${kind}
   )
-  target_link_libraries(
-    modern_sqlite_page_bitvec_${kind}_test
-    PRIVATE modern_sqlite::pager
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_page_bitvec_${kind}_test PRIVATE)
-  modern_sqlite_enable_clang_tidy(modern_sqlite_page_bitvec_${kind}_test)
-  add_test(
-    NAME storage.page_bitvec_${kind}
-    COMMAND modern_sqlite_page_bitvec_${kind}_test
-  )
-  set_tests_properties(storage.page_bitvec_${kind} PROPERTIES LABELS unit TIMEOUT 10)
 endforeach()
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_page_cache_allocation_test
-  unit/storage/cache/page_cache_allocation_test.cpp
+  SOURCES unit/storage/cache/page_cache_allocation_test.cpp
+  LIBS modern_sqlite::pager
+  TEST_NAME storage.page_cache_allocation
 )
-target_link_libraries(
-  modern_sqlite_page_cache_allocation_test
-  PRIVATE modern_sqlite::pager
-)
-modern_sqlite_set_project_warnings(modern_sqlite_page_cache_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_page_cache_allocation_test)
-add_test(
-  NAME storage.page_cache_allocation
-  COMMAND modern_sqlite_page_cache_allocation_test
-)
-set_tests_properties(storage.page_cache_allocation PROPERTIES LABELS unit TIMEOUT 10)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_page_cache_oom_test
-  unit/storage/cache/page_cache_oom_test.cpp
+  SOURCES unit/storage/cache/page_cache_oom_test.cpp
+  LIBS modern_sqlite::pager
+  TEST_NAME storage.page_cache_oom
 )
-target_link_libraries(
-  modern_sqlite_page_cache_oom_test
-  PRIVATE modern_sqlite::pager
-)
-modern_sqlite_set_project_warnings(modern_sqlite_page_cache_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_page_cache_oom_test)
-add_test(
-  NAME storage.page_cache_oom
-  COMMAND modern_sqlite_page_cache_oom_test
-)
-set_tests_properties(storage.page_cache_oom PROPERTIES LABELS unit TIMEOUT 10)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_btree_cursor_allocation_test
-  unit/storage/btree/cursor_allocation_test.cpp
+  SOURCES unit/storage/btree/cursor_allocation_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
+  LIBS modern_sqlite::storage
+  TEST_NAME btree.cursor_allocation
 )
-target_link_libraries(
-  modern_sqlite_btree_cursor_allocation_test
-  PRIVATE modern_sqlite::storage
-)
-target_include_directories(
-  modern_sqlite_btree_cursor_allocation_test
-  PRIVATE
-    "${PROJECT_SOURCE_DIR}"
-    "${PROJECT_SOURCE_DIR}/src"
-)
-modern_sqlite_set_project_warnings(modern_sqlite_btree_cursor_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_btree_cursor_allocation_test)
-add_test(
-  NAME btree.cursor_allocation
-  COMMAND modern_sqlite_btree_cursor_allocation_test
-)
-set_tests_properties(btree.cursor_allocation PROPERTIES LABELS unit TIMEOUT 10)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_btree_writer_internal_oom_test
-  unit/storage/btree/writer_internal_oom_test.cpp
+  SOURCES unit/storage/btree/writer_internal_oom_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
+  LIBS modern_sqlite::storage
+  TEST_NAME btree.writer_internal_oom
+  TIMEOUT 20
 )
-target_link_libraries(
-  modern_sqlite_btree_writer_internal_oom_test
-  PRIVATE modern_sqlite::storage
-)
-target_include_directories(
-  modern_sqlite_btree_writer_internal_oom_test
-  PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
-)
-modern_sqlite_set_project_warnings(modern_sqlite_btree_writer_internal_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_btree_writer_internal_oom_test)
-add_test(
-  NAME btree.writer_internal_oom
-  COMMAND modern_sqlite_btree_writer_internal_oom_test
-)
-set_tests_properties(btree.writer_internal_oom PROPERTIES LABELS unit TIMEOUT 20)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_transaction_coordinator_oom_test
-  unit/transaction/transaction_coordinator_oom_test.cpp
+  SOURCES unit/transaction/transaction_coordinator_oom_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
+  LIBS modern_sqlite::storage
+  TEST_NAME transaction.coordinator_oom
+  TIMEOUT 20
 )
-target_link_libraries(
-  modern_sqlite_transaction_coordinator_oom_test
-  PRIVATE modern_sqlite::storage
-)
-target_include_directories(
-  modern_sqlite_transaction_coordinator_oom_test
-  PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
-)
-modern_sqlite_set_project_warnings(modern_sqlite_transaction_coordinator_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_transaction_coordinator_oom_test)
-add_test(
-  NAME transaction.coordinator_oom
-  COMMAND modern_sqlite_transaction_coordinator_oom_test
-)
-set_tests_properties(transaction.coordinator_oom PROPERTIES LABELS unit TIMEOUT 20)
 
 add_executable(
   modern_sqlite_read_session_model_test
@@ -671,421 +534,138 @@ gtest_discover_tests(
     TIMEOUT 30
 )
 
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_read_fuzz_smoke_test
-  fuzz/database_image_fuzz.cpp
-  fuzz/read_fuzz_smoke_test.cpp
-  fuzz/read_sql_fuzz.cpp
-)
-target_link_libraries(
-  modern_sqlite_read_fuzz_smoke_test
-  PRIVATE
-    modern_sqlite::modern_sqlite
-)
-modern_sqlite_set_project_warnings(modern_sqlite_read_fuzz_smoke_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_read_fuzz_smoke_test)
-add_test(
-  NAME fuzz.read_smoke
-  COMMAND
-    modern_sqlite_read_fuzz_smoke_test
+  SOURCES fuzz/database_image_fuzz.cpp fuzz/read_fuzz_smoke_test.cpp fuzz/read_sql_fuzz.cpp
+  LIBS modern_sqlite::modern_sqlite
+  TEST_NAME fuzz.read_smoke
+  ARGS
     "${PROJECT_SOURCE_DIR}/tests/fixtures/read_compatibility/sqlite-3.54.0-read-compatibility.db"
     "${PROJECT_SOURCE_DIR}/tests/fuzz/corpus/read_sql"
     "${PROJECT_SOURCE_DIR}/tests/fuzz/corpus/read_database"
     "${PROJECT_SOURCE_DIR}/tests/fixtures/joined_index/sqlite-3.54.0-joined-index.db"
+  LABELS fuzz
+  TIMEOUT ${_modern_sqlite_unit_timeout}
 )
-set_tests_properties(
-  fuzz.read_smoke
-  PROPERTIES
-    LABELS fuzz
-    TIMEOUT ${_modern_sqlite_unit_timeout}
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_write_fuzz_smoke_test
-  fuzz/write_database_image_fuzz.cpp
-  fuzz/write_sql_fuzz.cpp
-  fuzz/write_fuzz_smoke_test.cpp
-)
-target_link_libraries(
-  modern_sqlite_write_fuzz_smoke_test
-  PRIVATE
-    modern_sqlite::modern_sqlite
-)
-modern_sqlite_set_project_warnings(modern_sqlite_write_fuzz_smoke_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_write_fuzz_smoke_test)
-add_test(
-  NAME fuzz.write_smoke
-  COMMAND
-    modern_sqlite_write_fuzz_smoke_test
+  SOURCES fuzz/write_database_image_fuzz.cpp fuzz/write_sql_fuzz.cpp fuzz/write_fuzz_smoke_test.cpp
+  LIBS modern_sqlite::modern_sqlite
+  TEST_NAME fuzz.write_smoke
+  ARGS
     "${PROJECT_SOURCE_DIR}/tests/fuzz/corpus/write_sql"
     "${PROJECT_SOURCE_DIR}/tests/fuzz/corpus/write_database"
     "${PROJECT_SOURCE_DIR}/tests/fixtures/read_compatibility/sqlite-3.54.0-read-compatibility.db"
+  LABELS fuzz
+  TIMEOUT 20
 )
-set_tests_properties(
-  fuzz.write_smoke
-  PROPERTIES
-    LABELS fuzz
-    TIMEOUT 20
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_binary_formats_fuzz_smoke_test
-  fuzz/wal_frame_fuzz.cpp
-  fuzz/jsonb_fuzz.cpp
-  fuzz/fts5_deserialize_fuzz.cpp
-  fuzz/binary_formats_fuzz_smoke_test.cpp
+  SOURCES
+    fuzz/wal_frame_fuzz.cpp
+    fuzz/jsonb_fuzz.cpp
+    fuzz/fts5_deserialize_fuzz.cpp
+    fuzz/binary_formats_fuzz_smoke_test.cpp
+  LIBS modern_sqlite::c_api modern_sqlite::modern_sqlite
+  TEST_NAME fuzz.binary_formats_smoke
+  LABELS fuzz
+  TIMEOUT 60
+  EXTRA_PROPERTIES ${_modern_sqlite_sanitizer_serial_properties}
 )
-target_link_libraries(
-  modern_sqlite_binary_formats_fuzz_smoke_test
-  PRIVATE
-    modern_sqlite::c_api
-    modern_sqlite::modern_sqlite
-)
-modern_sqlite_set_project_warnings(modern_sqlite_binary_formats_fuzz_smoke_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_binary_formats_fuzz_smoke_test)
-add_test(
-  NAME fuzz.binary_formats_smoke
-  COMMAND modern_sqlite_binary_formats_fuzz_smoke_test
-)
-set_tests_properties(
-  fuzz.binary_formats_smoke
-  PROPERTIES
-    LABELS fuzz
-    TIMEOUT 60
-    ${_modern_sqlite_sanitizer_serial_properties}
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_jsonb_fts5_oom_test
-  unit/runtime/jsonb_fts5_oom_test.cpp
+  SOURCES unit/runtime/jsonb_fts5_oom_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
+  LIBS modern_sqlite::modern_sqlite
+  TEST_NAME runtime.jsonb_fts5_oom
+  TIMEOUT 60
+  EXTRA_PROPERTIES ${_modern_sqlite_sanitizer_serial_properties}
 )
-target_include_directories(
-  modern_sqlite_jsonb_fts5_oom_test
-  PRIVATE
-    "${PROJECT_SOURCE_DIR}"
-)
-target_link_libraries(
-  modern_sqlite_jsonb_fts5_oom_test
-  PRIVATE
-    modern_sqlite::modern_sqlite
-)
-modern_sqlite_set_project_warnings(modern_sqlite_jsonb_fts5_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_jsonb_fts5_oom_test)
-add_test(
-  NAME runtime.jsonb_fts5_oom
-  COMMAND modern_sqlite_jsonb_fts5_oom_test
-)
-set_tests_properties(
-  runtime.jsonb_fts5_oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 60
-    ${_modern_sqlite_sanitizer_serial_properties}
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_wal_mvcc_vacuum_oom_test
-  unit/session/wal_mvcc_vacuum_oom_test.cpp
+  SOURCES unit/session/wal_mvcc_vacuum_oom_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
+  LIBS modern_sqlite::modern_sqlite
+  TEST_NAME session.wal_mvcc_vacuum_oom
+  TIMEOUT 120
+  EXTRA_PROPERTIES ${_modern_sqlite_sanitizer_serial_properties}
 )
-target_include_directories(
-  modern_sqlite_wal_mvcc_vacuum_oom_test
-  PRIVATE
-    "${PROJECT_SOURCE_DIR}"
-)
-target_link_libraries(
-  modern_sqlite_wal_mvcc_vacuum_oom_test
-  PRIVATE
-    modern_sqlite::modern_sqlite
-)
-modern_sqlite_set_project_warnings(modern_sqlite_wal_mvcc_vacuum_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_wal_mvcc_vacuum_oom_test)
-add_test(
-  NAME session.wal_mvcc_vacuum_oom
-  COMMAND modern_sqlite_wal_mvcc_vacuum_oom_test
-)
-set_tests_properties(
-  session.wal_mvcc_vacuum_oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 120
-    ${_modern_sqlite_sanitizer_serial_properties}
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_c_api_oom_test
-  unit/api/c_api_oom_test.cpp
+  SOURCES unit/api/c_api_oom_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
+  LIBS modern_sqlite::c_api
+  TEST_NAME api.c_api_oom
+  TIMEOUT 60
+  EXTRA_PROPERTIES ${_modern_sqlite_sanitizer_serial_properties}
 )
-target_include_directories(
-  modern_sqlite_c_api_oom_test
-  PRIVATE
-    "${PROJECT_SOURCE_DIR}"
-)
-target_link_libraries(
-  modern_sqlite_c_api_oom_test
-  PRIVATE
-    modern_sqlite::c_api
-)
-modern_sqlite_set_project_warnings(modern_sqlite_c_api_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_c_api_oom_test)
-add_test(
-  NAME api.c_api_oom
-  COMMAND modern_sqlite_c_api_oom_test
-)
-set_tests_properties(
-  api.c_api_oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 60
-    ${_modern_sqlite_sanitizer_serial_properties}
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_bytecode_allocation_test
-  unit/bytecode/program_allocation_test.cpp
+  SOURCES unit/bytecode/program_allocation_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
+  LIBS modern_sqlite::bytecode
+  TEST_NAME bytecode.program_allocation
 )
-target_include_directories(modern_sqlite_bytecode_allocation_test PRIVATE "${PROJECT_SOURCE_DIR}")
-target_link_libraries(
-  modern_sqlite_bytecode_allocation_test
-  PRIVATE
-    modern_sqlite::bytecode
-)
-modern_sqlite_set_project_warnings(modern_sqlite_bytecode_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_bytecode_allocation_test)
-add_test(
-  NAME bytecode.program_allocation
-  COMMAND modern_sqlite_bytecode_allocation_test
-)
-set_tests_properties(
-  bytecode.program_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_journal_allocation_test
-  unit/storage/journal/journal_allocation_test.cpp
+  SOURCES unit/storage/journal/journal_allocation_test.cpp
+  LIBS modern_sqlite::pager
+  TEST_NAME journal.allocation
 )
-target_link_libraries(
-  modern_sqlite_journal_allocation_test
-  PRIVATE
-    modern_sqlite::pager
-)
-modern_sqlite_set_project_warnings(modern_sqlite_journal_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_journal_allocation_test)
-add_test(
-  NAME journal.allocation
-  COMMAND modern_sqlite_journal_allocation_test
-)
-set_tests_properties(
-  journal.allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_journal_oom_test
-  unit/storage/journal/journal_oom_test.cpp
+  SOURCES unit/storage/journal/journal_oom_test.cpp
+  LIBS modern_sqlite::pager
+  TEST_NAME journal.oom
 )
-target_link_libraries(
-  modern_sqlite_journal_oom_test
-  PRIVATE
-    modern_sqlite::pager
-)
-modern_sqlite_set_project_warnings(modern_sqlite_journal_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_journal_oom_test)
-add_test(
-  NAME journal.oom
-  COMMAND modern_sqlite_journal_oom_test
-)
-set_tests_properties(
-  journal.oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_rollback_journal_allocation_test
-  unit/storage/journal/rollback_journal_allocation_test.cpp
+  SOURCES unit/storage/journal/rollback_journal_allocation_test.cpp
+  LIBS modern_sqlite::pager
+  TEST_NAME journal.rollback_allocation
 )
-target_link_libraries(
-  modern_sqlite_rollback_journal_allocation_test
-  PRIVATE
-    modern_sqlite::pager
-)
-modern_sqlite_set_project_warnings(modern_sqlite_rollback_journal_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_rollback_journal_allocation_test)
-add_test(
-  NAME journal.rollback_allocation
-  COMMAND modern_sqlite_rollback_journal_allocation_test
-)
-set_tests_properties(
-  journal.rollback_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_write_pager_allocation_test
-  unit/pager/write_pager_allocation_test.cpp
+  SOURCES unit/pager/write_pager_allocation_test.cpp
+  LIBS modern_sqlite::pager
+  TEST_NAME pager.write_allocation
 )
-target_link_libraries(
-  modern_sqlite_write_pager_allocation_test
-  PRIVATE
-    modern_sqlite::pager
-)
-modern_sqlite_set_project_warnings(
-  modern_sqlite_write_pager_allocation_test
-  PRIVATE
-)
-modern_sqlite_enable_clang_tidy(modern_sqlite_write_pager_allocation_test)
-add_test(
-  NAME pager.write_allocation
-  COMMAND modern_sqlite_write_pager_allocation_test
-)
-set_tests_properties(
-  pager.write_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_write_pager_oom_test
-  unit/pager/write_pager_oom_test.cpp
+  SOURCES unit/pager/write_pager_oom_test.cpp
+  LIBS modern_sqlite::pager
+  TEST_NAME pager.write_oom
 )
-target_link_libraries(
-  modern_sqlite_write_pager_oom_test
-  PRIVATE
-    modern_sqlite::pager
-)
-modern_sqlite_set_project_warnings(
-  modern_sqlite_write_pager_oom_test
-  PRIVATE
-)
-modern_sqlite_enable_clang_tidy(modern_sqlite_write_pager_oom_test)
-add_test(
-  NAME pager.write_oom
-  COMMAND modern_sqlite_write_pager_oom_test
-)
-set_tests_properties(
-  pager.write_oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_rollback_journal_oom_test
-  unit/storage/journal/rollback_journal_oom_test.cpp
+  SOURCES unit/storage/journal/rollback_journal_oom_test.cpp
+  LIBS modern_sqlite::pager
+  TEST_NAME journal.rollback_oom
 )
-target_link_libraries(
-  modern_sqlite_rollback_journal_oom_test
-  PRIVATE
-    modern_sqlite::pager
-)
-modern_sqlite_set_project_warnings(modern_sqlite_rollback_journal_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_rollback_journal_oom_test)
-add_test(
-  NAME journal.rollback_oom
-  COMMAND modern_sqlite_rollback_journal_oom_test
-)
-set_tests_properties(
-  journal.rollback_oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_binder_oom_test
-  unit/binder/bound_select_oom_test.cpp
+  SOURCES unit/binder/bound_select_oom_test.cpp
+  LIBS modern_sqlite::planner
+  TEST_NAME binder.bound_select_oom
+  TIMEOUT ${_modern_sqlite_unit_timeout}
 )
-target_link_libraries(
-  modern_sqlite_binder_oom_test
-  PRIVATE
-    modern_sqlite::planner
-)
-modern_sqlite_set_project_warnings(modern_sqlite_binder_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_binder_oom_test)
-add_test(
-  NAME binder.bound_select_oom
-  COMMAND modern_sqlite_binder_oom_test
-)
-set_tests_properties(
-  binder.bound_select_oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT ${_modern_sqlite_unit_timeout}
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_binder_allocation_test
-  unit/binder/bound_select_allocation_test.cpp
+  SOURCES unit/binder/bound_select_allocation_test.cpp
+  LIBS modern_sqlite::planner
+  TEST_NAME binder.bound_select_allocation
 )
-target_link_libraries(
-  modern_sqlite_binder_allocation_test
-  PRIVATE
-    modern_sqlite::planner
-)
-modern_sqlite_set_project_warnings(modern_sqlite_binder_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_binder_allocation_test)
-add_test(
-  NAME binder.bound_select_allocation
-  COMMAND modern_sqlite_binder_allocation_test
-)
-set_tests_properties(
-  binder.bound_select_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_logical_plan_oom_test
-  unit/planner/logical_plan_oom_test.cpp
+  SOURCES unit/planner/logical_plan_oom_test.cpp
+  LIBS modern_sqlite::planner
+  TEST_NAME planner.logical_plan_oom
 )
-target_link_libraries(
-  modern_sqlite_logical_plan_oom_test
-  PRIVATE
-    modern_sqlite::planner
-)
-modern_sqlite_set_project_warnings(modern_sqlite_logical_plan_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_logical_plan_oom_test)
-add_test(
-  NAME planner.logical_plan_oom
-  COMMAND modern_sqlite_logical_plan_oom_test
-)
-set_tests_properties(
-  planner.logical_plan_oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_logical_plan_allocation_test
-  unit/planner/logical_plan_allocation_test.cpp
-)
-target_link_libraries(
-  modern_sqlite_logical_plan_allocation_test
-  PRIVATE
-    modern_sqlite::planner
-)
-modern_sqlite_set_project_warnings(modern_sqlite_logical_plan_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_logical_plan_allocation_test)
-add_test(
-  NAME planner.logical_plan_allocation
-  COMMAND modern_sqlite_logical_plan_allocation_test
-)
-set_tests_properties(
-  planner.logical_plan_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
+  SOURCES unit/planner/logical_plan_allocation_test.cpp
+  LIBS modern_sqlite::planner
+  TEST_NAME planner.logical_plan_allocation
 )
 
 find_package(Threads REQUIRED)
@@ -1119,26 +699,11 @@ set_tests_properties(
     PROCESSORS 2
 )
 
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_optimizer_allocation_test
-  unit/optimizer/physical_plan_allocation_test.cpp
-)
-target_link_libraries(
-  modern_sqlite_optimizer_allocation_test
-  PRIVATE
-    modern_sqlite::planner
-)
-modern_sqlite_set_project_warnings(modern_sqlite_optimizer_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_optimizer_allocation_test)
-add_test(
-  NAME optimizer.physical_plan_allocation
-  COMMAND modern_sqlite_optimizer_allocation_test
-)
-set_tests_properties(
-  optimizer.physical_plan_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
+  SOURCES unit/optimizer/physical_plan_allocation_test.cpp
+  LIBS modern_sqlite::planner
+  TEST_NAME optimizer.physical_plan_allocation
 )
 
 add_executable(
@@ -1170,76 +735,24 @@ set_tests_properties(
     PROCESSORS 2
 )
 
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_plan_lowering_allocation_test
-  unit/lowering/plan_lowering_allocation_test.cpp
+  SOURCES unit/lowering/plan_lowering_allocation_test.cpp
+  LIBS modern_sqlite::lowering
+  TEST_NAME lowering.plan_lowering_allocation
 )
-target_link_libraries(
-  modern_sqlite_plan_lowering_allocation_test
-  PRIVATE
-    modern_sqlite::lowering
-)
-modern_sqlite_set_project_warnings(modern_sqlite_plan_lowering_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_plan_lowering_allocation_test)
-add_test(
-  NAME lowering.plan_lowering_allocation
-  COMMAND modern_sqlite_plan_lowering_allocation_test
-)
-set_tests_properties(
-  lowering.plan_lowering_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_vm_oom_test
-  unit/vm/vm_oom_test.cpp
+  SOURCES unit/vm/vm_oom_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
+  LIBS modern_sqlite::vm
+  TEST_NAME vm.oom
 )
-target_include_directories(
-  modern_sqlite_vm_oom_test
-  PRIVATE
-    "${PROJECT_SOURCE_DIR}"
-    "${PROJECT_SOURCE_DIR}/src"
-)
-target_link_libraries(
-  modern_sqlite_vm_oom_test
-  PRIVATE
-    modern_sqlite::vm
-)
-modern_sqlite_set_project_warnings(modern_sqlite_vm_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_vm_oom_test)
-add_test(
-  NAME vm.oom
-  COMMAND modern_sqlite_vm_oom_test
-)
-set_tests_properties(
-  vm.oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_vm_allocation_test
-  unit/vm/vm_allocation_test.cpp
-)
-target_link_libraries(
-  modern_sqlite_vm_allocation_test
-  PRIVATE
-    modern_sqlite::vm
-)
-modern_sqlite_set_project_warnings(modern_sqlite_vm_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_vm_allocation_test)
-add_test(
-  NAME vm.allocation
-  COMMAND modern_sqlite_vm_allocation_test
-)
-set_tests_properties(
-  vm.allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
+  SOURCES unit/vm/vm_allocation_test.cpp
+  LIBS modern_sqlite::vm
+  TEST_NAME vm.allocation
 )
 
 add_executable(
@@ -1247,60 +760,20 @@ add_executable(
   unit/session/read_session_oom_test.cpp
 )
 
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_write_session_oom_test
-  unit/session/write_session_oom_test.cpp
+  SOURCES unit/session/write_session_oom_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
+  LIBS modern_sqlite::modern_sqlite
+  TEST_NAME session.write_session_oom
+  TIMEOUT ${_modern_sqlite_unit_timeout}
 )
-target_include_directories(
-  modern_sqlite_write_session_oom_test
-  PRIVATE
-    "${PROJECT_SOURCE_DIR}"
-    "${PROJECT_SOURCE_DIR}/src"
-)
-target_link_libraries(
-  modern_sqlite_write_session_oom_test
-  PRIVATE
-    modern_sqlite::modern_sqlite
-)
-modern_sqlite_set_project_warnings(modern_sqlite_write_session_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_write_session_oom_test)
-add_test(
-  NAME session.write_session_oom
-  COMMAND modern_sqlite_write_session_oom_test
-)
-set_tests_properties(
-  session.write_session_oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT ${_modern_sqlite_unit_timeout}
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_write_session_allocation_test
-  unit/session/write_session_allocation_test.cpp
-)
-target_include_directories(
-  modern_sqlite_write_session_allocation_test
-  PRIVATE
-    "${PROJECT_SOURCE_DIR}"
-    "${PROJECT_SOURCE_DIR}/src"
-)
-target_link_libraries(
-  modern_sqlite_write_session_allocation_test
-  PRIVATE
-    modern_sqlite::modern_sqlite
-)
-modern_sqlite_set_project_warnings(modern_sqlite_write_session_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_write_session_allocation_test)
-add_test(
-  NAME session.write_session_allocation
-  COMMAND modern_sqlite_write_session_allocation_test
-)
-set_tests_properties(
-  session.write_session_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
+  SOURCES unit/session/write_session_allocation_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src"
+  LIBS modern_sqlite::modern_sqlite
+  TEST_NAME session.write_session_allocation
 )
 
 add_executable(
@@ -1463,92 +936,29 @@ add_test(
 set_tests_properties(session.read_session_oom.invalid_combined_partition
   PROPERTIES LABELS unit TIMEOUT 10 WILL_FAIL TRUE)
 
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_storage_inspector_oom_test
-  unit/diagnostics/storage_inspector_oom_test.cpp
+  SOURCES unit/diagnostics/storage_inspector_oom_test.cpp
+  LIBS modern_sqlite::diagnostics
+  TEST_NAME diagnostics.storage_inspector_oom
 )
-target_link_libraries(
-  modern_sqlite_storage_inspector_oom_test
-  PRIVATE
-    modern_sqlite::diagnostics
-)
-modern_sqlite_set_project_warnings(modern_sqlite_storage_inspector_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_storage_inspector_oom_test)
-add_test(
-  NAME diagnostics.storage_inspector_oom
-  COMMAND modern_sqlite_storage_inspector_oom_test
-)
-set_tests_properties(
-  diagnostics.storage_inspector_oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_lexer_allocation_test
-  unit/syntax/lexer_allocation_test.cpp
+  SOURCES unit/syntax/lexer_allocation_test.cpp
+  LIBS modern_sqlite::syntax
+  TEST_NAME syntax.lexer_allocation
 )
-target_link_libraries(
-  modern_sqlite_lexer_allocation_test
-  PRIVATE
-    modern_sqlite::syntax
-)
-modern_sqlite_set_project_warnings(modern_sqlite_lexer_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_lexer_allocation_test)
-add_test(
-  NAME syntax.lexer_allocation
-  COMMAND modern_sqlite_lexer_allocation_test
-)
-set_tests_properties(
-  syntax.lexer_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_catalog_allocation_test
-  unit/catalog/catalog_allocation_test.cpp
+  SOURCES unit/catalog/catalog_allocation_test.cpp
+  LIBS modern_sqlite::planner
+  TEST_NAME catalog.lookup_allocation
 )
-target_link_libraries(
-  modern_sqlite_catalog_allocation_test
-  PRIVATE
-    modern_sqlite::planner
-)
-modern_sqlite_set_project_warnings(modern_sqlite_catalog_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_catalog_allocation_test)
-add_test(
-  NAME catalog.lookup_allocation
-  COMMAND modern_sqlite_catalog_allocation_test
-)
-set_tests_properties(
-  catalog.lookup_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_catalog_loader_oom_test
-  unit/catalog/catalog_loader_oom_test.cpp
-)
-target_link_libraries(
-  modern_sqlite_catalog_loader_oom_test
-  PRIVATE
-    modern_sqlite::planner
-)
-modern_sqlite_set_project_warnings(modern_sqlite_catalog_loader_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_catalog_loader_oom_test)
-add_test(
-  NAME catalog.loader_oom
-  COMMAND modern_sqlite_catalog_loader_oom_test
-)
-set_tests_properties(
-  catalog.loader_oom
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
+  SOURCES unit/catalog/catalog_loader_oom_test.cpp
+  LIBS modern_sqlite::planner
+  TEST_NAME catalog.loader_oom
 )
 
 if(UNIX)

@@ -1,4 +1,6 @@
 import pathlib
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -7,6 +9,9 @@ from tools.check_engineering_discipline import (
     MAX_TEST_HPP_LINES,
     check_test_tu_line_limits,
 )
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+RUN_CLANG_FORMAT_CMAKE = ROOT / "cmake" / "RunClangFormat.cmake"
 
 
 class TestTuLineLimitRatchetTest(unittest.TestCase):
@@ -30,6 +35,89 @@ class TestTuLineLimitRatchetTest(unittest.TestCase):
             self.assertEqual(2, len(errors), errors)
             self.assertTrue(any("too_big_test.cpp" in err for err in errors))
             self.assertTrue(any("too_big_support.hpp" in err for err in errors))
+
+
+class RunClangFormatScriptTest(unittest.TestCase):
+    def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["cmake", *args, "-P", str(RUN_CLANG_FORMAT_CMAKE)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    def test_rejects_invalid_mode_and_empty_source_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_mode = self._run(
+                "-DCLANG_FORMAT=clang-format",
+                f"-DSOURCE_DIR={tmpdir}",
+                "-DMODE=bogus",
+            )
+            self.assertNotEqual(0, bad_mode.returncode)
+            self.assertIn("MODE=format or -DMODE=check", bad_mode.stderr)
+
+            empty_dir = self._run(
+                "-DCLANG_FORMAT=clang-format",
+                f"-DSOURCE_DIR={tmpdir}",
+                "-DMODE=check",
+            )
+            self.assertNotEqual(0, empty_dir.returncode)
+            self.assertIn("found zero C/C++ files", empty_dir.stderr)
+
+    def test_check_and_format_modes_work_on_temp_tree(self) -> None:
+        clang_format = shutil.which("clang-format")
+        if clang_format is None:
+            self.skipTest("clang-format not found on PATH")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            (root / ".clang-format").write_text(
+                (ROOT / ".clang-format").read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            src_dir = root / "src"
+            src_dir.mkdir()
+            sample = src_dir / "sample.cpp"
+            sample.write_text("int   f(int a,int b){return a+b;}\n", encoding="utf-8")
+
+            check_bad = self._run(
+                f"-DCLANG_FORMAT={clang_format}",
+                f"-DSOURCE_DIR={root}",
+                "-DMODE=check",
+            )
+            self.assertNotEqual(0, check_bad.returncode)
+
+            fmt = self._run(
+                f"-DCLANG_FORMAT={clang_format}",
+                f"-DSOURCE_DIR={root}",
+                "-DMODE=format",
+            )
+            self.assertEqual(0, fmt.returncode, fmt.stderr)
+
+            check_ok = self._run(
+                f"-DCLANG_FORMAT={clang_format}",
+                f"-DSOURCE_DIR={root}",
+                "-DMODE=check",
+            )
+            self.assertEqual(0, check_ok.returncode, check_ok.stderr)
+
+            rel_check = subprocess.run(
+                [
+                    "cmake",
+                    f"-DCLANG_FORMAT={clang_format}",
+                    "-DSOURCE_DIR=.",
+                    "-DMODE=check",
+                    "-P",
+                    str(RUN_CLANG_FORMAT_CMAKE),
+                ],
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(0, rel_check.returncode, rel_check.stderr)
 
 
 if __name__ == "__main__":
