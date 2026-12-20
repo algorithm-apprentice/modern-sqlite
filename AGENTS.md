@@ -6,7 +6,8 @@ acyclic layered architecture and SQLite 3.54.0 on-disk compatibility.
 ## Core Priorities
 
 Ship complete, correct, maintainable database features toward V1.0. Follow
-`ROADMAP.md` and `project/module-graph.json`.
+`ROADMAP.md`, `project/module-graph.json`, `docs/codebase-map.md` (single-page
+layer/file/ratchet navigation map), and `tools/README.md` (automation catalog).
 
 ## Compatibility Tiers
 
@@ -67,8 +68,10 @@ node progress for P1/P2 divergences.
 - Owning raw pointers are forbidden. Owned raw bytes use `ByteBuffer`; borrowed
   bytes use `ByteView` / `MutableByteView` (`BYTE_VECTOR_RESIZABLE_SCRATCH`
   only for explicitly documented resizable scratch).
-- Keep translation units modular and readable (target under ~2,500 lines per
-  `.cpp` file; split before a file becomes a god class).
+- Keep translation units, headers, and functions modular and readable (enforced
+  mechanically by `tools/check_engineering_discipline.py`: `.cpp <= 2,500`
+  lines, public `.hpp <= 2,200` lines, internal `src/**/*.hpp <= 1,200` lines,
+  and non-interpreter production functions `<= 500` lines).
 - **Parse, don't validate:** Convert raw or untrusted inputs (SQL, on-disk
   pages/records, bytecode, PRAGMA/config values) into strongly typed,
   invariant-bearing representations at module boundaries; internal layers
