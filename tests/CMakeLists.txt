@@ -51,10 +51,15 @@ add_executable(
   unit/lowering/plan_lowering_mutations_and_indexes_test.cpp
   unit/lowering/plan_lowering_schema_and_limits_test.cpp
   unit/lowering/plan_lowering_values_and_dml_core_test.cpp
-  unit/optimizer/physical_plan_test.cpp
+  unit/optimizer/physical_plan_test_support.cpp
+  unit/optimizer/physical_plan_access_and_ranges_test.cpp
+  unit/optimizer/physical_plan_bounds_and_mutations_test.cpp
+  unit/optimizer/physical_plan_joins_and_compounds_test.cpp
   unit/optimizer/optimizer_c2_test.cpp
   unit/pager/pager_test.cpp
-  unit/pager/write_pager_test.cpp
+  unit/pager/write_pager_unit_test_support.cpp
+  unit/pager/write_pager_handoffs_and_recovery_test.cpp
+  unit/pager/write_pager_transactions_and_pins_test.cpp
   unit/planner/logical_plan_test.cpp
   unit/platform/vfs_test.cpp
   unit/runtime/collation_test.cpp
@@ -92,13 +97,26 @@ add_executable(
   unit/session/optimizer_c2_execution_test.cpp
   unit/session/virtual_table_test.cpp
   unit/session/window_function_test.cpp
-  unit/session/read_session_test.cpp
-  unit/session/write_session_test.cpp
+  unit/session/read_session_test_support.cpp
+  unit/session/read_session_compounds_and_subqueries_test.cpp
+  unit/session/read_session_defaults_and_aggregates_test.cpp
+  unit/session/read_session_instrumentation_and_work_test.cpp
+  unit/session/read_session_replay_and_cursors_test.cpp
+  unit/session/write_session_test_support.cpp
+  unit/session/write_session_dml_and_catalog_test.cpp
+  unit/session/write_session_fast_paths_and_caching_test.cpp
+  unit/session/write_session_transactions_and_wal_test.cpp
   unit/storage/btree/cursor_test.cpp
   unit/storage/btree/database_test.cpp
   unit/storage/btree/page_test.cpp
-  unit/storage/btree/writer_internal_test.cpp
-  unit/storage/btree/writer_test.cpp
+  unit/storage/btree/writer_internal_test_support.cpp
+  unit/storage/btree/writer_internal_cursors_and_bounds_test.cpp
+  unit/storage/btree/writer_internal_dividers_and_roots_test.cpp
+  unit/storage/btree/writer_internal_ownership_and_balance_test.cpp
+  unit/storage/btree/writer_test_support.cpp
+  unit/storage/btree/writer_fast_paths_and_hints_test.cpp
+  unit/storage/btree/writer_lifecycle_and_freelist_test.cpp
+  unit/storage/btree/writer_peers_and_index_ops_test.cpp
   unit/storage/cache/page_cache_test.cpp
   unit/storage/database_format_test.cpp
   unit/storage/journal/journal_test.cpp
