@@ -16,20 +16,26 @@ function(modern_sqlite_add_format_targets)
 
   add_custom_target(
     format
-    COMMAND "${MODERN_SQLITE_CLANG_FORMAT_EXECUTABLE}" -i ${ARGN}
+    COMMAND
+      "${CMAKE_COMMAND}"
+      "-DCLANG_FORMAT=${MODERN_SQLITE_CLANG_FORMAT_EXECUTABLE}"
+      "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+      "-DMODE=format"
+      -P "${PROJECT_SOURCE_DIR}/cmake/RunClangFormat.cmake"
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    COMMENT "Formatting C++ sources"
+    COMMENT "Formatting C/C++ sources"
     VERBATIM
   )
   add_custom_target(
     check-format
     COMMAND
-      "${MODERN_SQLITE_CLANG_FORMAT_EXECUTABLE}"
-      --dry-run
-      --Werror
-      ${ARGN}
+      "${CMAKE_COMMAND}"
+      "-DCLANG_FORMAT=${MODERN_SQLITE_CLANG_FORMAT_EXECUTABLE}"
+      "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+      "-DMODE=check"
+      -P "${PROJECT_SOURCE_DIR}/cmake/RunClangFormat.cmake"
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    COMMENT "Checking C++ source formatting"
+    COMMENT "Checking C/C++ source formatting"
     VERBATIM
   )
 endfunction()
