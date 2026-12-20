@@ -102,8 +102,31 @@ LoweringResult<void> PlanLowerer::EmitLimitInitialization(std::optional<Label> c
       (read_registers_->row_destination.has_value() && !HasLimit())) {
     return {};
   }
-  if (!completion.has_value() || !read_registers_->limit_register.has_value()) {
+  if ((!read_registers_->limit_known_positive && !completion.has_value()) ||
+      !read_registers_->limit_register.has_value()) {
     return std::unexpected(InternalFailure("LIMIT has no completion or counter register"));
+  }
+  if (read_registers_->limit_known_positive) {
+    const auto known = KnownPositiveLiteralLimit();
+    if (!known.has_value()) {
+      return std::unexpected(InternalFailure("known-positive LIMIT has no constant value"));
+    }
+    auto constant = AddConstant(SqlValue::Integer(*known));
+    if (!constant.has_value()) {
+      return std::unexpected(constant.error());
+    }
+    if (auto loaded = Append(LoadConstantInstruction{
+            .constant = *constant,
+            .output = *read_registers_->limit_register,
+        });
+        !loaded.has_value()) {
+      return loaded;
+    }
+    if (auto constants = EmitReadConstantInitialization(); !constants.has_value()) {
+      return constants;
+    }
+    read_registers_->limit_initialized = true;
+    return {};
   }
   if (read_registers_->limit_input.has_value()) {
     if (auto copied = Append(CopyInstruction{.input = *read_registers_->limit_input,
@@ -878,14 +901,17 @@ LoweringResult<void> PlanLowerer::EmitOffset(Label skipped, bool ordered_drain) 
 }
 
 LoweringResult<void> PlanLowerer::EmitLimitCountdown(LimitCountdownTargets targets) {
-  if (!read_registers_->negative_limit_register.has_value() ||
+  if ((!read_registers_->limit_known_positive &&
+       !read_registers_->negative_limit_register.has_value()) ||
       !read_registers_->limit_register.has_value() || !read_registers_->one_register.has_value()) {
     return std::unexpected(InternalFailure("LIMIT countdown has no loop registers"));
   }
-  if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                               JumpCondition::IfTrue, targets.continue_target);
-      !jumped.has_value()) {
-    return jumped;
+  if (read_registers_->negative_limit_register.has_value()) {
+    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
+                                 JumpCondition::IfTrue, targets.continue_target);
+        !jumped.has_value()) {
+      return jumped;
+    }
   }
   if (auto decremented = Append(BinaryInstruction{
           .operation = BinaryOperation::Subtract,
@@ -991,10 +1017,12 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockDrain() {
     return result;
   }
   if (HasLimit()) {
-    if (auto unbounded = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                                    JumpCondition::IfTrue, *advance);
-        !unbounded.has_value()) {
-      return unbounded;
+    if (read_registers_->negative_limit_register.has_value()) {
+      if (auto unbounded = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
+                                      JumpCondition::IfTrue, *advance);
+          !unbounded.has_value()) {
+        return unbounded;
+      }
     }
     if (auto decremented = Append(BinaryInstruction{
             .operation = BinaryOperation::Subtract,
@@ -1077,10 +1105,12 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockLimitCheck() {
   if (!remaining.has_value()) {
     return std::unexpected(remaining.error());
   }
-  if (auto unlimited = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                                  JumpCondition::IfTrue, *remaining);
-      !unlimited.has_value()) {
-    return unlimited;
+  if (read_registers_->negative_limit_register.has_value()) {
+    if (auto unlimited = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
+                                    JumpCondition::IfTrue, *remaining);
+        !unlimited.has_value()) {
+      return unlimited;
+    }
   }
   if (auto more = EmitJumpIf(AssumeValue(read_registers_->limit_register), JumpCondition::IfTrue,
                              *remaining);
@@ -1612,7 +1642,8 @@ LoweringResult<void> PlanLowerer::EmitProjection(Label rejected) {
 bool PlanLowerer::NeedsPreopenCompletion() const noexcept {
   return guard_ != nullptr ||
          (grouped_aggregate_query_ && filter_ != nullptr && !filter_->guards.empty()) ||
-         (HasLimit() && !read_registers_->limit_initialized);
+         (HasLimit() && !read_registers_->limit_initialized &&
+          !read_registers_->limit_known_positive);
 }
 
 bool PlanLowerer::AppliesLimitToSourceRows() const noexcept {

@@ -885,26 +885,31 @@ LoweringResult<void> PlanLowerer::AllocateGroupedLimitRegisters() {
   if (limit_ == nullptr) {
     return {};
   }
+  const bool known_positive = KnownPositiveLiteralLimit().has_value();
   auto limit_register = AllocateRegisters(1);
-  auto zero_register = AllocateRegisters(1);
   auto one_register = AllocateRegisters(1);
-  auto negative_register = AllocateRegisters(1);
   if (!limit_register.has_value()) {
     return std::unexpected(limit_register.error());
-  }
-  if (!zero_register.has_value()) {
-    return std::unexpected(zero_register.error());
   }
   if (!one_register.has_value()) {
     return std::unexpected(one_register.error());
   }
-  if (!negative_register.has_value()) {
-    return std::unexpected(negative_register.error());
-  }
   read_registers_->limit_register = *limit_register;
-  read_registers_->zero_register = *zero_register;
   read_registers_->one_register = *one_register;
-  read_registers_->negative_limit_register = *negative_register;
+  if (known_positive) {
+    read_registers_->limit_known_positive = true;
+  } else {
+    auto zero_register = AllocateRegisters(1);
+    auto negative_register = AllocateRegisters(1);
+    if (!zero_register.has_value()) {
+      return std::unexpected(zero_register.error());
+    }
+    if (!negative_register.has_value()) {
+      return std::unexpected(negative_register.error());
+    }
+    read_registers_->zero_register = *zero_register;
+    read_registers_->negative_limit_register = *negative_register;
+  }
 
   if (limit_->offset.has_value()) {
     auto offset_register = AllocateRegisters(1);
@@ -1154,13 +1159,8 @@ LoweringResult<void> PlanLowerer::BuildReadRegisterLayout() {
     }
 
     if (IsRowLoopAccess() || sort_ != nullptr) {
-      if (!read_registers_->zero_register.has_value()) {
-        auto zero_register = AllocateRegisters(1);
-        if (!zero_register.has_value()) {
-          return std::unexpected(zero_register.error());
-        }
-        read_registers_->zero_register = *zero_register;
-      }
+      const bool known_positive =
+          !limit_->offset.has_value() && KnownPositiveLiteralLimit().has_value();
       if (!read_registers_->one_register.has_value()) {
         auto one_register = AllocateRegisters(1);
         if (!one_register.has_value()) {
@@ -1168,11 +1168,22 @@ LoweringResult<void> PlanLowerer::BuildReadRegisterLayout() {
         }
         read_registers_->one_register = *one_register;
       }
-      auto negative_register = AllocateRegisters(1);
-      if (!negative_register.has_value()) {
-        return std::unexpected(negative_register.error());
+      if (known_positive) {
+        read_registers_->limit_known_positive = true;
+      } else {
+        if (!read_registers_->zero_register.has_value()) {
+          auto zero_register = AllocateRegisters(1);
+          if (!zero_register.has_value()) {
+            return std::unexpected(zero_register.error());
+          }
+          read_registers_->zero_register = *zero_register;
+        }
+        auto negative_register = AllocateRegisters(1);
+        if (!negative_register.has_value()) {
+          return std::unexpected(negative_register.error());
+        }
+        read_registers_->negative_limit_register = *negative_register;
       }
-      read_registers_->negative_limit_register = *negative_register;
     }
 
     if (HasOrdering() && sort_ != nullptr &&
@@ -1282,13 +1293,8 @@ LoweringResult<void> PlanLowerer::BuildDistinctRegisterLayout() {
     }
 
     if (IsCursorAccess() || advanced_order_ != nullptr) {
-      if (!read_registers_->zero_register.has_value()) {
-        auto zero_register = AllocateRegisters(1);
-        if (!zero_register.has_value()) {
-          return std::unexpected(zero_register.error());
-        }
-        read_registers_->zero_register = *zero_register;
-      }
+      const bool known_positive =
+          !limit_->offset.has_value() && KnownPositiveLiteralLimit().has_value();
       if (!read_registers_->one_register.has_value()) {
         auto one_register = AllocateRegisters(1);
         if (!one_register.has_value()) {
@@ -1296,11 +1302,22 @@ LoweringResult<void> PlanLowerer::BuildDistinctRegisterLayout() {
         }
         read_registers_->one_register = *one_register;
       }
-      auto negative_register = AllocateRegisters(1);
-      if (!negative_register.has_value()) {
-        return std::unexpected(negative_register.error());
+      if (known_positive) {
+        read_registers_->limit_known_positive = true;
+      } else {
+        if (!read_registers_->zero_register.has_value()) {
+          auto zero_register = AllocateRegisters(1);
+          if (!zero_register.has_value()) {
+            return std::unexpected(zero_register.error());
+          }
+          read_registers_->zero_register = *zero_register;
+        }
+        auto negative_register = AllocateRegisters(1);
+        if (!negative_register.has_value()) {
+          return std::unexpected(negative_register.error());
+        }
+        read_registers_->negative_limit_register = *negative_register;
       }
-      read_registers_->negative_limit_register = *negative_register;
     }
   }
 
@@ -1453,27 +1470,34 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
   return {};
 }
 
-LoweringResult<void> PlanLowerer::AllocateStreamingLimitRegisters(bool offset) {
+LoweringResult<void> PlanLowerer::AllocateStreamingLimitRegisters(bool offset,
+                                                                  bool allow_known_positive) {
+  const bool known_positive =
+      allow_known_positive && !offset && KnownPositiveLiteralLimit().has_value();
   auto limit = AllocateRegisters(1);
-  auto zero = AllocateRegisters(1);
   auto one = AllocateRegisters(1);
-  auto negative = AllocateRegisters(1);
   if (!limit.has_value()) {
     return std::unexpected(limit.error());
-  }
-  if (!zero.has_value()) {
-    return std::unexpected(zero.error());
   }
   if (!one.has_value()) {
     return std::unexpected(one.error());
   }
-  if (!negative.has_value()) {
-    return std::unexpected(negative.error());
-  }
   read_registers_->limit_register = *limit;
-  read_registers_->zero_register = *zero;
   read_registers_->one_register = *one;
-  read_registers_->negative_limit_register = *negative;
+  if (known_positive) {
+    read_registers_->limit_known_positive = true;
+  } else {
+    auto zero = AllocateRegisters(1);
+    auto negative = AllocateRegisters(1);
+    if (!zero.has_value()) {
+      return std::unexpected(zero.error());
+    }
+    if (!negative.has_value()) {
+      return std::unexpected(negative.error());
+    }
+    read_registers_->zero_register = *zero;
+    read_registers_->negative_limit_register = *negative;
+  }
   if (offset) {
     auto count = AllocateRegisters(1);
     auto comparison = AllocateRegisters(1);
@@ -1677,8 +1701,8 @@ LoweringResult<void> PlanLowerer::BuildNativeRegisterLayout() {
       }
       const bool bounded = index == 0U ? limit_ != nullptr : producer.has_input_limit;
       if (bounded) {
-        if (auto counters =
-                AllocateStreamingLimitRegisters(index == 0U && limit_->offset.has_value());
+        if (auto counters = AllocateStreamingLimitRegisters(
+                index == 0U && limit_->offset.has_value(), index == 0U);
             !counters.has_value()) {
           return counters;
         }

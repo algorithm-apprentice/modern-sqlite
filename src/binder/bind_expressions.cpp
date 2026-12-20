@@ -434,6 +434,13 @@ bool StatementBinder::RecoverFunctionNameAbort(BindingFrame& frame) const {
 
 BindExpected<StatementBinder::BindingCompletion> StatementBinder::BindExpressionLoopCore(
     ExpressionId id, BindScope scope) {
+  struct RestoreAggregateWork {
+    AggregateWorkStorage& storage;
+    std::uint32_t saved_depth;
+    ~RestoreAggregateWork() noexcept { storage.Truncate(saved_depth); }
+  };
+  const RestoreAggregateWork restore_agg{.storage = aggregate_work_,
+                                         .saved_depth = aggregate_work_.depth()};
   const BindingPurpose purpose = scope.purpose;
   compiler_detail::ContinuationStack<BindingFrame, 4U> pending;
   BindingFrame current{.syntax = id, .scope = scope};
@@ -466,6 +473,9 @@ BindExpected<StatementBinder::BindingCompletion> StatementBinder::BindExpression
     if (std::holds_alternative<AbortedNameWalk>(*step)) {
       bool recovered = false;
       while (!pending.empty()) {
+        if (current.aggregate_work_index != kNoAggregateWork) {
+          aggregate_work_.Truncate(current.aggregate_work_index);
+        }
         current = pending.Pop();
         if (purpose == BindingPurpose::OrdinaryNames &&
             current.phase == BindingPhase::NameNullOperand) {
@@ -535,6 +545,10 @@ BindExpected<StatementBinder::BindingCompletion> StatementBinder::BindExpression
       completed = UnmaterializedQuery{};
     } else {
       completed = SuppressedNameFailure{};
+    }
+    if (current.aggregate_work_index != kNoAggregateWork) {
+      aggregate_work_.Truncate(current.aggregate_work_index);
+      current.aggregate_work_index = kNoAggregateWork;
     }
     if (pending.empty()) {
       if (purpose == BindingPurpose::OrdinaryNames) {

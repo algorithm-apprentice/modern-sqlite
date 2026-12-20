@@ -177,15 +177,6 @@ class PhysicalPlanBuilder final {
     if (count > 1U) {
       impl->nested_queries.resize(count - 1U);
     }
-    std::optional<std::vector<std::size_t>> plan_order_val;
-    if (count > 1U) {
-      auto plan_order = ComputeTopologicalQueryOrder(error_slot, bound, 0U);
-      if (!plan_order.has_value()) {
-        return fail();
-      }
-      plan_order_val = std::move(*plan_order);
-    }
-    std::vector<std::optional<LogEst>> invocation_estimates;
     bool has_live_nested = false;
     for (std::size_t idx = 1U; idx < count; ++idx) {
       if (!bound.query(BoundQueryId{static_cast<std::uint32_t>(idx)}).elided) {
@@ -193,7 +184,14 @@ class PhysicalPlanBuilder final {
         break;
       }
     }
+    std::optional<std::vector<std::size_t>> plan_order_val;
+    std::vector<std::optional<LogEst>> invocation_estimates;
     if (has_live_nested) {
+      auto plan_order = ComputeTopologicalQueryOrder(error_slot, bound, 0U);
+      if (!plan_order.has_value()) {
+        return fail();
+      }
+      plan_order_val = std::move(*plan_order);
       invocation_estimates.resize(count);
     }
     const auto build_one = [&](std::size_t index) -> OptimizerExpected<void> {

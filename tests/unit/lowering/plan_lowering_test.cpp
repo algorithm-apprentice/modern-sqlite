@@ -12892,5 +12892,89 @@ TEST_F(ReadLoweringAggregateIntegration,
   }
 }
 
+TEST_F(ReadLoweringAggregateIntegration, KnownPositiveLiteralLimitFastPathAndBoundaries) {
+  // Compile-time positive integer LIMIT without OFFSET/limit_input/non-Client destination elides
+  // negative_limit_register and pre-loop <= 0 checks across all read emission paths.
+  const CatalogSnapshotPtr catalog = TestCatalog();
+  struct Pair {
+    std::string_view literal_sql;
+    std::string_view param_sql;
+  };
+  const std::array pairs{
+      Pair{.literal_sql = "SELECT id FROM items LIMIT 2",
+           .param_sql = "SELECT id FROM items LIMIT ?1"},
+      Pair{.literal_sql = "SELECT id FROM items ORDER BY score DESC LIMIT 2",
+           .param_sql = "SELECT id FROM items ORDER BY score DESC LIMIT ?1"},
+      Pair{.literal_sql = "SELECT id, SUM(score) FROM items GROUP BY id LIMIT 2",
+           .param_sql = "SELECT id, SUM(score) FROM items GROUP BY id LIMIT ?1"},
+      Pair{.literal_sql = "SELECT DISTINCT score FROM items LIMIT 2",
+           .param_sql = "SELECT DISTINCT score FROM items LIMIT ?1"},
+      Pair{.literal_sql = "SELECT a.id FROM items a JOIN items b ON a.id = b.id LIMIT 2",
+           .param_sql = "SELECT a.id FROM items a JOIN items b ON a.id = b.id LIMIT ?1"},
+      Pair{.literal_sql = "SELECT id FROM items UNION ALL SELECT id FROM items ORDER BY 1 LIMIT 2",
+           .param_sql = "SELECT id FROM items UNION ALL SELECT id FROM items ORDER BY 1 LIMIT ?1"},
+  };
+  for (const Pair& p : pairs) {
+    SCOPED_TRACE(p.literal_sql);
+    const BytecodeProgram lit_prog = LowerOrThrow(p.literal_sql, catalog);
+    const BytecodeProgram par_prog = LowerOrThrow(p.param_sql, catalog);
+    EXPECT_LT(lit_prog.instructions().size(), par_prog.instructions().size());
+    EXPECT_LT(lit_prog.register_count(), par_prog.register_count());
+
+    const auto lit_rows = Execute(p.literal_sql);
+    const auto par_rows = Execute(p.param_sql, BindEnvironment::Core(), VmEnvironment::Core(),
+                                  std::array{SqlValue::Integer(2)});
+    ASSERT_EQ(lit_rows.size(), par_rows.size());
+    EXPECT_EQ(2U, lit_rows.size());
+    for (std::size_t i = 0U; i < lit_rows.size(); ++i) {
+      EXPECT_EQ(lit_rows[i][0].integer_value(), par_rows[i][0].integer_value());
+    }
+  }
+
+  // Boundary fallbacks: 0, negative, OFFSET, INT64_MAX, non-integer/overflow, and non-Client
+  // nested.
+  EXPECT_TRUE(Execute("SELECT id FROM items LIMIT 0").empty());
+  EXPECT_EQ(3U, Execute("SELECT id FROM items LIMIT -1").size());
+  EXPECT_EQ(2U, Execute("SELECT id FROM items ORDER BY id LIMIT 2 OFFSET 1").size());
+  EXPECT_EQ(3U, Execute("SELECT id FROM items LIMIT 9223372036854775807").size());
+  NativeVfs local_vfs;
+  std::unique_ptr<BtreeDatabase> local_db =
+      TakeValue(BtreeDatabase::Open(local_vfs, FixturePath().string()));
+  RequireStatus(local_db->pager().BeginRead());
+  const CatalogSnapshotPtr local_catalog =
+      TakeValue(LoadCatalog(*local_db, CatalogLoadOptions{.generation = 84}));
+  for (const std::string_view bad_limit : {
+           std::string_view{"SELECT id FROM items LIMIT 9223372036854775808"},
+           std::string_view{"SELECT id FROM items LIMIT 1.5"},
+       }) {
+    SCOPED_TRACE(bad_limit);
+    const BytecodeProgram prog = LowerOrThrow(bad_limit, local_catalog);
+    Vm vm = TakeValue(Vm::Create(prog, VmEnvironment::Core()));
+    RequireStatus(vm.AttachExecutionContext(
+        VmExecutionContext{*local_db, local_catalog->version().generation}));
+    const auto stepped = vm.Step();
+    ASSERT_FALSE(stepped.has_value());
+    EXPECT_EQ(ErrorCode::TypeMismatch, stepped.error().code());
+  }
+  EXPECT_EQ(3U, Execute("SELECT (SELECT id FROM items ORDER BY id LIMIT 1) FROM items").size());
+  EXPECT_EQ(2U,
+            Execute("SELECT id FROM items WHERE id IN (SELECT id FROM items ORDER BY id LIMIT 2)")
+                .size());
+  EXPECT_EQ(
+      2U, Execute("SELECT id FROM items UNION ALL SELECT id FROM items ORDER BY 1 LIMIT 2 OFFSET 1")
+              .size());
+  EXPECT_TRUE(
+      Execute("SELECT id FROM items UNION ALL SELECT id FROM items ORDER BY 1 LIMIT 0").empty());
+  EXPECT_EQ(
+      6U,
+      Execute("SELECT id FROM items UNION ALL SELECT id FROM items ORDER BY 1 LIMIT -1").size());
+  EXPECT_TRUE(Execute("SELECT id FROM items LIMIT ?1", BindEnvironment::Core(),
+                      VmEnvironment::Core(), std::array{SqlValue::Integer(0)})
+                  .empty());
+  EXPECT_EQ(3U, Execute("SELECT id FROM items LIMIT ?1", BindEnvironment::Core(),
+                        VmEnvironment::Core(), std::array{SqlValue::Integer(-1)})
+                    .size());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

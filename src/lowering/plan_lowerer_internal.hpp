@@ -297,7 +297,8 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   [[nodiscard]] LoweringResult<void> AllocateStreamingCoreRegisters(
       std::span<StreamingCorePlan> cores);
 
-  [[nodiscard]] LoweringResult<void> AllocateStreamingLimitRegisters(bool offset);
+  [[nodiscard]] LoweringResult<void> AllocateStreamingLimitRegisters(
+      bool offset, bool allow_known_positive = true);
 
   [[nodiscard]] ReadRegisterLayout& NativeRegisters(std::size_t producer) noexcept;
 
@@ -1152,6 +1153,9 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
 
   [[nodiscard]] LoweringResult<void> EmitNativeInputBound();
 
+  [[nodiscard]] std::optional<std::int64_t> TryParseLiteralInteger(
+      BoundExpressionId expr_id) const noexcept;
+  [[nodiscard]] std::optional<std::int64_t> KnownPositiveLiteralLimit() const noexcept;
   [[nodiscard]] std::optional<std::int64_t> KnownFiniteOrderingBound() const noexcept;
 
   [[nodiscard]] LoweringResult<void> EmitRuntimeLimitOrderedPlan();
