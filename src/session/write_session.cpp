@@ -301,7 +301,8 @@ Result<CompiledStatement> WriteSession::State::CompileSelectFast(SyntaxTree& tre
   if (!physical.has_value()) [[unlikely]] {
     return std::unexpected(OptimizerFailure(physical.error()));
   }
-  auto lowered = LowerPlanSharedReusing(recycled_program, *physical);
+  auto lowered = LowerPlanSharedReusing(recycled_program, *physical, {},
+                                        ProgramVerificationMode::TrustedInternalRelease);
   std::move(*physical).ReleaseForReuse(recycled_physical_plan, recycled_logical_plan,
                                        recycled_bound_select, &recycled_syntax_tree);
   if (!lowered.has_value()) [[unlikely]] {

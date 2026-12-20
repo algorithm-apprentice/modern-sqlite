@@ -1537,6 +1537,14 @@ struct FastPackedState {
           SetAggCap4(caps, a, AggregateCapabilityState::Closed);
           break;
         }
+        case InstructionKind::CurrentTime: {
+          const auto& op = InstructionGet<CurrentTimeInstruction>(inst);
+          if (!IsValid(op.kind) || !reg_ok(op.output)) [[unlikely]] {
+            return false;
+          }
+          regs |= (std::uint64_t{1} << op.output.value());
+          break;
+        }
         default:
           return false;
       }

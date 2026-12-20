@@ -7832,5 +7832,352 @@ TEST(BytecodeProgramTest, Stage4SimpleReadFrontDoorPreservesParityAcrossDescript
   }
 }
 
+TEST(ProgramTest, TrustedInternalReleaseSummaryAndFallbackParity) {
+  const auto compare_modes = [](auto&& emit_fn, std::vector<ResultColumnMetadata> cols,
+                                ProgramResourceCounts resources, ProgramLimits limits = {},
+                                bool expect_trusted_skip = true) {
+    RecycledProgramStorage full_pool;
+    RecycledProgramStorage trusted_pool;
+    std::optional<ProgramBuilder> b_full;
+    std::optional<ProgramBuilder> b_trusted;
+    ASSERT_TRUE(full_pool.EmplaceBuilder(b_full, {}, resources, limits).has_value());
+    ASSERT_TRUE(trusted_pool.EmplaceBuilder(b_trusted, {}, resources, limits).has_value());
+    emit_fn(*b_full);
+    emit_fn(*b_trusted);
+
+    // Exercise ProgramBuilder move-construction and non-empty move-assignment (1->0 summary bit
+    // overwrite) preserving tracked summary state.
+    ProgramBuilder moved_trusted = std::move(*b_trusted);
+    auto dirty_trusted = ProgramBuilder::Create({}, Resources(2), limits);
+    ASSERT_TRUE(dirty_trusted.has_value());
+    const auto dirty_cur = dirty_trusted->AddCursor(RowIdCursorDescriptor());
+    const auto dirty_sym = dirty_trusted->AddSymbol("BINARY");
+    const auto dirty_fn = dirty_trusted->AddSymbol("abs");
+    const auto dirty_lbl = dirty_trusted->CreateLabel();
+    ASSERT_TRUE(dirty_cur && dirty_sym && dirty_fn && dirty_lbl);
+    ASSERT_TRUE(dirty_trusted->EmitRewind(*dirty_cur, *dirty_lbl).has_value());
+    ASSERT_TRUE(dirty_trusted
+                    ->Append(CompareInstruction{.comparison = SqlComparison::Equal,
+                                                .affinity = TypeAffinity::Numeric,
+                                                .collation = *dirty_sym,
+                                                .left = Reg(0),
+                                                .right = Reg(0),
+                                                .output = Reg(1)})
+                    .has_value());
+    ASSERT_TRUE(dirty_trusted
+                    ->Append(CallScalarInstruction{.function = *dirty_fn,
+                                                   .collation = *dirty_sym,
+                                                   .first_argument = Reg(0),
+                                                   .argument_count = 1U,
+                                                   .output = Reg(1)})
+                    .has_value());
+    ProgramBuilder reassigned_trusted = std::move(*dirty_trusted);
+    reassigned_trusted = std::move(moved_trusted);
+
+    auto full_prog = full_pool.BuildShared(std::move(*b_full), cols, ProgramVerificationMode::Full);
+    auto trusted_prog = trusted_pool.BuildShared(std::move(reassigned_trusted), std::move(cols),
+                                                 ProgramVerificationMode::TrustedInternalRelease);
+    ASSERT_TRUE(full_prog.has_value());
+    ASSERT_TRUE(trusted_prog.has_value());
+
+    EXPECT_EQ((*full_prog)->execution_summary(), (*trusted_prog)->execution_summary());
+    EXPECT_EQ((*full_prog)->requires_database_snapshot(),
+              (*trusted_prog)->requires_database_snapshot());
+    EXPECT_EQ((*full_prog)->uses_extra_databases(), (*trusted_prog)->uses_extra_databases());
+    EXPECT_EQ((*full_prog)->verification_metrics().owned_bytes,
+              (*trusted_prog)->verification_metrics().owned_bytes);
+    EXPECT_EQ((*full_prog)->verification_metrics().reachable_instruction_count,
+              (*trusted_prog)->verification_metrics().reachable_instruction_count);
+    EXPECT_EQ((*full_prog)->verification_metrics().maximum_subroutine_depth,
+              (*trusted_prog)->verification_metrics().maximum_subroutine_depth);
+    if constexpr (TrustedInternalReleaseBypassCompiledIn()) {
+      if (expect_trusted_skip) {
+        EXPECT_EQ(0U, (*trusted_prog)->verification_metrics().analysis_words);
+        EXPECT_EQ(0U, (*trusted_prog)->verification_metrics().processed_edge_words);
+      } else {
+        EXPECT_GT((*trusted_prog)->verification_metrics().analysis_words, 0U);
+      }
+    } else {
+      (void)expect_trusted_skip;
+      EXPECT_GT((*trusted_prog)->verification_metrics().analysis_words, 0U);
+    }
+  };
+
+  const auto make_col = [](std::string name, TypeAffinity aff) {
+    ResultColumnMetadata col{};
+    col.name = std::move(name);
+    col.affinity = aff;
+    return col;
+  };
+
+  // Case 1: Single-row PK lookup (SeekRowId Equal) + Compare + Text constant -> peek eligible.
+  compare_modes(
+      [](ProgramBuilder& b) {
+        const auto cur = b.AddCursor(RowIdCursorDescriptor());
+        ASSERT_TRUE(cur.has_value());
+        const auto bin = b.AddSymbol("BINARY");
+        ASSERT_TRUE(bin.has_value());
+        const auto key = b.AddConstant(SqlValue::Integer(42));
+        const auto txt = b.AddConstant(SqlValue::Text("abcdefghijk"));
+        ASSERT_TRUE(key.has_value());
+        ASSERT_TRUE(txt.has_value());
+        const auto done = b.CreateLabel();
+        ASSERT_TRUE(done.has_value());
+        ASSERT_TRUE(b.Append(OpenReadCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(
+            b.Append(LoadConstantInstruction{.constant = *key, .output = Reg(0)}).has_value());
+        ASSERT_TRUE(
+            b.Append(LoadConstantInstruction{.constant = *txt, .output = Reg(1)}).has_value());
+        ASSERT_TRUE(b.EmitSeekRowId(*cur, Reg(0), *done, RowIdSeekMode::Equal).has_value());
+        ASSERT_TRUE(
+            b.Append(ReadFieldInstruction{.cursor = *cur, .field = Field(0), .output = Reg(2)})
+                .has_value());
+        ASSERT_TRUE(b.Append(CompareInstruction{.comparison = SqlComparison::Equal,
+                                                .affinity = TypeAffinity::Blob,
+                                                .collation = *bin,
+                                                .left = Reg(2),
+                                                .right = Reg(1),
+                                                .output = Reg(3)})
+                        .has_value());
+        ASSERT_TRUE(b.Append(ResultRowInstruction{.first = Reg(2), .count = 1U}).has_value());
+        ASSERT_TRUE(b.Append(CloseCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(b.Append(HaltInstruction{}).has_value());
+        ASSERT_TRUE(b.BindLabel(*done).has_value());
+        ASSERT_TRUE(b.Append(CloseCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(b.Append(HaltInstruction{}).has_value());
+      },
+      {make_col("c0", TypeAffinity::Text)}, Resources(4));
+
+  // Case 2: Rewind/Next scan + CallScalar + attached DB cursor -> peek disqualified, scalar & extra
+  // DB set.
+  compare_modes(
+      [](ProgramBuilder& b) {
+        ReadCursorDescriptor desc = RowIdCursorDescriptor();
+        desc.database_index = 2U;
+        const auto cur = b.AddCursor(std::move(desc));
+        ASSERT_TRUE(cur.has_value());
+        const auto bin = b.AddSymbol("BINARY");
+        const auto fn = b.AddSymbol("abs");
+        ASSERT_TRUE(bin.has_value());
+        ASSERT_TRUE(fn.has_value());
+        const auto loop = b.CreateLabel();
+        const auto done = b.CreateLabel();
+        ASSERT_TRUE(loop.has_value());
+        ASSERT_TRUE(done.has_value());
+        ASSERT_TRUE(b.Append(OpenReadCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(b.EmitRewind(*cur, *done).has_value());
+        ASSERT_TRUE(b.BindLabel(*loop).has_value());
+        ASSERT_TRUE(
+            b.Append(ReadFieldInstruction{.cursor = *cur, .field = Field(0), .output = Reg(0)})
+                .has_value());
+        ASSERT_TRUE(b.Append(CallScalarInstruction{.function = *fn,
+                                                   .collation = *bin,
+                                                   .first_argument = Reg(0),
+                                                   .argument_count = 1U,
+                                                   .output = Reg(1)})
+                        .has_value());
+        ASSERT_TRUE(b.Append(ResultRowInstruction{.first = Reg(1), .count = 1U}).has_value());
+        ASSERT_TRUE(b.EmitNext(*cur, *loop).has_value());
+        ASSERT_TRUE(b.BindLabel(*done).has_value());
+        ASSERT_TRUE(b.Append(CloseCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(b.Append(HaltInstruction{}).has_value());
+      },
+      {make_col("v", TypeAffinity::Integer)}, Resources(2));
+
+  // Case 3: SeekRowId Greater (non-Equal) disqualifies peek_single_row_cursor_mask.
+  compare_modes(
+      [](ProgramBuilder& b) {
+        const auto cur = b.AddCursor(RowIdCursorDescriptor());
+        ASSERT_TRUE(cur.has_value());
+        const auto key = b.AddConstant(SqlValue::Integer(10));
+        ASSERT_TRUE(key.has_value());
+        const auto done = b.CreateLabel();
+        ASSERT_TRUE(done.has_value());
+        ASSERT_TRUE(b.Append(OpenReadCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(
+            b.Append(LoadConstantInstruction{.constant = *key, .output = Reg(0)}).has_value());
+        ASSERT_TRUE(b.EmitSeekRowId(*cur, Reg(0), *done, RowIdSeekMode::Greater).has_value());
+        ASSERT_TRUE(b.Append(CloseCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(b.Append(HaltInstruction{}).has_value());
+        ASSERT_TRUE(b.BindLabel(*done).has_value());
+        ASSERT_TRUE(b.Append(CloseCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(b.Append(HaltInstruction{}).has_value());
+      },
+      {}, Resources(1));
+
+  // Case 4: Compare collation symbol index >= 64 sets compare_collation_overflow.
+  compare_modes(
+      [](ProgramBuilder& b) {
+        for (int i = 0; i < 65; ++i) {
+          ASSERT_TRUE(b.AddSymbol("S" + std::to_string(i)).has_value());
+        }
+        const auto c = b.AddConstant(SqlValue::Integer(1));
+        ASSERT_TRUE(c.has_value());
+        ASSERT_TRUE(
+            b.Append(LoadConstantInstruction{.constant = *c, .output = Reg(0)}).has_value());
+        ASSERT_TRUE(b.Append(CompareInstruction{.comparison = SqlComparison::Equal,
+                                                .affinity = TypeAffinity::Numeric,
+                                                .collation = SymbolId{64},
+                                                .left = Reg(0),
+                                                .right = Reg(0),
+                                                .output = Reg(1)})
+                        .has_value());
+        ASSERT_TRUE(b.Append(HaltInstruction{}).has_value());
+      },
+      {}, Resources(2));
+
+  // Case 5: Tight custom limits fall back to canonical full verification even under
+  // TrustedInternalRelease.
+  ProgramLimits tight{};
+  tight.maximum_owned_bytes = 32'768U;
+  compare_modes(
+      [](ProgramBuilder& b) {
+        const auto c = b.AddConstant(SqlValue::Integer(5));
+        ASSERT_TRUE(c.has_value());
+        ASSERT_TRUE(
+            b.Append(LoadConstantInstruction{.constant = *c, .output = Reg(0)}).has_value());
+        ASSERT_TRUE(b.Append(ResultRowInstruction{.first = Reg(0), .count = 1U}).has_value());
+        ASSERT_TRUE(b.Append(HaltInstruction{}).has_value());
+      },
+      {make_col("x", TypeAffinity::Integer)}, Resources(1), tight,
+      /*expect_trusted_skip=*/false);
+
+  // Case 6: Last / Previous + CallColumnScalar + CurrentTime parity.
+  compare_modes(
+      [](ProgramBuilder& b) {
+        const auto cur = b.AddCursor(RowIdCursorDescriptor());
+        const auto fn = b.AddSymbol("abs");
+        ASSERT_TRUE(cur && fn);
+        const auto loop = b.CreateLabel();
+        const auto done = b.CreateLabel();
+        ASSERT_TRUE(loop && done);
+        ASSERT_TRUE(b.Append(OpenReadCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(
+            b.Append(CurrentTimeInstruction{.kind = CurrentTimeKind::Timestamp, .output = Reg(2)})
+                .has_value());
+        ASSERT_TRUE(b.EmitLast(*cur, *done).has_value());
+        ASSERT_TRUE(b.BindLabel(*loop).has_value());
+        ASSERT_TRUE(b.Append(CallColumnScalarInstruction{.function = *fn,
+                                                         .cursor = *cur,
+                                                         .field = Field(0),
+                                                         .argument = Reg(0),
+                                                         .output = Reg(1)})
+                        .has_value());
+        ASSERT_TRUE(b.Append(ResultRowInstruction{.first = Reg(1), .count = 2U}).has_value());
+        ASSERT_TRUE(b.EmitPrevious(*cur, *loop).has_value());
+        ASSERT_TRUE(b.BindLabel(*done).has_value());
+        ASSERT_TRUE(b.Append(CloseCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(b.Append(HaltInstruction{}).has_value());
+      },
+      {make_col("v", TypeAffinity::Integer), make_col("ts", TypeAffinity::Text)}, Resources(3));
+
+  // Case 7: SeekTableRowId on RowIdTable (without_rowid_pk_count == 0 preserves peek).
+  compare_modes(
+      [](ProgramBuilder& b) {
+        const auto cur = b.AddCursor(RowIdCursorDescriptor());
+        const auto key = b.AddConstant(SqlValue::Integer(1));
+        ASSERT_TRUE(cur && key);
+        ASSERT_TRUE(b.Append(OpenReadCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(
+            b.Append(LoadConstantInstruction{.constant = *key, .output = Reg(0)}).has_value());
+        ASSERT_TRUE(b.Append(SeekTableRowIdInstruction{
+                                 .cursor = *cur, .key = Reg(0), .without_rowid_pk_count = 0U})
+                        .has_value());
+        ASSERT_TRUE(
+            b.Append(ReadFieldInstruction{.cursor = *cur, .field = Field(0), .output = Reg(1)})
+                .has_value());
+        ASSERT_TRUE(b.Append(ResultRowInstruction{.first = Reg(1), .count = 1U}).has_value());
+        ASSERT_TRUE(b.Append(CloseCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(b.Append(HaltInstruction{}).has_value());
+      },
+      {make_col("v", TypeAffinity::Integer)}, Resources(2));
+
+  // Case 7b: SeekTableRowId on WITHOUT ROWID index cursor (without_rowid_pk_count == 1).
+  compare_modes(
+      [](ProgramBuilder& b) {
+        const auto bin = b.AddSymbol("BINARY");
+        ASSERT_TRUE(bin.has_value());
+        ReadCursorDescriptor idx{
+            .root_page = RootPageNumber{4U},
+            .storage = CursorStorageKind::Index,
+            .record_field_count = 1U,
+            .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField,
+                                         .record_field = 0U}},
+            .index_columns = {IndexColumnMetadata{
+                .collation = *bin,
+                .order = BytecodeSortOrder::Ascending,
+            }},
+            .index_key_field_count = 1U,
+        };
+        const auto cur = b.AddCursor(std::move(idx));
+        const auto key = b.AddConstant(SqlValue::Integer(1));
+        ASSERT_TRUE(cur && key);
+        ASSERT_TRUE(b.Append(OpenReadCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(
+            b.Append(LoadConstantInstruction{.constant = *key, .output = Reg(0)}).has_value());
+        ASSERT_TRUE(b.Append(SeekTableRowIdInstruction{
+                                 .cursor = *cur, .key = Reg(0), .without_rowid_pk_count = 1U})
+                        .has_value());
+        ASSERT_TRUE(
+            b.Append(ReadFieldInstruction{.cursor = *cur, .field = Field(0), .output = Reg(1)})
+                .has_value());
+        ASSERT_TRUE(b.Append(ResultRowInstruction{.first = Reg(1), .count = 1U}).has_value());
+        ASSERT_TRUE(b.Append(CloseCursorInstruction{.cursor = *cur}).has_value());
+        ASSERT_TRUE(b.Append(HaltInstruction{}).has_value());
+      },
+      {make_col("k", TypeAffinity::Integer)}, Resources(2));
+
+  // Case 8: Invalid UTF-8 result column name is rejected identically under TrustedInternalRelease.
+  {
+    RecycledProgramStorage pool;
+    std::optional<ProgramBuilder> b;
+    ASSERT_TRUE(pool.EmplaceBuilder(b, {}, Resources(1)).has_value());
+    const auto c = b->AddConstant(SqlValue::Integer(1));
+    ASSERT_TRUE(c.has_value());
+    ASSERT_TRUE(b->Append(LoadConstantInstruction{.constant = *c, .output = Reg(0)}).has_value());
+    ASSERT_TRUE(b->Append(ResultRowInstruction{.first = Reg(0), .count = 1U}).has_value());
+    ASSERT_TRUE(b->Append(HaltInstruction{}).has_value());
+    auto rejected = pool.BuildShared(std::move(*b),
+                                     {make_col(std::string("\xFF\xFE", 2U), TypeAffinity::Integer)},
+                                     ProgramVerificationMode::TrustedInternalRelease);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(ProgramErrorCode::InvalidText, rejected.error().code);
+  }
+
+  // Case 9: Tight analysis limits are never bypassed under TrustedInternalRelease.
+  {
+    ProgramLimits tight_analysis{};
+    tight_analysis.maximum_analysis_words = 1U;
+    RecycledProgramStorage pool;
+    std::optional<ProgramBuilder> b;
+    ASSERT_TRUE(pool.EmplaceBuilder(b, {}, Resources(1), tight_analysis).has_value());
+    const auto c = b->AddConstant(SqlValue::Integer(1));
+    ASSERT_TRUE(c.has_value());
+    ASSERT_TRUE(b->Append(LoadConstantInstruction{.constant = *c, .output = Reg(0)}).has_value());
+    ASSERT_TRUE(b->Append(ResultRowInstruction{.first = Reg(0), .count = 1U}).has_value());
+    ASSERT_TRUE(b->Append(HaltInstruction{}).has_value());
+    auto rejected = pool.BuildShared(std::move(*b), {make_col("x", TypeAffinity::Integer)},
+                                     ProgramVerificationMode::TrustedInternalRelease);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(ProgramErrorCode::AnalysisLimitExceeded, rejected.error().code);
+  }
+  {
+    ProgramLimits tight_edges{};
+    tight_edges.maximum_analysis_edge_words = 1U;
+    RecycledProgramStorage pool;
+    std::optional<ProgramBuilder> b;
+    ASSERT_TRUE(pool.EmplaceBuilder(b, {}, Resources(1), tight_edges).has_value());
+    const auto c = b->AddConstant(SqlValue::Integer(1));
+    ASSERT_TRUE(c.has_value());
+    ASSERT_TRUE(b->Append(LoadConstantInstruction{.constant = *c, .output = Reg(0)}).has_value());
+    ASSERT_TRUE(b->Append(ResultRowInstruction{.first = Reg(0), .count = 1U}).has_value());
+    ASSERT_TRUE(b->Append(HaltInstruction{}).has_value());
+    auto rejected = pool.BuildShared(std::move(*b), {make_col("x", TypeAffinity::Integer)},
+                                     ProgramVerificationMode::TrustedInternalRelease);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(ProgramErrorCode::AnalysisWorkLimitExceeded, rejected.error().code);
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

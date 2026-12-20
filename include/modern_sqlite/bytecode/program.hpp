@@ -197,6 +197,31 @@ struct ProgramExecutionSummary {
   constexpr bool operator==(const ProgramExecutionSummary&) const noexcept = default;
 };
 
+enum class ProgramVerificationMode : std::uint8_t {
+  Full,
+  TrustedInternalRelease,
+};
+
+[[nodiscard]] constexpr bool TrustedInternalReleaseBypassCompiledIn() noexcept {
+#if !defined(NDEBUG) ||                                                         \
+    (defined(MODERN_SQLITE_ENABLE_INSTRUMENTATION) &&                           \
+     MODERN_SQLITE_ENABLE_INSTRUMENTATION != 0) ||                              \
+    (defined(MODERN_SQLITE_TSAN_ENABLED) && MODERN_SQLITE_TSAN_ENABLED != 0) || \
+    defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) ||            \
+    defined(__SANITIZE_UNDEFINED__) || defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
+  return false;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(memory_sanitizer) || __has_feature(undefined_behavior_sanitizer)
+  return false;
+#else
+  return true;
+#endif
+#else
+  return true;
+#endif
+}
+
 struct EmissionCapacityHint {
   std::size_t instructions = 0;
   std::size_t labels = 0;
@@ -481,6 +506,7 @@ class ProgramBuilder final {
     }
     --fast_insn_remaining_;
     owned_bytes_ += sizeof(Instruction);
+    NoteSummaryForOp(op);
     input_->instructions.emplace_back(std::in_place_type<std::decay_t<Op>>, std::forward<Op>(op));
     return true;
   }
@@ -494,6 +520,7 @@ class ProgramBuilder final {
     const auto idx = static_cast<std::uint32_t>(input_->instructions.size());
     --fast_insn_remaining_;
     owned_bytes_ += sizeof(Instruction);
+    NoteSummaryForOp(op);
     input_->instructions.emplace_back(std::in_place_type<std::decay_t<Op>>, std::forward<Op>(op));
     inline_label_patches_[label_patch_count_++] = {idx, target.index_, 0U};
     return true;
@@ -689,6 +716,38 @@ class ProgramBuilder final {
     return AppendPatched(op, target);
   }
 
+  template <typename Op>
+  void NoteSummaryForOp(const Op& op) noexcept {
+    using Decayed = std::decay_t<Op>;
+    if constexpr (std::is_same_v<Decayed, CompareInstruction>) {
+      if (op.collation.value() < 64U) [[likely]] {
+        compare_collation_mask_ |= (std::uint64_t{1} << op.collation.value());
+      } else {
+        compare_collation_overflow_ = true;
+      }
+    } else if constexpr (std::is_same_v<Decayed, CallScalarInstruction> ||
+                         std::is_same_v<Decayed, CallColumnScalarInstruction>) {
+      has_scalar_calls_ = true;
+    } else if constexpr (std::is_same_v<Decayed, RewindInstruction> ||
+                         std::is_same_v<Decayed, LastInstruction> ||
+                         std::is_same_v<Decayed, NextInstruction> ||
+                         std::is_same_v<Decayed, PreviousInstruction>) {
+      if (op.cursor.value() < 64U) [[likely]] {
+        peek_disqualified_mask_ |= (std::uint64_t{1} << op.cursor.value());
+      }
+    } else if constexpr (std::is_same_v<Decayed, SeekRowIdInstruction>) {
+      if (op.mode != RowIdSeekMode::Equal && op.cursor.value() < 64U) {
+        peek_disqualified_mask_ |= (std::uint64_t{1} << op.cursor.value());
+      }
+    } else if constexpr (std::is_same_v<Decayed, SeekTableRowIdInstruction>) {
+      if (op.without_rowid_pk_count != 0U && op.cursor.value() < 64U) {
+        peek_disqualified_mask_ |= (std::uint64_t{1} << op.cursor.value());
+      }
+    }
+  }
+
+  void NoteSummaryForInstruction(const Instruction& instruction) noexcept;
+
   [[nodiscard]] ProgramResult<void> CheckLabel(Label label) const noexcept;
   [[nodiscard]] ProgramResult<void> CheckUsable() const noexcept;
   [[nodiscard]] ProgramResult<InstructionAddress> AppendInstruction(const Instruction& instruction);
@@ -726,6 +785,10 @@ class ProgramBuilder final {
   std::array<std::size_t, kInlineLabelAddresses> inline_label_addresses_;
   std::size_t label_address_count_ = 0U;
   bool label_addresses_on_heap_ = false;
+  std::uint64_t peek_disqualified_mask_ = 0U;
+  std::uint64_t compare_collation_mask_ = 0U;
+  bool compare_collation_overflow_ = false;
+  bool has_scalar_calls_ = false;
   std::unique_ptr<ColdState> cold_;
 };
 

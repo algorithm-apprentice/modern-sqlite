@@ -12976,5 +12976,62 @@ TEST_F(ReadLoweringAggregateIntegration, KnownPositiveLiteralLimitFastPathAndBou
                     .size());
 }
 
+TEST_F(ReadLoweringAggregateIntegration,
+       TrustedInternalReleaseMatchesCanonicalSummaryAndExecution) {
+  const CatalogSnapshotPtr catalog = this->catalog();
+  RecycledProgramStorage pool;
+  const std::array queries{
+      std::string_view{"SELECT name FROM items WHERE id = 1"},
+      std::string_view{"SELECT id, score FROM items WHERE id >= 2 ORDER BY id"},
+      std::string_view{"SELECT id, score FROM items"},
+      std::string_view{"SELECT a.id, b.name FROM items a JOIN items b ON a.id = b.id "
+                       "ORDER BY a.score DESC LIMIT 2"},
+      std::string_view{"WITH sub AS (SELECT id, score FROM items WHERE id >= 1) "
+                       "SELECT id, SUM(score), COUNT(*) FROM sub GROUP BY id HAVING COUNT(*) > 0"},
+      std::string_view{"SELECT abs(score) FROM items WHERE name = 'alpha-long-constant'"},
+      std::string_view{"SELECT length(CURRENT_TIMESTAMP), name FROM items WHERE id = 1"},
+      std::string_view{"SELECT DISTINCT score FROM items LIMIT 2"},
+      std::string_view{"SELECT id FROM items UNION SELECT id FROM items ORDER BY 1 LIMIT 2"},
+      std::string_view{"SELECT (SELECT id FROM items ORDER BY id LIMIT 1) FROM items"},
+  };
+  for (const std::string_view sql : queries) {
+    SCOPED_TRACE(sql);
+    const PhysicalPlan plan = OptimizeOrThrow(sql, catalog);
+    auto full = LowerPlanShared(plan);
+    ASSERT_TRUE(full.has_value()) << full.error().detail;
+    auto trusted =
+        LowerPlanSharedReusing(pool, plan, {}, ProgramVerificationMode::TrustedInternalRelease);
+    ASSERT_TRUE(trusted.has_value()) << trusted.error().detail;
+
+    EXPECT_EQ((*full)->execution_summary(), (*trusted)->execution_summary());
+    EXPECT_EQ((*full)->requires_database_snapshot(), (*trusted)->requires_database_snapshot());
+    EXPECT_EQ((*full)->uses_extra_databases(), (*trusted)->uses_extra_databases());
+    EXPECT_EQ((*full)->verification_metrics().reachable_instruction_count,
+              (*trusted)->verification_metrics().reachable_instruction_count);
+    EXPECT_EQ((*full)->verification_metrics().maximum_subroutine_depth,
+              (*trusted)->verification_metrics().maximum_subroutine_depth);
+
+    const auto full_rows = Execute(**full);
+    const auto trusted_rows = Execute(**trusted);
+    ASSERT_EQ(full_rows.size(), trusted_rows.size());
+    for (std::size_t r = 0U; r < full_rows.size(); ++r) {
+      ASSERT_EQ(full_rows[r].size(), trusted_rows[r].size());
+      for (std::size_t c = 0U; c < full_rows[r].size(); ++c) {
+        EXPECT_EQ(full_rows[r][c].type(), trusted_rows[r][c].type());
+        EXPECT_EQ(full_rows[r][c].integer_value(), trusted_rows[r][c].integer_value());
+        EXPECT_EQ(full_rows[r][c].real_value(), trusted_rows[r][c].real_value());
+        EXPECT_EQ(full_rows[r][c].text_value(), trusted_rows[r][c].text_value());
+        const auto fb = full_rows[r][c].blob_value();
+        const auto tb = trusted_rows[r][c].blob_value();
+        EXPECT_EQ(fb.has_value(), tb.has_value());
+        if (fb.has_value() && tb.has_value()) {
+          EXPECT_TRUE(std::ranges::equal(*fb, *tb));
+        }
+      }
+    }
+    pool.TryRecycle(*trusted);
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

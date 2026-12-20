@@ -1879,7 +1879,8 @@ ProgramResult<void> RecycledProgramStorage::EmplaceBuilder(std::optional<Program
 }
 
 ProgramResult<std::shared_ptr<BytecodeProgram>> RecycledProgramStorage::BuildShared(
-    ProgramBuilder&& builder, std::vector<ResultColumnMetadata> result_columns) {
+    ProgramBuilder&& builder, std::vector<ResultColumnMetadata> result_columns,
+    ProgramVerificationMode verification) {
   const auto invalidate_builder = [&builder]() noexcept {
     builder.owner_ = 0U;
     builder.fast_insn_remaining_ = 0U;
@@ -1892,11 +1893,31 @@ ProgramResult<std::shared_ptr<BytecodeProgram>> RecycledProgramStorage::BuildSha
     return std::unexpected(ready.error());
   }
   bytecode_detail::ProgramAnalysis verified{};
-  if (auto status = bytecode_detail::VerifyBuilderInput(*builder.input_, builder.limits_, verified,
-                                                        builder.BoundLabelAddresses(), true);
-      !status) {
-    invalidate_builder();
-    return std::unexpected(status.error());
+  const bool verified_ok = [&]() noexcept -> bool {
+    if constexpr (TrustedInternalReleaseBypassCompiledIn()) {
+      if (verification == ProgramVerificationMode::TrustedInternalRelease) {
+        return bytecode_detail::TryFinalizeTrustedSimpleRead(
+            *builder.input_, builder.limits_,
+            bytecode_detail::TrustedBuilderSummary{
+                .peek_disqualified_mask = builder.peek_disqualified_mask_,
+                .compare_collation_mask = builder.compare_collation_mask_,
+                .compare_collation_overflow = builder.compare_collation_overflow_,
+                .has_scalar_calls = builder.has_scalar_calls_,
+            },
+            verified);
+      }
+    } else {
+      (void)verification;
+    }
+    return false;
+  }();
+  if (!verified_ok) {
+    if (auto status = bytecode_detail::VerifyBuilderInput(
+            *builder.input_, builder.limits_, verified, builder.BoundLabelAddresses(), true);
+        !status) {
+      invalidate_builder();
+      return std::unexpected(status.error());
+    }
   }
   if (builder.borrowed_slot_ != nullptr && builder.input_ == &builder.borrowed_slot_->input_) {
     std::shared_ptr<BytecodeProgram> out = std::move(builder.borrowed_slot_);

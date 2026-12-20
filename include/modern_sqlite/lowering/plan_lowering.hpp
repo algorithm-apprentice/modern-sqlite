@@ -50,9 +50,9 @@ using LowerPlanSharedResult = std::expected<std::shared_ptr<BytecodeProgram>, Pl
 [[nodiscard]] LowerPlanResult LowerPlan(const PhysicalPlan& plan, ProgramLimits limits = {});
 [[nodiscard]] LowerPlanSharedResult LowerPlanShared(const PhysicalPlan& plan,
                                                     ProgramLimits limits = {});
-[[nodiscard]] LowerPlanSharedResult LowerPlanSharedReusing(RecycledProgramStorage& pool,
-                                                           const PhysicalPlan& plan,
-                                                           ProgramLimits limits = {});
+[[nodiscard]] LowerPlanSharedResult LowerPlanSharedReusing(
+    RecycledProgramStorage& pool, const PhysicalPlan& plan, ProgramLimits limits = {},
+    ProgramVerificationMode verification = ProgramVerificationMode::Full);
 [[nodiscard]] LowerPlanResult LowerPlan(const PhysicalMutationPlan& plan,
                                         ProgramLimits limits = {});
 
