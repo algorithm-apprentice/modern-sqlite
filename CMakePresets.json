@@ -34,6 +34,32 @@
       }
     },
     {
+      "name": "release-lto",
+      "displayName": "Release with LTO",
+      "inherits": "release",
+      "cacheVariables": {
+        "MODERN_SQLITE_ENABLE_LTO": "ON"
+      }
+    },
+    {
+      "name": "release-pgo-generate",
+      "displayName": "Release PGO Profile Generation",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build/release-pgo",
+      "cacheVariables": {
+        "MODERN_SQLITE_PGO_MODE": "GENERATE"
+      }
+    },
+    {
+      "name": "release-pgo-use",
+      "displayName": "Release PGO Optimized Build",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build/release-pgo",
+      "cacheVariables": {
+        "MODERN_SQLITE_PGO_MODE": "USE"
+      }
+    },
+    {
       "name": "windows-debug",
       "displayName": "Native Windows Debug (MSVC)",
       "inherits": "dev-debug",
@@ -125,6 +151,21 @@
       "configurePreset": "release"
     },
     {
+      "name": "release-lto",
+      "configurePreset": "release-lto"
+    },
+    {
+      "name": "release-pgo-generate",
+      "configurePreset": "release-pgo-generate",
+      "targets": [
+        "modern_sqlite_pgo_trainer"
+      ]
+    },
+    {
+      "name": "release-pgo-use",
+      "configurePreset": "release-pgo-use"
+    },
+    {
       "name": "asan-ubsan",
       "configurePreset": "asan-ubsan"
     },
@@ -199,6 +240,16 @@
       "name": "release",
       "inherits": "required-tests",
       "configurePreset": "release"
+    },
+    {
+      "name": "release-lto",
+      "inherits": "required-tests",
+      "configurePreset": "release-lto"
+    },
+    {
+      "name": "release-pgo-use",
+      "inherits": "required-tests",
+      "configurePreset": "release-pgo-use"
     },
     {
       "name": "asan-ubsan",

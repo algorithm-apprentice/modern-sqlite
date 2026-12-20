@@ -25,6 +25,21 @@ function(modern_sqlite_set_project_warnings target scope)
     if(MODERN_SQLITE_WARNINGS_AS_ERRORS)
       list(APPEND warnings -Werror)
     endif()
+    if(
+      CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+      AND DEFINED _MODERN_SQLITE_PGO_MODE
+      AND _MODERN_SQLITE_PGO_MODE STREQUAL "USE"
+    )
+      # GCC -fprofile-use jump-threading/value-profiling clones unreachable
+      # paths that trigger middle-end false positives after explicit guards.
+      list(
+        APPEND warnings
+        -Wno-missing-profile
+        -Wno-array-bounds
+        -Wno-stringop-overread
+        -Wno-null-dereference
+      )
+    endif()
   endif()
 
   target_compile_options("${target}" "${scope}" ${warnings})
@@ -37,6 +52,8 @@ function(modern_sqlite_set_stack_frame_limit target release_bytes debug_bytes)
     OR MODERN_SQLITE_ENABLE_UBSAN
     OR MODERN_SQLITE_ENABLE_TSAN
     OR MODERN_SQLITE_ENABLE_COVERAGE
+    OR MODERN_SQLITE_ENABLE_LTO
+    OR (DEFINED _MODERN_SQLITE_PGO_MODE AND NOT _MODERN_SQLITE_PGO_MODE STREQUAL "OFF")
   )
     return()
   endif()

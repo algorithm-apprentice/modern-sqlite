@@ -64,6 +64,29 @@ option(
   "Compile and link optional instrumentation hooks"
   OFF
 )
+option(
+  MODERN_SQLITE_ENABLE_LTO
+  "Enable Link-Time Optimization (ThinLTO / GCC LTO / MSVC Whole Program Optimization)"
+  OFF
+)
+set(
+  MODERN_SQLITE_PGO_MODE
+  "OFF"
+  CACHE STRING
+  "Profile-Guided Optimization mode: OFF, GENERATE, or USE"
+)
+set_property(CACHE MODERN_SQLITE_PGO_MODE PROPERTY STRINGS OFF GENERATE USE)
+if(MSVC)
+  set(_modern_sqlite_default_pgo_dir "${CMAKE_BINARY_DIR}")
+else()
+  set(_modern_sqlite_default_pgo_dir "${CMAKE_BINARY_DIR}/pgo-profiles")
+endif()
+set(
+  MODERN_SQLITE_PGO_PROFILE_DIR
+  "${_modern_sqlite_default_pgo_dir}"
+  CACHE PATH
+  "Directory for PGO profile data (GCC/MSVC) or path to merged .profdata file/directory (Clang)"
+)
 set(
   MODERN_SQLITE_PINNED_SQLITE_LIBRARY
   ""
@@ -87,7 +110,10 @@ include("${CMAKE_CURRENT_LIST_DIR}/cmake/CompilerWarnings.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/ClangTidy.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/Coverage.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/Format.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/Optimization.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/Sanitizers.cmake")
+
+modern_sqlite_configure_optimization()
 
 add_library(modern_sqlite_project_options INTERFACE)
 target_compile_features(modern_sqlite_project_options INTERFACE cxx_std_23)
@@ -413,6 +439,7 @@ function(modern_sqlite_add_layer_library target_name)
   )
   modern_sqlite_enable_sanitizers("${target_name}")
   modern_sqlite_enable_coverage("${target_name}")
+  modern_sqlite_enable_optimization("${target_name}")
   modern_sqlite_enable_clang_tidy("${target_name}")
 endfunction()
 
@@ -1206,6 +1233,7 @@ target_link_libraries(
     modern_sqlite::diagnostics
 )
 modern_sqlite_set_project_warnings(modern_sqlite_inspect PRIVATE)
+modern_sqlite_enable_optimization(modern_sqlite_inspect)
 modern_sqlite_enable_clang_tidy(modern_sqlite_inspect)
 
 add_executable(
@@ -1221,6 +1249,7 @@ if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_link_options(modern_sqlite_read_trace PRIVATE "LINKER:-no_exported_symbols")
 endif()
 modern_sqlite_set_project_warnings(modern_sqlite_read_trace PRIVATE)
+modern_sqlite_enable_optimization(modern_sqlite_read_trace)
 modern_sqlite_enable_clang_tidy(modern_sqlite_read_trace)
 
 add_library(
@@ -1263,6 +1292,7 @@ set_target_properties(
 )
 modern_sqlite_enable_sanitizers(modern_sqlite_c_api)
 modern_sqlite_enable_coverage(modern_sqlite_c_api)
+modern_sqlite_enable_optimization(modern_sqlite_c_api)
 modern_sqlite_enable_clang_tidy(modern_sqlite_c_api)
 
 if(MODERN_SQLITE_BUILD_SHARED_C_API)
@@ -1346,6 +1376,7 @@ if(MODERN_SQLITE_BUILD_SHARED_C_API)
   endif()
   modern_sqlite_enable_sanitizers(modern_sqlite_c_api_shared)
   modern_sqlite_enable_coverage(modern_sqlite_c_api_shared)
+  modern_sqlite_enable_optimization(modern_sqlite_c_api_shared)
   modern_sqlite_enable_clang_tidy(modern_sqlite_c_api_shared)
 endif()
 
@@ -1368,7 +1399,39 @@ if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 modern_sqlite_set_project_warnings(modern_sqlite_cli PRIVATE)
 modern_sqlite_enable_sanitizers(modern_sqlite_cli)
+modern_sqlite_enable_optimization(modern_sqlite_cli)
 modern_sqlite_enable_clang_tidy(modern_sqlite_cli)
+
+add_executable(
+  modern_sqlite_pgo_trainer
+  tools/modern_sqlite_pgo_trainer.cpp
+)
+target_link_libraries(
+  modern_sqlite_pgo_trainer
+  PRIVATE
+    modern_sqlite::c_api
+)
+if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_link_options(modern_sqlite_pgo_trainer PRIVATE "LINKER:-no_exported_symbols")
+endif()
+modern_sqlite_set_project_warnings(modern_sqlite_pgo_trainer PRIVATE)
+modern_sqlite_enable_sanitizers(modern_sqlite_pgo_trainer)
+modern_sqlite_enable_optimization(modern_sqlite_pgo_trainer)
+modern_sqlite_enable_clang_tidy(modern_sqlite_pgo_trainer)
+
+if(MSVC AND MODERN_SQLITE_BUILD_SHARED_C_API AND _MODERN_SQLITE_PGO_MODE STREQUAL "GENERATE")
+  add_executable(
+    modern_sqlite_pgo_shared_trainer
+    tools/modern_sqlite_pgo_trainer.cpp
+  )
+  target_link_libraries(
+    modern_sqlite_pgo_shared_trainer
+    PRIVATE
+      modern_sqlite::c_api_shared
+      modern_sqlite_project_options
+  )
+  modern_sqlite_set_project_warnings(modern_sqlite_pgo_shared_trainer PRIVATE)
+endif()
 
 if(MODERN_SQLITE_ENABLE_INSTRUMENTATION)
   target_compile_definitions(
@@ -1978,5 +2041,6 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/model/write_session_model_test.cpp"
   "${PROJECT_SOURCE_DIR}/tools/modern_sqlite_cli.cpp"
   "${PROJECT_SOURCE_DIR}/tools/modern_sqlite_inspect.cpp"
+  "${PROJECT_SOURCE_DIR}/tools/modern_sqlite_pgo_trainer.cpp"
   "${PROJECT_SOURCE_DIR}/tools/modern_sqlite_read_trace.cpp"
 )

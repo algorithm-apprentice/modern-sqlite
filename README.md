@@ -164,6 +164,32 @@ ctest --preset release
 python3 tools/project_graph.py validate
 ```
 
+### Optional LTO & Profile-Guided Optimization (Release)
+
+All optimization flags default to `OFF`. For peak runtime throughput and code layout (L1I/iTLB locality), enable Link-Time Optimization (`release-lto`) or two-pass Profile-Guided Optimization (`release-pgo-generate` → `modern_sqlite_pgo_trainer` → `release-pgo-use`) with GCC, Clang, or MSVC:
+
+```sh
+# 1. Link-Time Optimization only (MSVC /GL+/LTCG, Linux/macOS GCC -flto=auto, Clang ThinLTO)
+cmake --preset release-lto
+cmake --build --preset release-lto
+ctest --preset release-lto
+
+# 2. Two-pass PGO (same build/release-pgo directory across both passes;
+#    MSVC automatically enables /GL+/LTCG; on Linux/macOS optionally add -DMODERN_SQLITE_ENABLE_LTO=ON)
+cmake --preset release-pgo-generate
+cmake --build --preset release-pgo-generate
+./build/release-pgo/modern_sqlite_pgo_trainer
+# MSVC with shared modern_sqlite3.dll: also build & run modern_sqlite_pgo_shared_trainer
+#   cmake --build build/release-pgo --target modern_sqlite_pgo_shared_trainer
+#   ./build/release-pgo/modern_sqlite_pgo_shared_trainer
+# MSVC with custom MODERN_SQLITE_PGO_PROFILE_DIR: set VCPROFILE_PATH to that directory before running trainers.
+# Clang only: merge raw profiles before Pass 2:
+#   llvm-profdata merge -output=build/release-pgo/pgo-profiles/default.profdata build/release-pgo/pgo-profiles/*.profraw
+cmake --preset release-pgo-use
+cmake --build --preset release-pgo-use
+ctest --preset release-pgo-use
+```
+
 ### Build & Test (Native Windows MSVC)
 
 Open an x64 Visual Studio 2026 developer shell and run:

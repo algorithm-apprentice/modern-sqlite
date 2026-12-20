@@ -2912,6 +2912,24 @@ set_tests_properties(
     TIMEOUT ${_modern_sqlite_cli_shell_timeout}
 )
 
+set(_modern_sqlite_pgo_trainer_timeout 60)
+if(MODERN_SQLITE_ENABLE_ASAN OR MODERN_SQLITE_ENABLE_UBSAN OR MODERN_SQLITE_ENABLE_TSAN)
+  set(_modern_sqlite_pgo_trainer_timeout 120)
+endif()
+add_test(
+  NAME cli.pgo_trainer
+  COMMAND
+    "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/cli/pgo_trainer_cli_test.py"
+    --binary "$<TARGET_FILE:modern_sqlite_pgo_trainer>"
+)
+set_tests_properties(
+  cli.pgo_trainer
+  PROPERTIES
+    LABELS cli
+    TIMEOUT ${_modern_sqlite_pgo_trainer_timeout}
+)
+
 add_test(
   NAME cli.read_trace
   COMMAND
