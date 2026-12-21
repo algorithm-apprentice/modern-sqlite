@@ -1517,5 +1517,141 @@ TEST(Fts5Test, ReviewerP0RegressionsPrefixHighlightNullScanAndExternalContent) {
   EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
 }
 
+TEST(Fts5Test, FlatArenaEvaluatorGallopingBm25AndOrdinaryTableFastStepReset) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  ExecSql(db,
+          "CREATE TABLE kv(id INTEGER PRIMARY KEY, val TEXT NOT NULL);"
+          "CREATE VIRTUAL TABLE docs USING fts5(title, body);");
+  ExecSql(db, "BEGIN;");
+  for (int i = 1; i <= 120; ++i) {
+    ExecSql(db, "INSERT INTO kv VALUES (" + std::to_string(i) + ", 'v" + std::to_string(i) + "');");
+    std::string title = (i % 15 == 0) ? "raretitle" : "common";
+    std::string body = "alpha ";
+    if (i % 2 == 0) {
+      body += "beta ";
+    }
+    if (i % 3 == 0) {
+      body += "gamma ";
+    }
+    if (i % 5 == 0) {
+      body += "delta ";
+    }
+    ExecSql(db, "INSERT INTO docs(rowid, title, body) VALUES (" + std::to_string(i) + ", '" +
+                    title + "', '" + body + "');");
+  }
+  ExecSql(db, "COMMIT;");
+
+  // Asymmetric AND (galloping intersection >= 8x ratio), OR, NOT, NEAR, bm25() with default &
+  // custom weights, plus lazy rank vs ORDER BY rank.
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT rowid FROM docs WHERE docs MATCH 'raretitle AND alpha' "
+                        "ORDER BY rowid;"),
+            (std::vector<std::int64_t>{15, 30, 45, 60, 75, 90, 105, 120}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT rowid FROM docs WHERE docs MATCH 'raretitle AND (beta OR delta) "
+                        "NOT gamma' ORDER BY rowid;"),
+            (std::vector<std::int64_t>{}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT rowid FROM docs WHERE docs MATCH 'raretitle AND (beta OR gamma)' "
+                        "ORDER BY rowid;"),
+            (std::vector<std::int64_t>{15, 30, 45, 60, 75, 90, 105, 120}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT rowid FROM docs WHERE docs MATCH 'NEAR(alpha delta, 3)' "
+                        "AND rowid <= 15 ORDER BY rowid;"),
+            (std::vector<std::int64_t>{5, 10, 15}));
+
+  const auto bm25_rows =
+      QueryRows(db,
+                "SELECT rowid, bm25(docs), rank, bm25(docs, 2.0, 0.5) FROM docs "
+                "WHERE docs MATCH 'raretitle AND alpha' ORDER BY bm25(docs), rowid LIMIT 3;");
+  ASSERT_EQ(bm25_rows.size(), 3U);
+  for (const auto& row : bm25_rows) {
+    ASSERT_TRUE(row[1].real_value().has_value());
+    ASSERT_TRUE(row[2].real_value().has_value());
+    ASSERT_TRUE(row[3].real_value().has_value());
+    EXPECT_NEAR(*row[1].real_value(), *row[2].real_value(), 1e-12);
+    EXPECT_LT(*row[3].real_value(), 0.0);
+  }
+
+  // Ordinary table statements MUST still execute via TryStepFast and TryResetFast(from Row)
+  // even while an FTS5 shadow-backed virtual table exists in the same database.
+  auto prep = db.Prepare(Utf8View{"SELECT val FROM kv WHERE id = ?1;"});
+  ASSERT_TRUE(prep.has_value());
+  ASSERT_TRUE(prep->statement.has_value());
+  WriteStatement& stmt = *prep->statement;
+  for (int i = 1; i <= 20; ++i) {
+    ASSERT_TRUE(stmt.TryBindInt64Fast(1U, i));
+    WriteStep fast_out = WriteStep::Done;
+    std::span<const SqlValue> fast_row{};
+    ASSERT_TRUE(stmt.TryStepFast(fast_out, &fast_row));
+    ASSERT_EQ(fast_out, WriteStep::Row);
+    ASSERT_EQ(fast_row.size(), 1U);
+    EXPECT_EQ(fast_row[0].text_value()->bytes(), "v" + std::to_string(i));
+    // Reset directly from StatementState::Row without stepping to Done!
+    ASSERT_TRUE(stmt.TryResetFast());
+    // Resetting an already-Ready statement also stays on TryResetFast.
+    ASSERT_TRUE(stmt.TryResetFast());
+  }
+  EXPECT_TRUE(stmt.Finalize().has_value());
+
+  // Direct SQL write to an FTS5 shadow table via fast path still bumps mutation_generation so the
+  // next FTS5 query reloads and detects corruption.
+  ExecSql(db, "BEGIN;");
+  ExecSql(db, "UPDATE docs_data SET block = X'dead' WHERE id = 10;");
+  {
+    auto bad = db.Prepare(Utf8View{"SELECT rowid FROM docs WHERE docs MATCH 'alpha';"});
+    ASSERT_TRUE(bad.has_value());
+    ASSERT_TRUE(bad->statement.has_value());
+    auto st = bad->statement->Step();
+    ASSERT_FALSE(st.has_value());
+    EXPECT_EQ(st.error().code(), ErrorCode::Corruption);
+    [[maybe_unused]] const Status fin = bad->statement->Finalize();
+  }
+  ExecSql(db, "ROLLBACK;");
+
+  // Regression: multi-column FTS5 doc with >=2 non-TEXT values (Integer/Real) must not dangle
+  // string_view references during EncodeFts5MatchDescriptor (bm25 / highlight / snippet).
+  ExecSql(db,
+          "CREATE VIRTUAL TABLE num_fts USING fts5(a, b, c);"
+          "INSERT INTO num_fts(rowid, a, b, c) VALUES (1, 100, 200.5, 300);");
+  const auto num_rows =
+      QueryRows(db,
+                "SELECT rowid, bm25(num_fts), highlight(num_fts, 0, '[', ']'), "
+                "highlight(num_fts, 1, '[', ']'), highlight(num_fts, 2, '[', ']') "
+                "FROM num_fts WHERE num_fts MATCH '100 AND 200 AND 300';");
+  ASSERT_EQ(num_rows.size(), 1U);
+  EXPECT_EQ(*num_rows[0][0].integer_value(), 1);
+  EXPECT_TRUE(num_rows[0][1].real_value().has_value());
+  EXPECT_EQ(num_rows[0][2].text_value()->bytes(), "[100]");
+  EXPECT_EQ(num_rows[0][3].text_value()->bytes(), "[200].5");
+  EXPECT_EQ(num_rows[0][4].text_value()->bytes(), "[300]");
+
+  // Regression: snapshot-free statement failing during TryStepFast must NOT be skipped by
+  // WriteStatement::TryResetFast() when lifecycle is still Ready; Reset() must restore VM cleanly.
+  {
+    auto p = db.Prepare(Utf8View{"SELECT json_extract(?1, '$.a');"});
+    ASSERT_TRUE(p.has_value());
+    ASSERT_TRUE(p->statement.has_value());
+    WriteStatement& s = *p->statement;
+    ASSERT_TRUE(s.TryBindTextFast(1U, "{bad json"));
+    WriteStep out = WriteStep::Done;
+    EXPECT_FALSE(s.TryStepFast(out));
+    // Reset() must detect dirty VM (pending_fast_error_ / attached context) and fully reset it.
+    ASSERT_TRUE(s.Reset().has_value());
+    ASSERT_TRUE(s.TryBindTextFast(1U, "{\"a\":42}"));
+    auto st = s.Step();
+    ASSERT_TRUE(st.has_value());
+    ASSERT_EQ(*st, WriteStep::Row);
+    EXPECT_EQ(*s.row()[0].integer_value(), 42);
+    ASSERT_TRUE(s.Reset().has_value());
+    EXPECT_TRUE(s.Finalize().has_value());
+  }
+
+  EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
+}
+
 }  // namespace
 }  // namespace modern_sqlite

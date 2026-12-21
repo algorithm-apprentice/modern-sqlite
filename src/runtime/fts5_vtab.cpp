@@ -192,6 +192,7 @@ class Fts5Cursor final : public VirtualTableCursor {
   [[nodiscard]] Status Filter(int idx_num, std::string_view idx_str,
                               std::span<const SqlValue> args) override try {
     rows_.clear();
+    hits_arena_.clear();
     phrase_dfs_.clear();
     pos_ = 0U;
     const Fts5TableData& d = table_->data();
@@ -239,12 +240,40 @@ class Fts5Cursor final : public VirtualTableCursor {
       }
       Fts5QueryEvalResult eval = EvaluateFts5Query(**ast, d.index, table_->col_names().size());
       phrase_dfs_ = std::move(eval.phrase_doc_freq);
+      const bool need_rank_now = (flags & (kFts5OrderRankAsc | kFts5OrderRankDesc)) != 0U;
       rows_.reserve(eval.docs.size());
-      const std::vector<bool>& unindexed_cols = table_->unindexed();
-      for (Fts5DocMatch& dm : eval.docs) {
-        // For detail=column / detail=none with available document content, reconstruct exact token
-        // positions on this document so bm25(), highlight(), and snippet() match SQLite 3.54.1.
-        if (opts.detail != Fts5DetailMode::Full) {
+      if (opts.detail == Fts5DetailMode::Full) {
+        hits_arena_ = std::move(eval.hits);
+        for (const Fts5DocMatch& dm : eval.docs) {
+          double rank = 0.0;
+          if (need_rank_now) {
+            const Fts5Bm25DocStats stats{
+                .total_docs = total_docs_,
+                .avg_doc_len = avg_doc_len_,
+                .doc_token_len = doc_token_len_for(dm.rowid),
+            };
+            rank = ComputeFts5Bm25Score(
+                stats, phrase_dfs_,
+                std::span<const Fts5MatchHit>{hits_arena_}.subspan(dm.hit_begin, dm.hit_count), {});
+          }
+          rows_.push_back(ResultRow{
+              .rowid = dm.rowid,
+              .rank = rank,
+              .hit_begin = dm.hit_begin,
+              .hit_count = dm.hit_count,
+              .has_rank = need_rank_now,
+          });
+        }
+      } else {
+        const std::vector<bool>& unindexed_cols = table_->unindexed();
+        hits_arena_.reserve(eval.hits.size());
+        for (const Fts5DocMatch& dm : eval.docs) {
+          const auto row_hit_begin = static_cast<std::uint32_t>(hits_arena_.size());
+          std::uint32_t row_hit_count = 0U;
+          // For detail=column / detail=none with available document content, reconstruct exact
+          // token positions on this document so bm25(), highlight(), and snippet() match SQLite
+          // 3.54.1.
+          bool reconstructed = false;
           if (const auto doc_it = d.docs.find(dm.rowid); doc_it != d.docs.end()) {
             Fts5InvertedIndex doc_idx;
             for (std::size_t c = 0U; c < doc_it->second.tokens.size(); ++c) {
@@ -262,21 +291,42 @@ class Fts5Cursor final : public VirtualTableCursor {
             Fts5QueryEvalResult doc_eval =
                 EvaluateFts5Query(**ast, doc_idx, table_->col_names().size());
             if (!doc_eval.docs.empty()) {
-              dm.hits = std::move(doc_eval.docs[0].hits);
+              const Fts5DocMatch& rdm = doc_eval.docs[0];
+              const auto r_off = static_cast<std::ptrdiff_t>(rdm.hit_begin);
+              const auto r_cnt = static_cast<std::ptrdiff_t>(rdm.hit_count);
+              hits_arena_.insert(hits_arena_.end(), doc_eval.hits.begin() + r_off,
+                                 doc_eval.hits.begin() + r_off + r_cnt);
+              row_hit_count = rdm.hit_count;
+              reconstructed = true;
             }
           }
+          if (!reconstructed) {
+            const auto d_off = static_cast<std::ptrdiff_t>(dm.hit_begin);
+            const auto d_cnt = static_cast<std::ptrdiff_t>(dm.hit_count);
+            hits_arena_.insert(hits_arena_.end(), eval.hits.begin() + d_off,
+                               eval.hits.begin() + d_off + d_cnt);
+            row_hit_count = dm.hit_count;
+          }
+          double rank = 0.0;
+          if (need_rank_now) {
+            const Fts5Bm25DocStats stats{
+                .total_docs = total_docs_,
+                .avg_doc_len = avg_doc_len_,
+                .doc_token_len = doc_token_len_for(dm.rowid),
+            };
+            rank = ComputeFts5Bm25Score(
+                stats, phrase_dfs_,
+                std::span<const Fts5MatchHit>{hits_arena_}.subspan(row_hit_begin, row_hit_count),
+                {});
+          }
+          rows_.push_back(ResultRow{
+              .rowid = dm.rowid,
+              .rank = rank,
+              .hit_begin = row_hit_begin,
+              .hit_count = row_hit_count,
+              .has_rank = need_rank_now,
+          });
         }
-        const Fts5Bm25DocStats stats{
-            .total_docs = total_docs_,
-            .avg_doc_len = avg_doc_len_,
-            .doc_token_len = doc_token_len_for(dm.rowid),
-        };
-        const double rank = ComputeFts5Bm25Score(stats, phrase_dfs_, dm.hits, {});
-        rows_.push_back(ResultRow{
-            .rowid = dm.rowid,
-            .rank = rank,
-            .hits = std::move(dm.hits),
-        });
       }
       if ((flags & kFts5OrderRankAsc) != 0U) {
         std::ranges::stable_sort(
@@ -310,7 +360,7 @@ class Fts5Cursor final : public VirtualTableCursor {
                                   ? d.doc_sizes.contains(*rid_opt)
                                   : d.docs.contains(*rid_opt);
           if (exists) {
-            rows_.push_back(ResultRow{.rowid = *rid_opt, .rank = 0.0, .hits = {}});
+            rows_.push_back(ResultRow{.rowid = *rid_opt, .rank = 0.0, .has_rank = true});
           }
         }
       }
@@ -321,13 +371,13 @@ class Fts5Cursor final : public VirtualTableCursor {
       rows_.reserve(d.doc_sizes.size());
       for (const auto& [rid, _sz] : d.doc_sizes) {
         static_cast<void>(_sz);
-        rows_.push_back(ResultRow{.rowid = rid, .rank = 0.0, .hits = {}});
+        rows_.push_back(ResultRow{.rowid = rid, .rank = 0.0, .has_rank = true});
       }
     } else {
       rows_.reserve(d.docs.size());
       for (const auto& [rid, _doc] : d.docs) {
         static_cast<void>(_doc);
-        rows_.push_back(ResultRow{.rowid = rid, .rank = 0.0, .hits = {}});
+        rows_.push_back(ResultRow{.rowid = rid, .rank = 0.0, .has_rank = true});
       }
     }
     if ((flags & kFts5OrderRowidDesc) != 0U) {
@@ -351,12 +401,32 @@ class Fts5Cursor final : public VirtualTableCursor {
     if (pos_ >= rows_.size()) {
       return SqlValue{};
     }
-    const ResultRow& r = rows_[pos_];
+    ResultRow& r = rows_[pos_];
     const Fts5TableData& d = table_->data();
     const Fts5TableOptions& opts = table_->options();
     const std::size_t num_cols = table_->col_names().size();
 
     if (column_index == num_cols + 1U) {
+      if (!r.has_rank) {
+        std::uint32_t doc_token_len = 0U;
+        if (const auto doc_it = d.docs.find(r.rowid); doc_it != d.docs.end()) {
+          doc_token_len = doc_it->second.total_tokens;
+        } else if (const auto ds_it = d.doc_sizes.find(r.rowid); ds_it != d.doc_sizes.end()) {
+          doc_token_len = SumU32(ds_it->second);
+        } else {
+          doc_token_len = static_cast<std::uint32_t>(std::max(1.0, std::round(avg_doc_len_)));
+        }
+        const auto row_hits =
+            std::span<const Fts5MatchHit>{hits_arena_}.subspan(r.hit_begin, r.hit_count);
+        r.rank = ComputeFts5Bm25Score(
+            Fts5Bm25DocStats{
+                .total_docs = total_docs_,
+                .avg_doc_len = avg_doc_len_,
+                .doc_token_len = doc_token_len,
+            },
+            phrase_dfs_, row_hits, {});
+        r.has_rank = true;
+      }
       return SqlValue::Real(r.rank);
     }
 
@@ -391,13 +461,15 @@ class Fts5Cursor final : public VirtualTableCursor {
       } else {
         doc_token_len = static_cast<std::uint32_t>(std::max(1.0, std::round(avg_doc_len_)));
       }
+      const auto row_hits =
+          std::span<const Fts5MatchHit>{hits_arena_}.subspan(r.hit_begin, r.hit_count);
       return EncodeFts5MatchDescriptor(num_cols, doc_ptr,
                                        Fts5Bm25DocStats{
                                            .total_docs = total_docs_,
                                            .avg_doc_len = avg_doc_len_,
                                            .doc_token_len = doc_token_len,
                                        },
-                                       phrase_dfs_, r.hits, opts.detail);
+                                       phrase_dfs_, row_hits, opts.detail);
     }
     return SqlValue{};
   } catch (const std::bad_alloc&) {
@@ -415,11 +487,14 @@ class Fts5Cursor final : public VirtualTableCursor {
   struct ResultRow {
     std::int64_t rowid = 0;
     double rank = 0.0;
-    std::vector<Fts5MatchHit> hits{};
+    std::uint32_t hit_begin = 0U;
+    std::uint32_t hit_count = 0U;
+    bool has_rank = false;
   };
 
   std::shared_ptr<const Fts5Table> table_;
   std::vector<ResultRow> rows_{};
+  std::vector<Fts5MatchHit> hits_arena_{};
   std::vector<std::size_t> phrase_dfs_{};
   std::uint64_t total_docs_ = 0U;
   double avg_doc_len_ = 1.0;

@@ -627,6 +627,8 @@ Result<WriteStep> WriteStatement::Impl::FinishSteppedExecution(Result<VmStep> st
       const std::uint64_t ch = stmt.execution->vm.change_count();
       stmt.state->changes = ch;
       stmt.state->total_changes += ch;
+    }
+    if (stmt.execution->program->transaction_access() == ProgramTransactionAccess::Write) {
       ++stmt.state->mutation_generation;
     }
     stmt.active_fast_statement.reset();

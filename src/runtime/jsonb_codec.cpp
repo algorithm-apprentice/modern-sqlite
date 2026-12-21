@@ -1060,4 +1060,201 @@ Result<SqlValue> JsonNodeToJsonbExtractSqlValue(const JsonDocument& doc, std::ui
   return JsonNodeToSqlValue(doc, node_id, max_bytes, false);
 }
 
+std::optional<SqlValue> TryFastExtractJsonb(ByteView blob, std::span<const JsonbFastPathStep> steps,
+                                            JsonbFastExtractKind kind) {
+  if (blob.empty()) {
+    return std::nullopt;
+  }
+  const auto root_hdr = ParseJsonbHeader(blob, 0U);
+  if (!root_hdr.has_value() || root_hdr->header_size + root_hdr->payload_size != blob.size()) {
+    return std::nullopt;
+  }
+  // Disambiguate BLOBs whose leading byte could begin UTF-8 JSON text ('[', '{', or '0'..'9')
+  // by falling back to strict ParseInputDocument / DecodeJsonb.
+  const auto first = std::to_integer<unsigned int>(blob[0]);
+  if (first == static_cast<unsigned int>('[') || first == static_cast<unsigned int>('{') ||
+      (first >= static_cast<unsigned int>('0') && first <= static_cast<unsigned int>('9'))) {
+    return std::nullopt;
+  }
+  std::size_t elem_offset = 0U;
+  JsonbHeader elem_hdr = *root_hdr;
+
+  for (const JsonbFastPathStep& step : steps) {
+    const std::size_t payload_begin = elem_offset + elem_hdr.header_size;
+    const std::size_t payload_end = payload_begin + elem_hdr.payload_size;
+    if (step.is_object_key) {
+      if (elem_hdr.type != kJsonbObject) {
+        return SqlValue{};
+      }
+      std::size_t cursor = payload_begin;
+      bool matched = false;
+      while (cursor < payload_end) {
+        const auto key_hdr = ParseJsonbHeader(blob, cursor);
+        if (!key_hdr.has_value() || key_hdr->type < kJsonbText || key_hdr->type > kJsonbTextRaw ||
+            key_hdr->header_size > payload_end - cursor ||
+            key_hdr->payload_size > payload_end - cursor - key_hdr->header_size) {
+          return std::nullopt;
+        }
+        if (key_hdr->type != kJsonbText && key_hdr->type != kJsonbTextRaw) {
+          return std::nullopt;
+        }
+        const std::size_t key_data_off = cursor + key_hdr->header_size;
+        const std::size_t val_off = key_data_off + key_hdr->payload_size;
+        if (val_off >= payload_end) {
+          return std::nullopt;
+        }
+        const auto val_hdr = ParseJsonbHeader(blob, val_off);
+        if (!val_hdr.has_value() || val_hdr->header_size > payload_end - val_off ||
+            val_hdr->payload_size > payload_end - val_off - val_hdr->header_size) {
+          return std::nullopt;
+        }
+        if (key_hdr->payload_size == step.key.size() &&
+            (step.key.empty() ||
+             std::memcmp(blob.data() + key_data_off, step.key.data(), step.key.size()) == 0)) {
+          if (key_hdr->type == kJsonbText &&
+              StringNeedsJsonEscaping(
+                  std::string_view{reinterpret_cast<const char*>(blob.data() + key_data_off),
+                                   key_hdr->payload_size})) {
+            return std::nullopt;
+          }
+          elem_offset = val_off;
+          elem_hdr = *val_hdr;
+          matched = true;
+          break;
+        }
+        cursor = val_off + val_hdr->header_size + val_hdr->payload_size;
+      }
+      if (!matched) {
+        return SqlValue{};
+      }
+    } else {
+      if (elem_hdr.type != kJsonbArray) {
+        return SqlValue{};
+      }
+      std::size_t cursor = payload_begin;
+      std::size_t idx = 0U;
+      bool matched = false;
+      while (cursor < payload_end) {
+        const auto child_hdr = ParseJsonbHeader(blob, cursor);
+        if (!child_hdr.has_value() || child_hdr->header_size > payload_end - cursor ||
+            child_hdr->payload_size > payload_end - cursor - child_hdr->header_size) {
+          return std::nullopt;
+        }
+        if (idx == step.array_index) {
+          elem_offset = cursor;
+          elem_hdr = *child_hdr;
+          matched = true;
+          break;
+        }
+        ++idx;
+        cursor += child_hdr->header_size + child_hdr->payload_size;
+      }
+      if (!matched) {
+        return SqlValue{};
+      }
+    }
+  }
+
+  const std::string_view payload{
+      reinterpret_cast<const char*>(blob.data() + elem_offset + elem_hdr.header_size),
+      elem_hdr.payload_size,
+  };
+  const auto make_json_text = [](std::string text) -> SqlValue {
+    SqlValue v = SqlValue::Text(std::move(text));
+    v.set_subtype(kJsonSqlValueSubtype);
+    return v;
+  };
+
+  switch (elem_hdr.type) {
+    case kJsonbNull:
+      if (elem_hdr.header_size != 1U) {
+        return std::nullopt;
+      }
+      if (kind == JsonbFastExtractKind::TypeName) {
+        return SqlValue::Text("null");
+      }
+      return kind == JsonbFastExtractKind::JsonText ? make_json_text("null") : SqlValue{};
+    case kJsonbFalse:
+      if (elem_hdr.header_size != 1U) {
+        return std::nullopt;
+      }
+      if (kind == JsonbFastExtractKind::TypeName) {
+        return SqlValue::Text("false");
+      }
+      return kind == JsonbFastExtractKind::JsonText ? make_json_text("false")
+                                                    : SqlValue::Integer(0);
+    case kJsonbTrue:
+      if (elem_hdr.header_size != 1U) {
+        return std::nullopt;
+      }
+      if (kind == JsonbFastExtractKind::TypeName) {
+        return SqlValue::Text("true");
+      }
+      return kind == JsonbFastExtractKind::JsonText ? make_json_text("true") : SqlValue::Integer(1);
+    case kJsonbInt: {
+      if (!IsValidJsonbIntPayload(payload)) {
+        return std::nullopt;
+      }
+      if ((payload.size() > 1U && payload[0] == '0') ||
+          (payload.size() > 2U && payload[0] == '-' && payload[1] == '0')) {
+        return std::nullopt;
+      }
+      std::int64_t val = 0;
+      const auto [ptr, ec] = std::from_chars(payload.data(), payload.data() + payload.size(), val);
+      if (ec != std::errc{} || ptr != payload.data() + payload.size()) {
+        return std::nullopt;
+      }
+      if (kind == JsonbFastExtractKind::TypeName) {
+        return SqlValue::Text("integer");
+      }
+      return kind == JsonbFastExtractKind::JsonText ? make_json_text(std::string{payload})
+                                                    : SqlValue::Integer(val);
+    }
+    case kJsonbFloat: {
+      if (!IsValidJsonbFloatPayload(payload, false)) {
+        return std::nullopt;
+      }
+      const double d = internal::ParseSqliteReal(payload);
+      if (!std::isfinite(d)) {
+        return std::nullopt;
+      }
+      if (kind == JsonbFastExtractKind::TypeName) {
+        return SqlValue::Text("real");
+      }
+      if (kind == JsonbFastExtractKind::JsonText) {
+        return std::nullopt;
+      }
+      return SqlValue::Real(d);
+    }
+    case kJsonbText: {
+      if (StringNeedsJsonEscaping(payload)) {
+        return std::nullopt;
+      }
+      if (kind == JsonbFastExtractKind::TypeName) {
+        return SqlValue::Text("text");
+      }
+      if (kind == JsonbFastExtractKind::JsonText) {
+        std::string quoted;
+        quoted.reserve(payload.size() + 2U);
+        quoted.push_back('"');
+        quoted.append(payload);
+        quoted.push_back('"');
+        return make_json_text(std::move(quoted));
+      }
+      return SqlValue::Text(std::string{payload});
+    }
+    case kJsonbTextRaw: {
+      if (kind == JsonbFastExtractKind::TypeName) {
+        return SqlValue::Text("text");
+      }
+      if (kind == JsonbFastExtractKind::JsonText) {
+        return std::nullopt;
+      }
+      return SqlValue::Text(std::string{payload});
+    }
+    default:
+      return std::nullopt;
+  }
+}
+
 }  // namespace modern_sqlite::json1

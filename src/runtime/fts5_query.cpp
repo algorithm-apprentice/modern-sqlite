@@ -590,21 +590,68 @@ class QueryParser final {
   return out;
 }
 
-using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
+struct FlatDocHits {
+  // Strictly ascending by rowid; each entry slices `hits[hit_begin .. hit_begin + hit_count)`.
+  std::vector<Fts5DocMatch> docs{};
+  std::vector<Fts5MatchHit> hits{};
+};
 
-[[nodiscard]] DocHitsMap EvalPhrase(const Fts5Phrase& phrase, const std::vector<bool>& allowed_cols,
-                                    const Fts5InvertedIndex& index, std::size_t phrase_id,
-                                    std::vector<std::size_t>& phrase_doc_freq) {
-  DocHitsMap result;
+void AppendPostingsToFlatDocHits(std::span<const Fts5Posting> postings,
+                                 const std::vector<bool>& allowed_cols, bool initial_only,
+                                 std::uint32_t phrase_len, std::size_t phrase_id,
+                                 FlatDocHits& out) {
+  const auto filter_col = [&](std::uint32_t col) noexcept -> bool {
+    return allowed_cols.empty() || (col < allowed_cols.size() && allowed_cols[col]);
+  };
+  out.hits.reserve(postings.size());
+  out.docs.reserve(std::min<std::size_t>(postings.size(), 256U));
+  for (const Fts5Posting& p : postings) {
+    if ((initial_only && p.position != 0U) || !filter_col(p.col_index)) {
+      continue;
+    }
+    const auto hit_idx = static_cast<std::uint32_t>(out.hits.size());
+    out.hits.push_back(Fts5MatchHit{
+        .col_index = p.col_index,
+        .pos_start = p.position,
+        .pos_end = p.position + phrase_len,
+        .phrase_id = phrase_id,
+    });
+    if (!out.docs.empty() && out.docs.back().rowid == p.rowid) {
+      ++out.docs.back().hit_count;
+    } else {
+      out.docs.push_back(Fts5DocMatch{
+          .rowid = p.rowid,
+          .hit_begin = hit_idx,
+          .hit_count = 1U,
+      });
+    }
+  }
+}
+
+[[nodiscard]] FlatDocHits EvalPhrase(const Fts5Phrase& phrase,
+                                     const std::vector<bool>& allowed_cols,
+                                     const Fts5InvertedIndex& index, std::size_t phrase_id,
+                                     std::vector<std::size_t>& phrase_doc_freq) {
+  FlatDocHits result;
   if (phrase.terms.empty()) {
     phrase_doc_freq.push_back(0U);
     return result;
   }
+  const auto len = static_cast<std::uint32_t>(phrase.terms.size());
+  if (phrase.terms.size() == 1U && !phrase.terms[0].prefix) {
+    const auto it = index.find(phrase.terms[0].term);
+    if (it != index.end()) {
+      AppendPostingsToFlatDocHits(it->second, allowed_cols, phrase.initial_only, len, phrase_id,
+                                  result);
+    }
+    phrase_doc_freq.push_back(result.docs.size());
+    return result;
+  }
+
   std::vector<Fts5Posting> current = CollectTermPostings(index, phrase.terms[0], allowed_cols);
   if (phrase.initial_only) {
     std::erase_if(current, [](const Fts5Posting& p) noexcept { return p.position != 0U; });
   }
-  const auto len = static_cast<std::uint32_t>(phrase.terms.size());
   for (std::size_t offset = 1U; offset < phrase.terms.size() && !current.empty(); ++offset) {
     const std::vector<Fts5Posting> next_term =
         CollectTermPostings(index, phrase.terms[offset], allowed_cols);
@@ -629,21 +676,14 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
     }
     current = std::move(joined);
   }
-  for (const Fts5Posting& p : current) {
-    result[p.rowid].push_back(Fts5MatchHit{
-        .col_index = p.col_index,
-        .pos_start = p.position,
-        .pos_end = p.position + len,
-        .phrase_id = phrase_id,
-    });
-  }
-  phrase_doc_freq.push_back(result.size());
+  AppendPostingsToFlatDocHits(current, {}, false, len, phrase_id, result);
+  phrase_doc_freq.push_back(result.docs.size());
   return result;
 }
 
-[[nodiscard]] DocHitsMap EvalNear(const Fts5QueryNode& node, const Fts5InvertedIndex& index,
-                                  std::vector<std::size_t>& phrase_doc_freq) {
-  std::vector<DocHitsMap> sub_results;
+[[nodiscard]] FlatDocHits EvalNear(const Fts5QueryNode& node, const Fts5InvertedIndex& index,
+                                   std::vector<std::size_t>& phrase_doc_freq) {
+  std::vector<FlatDocHits> sub_results;
   sub_results.reserve(node.phrases.size());
   for (const Fts5Phrase& ph : node.phrases) {
     const std::size_t pid = phrase_doc_freq.size();
@@ -655,31 +695,62 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
   if (sub_results.size() == 1U) {
     return std::move(sub_results[0]);
   }
-  DocHitsMap out;
-  for (const auto& [rowid, first_hits] : sub_results[0]) {
-    bool all_have_doc = true;
-    for (std::size_t k = 1U; k < sub_results.size(); ++k) {
-      if (!sub_results[k].contains(rowid)) {
-        all_have_doc = false;
-        break;
+  const std::size_t k_sub = sub_results.size();
+  for (const FlatDocHits& sr : sub_results) {
+    if (sr.docs.empty()) {
+      return {};
+    }
+  }
+  FlatDocHits out;
+  std::vector<std::size_t> doc_pos(k_sub, 0U);
+  while (true) {
+    std::int64_t target_rowid = sub_results[0].docs[doc_pos[0]].rowid;
+    bool all_equal = true;
+    for (std::size_t k = 1U; k < k_sub; ++k) {
+      const std::int64_t r = sub_results[k].docs[doc_pos[k]].rowid;
+      if (r != target_rowid) {
+        all_equal = false;
+        if (r > target_rowid) {
+          target_rowid = r;
+        }
       }
     }
-    if (!all_have_doc) {
+    if (!all_equal) {
+      bool exhausted = false;
+      for (std::size_t k = 0U; k < k_sub; ++k) {
+        const auto& docs_k = sub_results[k].docs;
+        const auto it = std::lower_bound(
+            docs_k.begin() + static_cast<std::ptrdiff_t>(doc_pos[k]), docs_k.end(), target_rowid,
+            [](const Fts5DocMatch& dm, std::int64_t rid) noexcept { return dm.rowid < rid; });
+        if (it == docs_k.end()) {
+          exhausted = true;
+          break;
+        }
+        doc_pos[k] = static_cast<std::size_t>(it - docs_k.begin());
+      }
+      if (exhausted) {
+        break;
+      }
       continue;
     }
+
+    const std::int64_t rowid = target_rowid;
     // Group hits by column and check if all phrases occur within near_distance tokens of each
     // other.
     std::map<std::uint32_t, std::vector<std::vector<Fts5MatchHit>>> by_col;
-    for (std::size_t k = 0U; k < sub_results.size(); ++k) {
-      for (const Fts5MatchHit& h : sub_results[k].at(rowid)) {
+    for (std::size_t k = 0U; k < k_sub; ++k) {
+      const Fts5DocMatch& dm = sub_results[k].docs[doc_pos[k]];
+      const auto span_k =
+          std::span<const Fts5MatchHit>{sub_results[k].hits}.subspan(dm.hit_begin, dm.hit_count);
+      for (const Fts5MatchHit& h : span_k) {
         auto& slots = by_col[h.col_index];
         if (slots.empty()) {
-          slots.resize(sub_results.size());
+          slots.resize(k_sub);
         }
         slots[k].push_back(h);
       }
     }
-    std::vector<Fts5MatchHit> matched_hits;
+    const auto out_hit_begin = static_cast<std::uint32_t>(out.hits.size());
     for (auto& [col, slots] : by_col) {
       static_cast<void>(col);
       bool all_in_col = true;
@@ -770,20 +841,168 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
       for (std::size_t k = 0U; k < k_phrases; ++k) {
         for (std::size_t j = 0U; j < slots[k].size(); ++j) {
           if (matched[k][j] != 0U) {
-            matched_hits.push_back(slots[k][j]);
+            out.hits.push_back(slots[k][j]);
           }
         }
       }
     }
-    if (!matched_hits.empty()) {
-      out[rowid] = std::move(matched_hits);
+    const auto added_hits = static_cast<std::uint32_t>(out.hits.size()) - out_hit_begin;
+    if (added_hits > 0U) {
+      out.docs.push_back(Fts5DocMatch{
+          .rowid = rowid,
+          .hit_begin = out_hit_begin,
+          .hit_count = added_hits,
+      });
+    }
+    bool exhausted = false;
+    for (std::size_t k = 0U; k < k_sub; ++k) {
+      ++doc_pos[k];
+      if (doc_pos[k] >= sub_results[k].docs.size()) {
+        exhausted = true;
+      }
+    }
+    if (exhausted) {
+      break;
     }
   }
   return out;
 }
 
-[[nodiscard]] DocHitsMap EvalNode(const Fts5QueryNode& root, const Fts5InvertedIndex& index,
-                                  std::vector<std::size_t>& phrase_doc_freq) {
+[[nodiscard]] FlatDocHits IntersectFlatDocHits(const FlatDocHits& lhs, const FlatDocHits& rhs) {
+  FlatDocHits out;
+  if (lhs.docs.empty() || rhs.docs.empty()) {
+    return out;
+  }
+  out.docs.reserve(std::min(lhs.docs.size(), rhs.docs.size()));
+  out.hits.reserve(std::min(lhs.hits.size(), rhs.hits.size()) * 2U);
+  const bool gallop_rhs = rhs.docs.size() >= lhs.docs.size() * 8U;
+  const bool gallop_lhs = lhs.docs.size() >= rhs.docs.size() * 8U;
+  std::size_t i = 0U;
+  std::size_t j = 0U;
+  while (i < lhs.docs.size() && j < rhs.docs.size()) {
+    const Fts5DocMatch& ld = lhs.docs[i];
+    const Fts5DocMatch& rd = rhs.docs[j];
+    if (ld.rowid < rd.rowid) {
+      if (gallop_lhs) {
+        const auto it = std::lower_bound(
+            lhs.docs.begin() + static_cast<std::ptrdiff_t>(i + 1U), lhs.docs.end(), rd.rowid,
+            [](const Fts5DocMatch& dm, std::int64_t rid) noexcept { return dm.rowid < rid; });
+        i = static_cast<std::size_t>(it - lhs.docs.begin());
+      } else {
+        ++i;
+      }
+    } else if (rd.rowid < ld.rowid) {
+      if (gallop_rhs) {
+        const auto it = std::lower_bound(
+            rhs.docs.begin() + static_cast<std::ptrdiff_t>(j + 1U), rhs.docs.end(), ld.rowid,
+            [](const Fts5DocMatch& dm, std::int64_t rid) noexcept { return dm.rowid < rid; });
+        j = static_cast<std::size_t>(it - rhs.docs.begin());
+      } else {
+        ++j;
+      }
+    } else {
+      const auto begin = static_cast<std::uint32_t>(out.hits.size());
+      const auto l_off = static_cast<std::ptrdiff_t>(ld.hit_begin);
+      const auto l_cnt = static_cast<std::ptrdiff_t>(ld.hit_count);
+      const auto r_off = static_cast<std::ptrdiff_t>(rd.hit_begin);
+      const auto r_cnt = static_cast<std::ptrdiff_t>(rd.hit_count);
+      out.hits.insert(out.hits.end(), lhs.hits.begin() + l_off, lhs.hits.begin() + l_off + l_cnt);
+      out.hits.insert(out.hits.end(), rhs.hits.begin() + r_off, rhs.hits.begin() + r_off + r_cnt);
+      out.docs.push_back(Fts5DocMatch{
+          .rowid = ld.rowid,
+          .hit_begin = begin,
+          .hit_count = ld.hit_count + rd.hit_count,
+      });
+      ++i;
+      ++j;
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] FlatDocHits UnionFlatDocHits(FlatDocHits&& lhs, FlatDocHits&& rhs) {
+  if (lhs.docs.empty()) {
+    return std::move(rhs);
+  }
+  if (rhs.docs.empty()) {
+    return std::move(lhs);
+  }
+  FlatDocHits out;
+  out.docs.reserve(lhs.docs.size() + rhs.docs.size());
+  out.hits.reserve(lhs.hits.size() + rhs.hits.size());
+  std::size_t i = 0U;
+  std::size_t j = 0U;
+  const auto append_one = [&](const FlatDocHits& src, const Fts5DocMatch& dm) {
+    const auto begin = static_cast<std::uint32_t>(out.hits.size());
+    const auto off = static_cast<std::ptrdiff_t>(dm.hit_begin);
+    const auto cnt = static_cast<std::ptrdiff_t>(dm.hit_count);
+    out.hits.insert(out.hits.end(), src.hits.begin() + off, src.hits.begin() + off + cnt);
+    out.docs.push_back(Fts5DocMatch{
+        .rowid = dm.rowid,
+        .hit_begin = begin,
+        .hit_count = dm.hit_count,
+    });
+  };
+  while (i < lhs.docs.size() && j < rhs.docs.size()) {
+    const Fts5DocMatch& ld = lhs.docs[i];
+    const Fts5DocMatch& rd = rhs.docs[j];
+    if (ld.rowid < rd.rowid) {
+      append_one(lhs, ld);
+      ++i;
+    } else if (rd.rowid < ld.rowid) {
+      append_one(rhs, rd);
+      ++j;
+    } else {
+      const auto begin = static_cast<std::uint32_t>(out.hits.size());
+      const auto l_off = static_cast<std::ptrdiff_t>(ld.hit_begin);
+      const auto l_cnt = static_cast<std::ptrdiff_t>(ld.hit_count);
+      const auto r_off = static_cast<std::ptrdiff_t>(rd.hit_begin);
+      const auto r_cnt = static_cast<std::ptrdiff_t>(rd.hit_count);
+      out.hits.insert(out.hits.end(), lhs.hits.begin() + l_off, lhs.hits.begin() + l_off + l_cnt);
+      out.hits.insert(out.hits.end(), rhs.hits.begin() + r_off, rhs.hits.begin() + r_off + r_cnt);
+      out.docs.push_back(Fts5DocMatch{
+          .rowid = ld.rowid,
+          .hit_begin = begin,
+          .hit_count = ld.hit_count + rd.hit_count,
+      });
+      ++i;
+      ++j;
+    }
+  }
+  while (i < lhs.docs.size()) {
+    append_one(lhs, lhs.docs[i++]);
+  }
+  while (j < rhs.docs.size()) {
+    append_one(rhs, rhs.docs[j++]);
+  }
+  return out;
+}
+
+void SubtractFlatDocHitsInPlace(FlatDocHits& lhs, const FlatDocHits& rhs) noexcept {
+  if (lhs.docs.empty() || rhs.docs.empty()) {
+    return;
+  }
+  std::size_t write = 0U;
+  std::size_t i = 0U;
+  std::size_t j = 0U;
+  while (i < lhs.docs.size() && j < rhs.docs.size()) {
+    if (lhs.docs[i].rowid < rhs.docs[j].rowid) {
+      lhs.docs[write++] = lhs.docs[i++];
+    } else if (rhs.docs[j].rowid < lhs.docs[i].rowid) {
+      ++j;
+    } else {
+      ++i;
+      ++j;
+    }
+  }
+  while (i < lhs.docs.size()) {
+    lhs.docs[write++] = lhs.docs[i++];
+  }
+  lhs.docs.resize(write);
+}
+
+[[nodiscard]] FlatDocHits EvalNode(const Fts5QueryNode& root, const Fts5InvertedIndex& index,
+                                   std::vector<std::size_t>& phrase_doc_freq) {
   struct EvalFrame {
     const Fts5QueryNode* node = nullptr;
     bool expanded = false;
@@ -791,7 +1010,7 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
 
   std::vector<EvalFrame> stack;
   stack.push_back(EvalFrame{.node = &root, .expanded = false});
-  std::vector<DocHitsMap> values;
+  std::vector<FlatDocHits> values;
 
   while (!stack.empty()) {
     EvalFrame& frame = stack.back();
@@ -817,36 +1036,20 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
     }
     const Fts5QueryNode::Kind kind = node.kind;
     stack.pop_back();
-    DocHitsMap rhs = std::move(values.back());
+    FlatDocHits rhs = std::move(values.back());
     values.pop_back();
-    DocHitsMap lhs = std::move(values.back());
+    FlatDocHits lhs = std::move(values.back());
     values.pop_back();
     if (kind == Fts5QueryNode::Kind::And) {
-      DocHitsMap out;
-      for (auto& [rowid, lhits] : lhs) {
-        const auto rit = rhs.find(rowid);
-        if (rit == rhs.end()) {
-          continue;
-        }
-        lhits.insert(lhits.end(), rit->second.begin(), rit->second.end());
-        out.emplace(rowid, std::move(lhits));
-      }
-      values.push_back(std::move(out));
+      values.push_back(IntersectFlatDocHits(lhs, rhs));
     } else if (kind == Fts5QueryNode::Kind::Or) {
-      for (auto& [rowid, rhits] : rhs) {
-        auto& dst = lhs[rowid];
-        dst.insert(dst.end(), rhits.begin(), rhits.end());
-      }
-      values.push_back(std::move(lhs));
+      values.push_back(UnionFlatDocHits(std::move(lhs), std::move(rhs)));
     } else {
-      for (const auto& [rowid, rhits] : rhs) {
-        static_cast<void>(rhits);
-        lhs.erase(rowid);
-      }
+      SubtractFlatDocHitsInPlace(lhs, rhs);
       values.push_back(std::move(lhs));
     }
   }
-  return values.empty() ? DocHitsMap{} : std::move(values.back());
+  return values.empty() ? FlatDocHits{} : std::move(values.back());
 }
 
 }  // namespace
@@ -896,20 +1099,27 @@ Fts5QueryEvalResult EvaluateFts5Query(const Fts5QueryNode& root, const Fts5Inver
                                       std::size_t num_columns) {
   static_cast<void>(num_columns);
   Fts5QueryEvalResult out{};
-  DocHitsMap matched = EvalNode(root, index, out.phrase_doc_freq);
-  out.docs.reserve(matched.size());
-  for (auto& [rowid, hits] : matched) {
-    std::ranges::sort(hits, [](const Fts5MatchHit& a, const Fts5MatchHit& b) noexcept {
-      if (a.col_index != b.col_index) {
-        return a.col_index < b.col_index;
+  FlatDocHits matched = EvalNode(root, index, out.phrase_doc_freq);
+  const auto hit_less = [](const Fts5MatchHit& a, const Fts5MatchHit& b) noexcept {
+    if (a.col_index != b.col_index) {
+      return a.col_index < b.col_index;
+    }
+    if (a.pos_start != b.pos_start) {
+      return a.pos_start < b.pos_start;
+    }
+    return a.pos_end < b.pos_end;
+  };
+  if (root.kind != Fts5QueryNode::Kind::Phrase) {
+    for (const Fts5DocMatch& dm : matched.docs) {
+      if (dm.hit_count > 1U) {
+        const auto off = static_cast<std::ptrdiff_t>(dm.hit_begin);
+        const auto cnt = static_cast<std::ptrdiff_t>(dm.hit_count);
+        std::sort(matched.hits.begin() + off, matched.hits.begin() + off + cnt, hit_less);
       }
-      if (a.pos_start != b.pos_start) {
-        return a.pos_start < b.pos_start;
-      }
-      return a.pos_end < b.pos_end;
-    });
-    out.docs.push_back(Fts5DocMatch{.rowid = rowid, .hits = std::move(hits)});
+    }
   }
+  out.docs = std::move(matched.docs);
+  out.hits = std::move(matched.hits);
   return out;
 }
 

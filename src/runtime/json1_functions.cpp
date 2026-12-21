@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -24,11 +25,7 @@ constexpr ByteCount kJsonMaxOutputBytes{1'000'000'000U};
 constexpr std::size_t kMaxFastJsonPathSteps = 16U;
 constexpr std::size_t kMaxFastJsonDepth = 64U;
 
-struct FastJsonPathStep {
-  std::string_view key{};
-  std::size_t array_index = 0U;
-  bool is_object_key = true;
-};
+using FastJsonPathStep = JsonbFastPathStep;
 
 [[nodiscard]] inline bool IsSimpleFastPathKeyChar(unsigned char c) noexcept {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
@@ -37,10 +34,14 @@ struct FastJsonPathStep {
 
 [[nodiscard]] bool TryParseFastJsonPath(std::string_view path,
                                         std::array<FastJsonPathStep, kMaxFastJsonPathSteps>& steps,
-                                        std::size_t& step_count) noexcept {
+                                        std::size_t& step_count,
+                                        bool allow_root_only = false) noexcept {
   step_count = 0U;
-  if (path.size() < 2U || path[0] != '$') {
+  if (path.empty() || path[0] != '$') {
     return false;
+  }
+  if (path.size() == 1U) {
+    return allow_root_only;
   }
   std::size_t pos = 1U;
   while (pos < path.size()) {
@@ -87,6 +88,40 @@ struct FastJsonPathStep {
     }
   }
   return step_count > 0U;
+}
+
+[[nodiscard]] bool TryParseFastArrowPath(const SqlValue& rhs,
+                                         std::array<FastJsonPathStep, kMaxFastJsonPathSteps>& steps,
+                                         std::size_t& step_count) noexcept {
+  step_count = 0U;
+  if (rhs.type() == SqlValueType::Text) {
+    const auto tv = rhs.text_value();
+    if (!tv.has_value() || tv->bytes().empty()) {
+      return false;
+    }
+    const std::string_view s = tv->bytes();
+    if (s[0] == '$') {
+      return TryParseFastJsonPath(s, steps, step_count, true);
+    }
+    steps[0] = FastJsonPathStep{.key = s, .array_index = 0U, .is_object_key = true};
+    step_count = 1U;
+    return true;
+  }
+  if (rhs.type() == SqlValueType::Integer) {
+    const auto iv = rhs.integer_value();
+    if (!iv.has_value() || *iv < 0 ||
+        static_cast<std::uint64_t>(*iv) > std::numeric_limits<std::size_t>::max()) {
+      return false;
+    }
+    steps[0] = FastJsonPathStep{
+        .key = {},
+        .array_index = static_cast<std::size_t>(*iv),
+        .is_object_key = false,
+    };
+    step_count = 1U;
+    return true;
+  }
+  return false;
 }
 
 class FastRfc8259ExtractScanner final {
@@ -638,8 +673,23 @@ class FastRfc8259ExtractScanner final {
   if (arguments[0].type() == SqlValueType::Null) {
     return SqlValue{};
   }
-  if (extract_sql_value && arguments[0].type() == SqlValueType::Text &&
-      arguments[1].type() == SqlValueType::Text) {
+  if (arguments[0].type() == SqlValueType::Blob) {
+    std::array<FastJsonPathStep, kMaxFastJsonPathSteps> steps{};
+    std::size_t step_count = 0U;
+    if (TryParseFastArrowPath(arguments[1], steps, step_count)) {
+      const auto blob = arguments[0].blob_value();
+      if (blob.has_value()) {
+        if (auto fast = TryFastExtractJsonb(
+                *blob, std::span<const FastJsonPathStep>{steps.data(), step_count},
+                extract_sql_value ? JsonbFastExtractKind::SqlScalar
+                                  : JsonbFastExtractKind::JsonText);
+            fast.has_value()) {
+          return std::move(*fast);
+        }
+      }
+    }
+  } else if (extract_sql_value && arguments[0].type() == SqlValueType::Text &&
+             arguments[1].type() == SqlValueType::Text) {
     if (auto fast = TryFastJsonExtractSinglePath(arguments[0], arguments[1]); fast.has_value()) {
       return std::move(*fast);
     }
@@ -892,6 +942,28 @@ Result<SqlValue> JsonTypeFunction(const ScalarFunctionContext& /*context*/,
     return std::unexpected(
         JsonFnError(ErrorCode::Generic, "wrong number of arguments to json_type()"));
   }
+  if (arguments[0].type() == SqlValueType::Blob) {
+    if (const auto blob = arguments[0].blob_value(); blob.has_value()) {
+      if (arguments.size() == 1U) {
+        if (auto fast = TryFastExtractJsonb(*blob, {}, JsonbFastExtractKind::TypeName);
+            fast.has_value()) {
+          return std::move(*fast);
+        }
+      } else if (arguments[1].type() == SqlValueType::Text) {
+        std::array<FastJsonPathStep, kMaxFastJsonPathSteps> steps{};
+        std::size_t step_count = 0U;
+        if (const auto tv = arguments[1].text_value();
+            tv.has_value() && TryParseFastJsonPath(tv->bytes(), steps, step_count, true)) {
+          if (auto fast = TryFastExtractJsonb(
+                  *blob, std::span<const FastJsonPathStep>{steps.data(), step_count},
+                  JsonbFastExtractKind::TypeName);
+              fast.has_value()) {
+            return std::move(*fast);
+          }
+        }
+      }
+    }
+  }
   auto doc_opt = ParseInputDocument(arguments[0]);
   if (!doc_opt.has_value()) {
     return std::unexpected(std::move(doc_opt.error()));
@@ -938,10 +1010,25 @@ Result<SqlValue> JsonExtractFunction(const ScalarFunctionContext& /*context*/,
   if (arguments.size() < 2U) {
     return SqlValue{};
   }
-  if (arguments.size() == 2U && arguments[0].type() == SqlValueType::Text &&
-      arguments[1].type() == SqlValueType::Text) {
-    if (auto fast = TryFastJsonExtractSinglePath(arguments[0], arguments[1]); fast.has_value()) {
-      return std::move(*fast);
+  if (arguments.size() == 2U && arguments[1].type() == SqlValueType::Text) {
+    if (arguments[0].type() == SqlValueType::Blob) {
+      std::array<FastJsonPathStep, kMaxFastJsonPathSteps> steps{};
+      std::size_t step_count = 0U;
+      const auto blob = arguments[0].blob_value();
+      const auto tv = arguments[1].text_value();
+      if (blob.has_value() && tv.has_value() &&
+          TryParseFastJsonPath(tv->bytes(), steps, step_count, true)) {
+        if (auto fast = TryFastExtractJsonb(
+                *blob, std::span<const FastJsonPathStep>{steps.data(), step_count},
+                JsonbFastExtractKind::SqlScalar);
+            fast.has_value()) {
+          return std::move(*fast);
+        }
+      }
+    } else if (arguments[0].type() == SqlValueType::Text) {
+      if (auto fast = TryFastJsonExtractSinglePath(arguments[0], arguments[1]); fast.has_value()) {
+        return std::move(*fast);
+      }
     }
   }
   auto doc_opt = ParseInputDocument(arguments[0]);
@@ -1133,6 +1220,27 @@ Result<SqlValue> JsonbExtractFunction(const ScalarFunctionContext& /*context*/,
                                       std::span<const SqlValue> arguments) {
   if (arguments.size() < 2U) {
     return SqlValue{};
+  }
+  if (arguments.size() == 2U && arguments[1].type() == SqlValueType::Text) {
+    if (arguments[0].type() == SqlValueType::Blob) {
+      std::array<FastJsonPathStep, kMaxFastJsonPathSteps> steps{};
+      std::size_t step_count = 0U;
+      const auto blob = arguments[0].blob_value();
+      const auto tv = arguments[1].text_value();
+      if (blob.has_value() && tv.has_value() &&
+          TryParseFastJsonPath(tv->bytes(), steps, step_count, true)) {
+        if (auto fast = TryFastExtractJsonb(
+                *blob, std::span<const FastJsonPathStep>{steps.data(), step_count},
+                JsonbFastExtractKind::SqlScalar);
+            fast.has_value()) {
+          return std::move(*fast);
+        }
+      }
+    } else if (arguments[0].type() == SqlValueType::Text) {
+      if (auto fast = TryFastJsonExtractSinglePath(arguments[0], arguments[1]); fast.has_value()) {
+        return std::move(*fast);
+      }
+    }
   }
   auto doc_opt = ParseInputDocument(arguments[0]);
   if (!doc_opt.has_value()) {
