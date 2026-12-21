@@ -1,3 +1,4 @@
+#include "modern_sqlite/session/write_session.hpp"
 #include "tests/unit/session/read_session_test_support.hpp"
 
 namespace modern_sqlite {
@@ -1636,6 +1637,92 @@ TEST(ReadSession, RecoversEitherTwoPassNullOrderCursorAfterAReadFailure) {
     EXPECT_EQ(0U, state->open_count);
     EXPECT_EQ(0U, state->live_count);
   }
+}
+
+TEST(ReadSession, RecyclingPrepareFinalizeDestructorAndDeepParenthesizedExecution) {
+  ReadSession session = TakeValue(ReadSession::Open(JoinedIndexFixturePath().string()));
+  // Repeated Prepare + Finalize exercises full recycled compiler/VM/statement storage.
+  for (int i = 0; i < 12; ++i) {
+    ReadStatement stmt =
+        PrepareStatement(session, "SELECT id FROM key_rows WHERE id=?1 ORDER BY id LIMIT 1");
+    RequireStatus(stmt.Bind(1, SqlValue::Integer(1)));
+    ASSERT_EQ(ReadStep::Row, TakeValue(stmt.Step()));
+    EXPECT_EQ(1, IntegerValue(stmt.row()[0]));
+    EXPECT_EQ(ReadStep::Done, TakeValue(stmt.Step()));
+    if (i % 2 == 0) {
+      RequireStatus(stmt.Finalize());
+      // Second Finalize after recycling must remain a harmless no-op.
+      RequireStatus(stmt.Finalize());
+    }
+    // Odd iterations exercise ~ReadStatement() recycling without explicit Finalize().
+  }
+
+  // Non-SELECT and EXPLAIN reject cleanly and return recycled SyntaxTree storage.
+  EXPECT_FALSE(session.Prepare(Utf8View{"CREATE TABLE t(x INT)"}).has_value());
+  EXPECT_FALSE(session.Prepare(Utf8View{"EXPLAIN SELECT 1"}).has_value());
+  const auto empty = TakeValue(session.Prepare(Utf8View{"   ;  "}));
+  EXPECT_FALSE(empty.statement.has_value());
+
+  // 256-deep nested parenthesized column executes accurately through Bind/Height unwrapping.
+  std::string deep = "SELECT ";
+  deep.append(256U, '(');
+  deep += "id";
+  deep.append(256U, ')');
+  deep += " FROM key_rows WHERE id=?1";
+  ReadStatement deep_stmt = PrepareStatement(session, deep);
+  RequireStatus(deep_stmt.Bind(1, SqlValue::Integer(2)));
+  ASSERT_EQ(ReadStep::Row, TakeValue(deep_stmt.Step()));
+  EXPECT_EQ(2, IntegerValue(deep_stmt.row()[0]));
+  EXPECT_EQ(ReadStep::Done, TakeValue(deep_stmt.Step()));
+  RequireStatus(deep_stmt.Finalize());
+
+  // Finalized statement preserves finalized diagnostic text even after recycling into pool.
+  const auto step_after_fin = deep_stmt.Step();
+  ASSERT_FALSE(step_after_fin.has_value());
+  EXPECT_EQ(ErrorCode::Misuse, step_after_fin.error().code());
+  EXPECT_NE(std::string_view{step_after_fin.error().message()}.find("finalized"),
+            std::string_view::npos);
+  const auto reset_after_fin = deep_stmt.Reset();
+  ASSERT_FALSE(reset_after_fin.has_value());
+  EXPECT_EQ(ErrorCode::Misuse, reset_after_fin.error().code());
+  EXPECT_NE(std::string_view{reset_after_fin.error().message()}.find("finalized"),
+            std::string_view::npos);
+
+  // Automatic schema reprepare on a parameterized ReadStatement must preserve parameter_names
+  // across repeated schema changes, Reset(), and Bind().
+  const TemporaryFile copy("read_session_reprepare_params", JoinedIndexFixturePath());
+  ReadSession rs = TakeValue(ReadSession::Open(copy.path().string()));
+  ReadStatement param_stmt =
+      PrepareStatement(rs, "SELECT id FROM key_rows WHERE id=:target_id LIMIT 1");
+  ASSERT_EQ(1U, param_stmt.parameter_count());
+  EXPECT_EQ(std::optional<std::string_view>{":target_id"}, param_stmt.parameter_name(1U));
+  EXPECT_EQ(1U, param_stmt.parameter_index(":target_id"));
+  RequireStatus(param_stmt.Bind(1U, SqlValue::Integer(1)));
+  ASSERT_EQ(ReadStep::Row, TakeValue(param_stmt.Step()));
+  EXPECT_EQ(1, IntegerValue(param_stmt.row()[0]));
+  EXPECT_EQ(ReadStep::Done, TakeValue(param_stmt.Step()));
+  RequireStatus(param_stmt.Reset());
+
+  const auto bump_schema = [&](std::string_view ddl) {
+    WriteSession writer = TakeValue(WriteSession::Open(copy.path().string()));
+    auto prep = TakeValue(writer.Prepare(Utf8View{ddl}));
+    ASSERT_TRUE(prep.statement.has_value());
+    ASSERT_EQ(WriteStep::Done, TakeValue(prep.statement->Step()));
+    RequireStatus(prep.statement->Finalize());
+  };
+
+  for (int bump = 1; bump <= 2; ++bump) {
+    bump_schema("CREATE TABLE schema_bump_" + std::to_string(bump) + "(x INT);");
+    ASSERT_EQ(ReadStep::Row, TakeValue(param_stmt.Step()));
+    EXPECT_EQ(bump, IntegerValue(param_stmt.row()[0]));
+    EXPECT_EQ(ReadStep::Done, TakeValue(param_stmt.Step()));
+    EXPECT_EQ(1U, param_stmt.parameter_count());
+    EXPECT_EQ(std::optional<std::string_view>{":target_id"}, param_stmt.parameter_name(1U));
+    EXPECT_EQ(1U, param_stmt.parameter_index(":target_id"));
+    RequireStatus(param_stmt.Reset());
+    RequireStatus(param_stmt.Bind(1U, SqlValue::Integer(bump + 1)));
+  }
+  RequireStatus(param_stmt.Finalize());
 }
 }  // namespace
 }  // namespace modern_sqlite

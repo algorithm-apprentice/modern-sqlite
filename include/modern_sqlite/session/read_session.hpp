@@ -57,6 +57,7 @@ class ReadStatement final {
   explicit ReadStatement(std::unique_ptr<Impl> impl) noexcept;
 
   std::unique_ptr<Impl> impl_;
+  bool finalized_ = false;
 };
 
 struct ReadPrepareOutput {

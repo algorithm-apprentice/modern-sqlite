@@ -2106,7 +2106,14 @@ TEST(ParserTest, LookaheadRingBufferQualifiedNamesAndExpressionFlags) {
   ASSERT_TRUE(with_param->tree.has_value());
   EXPECT_TRUE(with_param->tree->has_variables());
   EXPECT_FALSE(with_param->tree->has_subquery_expressions());
-  EXPECT_TRUE(with_param->tree->needs_construction_normalization());
+  EXPECT_FALSE(with_param->tree->needs_construction_normalization());
+
+  auto with_param_false = ParseOne(Utf8View{"SELECT a FROM t WHERE b = ? AND 0"});
+  ASSERT_TRUE(with_param_false.has_value());
+  ASSERT_TRUE(with_param_false->tree.has_value());
+  EXPECT_TRUE(with_param_false->tree->has_variables());
+  EXPECT_FALSE(with_param_false->tree->has_subquery_expressions());
+  EXPECT_TRUE(with_param_false->tree->needs_construction_normalization());
 
   auto with_subq = ParseOne(Utf8View{"SELECT (SELECT 1) FROM t WHERE a NOT IN (1, 2)"});
   ASSERT_TRUE(with_subq.has_value());
@@ -2250,6 +2257,90 @@ TEST(ParserTest, SingleBatchPrefixExplainRebaseAndFastFunctionPaths) {
     const auto& select = std::get<SelectStatement>(res->tree->statement());
     const auto& core = std::get<SelectCore>(select.first);
     ASSERT_EQ(static_cast<std::size_t>(pad) + 3U, core.result_columns.size());
+  }
+}
+
+TEST(Parser, IterativeMultiParenthesizedExpressionsPreserveAstSubqueriesTailsAndDepthLimits) {
+  // 1. Nested scalar parens with binary tails: ((1) + 2) and (((1) + 2) * 3).
+  for (const std::string_view sql : {
+           "SELECT ((1) + 2)",
+           "SELECT (((1) + 2) * 3)",
+           "SELECT ((SELECT 1))",
+           "SELECT ((SELECT 1) + 2)",
+           "SELECT (((SELECT 1) + 2) * 3)",
+       }) {
+    auto res = ParseOne(Utf8View{sql});
+    ASSERT_TRUE(res.has_value()) << sql;
+    ASSERT_TRUE(res->tree.has_value()) << sql;
+    EXPECT_EQ(sql.size(), res->next_offset.value());
+  }
+
+  // 2. 256-deep nested parenthesized identifier preserves exact 256 ParenthesizedExpression chain.
+  {
+    std::string deep = "SELECT ";
+    deep.append(256U, '(');
+    deep += "id";
+    deep.append(256U, ')');
+    deep += " FROM items WHERE id=?1";
+    auto res = ParseOne(Utf8View{deep});
+    ASSERT_TRUE(res.has_value());
+    ASSERT_TRUE(res->tree.has_value());
+    const auto& select = std::get<SelectStatement>(res->tree->statement());
+    const auto& core = std::get<SelectCore>(select.first);
+    ASSERT_EQ(1U, core.result_columns.size());
+    ExpressionId cur = core.result_columns[0].expression;
+    std::size_t paren_layers = 0U;
+    while (const auto* p =
+               std::get_if<ParenthesizedExpression>(&res->tree->expression(cur).payload)) {
+      cur = p->inner;
+      ++paren_layers;
+    }
+    EXPECT_EQ(256U, paren_layers);
+    EXPECT_TRUE(std::holds_alternative<IdentifierExpression>(res->tree->expression(cur).payload));
+  }
+
+  // 3. Malformed deep unclosed parens and row-value commas reject cleanly.
+  {
+    std::string unclosed = "SELECT ";
+    unclosed.append(256U, '(');
+    unclosed += "id";
+    auto res = ParseOne(Utf8View{unclosed});
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(ParseExpectation::RightParenthesis, res.error().expected);
+
+    auto comma = ParseOne(Utf8View{"SELECT ((1, 2))"});
+    ASSERT_FALSE(comma.has_value());
+    EXPECT_EQ(ParseErrorCode::UnsupportedSyntax, comma.error().code);
+
+    std::string too_deep = "SELECT ";
+    too_deep.append(1200U, '(');
+    too_deep += "id";
+    too_deep.append(1200U, ')');
+    auto depth_fail = ParseOne(Utf8View{too_deep});
+    ASSERT_FALSE(depth_fail.has_value());
+    EXPECT_EQ(ParseErrorCode::ParserDepthExceeded, depth_fail.error().code);
+  }
+
+  // 4. BinaryOperator::And only requests construction normalization when a potential false
+  //    constant (0, 0x0, FALSE, IS/IS NOT, IN, subquery) precedes it.
+  {
+    const auto plain_and = ParseOne(Utf8View{"SELECT a FROM t WHERE a >= 2 AND b > 10"});
+    ASSERT_TRUE(plain_and.has_value());
+    ASSERT_TRUE(plain_and->tree.has_value());
+    EXPECT_FALSE(plain_and->tree->needs_construction_normalization());
+
+    for (const std::string_view sql : {
+             "SELECT a FROM t WHERE a >= 2 AND 0",
+             "SELECT a FROM t WHERE 0x0 AND a >= 2",
+             "SELECT a FROM t WHERE a >= 2 AND FALSE",
+             "SELECT a FROM t WHERE a >= 2 AND false",
+             "SELECT a FROM t WHERE a IS NULL AND b > 10",
+         }) {
+      const auto norm = ParseOne(Utf8View{sql});
+      ASSERT_TRUE(norm.has_value()) << sql;
+      ASSERT_TRUE(norm->tree.has_value()) << sql;
+      EXPECT_TRUE(norm->tree->needs_construction_normalization()) << sql;
+    }
   }
 }
 

@@ -291,21 +291,47 @@ class Parser final {
     using Decayed = std::remove_cvref_t<Payload>;
     if constexpr (std::is_same_v<Decayed, VariableExpression>) {
       expression_flags_ |= SyntaxTree::kExprFlagHasVariable;
+    } else if constexpr (std::is_same_v<Decayed, LiteralExpression>) {
+      if (payload.kind == LiteralKind::False) {
+        has_potential_false_constant_ = true;
+      } else if (payload.kind == LiteralKind::Integer) {
+        const std::size_t begin = payload.token.begin().value();
+        const std::size_t len = payload.token.length().value();
+        const char ch = (len != 0U && begin < source_.size_bytes()) ? source_.data()[begin] : '\0';
+        if (ch < '1' || ch > '9') {
+          has_potential_false_constant_ = true;
+        }
+      }
+    } else if constexpr (std::is_same_v<Decayed, IdentifierExpression>) {
+      if (payload.name.parts.size() == 1U && payload.name.parts.front().length().value() == 5U) {
+        const std::size_t begin = payload.name.parts.front().begin().value();
+        if (begin < source_.size_bytes()) {
+          const char ch = source_.data()[begin];
+          if (ch == 'f' || ch == 'F') {
+            has_potential_false_constant_ = true;
+          }
+        }
+      }
     } else if constexpr (std::is_same_v<Decayed, SubqueryExpression>) {
       expression_flags_ |= SyntaxTree::kExprFlagHasSubquery;
       expression_flags_ |= SyntaxTree::kExprFlagNeedsNormalization;
+      has_potential_false_constant_ = true;
     } else if constexpr (std::is_same_v<Decayed, FunctionCallExpression>) {
       expression_flags_ |= SyntaxTree::kExprFlagHasFunctionCall;
       if (payload.arguments.size() > 8U || payload.filter.has_value() ||
           !payload.order_by.empty() || payload.over.has_value()) {
         expression_flags_ |= SyntaxTree::kExprFlagNeedsNormalization;
       }
-    } else if constexpr (std::is_same_v<Decayed, InExpression> ||
-                         std::is_same_v<Decayed, CollateExpression>) {
+    } else if constexpr (std::is_same_v<Decayed, InExpression>) {
+      expression_flags_ |= SyntaxTree::kExprFlagNeedsNormalization;
+      has_potential_false_constant_ = true;
+    } else if constexpr (std::is_same_v<Decayed, CollateExpression>) {
       expression_flags_ |= SyntaxTree::kExprFlagNeedsNormalization;
     } else if constexpr (std::is_same_v<Decayed, BinaryExpression>) {
-      if (payload.op == BinaryOperator::And || payload.op == BinaryOperator::Is ||
-          payload.op == BinaryOperator::IsNot) {
+      if (payload.op == BinaryOperator::Is || payload.op == BinaryOperator::IsNot) {
+        expression_flags_ |= SyntaxTree::kExprFlagNeedsNormalization;
+        has_potential_false_constant_ = true;
+      } else if (payload.op == BinaryOperator::And && has_potential_false_constant_) {
         expression_flags_ |= SyntaxTree::kExprFlagNeedsNormalization;
       }
     }
@@ -482,6 +508,7 @@ class Parser final {
   ParseOptions options_;
   ExplainMode explain_mode_ = ExplainMode::None;
   std::uint8_t expression_flags_ = 0U;
+  bool has_potential_false_constant_ = false;
   SyntaxTree::RecycledStorage* recycled_ = nullptr;
   mutable std::optional<ParseError> error_slot_{};
 };

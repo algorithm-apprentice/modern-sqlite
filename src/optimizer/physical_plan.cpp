@@ -966,9 +966,13 @@ class PhysicalPlanBuilder final {
     };
     const MappedNodes mapped{mapped_raw};
     const std::size_t core_count = cores.size();
+    struct SingleJoinedAggregateSlot {
+      std::optional<AggregateCorePlan> aggregate;
+      std::optional<JoinedCoreAccessAnalysis> joined;
+    };
     std::variant<std::monostate, std::optional<AggregateCorePlan>,
                  std::optional<NonjoinedCoreAccessAnalysis>,
-                 std::optional<JoinedCoreAccessAnalysis>>
+                 std::optional<JoinedCoreAccessAnalysis>, SingleJoinedAggregateSlot>
         single_core_slot;
     std::vector<std::optional<AggregateCorePlan>> multi_agg;
     std::vector<std::optional<NonjoinedCoreAccessAnalysis>> multi_nonjoined;
@@ -978,9 +982,12 @@ class PhysicalPlanBuilder final {
     std::span<std::optional<JoinedCoreAccessAnalysis>> joined_plans;
     const auto* single_select =
         core_count == 1U ? std::get_if<BoundSelectCore>(&cores[0]) : nullptr;
-    if (core_count == 1U && single_select != nullptr &&
-        !(single_select->aggregate.has_value() && single_select->table_sources.size() > 1U)) {
-      if (single_select->aggregate.has_value()) {
+    if (core_count == 1U && single_select != nullptr) {
+      if (single_select->aggregate.has_value() && single_select->table_sources.size() > 1U) {
+        auto& slot = single_core_slot.emplace<SingleJoinedAggregateSlot>();
+        aggregate_plans = std::span{&slot.aggregate, 1U};
+        joined_plans = std::span{&slot.joined, 1U};
+      } else if (single_select->aggregate.has_value()) {
         aggregate_plans =
             std::span{&single_core_slot.emplace<std::optional<AggregateCorePlan>>(), 1U};
       } else if (single_select->table_sources.size() > 1U) {

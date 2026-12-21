@@ -668,27 +668,39 @@ bool StatementBinder::OrdinaryNameCallbackContinues(ExpressionId id) const {
 }
 
 StatementBinder::BindingStepResult StatementBinder::BeginBinding(BindingFrame& frame) {
-  const ExpressionId id = frame.syntax;
-  const Expression& expression = tree_.expression(id);
+  const ExpressionId original_syntax = frame.syntax;
+  ExpressionId id = original_syntax;
   if (frame.scope.purpose == BindingPurpose::OrdinaryNames && ordinary_names_->error.has_value() &&
       !OrdinaryNameCallbackContinues(id)) {
     return BindingStep{AbortedNameWalk{}};
   }
-  if (!syntax_normalization_.empty()) {
-    const auto& cached = syntax_normalization_[id.value].construction_binding;
-    if (cached.has_value()) {
-      if (cached->value() >= impl_->expressions.size()) {
-        return CompleteBinding(
-            RejectExpression(BindErrorCode::InternalInvariant, expression.span,
-                             "VALUES construction binding is no longer retained"));
+  while (true) {
+    if (!syntax_normalization_.empty()) {
+      const auto& norm = syntax_normalization_[id.value];
+      if (norm.construction_binding.has_value()) {
+        if (norm.construction_binding->value() >= impl_->expressions.size()) {
+          return CompleteBinding(
+              RejectExpression(BindErrorCode::InternalInvariant, tree_.expression(id).span,
+                               "VALUES construction binding is no longer retained"));
+        }
+        return BindingStep{std::in_place_type<BoundExpressionId>, *norm.construction_binding};
       }
-      return BindingStep{std::in_place_type<BoundExpressionId>, *cached};
+      if (norm.constant != ParserConstant::None) {
+        return CompleteBinding(BindNormalizedExpression(id, frame.scope));
+      }
     }
+    const Expression& expr = tree_.expression(id);
+    if (const auto* paren = std::get_if<ParenthesizedExpression>(&expr.payload); paren != nullptr) {
+      id = paren->inner;
+      frame.syntax = id;
+      continue;
+    }
+    break;
   }
-  if (!syntax_normalization_.empty() &&
-      syntax_normalization_[id.value].constant != ParserConstant::None) {
-    return CompleteBinding(BindNormalizedExpression(id, frame.scope));
+  if (id != original_syntax) {
+    ActivateBindingExpression(id, frame.scope, frame.children_have_function);
   }
+  const Expression& expression = tree_.expression(id);
   if (expression.payload.valueless_by_exception()) {
     return CompleteBinding(BindUnsupportedExpression(id, frame.scope));
   }

@@ -1375,7 +1375,7 @@ void SyntaxTree::ReleaseStorageForReuse(RecycledStorage& storage) && noexcept {
       }
     }
   }
-  retain_vec(storage.expressions_, expressions_, 256U);
+  retain_vec(storage.expressions_, expressions_, 512U);
   if (auto* select = std::get_if<SelectStatement>(&statement_); select != nullptr) {
     harvest_select(*select);
   }

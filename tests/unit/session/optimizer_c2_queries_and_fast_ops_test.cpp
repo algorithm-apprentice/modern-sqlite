@@ -1474,6 +1474,68 @@ TEST(OptimizerC2ExecutionTest, HashGroupTextArenaRadixMixedTypesAndSpilledDistin
             (std::vector<std::int64_t>{}));
   EXPECT_EQ(query_text("SELECT cat FROM hg ORDER BY cat, id LIMIT 5000 OFFSET 398;"),
             (std::vector<std::string>{"category-0000013e", "category-0000013f"}));
+
+  // 5. Cold SELECT prepares alongside live FTS5 vtab (SyncConnectedVirtualTables zero-copy path)
+  //    plus dynamic vtab creation/drop invalidation.
+  ExecSql(db,
+          "CREATE VIRTUAL TABLE ft_sync USING fts5(body);"
+          "INSERT INTO ft_sync VALUES ('hello world');");
+  for (int i = 1; i <= 5; ++i) {
+    EXPECT_EQ(QueryIntCol(db, "SELECT score FROM hg WHERE id = " + std::to_string(i) + ";"),
+              (std::vector<std::int64_t>{i % 50}));
+  }
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM ft_sync WHERE ft_sync MATCH 'hello';"),
+            (std::vector<std::int64_t>{1}));
+  ExecSql(db,
+          "CREATE VIRTUAL TABLE ft_sync2 USING fts5(body);"
+          "INSERT INTO ft_sync2 VALUES ('alpha beta');");
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM ft_sync2 WHERE ft_sync2 MATCH 'alpha';"),
+            (std::vector<std::int64_t>{1}));
+  ExecSql(db, "DROP TABLE ft_sync2;");
+  EXPECT_FALSE(db.Prepare(Utf8View{"SELECT * FROM ft_sync2;"}).has_value());
+
+  // 6. Single-core JOIN + GROUP BY + ORDER BY exercises SingleJoinedAggregateSlot,
+  //    hash_groups trusted finalize, and AND without/with false constants end-to-end.
+  ExecSql(db,
+          "CREATE TABLE hj_left(id INTEGER PRIMARY KEY, region TEXT, tier INT);"
+          "CREATE TABLE hj_right(id INTEGER PRIMARY KEY, lid INT, amount INT, day INT);"
+          "CREATE INDEX idx_hj_r ON hj_right(lid, day);"
+          "INSERT INTO hj_left VALUES (1,'east',2),(2,'west',1),(3,'east',3);"
+          "INSERT INTO hj_right VALUES (1,1,10,15),(2,1,20,5),(3,2,99,20),(4,3,30,12);");
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT SUM(r.amount) FROM hj_left l JOIN hj_right r ON r.lid = l.id "
+                        "WHERE l.tier >= 2 AND r.day > 10 GROUP BY l.region ORDER BY l.region;"),
+            (std::vector<std::int64_t>{40}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT SUM(r.amount) FROM hj_left l JOIN hj_right r ON r.lid = l.id "
+                        "WHERE l.tier >= 2 AND 0 GROUP BY l.region ORDER BY l.region;"),
+            (std::vector<std::int64_t>{}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT SUM(r.amount) FROM hj_left l JOIN hj_right r ON r.lid = l.id "
+                        "WHERE l.tier >= 2 AND FALSE GROUP BY l.region ORDER BY l.region;"),
+            (std::vector<std::int64_t>{}));
+
+  // 7. Parenthesized deterministic 0-arg scalar function preserves has_function_flag / OP_Once
+  //    constant-function factoring through iterative ParenthesizedExpression unwrapping.
+  auto det0_calls = std::make_shared<int>(0);
+  const auto det0_fn = [](const ScalarFunctionContext&, std::span<const SqlValue>,
+                          void* user_data) -> Result<SqlValue> {
+    ++(*static_cast<int*>(user_data));
+    return SqlValue::Integer(77);
+  };
+  ASSERT_TRUE(db.RegisterScalarFunction("det0_once_probe", FunctionArity::Exact(0U),
+                                        FunctionDeterminism::Deterministic, det0_fn, det0_calls)
+                  .has_value());
+  for (const std::string_view sql : {
+           "SELECT (det0_once_probe()) FROM hg LIMIT 20;",
+           "SELECT (((det0_once_probe()))) FROM hg LIMIT 20;",
+       }) {
+    *det0_calls = 0;
+    const auto rows = QueryIntCol(db, sql);
+    ASSERT_EQ(20U, rows.size()) << sql;
+    EXPECT_EQ(77, rows.front()) << sql;
+    EXPECT_EQ(1, *det0_calls) << sql;
+  }
 }
 }  // namespace
 }  // namespace modern_sqlite

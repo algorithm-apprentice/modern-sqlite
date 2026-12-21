@@ -1621,14 +1621,15 @@ bool TryFinalizeTrustedSimpleRead(ProgramInput& input, ProgramLimits limits,
       input.mutation_result.publishes_changes ||
       input.mutation_result.publishes_last_insert_rowid || input.register_count > 64U ||
       input.cursors.size() > 32U ||
-      (input.sorters.size() + input.top_ns.size() + input.aggregates.size()) > 16U ||
+      (input.sorters.size() + input.top_ns.size() + input.aggregates.size() +
+       input.hash_groups.size()) > 16U ||
       max_bytes < (std::size_t{1} << 20U)) {
     return false;
   }
   const std::size_t empty_aux_sizes = input.write_cursors.size() | input.hash_joins.size() |
                                       input.windows.size() | input.conflict_deletes.size() |
                                       input.subroutines.size() | input.coroutines.size() |
-                                      input.relations.size() | input.hash_groups.size();
+                                      input.relations.size();
   const std::size_t aux_caps = input.write_cursors.capacity() | input.hash_joins.capacity() |
                                input.record_comparisons.capacity() | input.windows.capacity() |
                                input.conflict_deletes.capacity() | input.subroutines.capacity() |
@@ -1638,12 +1639,12 @@ bool TryFinalizeTrustedSimpleRead(ProgramInput& input, ProgramLimits limits,
   if (empty_aux_sizes != 0U || aux_caps > 64U) {
     return false;
   }
-  const std::size_t combined_sizes = insn_count | input.cursors.size() | input.sorters.size() |
-                                     input.top_ns.size() | input.record_comparisons.size() |
-                                     input.constants.size() | input.symbols.size() |
-                                     input.result_columns.size() | input.aggregates.size() |
-                                     static_cast<std::size_t>(input.register_count) |
-                                     static_cast<std::size_t>(input.parameter_count);
+  const std::size_t combined_sizes =
+      insn_count | input.cursors.size() | input.sorters.size() | input.top_ns.size() |
+      input.hash_groups.size() | input.record_comparisons.size() | input.constants.size() |
+      input.symbols.size() | input.result_columns.size() | input.aggregates.size() |
+      static_cast<std::size_t>(input.register_count) |
+      static_cast<std::size_t>(input.parameter_count);
   if (combined_sizes > 256U || input.once_site_count > insn_count ||
       limits.maximum_instructions < 256U || limits.maximum_registers < 256U ||
       limits.maximum_cursors < 512U || limits.maximum_sorters < 256U ||
@@ -1730,6 +1731,15 @@ bool TryFinalizeTrustedSimpleRead(ProgramInput& input, ProgramLimits limits,
       return false;
     }
     rb += top_n.key_columns.capacity() * sizeof(OrderingColumnMetadata);
+  }
+  for (const auto& hg : input.hash_groups) {
+    if (hg.key_columns.capacity() > 1024U || hg.aggregates.capacity() > 1024U ||
+        hg.aggregate_has_filter.capacity() > 1024U) {
+      return false;
+    }
+    rb += (hg.key_columns.capacity() * sizeof(OrderingColumnMetadata)) +
+          (hg.aggregates.capacity() * sizeof(AggregateDescriptor)) +
+          (hg.aggregate_has_filter.capacity() * sizeof(std::uint8_t));
   }
   for (const auto& cmp : input.record_comparisons) {
     if (cmp.key_columns.capacity() > 1024U) {
