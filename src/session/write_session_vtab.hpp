@@ -32,6 +32,7 @@ struct PendingVirtualTableEntry {
   std::uint64_t synced_data_version = 0U;
   std::uint64_t synced_mutation_generation = 0U;
   RootPageId shadow_root_page{};
+  std::vector<RootPageId> shadow_root_pages{};
 };
 
 struct VirtualTableTransactionState {
@@ -56,6 +57,7 @@ struct CreatedVirtualTableResult {
   std::uint64_t synced_data_version = 0U;
   std::uint64_t synced_mutation_generation = 0U;
   RootPageId shadow_root_page{};
+  std::vector<RootPageId> shadow_root_pages{};
 };
 
 [[nodiscard]] Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(

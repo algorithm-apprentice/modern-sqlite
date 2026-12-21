@@ -1653,5 +1653,225 @@ TEST(Fts5Test, FlatArenaEvaluatorGallopingBm25AndOrdinaryTableFastStepReset) {
   EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
 }
 
+TEST(Fts5Test, UnrelatedTableWritesSkipShadowReloadsWhileShadowAndExternalContentWritesReload) {
+  struct CountingShadowCursor final : VirtualTableCursor {
+    bool done = false;
+    std::int64_t val = 0;
+    explicit CountingShadowCursor(std::int64_t v) : val(v) {}
+    Status Filter(int, std::string_view, std::span<const SqlValue>) override {
+      done = false;
+      return {};
+    }
+    Status Next() override {
+      done = true;
+      return {};
+    }
+    bool Eof() const noexcept override { return done; }
+    Result<SqlValue> Column(std::size_t) override { return SqlValue::Integer(val); }
+    Result<std::int64_t> Rowid() override { return 1; }
+  };
+
+  struct CountingShadowTable final : VirtualTable {
+    std::string shadow_name;
+    VirtualTableSchema vschema;
+    std::shared_ptr<int> load_count;
+    std::int64_t last_loaded = 0;
+
+    CountingShadowTable(std::string_view table_name, std::shared_ptr<int> counter)
+        : shadow_name(std::string{table_name} + "_data"), load_count(std::move(counter)) {
+      vschema = *ParseVirtualTableSchemaSql("CREATE TABLE x(v INTEGER)");
+    }
+    const VirtualTableSchema& schema() const noexcept override { return vschema; }
+    Status BestIndex(VirtualTableIndexInfo&) override { return {}; }
+    Result<std::unique_ptr<VirtualTableCursor>> OpenCursor() override {
+      return std::make_unique<CountingShadowCursor>(last_loaded);
+    }
+    bool uses_shadow_tables() const noexcept override { return true; }
+    VirtualTableShadowPersistence shadow_persistence() const override {
+      VirtualTableShadowPersistence p{};
+      p.uses_shadow_tables = true;
+      p.primary_shadow_table = shadow_name;
+      VirtualTableShadowTableSpec spec{};
+      spec.name = shadow_name;
+      spec.create_sql = "CREATE TABLE \"" + shadow_name + "\"(id INTEGER PRIMARY KEY, v INTEGER)";
+      spec.column_count = 1U;
+      p.tables.push_back(std::move(spec));
+      return p;
+    }
+    Status LoadPersistedShadowState(const VirtualTableShadowSnapshot& snap) override {
+      ++(*load_count);
+      last_loaded = 0;
+      if (!snap.tables.empty() && !snap.tables[0].rows.empty() &&
+          !snap.tables[0].rows.back().columns.empty()) {
+        last_loaded = snap.tables[0].rows.back().columns[0].integer_value().value_or(0);
+      }
+      return {};
+    }
+  };
+
+  struct CountingShadowModule final : VirtualTableModule {
+    std::shared_ptr<int> load_count;
+    explicit CountingShadowModule(std::shared_ptr<int> counter) : load_count(std::move(counter)) {}
+    std::string_view name() const noexcept override { return "counting_shadow"; }
+    Result<std::shared_ptr<VirtualTable>> Create(std::string_view, std::string_view table_name,
+                                                 std::span<const std::string_view>) override {
+      return std::make_shared<CountingShadowTable>(table_name, load_count);
+    }
+    Result<std::shared_ptr<VirtualTable>> Connect(std::string_view, std::string_view table_name,
+                                                  std::span<const std::string_view>) override {
+      return std::make_shared<CountingShadowTable>(table_name, load_count);
+    }
+  };
+
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  auto load_count = std::make_shared<int>(0);
+  ASSERT_TRUE(db.RegisterVirtualTableModule(std::make_shared<CountingShadowModule>(load_count))
+                  .has_value());
+
+  ExecSql(db,
+          "CREATE TABLE oltp(id INTEGER PRIMARY KEY, v TEXT);"
+          "CREATE VIRTUAL TABLE cs USING counting_shadow;");
+  // Prime initial sync.
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 0);
+  const int baseline_loads = *load_count;
+
+  // Unrelated OLTP writes (autocommit + explicit transaction + UPSERT + TableScan DELETE) must NOT
+  // reload cs.
+  ExecSql(db,
+          "INSERT INTO oltp VALUES (1, 'a'), (2, 'b'), (4, 'd');"
+          "UPDATE oltp SET v = 'a2' WHERE id = 1;"
+          "INSERT INTO oltp VALUES (1, 'a3') ON CONFLICT(id) DO UPDATE SET v = excluded.v;"
+          "DELETE FROM oltp WHERE id = 2;"
+          "DELETE FROM oltp WHERE v = 'd';");
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 0);
+  EXPECT_EQ(*load_count, baseline_loads);
+
+  ExecSql(db,
+          "BEGIN;"
+          "INSERT INTO oltp VALUES (3, 'c');"
+          "UPDATE oltp SET v = 'c2' WHERE id = 3;"
+          "DELETE FROM oltp;"
+          "COMMIT;");
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 0);
+  EXPECT_EQ(*load_count, baseline_loads);
+
+  // Direct write to cs_data (the shadow table) MUST reload cs immediately.
+  ExecSql(db, "INSERT INTO cs_data VALUES (1, 42);");
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 42);
+  EXPECT_EQ(*load_count, baseline_loads + 1);
+
+  // Unrelated OLTP write after shadow write still causes zero reloads.
+  ExecSql(db, "INSERT INTO oltp VALUES (10, 'z'); UPDATE oltp SET v = 'z2' WHERE id = 10;");
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 42);
+  EXPECT_EQ(*load_count, baseline_loads + 1);
+
+  // ROLLBACK after modifying shadow table MUST reload cs back to 42.
+  ExecSql(db,
+          "BEGIN;"
+          "UPDATE cs_data SET v = 99 WHERE id = 1;");
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 99);
+  EXPECT_EQ(*load_count, baseline_loads + 2);
+  ExecSql(db, "ROLLBACK;");
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 42);
+  EXPECT_EQ(*load_count, baseline_loads + 3);
+
+  // P0 #3 regression: INSERT OR ROLLBACK transaction-scope rollback MUST invalidate cs so it
+  // reloads 42 instead of retaining uncommitted 77.
+  ExecSql(db,
+          "CREATE TABLE uniq_tbl(id INTEGER PRIMARY KEY);"
+          "INSERT INTO uniq_tbl VALUES (1);"
+          "BEGIN;"
+          "UPDATE cs_data SET v = 77 WHERE id = 1;");
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 77);
+  {
+    auto p = db.Prepare(Utf8View{"INSERT OR ROLLBACK INTO uniq_tbl VALUES (1);"});
+    ASSERT_TRUE(p.has_value());
+    ASSERT_TRUE(p->statement.has_value());
+    EXPECT_FALSE(p->statement->Step().has_value());
+    [[maybe_unused]] const Status fin = p->statement->Finalize();
+  }
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 42);
+
+  // P0 #1 regression: k unrelated writes + autocommit FTS5 insert + k direct shadow writes must
+  // NOT collide mutation_generation vs shadow_vtab_mutation_generation and miss reload.
+  ExecSql(db,
+          "CREATE VIRTUAL TABLE fts_p0 USING fts5(body);"
+          "INSERT INTO oltp VALUES (20, 'x');"
+          "INSERT INTO oltp VALUES (21, 'y');"
+          "INSERT INTO fts_p0(rowid, body) VALUES (1, 'original');"
+          "UPDATE fts_p0_content SET c0 = 'v1' WHERE id = 1;"
+          "UPDATE fts_p0_content SET c0 = 'v2' WHERE id = 1;");
+  EXPECT_EQ(QueryRows(db, "SELECT body FROM fts_p0 WHERE fts_p0 MATCH 'original';")[0][0]
+                .text_value()
+                ->bytes(),
+            "v2");
+
+  // P0 #2 regression (a): vtab mutation + direct shadow write in same transaction + COMMIT.
+  ExecSql(db,
+          "BEGIN;"
+          "INSERT INTO fts_p0(rowid, body) VALUES (2, 'second');"
+          "UPDATE fts_p0_content SET c0 = 'mutated_in_tx' WHERE id = 1;"
+          "COMMIT;");
+  EXPECT_EQ(QueryRows(db, "SELECT body FROM fts_p0 WHERE fts_p0 MATCH 'original';")[0][0]
+                .text_value()
+                ->bytes(),
+            "mutated_in_tx");
+
+  // P0 #2 regression (b): vtab mutation + CREATE INDEX on shadow table in tx + COMMIT + DELETE.
+  ExecSql(db,
+          "BEGIN;"
+          "INSERT INTO fts_p0(rowid, body) VALUES (3, 'third');"
+          "CREATE INDEX idx_fts_p0_c0 ON fts_p0_content(c0);"
+          "COMMIT;"
+          "DELETE FROM fts_p0_content WHERE c0 = 'third';");
+  EXPECT_EQ(QueryRows(db, "SELECT body FROM fts_p0 WHERE fts_p0 MATCH 'third';")[0][0].type(),
+            SqlValueType::Null);
+
+  // External-content FTS5 table MUST still refresh when its external content table is updated,
+  // AND reload direct shadow-table writes after mid-tx SELECT + COMMIT (P0 #2c).
+  ExecSql(db,
+          "CREATE TABLE ext_src(id INTEGER PRIMARY KEY, body TEXT);"
+          "INSERT INTO ext_src VALUES (1, 'hello world');"
+          "CREATE VIRTUAL TABLE ext_fts USING fts5(body, content='ext_src', content_rowid='id');"
+          "INSERT INTO ext_fts(ext_fts) VALUES('rebuild');");
+  EXPECT_EQ(QueryRows(db, "SELECT body FROM ext_fts WHERE ext_fts MATCH 'hello';")[0][0]
+                .text_value()
+                ->bytes(),
+            "hello world");
+  ExecSql(db, "UPDATE ext_src SET body = 'updated content' WHERE id = 1;");
+  EXPECT_EQ(QueryRows(db, "SELECT body FROM ext_fts WHERE ext_fts MATCH 'hello';")[0][0]
+                .text_value()
+                ->bytes(),
+            "updated content");
+  ExecSql(db,
+          "BEGIN;"
+          "INSERT INTO ext_src VALUES (2, 'second ext');"
+          "INSERT INTO ext_fts(rowid, body) VALUES (2, 'second ext');"
+          "UPDATE ext_fts_config SET v = 999 WHERE k = 'version';");
+  EXPECT_EQ(QueryRows(db, "SELECT body FROM ext_fts WHERE ext_fts MATCH 'hello';")[0][0]
+                .text_value()
+                ->bytes(),
+            "updated content");
+  ExecSql(db, "COMMIT;");
+  {
+    auto bad = db.Prepare(Utf8View{"SELECT body FROM ext_fts WHERE ext_fts MATCH 'hello';"});
+    ASSERT_TRUE(bad.has_value());
+    ASSERT_TRUE(bad->statement.has_value());
+    auto st = bad->statement->Step();
+    ASSERT_FALSE(st.has_value());
+    EXPECT_EQ(st.error().code(), ErrorCode::Corruption);
+    [[maybe_unused]] const Status fin = bad->statement->Finalize();
+  }
+  ExecSql(db, "UPDATE ext_fts_config SET v = 4 WHERE k = 'version';");
+  EXPECT_EQ(QueryRows(db, "SELECT body FROM ext_fts WHERE ext_fts MATCH 'hello';")[0][0]
+                .text_value()
+                ->bytes(),
+            "updated content");
+  EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
+}
+
 }  // namespace
 }  // namespace modern_sqlite

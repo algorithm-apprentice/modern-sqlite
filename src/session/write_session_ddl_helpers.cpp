@@ -29,7 +29,7 @@ Status WriteStatement::Impl::SyncShadowTablesIfCurrentSchema(WriteSession::State
   }
   const std::uint64_t live_data_version = state.pager->data_version();
   if (!state.registrations.NeedsShadowVirtualTableSync(live_data_version,
-                                                       state.mutation_generation)) {
+                                                       state.shadow_vtab_mutation_generation)) {
     return {};
   }
   const std::uint32_t live_cookie =
@@ -43,7 +43,7 @@ Status WriteStatement::Impl::SyncShadowTablesIfCurrentSchema(WriteSession::State
       state.pager->header() != nullptr ? state.pager->header()->schema_format() : 4U;
   return state.registrations.SyncConnectedVirtualTables(
       state.catalog, state.database, fmt, live_data_version, state.vtab_tx.touched,
-      state.mutation_generation, &state.temporary_storage);
+      state.shadow_vtab_mutation_generation, &state.temporary_storage);
 }
 
 Status WriteStatement::Impl::SyncVirtualTablesBeforeCommit(WriteSession::State& state) {

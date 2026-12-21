@@ -166,6 +166,7 @@ Status WriteStatement::Impl::ExecuteTransactionCommand() {
               [[maybe_unused]] const Status rb = stmt.state->coordinator.Rollback();
               stmt.state->ResetTransactionForeignKeyState(true);
               ++stmt.state->mutation_generation;
+              ++stmt.state->shadow_vtab_mutation_generation;
               ++stmt.state->blob_invalidation_generation;
               InvokeRollbackHookIfSet(stmt.state->tx_hooks);
               return commit_ok;
@@ -174,6 +175,9 @@ Status WriteStatement::Impl::ExecuteTransactionCommand() {
           Status committed = stmt.state->coordinator.Commit();
           if (committed.has_value()) {
             Status ex_committed = stmt.state->attached_dbs.CommitTransaction();
+            if (!stmt.state->vtab_tx.touched.empty()) {
+              ++stmt.state->shadow_vtab_mutation_generation;
+            }
             CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
             stmt.state->ResetTransactionForeignKeyState(false);
             ++stmt.state->mutation_generation;
@@ -189,6 +193,7 @@ Status WriteStatement::Impl::ExecuteTransactionCommand() {
             RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
             stmt.state->ResetTransactionForeignKeyState(true);
             ++stmt.state->mutation_generation;
+            ++stmt.state->shadow_vtab_mutation_generation;
             ++stmt.state->blob_invalidation_generation;
             InvokeRollbackHookIfSet(stmt.state->tx_hooks);
             if (!stmt.state->attached_dbs.empty()) {
@@ -212,6 +217,7 @@ Status WriteStatement::Impl::ExecuteTransactionCommand() {
             if (rolled.has_value() || stmt.state->coordinator.autocommit()) {
               stmt.state->ResetTransactionForeignKeyState(true);
               ++stmt.state->mutation_generation;
+              ++stmt.state->shadow_vtab_mutation_generation;
               ++stmt.state->blob_invalidation_generation;
               InvokeRollbackHookIfSet(stmt.state->tx_hooks);
               if (!stmt.state->attached_dbs.empty()) {
@@ -309,12 +315,16 @@ Status WriteStatement::Impl::ExecuteTransactionCommand() {
           }
           if (stmt.state->coordinator.autocommit()) {
             if (released.has_value()) {
+              if (!stmt.state->vtab_tx.touched.empty()) {
+                ++stmt.state->shadow_vtab_mutation_generation;
+              }
               CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
               stmt.state->ResetTransactionForeignKeyState(false);
             } else {
               [[maybe_unused]] const Status ex_rb = stmt.state->attached_dbs.RollbackTransaction();
               RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
               stmt.state->ResetTransactionForeignKeyState(true);
+              ++stmt.state->shadow_vtab_mutation_generation;
             }
           }
           if (!released.has_value()) {
@@ -327,6 +337,7 @@ Status WriteStatement::Impl::ExecuteTransactionCommand() {
           Status ex_rolled{};
           if (rolled.has_value()) {
             ++stmt.state->mutation_generation;
+            ++stmt.state->shadow_vtab_mutation_generation;
             ++stmt.state->blob_invalidation_generation;
             ex_rolled = stmt.state->attached_dbs.RollbackTo(Utf8View{command.name});
             if (!stmt.state->attached_dbs.empty()) {
@@ -572,6 +583,7 @@ Result<WriteStep> WriteStatement::Impl::StepVacuum() {
       ++stmt.state->catalog_generation;
       InvalidateCatalog(*stmt.state);
       ++stmt.state->mutation_generation;
+      ++stmt.state->shadow_vtab_mutation_generation;
       stmt.state->prepared_cache.Clear();
       if (cmd.database_index == kMainDatabaseIndex) {
         if (auto cleared = stmt.state->registrations.ClearConnectedVirtualTables();
@@ -630,6 +642,10 @@ Result<WriteStep> WriteStatement::Impl::FinishSteppedExecution(Result<VmStep> st
     }
     if (stmt.execution->program->transaction_access() == ProgramTransactionAccess::Write) {
       ++stmt.state->mutation_generation;
+      if (stmt.state->foreign_keys ||
+          stmt.state->registrations.MayTouchShadowTables(*stmt.execution->program)) {
+        ++stmt.state->shadow_vtab_mutation_generation;
+      }
     }
     stmt.active_fast_statement.reset();
     stmt.lifecycle = StatementState::Done;

@@ -98,7 +98,8 @@ class SessionRegistrationTable final {
                                                 std::shared_ptr<VirtualTable> instance,
                                                 std::uint64_t data_version = 0U,
                                                 RootPageId shadow_root_page = {},
-                                                std::uint64_t mutation_generation = 0U);
+                                                std::uint64_t mutation_generation = 0U,
+                                                std::vector<RootPageId> shadow_root_pages = {});
   struct ShadowSyncStamp {
     std::uint64_t data_version = 0U;
     std::uint64_t mutation_generation = 0U;
@@ -119,10 +120,12 @@ class SessionRegistrationTable final {
     std::uint64_t synced_data_version = 0U;
     std::uint64_t synced_mutation_generation = 0U;
     RootPageId shadow_root_page{};
+    std::vector<RootPageId> shadow_root_pages{};
   };
   [[nodiscard]] std::optional<ConnectedVirtualTableSnapshot> FindConnectedVirtualTableSnapshot(
       std::string_view table_name) const;
   [[nodiscard]] bool has_shadow_tables() const noexcept { return has_shadow_tables_; }
+  [[nodiscard]] bool MayTouchShadowTables(const BytecodeProgram& program) const noexcept;
   [[nodiscard]] bool has_connected_virtual_tables() const noexcept {
     return !connected_tables_.empty();
   }
@@ -166,8 +169,10 @@ class SessionRegistrationTable final {
     std::uint64_t synced_data_version = 0U;
     std::uint64_t synced_mutation_generation = 0U;
     RootPageId shadow_root_page{};
+    std::vector<RootPageId> shadow_root_pages{};
   };
 
+  void RefreshShadowFlags() noexcept;
   [[nodiscard]] Status RebuildSnapshot();
 
   std::uint64_t next_generation_ = 1U;
@@ -182,6 +187,7 @@ class SessionRegistrationTable final {
   std::vector<std::string> connecting_vtabs_;
   std::shared_ptr<const EponymousTableResolver> fallback_eponymous_resolver_;
   bool has_shadow_tables_ = false;
+  bool has_external_content_shadow_tables_ = false;
   std::shared_ptr<const SessionRegistrationSnapshot> fallback_snapshot_;
   std::shared_ptr<const SessionRegistrationSnapshot> snapshot_;
 };

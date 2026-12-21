@@ -217,6 +217,7 @@ Result<WriteStep> WriteStatement::Impl::StepDropObject(bool already_recompiled) 
               .synced_data_version = dropped_vtab_snap->synced_data_version,
               .synced_mutation_generation = dropped_vtab_snap->synced_mutation_generation,
               .shadow_root_page = dropped_vtab_snap->shadow_root_page,
+              .shadow_root_pages = dropped_vtab_snap->shadow_root_pages,
           });
         }
       }
@@ -295,15 +296,16 @@ Result<WriteStep> WriteStatement::Impl::StepCreateVirtualTable(bool already_reco
     const std::uint32_t fmt =
         stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_format() : 4U;
     auto created = ExecuteCreateVirtualTable(
-        *stmt.cold->create_vtab, CreateVirtualTableContext{
-                                     .pager = stmt.state->pager,
-                                     .database = stmt.state->database,
-                                     .writer = acquired->writer,
-                                     .schema_format = fmt,
-                                     .mutation_generation = stmt.state->mutation_generation,
-                                     .catalog = stmt.state->catalog,
-                                     .registrations = &stmt.state->registrations,
-                                 });
+        *stmt.cold->create_vtab,
+        CreateVirtualTableContext{
+            .pager = stmt.state->pager,
+            .database = stmt.state->database,
+            .writer = acquired->writer,
+            .schema_format = fmt,
+            .mutation_generation = stmt.state->shadow_vtab_mutation_generation,
+            .catalog = stmt.state->catalog,
+            .registrations = &stmt.state->registrations,
+        });
     if (!created.has_value()) {
       return FailRollbackCombined(stmt, std::move(created.error()),
                                   "CREATE VIRTUAL TABLE rollback");
@@ -337,6 +339,7 @@ Result<WriteStep> WriteStatement::Impl::StepCreateVirtualTable(bool already_reco
           .synced_data_version = created->synced_data_version,
           .synced_mutation_generation = created->synced_mutation_generation,
           .shadow_root_page = created->shadow_root_page,
+          .shadow_root_pages = created->shadow_root_pages,
       });
     }
     if (!acquired->no_op) {
@@ -432,7 +435,7 @@ Result<WriteStep> WriteStatement::Impl::StepVirtualTableMutation(bool already_re
               stmt.state->registrations.StampShadowVirtualTableSynced(
                   SessionRegistrationTable::ShadowSyncStamp{
                       .data_version = stmt.state->pager->data_version(),
-                      .mutation_generation = stmt.state->mutation_generation,
+                      .mutation_generation = stmt.state->shadow_vtab_mutation_generation,
                   },
                   stmt.state->vtab_tx.touched);
               CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
@@ -486,7 +489,7 @@ Result<WriteStep> WriteStatement::Impl::StepVirtualTableMutation(bool already_re
           stmt.state->registrations.StampShadowVirtualTableSynced(
               SessionRegistrationTable::ShadowSyncStamp{
                   .data_version = stmt.state->pager->data_version(),
-                  .mutation_generation = stmt.state->mutation_generation,
+                  .mutation_generation = stmt.state->shadow_vtab_mutation_generation,
               },
               stmt.state->vtab_tx.touched);
           CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
@@ -718,6 +721,7 @@ Result<WriteStep> WriteStatement::Impl::StepTriggered(bool already_recompiled) {
       }
       stmt_vtab_sp.Release();
       ++stmt.state->mutation_generation;
+      ++stmt.state->shadow_vtab_mutation_generation;
       stmt.success_pending = true;
       stmt.cold->returning_rows = std::move(outcome->returning_rows);
       stmt.cold->returning_row_index = 0U;
