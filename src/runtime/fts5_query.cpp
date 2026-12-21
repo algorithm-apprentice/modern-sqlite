@@ -978,7 +978,7 @@ void AppendPostingsToFlatDocHits(std::span<const Fts5Posting> postings,
   return out;
 }
 
-void SubtractFlatDocHitsInPlace(FlatDocHits& lhs, const FlatDocHits& rhs) noexcept {
+void SubtractFlatDocHitsInPlace(FlatDocHits& lhs, const FlatDocHits& rhs) {
   if (lhs.docs.empty() || rhs.docs.empty()) {
     return;
   }
@@ -998,7 +998,7 @@ void SubtractFlatDocHitsInPlace(FlatDocHits& lhs, const FlatDocHits& rhs) noexce
   while (i < lhs.docs.size()) {
     lhs.docs[write++] = lhs.docs[i++];
   }
-  lhs.docs.resize(write);
+  lhs.docs.erase(lhs.docs.begin() + static_cast<std::ptrdiff_t>(write), lhs.docs.end());
 }
 
 [[nodiscard]] FlatDocHits EvalNode(const Fts5QueryNode& root, const Fts5InvertedIndex& index,
