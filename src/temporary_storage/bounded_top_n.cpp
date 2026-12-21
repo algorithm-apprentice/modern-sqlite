@@ -49,13 +49,21 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
     None = 0,
     Integer = 1,
     Real = 2,
+    TextBinary = 3,
+    Blob = 4,
   };
 
   struct FastPrimaryKey {
     FastKeyKind kind = FastKeyKind::None;
     std::int64_t int_val = 0;
     double real_val = 0.0;
+    std::uint32_t bytes_offset = 0;
+    std::uint32_t bytes_size = 0;
   };
+
+  [[nodiscard]] static bool IsFastNumeric(FastKeyKind kind) noexcept {
+    return kind == FastKeyKind::Integer || kind == FastKeyKind::Real;
+  }
 
   [[nodiscard]] static FastPrimaryKey ExtractFastKey(const SqlValue& value) noexcept {
     if (value.type() == SqlValueType::Integer) {
@@ -76,8 +84,9 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
     return FastPrimaryKey{};
   }
 
-  [[nodiscard]] static FastPrimaryKey ExtractFastKeyFromField(
-      const RecordFieldView& field) noexcept {
+  [[nodiscard]] static FastPrimaryKey ExtractFastKeyFromField(const RecordFieldView& field,
+                                                              ByteView record,
+                                                              bool key0_is_binary) noexcept {
     if (field.type() == SqlValueType::Integer) {
       return FastPrimaryKey{
           .kind = FastKeyKind::Integer,
@@ -91,6 +100,45 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
             .kind = FastKeyKind::Real,
             .real_val = real,
         };
+      }
+    }
+    if (field.type() == SqlValueType::Text && key0_is_binary) {
+      if (const auto tv = field.text_value(); tv.has_value()) {
+        const auto* const ptr = reinterpret_cast<const std::byte*>(tv->bytes().data());
+        const std::size_t sz = tv->bytes().size();
+        if (sz == 0U) {
+          return FastPrimaryKey{.kind = FastKeyKind::TextBinary};
+        }
+        if (ptr >= record.data() && ptr <= record.data() + record.size()) {
+          const auto off = static_cast<std::size_t>(ptr - record.data());
+          if (sz <= record.size() - off && off <= std::numeric_limits<std::uint32_t>::max() &&
+              sz <= std::numeric_limits<std::uint32_t>::max()) {
+            return FastPrimaryKey{
+                .kind = FastKeyKind::TextBinary,
+                .bytes_offset = static_cast<std::uint32_t>(off),
+                .bytes_size = static_cast<std::uint32_t>(sz),
+            };
+          }
+        }
+      }
+    }
+    if (field.type() == SqlValueType::Blob) {
+      if (const auto bv = field.blob_value(); bv.has_value()) {
+        const std::size_t sz = bv->size();
+        if (sz == 0U) {
+          return FastPrimaryKey{.kind = FastKeyKind::Blob};
+        }
+        if (bv->data() >= record.data() && bv->data() <= record.data() + record.size()) {
+          const auto off = static_cast<std::size_t>(bv->data() - record.data());
+          if (sz <= record.size() - off && off <= std::numeric_limits<std::uint32_t>::max() &&
+              sz <= std::numeric_limits<std::uint32_t>::max()) {
+            return FastPrimaryKey{
+                .kind = FastKeyKind::Blob,
+                .bytes_offset = static_cast<std::uint32_t>(off),
+                .bytes_size = static_cast<std::uint32_t>(sz),
+            };
+          }
+        }
       }
     }
     return FastPrimaryKey{};
@@ -131,6 +179,7 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
     std::optional<RecordView> current_record;
     bool single_key = false;
     bool single_int_desc = false;
+    bool key0_is_binary = false;
     bool sorted = false;
   };
 
@@ -176,12 +225,18 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
         physical_file_mode(file_mode) {}
 
   ~Impl() override {
+    ClearFastThreshold();
     if (pending_after_eviction && btree.has_value()) {
       btree->root.MarkStatementFailed();
     }
     ClearTransient();
     heap.reset();
     memory_account.reset();
+  }
+
+  void ClearFastThreshold() noexcept {
+    fast_threshold.kind = TopNFastThresholdKind::None;
+    fast_threshold.bytes_key = {};
   }
 
   [[nodiscard]] ByteCount reclaimable_bytes() const noexcept override {
@@ -196,11 +251,25 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
 
   [[nodiscard]] bool HeapEntryBetter(const HeapBackend& hb, const HeapEntry& a,
                                      const HeapEntry& b) const noexcept {
-    if (a.fast_key.kind != FastKeyKind::None && b.fast_key.kind != FastKeyKind::None) {
+    if (IsFastNumeric(a.fast_key.kind) && IsFastNumeric(b.fast_key.kind)) {
       const std::weak_ordering ord = CompareFastNumeric(a.fast_key, b.fast_key);
       if (ord != std::weak_ordering::equivalent) {
         return hb.single_int_desc ? (ord == std::weak_ordering::greater)
                                   : (ord == std::weak_ordering::less);
+      }
+      if (hb.single_key) {
+        return a.sequence < b.sequence;
+      }
+    } else if ((a.fast_key.kind == FastKeyKind::TextBinary &&
+                b.fast_key.kind == FastKeyKind::TextBinary) ||
+               (a.fast_key.kind == FastKeyKind::Blob && b.fast_key.kind == FastKeyKind::Blob)) {
+      const std::string_view sa =
+          AsStringView(a.record.view().subspan(a.fast_key.bytes_offset, a.fast_key.bytes_size));
+      const std::string_view sb =
+          AsStringView(b.record.view().subspan(b.fast_key.bytes_offset, b.fast_key.bytes_size));
+      const int cmp = sa.compare(sb);
+      if (cmp != 0) {
+        return hb.single_int_desc ? (cmp > 0) : (cmp < 0);
       }
       if (hb.single_key) {
         return a.sequence < b.sequence;
@@ -296,8 +365,8 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
       }
     }
     const std::size_t bytes = src.retained_bytes;
+    ClearFastThreshold();
     heap.reset();
-    fast_threshold.kind = TopNFastThresholdKind::None;
     if (bytes != 0U) {
       const auto released = Account().Release(ByteCount{bytes});
       if (!released.has_value()) {
@@ -527,7 +596,7 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
     if (state != BoundedTopNState::Writing || !heap.has_value() || maximum_records == 0U ||
         heap->entries.size() != maximum_records ||
         temporary_storage_detail::StatementStorageAccess::Failed(*statement_state)) {
-      fast_threshold.kind = TopNFastThresholdKind::None;
+      ClearFastThreshold();
       return;
     }
     const HeapBackend& hb = *heap;
@@ -535,6 +604,7 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
     fast_threshold.multi_key = !hb.single_key;
     fast_threshold.statement_failed =
         temporary_storage_detail::StatementStorageAccess::FailedFlag(*statement_state);
+    fast_threshold.bytes_key = {};
     if (fk.kind == FastKeyKind::Real && !std::isnan(fk.real_val)) {
       fast_threshold.kind =
           hb.single_int_desc ? TopNFastThresholdKind::RealDesc : TopNFastThresholdKind::RealAsc;
@@ -543,6 +613,16 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
       fast_threshold.kind =
           hb.single_int_desc ? TopNFastThresholdKind::Int64Desc : TopNFastThresholdKind::Int64Asc;
       fast_threshold.int_key = fk.int_val;
+    } else if (fk.kind == FastKeyKind::TextBinary && hb.key0_is_binary) {
+      fast_threshold.kind = hb.single_int_desc ? TopNFastThresholdKind::TextBinaryDesc
+                                               : TopNFastThresholdKind::TextBinaryAsc;
+      fast_threshold.bytes_key =
+          hb.entries[0].record.view().subspan(fk.bytes_offset, fk.bytes_size);
+    } else if (fk.kind == FastKeyKind::Blob) {
+      fast_threshold.kind =
+          hb.single_int_desc ? TopNFastThresholdKind::BlobDesc : TopNFastThresholdKind::BlobAsc;
+      fast_threshold.bytes_key =
+          hb.entries[0].record.view().subspan(fk.bytes_offset, fk.bytes_size);
     } else {
       fast_threshold.kind = TopNFastThresholdKind::None;
     }
@@ -646,6 +726,7 @@ Result<BoundedTopN> BoundedTopN::Create(const RecordSorterDescriptor& descriptor
         impl->heap->single_key = (descriptor.key_field_count == 1U);
         impl->heap->single_int_desc =
             descriptor.key_columns[0].direction() == IndexSortDirection::Descending;
+        impl->heap->key0_is_binary = (&descriptor.key_columns[0].collation() == &BinaryCollation());
         impl->heap->comparison_keys.reserve(descriptor.key_field_count);
         for (std::size_t index = 0U; index < descriptor.key_field_count; ++index) {
           impl->heap->comparison_keys.push_back(RecordValueComparisonKey{
@@ -857,14 +938,43 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
   if (impl_->heap.has_value()) {
     Impl::HeapBackend& hb = *impl_->heap;
     if (hb.entries.size() == impl_->maximum_records) {
-      const Impl::FastPrimaryKey cand_key = Impl::ExtractFastKey(key[0]);
       const Impl::FastPrimaryKey& worst_key = hb.entries[0].fast_key;
       bool decided = false;
-      if (cand_key.kind != Impl::FastKeyKind::None && worst_key.kind != Impl::FastKeyKind::None) {
-        const std::weak_ordering ord = Impl::CompareFastNumeric(cand_key, worst_key);
-        if (ord != std::weak_ordering::equivalent) {
-          const bool better = hb.single_int_desc ? (ord == std::weak_ordering::greater)
-                                                 : (ord == std::weak_ordering::less);
+      if (Impl::IsFastNumeric(worst_key.kind)) {
+        const Impl::FastPrimaryKey cand_key = Impl::ExtractFastKey(key[0]);
+        if (Impl::IsFastNumeric(cand_key.kind)) {
+          const std::weak_ordering ord = Impl::CompareFastNumeric(cand_key, worst_key);
+          if (ord != std::weak_ordering::equivalent) {
+            const bool better = hb.single_int_desc ? (ord == std::weak_ordering::greater)
+                                                   : (ord == std::weak_ordering::less);
+            if (!better) {
+              return TopNCheckResult::Rejected;
+            }
+            decided = true;
+          } else if (hb.single_key) {
+            return TopNCheckResult::Rejected;
+          }
+        }
+      } else if (worst_key.kind == Impl::FastKeyKind::TextBinary && hb.key0_is_binary &&
+                 key[0].type() == SqlValueType::Text) {
+        const std::string_view worst_sv = AsStringView(
+            hb.entries[0].record.view().subspan(worst_key.bytes_offset, worst_key.bytes_size));
+        const int cmp = SqlValueAccess::Text(key[0]).bytes().compare(worst_sv);
+        if (cmp != 0) {
+          const bool better = hb.single_int_desc ? (cmp > 0) : (cmp < 0);
+          if (!better) {
+            return TopNCheckResult::Rejected;
+          }
+          decided = true;
+        } else if (hb.single_key) {
+          return TopNCheckResult::Rejected;
+        }
+      } else if (worst_key.kind == Impl::FastKeyKind::Blob && key[0].type() == SqlValueType::Blob) {
+        const std::string_view worst_sv = AsStringView(
+            hb.entries[0].record.view().subspan(worst_key.bytes_offset, worst_key.bytes_size));
+        const int cmp = AsStringView(SqlValueAccess::Blob(key[0])).compare(worst_sv);
+        if (cmp != 0) {
+          const bool better = hb.single_int_desc ? (cmp > 0) : (cmp < 0);
           if (!better) {
             return TopNCheckResult::Rejected;
           }
@@ -902,7 +1012,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
     impl_->pending_sequence = *seq;
     impl_->pending_heap_candidate = true;
     impl_->state = BoundedTopNState::CandidatePending;
-    impl_->fast_threshold.kind = TopNFastThresholdKind::None;
+    impl_->ClearFastThreshold();
     return TopNCheckResult::Accepted;
   }
 
@@ -1122,7 +1232,7 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
         {
           RecordCursor rc = view->cursor();
           if (const auto f0 = rc.Next(); f0.has_value()) {
-            fast_key = Impl::ExtractFastKeyFromField(*f0);
+            fast_key = Impl::ExtractFastKeyFromField(*f0, record, hb.key0_is_binary);
           }
         }
         const auto cmp = [&](const Impl::HeapEntry& a, const Impl::HeapEntry& b) {
@@ -1353,7 +1463,7 @@ Status BoundedTopN::Rewind() {
     return std::unexpected(std::move(error));
   }
   impl_->ClearCurrent();
-  impl_->fast_threshold.kind = TopNFastThresholdKind::None;
+  impl_->ClearFastThreshold();
   if (impl_->heap.has_value()) {
     Impl::HeapBackend& hb = *impl_->heap;
     if (hb.entries.empty()) {
@@ -1505,6 +1615,7 @@ Status BoundedTopN::ResetContents(std::optional<std::size_t> residual_bound) {
     Close();
     return std::unexpected(std::move(error));
   }
+  impl_->ClearFastThreshold();
   if (impl_->heap.has_value()) {
     Impl::HeapBackend& hb = *impl_->heap;
     hb.entries.clear();
@@ -1561,7 +1672,7 @@ Status BoundedTopN::ResetContents(std::optional<std::size_t> residual_bound) {
     }
   }
   impl_->state = BoundedTopNState::Writing;
-  impl_->fast_threshold.kind = TopNFastThresholdKind::None;
+  impl_->ClearFastThreshold();
   return {};
 }
 

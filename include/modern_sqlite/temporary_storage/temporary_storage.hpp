@@ -364,6 +364,10 @@ enum class TopNFastThresholdKind : std::uint8_t {
   Int64Desc = 2,
   RealAsc = 3,
   RealDesc = 4,
+  TextBinaryAsc = 5,
+  TextBinaryDesc = 6,
+  BlobAsc = 7,
+  BlobDesc = 8,
 };
 
 struct TopNFastThreshold {
@@ -372,6 +376,7 @@ struct TopNFastThreshold {
   const bool* statement_failed = nullptr;
   std::int64_t int_key = 0;
   double real_key = 0.0;
+  ByteView bytes_key{};
 };
 
 class BoundedTopN final {
@@ -420,6 +425,30 @@ class BoundedTopN final {
       case TopNFastThresholdKind::RealAsc:
         if (const auto rv = key0.real_value(); rv.has_value()) [[likely]] {
           return *rv > t.real_key || (!t.multi_key && *rv == t.real_key);
+        }
+        return false;
+      case TopNFastThresholdKind::TextBinaryAsc:
+        if (const auto tv = key0.text_value(); tv.has_value()) [[likely]] {
+          const int cmp = tv->bytes().compare(AsStringView(t.bytes_key));
+          return cmp > 0 || (!t.multi_key && cmp == 0);
+        }
+        return false;
+      case TopNFastThresholdKind::TextBinaryDesc:
+        if (const auto tv = key0.text_value(); tv.has_value()) [[likely]] {
+          const int cmp = tv->bytes().compare(AsStringView(t.bytes_key));
+          return cmp < 0 || (!t.multi_key && cmp == 0);
+        }
+        return false;
+      case TopNFastThresholdKind::BlobAsc:
+        if (const auto bv = key0.blob_value(); bv.has_value()) [[likely]] {
+          const int cmp = AsStringView(*bv).compare(AsStringView(t.bytes_key));
+          return cmp > 0 || (!t.multi_key && cmp == 0);
+        }
+        return false;
+      case TopNFastThresholdKind::BlobDesc:
+        if (const auto bv = key0.blob_value(); bv.has_value()) [[likely]] {
+          const int cmp = AsStringView(*bv).compare(AsStringView(t.bytes_key));
+          return cmp < 0 || (!t.multi_key && cmp == 0);
         }
         return false;
       case TopNFastThresholdKind::None:

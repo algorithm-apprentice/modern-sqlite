@@ -253,6 +253,8 @@ enum class FastOpCode : std::uint8_t {
   StepAggregate,
   AggregateControl,
   StepHashGroup,
+  ReadHashGroupField,
+  NextHashGroup,
   CheckHashJoin,
   BuildHashJoin,
   ProbeHashJoin,
@@ -292,6 +294,11 @@ inline constexpr std::uint8_t kFastOpFlagRelMaterialized = 0x08U;
 inline constexpr std::uint8_t kFastOpFlagRelQueue = 0x10U;
 inline constexpr std::uint8_t kFastOpFlagProbeRelSameNull = 0x08U;
 inline constexpr std::uint8_t kFastOpFlagSorterPure = 0x04U;
+inline constexpr std::uint8_t kFastOpFlagHashGroupDeferOverflow = 0x02U;
+inline constexpr std::uint8_t kFastOpFlagHashGroupPure = 0x04U;
+static_assert((kFastOpFlagHashGroupPure & kFastOpFlagBackward) == 0U);
+static_assert((kFastOpFlagHashGroupDeferOverflow & kFastOpFlagBackward) == 0U);
+static_assert((kFastOpFlagHashGroupPure & kFastOpFlagHashGroupDeferOverflow) == 0U);
 inline constexpr std::uint8_t kFastOpFlagTopNPure = 0x04U;
 inline constexpr std::uint8_t kFastOpFlagOpenReadTable = 0x01U;
 inline constexpr std::uint8_t kFastOpFlagOpenReadRelation = 0x02U;
@@ -503,6 +510,7 @@ class SmallList final {
     case FastOpCode::ContainsRelation:
     case FastOpCode::CheckRelationMembership:
     case FastOpCode::NextSorter:
+    case FastOpCode::NextHashGroup:
     case FastOpCode::CheckTopN:
     case FastOpCode::ProbeHashJoin:
     case FastOpCode::NextHashJoin:

@@ -150,6 +150,9 @@ struct PmaMergeCursor {
         reader_count(input_count),
         key0_is_binary(!sorter_descriptor.key_columns.empty() &&
                        &sorter_descriptor.key_columns[0].collation() == &BinaryCollation()),
+        key0_descending(!sorter_descriptor.key_columns.empty() &&
+                        sorter_descriptor.key_columns[0].direction() ==
+                            IndexSortDirection::Descending),
         key1_is_binary(sorter_descriptor.key_columns.size() >= 2U &&
                        &sorter_descriptor.key_columns[1].collation() == &BinaryCollation()) {}
   ~PmaMergeCursor();
@@ -181,6 +184,7 @@ struct PmaMergeCursor {
   std::size_t heap_size = 0;
   std::size_t charged_bytes = 0;
   bool key0_is_binary = false;
+  bool key0_descending = false;
   bool key1_is_binary = false;
 };
 

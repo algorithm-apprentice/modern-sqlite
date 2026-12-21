@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/format/record_codec.hpp"
@@ -168,6 +169,84 @@ enum class SortClass : std::uint8_t {
     return IsExactSortableReal(*rv);
   }
   return false;
+}
+
+[[nodiscard]] inline std::uint64_t PackBytesPrefix8(const std::byte* data,
+                                                    std::size_t size) noexcept {
+  if (size >= 8U) {
+    std::uint64_t w = 0U;
+    std::memcpy(&w, data, 8U);
+    if constexpr (std::endian::native == std::endian::little) {
+      w = std::byteswap(w);
+    }
+    return w;
+  }
+  std::uint64_t acc = 0U;
+  for (std::size_t i = 0U; i < size; ++i) {
+    acc |= static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(data[i])) << (56U - (i * 8U));
+  }
+  return acc;
+}
+
+[[nodiscard]] inline bool TryDecodeField0BytesHeader(const std::byte* rec, std::size_t rec_size,
+                                                     const std::byte*& ptr_out,
+                                                     std::size_t& len_out,
+                                                     bool& is_text_out) noexcept {
+  if (rec_size < 2U) {
+    return false;
+  }
+  const auto hdr = std::to_integer<std::uint8_t>(rec[0]);
+  if (hdr >= 0x80U || hdr < 2U || hdr > rec_size) {
+    return false;
+  }
+  const auto b0 = std::to_integer<std::uint8_t>(rec[1]);
+  std::uint32_t st = b0;
+  if (b0 >= 0x80U) {
+    if (b0 == 0x80U || hdr < 3U) {
+      return false;
+    }
+    const auto b1 = std::to_integer<std::uint8_t>(rec[2]);
+    if (b1 >= 0x80U) {
+      return false;
+    }
+    st = (static_cast<std::uint32_t>(b0 & 0x7FU) << 7U) | b1;
+  }
+  if (st < 12U) {
+    return false;
+  }
+  const std::size_t len = static_cast<std::size_t>(st - 12U) >> 1U;
+  if (len > rec_size - hdr) {
+    return false;
+  }
+  ptr_out = rec + hdr;
+  len_out = len;
+  is_text_out = (st & 1U) != 0U;
+  return true;
+}
+
+[[nodiscard]] inline bool TryCompareRecordField0Bytes(const std::byte* l_rec, std::size_t l_size,
+                                                      const std::byte* r_rec, std::size_t r_size,
+                                                      bool key0_is_binary, bool descending,
+                                                      int& cmp_out) noexcept {
+  const std::byte* lp = nullptr;
+  const std::byte* rp = nullptr;
+  std::size_t llen = 0U;
+  std::size_t rlen = 0U;
+  bool ltext = false;
+  bool rtext = false;
+  if (!TryDecodeField0BytesHeader(l_rec, l_size, lp, llen, ltext) ||
+      !TryDecodeField0BytesHeader(r_rec, r_size, rp, rlen, rtext) || ltext != rtext) {
+    return false;
+  }
+  if (ltext && !key0_is_binary) {
+    return false;
+  }
+  const std::size_t min_len = llen < rlen ? llen : rlen;
+  const int raw_cmp = min_len == 0U ? 0 : std::memcmp(lp, rp, min_len);
+  const int sign =
+      raw_cmp < 0 ? -1 : (raw_cmp > 0 ? 1 : (llen < rlen ? -1 : (llen > rlen ? 1 : 0)));
+  cmp_out = descending ? -sign : sign;
+  return true;
 }
 
 }  // namespace modern_sqlite::temporary_storage_detail

@@ -262,16 +262,17 @@ bool Vm::Impl::ExecFastAggregateControl(const FastOp& op, std::uint64_t step_cou
   return true;
 }
 
-bool Vm::Impl::ExecFastStepHashGroupSlow(const FastOp& op, std::uint64_t step_count) {
+bool Vm::Impl::ExecFastStepHashGroupSlow(const FastOp& op, std::uint64_t step_count,
+                                         const vm_detail::RuntimeHashGroup::FastMissHint* miss) {
   vm_detail::RuntimeHashGroup& rt = VerifiedOpen(hash_groups_[op.a]);
   const std::span<const SqlValue> vals =
       op.c == 0U ? std::span<const SqlValue>{}
                  : std::span<const SqlValue>{registers_.data() + op.b, op.c};
-  Status stepped = rt.Step(vals, [this]() { return EnsureStatementTemporaryStorage(); });
+  Status stepped = rt.Step(vals, [this]() { return EnsureStatementTemporaryStorage(); }, miss);
   if (!stepped.has_value()) {
     return FailFastStep(op.orig_pc, std::move(stepped.error()), step_count);
   }
-  if (op.flags == 0U) {
+  if ((op.flags & vm_detail::kFastOpFlagHashGroupPure) == 0U) {
     fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
     SyncExternalCursorInvalidation();
     RefreshActiveWriteSession();

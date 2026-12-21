@@ -768,6 +768,7 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   [[nodiscard]] std::optional<std::int64_t> TryParseLiteralInteger(
       BoundExpressionId expr_id) const noexcept;
   [[nodiscard]] std::optional<std::int64_t> KnownPositiveLiteralLimit() const noexcept;
+  static constexpr std::int64_t kMaxTopNOrderingBound = 4096;
   [[nodiscard]] std::optional<std::int64_t> KnownFiniteOrderingBound() const noexcept;
   [[nodiscard]] LoweringResult<void> EmitRuntimeLimitOrderedPlan();
   [[nodiscard]] LoweringResult<void> EmitGlobalAggregatePlan();

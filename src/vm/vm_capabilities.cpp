@@ -344,13 +344,16 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const StepHashGroupInstruction& 
                                                                     operation.value_count);
   Status stepped;
   bool used_slow = false;
+  vm_detail::RuntimeHashGroup::FastMissHint miss{};
   if (runtime.TryStepFastIntHit(values, stepped, &used_slow) ||
-      runtime.TryStepFastTextHit(values, stepped, &used_slow)) {
+      runtime.TryStepFastTextHit(values, stepped, &used_slow, &miss)) {
     if (!used_slow) {
       last_execute_was_pure_fast_ = true;
     }
   } else {
-    stepped = runtime.Step(values, [this]() { return EnsureStatementTemporaryStorage(); });
+    stepped = runtime.Step(
+        values, [this]() { return EnsureStatementTemporaryStorage(); },
+        miss.valid ? &miss : nullptr);
   }
   if (!stepped.has_value()) {
     return std::unexpected(std::move(stepped.error()));

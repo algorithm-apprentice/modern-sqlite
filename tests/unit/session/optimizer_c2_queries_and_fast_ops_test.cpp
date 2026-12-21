@@ -1388,5 +1388,92 @@ TEST(OptimizerC2ExecutionTest, TextAndCompositeIndexFastSeeksWithoutRowidAnd2Byt
   EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM items WHERE length(payload) = 128 AND b = 3;"),
             (std::vector<std::int64_t>{20}));
 }
+
+TEST(OptimizerC2ExecutionTest, HashGroupTextArenaRadixMixedTypesAndSpilledDistinct) {
+  auto db_res = WriteSession::Open(":memory:");
+  ASSERT_TRUE(db_res.has_value());
+  WriteSession& db = *db_res;
+
+  ExecSql(db,
+          "CREATE TABLE hg(id INTEGER PRIMARY KEY, cat TEXT, mix, score INT);"
+          "BEGIN;");
+  {
+    auto prep = db.Prepare(Utf8View{"INSERT INTO hg VALUES (?1, ?2, ?3, ?4);"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& ins = *prep->statement;
+    for (int i = 1; i <= 400; ++i) {
+      char buf[32]{};
+      const unsigned bucket = static_cast<unsigned>((i * 73) % 320);
+      std::snprintf(buf, sizeof(buf), "category-%08x", bucket);
+      ASSERT_TRUE(ins.BindInt64(1U, i).has_value());
+      ASSERT_TRUE(ins.Bind(2U, SqlValue::Text(buf)).has_value());
+      if (i % 40 == 0) {
+        ASSERT_TRUE(ins.Bind(3U, SqlValue{}).has_value());
+      } else if (i % 40 == 1) {
+        ASSERT_TRUE(ins.BindInt64(3U, i % 10).has_value());
+      } else if (i % 40 == 2) {
+        ASSERT_TRUE(ins.Bind(3U, SqlValue::Blob(ByteBuffer::CopyOf(AsBytes("bx")))).has_value());
+      } else {
+        ASSERT_TRUE(ins.Bind(3U, SqlValue::Text(buf)).has_value());
+      }
+      ASSERT_TRUE(ins.BindInt64(4U, i % 50).has_value());
+      ASSERT_EQ(*ins.Step(), WriteStep::Done);
+      ASSERT_TRUE(ins.Reset().has_value());
+    }
+  }
+  ExecSql(db, "COMMIT;");
+
+  const auto query_text = [&](std::string_view sql) {
+    auto prep = db.Prepare(Utf8View{sql});
+    EXPECT_TRUE(prep.has_value() && prep->statement.has_value()) << sql;
+    std::vector<std::string> out;
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      return out;
+    }
+    WriteStatement& st = *prep->statement;
+    while (true) {
+      const auto step = st.Step();
+      EXPECT_TRUE(step.has_value());
+      if (!step.has_value() || *step != WriteStep::Row) {
+        break;
+      }
+      out.emplace_back(st.row()[0].text_value()->bytes());
+    }
+    EXPECT_TRUE(st.Finalize().has_value());
+    return out;
+  };
+
+  // 1. High-cardinality common-prefix TEXT BINARY GROUP BY ASC & DESC (>256 groups -> radix sort).
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT COUNT(*) FROM (SELECT cat, COUNT(id) FROM hg GROUP BY cat ORDER BY "
+                        "cat);"),
+            (std::vector<std::int64_t>{320}));
+  EXPECT_EQ(query_text("SELECT cat FROM hg GROUP BY cat ORDER BY cat ASC LIMIT 2;"),
+            (std::vector<std::string>{"category-00000000", "category-00000001"}));
+  EXPECT_EQ(query_text("SELECT cat FROM hg GROUP BY cat ORDER BY cat DESC LIMIT 2;"),
+            (std::vector<std::string>{"category-0000013f", "category-0000013e"}));
+
+  // 2. Mixed TEXT + INT + NULL + BLOB triggers MaterializeTextArenaToGroupKeys cleanly.
+  EXPECT_EQ(query_text("SELECT typeof(mix) FROM hg GROUP BY mix ORDER BY mix ASC LIMIT 1;"),
+            (std::vector<std::string>{"null"}));
+  EXPECT_EQ(query_text("SELECT typeof(mix) FROM hg GROUP BY mix ORDER BY mix DESC LIMIT 1;"),
+            (std::vector<std::string>{"blob"}));
+  // Total non-null distinct mix values equals COUNT(DISTINCT mix), and NULL adds 1 extra group.
+  const std::int64_t distinct_mix = QueryIntCol(db, "SELECT COUNT(DISTINCT mix) FROM hg;").front();
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM (SELECT mix FROM hg GROUP BY mix);"),
+            (std::vector<std::int64_t>{distinct_mix + 1}));
+
+  // 3. DISTINCT aggregates including NULLs (exercises EphemeralRelation fast/slow paths).
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(DISTINCT cat) FROM hg;"),
+            (std::vector<std::int64_t>{320}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(DISTINCT score) FROM hg;"),
+            (std::vector<std::int64_t>{50}));
+
+  // 4. Large-bound ORDER BY ... LIMIT ... OFFSET ... (>4096) via sequential Sorter.
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM hg ORDER BY cat, id LIMIT 2 OFFSET 4096;"),
+            (std::vector<std::int64_t>{}));
+  EXPECT_EQ(query_text("SELECT cat FROM hg ORDER BY cat, id LIMIT 5000 OFFSET 398;"),
+            (std::vector<std::string>{"category-0000013e", "category-0000013f"}));
+}
 }  // namespace
 }  // namespace modern_sqlite

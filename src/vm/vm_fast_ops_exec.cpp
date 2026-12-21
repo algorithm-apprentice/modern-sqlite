@@ -1396,9 +1396,11 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         vm_detail::RuntimeHashGroup& rt = vm_detail::VerifiedOpen(hash_groups_[op.a]);
         const std::span<const SqlValue> vals =
             op.c == 0U ? std::span<const SqlValue>{} : std::span<const SqlValue>{regs + op.b, op.c};
-        if (op.flags != 0U) {
+        vm_detail::RuntimeHashGroup::FastMissHint miss{};
+        if ((op.flags & vm_detail::kFastOpFlagHashGroupPure) != 0U) {
           Status stepped;
-          if (rt.TryStepFastIntHit(vals, stepped) || rt.TryStepFastTextHit(vals, stepped)) {
+          if (rt.TryStepFastIntHit(vals, stepped) ||
+              rt.TryStepFastTextHit(vals, stepped, nullptr, &miss)) {
             if (!stepped.has_value()) {
               return fail_step(op.orig_pc, std::move(stepped.error()));
             }
@@ -1407,8 +1409,57 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         } else {
           flush_active_batch();
         }
-        if (!ExecFastStepHashGroupSlow(op, step_instruction_count)) {
+        if (!ExecFastStepHashGroupSlow(op, step_instruction_count, miss.valid ? &miss : nullptr)) {
           return false;
+        }
+        continue;
+      }
+      case FastOpCode::ReadHashGroupField: {
+        const vm_detail::RuntimeHashGroup& rt = vm_detail::VerifiedOpen(hash_groups_[op.a]);
+        const SqlValue& val = rt.field(op.b);
+        const SqlValueType vt = val.type();
+        if (vt == SqlValueType::Integer) {
+          SqlValueAccess::SetInteger(regs[op.c], SqlValueAccess::Integer(val));
+          regs[op.c].set_subtype(val.subtype());
+        } else if (vt == SqlValueType::Real) {
+          SqlValueAccess::SetReal(regs[op.c], SqlValueAccess::Real(val));
+          regs[op.c].set_subtype(val.subtype());
+        } else if (vt == SqlValueType::Null && !val.has_pointer()) {
+          SqlValueAccess::SetNull(regs[op.c]);
+          regs[op.c].set_subtype(val.subtype());
+        } else {
+          if (vm_detail::ValueByteSize(val) > limits_.maximum_value_bytes) {
+            return fail_step(op.orig_pc,
+                             vm_detail::VmError(ErrorCode::TooLarge,
+                                                "hash-group field exceeds the VM value limit"));
+          }
+          if (auto copied = SqlValueAccess::Copy(regs[op.c], val); !copied.has_value()) {
+            return fail_step(op.orig_pc, std::move(copied.error()));
+          }
+        }
+        continue;
+      }
+      case FastOpCode::NextHashGroup: {
+        step_instruction_count += op.c;
+        vm_detail::RuntimeHashGroup& rt = vm_detail::VerifiedOpen(hash_groups_[op.a]);
+        const bool pure_hg = (op.flags & vm_detail::kFastOpFlagHashGroupPure) != 0U;
+        if (!pure_hg) {
+          flush_active_batch();
+        }
+        auto advanced = rt.Next();
+        if (!advanced.has_value()) {
+          return fail_step(op.orig_pc, std::move(advanced.error()));
+        }
+        if (!pure_hg) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          SyncExternalCursorInvalidation();
+          RefreshActiveWriteSession();
+        }
+        if ((op.flags & vm_detail::kFastOpFlagHashGroupDeferOverflow) != 0U) {
+          deferred_sum_overflow_ = *advanced && rt.current_group_overflowed();
+        }
+        if (*advanced) {
+          break;
         }
         continue;
       }

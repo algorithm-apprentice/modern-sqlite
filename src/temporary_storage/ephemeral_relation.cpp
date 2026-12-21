@@ -1098,6 +1098,22 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertValues(std::span<const Sq
     Close();
     return std::unexpected(std::move(error));
   }
+  if (mode == EphemeralInsertMode::KeepExisting &&
+      impl_->descriptor.record_options.schema_format == DatabaseSchemaFormat::Four &&
+      impl_->count != std::numeric_limits<std::size_t>::max() &&
+      values.size() == impl_->descriptor.key_field_count &&
+      !std::ranges::any_of(
+          values, [](const SqlValue& v) noexcept { return v.type() == SqlValueType::Null; })) {
+    const auto fst =
+        impl_->Btree().root.writer().TryInsertFast(values, impl_->descriptor.key_field_count);
+    if (fst == IndexBtreeWriter::FastMutationStatus::Done) {
+      ++impl_->count;
+      return EphemeralInsertResult::Inserted;
+    }
+    if (fst == IndexBtreeWriter::FastMutationStatus::Duplicate) {
+      return EphemeralInsertResult::Duplicate;
+    }
+  }
   auto encoded_size = EncodedRecordSize(values, impl_->descriptor.record_options);
   if (!encoded_size.has_value()) {
     Error error = std::move(encoded_size.error());

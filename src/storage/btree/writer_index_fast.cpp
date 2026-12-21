@@ -1372,9 +1372,14 @@ struct BtreeWriterCore::IndexFastOps {
     const std::optional<std::size_t> cached_free = ctx.cached_free;
     const BtreePageSearchResult search = ctx.search;
     if (search.comparison == 0) {
+      if (unique_key_count.has_value() && *unique_key_count == values.size() &&
+          !std::ranges::any_of(
+              values, [](const SqlValue& v) noexcept { return v.type() == SqlValueType::Null; })) {
+        return StatusKind::Duplicate;
+      }
       return StatusKind::Fallback;
     }
-    if (unique_key_count.has_value()) {
+    if (unique_key_count.has_value() && *unique_key_count < values.size()) {
       const StatusKind ust =
           CheckUniqueNeighbors(core, UniqueCheckRequest{
                                          .peek = peek,
@@ -1932,6 +1937,14 @@ struct BtreeWriterCore::IndexFastOps {
       }
       if (!is_leaf) {
         if (search.comparison == 0) {
+          if constexpr (IsInsert) {
+            if (unique_key_count.has_value() && *unique_key_count == values.size() &&
+                !std::ranges::any_of(values, [](const SqlValue& v) noexcept {
+                  return v.type() == SqlValueType::Null;
+                })) {
+              return StatusKind::Duplicate;
+            }
+          }
           return StatusKind::Fallback;
         }
         if (search.insertion_index == cell_count) {

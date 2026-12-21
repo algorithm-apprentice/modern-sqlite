@@ -1,11 +1,13 @@
 #include "vm_hash_group.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <ranges>
@@ -30,13 +32,13 @@ constexpr std::uint64_t kBlobHashTag = 0x4444444444444444ULL;
 
 [[nodiscard]] std::uint64_t HashBytes(std::string_view bytes,
                                       HashGroupCollationKind kind) noexcept {
-  std::uint64_t h = kFnvOffsetBasis;
   if (kind == HashGroupCollationKind::RTrim) {
     while (!bytes.empty() && bytes.back() == ' ') {
       bytes.remove_suffix(1U);
     }
   }
   if (kind == HashGroupCollationKind::NoCase) {
+    std::uint64_t h = kFnvOffsetBasis;
     // Match NoCaseCollation: stop comparing at the first embedded NUL byte, then break ties
     // strictly by total byte length.
     for (const char ch : bytes) {
@@ -48,13 +50,25 @@ constexpr std::uint64_t kBlobHashTag = 0x4444444444444444ULL;
     }
     h ^= static_cast<std::uint64_t>(bytes.size());
     h *= kFnvPrime;
-  } else {
-    for (const char ch : bytes) {
-      h ^= static_cast<std::uint64_t>(static_cast<unsigned char>(ch));
-      h *= kFnvPrime;
-    }
+    return h;
   }
-  return h;
+  return RuntimeHashGroup::HashBinaryBytes(bytes);
+}
+
+[[nodiscard]] std::uint64_t PackTextSuffix8(const char* data, std::size_t size) noexcept {
+  if (size >= 8U) {
+    std::uint64_t w = 0U;
+    std::memcpy(&w, data, 8U);
+    if constexpr (std::endian::native == std::endian::little) {
+      w = std::byteswap(w);
+    }
+    return w;
+  }
+  std::uint64_t acc = 0U;
+  for (std::size_t i = 0U; i < size; ++i) {
+    acc |= static_cast<std::uint64_t>(static_cast<unsigned char>(data[i])) << (56U - (i * 8U));
+  }
+  return acc;
 }
 
 [[nodiscard]] std::uint64_t HashSingleKey(const SqlValue& value,
@@ -183,7 +197,8 @@ RuntimeHashGroup::RuntimeHashGroup(const ResolvedHashGroupConfig& config,
       record_options_(record_options),
       max_value_bytes_(options.max_value_bytes),
       memory_budget_bytes_(options.memory_budget_bytes),
-      file_spill_enabled_(options.file_spill_enabled) {}
+      file_spill_enabled_(options.file_spill_enabled),
+      text_arena_active_(config.single_binary_key) {}
 
 std::uint64_t RuntimeHashGroup::HashKeys(std::span<const SqlValue> keys) const noexcept {
   if (config_->single_binary_key && keys[0].type() == SqlValueType::Integer) {
@@ -337,20 +352,188 @@ Status RuntimeHashGroup::SpillRow(std::span<const SqlValue> values,
   return spill_sorter_->Insert(spill_insert_buf_);
 }
 
+void RuntimeHashGroup::MaterializeTextArenaToGroupKeys() {
+  if (!text_arena_active_) {
+    return;
+  }
+  std::vector<SqlValue> materialized;
+  materialized.reserve(text_key_spans_.size());
+  for (const TextKeySpan& sp : text_key_spans_) {
+    SqlValue v;
+    const Status copied = SqlValueAccess::CopyText(
+        v, Utf8View{std::string_view{text_key_arena_.data() + sp.offset, sp.len}});
+    if (!copied.has_value()) {
+      throw std::bad_alloc{};
+    }
+    v.set_subtype(sp.subtype);
+    materialized.push_back(std::move(v));
+  }
+  group_keys_ = std::move(materialized);
+  text_key_arena_.clear();
+  text_key_spans_.clear();
+  text_arena_active_ = false;
+}
+
+std::weak_ordering RuntimeHashGroup::CompareTextArenaKeyToValue(
+    std::uint32_t group_index, const SqlValue& right) const noexcept {
+  const ResolvedHashGroupKeyColumn& col = config_->key_columns[0];
+  const SqlValueType rt = right.type();
+  if (rt == SqlValueType::Null) {
+    return col.null_placement == BytecodeNullPlacement::First ? std::weak_ordering::greater
+                                                              : std::weak_ordering::less;
+  }
+  std::weak_ordering raw = std::weak_ordering::equivalent;
+  if (rt == SqlValueType::Integer || rt == SqlValueType::Real) {
+    raw = std::weak_ordering::greater;
+  } else if (rt == SqlValueType::Blob) {
+    raw = std::weak_ordering::less;
+  } else {
+    const int c = TextArenaKey(group_index).compare(SqlValueAccess::Text(right).bytes());
+    raw = c < 0 ? std::weak_ordering::less
+                : (c > 0 ? std::weak_ordering::greater : std::weak_ordering::equivalent);
+  }
+  if (col.order == BytecodeSortOrder::Descending && raw != std::weak_ordering::equivalent) {
+    return raw == std::weak_ordering::less ? std::weak_ordering::greater : std::weak_ordering::less;
+  }
+  return raw;
+}
+
+void RuntimeHashGroup::SortTextArenaGroups() {
+  const std::size_t n = group_count_;
+  const char* const arena = text_key_arena_.data();
+  const TextKeySpan* const spans = text_key_spans_.data();
+  const char* const ref_ptr = arena + spans[0].offset;
+  std::size_t lcp = spans[0].len;
+  std::size_t min_len = spans[0].len;
+  std::size_t max_len = spans[0].len;
+  for (std::size_t i = 1U; i < n; ++i) {
+    const std::size_t len = spans[i].len;
+    const char* const p = arena + spans[i].offset;
+    if (len < lcp) {
+      lcp = len;
+    }
+    std::size_t k = 0U;
+    while (k + 8U <= lcp) {
+      std::uint64_t rw = 0U;
+      std::uint64_t pw = 0U;
+      std::memcpy(&rw, ref_ptr + k, 8U);
+      std::memcpy(&pw, p + k, 8U);
+      if (rw != pw) {
+        break;
+      }
+      k += 8U;
+    }
+    while (k < lcp && ref_ptr[k] == p[k]) {
+      ++k;
+    }
+    lcp = k;
+    min_len = std::min(min_len, len);
+    max_len = std::max(max_len, len);
+  }
+
+  struct TextSortItem {
+    std::uint64_t key;
+    std::uint32_t idx;
+  };
+  const bool desc = config_->key_columns[0].order == BytecodeSortOrder::Descending;
+  std::vector<TextSortItem> items(n);
+  std::uint64_t key_or = 0U;
+  std::uint64_t key_and = ~std::uint64_t{0U};
+  for (std::size_t i = 0U; i < n; ++i) {
+    const TextKeySpan& sp = spans[i];
+    std::uint64_t w = PackTextSuffix8(arena + sp.offset + lcp, sp.len - lcp);
+    if (desc) {
+      w = ~w;
+    }
+    items[i] = TextSortItem{.key = w, .idx = static_cast<std::uint32_t>(i)};
+    key_or |= w;
+    key_and &= w;
+  }
+
+  const bool exact = (min_len == max_len) && (max_len <= lcp + 8U);
+  const std::uint64_t sdiff = key_or ^ key_and;
+  if (exact && n >= 256U && sdiff != 0U) {
+    std::vector<TextSortItem> scratch(n);
+    std::array<std::array<std::uint32_t, 256>, 8> hist{};
+    std::array<unsigned, 8> shifts{};
+    std::size_t pass_count = 0U;
+    for (unsigned shift = 0U; shift < 64U; shift += 8U) {
+      if (((sdiff >> shift) & 0xffU) != 0U) {
+        shifts[pass_count++] = shift;
+      }
+    }
+    for (std::size_t i = 0U; i < n; ++i) {
+      const std::uint64_t k = items[i].key;
+      for (std::size_t p = 0U; p < pass_count; ++p) {
+        ++hist[p][static_cast<std::size_t>((k >> shifts[p]) & 0xffU)];
+      }
+    }
+    TextSortItem* src = items.data();
+    TextSortItem* dst = scratch.data();
+    for (std::size_t p = 0U; p < pass_count; ++p) {
+      std::uint32_t sum = 0U;
+      auto& h = hist[p];
+      for (std::size_t b = 0U; b < 256U; ++b) {
+        const std::uint32_t c = h[b];
+        h[b] = sum;
+        sum += c;
+      }
+      const unsigned shift = shifts[p];
+      for (std::size_t i = 0U; i < n; ++i) {
+        const TextSortItem it = src[i];
+        dst[h[static_cast<std::size_t>((it.key >> shift) & 0xffU)]++] = it;
+      }
+      std::swap(src, dst);
+    }
+    for (std::size_t i = 0U; i < n; ++i) {
+      sorted_order_[i] = src[i].idx;
+    }
+    return;
+  }
+
+  std::ranges::sort(items, [&](const TextSortItem& a, const TextSortItem& b) noexcept {
+    if (a.key != b.key) {
+      return a.key < b.key;
+    }
+    if (exact) {
+      return a.idx < b.idx;
+    }
+    const TextKeySpan& sa = spans[a.idx];
+    const TextKeySpan& sb = spans[b.idx];
+    const std::string_view va{arena + sa.offset + lcp, sa.len - lcp};
+    const std::string_view vb{arena + sb.offset + lcp, sb.len - lcp};
+    const int cmp = va.compare(vb);
+    if (cmp != 0) {
+      return desc ? (cmp > 0) : (cmp < 0);
+    }
+    return a.idx < b.idx;
+  });
+  for (std::size_t i = 0U; i < n; ++i) {
+    sorted_order_[i] = items[i].idx;
+  }
+}
+
 Status RuntimeHashGroup::Step(std::span<const SqlValue> values,
-                              const SpillStorageProvider& spill_provider) {
+                              const SpillStorageProvider& spill_provider,
+                              const FastMissHint* miss_hint) {
   try {
     const std::span<const SqlValue> keys = values.first(config_->key_count);
     const bool single_int = config_->single_binary_key && keys[0].type() == SqlValueType::Integer;
     const std::int64_t int_key = single_int ? SqlValueAccess::Integer(keys[0]) : 0;
-    const std::uint64_t h = single_int ? MixInt64(int_key) : HashKeys(keys);
+    const bool use_hint = miss_hint != nullptr && miss_hint->valid && !buckets_.empty();
+    const std::uint64_t h =
+        use_hint ? miss_hint->hash : (single_int ? MixInt64(int_key) : HashKeys(keys));
+    std::size_t insert_slot = use_hint ? miss_hint->slot : 0U;
+    bool have_insert_slot = use_hint;
 
-    if (!buckets_.empty()) {
+    if (!use_hint && !buckets_.empty()) {
       const std::size_t mask = buckets_.size() - 1U;
       std::size_t slot = static_cast<std::size_t>(h) & mask;
       while (true) {
         const Bucket& b = buckets_[slot];
         if (b.group_index == kEmptyBucket) {
+          insert_slot = slot;
+          have_insert_slot = true;
           break;
         }
         if (single_int && b.is_int_key != 0U) {
@@ -358,11 +541,19 @@ Status RuntimeHashGroup::Step(std::span<const SqlValue> values,
             return StepGroupAggregates(b.group_index, values);
           }
         } else if (b.hash == h) {
-          const std::span<const SqlValue> existing_keys =
-              std::span<const SqlValue>{group_keys_}.subspan(
-                  static_cast<std::size_t>(b.group_index) * config_->key_count, config_->key_count);
-          if (KeysEqual(existing_keys, keys)) {
-            return StepGroupAggregates(b.group_index, values);
+          if (text_arena_active_) {
+            if (keys[0].type() == SqlValueType::Text &&
+                TextArenaKey(b.group_index) == SqlValueAccess::Text(keys[0]).bytes()) {
+              return StepGroupAggregates(b.group_index, values);
+            }
+          } else {
+            const std::span<const SqlValue> existing_keys =
+                std::span<const SqlValue>{group_keys_}.subspan(
+                    static_cast<std::size_t>(b.group_index) * config_->key_count,
+                    config_->key_count);
+            if (KeysEqual(existing_keys, keys)) {
+              return StepGroupAggregates(b.group_index, values);
+            }
           }
         }
         slot = (slot + 1U) & mask;
@@ -385,60 +576,80 @@ Status RuntimeHashGroup::Step(std::span<const SqlValue> values,
       if (auto grown = GrowTable(); !grown.has_value()) {
         return grown;
       }
+      have_insert_slot = false;
     }
 
     const std::size_t new_group = group_count_;
     const std::size_t agg_count = config_->aggregates.size();
-    // Pre-reserve geometrically and construct all group data before committing so OOM cannot leave
-    // partial state.
-    ReserveGeometric(group_keys_, (new_group + 1U) * config_->key_count);
-    if (config_->rep_count > 0U) {
-      ReserveGeometric(group_reps_, (new_group + 1U) * config_->rep_count);
-    }
-    if (agg_count > 0U) {
-      ReserveGeometric(agg_states_, (new_group + 1U) * agg_count);
-    }
     std::size_t added_bytes = sizeof(Bucket) * 2U;
-    std::vector<SqlValue> cloned_keys;
-    cloned_keys.reserve(config_->key_count);
-    for (std::size_t i = 0U; i < config_->key_count; ++i) {
-      added_bytes += EstimateValueBytes(keys[i]);
-      cloned_keys.push_back(keys[i].Clone());
-    }
-    std::vector<SqlValue> cloned_reps;
-    if (config_->rep_count > 0U) {
-      cloned_reps.reserve(config_->rep_count);
-      for (std::size_t i = 0U; i < config_->rep_count; ++i) {
-        const SqlValue& rv = values[config_->key_count + i];
-        added_bytes += EstimateValueBytes(rv);
-        cloned_reps.push_back(rv.Clone());
+
+    const std::size_t prev_arena_sz = text_key_arena_.size();
+    try {
+      const bool append_text_arena =
+          text_arena_active_ && keys[0].type() == SqlValueType::Text &&
+          SqlValueAccess::Text(keys[0]).size_bytes() <= std::numeric_limits<std::uint32_t>::max() &&
+          text_key_arena_.size() <= std::numeric_limits<std::uint32_t>::max() -
+                                        SqlValueAccess::Text(keys[0]).size_bytes();
+      if (append_text_arena) {
+        const std::string_view sv = SqlValueAccess::Text(keys[0]).bytes();
+        ReserveGeometric(text_key_spans_, new_group + 1U);
+        ReserveGeometric(text_key_arena_, prev_arena_sz + sv.size());
+        const auto off = static_cast<std::uint32_t>(prev_arena_sz);
+        text_key_arena_.insert(text_key_arena_.end(), sv.begin(), sv.end());
+        text_key_spans_.push_back(TextKeySpan{
+            .offset = off,
+            .len = static_cast<std::uint32_t>(sv.size()),
+            .subtype = keys[0].subtype(),
+        });
+        added_bytes += sizeof(TextKeySpan) + sv.size();
+      } else {
+        if (text_arena_active_) {
+          MaterializeTextArenaToGroupKeys();
+        }
+        ReserveGeometric(group_keys_, (new_group + 1U) * config_->key_count);
+        for (std::size_t i = 0U; i < config_->key_count; ++i) {
+          added_bytes += EstimateValueBytes(keys[i]);
+          group_keys_.push_back(keys[i].Clone());
+        }
       }
-    }
-    std::vector<AggregateState> new_states;
-    if (agg_count > 0U) {
-      new_states.reserve(agg_count);
-      for (std::size_t i = 0U; i < agg_count; ++i) {
-        new_states.push_back(config_->aggregates[i].function->CreateState());
+      if (config_->rep_count > 0U) {
+        ReserveGeometric(group_reps_, (new_group + 1U) * config_->rep_count);
+        for (std::size_t i = 0U; i < config_->rep_count; ++i) {
+          const SqlValue& rv = values[config_->key_count + i];
+          added_bytes += EstimateValueBytes(rv);
+          group_reps_.push_back(rv.Clone());
+        }
       }
-      added_bytes += agg_count * sizeof(AggregateState);
-    }
-    // No-throw commit into pre-reserved buffers and open-addressed hash table.
-    for (SqlValue& kv : cloned_keys) {
-      group_keys_.push_back(std::move(kv));
-    }
-    for (SqlValue& rv : cloned_reps) {
-      group_reps_.push_back(std::move(rv));
-    }
-    for (AggregateState& st : new_states) {
-      agg_states_.push_back(std::move(st));
+      if (agg_count > 0U) {
+        ReserveGeometric(agg_states_, (new_group + 1U) * agg_count);
+        for (std::size_t i = 0U; i < agg_count; ++i) {
+          agg_states_.push_back(config_->aggregates[i].function->CreateState());
+        }
+        added_bytes += agg_count * sizeof(AggregateState);
+      }
+    } catch (...) {
+      if (text_arena_active_) {
+        text_key_arena_.resize(prev_arena_sz);
+        text_key_spans_.resize(group_count_);
+      } else {
+        group_keys_.resize(group_count_ * config_->key_count);
+      }
+      group_reps_.resize(group_count_ * config_->rep_count);
+      while (agg_states_.size() > group_count_ * agg_count) {
+        agg_states_.pop_back();
+      }
+      throw;
     }
 
-    const std::size_t mask = buckets_.size() - 1U;
-    std::size_t slot = static_cast<std::size_t>(h) & mask;
-    while (buckets_[slot].group_index != kEmptyBucket) {
-      slot = (slot + 1U) & mask;
+    if (!have_insert_slot) {
+      const std::size_t mask = buckets_.size() - 1U;
+      std::size_t slot = static_cast<std::size_t>(h) & mask;
+      while (buckets_[slot].group_index != kEmptyBucket) {
+        slot = (slot + 1U) & mask;
+      }
+      insert_slot = slot;
     }
-    buckets_[slot] = Bucket{
+    buckets_[insert_slot] = Bucket{
         .hash = h,
         .int_key = int_key,
         .group_index = static_cast<std::uint32_t>(new_group),
@@ -492,17 +703,23 @@ Result<bool> RuntimeHashGroup::Rewind() {
       return false;
     }
     sorted_order_.resize(group_count_);
-    for (std::size_t i = 0U; i < group_count_; ++i) {
-      sorted_order_[i] = static_cast<std::uint32_t>(i);
-    }
     if (group_count_ > 1U) {
-      std::ranges::sort(sorted_order_, [&](std::uint32_t a, std::uint32_t b) noexcept {
-        const std::span<const SqlValue> ka = std::span<const SqlValue>{group_keys_}.subspan(
-            static_cast<std::size_t>(a) * config_->key_count, config_->key_count);
-        const std::span<const SqlValue> kb = std::span<const SqlValue>{group_keys_}.subspan(
-            static_cast<std::size_t>(b) * config_->key_count, config_->key_count);
-        return CompareKeysOrdered(ka, kb) == std::weak_ordering::less;
-      });
+      if (text_arena_active_) {
+        SortTextArenaGroups();
+      } else {
+        for (std::size_t i = 0U; i < group_count_; ++i) {
+          sorted_order_[i] = static_cast<std::uint32_t>(i);
+        }
+        std::ranges::sort(sorted_order_, [&](std::uint32_t a, std::uint32_t b) noexcept {
+          const std::span<const SqlValue> ka = std::span<const SqlValue>{group_keys_}.subspan(
+              static_cast<std::size_t>(a) * config_->key_count, config_->key_count);
+          const std::span<const SqlValue> kb = std::span<const SqlValue>{group_keys_}.subspan(
+              static_cast<std::size_t>(b) * config_->key_count, config_->key_count);
+          return CompareKeysOrdered(ka, kb) == std::weak_ordering::less;
+        });
+      }
+    } else if (group_count_ == 1U) {
+      sorted_order_[0] = 0U;
     }
     sorted_pos_ = 0U;
     spill_has_row_ = false;
@@ -547,11 +764,15 @@ Result<bool> RuntimeHashGroup::AdvanceOutput() {
   bool take_mem = has_mem;
   if (has_mem && spill_has_row_) {
     const std::uint32_t g = sorted_order_[sorted_pos_];
-    const std::span<const SqlValue> mem_keys = std::span<const SqlValue>{group_keys_}.subspan(
-        static_cast<std::size_t>(g) * config_->key_count, config_->key_count);
-    const std::span<const SqlValue> spill_keys =
-        std::span<const SqlValue>{spill_cur_row_}.first(config_->key_count);
-    take_mem = CompareKeysOrdered(mem_keys, spill_keys) != std::weak_ordering::greater;
+    if (text_arena_active_) {
+      take_mem = CompareTextArenaKeyToValue(g, spill_cur_row_[0]) != std::weak_ordering::greater;
+    } else {
+      const std::span<const SqlValue> mem_keys = std::span<const SqlValue>{group_keys_}.subspan(
+          static_cast<std::size_t>(g) * config_->key_count, config_->key_count);
+      const std::span<const SqlValue> spill_keys =
+          std::span<const SqlValue>{spill_cur_row_}.first(config_->key_count);
+      take_mem = CompareKeysOrdered(mem_keys, spill_keys) != std::weak_ordering::greater;
+    }
   }
 
   const std::size_t agg_count = config_->aggregates.size();
@@ -561,9 +782,20 @@ Result<bool> RuntimeHashGroup::AdvanceOutput() {
 
   if (take_mem) {
     const std::uint32_t g = sorted_order_[sorted_pos_++];
-    for (std::size_t i = 0U; i < config_->key_count; ++i) {
-      current_outputs_[i] =
-          std::move(group_keys_[static_cast<std::size_t>(g) * config_->key_count + i]);
+    if (text_arena_active_) {
+      const TextKeySpan& sp = text_key_spans_[g];
+      if (auto copied = SqlValueAccess::CopyText(
+              current_outputs_[0],
+              Utf8View{std::string_view{text_key_arena_.data() + sp.offset, sp.len}});
+          !copied.has_value()) {
+        return std::unexpected(std::move(copied.error()));
+      }
+      current_outputs_[0].set_subtype(sp.subtype);
+    } else {
+      for (std::size_t i = 0U; i < config_->key_count; ++i) {
+        current_outputs_[i] =
+            std::move(group_keys_[static_cast<std::size_t>(g) * config_->key_count + i]);
+      }
     }
     for (std::size_t i = 0U; i < config_->rep_count; ++i) {
       current_outputs_[rep_base + i] =
@@ -645,6 +877,8 @@ void RuntimeHashGroup::Close() noexcept {
   }
   buckets_.clear();
   group_keys_.clear();
+  text_key_arena_.clear();
+  text_key_spans_.clear();
   group_reps_.clear();
   agg_states_.clear();
   sorted_order_.clear();
@@ -655,6 +889,7 @@ void RuntimeHashGroup::Close() noexcept {
   estimated_bytes_ = 0U;
   sorted_pos_ = 0U;
   last_text_slot_ = kEmptyBucket;
+  text_arena_active_ = false;
   spill_has_row_ = false;
   current_group_overflowed_ = false;
 }

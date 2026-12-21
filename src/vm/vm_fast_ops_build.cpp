@@ -871,13 +871,45 @@ void LowerReadField(FastOpEmitState& st, const ReadFieldInstruction& rf, std::ui
       const auto& cfg = st.ctx.hash_groups[shg.hash_group.value()];
       const bool pure_hg = cfg.all_aggregates_pure_builtin && cfg.all_keys_builtin_collation;
       st.EmitPure(FastOp{.op = FastOpCode::StepHashGroup,
-                         .flags = pure_hg ? std::uint8_t{1U} : std::uint8_t{0U},
+                         .flags = pure_hg ? vm_detail::kFastOpFlagHashGroupPure : std::uint8_t{0U},
                          .a = static_cast<std::uint16_t>(shg.hash_group.value()),
                          .b = static_cast<std::uint16_t>(shg.first_value.value()),
                          .c = static_cast<std::uint16_t>(shg.value_count),
                          .d = 0U,
                          .orig_pc = pc},
                   !pure_hg);
+      return true;
+    }
+    case InstructionKind::ReadHashGroupField: {
+      const auto& rhf = InstructionGet<ReadHashGroupFieldInstruction>(ins);
+      if (rhf.field > kMaxFastId) {
+        return false;
+      }
+      st.EmitPure(FastOp{.op = FastOpCode::ReadHashGroupField,
+                         .flags = 0U,
+                         .a = static_cast<std::uint16_t>(rhf.hash_group.value()),
+                         .b = static_cast<std::uint16_t>(rhf.field),
+                         .c = static_cast<std::uint16_t>(rhf.output.value()),
+                         .d = 0U,
+                         .orig_pc = pc});
+      return true;
+    }
+    case InstructionKind::NextHashGroup: {
+      const auto& nhg = InstructionGet<NextHashGroupInstruction>(ins);
+      const auto& cfg = st.ctx.hash_groups[nhg.hash_group.value()];
+      const bool pure_hg = cfg.all_aggregates_pure_builtin && cfg.all_keys_builtin_collation;
+      std::uint8_t flags = pure_hg ? vm_detail::kFastOpFlagHashGroupPure : std::uint8_t{0U};
+      if (cfg.any_defer_integer_overflow) {
+        flags |= vm_detail::kFastOpFlagHashGroupDeferOverflow;
+      }
+      ++st.pending_steps;
+      st.EmitSync(FastOp{.op = FastOpCode::NextHashGroup,
+                         .flags = flags,
+                         .a = static_cast<std::uint16_t>(nhg.hash_group.value()),
+                         .b = 0U,
+                         .c = st.pending_steps,
+                         .d = nhg.next_target.value(),
+                         .orig_pc = pc});
       return true;
     }
     case InstructionKind::OpenAggregate:
