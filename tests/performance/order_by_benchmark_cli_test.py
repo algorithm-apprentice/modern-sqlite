@@ -168,20 +168,16 @@ class OrderByBenchmarkCliTest(unittest.TestCase):
                             report["counters"]["modern"]["allocations"],
                             self.modern_allocation_limits[case_id],
                         )
-                    if engine == "modern" and case_id == "order-topn-file":
-                        self.assertGreater(
-                            report["counters"]["modern"]["pages_written"],
-                            0,
-                        )
-                    if engine == "modern" and case_id == "order-topn-memory":
+                    if engine == "modern" and case_id in (
+                        "order-topn-file",
+                        "order-topn-memory",
+                    ):
+                        # Small bounds stay in the in-memory Top-N heap and large bounds
+                        # (> 4096, such as order-topn-file) route directly to sequential PMA
+                        # RecordSorter, avoiding random ephemeral B-tree page writes.
                         self.assertEqual(
                             0,
                             report["counters"]["modern"]["pages_written"],
-                        )
-                    if engine == "modern" and case_id == "order-topn-file":
-                        self.assertGreater(
-                            report["counters"]["modern"]["btree_comparisons"],
-                            0,
                         )
                     if engine == "modern" and case_id == order_by_performance.CASE_IDS[0]:
                         malformed = json.loads(json.dumps(report))
