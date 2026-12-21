@@ -515,6 +515,33 @@ void SessionRegistrationTable::RefreshShadowFlags() noexcept {
   }
 }
 
+bool SessionRegistrationTable::MayTouchShadowTableRoot(std::uint16_t database_index,
+                                                       RootPageId root_page) const noexcept {
+  if (!has_shadow_tables_) {
+    return false;
+  }
+  if (has_external_content_shadow_tables_ || root_page.value < 2U) {
+    return true;
+  }
+  if (database_index != kMainDatabaseIndex) {
+    return false;
+  }
+  for (const ConnectedVirtualTableRecord& rec : connected_tables_) {
+    if (!rec.is_shadow) {
+      continue;
+    }
+    if (rec.shadow_root_pages.empty()) {
+      return true;
+    }
+    for (const RootPageId shadow_root : rec.shadow_root_pages) {
+      if (shadow_root.value == root_page.value) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool SessionRegistrationTable::MayTouchShadowTables(const BytecodeProgram& program) const noexcept {
   if (!has_shadow_tables_) {
     return false;

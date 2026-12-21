@@ -35,6 +35,7 @@ struct TriggeredMutation {
   CatalogSnapshotPtr catalog{};
   CatalogVersion required_catalog_version{};
   std::uint16_t target_database_index = kMainDatabaseIndex;
+  std::optional<RootPageId> target_table_root_page{};
   std::string sql{};
   std::vector<std::optional<std::string>> parameter_names{};
   std::vector<TriggeredParameterOccurrence> parameter_occurrences{};
@@ -74,6 +75,7 @@ struct TriggeredExecutionOutcome {
   std::int64_t delta_deferred_fk = 0;
   std::int64_t delta_deferred_imm_fk = 0;
   std::vector<std::vector<SqlValue>> returning_rows{};
+  bool executed_nested_dml = false;
 };
 
 struct TriggeredExecutionFailure {

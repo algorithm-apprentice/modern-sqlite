@@ -629,6 +629,7 @@ class TriggerExecutor final {
   std::int64_t delta_deferred_fk_ = 0;
   std::int64_t delta_deferred_imm_fk_ = 0;
   std::vector<std::vector<SqlValue>> returning_rows_{};
+  bool executed_nested_dml_ = false;
 };
 
 [[nodiscard]] inline std::optional<SchemaScope> TableTriggerScope(

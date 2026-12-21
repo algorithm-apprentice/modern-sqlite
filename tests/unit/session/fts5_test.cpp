@@ -1768,15 +1768,105 @@ TEST(Fts5Test, UnrelatedTableWritesSkipShadowReloadsWhileShadowAndExternalConten
   EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 42);
   EXPECT_EQ(*load_count, baseline_loads + 1);
 
+  // Unrelated StepTriggered writes (WITHOUT ROWID, UPSERT, RETURNING, UPDATE ... FROM, TEMP table)
+  // must ALSO skip shadow reloads while direct triggered/UPSERT/RETURNING/INSTEAD OF writes reload.
+  ExecSql(db,
+          "CREATE TABLE wr_oltp(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;"
+          "CREATE TABLE expr_oltp(id INTEGER PRIMARY KEY, name TEXT, bal INT);"
+          "CREATE INDEX idx_expr_oltp_low ON expr_oltp(lower(name));"
+          "CREATE INDEX idx_expr_oltp_hi ON expr_oltp(bal) WHERE bal >= 50;"
+          "CREATE TEMP TABLE cs_data(id INTEGER PRIMARY KEY, v INT);");
+  // Prime after DDL (DDL bumps shadow_vtab_mutation_generation once).
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 42);
+  const int after_ddl_loads = *load_count;
+  ExecSql(db,
+          "INSERT INTO wr_oltp VALUES ('k1', 1);"
+          "INSERT INTO wr_oltp VALUES ('k1', 2) ON CONFLICT(k) DO UPDATE SET v = excluded.v + 1;"
+          "DELETE FROM wr_oltp WHERE k = 'k1';"
+          "INSERT INTO expr_oltp VALUES (1, 'Alice', 100);"
+          "UPDATE expr_oltp SET bal = src.delta FROM (SELECT 1 AS id, 250 AS delta) src "
+          "  WHERE expr_oltp.id = src.id;"
+          "INSERT INTO expr_oltp VALUES (1, 'Carol', 300) "
+          "  ON CONFLICT(id) DO UPDATE SET bal = excluded.bal;"
+          "INSERT INTO temp.cs_data VALUES (1, 999);"
+          "DELETE FROM expr_oltp WHERE id = 1;");
+  EXPECT_EQ(*QueryRows(db, "INSERT INTO expr_oltp VALUES (2, 'Dan', 80) RETURNING id;")[0][0]
+                 .integer_value(),
+            2);
+  EXPECT_EQ(*QueryRows(db, "INSERT INTO temp.cs_data VALUES (2, 888) RETURNING id;")[0][0]
+                 .integer_value(),
+            2);
+  // Early Reset() and early Finalize() on paused RETURNING over unrelated table still skip reload.
+  {
+    auto p = db.Prepare(Utf8View{"INSERT INTO wr_oltp VALUES ('r1', 1), ('r2', 2) RETURNING k;"});
+    ASSERT_TRUE(p.has_value());
+    ASSERT_TRUE(p->statement.has_value());
+    ASSERT_EQ(*p->statement->Step(), WriteStep::Row);
+    ASSERT_TRUE(p->statement->Reset().has_value());
+    ASSERT_TRUE(p->statement->Finalize().has_value());
+  }
+  {
+    auto p = db.Prepare(Utf8View{"INSERT INTO wr_oltp VALUES ('r3', 3), ('r4', 4) RETURNING k;"});
+    ASSERT_TRUE(p.has_value());
+    ASSERT_TRUE(p->statement.has_value());
+    ASSERT_EQ(*p->statement->Step(), WriteStep::Row);
+    ASSERT_TRUE(p->statement->Finalize().has_value());
+  }
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 42);
+  EXPECT_EQ(*load_count, after_ddl_loads);
+  ExecSql(db, "DROP TABLE temp.cs_data;");
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 42);
+  const int after_drop_temp = *load_count;
+
+  // Direct UPSERT / RETURNING write to cs_data MUST reload cs.
+  EXPECT_EQ(*QueryRows(db,
+                       "INSERT INTO cs_data VALUES (1, 55) "
+                       "ON CONFLICT(id) DO UPDATE SET v = excluded.v RETURNING v;")[0][0]
+                 .integer_value(),
+            55);
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 55);
+  EXPECT_EQ(*load_count, after_drop_temp + 1);
+
+  // AFTER INSERT trigger touching cs_data MUST reload cs (prime after CREATE TRIGGER DDL first).
+  ExecSql(db,
+          "CREATE TRIGGER tr_oltp_touch_cs AFTER INSERT ON oltp BEGIN "
+          "  UPDATE cs_data SET v = 66 WHERE id = 1; "
+          "END;");
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 55);
+  const int after_trig_ddl = *load_count;
+  ExecSql(db, "INSERT INTO oltp VALUES (11, 'trig');");
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 66);
+  EXPECT_EQ(*load_count, after_trig_ddl + 1);
+
+  // INSTEAD OF view trigger touching cs_data MUST reload cs.
+  ExecSql(db,
+          "CREATE VIEW v_cs AS SELECT id, v FROM oltp;"
+          "CREATE TRIGGER tr_view_cs INSTEAD OF INSERT ON v_cs BEGIN "
+          "  UPDATE cs_data SET v = NEW.v WHERE id = 1; "
+          "END;");
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 66);
+  const int after_view_ddl = *load_count;
+  ExecSql(db, "INSERT INTO v_cs VALUES (1, 68);");
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 68);
+  EXPECT_EQ(*load_count, after_view_ddl + 1);
+
+  ExecSql(db,
+          "DROP TRIGGER tr_view_cs;"
+          "DROP VIEW v_cs;"
+          "DROP TRIGGER tr_oltp_touch_cs;"
+          "UPDATE cs_data SET v = 42 WHERE id = 1;");
+  EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 42);
+  const int before_rb_loads = *load_count;
+
   // ROLLBACK after modifying shadow table MUST reload cs back to 42.
   ExecSql(db,
           "BEGIN;"
           "UPDATE cs_data SET v = 99 WHERE id = 1;");
   EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 99);
-  EXPECT_EQ(*load_count, baseline_loads + 2);
+  EXPECT_EQ(*load_count, before_rb_loads + 1);
   ExecSql(db, "ROLLBACK;");
   EXPECT_EQ(*QueryRows(db, "SELECT v FROM cs;")[0][0].integer_value(), 42);
-  EXPECT_EQ(*load_count, baseline_loads + 3);
+  EXPECT_EQ(*load_count, before_rb_loads + 2);
 
   // P0 #3 regression: INSERT OR ROLLBACK transaction-scope rollback MUST invalidate cs so it
   // reloads 42 instead of retaining uncommitted 77.
@@ -1830,6 +1920,24 @@ TEST(Fts5Test, UnrelatedTableWritesSkipShadowReloadsWhileShadowAndExternalConten
   EXPECT_EQ(QueryRows(db, "SELECT body FROM fts_p0 WHERE fts_p0 MATCH 'third';")[0][0].type(),
             SqlValueType::Null);
 
+  // Direct StepTriggered write to WITHOUT ROWID shadow table (fts_p0_config) while no
+  // external-content vtab exists MUST reload fts_p0 and detect corruption.
+  ExecSql(db, "UPDATE fts_p0_config SET v = 999 WHERE k = 'version';");
+  {
+    auto bad = db.Prepare(Utf8View{"SELECT body FROM fts_p0 WHERE fts_p0 MATCH 'original';"});
+    ASSERT_TRUE(bad.has_value());
+    ASSERT_TRUE(bad->statement.has_value());
+    auto st = bad->statement->Step();
+    ASSERT_FALSE(st.has_value());
+    EXPECT_EQ(st.error().code(), ErrorCode::Corruption);
+    [[maybe_unused]] const Status fin = bad->statement->Finalize();
+  }
+  ExecSql(db, "UPDATE fts_p0_config SET v = 4 WHERE k = 'version';");
+  EXPECT_EQ(QueryRows(db, "SELECT body FROM fts_p0 WHERE fts_p0 MATCH 'original';")[0][0]
+                .text_value()
+                ->bytes(),
+            "mutated_in_tx");
+
   // External-content FTS5 table MUST still refresh when its external content table is updated,
   // AND reload direct shadow-table writes after mid-tx SELECT + COMMIT (P0 #2c).
   ExecSql(db,
@@ -1870,6 +1978,49 @@ TEST(Fts5Test, UnrelatedTableWritesSkipShadowReloadsWhileShadowAndExternalConten
                 .text_value()
                 ->bytes(),
             "updated content");
+
+  // Regression: paused RETURNING statement with returning_may_touch_shadow=false (no external
+  // content vtab exists yet when paused) that drains and flushes an interleaved enlisted shadow
+  // vtab via sync_commit_vtab MUST bump shadow_vtab_mutation_generation so direct shadow-table
+  // corruption is detected post-commit.
+  {
+    auto fresh_opened = WriteSession::Open(":memory:");
+    ASSERT_TRUE(fresh_opened.has_value());
+    WriteSession& fresh = *fresh_opened;
+    ExecSql(fresh,
+            "CREATE TABLE wr_oltp(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;"
+            "CREATE TABLE ext_src(id INTEGER PRIMARY KEY, body TEXT);"
+            "CREATE TABLE trig_src(id INTEGER PRIMARY KEY, body TEXT);");
+    auto p = fresh.Prepare(Utf8View{"INSERT INTO wr_oltp VALUES ('p0_ret', 1) RETURNING k;"});
+    ASSERT_TRUE(p.has_value());
+    ASSERT_TRUE(p->statement.has_value());
+    ASSERT_EQ(*p->statement->Step(), WriteStep::Row);
+    ExecSql(fresh,
+            "CREATE VIRTUAL TABLE ext_fts USING fts5(body, content='ext_src', content_rowid='id');"
+            "CREATE TRIGGER tr_ext_ins AFTER INSERT ON trig_src BEGIN "
+            "  INSERT INTO ext_fts(rowid, body) VALUES (NEW.id, NEW.body); "
+            "END;"
+            "INSERT INTO ext_src VALUES (3, 'third ext');"
+            "INSERT INTO trig_src VALUES (3, 'third ext');"
+            "UPDATE ext_fts_config SET v = 999 WHERE k = 'version';");
+    EXPECT_EQ(QueryRows(fresh, "SELECT body FROM ext_fts WHERE ext_fts MATCH 'third';")[0][0]
+                  .text_value()
+                  ->bytes(),
+              "third ext");
+    ASSERT_EQ(*p->statement->Step(), WriteStep::Done);
+    ASSERT_TRUE(p->statement->Finalize().has_value());
+    {
+      auto bad = fresh.Prepare(Utf8View{"SELECT body FROM ext_fts WHERE ext_fts MATCH 'third';"});
+      ASSERT_TRUE(bad.has_value());
+      ASSERT_TRUE(bad->statement.has_value());
+      auto st = bad->statement->Step();
+      ASSERT_FALSE(st.has_value());
+      EXPECT_EQ(st.error().code(), ErrorCode::Corruption);
+      [[maybe_unused]] const Status fin = bad->statement->Finalize();
+    }
+    ExecSql(fresh, "UPDATE ext_fts_config SET v = 4 WHERE k = 'version';");
+    EXPECT_EQ(QueryRows(fresh, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
+  }
   EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
 }
 

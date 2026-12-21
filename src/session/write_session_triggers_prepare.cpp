@@ -37,6 +37,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     std::span<const TriggeredParameterOccurrence> param_occurrences,
     std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
     bool is_top_level, const char* trigger_or_view, bool allow_qualified_target) {
+  if (!is_top_level) {
+    executed_nested_dml_ = true;
+  }
   const bool inside_trigger = trigger_bind_ctx != nullptr && !allow_qualified_target;
   const auto auth_non_fast_path = [&]() -> std::expected<bool, TriggeredExecutionFailure> {
     if (is_top_level || ctx_.authorizer == nullptr || ctx_.authorizer->callback == nullptr ||
@@ -91,6 +94,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     if (!res->has_value()) {
       return false;
     }
+    executed_nested_dml_ = true;
     if (is_top_level) {
       top_level_changes_ += (*res)->changes;
       if ((*res)->last_insert_rowid.has_value()) {

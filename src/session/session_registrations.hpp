@@ -126,6 +126,8 @@ class SessionRegistrationTable final {
       std::string_view table_name) const;
   [[nodiscard]] bool has_shadow_tables() const noexcept { return has_shadow_tables_; }
   [[nodiscard]] bool MayTouchShadowTables(const BytecodeProgram& program) const noexcept;
+  [[nodiscard]] bool MayTouchShadowTableRoot(std::uint16_t database_index,
+                                             RootPageId root_page) const noexcept;
   [[nodiscard]] bool has_connected_virtual_tables() const noexcept {
     return !connected_tables_.empty();
   }

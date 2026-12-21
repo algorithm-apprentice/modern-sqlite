@@ -698,6 +698,11 @@ Result<WriteStep> WriteStatement::Impl::StepTriggered(bool already_recompiled) {
     stmt.pending_changes = outcome->top_level_changes;
     stmt.pending_deferred_fk = outcome->delta_deferred_fk;
     stmt.pending_deferred_imm_fk = outcome->delta_deferred_imm_fk;
+    const bool may_touch_shadow = outcome->executed_nested_dml ||
+                                  !stmt.cold->triggered->target_table_root_page.has_value() ||
+                                  stmt.state->registrations.MayTouchShadowTableRoot(
+                                      stmt.cold->triggered->target_database_index,
+                                      *stmt.cold->triggered->target_table_root_page);
     if (!outcome->returning_rows.empty()) {
       Status sp_released{};
       if (stmt.active_fast_statement.has_value()) {
@@ -721,15 +726,18 @@ Result<WriteStep> WriteStatement::Impl::StepTriggered(bool already_recompiled) {
       }
       stmt_vtab_sp.Release();
       ++stmt.state->mutation_generation;
-      ++stmt.state->shadow_vtab_mutation_generation;
+      if (may_touch_shadow) {
+        ++stmt.state->shadow_vtab_mutation_generation;
+      }
       stmt.success_pending = true;
       stmt.cold->returning_rows = std::move(outcome->returning_rows);
       stmt.cold->returning_row_index = 0U;
+      stmt.cold->returning_may_touch_shadow = may_touch_shadow;
       stmt.lifecycle = StatementState::Row;
       return WriteStep::Row;
     }
     stmt.success_pending = true;
-    auto completed = stmt.CompletePendingSuccess();
+    auto completed = stmt.CompletePendingSuccess(may_touch_shadow);
     if (!completed.has_value()) {
       stmt_vtab_sp.RollbackAndRelease();
       return stmt.Fail(std::move(completed.error()));
