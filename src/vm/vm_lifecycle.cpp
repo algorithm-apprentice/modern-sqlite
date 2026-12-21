@@ -394,17 +394,52 @@ bool Vm::Impl::TryBindTextFast(ParameterId parameter, std::string_view text) noe
 }
 
 bool Vm::Impl::TryResetFast() noexcept {
-  if (state_ != VmState::Done || pager_ != nullptr || execution_dirty_ || !rowid_list_.empty() ||
-      pending_fast_error_.has_value()) {
+  if (pending_fast_error_.has_value()) {
     return false;
   }
-  program_counter_ = 0;
-  executed_instruction_count_ = 0;
-  change_count_ = 0;
-  last_insert_rowid_event_.reset();
-  failure_action_ = VmFailureAction::Abort;
-  state_ = VmState::Ready;
-  return true;
+  if (state_ == VmState::Ready) {
+    return pager_ == nullptr && !execution_dirty_ && rowid_list_.empty();
+  }
+  if (state_ == VmState::Done) {
+    if (pager_ != nullptr || execution_dirty_ || !rowid_list_.empty()) {
+      return false;
+    }
+    program_counter_ = 0;
+    executed_instruction_count_ = 0;
+    change_count_ = 0;
+    last_insert_rowid_event_.reset();
+    failure_action_ = VmFailureAction::Abort;
+    state_ = VmState::Ready;
+    return true;
+  }
+  if (state_ == VmState::Row && program_ != nullptr && program_->read_only() &&
+      extra_databases_.empty()) {
+    ClearExecution();
+    program_counter_ = 0;
+    executed_instruction_count_ = 0;
+    change_count_ = 0;
+    last_insert_rowid_event_.reset();
+    if (!rowid_list_.empty()) {
+      rowid_list_.clear();
+      rowid_list_index_ = 0;
+      rowid_list_positioned_ = false;
+    }
+    state_ = VmState::Ready;
+    failure_action_ = VmFailureAction::Abort;
+    database_ = nullptr;
+    pager_ = nullptr;
+    catalog_generation_.reset();
+    writer_ = nullptr;
+    active_write_session_ = nullptr;
+    temporary_storage_ = nullptr;
+    interrupt_flag_ = nullptr;
+    progress_handler_ = nullptr;
+    update_hook_ = nullptr;
+    progress_op_accum_ = 0U;
+    attached_data_version_.reset();
+    return true;
+  }
+  return false;
 }
 
 DispatchResult Vm::Impl::Execute(std::uint32_t, const OnceInstruction& operation) {

@@ -1017,8 +1017,8 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
       ASSERT_TRUE(st.TryBindInt64Fast(1U, 1));
       EXPECT_EQ(WriteStep::Row, Must(st.Step(), "row1"));
       EXPECT_EQ(1, st.row()[0].integer_value().value_or(-1));
-      // Mid-row Reset must roll back the active fast read statement cleanly.
-      EXPECT_FALSE(st.TryResetFast());
+      // Mid-row fast reset on a read-only statement releases the active fast read lock cleanly.
+      EXPECT_TRUE(st.TryResetFast());
       MustOk(st.Reset(), "mid-row reset");
 
       // Schema change invalidates cached schema cookie -> must transparently recompile!

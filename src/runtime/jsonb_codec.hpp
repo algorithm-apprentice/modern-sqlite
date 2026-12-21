@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -83,6 +85,24 @@ inline constexpr std::uint32_t kValidFlagJsonbStrict = 0x08U;
 [[nodiscard]] Result<SqlValue> JsonNodeToJsonbExtractSqlValue(const JsonDocument& doc,
                                                               std::uint32_t node_id,
                                                               ByteCount max_bytes);
+
+struct JsonbFastPathStep {
+  std::string_view key{};
+  std::size_t array_index = 0U;
+  bool is_object_key = true;
+};
+
+enum class JsonbFastExtractKind : std::uint8_t {
+  SqlScalar,
+  JsonText,
+  TypeName,
+};
+
+// Zero-DOM O(path depth) streaming JSONB scalar extraction matching SQLite 3.54.1 semantics.
+// Returns std::nullopt to fall back to strict DecodeJsonb for malformed/escaped/complex inputs.
+[[nodiscard]] std::optional<SqlValue> TryFastExtractJsonb(ByteView blob,
+                                                          std::span<const JsonbFastPathStep> steps,
+                                                          JsonbFastExtractKind kind);
 
 }  // namespace modern_sqlite::json1
 

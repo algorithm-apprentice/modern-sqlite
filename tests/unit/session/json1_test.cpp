@@ -927,5 +927,83 @@ TEST(Json1, JsonExtractZeroDomFastPathAndValidation) {
             "7");
 }
 
+TEST(Json1, JsonbZeroDomFastPathAndErrorBoundaries) {
+  auto db = Must(WriteSession::Open(":memory:"));
+
+  // All scalar kinds, nested objects/arrays, arrow shorthands, json_type, and jsonb_extract.
+  Exec(db, "CREATE TABLE jb_fast(id INTEGER PRIMARY KEY, doc BLOB NOT NULL)");
+  Exec(db,
+       R"SQL(
+         INSERT INTO jb_fast VALUES
+           (1, jsonb('{"a":42,"b":-9223372036854775808,"c":1.25,"t":true,"f":false,"n":null,"s":"hello","empty":"","nested":{"arr":[10,20,{"k":"v"}]}}')),
+           (2, jsonb('[100,"two",true]')),
+           (3, jsonb('{"dup":1,"dup":2}'))
+       )SQL");
+  EXPECT_EQ(QueryRows(db,
+                      R"SQL(SELECT
+                        json_extract(doc, '$.a'),
+                        json_extract(doc, '$.b'),
+                        json_extract(doc, '$.c'),
+                        json_extract(doc, '$.t'),
+                        json_extract(doc, '$.f'),
+                        json_extract(doc, '$.n'),
+                        json_extract(doc, '$.s'),
+                        json_extract(doc, '$.empty'),
+                        json_extract(doc, '$.nested.arr[2].k'),
+                        json_extract(doc, '$.missing'),
+                        doc ->> 'a',
+                        doc ->> '$.nested.arr[1]',
+                        doc -> 's',
+                        doc -> 'n',
+                        json_array(doc -> 't'),
+                        jsonb_extract(doc, '$.nested.arr[0]'),
+                        json_type(doc, '$.a'),
+                        json_type(doc, '$.c'),
+                        json_type(doc, '$.t'),
+                        json_type(doc, '$.f'),
+                        json_type(doc, '$.n'),
+                        json_type(doc, '$.s')
+                      FROM jb_fast WHERE id = 1)SQL"),
+            (std::vector<std::vector<std::string>>{{
+                "42",         "-9223372036854775808",
+                "1.25",       "1",
+                "0",          "NULL",
+                "hello",      "",
+                "v",          "NULL",
+                "42",         "20",
+                R"("hello")", "null",
+                "[true]",     "10",
+                "integer",    "real",
+                "true",       "false",
+                "null",       "text",
+            }}));
+  // Integer arrow shorthand on JSONB array + duplicate key first-match semantics.
+  EXPECT_EQ(QueryRows(db, "SELECT doc ->> 0, doc ->> 1, doc -> 2 FROM jb_fast WHERE id = 2"),
+            (std::vector<std::vector<std::string>>{{"100", "two", "true"}}));
+  EXPECT_EQ(QueryOne(db, "SELECT json_extract(doc, '$.dup') FROM jb_fast WHERE id = 3"), "1");
+
+  // SQLite 3.54.1 O(path) malformed JSONB boundary parity:
+  // - mismatched container type returns NULL without touching unvisited siblings;
+  // - valid key preceding corrupt sibling returns value;
+  // - walking into corrupt sibling or non-minimal zero-payload header reports error.
+  EXPECT_EQ(QueryOne(db, "SELECT json_extract(X'2BFFFF', '$.a')"), "NULL");
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_extract(X'2BFFFF', '$[0]')"));
+  EXPECT_EQ(QueryOne(db, "SELECT json_extract(X'7C176113312BFFFF', '$.a')"), "1");
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_extract(X'7C176113312BFFFF', '$.b')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_extract(X'C000', '$')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_type(X'2BFFFF')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT X'DEADBEEF' -> NULL"));
+
+  // Fallback paths: escaped JSONB strings, leading-zero ints, overflow ints, text JSON in BLOB.
+  EXPECT_EQ(QueryRows(db,
+                      R"SQL(SELECT
+                        json_extract(jsonb('{"k":"line1\n\"line2\""}'), '$.k'),
+                        json_extract(X'6C176133303037', '$.a'),
+                        typeof(json_extract(jsonb('{"big":99999999999999999999}'), '$.big')),
+                        json_extract(CAST('{"a":12}' AS BLOB), '$.a')
+                      )SQL"),
+            (std::vector<std::vector<std::string>>{{"line1\n\"line2\"", "7", "real", "12"}}));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

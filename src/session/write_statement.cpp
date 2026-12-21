@@ -1651,6 +1651,8 @@ bool WriteStatement::Impl::TryStepFast(WriteStep& out, std::span<const SqlValue>
         const std::uint64_t ch = stmt.execution->vm.change_count();
         session.changes = ch;
         session.total_changes += ch;
+      }
+      if (program.transaction_access() == ProgramTransactionAccess::Write) {
         ++session.mutation_generation;
       }
       stmt.active_fast_statement.reset();
@@ -1686,7 +1688,8 @@ bool WriteStatement::Impl::TryStepFast(WriteStep& out, std::span<const SqlValue>
                                      ? StatementAccess::Write
                                      : StatementAccess::Read;
   const bool needs_txn = program.requires_database_snapshot() || access == StatementAccess::Write;
-  if (session.registrations.has_shadow_tables()) {
+  if ((stmt.execution->uses_virtual_tables && session.registrations.has_shadow_tables()) ||
+      (access == StatementAccess::Write && !session.vtab_tx.touched.empty())) {
     return false;
   }
   TransactionCoordinator::FastStatementToken fast_token{};
@@ -1757,6 +1760,8 @@ bool WriteStatement::Impl::TryStepFast(WriteStep& out, std::span<const SqlValue>
       const std::uint64_t ch = stmt.execution->vm.change_count();
       session.changes = ch;
       session.total_changes += ch;
+    }
+    if (access == StatementAccess::Write) {
       ++session.mutation_generation;
     }
     stmt.active_fast_statement.reset();
@@ -1868,19 +1873,47 @@ Status WriteStatement::Reset() {
 }
 
 bool WriteStatement::TryResetFast() noexcept {
-  if (impl_ == nullptr || !impl_->valid() || impl_->lifecycle != StatementState::Done ||
-      impl_->HasActiveStatement() || impl_->success_pending || impl_->execution == nullptr ||
-      impl_->deferred_done_after_fast_step ||
+  if (impl_ == nullptr || !impl_->valid() || impl_->success_pending ||
+      impl_->deferred_done_after_fast_step || impl_->execution == nullptr ||
       (impl_->cold != nullptr &&
        (!impl_->cold->pragma_rows.empty() || !impl_->cold->returning_rows.empty()))) {
     return false;
   }
-  if (!impl_->execution->vm.TryResetFast()) {
-    return false;
+  if (impl_->lifecycle == StatementState::Ready) {
+    if (impl_->HasActiveStatement() || impl_->last_error.has_value() || impl_->cold != nullptr) {
+      return false;
+    }
+    return impl_->execution->vm.TryResetFast();
   }
-  impl_->lifecycle = StatementState::Ready;
-  impl_->candidate_generation.reset();
-  return true;
+  if (impl_->lifecycle == StatementState::Done) {
+    if (impl_->HasActiveStatement() || !impl_->execution->vm.TryResetFast()) {
+      return false;
+    }
+    impl_->lifecycle = StatementState::Ready;
+    impl_->candidate_generation.reset();
+    return true;
+  }
+  if (impl_->lifecycle == StatementState::Row && impl_->fast_step_eligible &&
+      impl_->cold == nullptr && impl_->execution->program->read_only() &&
+      !impl_->active_statement.has_value() && impl_->extra_statements.empty() &&
+      !impl_->state->coordinator.pending_completion().has_value() &&
+      !impl_->state->interrupted.load(std::memory_order_acquire)) {
+    if (!impl_->execution->vm.TryResetFast()) {
+      return false;
+    }
+    if (impl_->active_fast_statement.has_value()) {
+      std::optional<Error> end_err;
+      if (!impl_->state->coordinator.TrySucceedStatementFast(impl_->active_fast_statement->token,
+                                                             &end_err)) {
+        return false;
+      }
+      impl_->active_fast_statement.reset();
+    }
+    impl_->lifecycle = StatementState::Ready;
+    impl_->candidate_generation.reset();
+    return true;
+  }
+  return false;
 }
 
 Status WriteStatement::Finalize() {

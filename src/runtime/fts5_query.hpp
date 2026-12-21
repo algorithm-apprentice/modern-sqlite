@@ -70,11 +70,14 @@ struct Fts5MatchHit {
 
 struct Fts5DocMatch {
   std::int64_t rowid = 0;
-  std::vector<Fts5MatchHit> hits{};
+  std::uint32_t hit_begin = 0U;
+  std::uint32_t hit_count = 0U;
 };
 
 struct Fts5QueryEvalResult {
   std::vector<Fts5DocMatch> docs{};
+  // Contiguous hit arena indexed by Fts5DocMatch::{hit_begin, hit_count}.
+  std::vector<Fts5MatchHit> hits{};
   // Document frequency (number of matching documents across the table) per phrase_id.
   std::vector<std::size_t> phrase_doc_freq{};
 };

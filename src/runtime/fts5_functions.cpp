@@ -32,33 +32,6 @@ constexpr double kBm25K1 = 1.2;
 constexpr double kBm25B = 0.75;
 constexpr std::size_t kMaxFts5HighlightOutputBytes = std::size_t{64U} * 1024U * 1024U;
 
-void AppendU32(std::vector<std::uint8_t>& out, std::uint32_t v) {
-  const std::size_t off = out.size();
-  out.resize(off + sizeof(v));
-  std::memcpy(out.data() + off, &v, sizeof(v));
-}
-
-void AppendU64(std::vector<std::uint8_t>& out, std::uint64_t v) {
-  const std::size_t off = out.size();
-  out.resize(off + sizeof(v));
-  std::memcpy(out.data() + off, &v, sizeof(v));
-}
-
-void AppendDouble(std::vector<std::uint8_t>& out, double v) {
-  const std::size_t off = out.size();
-  out.resize(off + sizeof(v));
-  std::memcpy(out.data() + off, &v, sizeof(v));
-}
-
-void AppendString(std::vector<std::uint8_t>& out, std::string_view s) {
-  AppendU32(out, static_cast<std::uint32_t>(s.size()));
-  if (!s.empty()) {
-    const std::size_t off = out.size();
-    out.resize(off + s.size());
-    std::memcpy(out.data() + off, s.data(), s.size());
-  }
-}
-
 constexpr std::uint32_t kMatchDescNullString = 0xffffffffU;
 
 struct ByteReader {
@@ -443,7 +416,16 @@ double ComputeFts5Bm25Score(const Fts5Bm25DocStats& stats, std::span<const std::
   if (stats.total_docs == 0U || phrase_dfs.empty()) {
     return 0.0;
   }
-  std::vector<double> weighted_tfs(phrase_dfs.size(), 0.0);
+  constexpr std::size_t kStackPhrases = 16U;
+  std::array<double, kStackPhrases> stack_tfs{};
+  std::vector<double> heap_tfs;
+  std::span<double> weighted_tfs;
+  if (phrase_dfs.size() <= kStackPhrases) {
+    weighted_tfs = std::span<double>{stack_tfs.data(), phrase_dfs.size()};
+  } else {
+    heap_tfs.assign(phrase_dfs.size(), 0.0);
+    weighted_tfs = heap_tfs;
+  }
   for (const Fts5MatchHit& h : hits) {
     if (h.phrase_id < phrase_dfs.size()) {
       const double w = (h.col_index < col_weights.size()) ? col_weights[h.col_index] : 1.0;
@@ -460,34 +442,106 @@ Result<SqlValue> EncodeFts5MatchDescriptor(std::size_t num_cols, const Fts5Store
                                            std::span<const std::size_t> phrase_dfs,
                                            std::span<const Fts5MatchHit> hits,
                                            Fts5DetailMode detail) try {
-  std::vector<std::uint8_t> raw;
-  raw.reserve(256U);
-  raw.insert(raw.end(), kMatchDescMagic.begin(), kMatchDescMagic.end());
-  AppendU32(raw, static_cast<std::uint32_t>(num_cols));
-  AppendU32(raw, stats.doc_token_len);
-  AppendDouble(raw, stats.avg_doc_len);
-  AppendU64(raw, stats.total_docs);
-  AppendU32(raw, static_cast<std::uint32_t>(phrase_dfs.size()));
+  static_cast<void>(detail);
+  // Precompute exact byte size so we write directly into one ByteBuffer (zero intermediate
+  // std::vector<uint8_t> and zero std::string copy for ordinary SqlValueType::Text columns).
+  constexpr std::size_t kStackCols = 16U;
+  std::array<std::string_view, kStackCols> stack_views{};
+  std::vector<std::string_view> heap_views;
+  std::span<std::string_view> col_views;
+  if (num_cols <= kStackCols) {
+    col_views = std::span<std::string_view>{stack_views.data(), num_cols};
+  } else {
+    heap_views.resize(num_cols);
+    col_views = heap_views;
+  }
+  std::vector<std::string> converted_storage;
+
+  const auto add_bytes = [](std::size_t& acc, std::size_t delta) noexcept -> bool {
+    if (delta > std::numeric_limits<std::size_t>::max() - acc) {
+      return false;
+    }
+    acc += delta;
+    return true;
+  };
+  constexpr std::size_t kMaxSize = std::numeric_limits<std::size_t>::max();
+  if (phrase_dfs.size() > kMaxSize / sizeof(std::uint64_t) ||
+      hits.size() > kMaxSize / (4U * sizeof(std::uint32_t))) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+  std::size_t total_bytes =
+      kMatchDescMagic.size() + sizeof(std::uint32_t) * 4U + sizeof(double) + sizeof(std::uint64_t);
+  if (!add_bytes(total_bytes, phrase_dfs.size() * sizeof(std::uint64_t)) ||
+      !add_bytes(total_bytes, hits.size() * (4U * sizeof(std::uint32_t)))) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+  for (std::size_t c = 0U; c < num_cols; ++c) {
+    if (!add_bytes(total_bytes, 2U * sizeof(std::uint32_t))) {
+      return std::unexpected(Error::OutOfMemory());
+    }
+    if (doc != nullptr && c < doc->values.size() && c < doc->tokens.size() &&
+        doc->values[c].type() != SqlValueType::Null) {
+      std::string_view sv{};
+      if (const auto tv = doc->values[c].text_value();
+          doc->values[c].type() == SqlValueType::Text && tv.has_value()) {
+        sv = tv->bytes();
+      } else {
+        // Reserve once before taking any string_view into converted_storage so subsequent pushes
+        // can never reallocate and invalidate earlier col_views entries.
+        if (converted_storage.empty()) {
+          converted_storage.reserve(num_cols - c);
+        }
+        converted_storage.push_back(SqlValueToFts5Text(doc->values[c]));
+        sv = converted_storage.back();
+      }
+      col_views[c] = sv;
+      if (doc->tokens[c].size() > kMaxSize / (2U * sizeof(std::uint32_t)) ||
+          !add_bytes(total_bytes, sv.size()) ||
+          !add_bytes(total_bytes, doc->tokens[c].size() * (2U * sizeof(std::uint32_t)))) {
+        return std::unexpected(Error::OutOfMemory());
+      }
+    }
+  }
+
+  ByteBuffer buf{ByteCount{total_bytes}};
+  std::byte* dst = buf.mutable_view().data();
+  std::size_t pos = 0U;
+  const auto write_raw = [&](const void* src, std::size_t n) noexcept {
+    if (n != 0U) {
+      std::memcpy(dst + pos, src, n);
+      pos += n;
+    }
+  };
+  const auto write_u32 = [&](std::uint32_t v) noexcept { write_raw(&v, sizeof(v)); };
+  const auto write_u64 = [&](std::uint64_t v) noexcept { write_raw(&v, sizeof(v)); };
+  const auto write_double = [&](double v) noexcept { write_raw(&v, sizeof(v)); };
+
+  write_raw(kMatchDescMagic.data(), kMatchDescMagic.size());
+  write_u32(static_cast<std::uint32_t>(num_cols));
+  write_u32(stats.doc_token_len);
+  write_double(stats.avg_doc_len);
+  write_u64(stats.total_docs);
+  write_u32(static_cast<std::uint32_t>(phrase_dfs.size()));
   for (const std::size_t df : phrase_dfs) {
-    AppendU64(raw, static_cast<std::uint64_t>(df));
+    write_u64(static_cast<std::uint64_t>(df));
   }
   for (std::size_t c = 0U; c < num_cols; ++c) {
     if (doc != nullptr && c < doc->values.size() && c < doc->tokens.size() &&
         doc->values[c].type() != SqlValueType::Null) {
-      const std::string text = SqlValueToFts5Text(doc->values[c]);
-      AppendString(raw, text);
-      AppendU32(raw, static_cast<std::uint32_t>(doc->tokens[c].size()));
+      const std::string_view text = col_views[c];
+      write_u32(static_cast<std::uint32_t>(text.size()));
+      write_raw(text.data(), text.size());
+      write_u32(static_cast<std::uint32_t>(doc->tokens[c].size()));
       for (const Fts5Token& tok : doc->tokens[c]) {
-        AppendU32(raw, static_cast<std::uint32_t>(tok.byte_start));
-        AppendU32(raw, static_cast<std::uint32_t>(tok.byte_end));
+        write_u32(static_cast<std::uint32_t>(tok.byte_start));
+        write_u32(static_cast<std::uint32_t>(tok.byte_end));
       }
     } else {
-      AppendU32(raw, kMatchDescNullString);
-      AppendU32(raw, 0U);
+      write_u32(kMatchDescNullString);
+      write_u32(0U);
     }
   }
-  AppendU32(raw, static_cast<std::uint32_t>(hits.size()));
-  static_cast<void>(detail);
+  write_u32(static_cast<std::uint32_t>(hits.size()));
   for (const Fts5MatchHit& h : hits) {
     const std::uint32_t safe_col = h.col_index < num_cols ? h.col_index : 0U;
     std::uint32_t ps = h.pos_start;
@@ -500,14 +554,15 @@ Result<SqlValue> EncodeFts5MatchDescriptor(std::size_t num_cols, const Fts5Store
       ps = 0U;
       pe = 0U;
     }
-    AppendU32(raw, safe_col);
-    AppendU32(raw, ps);
-    AppendU32(raw, pe);
-    AppendU32(raw, static_cast<std::uint32_t>(h.phrase_id));
+    write_u32(safe_col);
+    write_u32(ps);
+    write_u32(pe);
+    write_u32(static_cast<std::uint32_t>(h.phrase_id));
   }
-  return SqlValue::Blob(
-      ByteBuffer::CopyOf(ByteView{reinterpret_cast<const std::byte*>(raw.data()), raw.size()}));
+  return SqlValue::Blob(std::move(buf));
 } catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+} catch (const std::length_error&) {
   return std::unexpected(Error::OutOfMemory());
 }
 
@@ -522,6 +577,103 @@ Result<SqlValue> Fts5Bm25Function(const ScalarFunctionContext&,
   if (args.empty()) {
     return std::unexpected(
         Fts5Error(ErrorCode::Generic, "wrong number of arguments to function bm25()"));
+  }
+  // Zero-allocation in-place descriptor reader for the common case (<=16 cols & <=16 phrases).
+  if (const auto blob_opt = args[0].blob_value();
+      args[0].type() == SqlValueType::Blob && blob_opt.has_value() &&
+      blob_opt->size() >= kMatchDescMagic.size() &&
+      std::memcmp(blob_opt->data(), kMatchDescMagic.data(), kMatchDescMagic.size()) == 0) {
+    ByteReader r{.data = *blob_opt, .pos = kMatchDescMagic.size()};
+    std::uint32_t num_cols = 0U;
+    std::uint32_t doc_token_len = 0U;
+    double avg_doc_len = 1.0;
+    std::uint64_t total_docs = 0U;
+    std::uint32_t num_phrases = 0U;
+    constexpr std::uint32_t kStackMax = 16U;
+    if (r.ReadU32(num_cols) && r.ReadU32(doc_token_len) && r.ReadDouble(avg_doc_len) &&
+        r.ReadU64(total_docs) && r.ReadU32(num_phrases) && num_cols > 0U && num_cols <= kStackMax &&
+        num_phrases <= kStackMax && args.size() - 1U <= num_cols &&
+        static_cast<std::size_t>(num_phrases) <= r.Remaining() / sizeof(std::uint64_t)) {
+      if (!std::isfinite(avg_doc_len) || avg_doc_len <= 0.0) {
+        avg_doc_len = 1.0;
+      }
+      std::array<std::uint64_t, kStackMax> phrase_dfs{};
+      std::array<double, kStackMax> weighted_tfs{};
+      std::array<std::uint32_t, kStackMax> col_tok_counts{};
+      std::array<double, kStackMax> weights{};
+      bool ok = true;
+      for (std::uint32_t p = 0U; p < num_phrases; ++p) {
+        if (!r.ReadU64(phrase_dfs[p])) {
+          ok = false;
+          break;
+        }
+      }
+      for (std::uint32_t c = 0U; ok && c < num_cols; ++c) {
+        std::string_view text{};
+        bool is_null = false;
+        std::uint32_t tok_count = 0U;
+        if (!r.ReadNullableString(text, is_null) || !r.ReadU32(tok_count) ||
+            static_cast<std::size_t>(tok_count) > r.Remaining() / (2U * sizeof(std::uint32_t))) {
+          ok = false;
+          break;
+        }
+        const std::size_t text_len = text.size();
+        for (std::uint32_t t = 0U; t < tok_count; ++t) {
+          std::uint32_t bs = 0U;
+          std::uint32_t be = 0U;
+          if (!r.ReadU32(bs) || !r.ReadU32(be) || bs > be ||
+              static_cast<std::size_t>(be) > text_len) {
+            ok = false;
+            break;
+          }
+        }
+        col_tok_counts[c] = tok_count;
+      }
+      std::uint32_t hit_count = 0U;
+      if (ok && (!r.ReadU32(hit_count) || static_cast<std::size_t>(hit_count) >
+                                              r.Remaining() / (4U * sizeof(std::uint32_t)))) {
+        ok = false;
+      }
+      if (ok) {
+        const std::size_t w_count = args.size() - 1U;
+        for (std::size_t i = 0U; i < w_count; ++i) {
+          const SqlValue& wa = args[i + 1U];
+          if (const auto rv = wa.real_value(); wa.type() == SqlValueType::Real && rv.has_value()) {
+            weights[i] = *rv;
+          } else if (const auto iv = wa.integer_value();
+                     wa.type() == SqlValueType::Integer && iv.has_value()) {
+            weights[i] = static_cast<double>(*iv);
+          } else {
+            weights[i] = 0.0;
+          }
+        }
+        for (std::uint32_t h = 0U; h < hit_count; ++h) {
+          std::uint32_t ci = 0U;
+          std::uint32_t ps = 0U;
+          std::uint32_t pe = 0U;
+          std::uint32_t pid = 0U;
+          if (!r.ReadU32(ci) || !r.ReadU32(ps) || !r.ReadU32(pe) || !r.ReadU32(pid) ||
+              ci >= num_cols || ps > pe || pe > col_tok_counts[ci] || pid >= num_phrases) {
+            ok = false;
+            break;
+          }
+          const double w = (ci < w_count) ? weights[ci] : 1.0;
+          if (!std::isnan(w)) {
+            weighted_tfs[pid] += w;
+          }
+        }
+      }
+      if (ok) {
+        const Fts5Bm25DocStats stats{
+            .total_docs = total_docs,
+            .avg_doc_len = avg_doc_len,
+            .doc_token_len = doc_token_len,
+        };
+        return SqlValue::Real(ComputeBm25FromWeightedTfs(
+            stats, std::span<const std::uint64_t>{phrase_dfs.data(), num_phrases},
+            std::span<const double>{weighted_tfs.data(), num_phrases}));
+      }
+    }
   }
   auto desc = DecodeMatchDescriptor(args[0]);
   if (!desc.has_value()) {
