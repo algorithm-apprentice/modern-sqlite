@@ -253,9 +253,7 @@ Status SessionRegistrationTable::RegisterModule(std::shared_ptr<VirtualTableModu
     connected_tables_.swap(next_connected);
     return st;
   }
-  has_shadow_tables_ = std::ranges::any_of(
-      connected_tables_,
-      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
+  RefreshShadowFlags();
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -294,9 +292,7 @@ Status SessionRegistrationTable::RemoveModule(std::string_view name) try {
     connected_tables_.swap(next_connected);
     return st;
   }
-  has_shadow_tables_ = std::ranges::any_of(
-      connected_tables_,
-      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
+  RefreshShadowFlags();
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -339,9 +335,7 @@ Status SessionRegistrationTable::DropModules(std::span<const std::string_view> k
     connected_tables_.swap(next_connected);
     return st;
   }
-  has_shadow_tables_ = std::ranges::any_of(
-      connected_tables_,
-      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
+  RefreshShadowFlags();
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -356,7 +350,7 @@ Status SessionRegistrationTable::SetFallbackEponymousResolver(
 Status SessionRegistrationTable::SetConnectedVirtualTable(
     std::string table_name, std::string module_name, std::vector<std::string> module_arguments,
     std::shared_ptr<VirtualTable> instance, std::uint64_t data_version, RootPageId shadow_root_page,
-    std::uint64_t mutation_generation) try {
+    std::uint64_t mutation_generation, std::vector<RootPageId> shadow_root_pages) try {
   auto next_connected = connected_tables_;
   std::erase_if(next_connected, [&](const ConnectedVirtualTableRecord& rec) {
     return CatalogNamesEqual(rec.entry.table_name, table_name);
@@ -378,15 +372,14 @@ Status SessionRegistrationTable::SetConnectedVirtualTable(
       .synced_data_version = data_version,
       .synced_mutation_generation = mutation_generation,
       .shadow_root_page = shadow_root_page,
+      .shadow_root_pages = std::move(shadow_root_pages),
   });
   connected_tables_.swap(next_connected);
   if (auto st = RebuildSnapshot(); !st.has_value()) {
     connected_tables_.swap(next_connected);
     return st;
   }
-  has_shadow_tables_ = std::ranges::any_of(
-      connected_tables_,
-      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
+  RefreshShadowFlags();
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -425,9 +418,7 @@ Status SessionRegistrationTable::RemoveConnectedVirtualTable(std::string_view ta
     connected_tables_.swap(next_connected);
     return st;
   }
-  has_shadow_tables_ = std::ranges::any_of(
-      connected_tables_,
-      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
+  RefreshShadowFlags();
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -449,9 +440,7 @@ Status SessionRegistrationTable::RemoveConnectedVirtualTableIfMatches(
     connected_tables_.swap(next_connected);
     return st;
   }
-  has_shadow_tables_ = std::ranges::any_of(
-      connected_tables_,
-      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
+  RefreshShadowFlags();
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -468,6 +457,7 @@ Status SessionRegistrationTable::ClearConnectedVirtualTables() try {
     return st;
   }
   has_shadow_tables_ = false;
+  has_external_content_shadow_tables_ = false;
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -479,6 +469,7 @@ void SessionRegistrationTable::DisconnectAllVirtualTables() noexcept {
   decltype(eponymous_tables_) previous_epon;
   eponymous_tables_.swap(previous_epon);
   has_shadow_tables_ = false;
+  has_external_content_shadow_tables_ = false;
   try {
     if (!RebuildSnapshot().has_value()) {
       snapshot_ = fallback_snapshot_;
@@ -511,6 +502,66 @@ std::shared_ptr<VirtualTable> SessionRegistrationTable::FindConnectedVirtualTabl
   return snapshot_->virtual_table_registry()->FindConnectedTable(table_name);
 }
 
+void SessionRegistrationTable::RefreshShadowFlags() noexcept {
+  has_shadow_tables_ = false;
+  has_external_content_shadow_tables_ = false;
+  for (const ConnectedVirtualTableRecord& rec : connected_tables_) {
+    if (rec.is_shadow) {
+      has_shadow_tables_ = true;
+      if (rec.has_external_content) {
+        has_external_content_shadow_tables_ = true;
+      }
+    }
+  }
+}
+
+bool SessionRegistrationTable::MayTouchShadowTables(const BytecodeProgram& program) const noexcept {
+  if (!has_shadow_tables_) {
+    return false;
+  }
+  const auto write_cursors = program.write_cursors();
+  const auto read_cursors = program.cursors();
+  if (has_external_content_shadow_tables_ || (write_cursors.empty() && read_cursors.empty())) {
+    return true;
+  }
+  for (const ConnectedVirtualTableRecord& rec : connected_tables_) {
+    if (!rec.is_shadow) {
+      continue;
+    }
+    if (rec.shadow_root_pages.empty()) {
+      return true;
+    }
+    for (const WriteCursorDescriptor& wc : write_cursors) {
+      if (wc.pending_root) {
+        return true;
+      }
+      if (wc.database_index != kMainDatabaseIndex) {
+        continue;
+      }
+      for (const RootPageId shadow_root : rec.shadow_root_pages) {
+        if (shadow_root.value == wc.root_page.value()) {
+          return true;
+        }
+      }
+    }
+    // TableScan/RowIdRange DELETE without secondary indexes mutates through a read cursor
+    // (OpenMutationCursorInstruction) with empty write_cursors(), so check table/index read
+    // cursors too.
+    for (const ReadCursorDescriptor& rc : read_cursors) {
+      if ((rc.storage != CursorStorageKind::RowIdTable && rc.storage != CursorStorageKind::Index) ||
+          rc.database_index != kMainDatabaseIndex) {
+        continue;
+      }
+      for (const RootPageId shadow_root : rec.shadow_root_pages) {
+        if (shadow_root.value == rc.root_page.value()) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 std::optional<SessionRegistrationTable::ConnectedVirtualTableSnapshot>
 SessionRegistrationTable::FindConnectedVirtualTableSnapshot(std::string_view table_name) const {
   for (const ConnectedVirtualTableRecord& rec : connected_tables_) {
@@ -520,6 +571,7 @@ SessionRegistrationTable::FindConnectedVirtualTableSnapshot(std::string_view tab
           .synced_data_version = rec.synced_data_version,
           .synced_mutation_generation = rec.synced_mutation_generation,
           .shadow_root_page = rec.shadow_root_page,
+          .shadow_root_pages = rec.shadow_root_pages,
       };
     }
   }
@@ -680,6 +732,41 @@ struct ExternalContentLoadResult {
   return catalog.table(*shadow_id).root_page;
 }
 
+[[nodiscard]] std::vector<RootPageId> LookupAllShadowRootPages(const CatalogSnapshot& catalog,
+                                                               const VirtualTable& inst) {
+  std::vector<RootPageId> roots;
+  if (!inst.uses_shadow_tables()) {
+    return roots;
+  }
+  const VirtualTableShadowPersistence shadow = inst.shadow_persistence();
+  if (!shadow.uses_shadow_tables) {
+    return roots;
+  }
+  roots.reserve(shadow.tables.size());
+  for (const VirtualTableShadowTableSpec& tspec : shadow.tables) {
+    const auto shadow_id = catalog.FindTable(tspec.name, kMainDatabaseIndex);
+    if (!shadow_id.has_value()) {
+      roots.clear();
+      return roots;
+    }
+    const RootPageId tbl_root = catalog.table(*shadow_id).root_page;
+    if (tbl_root.value < 2U) {
+      roots.clear();
+      return roots;
+    }
+    roots.push_back(tbl_root);
+    for (const IndexId idx_id : catalog.table_indexes(*shadow_id)) {
+      const RootPageId idx_root = catalog.index(idx_id).root_page;
+      if (idx_root.value < 2U) {
+        roots.clear();
+        return roots;
+      }
+      roots.push_back(idx_root);
+    }
+  }
+  return roots;
+}
+
 [[nodiscard]] Status LoadShadowTables(const CatalogSnapshotPtr& catalog_ptr,
                                       BtreeDatabase& database, std::uint32_t schema_format,
                                       const SessionRegistrationSnapshot* registrations,
@@ -824,6 +911,7 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
   const CatalogSnapshot& catalog = *catalog_ptr;
   if (connected_tables_.empty() && catalog.virtual_tables().empty()) {
     has_shadow_tables_ = false;
+    has_external_content_shadow_tables_ = false;
     return {};
   }
   if (database == nullptr && connecting_vtabs_.empty()) {
@@ -934,7 +1022,13 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
         if (live_root.has_value()) {
           rec.shadow_root_page = *live_root;
         }
+        rec.shadow_root_pages = LookupAllShadowRootPages(catalog, *rec.entry.instance);
         metadata_changed = true;
+      } else if (rec.shadow_root_pages.empty()) {
+        rec.shadow_root_pages = LookupAllShadowRootPages(catalog, *rec.entry.instance);
+        if (!rec.shadow_root_pages.empty()) {
+          metadata_changed = true;
+        }
       }
     }
   }
@@ -979,10 +1073,12 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
         is_shadow && !(*inst)->shadow_persistence().external_content_table.empty();
     bool needs_load = false;
     RootPageId root_page{};
+    std::vector<RootPageId> shadow_root_pages;
     if (is_shadow) {
       if (const auto live_root = LookupShadowRootPage(catalog, **inst); live_root.has_value()) {
         root_page = *live_root;
       }
+      shadow_root_pages = LookupAllShadowRootPages(catalog, **inst);
       if (database != nullptr) {
         if (auto loaded = LoadShadowTables(catalog_ptr, *database, schema_format, snapshot_.get(),
                                            temporary_storage, **inst);
@@ -1009,6 +1105,7 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
         .synced_mutation_generation =
             (database != nullptr && mutation_generation.has_value()) ? *mutation_generation : 0U,
         .shadow_root_page = root_page,
+        .shadow_root_pages = std::move(shadow_root_pages),
     });
     snapshot_changed = true;
   }
@@ -1021,9 +1118,7 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
   } else if (metadata_changed) {
     connected_tables_.swap(next_connected);
   }
-  has_shadow_tables_ = std::ranges::any_of(
-      connected_tables_,
-      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
+  RefreshShadowFlags();
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());

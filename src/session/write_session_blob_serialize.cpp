@@ -328,6 +328,7 @@ Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image
     ++state_->catalog_generation;
     state_->expired_catalog_generation = state_->catalog_generation;
     ++state_->mutation_generation;
+    ++state_->shadow_vtab_mutation_generation;
     ++state_->blob_invalidation_generation;
     return {};
   } catch (const std::bad_alloc&) {
@@ -566,6 +567,7 @@ Status WriteSession::ReplaceDatabaseFromPages(std::string_view schema,
     ++state_->catalog_generation;
     state_->expired_catalog_generation = state_->catalog_generation;
     ++state_->mutation_generation;
+    ++state_->shadow_vtab_mutation_generation;
     ++state_->blob_invalidation_generation;
     return {};
   } catch (const std::bad_alloc&) {
@@ -1080,6 +1082,7 @@ Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteVi
     }
     blob.data = std::move(updated);
     ++state_->mutation_generation;
+    ++state_->shadow_vtab_mutation_generation;
     blob.mutation_generation = state_->mutation_generation;
     return {};
   } catch (const std::bad_alloc&) {

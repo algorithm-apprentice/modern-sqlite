@@ -262,6 +262,7 @@ struct WriteSession::State final : public session_detail::PragmaVtabSessionHost 
   std::uint64_t expired_catalog_generation = 0;
   std::uint64_t fk_config_generation = 0;
   std::uint64_t mutation_generation = 0;
+  std::uint64_t shadow_vtab_mutation_generation = 0;
   std::uint64_t blob_invalidation_generation = 0;
   std::uint64_t changes = 0;
   std::uint64_t total_changes = 0;

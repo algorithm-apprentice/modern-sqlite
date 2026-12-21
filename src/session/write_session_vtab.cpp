@@ -674,7 +674,9 @@ Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
   }
 
   RootPageId shadow_root_page{};
+  std::vector<RootPageId> shadow_root_pages;
   if (needs_shadow) {
+    shadow_root_pages.reserve(shadow.tables.size());
     std::int64_t next_schema_rid = schema_rowid + 1;
     for (const VirtualTableShadowTableSpec& tspec : shadow.tables) {
       PageNumber created_root{};
@@ -721,6 +723,7 @@ Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
           }
         }
       }
+      shadow_root_pages.push_back(RootPageId{created_root.value()});
       if (CatalogNamesEqual(tspec.name, shadow.primary_shadow_table)) {
         shadow_root_page = RootPageId{created_root.value()};
       }
@@ -749,7 +752,7 @@ Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
   const std::uint64_t live_data_version = ctx.pager->data_version();
   if (auto reg_st = ctx.registrations->SetConnectedVirtualTable(
           vtab.table_name, vtab.module_name, vtab.module_arguments, instance, live_data_version,
-          shadow_root_page, ctx.mutation_generation);
+          shadow_root_page, ctx.mutation_generation, shadow_root_pages);
       !reg_st.has_value()) {
     return std::unexpected(std::move(reg_st.error()));
   }
@@ -759,6 +762,7 @@ Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
       .synced_data_version = live_data_version,
       .synced_mutation_generation = ctx.mutation_generation,
       .shadow_root_page = shadow_root_page,
+      .shadow_root_pages = std::move(shadow_root_pages),
   };
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -1933,7 +1937,7 @@ Status RollbackToVirtualTableTransaction(VirtualTableTransactionState& tx,
       [[maybe_unused]] const Status restored = registrations.SetConnectedVirtualTable(
           pending.entry.table_name, pending.entry.module_name, pending.entry.module_arguments,
           pending.entry.instance, pending.synced_data_version, pending.shadow_root_page,
-          pending.synced_mutation_generation);
+          pending.synced_mutation_generation, pending.shadow_root_pages);
     }
   }
   if (restore.dropped_watermark < tx.pending_dropped.size()) {
@@ -2044,8 +2048,8 @@ void RollbackVirtualTableTransaction(VirtualTableTransactionState& tx,
       [[maybe_unused]] const Status restored = registrations.SetConnectedVirtualTable(
           std::move(pending.entry.table_name), std::move(pending.entry.module_name),
           std::move(pending.entry.module_arguments), std::move(pending.entry.instance),
-          pending.synced_data_version, pending.shadow_root_page,
-          pending.synced_mutation_generation);
+          pending.synced_data_version, pending.shadow_root_page, pending.synced_mutation_generation,
+          std::move(pending.shadow_root_pages));
     }
   }
   tx.touched.clear();

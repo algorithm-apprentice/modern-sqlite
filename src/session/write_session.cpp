@@ -189,8 +189,8 @@ Status WriteSession::State::InitializePrepareCatalog() {
   if (catalog != nullptr) {
     const std::uint32_t fmt = pager->header() != nullptr ? pager->header()->schema_format() : 4U;
     if (auto synced = registrations.SyncConnectedVirtualTables(
-            catalog, database, fmt, pager->data_version(), vtab_tx.touched, mutation_generation,
-            &temporary_storage);
+            catalog, database, fmt, pager->data_version(), vtab_tx.touched,
+            shadow_vtab_mutation_generation, &temporary_storage);
         !synced.has_value()) {
       return synced;
     }
@@ -240,8 +240,8 @@ Status WriteSession::State::RefreshCatalog() {
   if (catalog != nullptr) {
     const std::uint32_t fmt = pager->header() != nullptr ? pager->header()->schema_format() : 4U;
     if (auto synced = registrations.SyncConnectedVirtualTables(
-            catalog, database, fmt, pager->data_version(), vtab_tx.touched, mutation_generation,
-            &temporary_storage);
+            catalog, database, fmt, pager->data_version(), vtab_tx.touched,
+            shadow_vtab_mutation_generation, &temporary_storage);
         !synced.has_value()) {
       [[maybe_unused]] const Status ex_rb = extra_reads.Rollback(synced.error().code());
       [[maybe_unused]] const Status rb = statement->Rollback(synced.error().code());

@@ -325,6 +325,7 @@ Status WriteStatement::Impl::RollbackActiveStatement(
     if (state->coordinator.autocommit()) {
       session_detail::RollbackVirtualTableTransaction(state->vtab_tx, state->registrations);
       state->ResetTransactionForeignKeyState(true);
+      ++state->shadow_vtab_mutation_generation;
     }
     return rolled;
   }
@@ -387,12 +388,16 @@ Status WriteStatement::Impl::RollbackActiveStatement(
     if (!tx_ex_rb.has_value() && ex_rolled.has_value()) {
       ex_rolled = std::move(tx_ex_rb);
     }
+    ++state->shadow_vtab_mutation_generation;
   }
   const bool committed_surviving =
       was_autocommit && state->coordinator.work_counters().pager_commits > commits_before;
   const bool no_active_writers = state->coordinator.active_write_statement_count() == 0U &&
                                  !state->attached_dbs.HasAnyActiveWriteStatement();
   if (committed_surviving && state->coordinator.autocommit() && no_active_writers) {
+    if (!state->vtab_tx.touched.empty()) {
+      ++state->shadow_vtab_mutation_generation;
+    }
     session_detail::CommitVirtualTableTransaction(state->vtab_tx, state->registrations);
     state->ResetTransactionForeignKeyState(false);
     if (state->pager->journal_mode() == JournalMode::Wal) {
@@ -411,6 +416,7 @@ Status WriteStatement::Impl::RollbackActiveStatement(
           cold->temp_ddl.has_value() || cold->reindex.has_value() || cold->ctas.has_value() ||
           (cold->pragma.has_value() && cold->pragma->has_argument)))) {
       state->ResetTransactionForeignKeyState(true);
+      ++state->shadow_vtab_mutation_generation;
     }
   }
   if (!rolled_back.has_value()) {
@@ -571,6 +577,12 @@ Status WriteStatement::Impl::CompletePendingSuccess() {
   }
   if (is_write_commit) {
     ++state->mutation_generation;
+    const bool may_touch_shadow =
+        execution == nullptr || (cold != nullptr && cold->has_any_command()) ||
+        state->foreign_keys || state->registrations.MayTouchShadowTables(*execution->program);
+    if (may_touch_shadow) {
+      ++state->shadow_vtab_mutation_generation;
+    }
   }
   if (pending_changes.has_value()) {
     state->changes = *pending_changes;
@@ -589,12 +601,6 @@ Status WriteStatement::Impl::CompletePendingSuccess() {
       state->coordinator.active_write_statement_count() == 0U &&
       !state->attached_dbs.HasAnyActiveWriteStatement()) {
     if (sync_commit_vtab) {
-      state->registrations.StampShadowVirtualTableSynced(
-          session_detail::SessionRegistrationTable::ShadowSyncStamp{
-              .data_version = state->pager->data_version(),
-              .mutation_generation = state->mutation_generation,
-          },
-          state->vtab_tx.touched);
       session_detail::CommitVirtualTableTransaction(state->vtab_tx, state->registrations);
     }
     state->ResetTransactionForeignKeyState();
@@ -615,6 +621,7 @@ Result<WriteStep> WriteStatement::Impl::ContinueFailedRollback() {
   auto continued = HasActiveStatement() ? RollbackActiveStatement() : state->coordinator.Rollback();
   if (state != nullptr && state->coordinator.autocommit()) {
     state->ResetTransactionForeignKeyState(true);
+    ++state->shadow_vtab_mutation_generation;
   }
   if (!continued.has_value()) {
     return last_error.has_value()
@@ -1654,6 +1661,9 @@ bool WriteStatement::Impl::TryStepFast(WriteStep& out, std::span<const SqlValue>
       }
       if (program.transaction_access() == ProgramTransactionAccess::Write) {
         ++session.mutation_generation;
+        if (session.foreign_keys || session.registrations.MayTouchShadowTables(program)) {
+          ++session.shadow_vtab_mutation_generation;
+        }
       }
       stmt.active_fast_statement.reset();
       stmt.lifecycle = StatementState::Done;
@@ -1763,6 +1773,9 @@ bool WriteStatement::Impl::TryStepFast(WriteStep& out, std::span<const SqlValue>
     }
     if (access == StatementAccess::Write) {
       ++session.mutation_generation;
+      if (session.foreign_keys || session.registrations.MayTouchShadowTables(program)) {
+        ++session.shadow_vtab_mutation_generation;
+      }
     }
     stmt.active_fast_statement.reset();
     stmt.lifecycle = StatementState::Done;
