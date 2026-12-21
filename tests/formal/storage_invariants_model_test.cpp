@@ -1803,14 +1803,22 @@ TEST(FormalStorageInvariants, RecordSorterRadixAndInlineFieldDecodeRefineReferen
         }
       }
     }
-    // 58-byte text / blob (2-byte serial type varint) must cleanly return kFallback.
+    // 58-byte text / blob (2-byte serial type varint) now decodes directly on the fast path,
+    // while 8186-byte text (3-byte varint) cleanly returns Fallback.
     const ByteBuffer wide_enc =
         Must(EncodeRecord(std::array<SqlValue, 2>{fields[13].Clone(), fields[17].Clone()}, opts),
              "enc wide");
+    const FastRecordScalar w0 = TryReadInlineRecordField(wide_enc.view(), 0U, allow_fmt4);
+    const FastRecordScalar w1 = TryReadInlineRecordField(wide_enc.view(), 1U, allow_fmt4);
+    EXPECT_EQ(FastRecordScalarKind::Text, w0.kind);
+    EXPECT_EQ(fields[13].text_value()->bytes(), AsStringView(w0.bytes_value));
+    EXPECT_EQ(FastRecordScalarKind::Blob, w1.kind);
+    EXPECT_TRUE(std::ranges::equal(*fields[17].blob_value(), w1.bytes_value));
+    const ByteBuffer huge_enc =
+        Must(EncodeRecord(std::array<SqlValue, 1>{SqlValue::Text(std::string(8186U, 'x'))}, opts),
+             "enc huge");
     EXPECT_EQ(FastRecordScalarKind::Fallback,
-              TryReadInlineRecordField(wide_enc.view(), 0U, allow_fmt4).kind);
-    EXPECT_EQ(FastRecordScalarKind::Fallback,
-              TryReadInlineRecordField(wide_enc.view(), 1U, allow_fmt4).kind);
+              TryReadInlineRecordField(huge_enc.view(), 0U, allow_fmt4).kind);
   }
 
   // Part B: LSD Radix Sort (1-key, 2-key nondecreasing key1, 2-key scrambled key1,

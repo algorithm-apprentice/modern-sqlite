@@ -406,50 +406,74 @@ std::uint8_t Vm::Impl::ExecFastCheckIndexRange1(const FastOp& op,
       rt.fast_row_counter != fast_row_epoch_) {
     return 2U;
   }
-  const SqlValue& kv = registers_[op.b];
-  const SqlValueType kt = kv.type();
-  if (kt != SqlValueType::Integer && kt != SqlValueType::Real &&
-      !(kt == SqlValueType::Text && (op.flags & vm_detail::kFastOpFlagIndexBin) != 0U)) {
+  const auto compare_scalar = [](const FastRecordScalar& col, const SqlValue& kv, bool bin_text,
+                                 bool desc, std::strong_ordering& out_ord) noexcept -> bool {
+    const SqlValueType kt = kv.type();
+    std::strong_ordering ord = std::strong_ordering::equal;
+    if (col.kind == FastRecordScalarKind::Integer && kt == SqlValueType::Integer) {
+      ord = col.integer_value <=> SqlValueAccess::Integer(kv);
+    } else if (col.kind == FastRecordScalarKind::Real && kt == SqlValueType::Real) {
+      const double lv = col.real_value;
+      const double rv = SqlValueAccess::Real(kv);
+      ord = lv < rv ? std::strong_ordering::less
+                    : (lv > rv ? std::strong_ordering::greater : std::strong_ordering::equal);
+    } else if (col.kind == FastRecordScalarKind::Text && kt == SqlValueType::Text && bin_text) {
+      ord = AsStringView(col.bytes_value).compare(SqlValueAccess::Text(kv).bytes()) <=> 0;
+    } else {
+      return false;
+    }
+    if (desc) {
+      ord = ord == std::strong_ordering::less      ? std::strong_ordering::greater
+            : ord == std::strong_ordering::greater ? std::strong_ordering::less
+                                                   : std::strong_ordering::equal;
+    }
+    out_ord = ord;
+    return true;
+  };
+
+  const SqlValue& kv0 = registers_[op.b];
+  const FastRecordScalar col0 = TryReadInlineRecordField(rt.row_bytes, 0U, allow_format4_ints);
+  std::strong_ordering ord0 = std::strong_ordering::equal;
+  if (!compare_scalar(col0, kv0, (op.flags & vm_detail::kFastOpFlagIndexBin) != 0U,
+                      (op.flags & vm_detail::kFastOpFlagIndexDesc) != 0U, ord0)) {
     return 2U;
   }
-  const FastRecordScalar col = TryReadInlineRecordField(rt.row_bytes, 0U, allow_format4_ints);
-  bool compared = false;
-  std::strong_ordering ordering = std::strong_ordering::equal;
-  if (col.kind == FastRecordScalarKind::Integer && kt == SqlValueType::Integer) {
-    ordering = col.integer_value <=> SqlValueAccess::Integer(kv);
-    compared = true;
-  } else if (col.kind == FastRecordScalarKind::Real && kt == SqlValueType::Real) {
-    const double lv = col.real_value;
-    const double rv = SqlValueAccess::Real(kv);
-    ordering = lv < rv   ? std::strong_ordering::less
-               : lv > rv ? std::strong_ordering::greater
-                         : std::strong_ordering::equal;
-    compared = true;
-  } else if (col.kind == FastRecordScalarKind::Text && kt == SqlValueType::Text) {
-    ordering = AsStringView(col.bytes_value).compare(SqlValueAccess::Text(kv).bytes()) <=> 0;
-    compared = true;
-  }
-  if (!compared) {
-    return 2U;
+  if ((op.flags & vm_detail::kFastOpFlagIndex2Keys) != 0U && ord0 == std::strong_ordering::equal) {
+    const SqlValue& kv1 = registers_[op.b + 1U];
+    const FastRecordScalar col1 = TryReadInlineRecordField(rt.row_bytes, 1U, allow_format4_ints);
+    std::strong_ordering ord1 = std::strong_ordering::equal;
+    if (!compare_scalar(col1, kv1, (op.flags & vm_detail::kFastOpFlagIndexBin1) != 0U,
+                        (op.flags & vm_detail::kFastOpFlagIndexDesc1) != 0U, ord1)) {
+      return 2U;
+    }
+    ord0 = ord1;
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, 1);
-  return EvaluateIndexRangeEnd(ordering, op.flags) ? 1U : 0U;
+  return vm_detail::EvaluateIndexRangeEndDirected(ord0, op.flags) ? 1U : 0U;
 }
 
 // Returns 0 = found (continue), 1 = missing (jump to op.d), 2 = fallback to Execute.
 std::uint8_t Vm::Impl::ExecFastSeekIndex1(const FastOp& op, bool any_peek_used) {
-  const SqlValue& key = registers_[op.b];
-  if (key.type() != SqlValueType::Integer) {
-    return 2U;
-  }
   RuntimeCursor& rt = cursors_[op.a];
+  const bool two_keys = (op.flags & vm_detail::kFastOpFlagSeekIndex2Keys) != 0U;
   if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+    const bool is_le = (op.flags & vm_detail::kFastOpFlagSeekIndexLe) != 0U;
+    const SqlValue& key0 = registers_[op.b];
+    if (!two_keys && key0.type() != SqlValueType::Integer &&
+        (is_le || key0.type() != SqlValueType::Text)) {
+      return 2U;
+    }
     rt.ClearRecordCacheAndBytes();
     BtreeSeekLocalResult seek_res{};
-    const bool is_le = (op.flags & vm_detail::kFastOpFlagSeekIndexLe) != 0U;
-    const bool seek_ok = is_le
-                             ? idx->TrySeekInt64LeLocalFast(SqlValueAccess::Integer(key), seek_res)
-                             : idx->TrySeekInt64GeLocalFast(SqlValueAccess::Integer(key), seek_res);
+    bool seek_ok = false;
+    if (two_keys) {
+      seek_ok = idx->TrySeekGeLocalFast(std::span<const SqlValue>{&registers_[op.b], 2U}, seek_res);
+    } else if (key0.type() == SqlValueType::Integer) {
+      seek_ok = is_le ? idx->TrySeekInt64LeLocalFast(SqlValueAccess::Integer(key0), seek_res)
+                      : idx->TrySeekInt64GeLocalFast(SqlValueAccess::Integer(key0), seek_res);
+    } else {
+      seek_ok = idx->TrySeekGeLocalFast(std::span<const SqlValue>{&key0, 1U}, seek_res);
+    }
     if (!seek_ok) {
       return 2U;
     }
@@ -465,6 +489,13 @@ std::uint8_t Vm::Impl::ExecFastSeekIndex1(const FastOp& op, bool any_peek_used) 
       rt.has_fast_local_row = true;
     }
     return 0U;
+  }
+  if (two_keys) {
+    return 2U;
+  }
+  const SqlValue& key = registers_[op.b];
+  if (key.type() != SqlValueType::Integer) {
+    return 2U;
   }
   if (const auto* rel = std::get_if<RelationId>(&rt.storage);
       rel != nullptr && (op.flags & vm_detail::kFastOpFlagSeekIndexLe) == 0U) {

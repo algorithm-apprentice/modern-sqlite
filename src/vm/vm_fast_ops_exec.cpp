@@ -1605,8 +1605,9 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         const RuntimeCursor& rt = cursors_[op.a];
         const SqlValue& kv = regs[op.b];
         if (rt.row_state == RuntimeCursor::RowState::Ordinary && rt.has_fast_local_row &&
-            rt.fast_row_counter == fast_row_epoch_ && kv.type() == SqlValueType::Integer)
-            [[likely]] {
+            rt.fast_row_counter == fast_row_epoch_ &&
+            (op.flags & vm_detail::kFastOpFlagIndex2Keys) == 0U &&
+            kv.type() == SqlValueType::Integer) [[likely]] {
           std::int64_t lv = 0;
           if (TryReadInlineInt64Field0(rt.row_bytes, allow_format4_ints, lv)) [[likely]] {
             const std::int64_t rv = SqlValueAccess::Integer(kv);

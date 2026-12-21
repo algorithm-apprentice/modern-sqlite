@@ -968,5 +968,115 @@ TEST_F(BtreePrefixComparisonTest, ClosedIndexCursorReturnsMisuseInsteadOfTermina
   ASSERT_FALSE(cmp_prefix_res.has_value());
   EXPECT_EQ(cmp_prefix_res.error().code(), ErrorCode::Misuse);
 }
+
+TEST(BtreeCursorNonDefaultNullPlacement, TextAndCompositeFastSeeksRespectNullsLastAndNullsFirst) {
+  test::WritePagerMemoryVfs<test::kWritePagerFileCapacity> vfs{false};
+  auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
+  ASSERT_NE(nullptr, database);
+  Pager& pager = database->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+  RequireStatus(session.InitializeDatabase());
+
+  // 1. ASC NULLS LAST on TEXT: [("alpha", 1), (NULL, 2), (NULL, 3)].
+  const std::array<IndexColumnOrder, 2> cols1{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::Last},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+  };
+  const IndexComparisonInfo info1 = TakeValue(IndexComparisonInfo::CopyOf(cols1));
+  IndexBtreeWriter writer1 = TakeValue(session.CreateIndexBtree(info1));
+  RequireStatus(writer1.Insert(std::array{SqlValue::Text("alpha"), SqlValue::Integer(1)}));
+  RequireStatus(writer1.Insert(std::array{SqlValue{}, SqlValue::Integer(2)}));
+  RequireStatus(writer1.Insert(std::array{SqlValue{}, SqlValue::Integer(3)}));
+  const PageNumber root1 = writer1.root_page();
+
+  // 2. DESC NULLS FIRST on TEXT + (TEXT, INT64 ASC NULLS LAST):
+  //    [(NULL, 1), ("zeta", 2), ("zeta", NULL), ("alpha", 3)].
+  const std::array<IndexColumnOrder, 2> cols2{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                       IndexNullPlacement::First},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::Last},
+  };
+  const IndexComparisonInfo info2 = TakeValue(IndexComparisonInfo::CopyOf(cols2));
+  IndexBtreeWriter writer2 = TakeValue(session.CreateIndexBtree(info2));
+  RequireStatus(writer2.Insert(std::array{SqlValue{}, SqlValue::Integer(1)}));
+  RequireStatus(writer2.Insert(std::array{SqlValue::Text("zeta"), SqlValue::Integer(2)}));
+  RequireStatus(writer2.Insert(std::array{SqlValue::Text("zeta"), SqlValue{}}));
+  RequireStatus(writer2.Insert(std::array{SqlValue::Text("alpha"), SqlValue::Integer(3)}));
+  const PageNumber root2 = writer2.root_page();
+
+  // 3. Default col 0 (TEXT ASC NULLS FIRST) + non-default col 1 (INT64 ASC NULLS LAST):
+  //    [("beta", 1), ("beta", NULL), ("gamma", 2)].
+  const std::array<IndexColumnOrder, 2> cols3{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::Last},
+  };
+  const IndexComparisonInfo info3 = TakeValue(IndexComparisonInfo::CopyOf(cols3));
+  IndexBtreeWriter writer3 = TakeValue(session.CreateIndexBtree(info3));
+  RequireStatus(writer3.Insert(std::array{SqlValue::Text("beta"), SqlValue::Integer(1)}));
+  RequireStatus(writer3.Insert(std::array{SqlValue::Text("beta"), SqlValue{}}));
+  RequireStatus(writer3.Insert(std::array{SqlValue::Text("gamma"), SqlValue::Integer(2)}));
+  const PageNumber root3 = writer3.root_page();
+
+  RequireStatus(pager.Commit());
+  RequireStatus(pager.EndRead());
+
+  RequireStatus(pager.BeginRead());
+  {
+    IndexBtreeCursor cursor = TakeValue(IndexBtreeCursor::Open(*database, root1, info1));
+    const std::array zeta_key{SqlValue::Text("zeta")};
+    BtreeSeekLocalResult fast_res{};
+    // Non-default NULL placement must decline TrySeekGeLocalFast so slow path handles NULLS LAST.
+    EXPECT_FALSE(cursor.TrySeekGeLocalFast(zeta_key, fast_res));
+    const auto seek_local =
+        TakeValue(cursor.SeekWithLocal(zeta_key, BtreeSeekMode::GreaterOrEqual));
+    ASSERT_TRUE(seek_local.found);
+    ASSERT_TRUE(seek_local.has_local);
+    const auto parsed = TakeValue(RecordView::Parse(seek_local.local_payload));
+    EXPECT_EQ(SqlValueType::Null, TakeValue(parsed.field(0)).type());
+    EXPECT_EQ(2, *TakeValue(parsed.field(1)).integer_value());
+    cursor.Close();
+  }
+  {
+    IndexBtreeCursor cursor = TakeValue(IndexBtreeCursor::Open(*database, root2, info2));
+    const std::array zzz_key{SqlValue::Text("zzz")};
+    BtreeSeekLocalResult fast_res{};
+    EXPECT_FALSE(cursor.TrySeekGeLocalFast(zzz_key, fast_res));
+    const auto seek1 = TakeValue(cursor.SeekWithLocal(zzz_key, BtreeSeekMode::GreaterOrEqual));
+    ASSERT_TRUE(seek1.found);
+    const auto parsed1 = TakeValue(RecordView::Parse(seek1.local_payload));
+    ASSERT_EQ(SqlValueType::Text, TakeValue(parsed1.field(0)).type());
+    EXPECT_EQ("zeta", TakeValue(parsed1.field(0)).text_value()->bytes());
+    EXPECT_EQ(2, *TakeValue(parsed1.field(1)).integer_value());
+
+    const std::array comp_key{SqlValue::Text("zeta"), SqlValue::Integer(5)};
+    EXPECT_FALSE(cursor.TrySeekGeLocalFast(comp_key, fast_res));
+    const auto seek2 = TakeValue(cursor.SeekWithLocal(comp_key, BtreeSeekMode::GreaterOrEqual));
+    ASSERT_TRUE(seek2.found);
+    const auto parsed2 = TakeValue(RecordView::Parse(seek2.local_payload));
+    EXPECT_EQ("zeta", TakeValue(parsed2.field(0)).text_value()->bytes());
+    EXPECT_EQ(SqlValueType::Null, TakeValue(parsed2.field(1)).type());
+    cursor.Close();
+  }
+  {
+    IndexBtreeCursor cursor = TakeValue(IndexBtreeCursor::Open(*database, root3, info3));
+    BtreeSeekLocalResult fast_res{};
+    // 1-key seek on col 0 (default NULLS FIRST) uses fast path; 2-key seek declines (col 1 LAST).
+    const std::array beta_key{SqlValue::Text("beta")};
+    ASSERT_TRUE(cursor.TrySeekGeLocalFast(beta_key, fast_res));
+    ASSERT_TRUE(fast_res.found);
+    const std::array comp_key{SqlValue::Text("beta"), SqlValue::Integer(5)};
+    EXPECT_FALSE(cursor.TrySeekGeLocalFast(comp_key, fast_res));
+    const auto seek = TakeValue(cursor.SeekWithLocal(comp_key, BtreeSeekMode::GreaterOrEqual));
+    ASSERT_TRUE(seek.found);
+    const auto parsed = TakeValue(RecordView::Parse(seek.local_payload));
+    EXPECT_EQ("beta", TakeValue(parsed.field(0)).text_value()->bytes());
+    EXPECT_EQ(SqlValueType::Null, TakeValue(parsed.field(1)).type());
+    cursor.Close();
+  }
+  RequireStatus(pager.EndRead());
+}
 }  // namespace
 }  // namespace modern_sqlite

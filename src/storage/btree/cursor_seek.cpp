@@ -26,6 +26,7 @@
 #include "modern_sqlite/format/record_codec.hpp"
 #include "modern_sqlite/instrumentation/counters.hpp"
 #include "modern_sqlite/pager/pager.hpp"
+#include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/storage/btree/cursor.hpp"
 #include "modern_sqlite/storage/btree/page.hpp"
@@ -283,6 +284,12 @@ bool CursorCore::TryPeekTableEqualLocalFast(std::int64_t target,
 
 namespace {
 
+[[nodiscard]] constexpr bool HasDefaultNullPlacement(const IndexColumnOrder& col) noexcept {
+  return col.direction() == IndexSortDirection::Descending
+             ? col.null_placement() == IndexNullPlacement::Last
+             : col.null_placement() == IndexNullPlacement::First;
+}
+
 [[nodiscard]] inline bool TrySearchIndexInt64WithPivots(const PageFrame& frame,
                                                         const BtreePageView& page,
                                                         BtreePageGeometry geom,
@@ -340,28 +347,12 @@ namespace {
 
 }  // namespace
 
-bool CursorCore::TrySeekIndexInt64GeLocalFast(std::int64_t target,
+template <typename PageSearchFn>
+bool CursorCore::TrySeekIndexGeWithPageSearch(PageSearchFn&& search_page,
                                               BtreeSeekLocalResult& out) noexcept {
-  if (table_ || empty_database_ || resume_seek_from_depth_ || resume_descend_child_ ||
-      resume_seek_from_leaf_advance_ ||
-      (state_ != BtreeCursorPhase::Invalid && state_ != BtreeCursorPhase::Valid) ||
-      frame_count_ < 1U || !frames_[0].has_value() || !pager_->in_read_transaction() ||
-      pager_->data_version() != data_version_ || !geometry_.has_value() ||
-      !root_page_view_.has_value() || root_page_view_->cell_count() == 0U ||
-      !index_info_.has_value()) {
+  if (!geometry_.has_value() || !root_page_view_.has_value()) {
     return false;
   }
-  const std::span<const IndexColumnOrder> columns = index_info_->columns();
-  if (columns.empty() || (columns[0].direction() != IndexSortDirection::Ascending &&
-                          columns[0].direction() != IndexSortDirection::Descending)) {
-    return false;
-  }
-  const IndexInt64ProbeOptions probe{
-      .target = target,
-      .prefix_bias = 1,
-      .descending = columns[0].direction() == IndexSortDirection::Descending,
-      .allow_const_ints = record_options_.schema_format >= DatabaseSchemaFormat::Four,
-  };
   const BtreePageGeometry geom = *geometry_;
   const BtreePageView* cur_page = &*root_page_view_;
   InvalidateOverflowPages();
@@ -369,8 +360,7 @@ bool CursorCore::TrySeekIndexInt64GeLocalFast(std::int64_t target,
   std::size_t depth = 0U;
   while (true) {
     BtreePageSearchResult found_pos{};
-    if (!TrySearchIndexInt64WithPivots(FrameAt(depth).pin.frame(), *cur_page, geom, probe,
-                                       found_pos)) {
+    if (!search_page(FrameAt(depth).pin.frame(), *cur_page, geom, found_pos)) {
       if (depth > 0U) {
         for (std::size_t fi = depth + 1U; fi < frame_count_; ++fi) {
           frames_[fi].reset();
@@ -448,6 +438,126 @@ bool CursorCore::TrySeekIndexInt64GeLocalFast(std::int64_t target,
   }
 }
 
+bool CursorCore::TrySeekIndexInt64GeLocalFast(std::int64_t target,
+                                              BtreeSeekLocalResult& out) noexcept {
+  if (table_ || empty_database_ || resume_seek_from_depth_ || resume_descend_child_ ||
+      resume_seek_from_leaf_advance_ ||
+      (state_ != BtreeCursorPhase::Invalid && state_ != BtreeCursorPhase::Valid) ||
+      frame_count_ < 1U || !frames_[0].has_value() || !pager_->in_read_transaction() ||
+      pager_->data_version() != data_version_ || !geometry_.has_value() ||
+      !root_page_view_.has_value() || root_page_view_->cell_count() == 0U ||
+      !index_info_.has_value()) {
+    return false;
+  }
+  const std::span<const IndexColumnOrder> columns = index_info_->columns();
+  if (columns.empty() ||
+      (columns[0].direction() != IndexSortDirection::Ascending &&
+       columns[0].direction() != IndexSortDirection::Descending) ||
+      !HasDefaultNullPlacement(columns[0])) {
+    return false;
+  }
+  const IndexInt64ProbeOptions probe{
+      .target = target,
+      .prefix_bias = 1,
+      .descending = columns[0].direction() == IndexSortDirection::Descending,
+      .allow_const_ints = record_options_.schema_format >= DatabaseSchemaFormat::Four,
+  };
+  return TrySeekIndexGeWithPageSearch(
+      [&](const PageFrame& frame, const BtreePageView& page, BtreePageGeometry geom,
+          BtreePageSearchResult& found) noexcept {
+        return TrySearchIndexInt64WithPivots(frame, page, geom, probe, found);
+      },
+      out);
+}
+
+bool CursorCore::TrySeekIndexGeLocalFast(std::span<const SqlValue> key,
+                                         BtreeSeekLocalResult& out) noexcept {
+  if (key.empty() || table_ || empty_database_ || resume_seek_from_depth_ ||
+      resume_descend_child_ || resume_seek_from_leaf_advance_ ||
+      (state_ != BtreeCursorPhase::Invalid && state_ != BtreeCursorPhase::Valid) ||
+      frame_count_ < 1U || !frames_[0].has_value() || !pager_->in_read_transaction() ||
+      pager_->data_version() != data_version_ || !geometry_.has_value() ||
+      !root_page_view_.has_value() || root_page_view_->cell_count() == 0U ||
+      !index_info_.has_value()) {
+    return false;
+  }
+  const std::span<const IndexColumnOrder> columns = index_info_->columns();
+  if (key.size() > columns.size()) {
+    return false;
+  }
+  const auto valid_fast_col = [](const IndexColumnOrder& col) noexcept {
+    return (col.direction() == IndexSortDirection::Ascending ||
+            col.direction() == IndexSortDirection::Descending) &&
+           HasDefaultNullPlacement(col);
+  };
+  if (!valid_fast_col(columns[0])) {
+    return false;
+  }
+  const bool allow_const_ints = record_options_.schema_format >= DatabaseSchemaFormat::Four;
+  if (key.size() == 1U && key[0].type() == SqlValueType::Integer) {
+    const IndexInt64ProbeOptions probe{
+        .target = key[0].integer_value().value_or(0),
+        .prefix_bias = 1,
+        .descending = columns[0].direction() == IndexSortDirection::Descending,
+        .allow_const_ints = allow_const_ints,
+    };
+    return TrySeekIndexGeWithPageSearch(
+        [&](const PageFrame& frame, const BtreePageView& page, BtreePageGeometry geom,
+            BtreePageSearchResult& found) noexcept {
+          return TrySearchIndexInt64WithPivots(frame, page, geom, probe, found);
+        },
+        out);
+  }
+  if ((key.size() == 2U || (key.size() == 3U && key[2].type() == SqlValueType::Integer &&
+                            valid_fast_col(columns[2]))) &&
+      key[0].type() == SqlValueType::Integer && key[1].type() == SqlValueType::Integer &&
+      valid_fast_col(columns[1])) {
+    const IndexTwoInt64ProbeOptions probe{
+        .target0 = key[0].integer_value().value_or(0),
+        .target1 = key[1].integer_value().value_or(0),
+        .prefix_bias = 1,
+        .descending0 = columns[0].direction() == IndexSortDirection::Descending,
+        .descending1 = columns[1].direction() == IndexSortDirection::Descending,
+        .allow_const_ints = allow_const_ints,
+        .has_third_int64 = key.size() == 3U,
+        .target2 = key.size() == 3U ? key[2].integer_value().value_or(0) : 0,
+        .descending2 = key.size() == 3U && columns[2].direction() == IndexSortDirection::Descending,
+    };
+    return TrySeekIndexGeWithPageSearch(
+        [&](const PageFrame&, const BtreePageView& page, BtreePageGeometry,
+            BtreePageSearchResult& found) noexcept {
+          return page.TrySearchIndexTwoInt64(probe, found);
+        },
+        out);
+  }
+  if (key[0].type() == SqlValueType::Text && &columns[0].collation() == &BinaryCollation() &&
+      (key.size() == 1U ||
+       (key.size() == 2U && key[1].type() == SqlValueType::Integer && valid_fast_col(columns[1])) ||
+       (key.size() == 3U && key[1].type() == SqlValueType::Integer &&
+        key[2].type() == SqlValueType::Integer && valid_fast_col(columns[1]) &&
+        valid_fast_col(columns[2])))) {
+    const IndexTextProbeOptions probe{
+        .target = key[0].text_value().value_or(Utf8View{}).bytes(),
+        .prefix_bias = 1,
+        .descending = columns[0].direction() == IndexSortDirection::Descending,
+        .allow_const_ints = allow_const_ints,
+        .has_second_int64 = key.size() >= 2U,
+        .target1 = key.size() >= 2U ? key[1].integer_value().value_or(0) : 0,
+        .descending1 = key.size() >= 2U && columns[1].direction() == IndexSortDirection::Descending,
+        .has_third_int64 = key.size() == 3U,
+        .target2 = key.size() == 3U ? key[2].integer_value().value_or(0) : 0,
+        .descending2 = key.size() == 3U && columns[2].direction() == IndexSortDirection::Descending,
+    };
+    return TrySeekIndexGeWithPageSearch(
+        [&](const PageFrame&, const BtreePageView& page, BtreePageGeometry,
+            BtreePageSearchResult& found) noexcept {
+          return page.TrySearchIndexTextBinary(probe, found);
+        },
+        out);
+  }
+  return false;
+}
+
 bool CursorCore::TrySeekIndexInt64LeLocalFast(std::int64_t target,
                                               BtreeSeekLocalResult& out) noexcept {
   if (table_ || empty_database_ || resume_seek_from_depth_ || resume_descend_child_ ||
@@ -460,8 +570,10 @@ bool CursorCore::TrySeekIndexInt64LeLocalFast(std::int64_t target,
     return false;
   }
   const std::span<const IndexColumnOrder> columns = index_info_->columns();
-  if (columns.empty() || (columns[0].direction() != IndexSortDirection::Ascending &&
-                          columns[0].direction() != IndexSortDirection::Descending)) {
+  if (columns.empty() ||
+      (columns[0].direction() != IndexSortDirection::Ascending &&
+       columns[0].direction() != IndexSortDirection::Descending) ||
+      !HasDefaultNullPlacement(columns[0])) {
     return false;
   }
   const IndexInt64ProbeOptions probe{
@@ -620,11 +732,10 @@ Result<BtreeSeekLocalResult> CursorCore::SeekTableWithLocal(std::int64_t target,
 
 Result<BtreeSeekLocalResult> CursorCore::SeekIndexWithLocal(std::span<const SqlValue> key,
                                                             BtreeSeekMode mode) {
-  if (mode == BtreeSeekMode::GreaterOrEqual && key.size() == 1U &&
-      key[0].type() == SqlValueType::Integer && !resume_descend_child_ &&
-      !resume_seek_from_depth_ && !resume_seek_from_leaf_advance_) {
+  if (mode == BtreeSeekMode::GreaterOrEqual && !resume_descend_child_ && !resume_seek_from_depth_ &&
+      !resume_seek_from_leaf_advance_) {
     BtreeSeekLocalResult fast_out{};
-    if (TrySeekIndexInt64GeLocalFast(key[0].integer_value().value_or(0), fast_out)) {
+    if (TrySeekIndexGeLocalFast(key, fast_out)) {
       return fast_out;
     }
   }
@@ -721,11 +832,43 @@ Result<bool> CursorCore::SeekIndexValues(std::span<const SqlValue> key, BtreeSee
   if (columns.empty()) {
     return FailMovement(Misuse("index cursor has no comparison metadata"));
   }
-  const bool fast_int_key = key.size() == 1U && key[0].type() == SqlValueType::Integer &&
-                            (columns[0].direction() == IndexSortDirection::Ascending ||
-                             columns[0].direction() == IndexSortDirection::Descending);
-  const std::int64_t target_int = fast_int_key ? key[0].integer_value().value_or(0) : 0;
-  const bool descending = fast_int_key && columns[0].direction() == IndexSortDirection::Descending;
+  const auto valid_fast_col = [](const IndexColumnOrder& col) noexcept {
+    return (col.direction() == IndexSortDirection::Ascending ||
+            col.direction() == IndexSortDirection::Descending) &&
+           HasDefaultNullPlacement(col);
+  };
+  const bool fast_int_key =
+      key.size() == 1U && key[0].type() == SqlValueType::Integer && valid_fast_col(columns[0]);
+  const bool fast_two_int_key = (key.size() == 2U || (key.size() == 3U && columns.size() >= 3U &&
+                                                      key[2].type() == SqlValueType::Integer &&
+                                                      valid_fast_col(columns[2]))) &&
+                                columns.size() >= 2U && key[0].type() == SqlValueType::Integer &&
+                                key[1].type() == SqlValueType::Integer &&
+                                valid_fast_col(columns[0]) && valid_fast_col(columns[1]);
+  const bool fast_text_key =
+      !key.empty() && key[0].type() == SqlValueType::Text &&
+      &columns[0].collation() == &BinaryCollation() && valid_fast_col(columns[0]) &&
+      (key.size() == 1U ||
+       (key.size() == 2U && columns.size() >= 2U && key[1].type() == SqlValueType::Integer &&
+        valid_fast_col(columns[1])) ||
+       (key.size() == 3U && columns.size() >= 3U && key[1].type() == SqlValueType::Integer &&
+        key[2].type() == SqlValueType::Integer && valid_fast_col(columns[1]) &&
+        valid_fast_col(columns[2])));
+  const std::int64_t target_int =
+      (fast_int_key || fast_two_int_key) ? key[0].integer_value().value_or(0) : 0;
+  const std::int64_t target_int1 = (fast_two_int_key || (fast_text_key && key.size() >= 2U))
+                                       ? key[1].integer_value().value_or(0)
+                                       : 0;
+  const std::int64_t target_int2 = ((fast_two_int_key || fast_text_key) && key.size() == 3U)
+                                       ? key[2].integer_value().value_or(0)
+                                       : 0;
+  const std::string_view target_text =
+      fast_text_key ? key[0].text_value().value_or(Utf8View{}).bytes() : std::string_view{};
+  const bool descending = columns[0].direction() == IndexSortDirection::Descending;
+  const bool descending1 =
+      columns.size() >= 2U && columns[1].direction() == IndexSortDirection::Descending;
+  const bool descending2 =
+      columns.size() >= 3U && columns[2].direction() == IndexSortDirection::Descending;
   const int prefix_bias = prefix_result == EqualPrefixResult::Less
                               ? -1
                               : (prefix_result == EqualPrefixResult::Greater ? 1 : 0);
@@ -738,14 +881,42 @@ Result<bool> CursorCore::SeekIndexValues(std::span<const SqlValue> key, BtreeSee
     }
     const BtreePageView& page = **current_page;
     BtreePageSearchResult found_pos{};
-    if (!(fast_int_key && page.TrySearchIndexInt64(
-                              IndexInt64ProbeOptions{
-                                  .target = target_int,
-                                  .prefix_bias = prefix_bias,
-                                  .descending = descending,
-                                  .allow_const_ints = allow_const_ints,
-                              },
-                              found_pos))) {
+    const bool fast_hit = (fast_int_key && page.TrySearchIndexInt64(
+                                               IndexInt64ProbeOptions{
+                                                   .target = target_int,
+                                                   .prefix_bias = prefix_bias,
+                                                   .descending = descending,
+                                                   .allow_const_ints = allow_const_ints,
+                                               },
+                                               found_pos)) ||
+                          (fast_two_int_key && page.TrySearchIndexTwoInt64(
+                                                   IndexTwoInt64ProbeOptions{
+                                                       .target0 = target_int,
+                                                       .target1 = target_int1,
+                                                       .prefix_bias = prefix_bias,
+                                                       .descending0 = descending,
+                                                       .descending1 = descending1,
+                                                       .allow_const_ints = allow_const_ints,
+                                                       .has_third_int64 = key.size() == 3U,
+                                                       .target2 = target_int2,
+                                                       .descending2 = descending2,
+                                                   },
+                                                   found_pos)) ||
+                          (fast_text_key && page.TrySearchIndexTextBinary(
+                                                IndexTextProbeOptions{
+                                                    .target = target_text,
+                                                    .prefix_bias = prefix_bias,
+                                                    .descending = descending,
+                                                    .allow_const_ints = allow_const_ints,
+                                                    .has_second_int64 = key.size() >= 2U,
+                                                    .target1 = target_int1,
+                                                    .descending1 = descending1,
+                                                    .has_third_int64 = key.size() == 3U,
+                                                    .target2 = target_int2,
+                                                    .descending2 = descending2,
+                                                },
+                                                found_pos));
+    if (!fast_hit) {
       auto search = btree_internal::SearchIndexCells(
           page.cell_count(),
           [this, &page, key, columns, prefix_result,
@@ -1116,6 +1287,11 @@ bool IndexBtreeCursor::TrySeekInt64GeLocalFast(std::int64_t key,
 bool IndexBtreeCursor::TrySeekInt64LeLocalFast(std::int64_t key,
                                                BtreeSeekLocalResult& out) noexcept {
   return impl_ != nullptr && impl_->core.TrySeekIndexInt64LeLocalFast(key, out);
+}
+
+bool IndexBtreeCursor::TrySeekGeLocalFast(std::span<const SqlValue> key,
+                                          BtreeSeekLocalResult& out) noexcept {
+  return impl_ != nullptr && impl_->core.TrySeekIndexGeLocalFast(key, out);
 }
 
 Result<std::weak_ordering> IndexBtreeCursor::CompareCurrent(std::span<const SqlValue> key) {

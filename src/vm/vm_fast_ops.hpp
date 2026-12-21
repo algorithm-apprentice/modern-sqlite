@@ -284,6 +284,7 @@ inline constexpr std::uint8_t kFastOpFlagCheckHashJoinEmptyBack = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagSeekPeekOnly = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagSeekIndexLe = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagSeekIndexGt = 0x04U;
+inline constexpr std::uint8_t kFastOpFlagSeekIndex2Keys = 0x08U;
 inline constexpr std::uint8_t kFastOpFlagRelReplace = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagProbeRelFoundBack = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagRelPure = 0x04U;
@@ -296,6 +297,9 @@ inline constexpr std::uint8_t kFastOpFlagOpenReadTable = 0x01U;
 inline constexpr std::uint8_t kFastOpFlagOpenReadRelation = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagIndexDesc = 0x08U;
 inline constexpr std::uint8_t kFastOpFlagIndexBin = 0x10U;
+inline constexpr std::uint8_t kFastOpFlagIndex2Keys = 0x20U;
+inline constexpr std::uint8_t kFastOpFlagIndexDesc1 = 0x40U;
+inline constexpr std::uint8_t kFastOpFlagIndexBin1 = 0x80U;
 inline constexpr std::uint8_t kFastOpFlagBinaryNonNumericCmp = 0x01U;
 inline constexpr std::uint8_t kFastOpFlagCmpJumpBinaryNonNumeric = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagCmpJumpOnMatch = 0x04U;
@@ -602,13 +606,8 @@ class SmallList final {
   return FastOpCode::FallbackOrig;
 }
 
-[[nodiscard]] constexpr bool EvaluateIndexRangeEnd(std::strong_ordering ordering,
-                                                   std::uint8_t flags) noexcept {
-  if ((flags & kFastOpFlagIndexDesc) != 0U) {
-    ordering = ordering == std::strong_ordering::less      ? std::strong_ordering::greater
-               : ordering == std::strong_ordering::greater ? std::strong_ordering::less
-                                                           : std::strong_ordering::equal;
-  }
+[[nodiscard]] constexpr bool EvaluateIndexRangeEndDirected(std::strong_ordering ordering,
+                                                           std::uint8_t flags) noexcept {
   const auto mode =
       static_cast<IndexRangeEndMode>((static_cast<std::uint32_t>(flags) >> 1U) & 0x03U);
   switch (mode) {
@@ -622,6 +621,16 @@ class SmallList final {
       return ordering != std::strong_ordering::greater;
   }
   return false;
+}
+
+[[nodiscard]] constexpr bool EvaluateIndexRangeEnd(std::strong_ordering ordering,
+                                                   std::uint8_t flags) noexcept {
+  if ((flags & kFastOpFlagIndexDesc) != 0U) {
+    ordering = ordering == std::strong_ordering::less      ? std::strong_ordering::greater
+               : ordering == std::strong_ordering::greater ? std::strong_ordering::less
+                                                           : std::strong_ordering::equal;
+  }
+  return EvaluateIndexRangeEndDirected(ordering, flags);
 }
 
 }  // namespace modern_sqlite::vm_detail

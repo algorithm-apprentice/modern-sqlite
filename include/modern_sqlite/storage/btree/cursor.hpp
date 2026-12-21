@@ -176,6 +176,8 @@ class IndexBtreeCursor final {
                                                            BtreeSeekMode mode);
   [[nodiscard]] bool TrySeekInt64GeLocalFast(std::int64_t key, BtreeSeekLocalResult& out) noexcept;
   [[nodiscard]] bool TrySeekInt64LeLocalFast(std::int64_t key, BtreeSeekLocalResult& out) noexcept;
+  [[nodiscard]] bool TrySeekGeLocalFast(std::span<const SqlValue> key,
+                                        BtreeSeekLocalResult& out) noexcept;
   [[nodiscard]] Result<std::weak_ordering> CompareCurrent(std::span<const SqlValue> key);
   // Returns the ordering of the current stored record relative to the encoded key prefix.
   [[nodiscard]] Result<std::weak_ordering> CompareCurrentRecordPrefix(const RecordView& key,

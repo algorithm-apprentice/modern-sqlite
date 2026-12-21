@@ -458,10 +458,10 @@ class RecordColumnLayout final {
   }
   [[nodiscard]] Result<std::optional<RecordColumnField>> field(std::size_t index,
                                                                ByteView header) noexcept;
-  // Zero-Result fast path for inline local scalar columns (NULL/INTEGER/REAL) with 1-byte header
-  // and 1-byte serial types. Returns FastRecordScalarKind::Fallback on any multi-byte varint,
-  // TEXT/BLOB, or anomaly so the caller can defer to Reset()+field() for full validation and
-  // error reporting.
+  // Zero-Result fast path for inline local columns (NULL/INTEGER/REAL/TEXT/BLOB) with 1-byte
+  // record header and 1- or canonical 2-byte serial types (up to 8185-byte TEXT/BLOBs). Returns
+  // FastRecordScalarKind::Fallback on any 3+-byte varint, non-canonical overlong varint, or
+  // anomaly so the caller can defer to Reset()+field() for full validation and error reporting.
   [[nodiscard]] FastRecordScalar TryReadLocalScalar(ByteView local_payload, std::size_t index,
                                                     bool already_reset,
                                                     bool allow_format4_ints = true) noexcept {
@@ -529,6 +529,34 @@ class RecordColumnLayout final {
     return {};
   }
 
+  [[nodiscard]] static bool TryDecodeFastSerialType(const std::byte* base, std::uint32_t pos,
+                                                    std::uint32_t hdr,
+                                                    const std::array<std::uint8_t, 256>& size_lut,
+                                                    std::uint32_t& st_out, std::uint32_t& sz_out,
+                                                    std::uint32_t& next_pos_out) noexcept {
+    const std::uint8_t b0 = std::to_integer<std::uint8_t>(base[pos]);
+    const std::uint8_t sz0 = size_lut[b0];
+    if ((sz0 & 0x80U) == 0U) [[likely]] {
+      st_out = b0;
+      sz_out = sz0;
+      next_pos_out = pos + 1U;
+      return true;
+    }
+    // Canonical 2-byte varint serial type (>= 128, covering 58..8185-byte TEXT/BLOBs).
+    // Reject b0 == 0x80 (non-canonical overlong encoding of < 128) and 3+-byte varints to fallback.
+    if (b0 > 0x80U && pos + 1U < hdr) {
+      const std::uint8_t b1 = std::to_integer<std::uint8_t>(base[pos + 1U]);
+      if (b1 < 0x80U) [[likely]] {
+        const std::uint32_t st2 = (static_cast<std::uint32_t>(b0 & 0x7FU) << 7U) | b1;
+        st_out = st2;
+        sz_out = (st2 - 12U) >> 1U;
+        next_pos_out = pos + 2U;
+        return true;
+      }
+    }
+    return false;
+  }
+
   [[nodiscard]] FastRecordScalar TryReadLocalScalarSlow(ByteView local_payload, std::size_t index,
                                                         bool already_reset,
                                                         bool allow_format4_ints) noexcept {
@@ -566,14 +594,16 @@ class RecordColumnLayout final {
       std::uint64_t offset = data_offset_;
       const auto limit = static_cast<std::uint32_t>(prepared_count_);
       while (pos < header_size_ && parsed < limit) {
-        const std::uint8_t st = std::to_integer<std::uint8_t>(base[pos]);
-        const std::uint8_t sz = size_lut[st];
-        if ((sz & 0x80U) != 0U) [[unlikely]] {
+        std::uint32_t st = 0U;
+        std::uint32_t sz = 0U;
+        std::uint32_t next_pos = 0U;
+        if (!TryDecodeFastSerialType(base, pos, header_size_, size_lut, st, sz, next_pos))
+            [[unlikely]] {
           break;
         }
         entries[parsed] = Entry{.serial_type = st, .offset = static_cast<std::uint32_t>(offset)};
         offset += sz;
-        ++pos;
+        pos = next_pos;
         ++parsed;
       }
       if (offset > payload_size_ || (pos == header_size_ && offset != payload_size_) ||
@@ -610,21 +640,21 @@ class RecordColumnLayout final {
         prepared_count_ <= kInlineFieldCapacity ? inline_fields_.data() : overflow_fields_.data();
     const auto& size_lut = allow_format4_ints ? kFastSerialTypeSizeFmt4 : kFastSerialTypeSizeFmt1;
     const auto limit = static_cast<std::uint32_t>(prepared_count_);
-    const std::uint32_t end_pos =
-        (hdr - 1U) <= limit ? static_cast<std::uint32_t>(hdr) : (1U + limit);
     std::uint32_t pos = 1U;
+    std::uint32_t parsed = 0U;
     std::uint64_t offset = hdr;
-    while (pos < end_pos) {
-      const std::uint8_t st = std::to_integer<std::uint8_t>(base[pos]);
-      const std::uint8_t sz = size_lut[st];
-      if ((sz & 0x80U) != 0U) [[unlikely]] {
+    while (pos < hdr && parsed < limit) {
+      std::uint32_t st = 0U;
+      std::uint32_t sz = 0U;
+      std::uint32_t next_pos = 0U;
+      if (!TryDecodeFastSerialType(base, pos, hdr, size_lut, st, sz, next_pos)) [[unlikely]] {
         break;
       }
-      entries[pos - 1U] = Entry{.serial_type = st, .offset = static_cast<std::uint32_t>(offset)};
+      entries[parsed] = Entry{.serial_type = st, .offset = static_cast<std::uint32_t>(offset)};
       offset += sz;
-      ++pos;
+      pos = next_pos;
+      ++parsed;
     }
-    const std::uint32_t parsed = pos - 1U;
     if (offset > len || (pos == hdr && offset != len) || (parsed <= index && pos < hdr))
         [[unlikely]] {
       Invalidate();
@@ -659,14 +689,16 @@ class RecordColumnLayout final {
       const auto& size_lut = allow_format4_ints ? kFastSerialTypeSizeFmt4 : kFastSerialTypeSizeFmt1;
       const auto limit = static_cast<std::uint32_t>(prepared_count_);
       while (pos < header_size_ && parsed < limit) {
-        const std::uint8_t st = std::to_integer<std::uint8_t>(base[pos]);
-        const std::uint8_t sz = size_lut[st];
-        if ((sz & 0x80U) != 0U) [[unlikely]] {
+        std::uint32_t st = 0U;
+        std::uint32_t sz = 0U;
+        std::uint32_t next_pos = 0U;
+        if (!TryDecodeFastSerialType(base, pos, header_size_, size_lut, st, sz, next_pos))
+            [[unlikely]] {
           break;
         }
         entries[parsed] = Entry{.serial_type = st, .offset = static_cast<std::uint32_t>(offset)};
         offset += sz;
-        ++pos;
+        pos = next_pos;
         ++parsed;
       }
       if (offset > len || (pos == header_size_ && offset != len) ||
@@ -696,17 +728,47 @@ class RecordColumnLayout final {
   bool ready_ = false;
 };
 
+[[nodiscard]] inline bool TryDecodeInlineRecordSerialType(
+    const std::byte* base, std::size_t pos, std::size_t hdr,
+    const std::array<std::uint8_t, 256>& size_lut, std::uint32_t& st_out, std::size_t& sz_out,
+    std::size_t& next_pos_out) noexcept {
+  const std::uint8_t b0 = std::to_integer<std::uint8_t>(base[pos]);
+  const std::uint8_t sz0 = size_lut[b0];
+  if ((sz0 & 0x80U) == 0U) [[likely]] {
+    st_out = b0;
+    sz_out = sz0;
+    next_pos_out = pos + 1U;
+    return true;
+  }
+  if (b0 > 0x80U && pos + 1U < hdr) {
+    const std::uint8_t b1 = std::to_integer<std::uint8_t>(base[pos + 1U]);
+    if (b1 < 0x80U) [[likely]] {
+      const std::uint32_t st2 = (static_cast<std::uint32_t>(b0 & 0x7FU) << 7U) | b1;
+      st_out = st2;
+      sz_out = static_cast<std::size_t>((st2 - 12U) >> 1U);
+      next_pos_out = pos + 2U;
+      return true;
+    }
+  }
+  return false;
+}
+
 [[nodiscard]] inline FastRecordScalar VerifyMissingInlineRecordField(
     const std::byte* base, std::size_t len, std::uint8_t hdr, bool allow_format4_ints) noexcept {
   const auto& size_lut = allow_format4_ints ? kFastSerialTypeSizeFmt4 : kFastSerialTypeSizeFmt1;
   std::size_t offset = hdr;
-  std::uint32_t bad = 0U;
-  for (std::size_t pos = 1U; pos < hdr; ++pos) {
-    const std::uint8_t sz = size_lut[std::to_integer<std::uint8_t>(base[pos])];
-    bad |= sz;
+  std::size_t pos = 1U;
+  while (pos < hdr) {
+    std::uint32_t st = 0U;
+    std::size_t sz = 0U;
+    std::size_t next_pos = 0U;
+    if (!TryDecodeInlineRecordSerialType(base, pos, hdr, size_lut, st, sz, next_pos)) {
+      return {};
+    }
     offset += sz;
+    pos = next_pos;
   }
-  if ((bad & 0x80U) != 0U || offset != len) {
+  if (offset != len) {
     return {};
   }
   return FastRecordScalar{.kind = FastRecordScalarKind::Missing};
@@ -738,21 +800,33 @@ class RecordColumnLayout final {
     }
   }
   const auto& size_lut = allow_format4_ints ? kFastSerialTypeSizeFmt4 : kFastSerialTypeSizeFmt1;
-  const std::size_t target_pos = 1U + index;
   std::size_t offset = hdr;
-  std::uint32_t bad = 0U;
-  for (std::size_t pos = 1U; pos < target_pos; ++pos) {
-    const std::uint8_t sz = size_lut[std::to_integer<std::uint8_t>(base[pos])];
-    bad |= sz;
+  std::size_t pos = 1U;
+  for (std::size_t col = 0U; col < index; ++col) {
+    if (pos >= hdr) [[unlikely]] {
+      return kFastLocalFieldFallback;
+    }
+    std::uint32_t st = 0U;
+    std::size_t sz = 0U;
+    std::size_t next_pos = 0U;
+    if (!TryDecodeInlineRecordSerialType(base, pos, hdr, size_lut, st, sz, next_pos)) [[unlikely]] {
+      return kFastLocalFieldFallback;
+    }
     offset += sz;
+    pos = next_pos;
   }
-  const std::uint8_t st = std::to_integer<std::uint8_t>(base[target_pos]);
-  const std::uint8_t sz = size_lut[st];
-  if (((bad | sz) & 0x80U) != 0U || offset + sz > len ||
-      (target_pos + 1U == hdr && offset + sz != len)) [[unlikely]] {
+  if (pos >= hdr) [[unlikely]] {
     return kFastLocalFieldFallback;
   }
-  return (static_cast<std::uint64_t>(offset) << 32U) | st;
+  std::uint32_t target_st = 0U;
+  std::size_t target_sz = 0U;
+  std::size_t next_pos = 0U;
+  if (!TryDecodeInlineRecordSerialType(base, pos, hdr, size_lut, target_st, target_sz, next_pos) ||
+      offset > len || target_sz > len - offset || (next_pos == hdr && offset + target_sz != len))
+      [[unlikely]] {
+    return kFastLocalFieldFallback;
+  }
+  return (static_cast<std::uint64_t>(offset) << 32U) | target_st;
 }
 
 [[nodiscard]] inline FastRecordScalar TryReadInlineRecordField(
@@ -787,18 +861,31 @@ class RecordColumnLayout final {
     return VerifyMissingInlineRecordField(base, len, hdr, allow_format4_ints);
   }
   const auto& size_lut = allow_format4_ints ? kFastSerialTypeSizeFmt4 : kFastSerialTypeSizeFmt1;
-  const std::size_t target_pos = 1U + index;
   std::size_t offset = hdr;
-  std::uint32_t bad = 0U;
-  for (std::size_t pos = 1U; pos < target_pos; ++pos) {
-    const std::uint8_t sz = size_lut[std::to_integer<std::uint8_t>(base[pos])];
-    bad |= sz;
+  std::size_t pos = 1U;
+  for (std::size_t col = 0U; col < index; ++col) {
+    if (pos >= hdr) [[unlikely]] {
+      return offset == len ? FastRecordScalar{.kind = FastRecordScalarKind::Missing}
+                           : FastRecordScalar{};
+    }
+    std::uint32_t st = 0U;
+    std::size_t sz = 0U;
+    std::size_t next_pos = 0U;
+    if (!TryDecodeInlineRecordSerialType(base, pos, hdr, size_lut, st, sz, next_pos)) [[unlikely]] {
+      return {};
+    }
     offset += sz;
+    pos = next_pos;
   }
-  const std::uint8_t st = std::to_integer<std::uint8_t>(base[target_pos]);
-  const std::uint8_t sz = size_lut[st];
-  if (((bad | sz) & 0x80U) != 0U || offset + sz > len ||
-      (target_pos + 1U == hdr && offset + sz != len)) [[unlikely]] {
+  if (pos >= hdr) [[unlikely]] {
+    return offset == len ? FastRecordScalar{.kind = FastRecordScalarKind::Missing}
+                         : FastRecordScalar{};
+  }
+  std::uint32_t st = 0U;
+  std::size_t sz = 0U;
+  std::size_t next_pos = 0U;
+  if (!TryDecodeInlineRecordSerialType(base, pos, hdr, size_lut, st, sz, next_pos) ||
+      offset > len || sz > len - offset || (next_pos == hdr && offset + sz != len)) [[unlikely]] {
     return {};
   }
   if (st == 0U) {
@@ -807,7 +894,8 @@ class RecordColumnLayout final {
   if (st == 8U || st == 9U || st <= 6U) {
     return FastRecordScalar{
         .kind = FastRecordScalarKind::Integer,
-        .integer_value = DecodeRecordSignedIntFast(ByteView{base + offset, len - offset}, st),
+        .integer_value = DecodeRecordSignedIntFast(ByteView{base + offset, len - offset},
+                                                   static_cast<std::uint8_t>(st)),
     };
   }
   if (st == 7U) {

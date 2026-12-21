@@ -278,6 +278,11 @@ class CursorCore final : public CursorState {
                                                   BtreeSeekLocalResult& out) noexcept;
   [[nodiscard]] bool TrySeekIndexInt64LeLocalFast(std::int64_t target,
                                                   BtreeSeekLocalResult& out) noexcept;
+  [[nodiscard]] bool TrySeekIndexGeLocalFast(std::span<const SqlValue> key,
+                                             BtreeSeekLocalResult& out) noexcept;
+  template <typename PageSearchFn>
+  [[nodiscard]] bool TrySeekIndexGeWithPageSearch(PageSearchFn&& search_page,
+                                                  BtreeSeekLocalResult& out) noexcept;
   [[nodiscard]] Result<BtreeSeekLocalResult> FinishTableSeekFromCurrentDepth(std::int64_t target,
                                                                              BtreeSeekMode mode);
   [[nodiscard]] Result<BtreeSeekLocalResult> SeekTableWithLocal(std::int64_t target,
