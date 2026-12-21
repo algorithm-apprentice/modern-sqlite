@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 
 import argparse
+import contextlib
 import pathlib
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -55,6 +57,21 @@ class PgoTrainerCliTest(unittest.TestCase):
             self.assertEqual(0, completed.returncode, completed.stderr)
             self.assertTrue(db_path.exists())
             self.assertGreater(db_path.stat().st_size, 0)
+            with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                objects = {
+                    row[0]
+                    for row in conn.execute("SELECT name FROM sqlite_master").fetchall()
+                }
+            for expected in (
+                "accounts",
+                "kv_store",
+                "jsonb_docs",
+                "docs_fts",
+                "idx_accounts_lower_name",
+                "idx_accounts_high_bal",
+                "idx_kv_grp_val",
+            ):
+                self.assertIn(expected, objects)
 
     def test_quick_in_memory_run_succeeds(self) -> None:
         completed = self.run_trainer("--quick", "--db", ":memory:")
