@@ -826,6 +826,37 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
     has_shadow_tables_ = false;
     return {};
   }
+  if (database == nullptr && connecting_vtabs_.empty()) {
+    bool unchanged = true;
+    for (const ConnectedVirtualTableRecord& rec : connected_tables_) {
+      const auto id = catalog.FindVirtualTable(rec.entry.table_name);
+      if (!id.has_value()) {
+        unchanged = false;
+        break;
+      }
+      const CatalogVirtualTable& cvtab = catalog.virtual_table(*id);
+      if (!CatalogNamesEqual(rec.entry.module_name, cvtab.module_name) ||
+          rec.entry.module_arguments != cvtab.module_arguments) {
+        unchanged = false;
+        break;
+      }
+    }
+    if (unchanged) {
+      for (const CatalogVirtualTable& cvtab : catalog.virtual_tables()) {
+        const bool already =
+            std::ranges::any_of(connected_tables_, [&](const ConnectedVirtualTableRecord& rec) {
+              return CatalogNamesEqual(rec.entry.table_name, cvtab.name);
+            });
+        if (!already && FindModule(cvtab.module_name) != nullptr) {
+          unchanged = false;
+          break;
+        }
+      }
+    }
+    if (unchanged) {
+      return {};
+    }
+  }
   auto next_connected = connected_tables_;
   bool snapshot_changed = false;
 

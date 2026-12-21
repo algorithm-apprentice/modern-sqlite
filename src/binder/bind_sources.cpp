@@ -593,6 +593,9 @@ std::size_t StatementBinder::ExpressionSyntaxHeight(ExpressionId id) const {
   if (!syntax_normalization_.empty()) {
     return syntax_normalization_[id.value].construction_height;
   }
+  while (const auto* paren = std::get_if<ParenthesizedExpression>(&tree_.expression(id).payload)) {
+    id = paren->inner;
+  }
   if (const std::size_t h = SimpleExprSyntaxHeight(tree_, id); h != 0U) {
     return h;
   }
@@ -612,6 +615,14 @@ std::size_t StatementBinder::ExpressionSyntaxHeight(ExpressionId id) const {
   compiler_detail::ContinuationStack<Frame, 8U> pending;
   Frame current{.expression = id};
   while (true) {
+    while (current.next_child == 0U) {
+      const auto* paren =
+          std::get_if<ParenthesizedExpression>(&tree_.expression(current.expression).payload);
+      if (paren == nullptr) {
+        break;
+      }
+      current.expression = paren->inner;
+    }
     std::size_t height = 0;
     if (std::holds_alternative<SubqueryExpression>(tree_.expression(current.expression).payload)) {
       height = ComputeExpressionSyntaxHeight(

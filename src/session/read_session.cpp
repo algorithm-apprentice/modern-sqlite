@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "modern_sqlite/binder/bound_select.hpp"
+#include "modern_sqlite/bytecode/program_pool.hpp"
 #include "modern_sqlite/catalog/catalog_loader.hpp"
 #include "modern_sqlite/lowering/plan_lowering.hpp"
 #include "modern_sqlite/optimizer/physical_plan.hpp"
@@ -49,15 +50,15 @@ using session_detail::StatementState;
 [[nodiscard]] Error TooLarge(std::string_view message) noexcept { return Error::TooLarge(message); }
 
 struct StatementExecution {
-  StatementExecution(std::unique_ptr<BytecodeProgram> owned_program, Vm owned_vm) noexcept
+  StatementExecution(std::shared_ptr<BytecodeProgram> owned_program, Vm owned_vm) noexcept
       : program(std::move(owned_program)), vm(std::move(owned_vm)) {}
 
-  std::unique_ptr<BytecodeProgram> program;
+  std::shared_ptr<BytecodeProgram> program;
   Vm vm;
 };
 
 struct CompiledStatement {
-  std::unique_ptr<StatementExecution> execution;
+  std::optional<StatementExecution> execution;
   std::vector<std::optional<std::string>> parameter_names;
 };
 
@@ -65,19 +66,8 @@ struct CompiledStatement {
 
 struct ReadSession::State final {
   State(std::unique_ptr<Vfs> owned_vfs, std::unique_ptr<BtreeDatabase> owned_database,
-        TemporaryStorageFactory owned_temporary_storage) noexcept
-      : vfs(std::move(owned_vfs)),
-        database(std::move(owned_database)),
-        pager(&database->pager()),
-        temporary_storage(std::move(owned_temporary_storage)) {
-    pager->SetInterruptFlag(&interrupted);
-  }
-
-  ~State() {
-    if (pager != nullptr) {
-      pager->SetInterruptFlag(nullptr);
-    }
-  }
+        TemporaryStorageFactory owned_temporary_storage) noexcept;
+  ~State();
 
   [[nodiscard]] Status CleanupBarrier() {
     if (active_readers != 0U) {
@@ -147,7 +137,7 @@ struct ReadSession::State final {
     }
 
     const ByteOffset source_offset = tree.source_offset();
-    auto bound = BindSelectStatement(std::move(tree), catalog);
+    auto bound = BindSelectStatementReusing(recycled_bound_select, std::move(tree), catalog);
     if (!bound.has_value()) {
       if (schema_check != nullptr) {
         *schema_check = bound.error().requires_schema_check;
@@ -155,18 +145,21 @@ struct ReadSession::State final {
       return std::unexpected(BindFailure(bound.error(), source_offset));
     }
 
-    std::vector<std::optional<std::string>> parameter_names;
-    parameter_names.reserve(bound->parameters().size());
-    for (const BoundParameter& parameter : bound->parameters()) {
-      parameter_names.push_back(parameter.name);
+    std::vector<std::optional<std::string>> parameter_names = std::move(recycled_parameter_names);
+    parameter_names.clear();
+    if (!bound->parameters().empty()) {
+      parameter_names.reserve(bound->parameters().size());
+      for (const BoundParameter& parameter : bound->parameters()) {
+        parameter_names.push_back(parameter.name);
+      }
     }
 
-    auto logical = BuildLogicalPlan(std::move(*bound));
+    auto logical = BuildLogicalPlanReusing(recycled_logical_plan, std::move(*bound));
     if (!logical.has_value()) {
       return std::unexpected(LogicalFailure(logical.error()));
     }
-    auto physical = OptimizeLogicalPlan(
-        std::move(*logical),
+    auto physical = OptimizeLogicalPlanReusing(
+        recycled_physical_plan, std::move(*logical),
         OptimizerOptions{
             .allow_file_backed_automatic_indexes = temporary_storage.file_spill_enabled(),
             .publish_access_candidates = false,
@@ -174,21 +167,23 @@ struct ReadSession::State final {
     if (!physical.has_value()) {
       return std::unexpected(OptimizerFailure(physical.error()));
     }
-    auto lowered = LowerPlan(*physical);
+    auto lowered = LowerPlanSharedReusing(recycled_program, *physical, {},
+                                          ProgramVerificationMode::TrustedInternalRelease);
+    std::move(*physical).ReleaseForReuse(recycled_physical_plan, recycled_logical_plan,
+                                         recycled_bound_select, &recycled_syntax_tree);
     if (!lowered.has_value()) {
       return std::unexpected(LoweringFailure(lowered.error()));
     }
 
-    auto program = std::make_unique<BytecodeProgram>(std::move(*lowered));
-    auto vm = Vm::Create(*program, VmEnvironment::Core());
+    std::shared_ptr<BytecodeProgram> program = std::move(*lowered);
+    auto vm = Vm::CreateReusing(recycled_vm, *program, VmEnvironment::Core());
     if (!vm.has_value()) {
       return std::unexpected(std::move(vm.error()));
     }
-    auto execution = std::make_unique<StatementExecution>(std::move(program), std::move(*vm));
-    return CompiledStatement{
-        .execution = std::move(execution),
-        .parameter_names = std::move(parameter_names),
-    };
+    CompiledStatement out;
+    out.execution.emplace(std::move(program), std::move(*vm));
+    out.parameter_names = std::move(parameter_names);
+    return out;
   }
 
   std::unique_ptr<Vfs> vfs;
@@ -201,6 +196,14 @@ struct ReadSession::State final {
   std::uint64_t catalog_generation = 0;
   std::size_t active_readers = 0;
   std::atomic<bool> interrupted{false};
+  Vm::RecycledStorage recycled_vm{};
+  SyntaxTree::RecycledStorage recycled_syntax_tree{};
+  BoundSelect::RecycledStorage recycled_bound_select{};
+  LogicalPlan::RecycledStorage recycled_logical_plan{};
+  PhysicalPlan::RecycledStorage recycled_physical_plan{};
+  RecycledProgramStorage recycled_program{};
+  std::vector<std::optional<std::string>> recycled_parameter_names{};
+  std::unique_ptr<ReadStatement::Impl> recycled_statement{};
 };
 
 struct ReadStatement::Impl final {
@@ -211,18 +214,79 @@ struct ReadStatement::Impl final {
         parameter_names(std::move(compiled.parameter_names)),
         execution(std::move(compiled.execution)) {}
 
+  void Reinitialize(std::shared_ptr<ReadSession::State> shared_state, std::string_view retained_sql,
+                    CompiledStatement compiled) {
+    sql.assign(retained_sql);
+    state = std::move(shared_state);
+    parameter_names = std::move(compiled.parameter_names);
+    execution = std::move(compiled.execution);
+    last_error.reset();
+    lifecycle = StatementState::Ready;
+    holds_read_reference = false;
+  }
+
+  void RecycleExecution(bool recycle_parameter_names = true) noexcept {
+    if (!execution.has_value()) {
+      return;
+    }
+    if (state != nullptr) {
+      if (state->recycled_vm.empty()) {
+        state->recycled_vm = std::move(execution->vm).ReleaseStorageForReuse();
+      }
+      std::shared_ptr<BytecodeProgram> program = std::move(execution->program);
+      execution.reset();
+      if (state->recycled_program.empty() && program != nullptr) {
+        state->recycled_program.TryRecycle(program);
+      }
+      if (recycle_parameter_names && state->recycled_parameter_names.capacity() == 0U &&
+          parameter_names.capacity() != 0U && parameter_names.capacity() <= 64U) {
+        parameter_names.clear();
+        state->recycled_parameter_names = std::move(parameter_names);
+      }
+      return;
+    }
+    execution.reset();
+  }
+
+  static void TryRecycle(const std::shared_ptr<ReadSession::State>& owner,
+                         std::unique_ptr<ReadStatement::Impl>& impl) noexcept {
+    if (owner != nullptr && impl != nullptr && owner->recycled_statement == nullptr &&
+        impl->lifecycle == StatementState::Finalized && impl->state == nullptr &&
+        !impl->execution.has_value() && impl->sql.capacity() <= 4096U &&
+        impl->parameter_names.capacity() <= 64U) {
+      owner->recycled_statement = std::move(impl);
+    }
+  }
+
   ~Impl() { FinalizeNoThrow(); }
 
+  [[nodiscard]] StatementExecution& Exec() noexcept {
+    if (!execution.has_value()) {
+      std::terminate();
+    }
+    return *execution;
+  }
+
+  [[nodiscard]] const StatementExecution& Exec() const noexcept {
+    if (!execution.has_value()) {
+      std::terminate();
+    }
+    return *execution;
+  }
+
   [[nodiscard]] bool valid() const noexcept {
-    return lifecycle != StatementState::Finalized && execution != nullptr;
+    return lifecycle != StatementState::Finalized && execution.has_value();
   }
 
   [[nodiscard]] Result<void> Recompile() {
-    ParseResult parsed = ParseOne(Utf8View{sql});
+    ParseResult parsed = ParseOneReusing(state->recycled_syntax_tree, Utf8View{sql});
     if (!parsed.has_value()) {
       return std::unexpected(ParseFailure(parsed.error()));
     }
     if (!parsed->tree.has_value() || parsed->next_offset.value() != sql.size()) {
+      if (parsed->tree.has_value()) {
+        std::move(*parsed->tree).ReleaseStorageForReuse(state->recycled_syntax_tree);
+      }
       return std::unexpected(Internal("retained statement SQL did not reparse exactly"));
     }
 
@@ -230,14 +294,20 @@ struct ReadStatement::Impl final {
     if (!compiled.has_value()) {
       return std::unexpected(std::move(compiled.error()));
     }
-    if (compiled->parameter_names != parameter_names ||
-        compiled->execution->vm.bindings().size() != execution->vm.bindings().size()) {
+    if (!compiled->execution.has_value() || compiled->parameter_names != parameter_names ||
+        compiled->execution->vm.bindings().size() != Exec().vm.bindings().size()) {
       return std::unexpected(Internal("automatic reprepare changed parameter metadata"));
     }
 
-    auto transferred = compiled->execution->vm.TransferBindingsFrom(execution->vm);
+    auto transferred = compiled->execution->vm.TransferBindingsFrom(Exec().vm);
     if (!transferred.has_value()) {
       return std::unexpected(std::move(transferred.error()));
+    }
+    RecycleExecution(false);
+    if (state->recycled_parameter_names.capacity() == 0U &&
+        compiled->parameter_names.capacity() != 0U && compiled->parameter_names.capacity() <= 64U) {
+      compiled->parameter_names.clear();
+      state->recycled_parameter_names = std::move(compiled->parameter_names);
     }
     execution = std::move(compiled->execution);
     return {};
@@ -253,7 +323,7 @@ struct ReadStatement::Impl final {
   }
 
   [[nodiscard]] Result<ReadStep> FailAndRelease(Error error) {
-    if (execution != nullptr && execution->vm.has_execution_context()) {
+    if (execution.has_value() && execution->vm.has_execution_context()) {
       auto detached = execution->vm.DetachExecutionContext();
       if (!detached.has_value()) {
         error = CombineErrors(error, detached.error(), "VM execution-context cleanup");
@@ -280,7 +350,7 @@ struct ReadStatement::Impl final {
     }
     if (lifecycle != StatementState::Row) {
       if (lifecycle == StatementState::Done || lifecycle == StatementState::Error) {
-        auto reset = execution->vm.Reset();
+        auto reset = Exec().vm.Reset();
         if (!reset.has_value()) {
           return Fail(std::move(reset.error()));
         }
@@ -290,7 +360,7 @@ struct ReadStatement::Impl final {
     }
 
     bool prepared_before_entry = false;
-    if (lifecycle == StatementState::Ready && execution->vm.schema_expired()) {
+    if (lifecycle == StatementState::Ready && Exec().vm.schema_expired()) {
       auto recompiled = Recompile();
       if (!recompiled.has_value()) {
         return Fail(std::move(recompiled.error()));
@@ -304,7 +374,7 @@ struct ReadStatement::Impl final {
     if (state->active_readers == 0U && state->pager->in_read_transaction()) {
       return std::unexpected(primary);
     }
-    auto reset = execution->vm.Reset();
+    auto reset = Exec().vm.Reset();
     if (!reset.has_value()) {
       return std::unexpected(CombineErrors(primary, reset.error(), "runtime VM reset"));
     }
@@ -319,7 +389,7 @@ struct ReadStatement::Impl final {
 
   [[nodiscard]] Result<ReadStep> StepExecution() {
     if (lifecycle == StatementState::Ready) {
-      if (execution->program->requires_database_snapshot()) {
+      if (Exec().program->requires_database_snapshot()) {
         auto acquired = state->AcquireReadReference();
         if (!acquired.has_value()) {
           if (acquired.error().code() == ErrorCode::Interrupted && state->active_readers == 0U) {
@@ -332,11 +402,11 @@ struct ReadStatement::Impl final {
       const auto generation = state->catalog_initialized
                                   ? std::optional<std::uint64_t>{state->catalog_generation}
                                   : std::nullopt;
-      auto attached = execution->vm.AttachExecutionContext(VmExecutionContext{
+      auto attached = Exec().vm.AttachExecutionContext(VmExecutionContext{
           *state->database, generation, state->temporary_storage, &state->interrupted});
       if (!attached.has_value()) {
         Error error = session_detail::ReconcileSchemaGuardFailure(
-            *state, execution->vm.schema_expired(), std::move(attached.error()));
+            *state, Exec().vm.schema_expired(), std::move(attached.error()));
         if (error.code() == ErrorCode::OutOfMemory) {
           FailForOutOfMemory();
           return std::unexpected(Error::OutOfMemory());
@@ -345,10 +415,10 @@ struct ReadStatement::Impl final {
       }
     }
 
-    auto stepped = execution->vm.Step();
+    auto stepped = Exec().vm.Step();
     if (!stepped.has_value()) {
-      Error error = session_detail::ReconcileSchemaGuardFailure(
-          *state, execution->vm.schema_expired(), std::move(stepped.error()));
+      Error error = session_detail::ReconcileSchemaGuardFailure(*state, Exec().vm.schema_expired(),
+                                                                std::move(stepped.error()));
       return FailAndRelease(std::move(error));
     }
     if (*stepped == VmStep::Row) {
@@ -356,7 +426,7 @@ struct ReadStatement::Impl final {
       return ReadStep::Row;
     }
 
-    auto detached = execution->vm.DetachExecutionContext();
+    auto detached = Exec().vm.DetachExecutionContext();
     if (!detached.has_value()) {
       return FailAndRelease(std::move(detached.error()));
     }
@@ -390,7 +460,7 @@ struct ReadStatement::Impl final {
       previous = std::move(last_error);
       last_error.reset();
     }
-    auto reset = execution->vm.Reset();
+    auto reset = Exec().vm.Reset();
     if (!reset.has_value()) {
       return std::unexpected(std::move(reset.error()));
     }
@@ -426,7 +496,7 @@ struct ReadStatement::Impl final {
     if (lifecycle == StatementState::Error && last_error.has_value()) {
       primary = std::move(last_error);
     }
-    if (execution != nullptr) {
+    if (execution.has_value()) {
       auto reset = execution->vm.Reset();
       if (!reset.has_value() && !primary.has_value()) {
         primary = std::move(reset.error());
@@ -453,7 +523,7 @@ struct ReadStatement::Impl final {
     if (lifecycle == StatementState::Row && state != nullptr && state->active_readers == 0U) {
       state->interrupted.store(false, std::memory_order_release);
     }
-    execution.reset();
+    RecycleExecution();
     parameter_names.clear();
     sql.clear();
     last_error.reset();
@@ -473,7 +543,7 @@ struct ReadStatement::Impl final {
       session_detail::CleanupPreparationAfterAllocationFailure(*state);
     }
     try {
-      if (execution != nullptr) {
+      if (execution.has_value()) {
         [[maybe_unused]] const auto reset = execution->vm.Reset();
       }
       if (holds_read_reference && state != nullptr) {
@@ -496,7 +566,7 @@ struct ReadStatement::Impl final {
       return;
     }
     try {
-      if (execution != nullptr) {
+      if (execution.has_value()) {
         [[maybe_unused]] const auto reset = execution->vm.Reset();
       }
       if (holds_read_reference && state != nullptr) {
@@ -514,7 +584,7 @@ struct ReadStatement::Impl final {
       state->interrupted.store(false, std::memory_order_release);
     }
     holds_read_reference = false;
-    execution.reset();
+    RecycleExecution();
     parameter_names.clear();
     sql.clear();
     last_error.reset();
@@ -525,19 +595,62 @@ struct ReadStatement::Impl final {
   std::shared_ptr<ReadSession::State> state;
   std::string sql;
   std::vector<std::optional<std::string>> parameter_names;
-  std::unique_ptr<StatementExecution> execution;
+  std::optional<StatementExecution> execution;
   std::optional<Error> last_error;
   StatementState lifecycle = StatementState::Ready;
   bool holds_read_reference = false;
 };
 
+ReadSession::State::State(std::unique_ptr<Vfs> owned_vfs,
+                          std::unique_ptr<BtreeDatabase> owned_database,
+                          TemporaryStorageFactory owned_temporary_storage) noexcept
+    : vfs(std::move(owned_vfs)),
+      database(std::move(owned_database)),
+      pager(&database->pager()),
+      temporary_storage(std::move(owned_temporary_storage)) {
+  pager->SetInterruptFlag(&interrupted);
+}
+
+ReadSession::State::~State() {
+  recycled_statement.reset();
+  recycled_parameter_names.clear();
+  recycled_vm.Reset();
+  recycled_program.Reset();
+  recycled_physical_plan.Reset();
+  recycled_logical_plan.Reset();
+  recycled_bound_select.Reset();
+  recycled_syntax_tree.Reset();
+  if (pager != nullptr) {
+    pager->SetInterruptFlag(nullptr);
+  }
+}
+
 ReadStatement::ReadStatement(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
-ReadStatement::ReadStatement(ReadStatement&&) noexcept = default;
+ReadStatement::ReadStatement(ReadStatement&& other) noexcept
+    : impl_(std::move(other.impl_)), finalized_(std::exchange(other.finalized_, false)) {}
 
-ReadStatement& ReadStatement::operator=(ReadStatement&&) noexcept = default;
+ReadStatement& ReadStatement::operator=(ReadStatement&& other) noexcept {
+  if (this != &other) {
+    if (impl_ != nullptr) {
+      const std::shared_ptr<ReadSession::State> owner = impl_->state;
+      impl_->FinalizeNoThrow();
+      Impl::TryRecycle(owner, impl_);
+      impl_.reset();
+    }
+    impl_ = std::move(other.impl_);
+    finalized_ = std::exchange(other.finalized_, false);
+  }
+  return *this;
+}
 
-ReadStatement::~ReadStatement() = default;
+ReadStatement::~ReadStatement() {
+  if (impl_ != nullptr) {
+    const std::shared_ptr<ReadSession::State> owner = impl_->state;
+    impl_->FinalizeNoThrow();
+    Impl::TryRecycle(owner, impl_);
+  }
+}
 
 bool ReadStatement::valid() const noexcept { return impl_ != nullptr && impl_->valid(); }
 
@@ -575,11 +688,11 @@ std::span<const ResultColumnMetadata> ReadStatement::result_columns() const noex
   if (!valid()) {
     return {};
   }
-  return impl_->execution->program->result_columns();
+  return impl_->Exec().program->result_columns();
 }
 
 std::span<const SqlValue> ReadStatement::row() const noexcept {
-  return valid() ? impl_->execution->vm.row() : std::span<const SqlValue>{};
+  return valid() ? impl_->Exec().vm.row() : std::span<const SqlValue>{};
 }
 
 Status ReadStatement::Bind(std::size_t parameter_index_value, const SqlValue& value) {
@@ -594,7 +707,7 @@ Status ReadStatement::Bind(std::size_t parameter_index_value, const SqlValue& va
       return std::unexpected(
           Error::Create(ErrorCode::OutOfRange, "parameter index is out of range"));
     }
-    return impl_->execution->vm.Bind(
+    return impl_->Exec().vm.Bind(
         ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), value);
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
@@ -602,7 +715,7 @@ Status ReadStatement::Bind(std::size_t parameter_index_value, const SqlValue& va
 }
 
 Result<ReadStep> ReadStatement::Step() {
-  if (impl_ != nullptr && impl_->lifecycle == StatementState::Row && impl_->execution != nullptr &&
+  if (impl_ != nullptr && impl_->lifecycle == StatementState::Row && impl_->execution.has_value() &&
       impl_->state != nullptr && impl_->state->active_readers != 0U &&
       !impl_->execution->vm.has_pending_fast_error()) [[likely]] {
     VmStep vm_step = VmStep::Done;
@@ -649,7 +762,8 @@ Result<ReadStep> ReadStatement::Step() {
   }
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(Misuse("cannot step a moved-from statement"));
+      return std::unexpected(Misuse(finalized_ ? "cannot step a finalized statement"
+                                               : "cannot step a moved-from statement"));
     }
     return impl_->Step();
   } catch (const std::bad_alloc&) {
@@ -663,7 +777,8 @@ Result<ReadStep> ReadStatement::Step() {
 Status ReadStatement::Reset() {
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(Misuse("cannot reset a moved-from statement"));
+      return std::unexpected(Misuse(finalized_ ? "cannot reset a finalized statement"
+                                               : "cannot reset a moved-from statement"));
     }
     return impl_->Reset();
   } catch (const std::bad_alloc&) {
@@ -675,13 +790,19 @@ Status ReadStatement::Reset() {
 }
 
 Status ReadStatement::Finalize() {
+  if (impl_ == nullptr) {
+    return {};
+  }
+  const std::shared_ptr<ReadSession::State> owner = impl_->state;
   try {
-    if (impl_ == nullptr) {
-      return {};
-    }
-    return impl_->Finalize();
+    Status result = impl_->Finalize();
+    finalized_ = true;
+    Impl::TryRecycle(owner, impl_);
+    return result;
   } catch (const std::bad_alloc&) {
     impl_->FinalizeNoThrow();
+    finalized_ = true;
+    Impl::TryRecycle(owner, impl_);
     return std::unexpected(Error::OutOfMemory());
   }
 }
@@ -737,7 +858,7 @@ Result<ReadPrepareOutput> ReadSession::Prepare(Utf8View source) {
       return std::unexpected(Misuse("cannot prepare on a moved-from read session"));
     }
 
-    ParseResult parsed = ParseOne(source);
+    ParseResult parsed = ParseOneReusing(state_->recycled_syntax_tree, source);
     if (!parsed.has_value()) {
       return std::unexpected(ParseFailure(parsed.error()));
     }
@@ -749,33 +870,42 @@ Result<ReadPrepareOutput> ReadSession::Prepare(Utf8View source) {
     }
     if (parsed->tree->explain_mode() != ExplainMode::None ||
         !std::holds_alternative<SelectStatement>(parsed->tree->statement())) {
+      std::move(*parsed->tree).ReleaseStorageForReuse(state_->recycled_syntax_tree);
       return std::unexpected(
           Error::Create(ErrorCode::Generic, "read session only supports SELECT statements"));
     }
 
     const std::size_t consumed = parsed->next_offset.value();
     if (consumed > source.size_bytes()) {
+      std::move(*parsed->tree).ReleaseStorageForReuse(state_->recycled_syntax_tree);
       return std::unexpected(Internal("parser returned an out-of-range tail offset"));
     }
-    std::string retained_sql{source.bytes().substr(0, consumed)};
+    const std::string_view consumed_sql = source.bytes().substr(0, consumed);
 
     if (state_->active_readers == 0U) {
       auto cleanup = state_->CleanupBarrier();
       if (!cleanup.has_value()) {
+        std::move(*parsed->tree).ReleaseStorageForReuse(state_->recycled_syntax_tree);
         return std::unexpected(std::move(cleanup.error()));
       }
     }
 
     auto compiled =
-        session_detail::CompilePreparedStatement(*state_, *parsed->tree, Utf8View{retained_sql});
+        session_detail::CompilePreparedStatement(*state_, *parsed->tree, Utf8View{consumed_sql});
     if (!compiled.has_value()) {
       if (compiled.error().code() == ErrorCode::Interrupted && state_->active_readers == 0U) {
         state_->interrupted.store(false, std::memory_order_release);
       }
       return std::unexpected(std::move(compiled.error()));
     }
-    auto impl = std::make_unique<ReadStatement::Impl>(state_, std::move(retained_sql),
-                                                      std::move(*compiled));
+    std::unique_ptr<ReadStatement::Impl> impl;
+    if (state_->recycled_statement != nullptr) {
+      impl = std::move(state_->recycled_statement);
+      impl->Reinitialize(state_, consumed_sql, std::move(*compiled));
+    } else {
+      impl = std::make_unique<ReadStatement::Impl>(state_, std::string{consumed_sql},
+                                                   std::move(*compiled));
+    }
     ReadPrepareOutput output{
         .statement = std::nullopt,
         .next_offset = ByteOffset{consumed},

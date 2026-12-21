@@ -899,16 +899,64 @@ ExpressionResult Parser::ParserDepthFailure(const Token& token) const {
   return std::unexpected(ParserDepth(token));
 }
 ExpressionResult Parser::ParseParenthesized(std::size_t recursion_depth) {
-  const Token left_parenthesis = Peek();
-  if (recursion_depth >= RemainingParserDepth()) {
-    return ParserDepthFailure(left_parenthesis);
+  const std::size_t limit = RemainingParserDepth();
+  if (recursion_depth >= limit) {
+    return ParserDepthFailure(Peek());
   }
   if (IsQueryStart(Peek(1).kind)) {
     return ParseSubquery(SubqueryKind::Scalar, recursion_depth);
   }
-  static_cast<void>(Consume());
-  return FinishParenthesized(left_parenthesis,
-                             ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U));
+  const Token first_left = Consume();
+  if (PeekKind() != TokenKind::LeftParenthesis) [[likely]] {
+    return FinishParenthesized(first_left,
+                               ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U));
+  }
+  // Iterative multi-'(' path avoids deep C++ recursion and repeated prefix/tail dispatch on
+  // deeply nested parenthesized expressions (e.g. SELECT (((...id...)))).
+  std::vector<Token> open_parens;
+  open_parens.reserve(8U);
+  open_parens.push_back(first_left);
+  std::optional<ExpressionResult> parsed_subquery;
+  while (PeekKind() == TokenKind::LeftParenthesis) {
+    const std::size_t depth = recursion_depth + open_parens.size();
+    if (depth >= limit) {
+      return ParserDepthFailure(Peek());
+    }
+    if (IsQueryStart(Peek(1).kind)) {
+      parsed_subquery.emplace(ParseSubquery(SubqueryKind::Scalar, depth));
+      break;
+    }
+    open_parens.push_back(Consume());
+  }
+  ExpressionResult cur =
+      parsed_subquery.has_value()
+          ? *parsed_subquery
+          : ParseExpression(0, ExpressionOptions{}, recursion_depth + open_parens.size());
+  if (parsed_subquery.has_value() && cur.has_value() && PeekKind() != TokenKind::RightParenthesis &&
+      PeekKind() != TokenKind::Comma) {
+    cur = ParseExpressionTail(0, cur, recursion_depth + open_parens.size());
+  }
+  if (!cur.has_value()) {
+    return cur;
+  }
+  if (const std::size_t needed = expressions_.size() + open_parens.size() + 16U;
+      expressions_.capacity() < needed) {
+    expressions_.reserve(needed);
+    expression_depths_.reserve(needed);
+  }
+  for (std::size_t k = open_parens.size(); k > 0U; --k) {
+    cur = FinishParenthesized(open_parens[k - 1U], cur);
+    if (!cur.has_value()) {
+      return cur;
+    }
+    if (k > 1U && PeekKind() != TokenKind::RightParenthesis && PeekKind() != TokenKind::Comma) {
+      cur = ParseExpressionTail(0, cur, recursion_depth + (k - 1U));
+      if (!cur.has_value()) {
+        return cur;
+      }
+    }
+  }
+  return cur;
 }
 ExpressionResult Parser::FinishParenthesized(const Token& left_parenthesis,
                                              ExpressionResult inner) {
