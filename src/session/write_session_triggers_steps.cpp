@@ -105,6 +105,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFireTriggers
     return {};
   }
   while (f.trig_index < f.matched.size()) {
+    executed_nested_dml_ = true;
     const TriggerId trig_id = f.matched[f.trig_index];
     const CatalogTrigger& trigger = ctx_.catalog->trigger(trig_id);
     const SyntaxTree& trigger_tree = ctx_.catalog->definition(trigger.definition);

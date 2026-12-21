@@ -463,7 +463,7 @@ Result<WriteStep> WriteStatement::Impl::FailPreservingPriorWork(Error error) {
   return Fail(std::move(error));
 }
 
-Status WriteStatement::Impl::CompletePendingSuccess() {
+Status WriteStatement::Impl::CompletePendingSuccess(std::optional<bool> shadow_mutation_override) {
   if (!success_pending) {
     return {};
   }
@@ -577,9 +577,16 @@ Status WriteStatement::Impl::CompletePendingSuccess() {
   }
   if (is_write_commit) {
     ++state->mutation_generation;
-    const bool may_touch_shadow =
-        execution == nullptr || (cold != nullptr && cold->has_any_command()) ||
-        state->foreign_keys || state->registrations.MayTouchShadowTables(*execution->program);
+    const bool may_touch_shadow = sync_commit_vtab || [&]() noexcept {
+      if (shadow_mutation_override.has_value()) {
+        return *shadow_mutation_override;
+      }
+      if (cold != nullptr && !cold->returning_rows.empty()) {
+        return cold->returning_may_touch_shadow;
+      }
+      return execution == nullptr || (cold != nullptr && cold->has_any_command()) ||
+             state->foreign_keys || state->registrations.MayTouchShadowTables(*execution->program);
+    }();
     if (may_touch_shadow) {
       ++state->shadow_vtab_mutation_generation;
     }
@@ -1011,6 +1018,7 @@ Status WriteStatement::Impl::ResetForReexecution(bool report_previous_error) {
     cold->explain_row_index = 0U;
     cold->returning_rows.clear();
     cold->returning_row_index = 0U;
+    cold->returning_may_touch_shadow = true;
   }
   if (report_previous_error && previous.has_value()) {
     return std::unexpected(std::move(*previous));
@@ -1158,6 +1166,7 @@ Error WriteStatement::Impl::FailForOutOfMemory(bool executing_statement) noexcep
   if (cold != nullptr) {
     cold->returning_rows.clear();
     cold->returning_row_index = 0U;
+    cold->returning_may_touch_shadow = true;
   }
   lifecycle = StatementState::Error;
   return error;

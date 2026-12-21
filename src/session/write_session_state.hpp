@@ -73,6 +73,7 @@ struct ColdCommandState {
   std::size_t pragma_row_index = 0U;
   std::vector<std::vector<SqlValue>> returning_rows{};
   std::size_t returning_row_index = 0U;
+  bool returning_may_touch_shadow = true;
   std::size_t explain_row_index = 0U;
 
   [[nodiscard]] bool has_any_command() const noexcept {

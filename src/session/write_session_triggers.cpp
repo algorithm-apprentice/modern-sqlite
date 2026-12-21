@@ -357,6 +357,7 @@ std::expected<TriggeredExecutionOutcome, TriggeredExecutionFailure> TriggerExecu
       .delta_deferred_fk = delta_deferred_fk_,
       .delta_deferred_imm_fk = delta_deferred_imm_fk_,
       .returning_rows = std::move(returning_rows_),
+      .executed_nested_dml = executed_nested_dml_,
   };
 }
 
@@ -1326,7 +1327,11 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
   result->catalog = catalog;
   result->required_catalog_version = catalog->version();
   if (matched_table.has_value()) {
-    result->target_database_index = catalog->table(*matched_table).database_index;
+    const CatalogTable& tbl = catalog->table(*matched_table);
+    result->target_database_index = tbl.database_index;
+    if (!matched_view.has_value()) {
+      result->target_table_root_page = tbl.root_page;
+    }
   }
   result->sql = std::string{tree.source().bytes()};
   result->parameter_names = std::move(params->first);

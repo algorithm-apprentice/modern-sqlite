@@ -83,7 +83,8 @@ struct WriteStatement::Impl final {
   [[nodiscard]] Result<WriteStep> FailAndRollback(
       Error error, std::optional<StatementRollbackMode> mode_override = std::nullopt);
   [[nodiscard]] Result<WriteStep> FailPreservingPriorWork(Error error);
-  [[nodiscard]] Status CompletePendingSuccess();
+  [[nodiscard]] Status CompletePendingSuccess(
+      std::optional<bool> shadow_mutation_override = std::nullopt);
   [[nodiscard]] Error FormatTransactionError(Error error) const;
   [[nodiscard]] Status ExecuteTransactionCommand();
   [[nodiscard]] Result<WriteStep> ContinueFailedRollback();
