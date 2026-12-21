@@ -2169,5 +2169,32 @@ TEST(EphemeralRelation, TypedFlatRowsSupportRoundTripStripSubtypesPointersResetA
   }
 }
 
+TEST(EphemeralRelation, LegacySchemaFormatOneBtreeInsertValuesAvoidsFormatFourSerialTypes) {
+  RelationEnvironment env{TemporaryStoreMode::File, ByteCount{128}};
+  const EphemeralRelationDescriptor desc{
+      .field_count = 1,
+      .key_field_count = 1,
+      .key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending}},
+      .record_options = RecordCodecOptions{.schema_format = DatabaseSchemaFormat::One},
+      .purpose = EphemeralRelationPurpose::Membership,
+      .prefer_in_memory_hash = false,
+  };
+  EphemeralRelation rel = TakeValue(env.storage().CreateEphemeralRelation(desc));
+  for (std::int64_t v : {0, 1, 2, 0, 1}) {
+    const std::array<SqlValue, 1> row{SqlValue::Integer(v)};
+    const auto expected = (v == 0 || v == 1) && rel.record_count() >= 3U
+                              ? EphemeralInsertResult::Duplicate
+                              : EphemeralInsertResult::Inserted;
+    EXPECT_EQ(expected, TakeValue(rel.InsertValues(row, EphemeralInsertMode::KeepExisting)));
+  }
+  RequireStatus(rel.Rewind());
+  std::vector<std::int64_t> out;
+  do {
+    const RecordView rec = TakeValue(rel.current_record());
+    out.push_back(TakeValue(rec.field(0U)).integer_value().value());
+  } while (TakeValue(rel.Next()));
+  EXPECT_EQ((std::vector<std::int64_t>{0, 1, 2}), out);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

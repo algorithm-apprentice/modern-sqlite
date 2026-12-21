@@ -803,8 +803,9 @@ struct Vm::Impl {
   [[nodiscard]] bool ExecFastCopyFlatValue(const vm_detail::FastOp& op,
                                            std::uint64_t step_instruction_count, SqlValue& dst,
                                            const SqlValue& src);
-  [[nodiscard]] bool ExecFastStepHashGroupSlow(const vm_detail::FastOp& op,
-                                               std::uint64_t step_count);
+  [[nodiscard]] bool ExecFastStepHashGroupSlow(
+      const vm_detail::FastOp& op, std::uint64_t step_count,
+      const vm_detail::RuntimeHashGroup::FastMissHint* miss = nullptr);
   [[nodiscard]] bool ExecFastBuildHashJoin(const vm_detail::FastOp& op, std::uint64_t step_count);
   [[nodiscard]] bool ExecFastProbeHashJoinSlow(const vm_detail::FastOp& op,
                                                std::uint64_t step_count, bool& matched_out);

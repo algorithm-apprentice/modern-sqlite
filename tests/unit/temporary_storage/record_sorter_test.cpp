@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -1642,6 +1643,122 @@ TEST(RecordSorter, SinglePassTryInsertSmallBulkBoundaryLengthsAndFallback) {
     EXPECT_DOUBLE_EQ(static_cast<double>(len) * 0.5, *TakeValue(cur.field(4U)).real_value());
     EXPECT_EQ(SqlValueType::Null, TakeValue(cur.field(5U)).type());
     EXPECT_EQ(i + 1U < expected.size(), TakeValue(sorter.Next()));
+  }
+}
+
+TEST(RecordSorter, CommonPrefixTextBinaryRadixAndTwoByteBlobBulkAndPmaMerge) {
+  // 1. Exact common-prefix TEXT BINARY DESC + scrambled INT64 ASC + 256B BLOB payload (>57B).
+  {
+    SorterEnvironment env{ByteCount{2U << 20U}, TemporaryStoreMode::Memory};
+    const RecordSorterDescriptor desc{
+        .field_count = 3U,
+        .key_field_count = 2U,
+        .key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                                         IndexNullPlacement::Last},
+                        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                         IndexNullPlacement::First}},
+    };
+    RecordSorter sorter = TakeValue(env.storage().CreateRecordSorter(desc));
+    std::vector<std::pair<std::string, std::int64_t>> expected;
+    for (std::int64_t i = 0; i < 400; ++i) {
+      char buf[32]{};
+      const auto bucket = static_cast<unsigned>((i * 73) % 100);
+      std::snprintf(buf, sizeof(buf), "category-%08x", bucket);
+      const std::string key{buf};
+      const std::int64_t id = 400 - i;
+      ByteBuffer blob{ByteCount{256}};
+      blob.mutable_view()[0] = static_cast<std::byte>(i & 0xFF);
+      const std::array<SqlValue, 3> row{SqlValue::Text(key), SqlValue::Integer(id),
+                                        SqlValue::Blob(std::move(blob))};
+      ASSERT_TRUE(sorter.Insert(row).has_value());
+      expected.emplace_back(key, id);
+    }
+    std::ranges::sort(expected, [](const auto& a, const auto& b) {
+      if (a.first != b.first) {
+        return a.first > b.first;
+      }
+      return a.second < b.second;
+    });
+    ASSERT_TRUE(sorter.Rewind().has_value());
+    for (std::size_t i = 0U; i < expected.size(); ++i) {
+      const RecordView cur = TakeValue(sorter.current_record());
+      EXPECT_EQ(expected[i].first, TakeValue(cur.field(0U)).text_value()->bytes());
+      EXPECT_EQ(expected[i].second, TakeValue(cur.field(1U)).integer_value());
+      EXPECT_EQ(256U, TakeValue(cur.field(2U)).blob_value()->size());
+      EXPECT_EQ(i + 1U < expected.size(), TakeValue(sorter.Next()));
+    }
+  }
+
+  // 2. Variable-length + embedded NUL common-prefix TEXT BINARY (monotonic partition + tie refine).
+  {
+    SorterEnvironment env{ByteCount{2U << 20U}, TemporaryStoreMode::Memory};
+    const RecordSorterDescriptor desc{
+        .field_count = 2U,
+        .key_field_count = 1U,
+        .key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                         IndexNullPlacement::First}},
+    };
+    RecordSorter sorter = TakeValue(env.storage().CreateRecordSorter(desc));
+    std::vector<std::string> expected;
+    for (int i = 0; i < 300; ++i) {
+      std::string k = "common_prefix_";
+      if (i % 5 == 0) {
+        // Exact prefix vs prefix + NUL byte edge case!
+      } else if (i % 5 == 1) {
+        k.push_back('\0');
+      } else if (i % 5 == 2) {
+        k.push_back('\0');
+        k.push_back('a');
+      } else {
+        k += std::string(12U, static_cast<char>('a' + (i % 26))) + std::to_string(i);
+      }
+      ASSERT_TRUE(sorter.Insert(std::array<SqlValue, 2>{SqlValue::Text(k), SqlValue::Integer(i)})
+                      .has_value());
+      expected.push_back(std::move(k));
+    }
+    std::ranges::sort(expected);
+    ASSERT_TRUE(sorter.Rewind().has_value());
+    for (std::size_t i = 0U; i < expected.size(); ++i) {
+      const RecordView cur = TakeValue(sorter.current_record());
+      EXPECT_EQ(expected[i], TakeValue(cur.field(0U)).text_value()->bytes());
+      EXPECT_EQ(i + 1U < expected.size(), TakeValue(sorter.Next()));
+    }
+  }
+
+  // 3. Multi-run file spill with common-prefix TEXT BINARY exercises multi-page (8 KiB) PMA I/O +
+  //    fast CompareRecordField0Bytes in PmaMergeCursor::ComesBefore.
+  {
+    PosixSorterEnvironment env{ByteCount{512U << 10U}};
+    const RecordSorterDescriptor desc{
+        .field_count = 3U,
+        .key_field_count = 2U,
+        .key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                         IndexNullPlacement::First},
+                        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                         IndexNullPlacement::First}},
+    };
+    RecordSorter sorter = TakeValue(env.storage().CreateRecordSorter(desc));
+    std::vector<std::pair<std::string, std::int64_t>> expected;
+    for (std::int64_t i = 0; i < 3500; ++i) {
+      char buf[32]{};
+      const auto bucket = static_cast<unsigned>((i * 40503) % 65537);
+      std::snprintf(buf, sizeof(buf), "category-%08x", bucket);
+      const std::string key{buf};
+      ByteBuffer blob{ByteCount{256}};
+      const std::array<SqlValue, 3> row{SqlValue::Text(key), SqlValue::Integer(i),
+                                        SqlValue::Blob(std::move(blob))};
+      ASSERT_TRUE(sorter.Insert(row).has_value());
+      expected.emplace_back(key, i);
+    }
+    EXPECT_TRUE(sorter.has_spilled());
+    std::ranges::sort(expected);
+    ASSERT_TRUE(sorter.Rewind().has_value());
+    for (std::size_t i = 0U; i < expected.size(); ++i) {
+      const RecordView cur = TakeValue(sorter.current_record());
+      EXPECT_EQ(expected[i].first, TakeValue(cur.field(0U)).text_value()->bytes());
+      EXPECT_EQ(expected[i].second, TakeValue(cur.field(1U)).integer_value());
+      EXPECT_EQ(i + 1U < expected.size(), TakeValue(sorter.Next()));
+    }
   }
 }
 

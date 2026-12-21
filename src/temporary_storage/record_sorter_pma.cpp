@@ -500,6 +500,24 @@ bool PmaMergeCursor::ComesBefore(std::size_t left_index, std::size_t right_index
     if (left.key1_exact && right.key1_exact && descriptor->key_columns.size() == 2U) {
       return left.ordinal < right.ordinal;
     }
+  } else {
+    int cmp0 = 0;
+    if (TryCompareRecordField0Bytes(left.current_bytes.data(), left.current_bytes.size(),
+                                    right.current_bytes.data(), right.current_bytes.size(),
+                                    key0_is_binary, key0_descending, cmp0)) {
+      if (cmp0 != 0) {
+        return cmp0 < 0;
+      }
+      if (descriptor->key_columns.size() == 1U) {
+        return left.ordinal < right.ordinal;
+      }
+      if (left.key1_prefix != right.key1_prefix) {
+        return left.key1_prefix < right.key1_prefix;
+      }
+      if (left.key1_exact && right.key1_exact && descriptor->key_columns.size() == 2U) {
+        return left.ordinal < right.ordinal;
+      }
+    }
   }
   if (!left.view.has_value() || !right.view.has_value()) {
     std::terminate();

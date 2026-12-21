@@ -486,19 +486,35 @@ LoweringResult<void> PlanLowerer::AddOrderingDescriptors() {
   const auto strategy = active_core_order_ != nullptr ? active_core_order_->strategy
                         : sort_ != nullptr            ? sort_->strategy
                                                       : advanced_order_->final_strategy;
-  if (strategy == PhysicalSortStrategy::RuntimeLimit && KnownFiniteOrderingBound().has_value()) {
-    auto top_n_descriptor = BuildOrderingDescriptor();
-    if (!top_n_descriptor.has_value()) {
-      return std::unexpected(top_n_descriptor.error());
+  if (strategy == PhysicalSortStrategy::RuntimeLimit) {
+    if (const auto known_bound = KnownFiniteOrderingBound(); known_bound.has_value()) {
+      if (*known_bound <= kMaxTopNOrderingBound) {
+        auto top_n_descriptor = BuildOrderingDescriptor();
+        if (!top_n_descriptor.has_value()) {
+          return std::unexpected(top_n_descriptor.error());
+        }
+        auto added_top_n =
+            ConvertProgramResult(AssumeValue(builder_).AddTopN(std::move(*top_n_descriptor)),
+                                 "unable to add top-N descriptor");
+        if (!added_top_n.has_value()) {
+          return std::unexpected(added_top_n.error());
+        }
+        read_registers_->top_n = *added_top_n;
+        return AddOrderBlockComparison();
+      }
+      auto sorter_descriptor = BuildOrderingDescriptor();
+      if (!sorter_descriptor.has_value()) {
+        return std::unexpected(sorter_descriptor.error());
+      }
+      auto added_sorter =
+          ConvertProgramResult(AssumeValue(builder_).AddSorter(std::move(*sorter_descriptor)),
+                               "unable to add sorter descriptor");
+      if (!added_sorter.has_value()) {
+        return std::unexpected(added_sorter.error());
+      }
+      read_registers_->sorter = *added_sorter;
+      return AddOrderBlockComparison();
     }
-    auto added_top_n =
-        ConvertProgramResult(AssumeValue(builder_).AddTopN(std::move(*top_n_descriptor)),
-                             "unable to add top-N descriptor");
-    if (!added_top_n.has_value()) {
-      return std::unexpected(added_top_n.error());
-    }
-    read_registers_->top_n = *added_top_n;
-    return AddOrderBlockComparison();
   }
   auto sorter_descriptor = BuildOrderingDescriptor();
   if (!sorter_descriptor.has_value()) {

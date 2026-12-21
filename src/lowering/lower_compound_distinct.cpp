@@ -1871,8 +1871,11 @@ LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
           ? advanced_order_->final_strategy == PhysicalSortStrategy::RuntimeLimit
           : sort_ != nullptr && sort_->strategy == PhysicalSortStrategy::RuntimeLimit;
   const std::optional<std::int64_t> known_bound = KnownFiniteOrderingBound();
-  if (!runtime_limit || !HasLimit() || (!known_bound.has_value() && !sorter.has_value()) ||
-      !top_n.has_value() || !read_registers_->top_n_bound_register.has_value() ||
+  const bool known_top_n = known_bound.has_value() && *known_bound <= kMaxTopNOrderingBound;
+  const bool known_sorter = known_bound.has_value() && *known_bound > kMaxTopNOrderingBound;
+  if (!runtime_limit || !HasLimit() || (!known_top_n && !sorter.has_value()) ||
+      (!known_sorter &&
+       (!top_n.has_value() || !read_registers_->top_n_bound_register.has_value())) ||
       !read_registers_->limit_register.has_value() ||
       (!read_registers_->limit_known_positive &&
        !read_registers_->negative_limit_register.has_value())) {
@@ -1891,32 +1894,41 @@ LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
     return initialized;
   }
   if (known_bound.has_value()) {
-    if (read_registers_->offset_register.has_value()) {
-      auto bound_const = AddConstant(SqlValue::Integer(*known_bound));
-      if (!bound_const.has_value()) {
-        return std::unexpected(bound_const.error());
+    if (read_registers_->top_n_bound_register.has_value()) {
+      if (read_registers_->offset_register.has_value()) {
+        auto bound_const = AddConstant(SqlValue::Integer(*known_bound));
+        if (!bound_const.has_value()) {
+          return std::unexpected(bound_const.error());
+        }
+        if (auto loaded = Append(LoadConstantInstruction{
+                .constant = *bound_const,
+                .output = AssumeValue(read_registers_->top_n_bound_register),
+            });
+            !loaded.has_value()) {
+          return loaded;
+        }
+      } else if (auto copied = Append(CopyInstruction{
+                     .input = AssumeValue(read_registers_->limit_register),
+                     .output = AssumeValue(read_registers_->top_n_bound_register),
+                 });
+                 !copied.has_value()) {
+        return copied;
       }
-      if (auto loaded = Append(LoadConstantInstruction{
-              .constant = *bound_const,
-              .output = AssumeValue(read_registers_->top_n_bound_register),
-          });
-          !loaded.has_value()) {
-        return loaded;
-      }
-    } else if (auto copied = Append(CopyInstruction{
-                   .input = AssumeValue(read_registers_->limit_register),
-                   .output = AssumeValue(read_registers_->top_n_bound_register),
-               });
-               !copied.has_value()) {
-      return copied;
     }
-    read_registers_->ordering_runtime = OrderingRuntime::TopN;
-    if (auto opened = Append(OpenTopNInstruction{
-            .top_n = *top_n,
-            .bound = AssumeValue(read_registers_->top_n_bound_register),
-        });
-        !opened.has_value()) {
-      return opened;
+    if (known_sorter) {
+      read_registers_->ordering_runtime = OrderingRuntime::Sorter;
+      if (auto opened = Append(OpenSorterInstruction{.sorter = *sorter}); !opened.has_value()) {
+        return opened;
+      }
+    } else {
+      read_registers_->ordering_runtime = OrderingRuntime::TopN;
+      if (auto opened = Append(OpenTopNInstruction{
+              .top_n = *top_n,
+              .bound = AssumeValue(read_registers_->top_n_bound_register),
+          });
+          !opened.has_value()) {
+        return opened;
+      }
     }
     if (auto emitted = EmitAccessPlan(); !emitted.has_value()) {
       return emitted;
@@ -1936,6 +1948,40 @@ LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
   }
   if (auto bound = EmitFiniteLimitBound(*external); !bound.has_value()) {
     return bound;
+  }
+  if (read_registers_->comparison_register.has_value() &&
+      read_registers_->maximum_integer_register.has_value()) {
+    auto max_topn = AddConstant(SqlValue::Integer(kMaxTopNOrderingBound));
+    if (!max_topn.has_value()) {
+      return std::unexpected(max_topn.error());
+    }
+    if (auto loaded = Append(LoadConstantInstruction{
+            .constant = *max_topn,
+            .output = AssumeValue(read_registers_->maximum_integer_register),
+        });
+        !loaded.has_value()) {
+      return loaded;
+    }
+    auto binary = EnsureBinarySymbol();
+    if (!binary.has_value()) {
+      return std::unexpected(binary.error());
+    }
+    if (auto cmp = Append(CompareInstruction{
+            .comparison = SqlComparison::Less,
+            .affinity = TypeAffinity::Numeric,
+            .collation = *binary,
+            .left = AssumeValue(read_registers_->maximum_integer_register),
+            .right = AssumeValue(read_registers_->top_n_bound_register),
+            .output = AssumeValue(read_registers_->comparison_register),
+        });
+        !cmp.has_value()) {
+      return cmp;
+    }
+    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->comparison_register),
+                                 JumpCondition::IfTrue, *external);
+        !jumped.has_value()) {
+      return jumped;
+    }
   }
 
   read_registers_->ordering_runtime = OrderingRuntime::TopN;

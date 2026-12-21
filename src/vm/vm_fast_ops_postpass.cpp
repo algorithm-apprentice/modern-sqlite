@@ -91,6 +91,7 @@ void PropagateFastOpLeaders(std::span<const InsnPass1> insn_info, const VmFastOp
     case FastOpCode::SeekIndex1:
     case FastOpCode::CheckIndexRange1:
     case FastOpCode::NextSorter:
+    case FastOpCode::NextHashGroup:
     case FastOpCode::ProbeHashJoin:
     case FastOpCode::NextHashJoin:
     case FastOpCode::NullHashJoin:
@@ -123,7 +124,7 @@ void PropagateFastOpLeaders(std::span<const InsnPass1> insn_info, const VmFastOp
     case FastOpCode::InsertTopN:
       return (fop.flags & kFastOpFlagTopNPure) == 0U;
     case FastOpCode::StepHashGroup:
-      return fop.flags == 0U;
+      return (fop.flags & kFastOpFlagHashGroupPure) == 0U;
     case FastOpCode::BuildHashJoin:
       return (fop.flags & kFastOpFlagHashJoinPure) == 0U;
     case FastOpCode::CmpEq:
@@ -286,6 +287,7 @@ void AnalyzeFastOpRegisters(std::span<const FastOp> ops, std::span<const FastIns
       case FastOpCode::ReadField:
       case FastOpCode::ReadRowId:
       case FastOpCode::ReadHashJoinField:
+      case FastOpCode::ReadHashGroupField:
       case FastOpCode::ReadSorterField:
         note_write(fop.c, fpc);
         break;
@@ -308,7 +310,8 @@ void AnalyzeFastOpRegisters(std::span<const FastOp> ops, std::span<const FastIns
         note_range_read({.first = fop.b, .count = fop.c}, fpc, true);
         break;
       case FastOpCode::StepHashGroup:
-        note_range_read({.first = fop.b, .count = fop.c}, fpc, fop.flags == 0U);
+        note_range_read({.first = fop.b, .count = fop.c}, fpc,
+                        (fop.flags & kFastOpFlagHashGroupPure) == 0U);
         break;
       case FastOpCode::BuildHashJoin:
       case FastOpCode::ProbeHashJoin:
@@ -382,6 +385,7 @@ void AnalyzeFastOpRegisters(std::span<const FastOp> ops, std::span<const FastIns
       case FastOpCode::RewindRelation:
       case FastOpCode::CheckRelationMembership:
       case FastOpCode::NextSorter:
+      case FastOpCode::NextHashGroup:
       case FastOpCode::Previous:
       case FastOpCode::CheckHashJoin:
       case FastOpCode::NextHashJoin:

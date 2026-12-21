@@ -1028,6 +1028,17 @@ TEST(ReadLowering, LowersConstantPositiveLimitOrderByWithoutDeadSorterFallback) 
   EXPECT_TRUE(joined.sorters().empty());
   ASSERT_EQ(1U, joined.top_ns().size());
 
+  // Large constant bounds (> 4096) bypass BoundedTopN and use sequential external Sorter directly.
+  const BytecodeProgram large_offset =
+      LowerOrThrow("SELECT id, name FROM items ORDER BY name LIMIT 64 OFFSET 60000", catalog);
+  ASSERT_EQ(1U, large_offset.sorters().size());
+  EXPECT_TRUE(large_offset.top_ns().empty());
+  const std::vector<InstructionKind> large_kinds = InstructionKinds(large_offset);
+  EXPECT_EQ(1U,
+            static_cast<std::size_t>(std::ranges::count(large_kinds, InstructionKind::OpenSorter)));
+  EXPECT_EQ(0U,
+            static_cast<std::size_t>(std::ranges::count(large_kinds, InstructionKind::OpenTopN)));
+
   // Non-positive or overflowing constant limits keep the Sorter fallback path intact.
   const BytecodeProgram negative =
       LowerOrThrow("SELECT id, name FROM items ORDER BY name LIMIT -1", catalog);

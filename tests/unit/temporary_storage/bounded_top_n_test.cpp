@@ -1017,5 +1017,94 @@ TEST(BoundedTopN, InlineFastRejectThresholdTracksHeapStateMovesResetAndClose) {
   EXPECT_FALSE(moved.TryFastRejectFirstKey(SqlValue::Real(1.0)));
 }
 
+TEST(BoundedTopN, InlineFastRejectThresholdSupportsTextBinaryAndBlobAndDeclinesNoCase) {
+  // 1. TEXT BINARY ASC multi-key: strict > rejects; == defers to tie-breaker key 1; < accepts.
+  {
+    TopNEnvironment environment;
+    RecordSorterDescriptor desc;
+    desc.field_count = 2;
+    desc.key_field_count = 2;
+    desc.prefer_in_memory_heap = true;
+    desc.key_columns = {
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
+    };
+    BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(desc, 2));
+    for (const auto& [txt, id] : std::array<std::pair<std::string_view, std::int64_t>, 3>{
+             {{"category-00000020", 20}, {"category-00000010", 10}, {"category-00000005", 5}}}) {
+      const std::array<SqlValue, 2> key{SqlValue::Text(std::string{txt}), SqlValue::Integer(id)};
+      if (TakeValue(top_n.CheckCandidateValues(key)) == TopNCheckResult::Accepted) {
+        RequireStatus(top_n.Insert(Encode(key)));
+      }
+    }
+    // Heap holds ("category-00000005", 5) and ("category-00000010", 10); worst is "...0010".
+    EXPECT_TRUE(top_n.TryFastRejectFirstKey(SqlValue::Text("category-00000011")));
+    EXPECT_FALSE(top_n.TryFastRejectFirstKey(SqlValue::Text("category-00000010")));  // multi-key
+    EXPECT_FALSE(top_n.TryFastRejectFirstKey(SqlValue::Text("category-00000009")));
+    EXPECT_FALSE(top_n.TryFastRejectFirstKey(SqlValue::Integer(1)));
+    EXPECT_FALSE(top_n.TryFastRejectFirstKey(SqlValue{}));
+
+    // Tie on key0 with smaller key1 must be accepted and evict ("...0010", 10).
+    const std::array<SqlValue, 2> tie{SqlValue::Text("category-00000010"), SqlValue::Integer(3)};
+    ASSERT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidateValues(tie)));
+    RequireStatus(top_n.Insert(Encode(tie)));
+    RequireStatus(top_n.Rewind());
+    EXPECT_FALSE(top_n.TryFastRejectFirstKey(SqlValue::Text("zzzz")));
+    EXPECT_EQ("category-00000005",
+              TakeValue(TakeValue(top_n.current_record()).field(0)).text_value()->bytes());
+    ASSERT_TRUE(TakeValue(top_n.Next()));
+    EXPECT_EQ("category-00000010",
+              TakeValue(TakeValue(top_n.current_record()).field(0)).text_value()->bytes());
+    EXPECT_EQ(3, TakeValue(TakeValue(top_n.current_record()).field(1)).integer_value());
+    EXPECT_FALSE(TakeValue(top_n.Next()));
+  }
+
+  // 2. Non-BINARY (NOCASE) TEXT must NOT activate Binary fast threshold.
+  {
+    TopNEnvironment environment;
+    RecordSorterDescriptor desc;
+    desc.field_count = 1;
+    desc.key_field_count = 1;
+    desc.prefer_in_memory_heap = true;
+    desc.key_columns = {IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Ascending,
+                                         IndexNullPlacement::First}};
+    BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(desc, 1));
+    const std::array<SqlValue, 1> k{SqlValue::Text("middle")};
+    ASSERT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidateValues(k)));
+    RequireStatus(top_n.Insert(Encode(k)));
+    EXPECT_FALSE(top_n.TryFastRejectFirstKey(SqlValue::Text("zzzz")));
+    // Uppercase 'ALPHA' is < "middle" under NOCASE even though 'A' < 'm' in ASCII; 'BRAVO' too.
+    const std::array<SqlValue, 1> k2{SqlValue::Text("BRAVO")};
+    ASSERT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidateValues(k2)));
+    RequireStatus(top_n.Insert(Encode(k2)));
+    RequireStatus(top_n.Rewind());
+    EXPECT_EQ("BRAVO", TakeValue(TakeValue(top_n.current_record()).field(0)).text_value()->bytes());
+  }
+
+  // 3. BLOB DESC single-key fast reject threshold.
+  {
+    TopNEnvironment environment;
+    RecordSorterDescriptor desc;
+    desc.field_count = 1;
+    desc.key_field_count = 1;
+    desc.prefer_in_memory_heap = true;
+    desc.key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                                         IndexNullPlacement::Last}};
+    BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(desc, 1));
+    const auto make_blob = [](std::uint8_t b0) {
+      return SqlValue::Blob(
+          ByteBuffer::CopyOf(std::array<std::byte, 2>{std::byte{b0}, std::byte{1}}));
+    };
+    const std::array<SqlValue, 1> k{make_blob(0x80U)};
+    ASSERT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidateValues(k)));
+    RequireStatus(top_n.Insert(Encode(k)));
+    EXPECT_TRUE(top_n.TryFastRejectFirstKey(make_blob(0x7FU)));
+    EXPECT_TRUE(top_n.TryFastRejectFirstKey(make_blob(0x80U)));
+    EXPECT_FALSE(top_n.TryFastRejectFirstKey(make_blob(0x81U)));
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite
