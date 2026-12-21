@@ -602,6 +602,51 @@ Status ReadStatement::Bind(std::size_t parameter_index_value, const SqlValue& va
 }
 
 Result<ReadStep> ReadStatement::Step() {
+  if (impl_ != nullptr && impl_->lifecycle == StatementState::Row && impl_->execution != nullptr &&
+      impl_->state != nullptr && impl_->state->active_readers != 0U &&
+      !impl_->execution->vm.has_pending_fast_error()) [[likely]] {
+    VmStep vm_step = VmStep::Done;
+    if (impl_->execution->vm.TryStepFast(vm_step)) {
+      if (vm_step == VmStep::Row) [[likely]] {
+        return ReadStep::Row;
+      }
+      try {
+        auto detached = impl_->execution->vm.DetachExecutionContext();
+        if (!detached.has_value()) {
+          return impl_->FailAndRelease(std::move(detached.error()));
+        }
+        if (impl_->holds_read_reference) {
+          auto released = impl_->state->ReleaseReadReference();
+          impl_->holds_read_reference = false;
+          if (!released.has_value()) {
+            return impl_->Fail(std::move(released.error()));
+          }
+        }
+        impl_->lifecycle = StatementState::Done;
+        return ReadStep::Done;
+      } catch (const std::bad_alloc&) {
+        impl_->FailForOutOfMemory();
+        return std::unexpected(Error::OutOfMemory());
+      } catch (const std::length_error&) {
+        impl_->FailForOutOfMemory();
+        return std::unexpected(Error::OutOfMemory());
+      }
+    }
+    if (impl_->execution->vm.has_pending_fast_error()) {
+      try {
+        Error error = session_detail::ReconcileSchemaGuardFailure(
+            *impl_->state, impl_->execution->vm.schema_expired(),
+            impl_->execution->vm.TakePendingFastError());
+        return impl_->FailAndRelease(std::move(error));
+      } catch (const std::bad_alloc&) {
+        impl_->FailForOutOfMemory();
+        return std::unexpected(Error::OutOfMemory());
+      } catch (const std::length_error&) {
+        impl_->FailForOutOfMemory();
+        return std::unexpected(Error::OutOfMemory());
+      }
+    }
+  }
   try {
     if (impl_ == nullptr) {
       return std::unexpected(Misuse("cannot step a moved-from statement"));

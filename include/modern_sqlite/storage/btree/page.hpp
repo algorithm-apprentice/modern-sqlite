@@ -377,10 +377,20 @@ class BtreePageView final {
     }
     const std::byte* const ptr = page_.data() + offset;
     const std::size_t avail = usable_size - offset;
-    const auto payload_size = std::to_integer<std::uint8_t>(ptr[0]);
-    if (payload_size < 0x80U && payload_size <= geometry_.maximum_index_local_payload().value() &&
-        1U + payload_size <= avail) [[likely]] {
-      local_payload_out = ByteView{ptr + 1U, payload_size};
+    const auto p0 = std::to_integer<std::uint8_t>(ptr[0]);
+    std::size_t payload_size = p0;
+    std::size_t p_hdr = 1U;
+    if (p0 >= 0x80U) {
+      const auto p1 = std::to_integer<std::uint8_t>(ptr[1]);
+      if (p1 >= 0x80U) {
+        return TryDecodeLeafLocalCellSlow(index, local_payload_out, nullptr);
+      }
+      payload_size = (static_cast<std::size_t>(p0 & 0x7FU) << 7U) | p1;
+      p_hdr = 2U;
+    }
+    if (payload_size <= geometry_.maximum_index_local_payload().value() &&
+        p_hdr + payload_size <= avail) [[likely]] {
+      local_payload_out = ByteView{ptr + p_hdr, payload_size};
       return true;
     }
     return TryDecodeLeafLocalCellSlow(index, local_payload_out, nullptr);
@@ -563,34 +573,47 @@ class BtreePageView final {
     }
     const std::byte* const ptr = page.data() + offset;
     const std::size_t avail = usable_size - offset;
-    const auto payload_size = std::to_integer<std::uint8_t>(ptr[0]);
-    if (payload_size >= 0x80U) [[unlikely]] {
-      return false;
+    const auto p0 = std::to_integer<std::uint8_t>(ptr[0]);
+    std::size_t payload_size = p0;
+    std::size_t rid_off = 1U;
+    if (p0 >= 0x80U) {
+      const auto p1 = std::to_integer<std::uint8_t>(ptr[1]);
+      if (p1 >= 0x80U) [[unlikely]] {
+        return false;
+      }
+      payload_size = (static_cast<std::size_t>(p0 & 0x7FU) << 7U) | p1;
+      if (payload_size > usable_size - 35U) [[unlikely]] {
+        return false;
+      }
+      rid_off = 2U;
     }
-    const auto r0 = std::to_integer<std::uint8_t>(ptr[1]);
-    std::size_t cursor = 2U;
+    const auto r0 = std::to_integer<std::uint8_t>(ptr[rid_off]);
+    std::size_t cursor = rid_off + 1U;
     std::uint64_t rid = r0;
     if (r0 >= 0x80U) {
-      const auto r1 = std::to_integer<std::uint8_t>(ptr[2]);
+      const auto r1 = std::to_integer<std::uint8_t>(ptr[rid_off + 1U]);
       if (r1 < 0x80U) {
         rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) | r1;
-        cursor = 3U;
-      } else if (avail >= 4U && std::to_integer<std::uint8_t>(ptr[3]) < 0x80U) {
+        cursor = rid_off + 2U;
+      } else if (avail >= rid_off + 3U &&
+                 std::to_integer<std::uint8_t>(ptr[rid_off + 2U]) < 0x80U) {
         rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
               (static_cast<std::uint64_t>(r1 & 0x7FU) << 7U) |
-              std::to_integer<std::uint8_t>(ptr[3]);
-        cursor = 4U;
-      } else if (avail >= 5U && std::to_integer<std::uint8_t>(ptr[4]) < 0x80U) {
+              std::to_integer<std::uint8_t>(ptr[rid_off + 2U]);
+        cursor = rid_off + 3U;
+      } else if (avail >= rid_off + 4U &&
+                 std::to_integer<std::uint8_t>(ptr[rid_off + 3U]) < 0x80U) {
         rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 21U) |
               (static_cast<std::uint64_t>(r1 & 0x7FU) << 14U) |
-              (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(ptr[3]) & 0x7FU) << 7U) |
-              std::to_integer<std::uint8_t>(ptr[4]);
-        cursor = 5U;
+              (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(ptr[rid_off + 2U]) & 0x7FU)
+               << 7U) |
+              std::to_integer<std::uint8_t>(ptr[rid_off + 3U]);
+        cursor = rid_off + 4U;
       } else {
         return false;
       }
     }
-    if (cursor + payload_size > avail) [[unlikely]] {
+    if (cursor > avail || payload_size > avail - cursor) [[unlikely]] {
       return false;
     }
     rowid_out = static_cast<std::int64_t>(rid);

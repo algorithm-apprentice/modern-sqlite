@@ -1779,13 +1779,66 @@ TEST(RecordCodec, EagerLocalScalarLayoutHandlesMultiByteTrailingColumnAndLengthM
   const FastRecordScalar c3 = layout.TryReadLocalScalar(bytes, 3U, true, true);
   EXPECT_EQ(FastRecordScalarKind::Null, c3.kind);
 
-  // Col 4 has a 2-byte serial type so fast path returns Fallback safely.
+  // Col 4 has a 2-byte varint serial type (193) and now decodes directly on the fast path.
   const FastRecordScalar c4 = layout.TryReadLocalScalar(bytes, 4U, true, true);
-  EXPECT_EQ(FastRecordScalarKind::Fallback, c4.kind);
+  ASSERT_EQ(FastRecordScalarKind::Text, c4.kind);
+  EXPECT_EQ(long_text, AsStringView(c4.bytes_value));
 
   // Mismatched payload size when already_reset == true must not read past buffer.
   const FastRecordScalar bad_len = layout.TryReadLocalScalar(bytes.first(4U), 0U, true, true);
   EXPECT_EQ(FastRecordScalarKind::Fallback, bad_len.kind);
+
+  // Boundary verification: 57B (1-byte varint), 58B (min 2-byte), 8185B (max 2-byte) all decode
+  // fast both inline and via RecordColumnLayout, including columns AFTER a 2-byte varint column,
+  // while 8186B (3-byte varint) and non-canonical overlong 0x80 0x0A safely fall back.
+  const std::string t57(57U, 'a');
+  const std::string t58(58U, 'b');
+  const std::string t8185(8185U, 'c');
+  ByteBuffer b128{ByteCount{128U}};
+  std::fill(b128.mutable_view().begin(), b128.mutable_view().end(), std::byte{0x5AU});
+  const std::array<SqlValue, 6> mixed_fields{
+      SqlValue::Text(t57),    SqlValue::Text(t58),
+      SqlValue::Integer(999), SqlValue::Blob(std::move(b128)),
+      SqlValue::Text(t8185),  SqlValue::Integer(-77),
+  };
+  const auto mixed_enc = EncodeRecord(mixed_fields);
+  ASSERT_TRUE(mixed_enc.has_value());
+  const ByteView mb = mixed_enc->view();
+
+  RecordColumnLayout mixed_layout;
+  ASSERT_TRUE(mixed_layout.Prepare(mixed_fields.size() + 2U).has_value());
+  EXPECT_EQ(t57, AsStringView(TryReadInlineRecordField(mb, 0U, true).bytes_value));
+  EXPECT_EQ(t58, AsStringView(TryReadInlineRecordField(mb, 1U, true).bytes_value));
+  EXPECT_EQ(999, TryReadInlineRecordField(mb, 2U, true).integer_value);
+  EXPECT_EQ(128U, TryReadInlineRecordField(mb, 3U, true).bytes_value.size());
+  EXPECT_EQ(t8185, AsStringView(TryReadInlineRecordField(mb, 4U, true).bytes_value));
+  EXPECT_EQ(-77, TryReadInlineRecordField(mb, 5U, true).integer_value);
+  EXPECT_EQ(FastRecordScalarKind::Missing, TryReadInlineRecordField(mb, 6U, true).kind);
+  EXPECT_EQ(FastRecordScalarKind::Missing, TryReadInlineRecordField(mb, 20U, true).kind);
+
+  EXPECT_NE(kFastLocalFieldFallback, TryLookupInlineRecordField(mb.data(), mb.size(), 4U, true));
+  EXPECT_NE(kFastLocalFieldFallback,
+            mixed_layout.TryLookupLocalField(mb.data(), mb.size(), 5U, false, true));
+  EXPECT_EQ(FastRecordScalarKind::Text, mixed_layout.TryReadLocalScalar(mb, 4U, true, true).kind);
+  EXPECT_EQ(FastRecordScalarKind::Missing,
+            mixed_layout.TryReadLocalScalar(mb, 6U, true, true).kind);
+
+  // 3-byte varint (8186 bytes -> serial type 16385) falls back cleanly.
+  const std::string t8186(8186U, 'd');
+  const std::array<SqlValue, 2> big_fields{SqlValue::Integer(1), SqlValue::Text(t8186)};
+  const auto big_enc = EncodeRecord(big_fields);
+  ASSERT_TRUE(big_enc.has_value());
+  EXPECT_EQ(FastRecordScalarKind::Fallback,
+            TryReadInlineRecordField(big_enc->view(), 1U, true).kind);
+  EXPECT_EQ(kFastLocalFieldFallback,
+            TryLookupInlineRecordField(big_enc->view().data(), big_enc->view().size(), 1U, true));
+
+  // Non-canonical overlong 2-byte varint (0x80 0x0A -> reserved type 10) must fall back cleanly.
+  const ByteBuffer overlong = Bytes({0x03, 0x80, 0x0A});
+  EXPECT_EQ(FastRecordScalarKind::Fallback,
+            TryReadInlineRecordField(overlong.view(), 0U, true).kind);
+  EXPECT_EQ(kFastLocalFieldFallback,
+            TryLookupInlineRecordField(overlong.view().data(), overlong.view().size(), 0U, true));
 }
 
 TEST(RecordCodec, IndexComparisonInfoInlineAndHeapCopyMovePreserveMetadata) {
@@ -1922,9 +1975,22 @@ TEST(RecordCodec, FastLocalFieldLookupHandlesAllStorageClassesFormatOnePartialRe
   const std::uint64_t p1 =
       wide_layout.TryLookupLocalField(wide_enc->data(), wide_enc->size().value(), 1U, true, true);
   ASSERT_NE(kFastLocalFieldFallback, p1);
+  const std::uint64_t p2 =
+      wide_layout.TryLookupLocalField(wide_enc->data(), wide_enc->size().value(), 2U, true, true);
+  ASSERT_NE(kFastLocalFieldFallback, p2);
+  EXPECT_EQ(173U, static_cast<std::uint32_t>(p2));
+  const std::array<SqlValue, 2> huge_text{SqlValue::Integer(1),
+                                          SqlValue::Text(std::string(8200U, 'q'))};
+  const auto huge_enc = EncodeRecord(huge_text);
+  ASSERT_TRUE(huge_enc.has_value());
+  RecordColumnLayout huge_layout;
+  ASSERT_TRUE(huge_layout.Prepare(2U).has_value());
+  EXPECT_NE(
+      kFastLocalFieldFallback,
+      huge_layout.TryLookupLocalField(huge_enc->data(), huge_enc->size().value(), 0U, false, true));
   EXPECT_EQ(
       kFastLocalFieldFallback,
-      wide_layout.TryLookupLocalField(wide_enc->data(), wide_enc->size().value(), 2U, true, true));
+      huge_layout.TryLookupLocalField(huge_enc->data(), huge_enc->size().value(), 1U, true, true));
 
   // Overflow field capacity (> 16 columns) exercises overflow_fields_.
   std::vector<SqlValue> many(20U);

@@ -330,10 +330,18 @@ void AnalyzeFastOpRegisters(std::span<const FastOp> ops, std::span<const FastIns
         note_range_read({.first = fop.b, .count = fop.c}, fpc,
                         (fop.flags & kFastOpFlagTopNPure) == 0U);
         break;
+      case FastOpCode::SeekIndex1:
+        note_range_read(
+            {.first = fop.b, .count = (fop.flags & kFastOpFlagSeekIndex2Keys) != 0U ? 2U : 1U}, fpc,
+            true);
+        break;
+      case FastOpCode::CheckIndexRange1:
+        note_range_read(
+            {.first = fop.b, .count = (fop.flags & kFastOpFlagIndex2Keys) != 0U ? 2U : 1U}, fpc,
+            true);
+        break;
       case FastOpCode::SeekRowIdEqual:
       case FastOpCode::SeekTableRowId:
-      case FastOpCode::SeekIndex1:
-      case FastOpCode::CheckIndexRange1:
       case FastOpCode::ProbeRelationMembership:
       case FastOpCode::CheckInsertRowId:
       case FastOpCode::CheckRowIdExists:

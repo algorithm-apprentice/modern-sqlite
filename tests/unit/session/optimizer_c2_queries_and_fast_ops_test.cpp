@@ -1320,5 +1320,73 @@ TEST(OptimizerC2ExecutionTest, VmLeafBatchMultiPageOverflowInterleavedAndIndex) 
                         "WHERE x.id <= 40 AND y.id <= 40 AND ((x.a + y.b) % 3) = 0;"),
             (std::vector<std::int64_t>{expected_cross_cnt}));
 }
+
+TEST(OptimizerC2ExecutionTest, TextAndCompositeIndexFastSeeksWithoutRowidAnd2ByteVarintCells) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  ExecSql(db,
+          "CREATE TABLE items(id INTEGER PRIMARY KEY, email TEXT NOT NULL, "
+          "a INTEGER NOT NULL, b INTEGER NOT NULL, payload BLOB NOT NULL);"
+          "CREATE INDEX idx_lower_email ON items(lower(email));"
+          "CREATE INDEX idx_email_nocase ON items(email COLLATE NOCASE);"
+          "CREATE INDEX idx_ab_asc_desc ON items(a ASC, b DESC);"
+          "CREATE INDEX idx_ab_desc_asc ON items(a DESC, b ASC);"
+          "CREATE TABLE wor(ns TEXT NOT NULL, k INTEGER NOT NULL, v TEXT NOT NULL, "
+          "PRIMARY KEY(ns, k)) WITHOUT ROWID;"
+          "CREATE TABLE wor_desc(ns TEXT NOT NULL, k INTEGER NOT NULL, v INTEGER NOT NULL, "
+          "PRIMARY KEY(ns DESC, k ASC)) WITHOUT ROWID;");
+  ExecSql(db, "BEGIN;");
+  const std::string blob_hex(256U, 'a');  // 128-byte BLOB -> 2-byte varint cell & serial type!
+  for (int i = 1; i <= 400; ++i) {
+    const int a = (i - 1) / 20;
+    const int b = (i - 1) % 20;
+    ExecSql(db, "INSERT INTO items VALUES (" + std::to_string(i) + ", 'User" + std::to_string(i) +
+                    "@Example.COM', " + std::to_string(a) + ", " + std::to_string(b) + ", X'" +
+                    blob_hex + "');");
+    const std::string ns = "ns" + std::to_string(i % 5);
+    ExecSql(db, "INSERT INTO wor VALUES ('" + ns + "', " + std::to_string(i) + ", 'val_" +
+                    std::to_string(i) + "');");
+    ExecSql(db, "INSERT INTO wor_desc VALUES ('" + ns + "', " + std::to_string(i) + ", " +
+                    std::to_string(i * 10) + ");");
+  }
+  ExecSql(db, "COMMIT;");
+  ExecSql(db, "ANALYZE;");
+
+  // 1. 1-col TEXT BINARY expression index seek (hit & miss) + NOCASE collation fallback.
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM items WHERE lower(email) = 'user250@example.com';"),
+            (std::vector<std::int64_t>{250}));
+  EXPECT_TRUE(
+      QueryIntCol(db, "SELECT id FROM items WHERE lower(email) = 'user9999@example.com';").empty());
+  EXPECT_EQ(
+      QueryIntCol(db, "SELECT id FROM items WHERE email = 'USER123@example.com' COLLATE NOCASE;"),
+      (std::vector<std::int64_t>{123}));
+
+  // 2. 2-col (INT64, INT64) composite range seeks with mixed ASC/DESC directions.
+  EXPECT_EQ(QueryIntCol(db, "SELECT b FROM items WHERE a = 5 AND b BETWEEN 4 AND 7 ORDER BY b;"),
+            (std::vector<std::int64_t>{4, 5, 6, 7}));
+  EXPECT_EQ(
+      QueryIntCol(db, "SELECT b FROM items WHERE a = 5 AND b >= 15 AND b <= 18 ORDER BY b DESC;"),
+      (std::vector<std::int64_t>{18, 17, 16, 15}));
+  EXPECT_TRUE(QueryIntCol(db, "SELECT id FROM items WHERE a = 5 AND b BETWEEN 50 AND 60;").empty());
+
+  // 3. 2-col (TEXT BINARY, INT64) WITHOUT ROWID point seeks, range scans, misses, and DESC/ASC.
+  EXPECT_EQ(QueryIntCol(db, "SELECT k FROM wor WHERE ns = 'ns2' AND k = 252;"),
+            (std::vector<std::int64_t>{252}));
+  EXPECT_TRUE(QueryIntCol(db, "SELECT k FROM wor WHERE ns = 'ns2' AND k = 253;").empty());
+  EXPECT_EQ(
+      QueryIntCol(db, "SELECT k FROM wor WHERE ns = 'ns0' AND k BETWEEN 10 AND 25 ORDER BY k;"),
+      (std::vector<std::int64_t>{10, 15, 20, 25}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT v FROM wor_desc WHERE ns = 'ns3' AND k = 103;"),
+            (std::vector<std::int64_t>{1030}));
+  EXPECT_EQ(
+      QueryIntCol(db, "SELECT k FROM wor_desc WHERE ns = 'ns3' AND k BETWEEN 8 AND 23 ORDER BY k;"),
+      (std::vector<std::int64_t>{8, 13, 18, 23}));
+
+  // 4. 2-byte varint table leaf cell & 128B BLOB column scan (fast decode & ReadField).
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM items WHERE length(payload) = 128 AND b = 3;"),
+            (std::vector<std::int64_t>{20}));
+}
 }  // namespace
 }  // namespace modern_sqlite

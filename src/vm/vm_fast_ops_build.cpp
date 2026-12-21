@@ -27,8 +27,11 @@ using vm_detail::kFastOpFlagCmpJumpBinaryNonNumeric;
 using vm_detail::kFastOpFlagCmpJumpOnMatch;
 using vm_detail::kFastOpFlagCmpJumpOnNull;
 using vm_detail::kFastOpFlagHashJoinPure;
+using vm_detail::kFastOpFlagIndex2Keys;
 using vm_detail::kFastOpFlagIndexBin;
+using vm_detail::kFastOpFlagIndexBin1;
 using vm_detail::kFastOpFlagIndexDesc;
+using vm_detail::kFastOpFlagIndexDesc1;
 using vm_detail::kFastOpFlagOpenReadRelation;
 using vm_detail::kFastOpFlagOpenReadTable;
 using vm_detail::kFastOpFlagProbeRelSameNull;
@@ -40,6 +43,7 @@ using vm_detail::kFastOpFlagRelMaterialized;
 using vm_detail::kFastOpFlagRelPure;
 using vm_detail::kFastOpFlagRelQueue;
 using vm_detail::kFastOpFlagRelReplace;
+using vm_detail::kFastOpFlagSeekIndex2Keys;
 using vm_detail::kFastOpFlagSeekIndexGt;
 using vm_detail::kFastOpFlagSeekIndexLe;
 using vm_detail::kFastOpFlagSeekPeekOnly;
@@ -691,12 +695,16 @@ void LowerReadField(FastOpEmitState& st, const ReadFieldInstruction& rf, std::ui
                          scdesc.storage == CursorStorageKind::EphemeralIndex;
       const bool is_le =
           (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) && sidx.mode == IndexSeekMode::LessOrEqual;
-      if (!(is_ge || is_gt || is_le) || sidx.key_count != 1U) {
+      const bool ok_1 = (is_ge || is_gt || is_le) && sidx.key_count == 1U;
+      const bool ok_2 = is_ge && sidx.key_count == 2U && scdesc.storage == CursorStorageKind::Index;
+      if (!ok_1 && !ok_2) {
         return false;
       }
       ++st.pending_steps;
       const std::uint8_t sflags =
-          is_le ? kFastOpFlagSeekIndexLe : (is_gt ? kFastOpFlagSeekIndexGt : std::uint8_t{0U});
+          ok_2 ? kFastOpFlagSeekIndex2Keys
+               : (is_le ? kFastOpFlagSeekIndexLe
+                        : (is_gt ? kFastOpFlagSeekIndexGt : std::uint8_t{0U}));
       st.EmitSync(FastOp{.op = FastOpCode::SeekIndex1,
                          .flags = sflags,
                          .a = static_cast<std::uint16_t>(sidx.cursor.value()),
@@ -709,28 +717,48 @@ void LowerReadField(FastOpEmitState& st, const ReadFieldInstruction& rf, std::ui
     case InstructionKind::CheckIndexRange: {
       const auto& chk = InstructionGet<CheckIndexRangeInstruction>(ins);
       const ReadCursorDescriptor& cdesc = st.ctx.program.cursor(chk.cursor);
-      const bool has_index_key0 = !cdesc.index_columns.empty();
-      const bool has_rel_key0 = cdesc.storage == CursorStorageKind::EphemeralIndex &&
+      const bool has_index_keys = !cdesc.index_columns.empty();
+      const bool has_rel_keys = cdesc.storage == CursorStorageKind::EphemeralIndex &&
                                 cdesc.relation.has_value() &&
                                 !st.ctx.program.relation(*cdesc.relation).key_columns.empty();
-      if (chk.key_count != 1U || (!has_index_key0 && !has_rel_key0)) {
+      if ((chk.key_count != 1U && chk.key_count != 2U) || (!has_index_keys && !has_rel_keys)) {
+        return false;
+      }
+      const std::size_t avail_keys =
+          has_index_keys ? cdesc.index_columns.size()
+                         : st.ctx.program.relation(*cdesc.relation).key_columns.size();
+      if (avail_keys < chk.key_count) {
         return false;
       }
       ++st.pending_steps;
       auto flags = static_cast<std::uint8_t>((static_cast<std::uint8_t>(chk.mode) & 0x03U) << 1U);
-      const BytecodeSortOrder ord =
-          has_index_key0 ? cdesc.index_columns[0].order
-                         : st.ctx.program.relation(*cdesc.relation).key_columns[0].order;
-      const std::uint32_t cidx =
-          has_index_key0
-              ? cdesc.index_columns[0].collation.value()
-              : st.ctx.program.relation(*cdesc.relation).key_columns[0].collation.value();
-      if (ord == BytecodeSortOrder::Descending) {
+      const auto col_ord = [&](std::size_t idx) noexcept -> BytecodeSortOrder {
+        return has_index_keys ? cdesc.index_columns[idx].order
+                              : st.ctx.program.relation(*cdesc.relation).key_columns[idx].order;
+      };
+      const auto col_coll = [&](std::size_t idx) noexcept -> std::uint32_t {
+        return has_index_keys
+                   ? cdesc.index_columns[idx].collation.value()
+                   : st.ctx.program.relation(*cdesc.relation).key_columns[idx].collation.value();
+      };
+      if (col_ord(0U) == BytecodeSortOrder::Descending) {
         flags |= kFastOpFlagIndexDesc;
       }
-      if (cidx < st.ctx.resolved_collations.size() &&
-          st.ctx.resolved_collations[cidx] == &BinaryCollation()) {
+      const std::uint32_t cidx0 = col_coll(0U);
+      if (cidx0 < st.ctx.resolved_collations.size() &&
+          st.ctx.resolved_collations[cidx0] == &BinaryCollation()) {
         flags |= kFastOpFlagIndexBin;
+      }
+      if (chk.key_count == 2U) {
+        flags |= kFastOpFlagIndex2Keys;
+        if (col_ord(1U) == BytecodeSortOrder::Descending) {
+          flags |= kFastOpFlagIndexDesc1;
+        }
+        const std::uint32_t cidx1 = col_coll(1U);
+        if (cidx1 < st.ctx.resolved_collations.size() &&
+            st.ctx.resolved_collations[cidx1] == &BinaryCollation()) {
+          flags |= kFastOpFlagIndexBin1;
+        }
       }
       st.EmitSync(FastOp{.op = FastOpCode::CheckIndexRange1,
                          .flags = flags,
