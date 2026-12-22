@@ -1201,9 +1201,13 @@ namespace {
 
 }  // namespace
 
-Status ValidateSelectLimits(const SessionLimitsState& limits, const BoundSelect& sel) {
+Status ValidateSelectLimits(const SessionLimitsState& limits, const BoundSelect& sel,
+                            std::size_t synthetic_parameter_count) {
   const int var_limit = limits.Get(WriteSession::LimitId::VariableNumber);
-  if (var_limit >= 0 && sel.parameters().size() > static_cast<std::size_t>(var_limit)) {
+  const std::size_t effective_params = sel.parameters().size() > synthetic_parameter_count
+                                           ? (sel.parameters().size() - synthetic_parameter_count)
+                                           : 0U;
+  if (var_limit >= 0 && std::cmp_greater(effective_params, var_limit)) {
     return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
   }
   const int fn_arg_limit = limits.Get(WriteSession::LimitId::FunctionArg);
@@ -1231,21 +1235,30 @@ Status ValidateSelectLimits(const SessionLimitsState& limits, const BoundSelect&
   return {};
 }
 
-Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStatement& statement) {
+Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStatement& statement,
+                               std::size_t synthetic_parameter_count) {
   const int var_limit = limits.Get(WriteSession::LimitId::VariableNumber);
   const int fn_arg_limit = limits.Get(WriteSession::LimitId::FunctionArg);
+  const auto exceeds_var_limit = [&](std::size_t total_params) noexcept {
+    if (var_limit < 0) {
+      return false;
+    }
+    const std::size_t effective_params =
+        total_params > synthetic_parameter_count ? (total_params - synthetic_parameter_count) : 0U;
+    return std::cmp_greater(effective_params, var_limit);
+  };
   const auto check_exprs = [&](std::span<const BoundExpression> exprs,
                                std::span<const BoundScalarFunction> fns) -> Status {
     return CheckBoundExprArgLimits(fn_arg_limit, exprs, fns);
   };
   const auto check_select = [&](const BoundSelect& sel) -> Status {
-    return ValidateSelectLimits(limits, sel);
+    return ValidateSelectLimits(limits, sel, synthetic_parameter_count);
   };
   if (const auto* sel = std::get_if<BoundSelect>(&statement); sel != nullptr) {
     return check_select(*sel);
   }
   if (const auto* ins = std::get_if<BoundInsert>(&statement); ins != nullptr) {
-    if (var_limit >= 0 && ins->parameters().size() > static_cast<std::size_t>(var_limit)) {
+    if (exceeds_var_limit(ins->parameters().size())) {
       return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
     }
     if (auto st = check_exprs(ins->expressions(), ins->functions()); !st.has_value()) {
@@ -1255,7 +1268,7 @@ Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStat
       return check_select(*ins->query_owner());
     }
   } else if (const auto* upd = std::get_if<BoundUpdate>(&statement); upd != nullptr) {
-    if (var_limit >= 0 && upd->parameters().size() > static_cast<std::size_t>(var_limit)) {
+    if (exceeds_var_limit(upd->parameters().size())) {
       return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
     }
     if (auto st = check_exprs(upd->expressions(), upd->functions()); !st.has_value()) {
@@ -1265,7 +1278,7 @@ Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStat
       return check_select(*upd->query_owner());
     }
   } else if (const auto* del = std::get_if<BoundDelete>(&statement); del != nullptr) {
-    if (var_limit >= 0 && del->parameters().size() > static_cast<std::size_t>(var_limit)) {
+    if (exceeds_var_limit(del->parameters().size())) {
       return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
     }
     if (auto st = check_exprs(del->expressions(), del->functions()); !st.has_value()) {
@@ -1339,6 +1352,7 @@ int WriteSession::Limit(LimitId id, int new_value) noexcept {
   if (new_value >= 0) {
     const int clamped = std::min(new_value, session_detail::SessionLimitsState::kMaximums[slot]);
     state_->limits.values[slot] = clamped;
+    state_->internal_sql_cache.Clear();
     if (id == LimitId::Length || id == LimitId::SqlLength || id == LimitId::VariableNumber ||
         id == LimitId::FunctionArg) {
       state_->prepared_cache.Clear();
@@ -1371,7 +1385,7 @@ void WriteSession::SetAuthorizer(AuthorizerCallback callback, void* user_data) n
       .callback = callback,
       .user_data = callback != nullptr ? user_data : nullptr,
   };
-  state_->prepared_cache.Clear();
+  state_->ClearStatementCaches();
 }
 
 void WriteSession::SetCommitHook(CommitHookCallback callback, void* user_data) noexcept {

@@ -46,10 +46,12 @@ struct SessionRegistrationSnapshot;
                                                  std::size_t parameter_count);
 
 [[nodiscard]] Status ValidateSelectLimits(const SessionLimitsState& limits,
-                                          const BoundSelect& select);
+                                          const BoundSelect& select,
+                                          std::size_t synthetic_parameter_count = 0U);
 
 [[nodiscard]] Status ValidateStatementLimits(const SessionLimitsState& limits,
-                                             const BoundStatement& statement);
+                                             const BoundStatement& statement,
+                                             std::size_t synthetic_parameter_count = 0U);
 
 [[nodiscard]] Status CheckNonVmProgressHook(const VmProgressHandler& handler);
 

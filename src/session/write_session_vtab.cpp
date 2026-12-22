@@ -230,6 +230,8 @@ struct CollectedVtabParameters {
       .temporary_storage = ctx.temporary_storage,
       .interrupted = ctx.interrupted,
       .registrations = ctx.registrations,
+      .registrations_owner = ctx.registrations_owner,
+      .internal_sql_cache = ctx.internal_sql_cache,
       .extra_databases = ctx.extra_databases,
       .trigger_bind_context = trigger_bind_ctx,
       .limits = ctx.limits,
@@ -345,40 +347,109 @@ struct CollectedVtabParameters {
       .schema_format = static_cast<RecordSchemaFormat>(*normalized_fmt),
   };
 
-  for (const VirtualTableShadowWriteOp& op : ops) {
-    const auto shadow_id = flush_ctx.catalog->FindTable(op.target_table, kMainDatabaseIndex);
+  struct CachedShadowTarget {
+    std::string_view name{};
+    const CatalogTable* table = nullptr;
+    const CatalogIndex* pk_idx = nullptr;
+    std::optional<IndexComparisonInfo> pk_cmp{};
+    std::optional<TableBtreeWriter> table_writer{};
+    std::optional<IndexBtreeWriter> index_writer{};
+  };
+  std::vector<CachedShadowTarget> targets;
+  targets.reserve(6U);
+
+  const auto get_target = [&](std::string_view target_name) -> Result<CachedShadowTarget*> {
+    for (CachedShadowTarget& entry : targets) {
+      if (CatalogNamesEqual(entry.name, target_name)) {
+        return &entry;
+      }
+    }
+    const auto shadow_id = flush_ctx.catalog->FindTable(target_name, kMainDatabaseIndex);
     if (!shadow_id.has_value()) {
-      return std::unexpected(VtabError(
-          ErrorCode::Corruption, "virtual table shadow table is missing: " + op.target_table));
+      return std::unexpected(
+          VtabError(ErrorCode::Corruption,
+                    "virtual table shadow table is missing: " + std::string{target_name}));
     }
     const CatalogTable& shadow_tbl = flush_ctx.catalog->table(*shadow_id);
-
+    CachedShadowTarget entry{
+        .name = shadow_tbl.name,
+        .table = &shadow_tbl,
+    };
     if (shadow_tbl.without_rowid) {
       const auto pk_id = flush_ctx.catalog->primary_key_index(*shadow_id);
       if (!pk_id.has_value()) {
-        return std::unexpected(
-            VtabError(ErrorCode::Corruption,
-                      "WITHOUT ROWID shadow table missing primary key: " + op.target_table));
+        return std::unexpected(VtabError(
+            ErrorCode::Corruption,
+            "WITHOUT ROWID shadow table missing primary key: " + std::string{target_name}));
       }
-      const CatalogIndex& pk_idx = flush_ctx.catalog->index(*pk_id);
-      auto pk_cmp = BuildWithoutRowIdPkComparisonInfo(pk_idx, flush_ctx.registrations);
+      entry.pk_idx = &flush_ctx.catalog->index(*pk_id);
+      auto pk_cmp = BuildWithoutRowIdPkComparisonInfo(*entry.pk_idx, flush_ctx.registrations);
       if (!pk_cmp.has_value()) {
         return std::unexpected(std::move(pk_cmp.error()));
       }
+      entry.pk_cmp = std::move(*pk_cmp);
+    }
+    targets.push_back(std::move(entry));
+    return &targets.back();
+  };
+
+  const auto ensure_index_writer = [&](CachedShadowTarget& target) -> Result<IndexBtreeWriter*> {
+    if (!target.index_writer.has_value()) {
+      if (!target.pk_cmp.has_value()) {
+        return std::unexpected(
+            VtabError(ErrorCode::Internal, "WITHOUT ROWID shadow target missing comparison info"));
+      }
+      auto iw = flush_ctx.writer->OpenIndexBtree(PageNumber{target.table->root_page.value},
+                                                 *target.pk_cmp);
+      if (!iw.has_value()) {
+        return std::unexpected(std::move(iw.error()));
+      }
+      target.index_writer.emplace(std::move(*iw));
+    }
+    return &*target.index_writer;
+  };
+
+  const auto ensure_table_writer = [&](CachedShadowTarget& target) -> Result<TableBtreeWriter*> {
+    if (!target.table_writer.has_value()) {
+      auto tw = flush_ctx.writer->OpenTableBtree(PageNumber{target.table->root_page.value});
+      if (!tw.has_value()) {
+        return std::unexpected(std::move(tw.error()));
+      }
+      target.table_writer.emplace(std::move(*tw));
+    }
+    return &*target.table_writer;
+  };
+
+  std::vector<SqlValue> fields;
+  for (const VirtualTableShadowWriteOp& op : ops) {
+    auto target_res = get_target(op.target_table);
+    if (!target_res.has_value()) {
+      return std::unexpected(std::move(target_res.error()));
+    }
+    CachedShadowTarget& target = **target_res;
+    const CatalogTable& shadow_tbl = *target.table;
+
+    if (shadow_tbl.without_rowid) {
+      if (target.pk_idx == nullptr || !target.pk_cmp.has_value()) {
+        return std::unexpected(
+            VtabError(ErrorCode::Internal, "WITHOUT ROWID shadow target metadata is incomplete"));
+      }
+      const CatalogIndex& pk_idx = *target.pk_idx;
+      const IndexComparisonInfo& pk_cmp = *target.pk_cmp;
       if (op.kind == VirtualTableShadowWriteOp::Kind::DeleteAll) {
-        auto iw = flush_ctx.writer->OpenIndexBtree(PageNumber{shadow_tbl.root_page.value},
-                                                   std::move(*pk_cmp));
+        auto iw = ensure_index_writer(target);
         if (!iw.has_value()) {
           return std::unexpected(std::move(iw.error()));
         }
-        if (auto cleared = iw->Clear(); !cleared.has_value()) {
+        if (auto cleared = (*iw)->Clear(); !cleared.has_value()) {
           return std::unexpected(std::move(cleared.error()));
         }
+        target.index_writer.reset();
       } else if (op.kind == VirtualTableShadowWriteOp::Kind::Delete) {
         std::optional<ByteBuffer> victim;
         {
           auto cursor = IndexBtreeCursor::Open(*flush_ctx.database,
-                                               PageNumber{shadow_tbl.root_page.value}, *pk_cmp);
+                                               PageNumber{shadow_tbl.root_page.value}, pk_cmp);
           if (!cursor.has_value()) {
             return std::unexpected(std::move(cursor.error()));
           }
@@ -395,12 +466,11 @@ struct CollectedVtabParameters {
           }
         }
         if (victim.has_value()) {
-          auto iw = flush_ctx.writer->OpenIndexBtree(PageNumber{shadow_tbl.root_page.value},
-                                                     std::move(*pk_cmp));
+          auto iw = ensure_index_writer(target);
           if (!iw.has_value()) {
             return std::unexpected(std::move(iw.error()));
           }
-          if (auto del = iw->DeleteEncoded(victim->view()); !del.has_value()) {
+          if (auto del = (*iw)->DeleteEncoded(victim->view()); !del.has_value()) {
             return std::unexpected(std::move(del.error()));
           }
         }
@@ -408,7 +478,7 @@ struct CollectedVtabParameters {
         std::vector<ByteBuffer> victims;
         if (!op.columns.empty()) {
           auto cursor = IndexBtreeCursor::Open(*flush_ctx.database,
-                                               PageNumber{shadow_tbl.root_page.value}, *pk_cmp);
+                                               PageNumber{shadow_tbl.root_page.value}, pk_cmp);
           if (!cursor.has_value()) {
             return std::unexpected(std::move(cursor.error()));
           }
@@ -436,13 +506,12 @@ struct CollectedVtabParameters {
           }
         }
         if (!victims.empty()) {
-          auto iw = flush_ctx.writer->OpenIndexBtree(PageNumber{shadow_tbl.root_page.value},
-                                                     std::move(*pk_cmp));
+          auto iw = ensure_index_writer(target);
           if (!iw.has_value()) {
             return std::unexpected(std::move(iw.error()));
           }
           for (const ByteBuffer& v : victims) {
-            if (auto del = iw->DeleteEncoded(v.view()); !del.has_value()) {
+            if (auto del = (*iw)->DeleteEncoded(v.view()); !del.has_value()) {
               return std::unexpected(std::move(del.error()));
             }
           }
@@ -452,12 +521,11 @@ struct CollectedVtabParameters {
         if (!encoded.has_value()) {
           return std::unexpected(std::move(encoded.error()));
         }
-        auto iw = flush_ctx.writer->OpenIndexBtree(PageNumber{shadow_tbl.root_page.value},
-                                                   std::move(*pk_cmp));
+        auto iw = ensure_index_writer(target);
         if (!iw.has_value()) {
           return std::unexpected(std::move(iw.error()));
         }
-        if (auto ins = iw->InsertOrReplaceEncoded(encoded->view()); !ins.has_value()) {
+        if (auto ins = (*iw)->InsertOrReplaceEncoded(encoded->view()); !ins.has_value()) {
           return std::unexpected(std::move(ins.error()));
         }
       }
@@ -466,19 +534,20 @@ struct CollectedVtabParameters {
 
     // Rowid shadow table (_data, _content, _docsize).
     if (op.kind == VirtualTableShadowWriteOp::Kind::DeleteAll) {
-      auto tw = flush_ctx.writer->OpenTableBtree(PageNumber{shadow_tbl.root_page.value});
+      auto tw = ensure_table_writer(target);
       if (!tw.has_value()) {
         return std::unexpected(std::move(tw.error()));
       }
-      if (auto cleared = tw->Clear(); !cleared.has_value()) {
+      if (auto cleared = (*tw)->Clear(); !cleared.has_value()) {
         return std::unexpected(std::move(cleared.error()));
       }
+      target.table_writer.reset();
     } else if (op.kind == VirtualTableShadowWriteOp::Kind::Delete) {
-      auto tw = flush_ctx.writer->OpenTableBtree(PageNumber{shadow_tbl.root_page.value});
+      auto tw = ensure_table_writer(target);
       if (!tw.has_value()) {
         return std::unexpected(std::move(tw.error()));
       }
-      if (auto del = tw->Delete(op.rowid); !del.has_value()) {
+      if (auto del = (*tw)->Delete(op.rowid); !del.has_value()) {
         return std::unexpected(std::move(del.error()));
       }
     } else if (op.kind == VirtualTableShadowWriteOp::Kind::DeleteKeyRange) {
@@ -509,18 +578,18 @@ struct CollectedVtabParameters {
         }
       }
       if (!rids.empty()) {
-        auto tw = flush_ctx.writer->OpenTableBtree(PageNumber{shadow_tbl.root_page.value});
+        auto tw = ensure_table_writer(target);
         if (!tw.has_value()) {
           return std::unexpected(std::move(tw.error()));
         }
         for (const std::int64_t rid : rids) {
-          if (auto del = tw->Delete(rid); !del.has_value()) {
+          if (auto del = (*tw)->Delete(rid); !del.has_value()) {
             return std::unexpected(std::move(del.error()));
           }
         }
       }
     } else {
-      std::vector<SqlValue> fields;
+      fields.clear();
       fields.reserve(1U + op.columns.size());
       fields.emplace_back();  // id INTEGER PRIMARY KEY stored in B-tree rowid
       for (const SqlValue& col : op.columns) {
@@ -530,11 +599,11 @@ struct CollectedVtabParameters {
       if (!encoded.has_value()) {
         return std::unexpected(std::move(encoded.error()));
       }
-      auto tw = flush_ctx.writer->OpenTableBtree(PageNumber{shadow_tbl.root_page.value});
+      auto tw = ensure_table_writer(target);
       if (!tw.has_value()) {
         return std::unexpected(std::move(tw.error()));
       }
-      if (auto ins = tw->Insert(op.rowid, encoded->view(), BtreeInsertMode::Replace);
+      if (auto ins = (*tw)->Insert(op.rowid, encoded->view(), BtreeInsertMode::Replace);
           !ins.has_value()) {
         return std::unexpected(std::move(ins.error()));
       }
@@ -1784,7 +1853,7 @@ class VirtualTableMutationRunner final {
 Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
     const PreparedVirtualTableMutation& mutation, std::span<const SqlValue> parameters,
     const VirtualTableMutationContext& ctx, VirtualTableMutationResult* partial_on_fail,
-    VmFailureAction* failure_action_out) {
+    VmFailureAction* failure_action_out, const SyntaxTree* tree_override) {
   if (failure_action_out != nullptr) {
     *failure_action_out = VmFailureAction::Abort;
   }
@@ -1816,15 +1885,24 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
   }
   StmtSavepointGuard stmt_sp_guard{*vtab};
 
-  auto parsed = ParseOne(Utf8View{mutation.sql_text});
-  if (!parsed.has_value() || !parsed->tree.has_value()) {
-    return std::unexpected(
-        VtabError(ErrorCode::Internal, "failed to re-parse virtual table mutation"));
+  const SyntaxTree* active_tree =
+      tree_override != nullptr
+          ? tree_override
+          : (mutation.parsed_tree.has_value() ? &*mutation.parsed_tree : nullptr);
+  std::optional<SyntaxTree> fallback_tree;
+  if (active_tree == nullptr) {
+    auto parsed = ParseOne(Utf8View{mutation.sql_text});
+    if (!parsed.has_value() || !parsed->tree.has_value()) {
+      return std::unexpected(
+          VtabError(ErrorCode::Internal, "failed to re-parse virtual table mutation"));
+    }
+    fallback_tree.emplace(std::move(*parsed->tree));
+    active_tree = &*fallback_tree;
   }
 
   VirtualTableMutationRunner runner{
       mutation,           parameters, ctx,           partial_on_fail,
-      failure_action_out, *vtab,      stmt_sp_guard, *parsed->tree,
+      failure_action_out, *vtab,      stmt_sp_guard, *active_tree,
   };
   return runner.Run();
 }
@@ -1860,7 +1938,7 @@ TryExecuteTriggeredVirtualTableDml(const SyntaxTree& tree, std::span<const SqlVa
     }
   }
   VmFailureAction action = VmFailureAction::Abort;
-  auto executed = ExecuteVirtualTableMutation(**vtab_mut, parameters, ctx, nullptr, &action);
+  auto executed = ExecuteVirtualTableMutation(**vtab_mut, parameters, ctx, nullptr, &action, &tree);
   if (!executed.has_value()) {
     return std::unexpected(TriggeredVirtualTableDmlFailure{
         .error = std::move(executed.error()),

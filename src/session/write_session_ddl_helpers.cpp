@@ -28,8 +28,8 @@ Status WriteStatement::Impl::SyncShadowTablesIfCurrentSchema(WriteSession::State
     return {};
   }
   const std::uint64_t live_data_version = state.pager->data_version();
-  if (!state.registrations.NeedsShadowVirtualTableSync(live_data_version,
-                                                       state.shadow_vtab_mutation_generation)) {
+  if (!state.registrations.NeedsShadowVirtualTableSync(
+          live_data_version, state.shadow_vtab_mutation_generation, state.vtab_tx.touched)) {
     return {};
   }
   const std::uint32_t live_cookie =

@@ -95,7 +95,7 @@ WriteSession::State::State(std::unique_ptr<Vfs> owned_vfs, BtreeDatabase& owned_
 
 WriteSession::State::~State() {
   ClearRecycledPools();
-  prepared_cache.Clear();
+  ClearStatementCaches();
   attached_dbs.RollbackAllOnClose();
   if (coordinator.valid()) {
     coordinator.SetInterruptFlag(nullptr);
@@ -140,7 +140,7 @@ Status WriteSession::State::CleanupPreparation() {
   if (coordinator.TakeSchemaResetRequest()) [[unlikely]] {
     expired_catalog_generation = catalog_generation;
     catalog_initialized = false;
-    prepared_cache.Clear();
+    ClearStatementCaches();
   }
   if (!prepare_read.active() && attached_dbs.empty()) [[likely]] {
     return {};
@@ -236,7 +236,7 @@ Status WriteSession::State::RefreshCatalog() {
                : Status{std::unexpected(std::move(refreshed.error()))};
   }
   attached_dbs.RecordLoadedCatalogCookies();
-  prepared_cache.Clear();
+  ClearStatementCaches();
   if (catalog != nullptr) {
     const std::uint32_t fmt = pager->header() != nullptr ? pager->header()->schema_format() : 4U;
     if (auto synced = registrations.SyncConnectedVirtualTables(
@@ -381,6 +381,7 @@ Result<CompiledStatement> WriteSession::State::CompileGeneral(SyntaxTree& tree,
         }
         std::vector<std::optional<std::string>> vparams = (*maybe_vtab_mut)->parameter_names;
         std::vector<SqlValue> vvals(vparams.size());
+        (*maybe_vtab_mut)->parsed_tree.emplace(std::move(tree));
         CompiledStatement output{.parameter_names = std::move(vparams)};
         auto& cold = output.ensure_cold();
         cold.vtab_mutation = std::move(*maybe_vtab_mut);
@@ -414,6 +415,7 @@ Result<CompiledStatement> WriteSession::State::CompileGeneral(SyntaxTree& tree,
         }
         std::vector<std::optional<std::string>> trig_params = (*maybe_triggered)->parameter_names;
         std::vector<SqlValue> trig_values(trig_params.size());
+        (*maybe_triggered)->parsed_tree.emplace(std::move(tree));
         CompiledStatement output{.parameter_names = std::move(trig_params)};
         auto& cold = output.ensure_cold();
         cold.triggered = std::move(*maybe_triggered);
@@ -789,7 +791,7 @@ void WriteSession::DisconnectAllVirtualTables() noexcept {
   if (state_ == nullptr) {
     return;
   }
-  state_->prepared_cache.Clear();
+  state_->ClearStatementCaches();
   session_detail::RollbackVirtualTableTransaction(state_->vtab_tx, state_->registrations);
   state_->registrations.DisconnectAllVirtualTables();
 }

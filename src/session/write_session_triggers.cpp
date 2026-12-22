@@ -201,45 +201,72 @@ namespace trigger_internal {
   return false;
 }
 
+namespace {
+
+[[nodiscard]] bool TriggerMatchesTimingEvent(const CatalogTrigger& trigger,
+                                             std::string_view target_name, TriggerTiming timing,
+                                             TriggerEvent event,
+                                             std::span<const std::string> updated_columns,
+                                             SchemaScope target_scope) noexcept {
+  if (trigger.target_scope != target_scope ||
+      !CatalogNamesEqual(trigger.target_name, target_name) || trigger.timing != timing ||
+      trigger.event != event) {
+    return false;
+  }
+  if (event == TriggerEvent::Update && !trigger.update_columns.empty()) {
+    bool any_col = false;
+    for (const std::string& trig_col : trigger.update_columns) {
+      for (const std::string& upd_col : updated_columns) {
+        if (CatalogNamesEqual(trig_col, upd_col)) {
+          any_col = true;
+          break;
+        }
+      }
+      if (any_col) {
+        break;
+      }
+    }
+    if (!any_col) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+[[nodiscard]] bool TableHasMatchingTriggers(const CatalogSnapshot& catalog,
+                                            std::string_view target_name, TriggerTiming timing,
+                                            TriggerEvent event,
+                                            std::span<const std::string> updated_columns,
+                                            SchemaScope target_scope) noexcept {
+  for (const CatalogTrigger& trigger : catalog.triggers()) {
+    if (TriggerMatchesTimingEvent(trigger, target_name, timing, event, updated_columns,
+                                  target_scope)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 [[nodiscard]] std::vector<TriggerId> CollectMatchingTriggersLifo(
     const CatalogSnapshot& catalog, std::string_view target_name, TriggerTiming timing,
     TriggerEvent event, std::span<const std::string> updated_columns, SchemaScope target_scope) {
   std::vector<TriggerId> matched;
   const auto triggers = catalog.triggers();
-  const auto trigger_matches = [&](const CatalogTrigger& trigger) -> bool {
-    if (trigger.target_scope != target_scope ||
-        !CatalogNamesEqual(trigger.target_name, target_name) || trigger.timing != timing ||
-        trigger.event != event) {
-      return false;
-    }
-    if (event == TriggerEvent::Update && !trigger.update_columns.empty()) {
-      bool any_col = false;
-      for (const std::string& trig_col : trigger.update_columns) {
-        for (const std::string& upd_col : updated_columns) {
-          if (CatalogNamesEqual(trig_col, upd_col)) {
-            any_col = true;
-            break;
-          }
-        }
-        if (any_col) {
-          break;
-        }
-      }
-      if (!any_col) {
-        return false;
-      }
-    }
-    return true;
-  };
   // SQLite fires TEMP triggers first (FIFO creation order), followed by MAIN triggers (LIFO).
   for (std::size_t i = 0; i < triggers.size(); ++i) {
-    if (triggers[i].scope == SchemaScope::Temp && trigger_matches(triggers[i])) {
+    if (triggers[i].scope == SchemaScope::Temp &&
+        TriggerMatchesTimingEvent(triggers[i], target_name, timing, event, updated_columns,
+                                  target_scope)) {
       matched.push_back(TriggerId{i});
     }
   }
   for (std::size_t idx = triggers.size(); idx > 0U; --idx) {
     const std::size_t i = idx - 1U;
-    if (triggers[i].scope == SchemaScope::Main && trigger_matches(triggers[i])) {
+    if (triggers[i].scope == SchemaScope::Main &&
+        TriggerMatchesTimingEvent(triggers[i], target_name, timing, event, updated_columns,
+                                  target_scope)) {
       matched.push_back(TriggerId{i});
     }
   }
@@ -322,13 +349,26 @@ namespace trigger_internal {
 
 std::expected<TriggeredExecutionOutcome, TriggeredExecutionFailure> TriggerExecutor::RunTopLevel(
     const TriggeredMutation& mutation, std::span<const SqlValue> bound_parameters) {
-  auto parsed = ParseOne(Utf8View{mutation.sql});
-  if (!parsed.has_value() || !parsed->tree.has_value()) {
-    return std::unexpected(
-        MakeFailure(TriggerError(ErrorCode::Internal, "unable to reparse triggered statement")));
+  const SyntaxTree* active_tree =
+      mutation.parsed_tree.has_value() ? &*mutation.parsed_tree : nullptr;
+  std::optional<SyntaxTree> fallback_tree;
+  if (active_tree == nullptr) {
+    auto parsed = ParseOne(Utf8View{mutation.sql});
+    if (!parsed.has_value() || !parsed->tree.has_value()) {
+      return std::unexpected(
+          MakeFailure(TriggerError(ErrorCode::Internal, "unable to reparse triggered statement")));
+    }
+    fallback_tree.emplace(std::move(*parsed->tree));
+    active_tree = &*fallback_tree;
   }
-  auto pushed = PushDmlFrame(mutation.sql, std::move(*parsed->tree), mutation.parameter_occurrences,
-                             bound_parameters, nullptr, true);
+  auto pushed = PushDmlFrame(
+      DmlFrameSource{
+          .full_sql = mutation.sql,
+          .stmt_sql = mutation.sql,
+          .tree = active_tree,
+          .body_stmt_override = nullptr,
+      },
+      mutation.parameter_occurrences, bound_parameters, nullptr, true);
   if (!pushed.has_value()) {
     return std::unexpected(std::move(pushed.error()));
   }
@@ -413,7 +453,8 @@ TriggerRowValues TriggerExecutor::MakeViewTriggerRow(std::span<const std::string
 std::expected<SubQueryResult, TriggeredExecutionFailure> TriggerExecutor::ExecuteSubSelect(
     std::string_view sql, std::span<const SqlValue> params,
     const TriggerBindContext* trigger_bind_ctx, bool check_authorizer,
-    const AuthorizeSelectOptions& auth_opts, bool allow_reverse) {
+    const AuthorizeSelectOptions& auth_opts, bool allow_reverse,
+    std::size_t synthetic_parameter_count) {
   const InternalSqlContext sql_ctx{
       .catalog = ctx_.catalog,
       .catalog_generation = ctx_.catalog_generation,
@@ -422,12 +463,15 @@ std::expected<SubQueryResult, TriggeredExecutionFailure> TriggerExecutor::Execut
       .temporary_storage = ctx_.temporary_storage,
       .interrupted = ctx_.interrupted,
       .registrations = ctx_.registrations,
+      .registrations_owner = ctx_.registrations_owner,
+      .internal_sql_cache = ctx_.internal_sql_cache,
       .extra_databases = ctx_.extra_databases,
       .trigger_bind_context = trigger_bind_ctx,
       .limits = ctx_.limits,
       .authorizer = ctx_.authorizer,
       .auth_options = auth_opts,
       .vm_limits = ctx_.vm_limits,
+      .synthetic_parameter_count = synthetic_parameter_count,
       .check_limits = check_authorizer,
       .check_authorizer = check_authorizer,
       .allow_empty_sql = false,
@@ -454,6 +498,8 @@ std::expected<SubDmlResult, TriggeredExecutionFailure> TriggerExecutor::ExecuteF
       .temporary_storage = ctx_.temporary_storage,
       .interrupted = ctx_.interrupted,
       .registrations = ctx_.registrations,
+      .registrations_owner = ctx_.registrations_owner,
+      .internal_sql_cache = ctx_.internal_sql_cache,
       .extra_databases = ctx_.extra_databases,
       .trigger_bind_context = trigger_bind_ctx,
       .limits = ctx_.limits,
@@ -484,18 +530,45 @@ std::expected<SubDmlResult, TriggeredExecutionFailure> TriggerExecutor::ExecuteF
     std::string_view sql, std::span<const SqlValue> params,
     const TriggerBindContext* trigger_bind_ctx, bool is_top_level, bool check_authorizer,
     const char* trigger_or_view) {
-  auto parsed = ParseOne(Utf8View{sql});
-  if (!parsed.has_value() || !parsed->tree.has_value()) {
+  const InternalSqlContext sql_ctx{
+      .catalog = ctx_.catalog,
+      .catalog_generation = ctx_.catalog_generation,
+      .database = ctx_.database,
+      .writer = ctx_.writer,
+      .temporary_storage = ctx_.temporary_storage,
+      .interrupted = ctx_.interrupted,
+      .registrations = ctx_.registrations,
+      .registrations_owner = ctx_.registrations_owner,
+      .internal_sql_cache = ctx_.internal_sql_cache,
+      .extra_databases = ctx_.extra_databases,
+      .trigger_bind_context = trigger_bind_ctx,
+      .limits = ctx_.limits,
+      .authorizer = ctx_.authorizer,
+      .update_hook = suppress_direct_update_hook_ ? nullptr : ctx_.update_hook,
+      .auth_options = AuthorizeSelectOptions{.trigger_or_view = trigger_or_view},
+      .vm_limits = ctx_.vm_limits,
+      .check_limits = check_authorizer,
+      .check_authorizer = check_authorizer,
+      .allow_empty_sql = false,
+      .reverse_unordered_selects = ctx_.reverse_unordered_selects,
+  };
+  auto res = RunInternalDmlSql(sql_ctx, sql, params);
+  if (!res.has_value()) {
     return std::unexpected(
-        MakeFailure(TriggerError(ErrorCode::Internal, "internal trigger DML failed to parse")));
+        MakeFailure(std::move(res.error().error), res.error().action,
+                    is_top_level ? std::optional{top_level_changes_ + res.error().partial_changes}
+                                 : std::nullopt,
+                    is_top_level ? res.error().last_insert_rowid : std::nullopt));
   }
-  return ExecuteFastPathDml(std::move(*parsed->tree), params, trigger_bind_ctx, is_top_level,
-                            check_authorizer, trigger_or_view);
+  return SubDmlResult{
+      .changes = res->changes,
+      .last_insert_rowid = res->last_insert_rowid,
+  };
 }
 
 std::expected<std::vector<SqlValue>, TriggeredExecutionFailure> TriggerExecutor::DecodeTablePayload(
     const CatalogTable& table, std::int64_t rowid, ByteView payload) {
-  auto decoded = DecodeRecord(payload);
+  auto decoded = DecodeRecord(payload, RecordOptionsFor(table.database_index));
   if (!decoded.has_value()) {
     return std::unexpected(MakeFailure(std::move(decoded.error())));
   }
@@ -515,7 +588,13 @@ std::expected<std::vector<SqlValue>, TriggeredExecutionFailure> TriggerExecutor:
       }
       vals.push_back(std::move(val));
     } else if (!col.is_virtual() && col.missing_record_value != nullptr) {
-      vals.push_back(col.missing_record_value->Clone());
+      SqlValue val = col.missing_record_value->Clone();
+      if (col.affinity == TypeAffinity::Real && val.type() == SqlValueType::Integer) {
+        if (const auto iv = val.integer_value(); iv.has_value()) {
+          val = SqlValue::Real(static_cast<double>(*iv));
+        }
+      }
+      vals.push_back(std::move(val));
     } else {
       vals.emplace_back();
     }
@@ -572,27 +651,12 @@ RecordCodecOptions TriggerExecutor::RecordOptionsFor(std::uint16_t database_inde
 
 std::expected<std::optional<std::vector<SqlValue>>, TriggeredExecutionFailure>
 TriggerExecutor::ReadTableRowByRowId(const CatalogTable& table, std::int64_t rowid) {
-  if (const auto rowid_ref = RowIdReferenceForTable(table); rowid_ref.has_value()) {
-    std::string sql = "SELECT ";
-    for (std::size_t i = 0; i < table.columns.size(); ++i) {
-      if (i > 0U) {
-        sql.append(", ");
-      }
-      sql.append(QuoteIdent(table.columns[i].name));
-    }
-    sql.append(" FROM " + QualifiedTableSql(*ctx_.catalog, table) + " WHERE " + *rowid_ref + " = " +
-               std::to_string(rowid));
-    auto res = ExecuteSubSelect(sql, {}, nullptr);
-    if (!res.has_value()) {
-      return std::unexpected(std::move(res.error()));
-    }
-    if (res->rows.empty()) {
-      return std::nullopt;
-    }
-    return std::move(res->rows[0]);
+  BtreeDatabase* const db = DatabaseFor(table.database_index);
+  if (db == nullptr) {
+    return std::unexpected(
+        MakeFailure(TriggerError(ErrorCode::Internal, "table database is unavailable")));
   }
-  // Fallback when all three implicit rowid aliases are shadowed by user columns.
-  auto cursor = TableBtreeCursor::Open(*ctx_.database, PageNumber{table.root_page.value});
+  auto cursor = TableBtreeCursor::Open(*db, PageNumber{table.root_page.value});
   if (!cursor.has_value()) {
     return std::unexpected(MakeFailure(std::move(cursor.error())));
   }
@@ -617,8 +681,9 @@ TriggerExecutor::ReadTableRowByRowId(const CatalogTable& table, std::int64_t row
 std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::DeleteRowByRowIdDirect(
     TableId table_id, const CatalogTable& table, std::int64_t rowid, bool suppress_update_hook) {
   if (const auto rowid_ref = RowIdReferenceForTable(table); rowid_ref.has_value()) {
-    const std::string del_sql = "DELETE FROM " + QualifiedTableSql(*ctx_.catalog, table) +
-                                " WHERE " + *rowid_ref + " = " + std::to_string(rowid);
+    const std::string del_sql =
+        "DELETE FROM " + QualifiedTableSql(*ctx_.catalog, table) + " WHERE " + *rowid_ref + " = ?1";
+    const std::array<SqlValue, 1U> del_params{SqlValue::Integer(rowid)};
     struct HookSuppressionGuard final {
       bool& flag;
       bool prev;
@@ -630,7 +695,7 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::DeleteR
       ~HookSuppressionGuard() { flag = prev; }
     };
     const HookSuppressionGuard hook_guard{suppress_direct_update_hook_, suppress_update_hook};
-    auto deleted = ExecuteFastPathSql(del_sql, {}, nullptr, false, false);
+    auto deleted = ExecuteFastPathSql(del_sql, del_params, nullptr, false, false);
     if (!deleted.has_value()) {
       return std::unexpected(std::move(deleted.error()));
     }

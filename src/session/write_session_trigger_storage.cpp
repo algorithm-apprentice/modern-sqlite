@@ -846,16 +846,22 @@ TriggerExecutor::ComputeReplaceConflictKeys(TableId table_id, const CatalogTable
   std::vector<SqlValue> candidate_values = CloneValues(raw_candidate_values);
   std::int64_t effective_rowid = candidate_rowid.value_or(1);
   if (!candidate_rowid.has_value() && table.has_generated_columns) {
-    if (const auto rref = RowIdReferenceForTable(table); rref.has_value()) {
-      const std::string max_sql =
-          "SELECT COALESCE(MAX(" + *rref + "), 0) FROM " + QualifiedTableSql(*ctx_.catalog, table);
-      auto max_res = ExecuteSubSelect(max_sql, {}, nullptr);
-      if (!max_res.has_value()) {
-        return std::unexpected(std::move(max_res.error()));
+    if (BtreeDatabase* const db = DatabaseFor(table.database_index); db != nullptr) {
+      auto cursor = TableBtreeCursor::Open(*db, PageNumber{table.root_page.value});
+      if (!cursor.has_value()) {
+        return std::unexpected(MakeFailure(std::move(cursor.error())));
+      }
+      auto has_last = cursor->Last();
+      if (!has_last.has_value()) {
+        return std::unexpected(MakeFailure(std::move(has_last.error())));
       }
       std::int64_t max_rid = 0;
-      if (!max_res->rows.empty() && !max_res->rows[0].empty()) {
-        max_rid = max_res->rows[0][0].integer_value().value_or(0);
+      if (*has_last) {
+        auto last_rid = cursor->rowid();
+        if (!last_rid.has_value()) {
+          return std::unexpected(MakeFailure(std::move(last_rid.error())));
+        }
+        max_rid = *last_rid;
       }
       if (table.autoincrement && ctx_.catalog->FindTable("sqlite_sequence").has_value()) {
         std::vector<SqlValue> seq_params;
@@ -1013,7 +1019,12 @@ TriggerExecutor::ComputeReplaceConflictKeys(TableId table_id, const CatalogTable
       probe_sql.append(" AND (" + partial_sql + ")");
     }
     if (excluded_rowid.has_value()) {
-      probe_sql.append(" AND " + rowid_ref + " != " + std::to_string(*excluded_rowid));
+      if (key_params.size() < 32'766U) {
+        key_params.push_back(SqlValue::Integer(*excluded_rowid));
+        probe_sql.append(" AND " + rowid_ref + " != ?" + std::to_string(key_params.size()));
+      } else {
+        probe_sql.append(" AND " + rowid_ref + " != " + std::to_string(*excluded_rowid));
+      }
     }
     auto found = ExecuteSubSelect(probe_sql, key_params, nullptr);
     if (!found.has_value()) {
