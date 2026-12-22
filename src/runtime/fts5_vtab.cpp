@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "fts5_format.hpp"
@@ -725,47 +726,219 @@ std::vector<VirtualTableShadowWriteOp> Fts5Table::TakeShadowWriteOps() {
   return out;
 }
 
-Status Fts5Table::Begin() try {
-  if (!tx_snapshot_.has_value()) {
-    tx_snapshot_ = data_.Clone();
+void Fts5Table::ApplyUndoEntry(UndoEntry& entry) noexcept {
+  if (auto* u = std::get_if<RowMutationUndo>(&entry)) {
+    data_.total_docs = u->old_total_docs;
+    data_.col_token_totals = std::move(u->old_col_token_totals);
+    data_.next_rowid = u->old_next_rowid;
+    data_.averages_dirty = u->old_averages_dirty;
+    if (u->docs_touched) {
+      data_.docs.erase(u->rowid);
+      if (!u->old_doc_node.empty()) {
+        data_.docs.insert(std::move(u->old_doc_node));
+      }
+    }
+    if (u->doc_sizes_touched) {
+      data_.doc_sizes.erase(u->rowid);
+      if (!u->old_doc_size_node.empty()) {
+        data_.doc_sizes.insert(std::move(u->old_doc_size_node));
+      }
+    }
+    for (std::size_t i = u->index_entries.size(); i > 0U; --i) {
+      IndexTermUndo& e = u->index_entries[i - 1U];
+      if (!e.extracted_node.empty()) {
+        data_.index.insert(std::move(e.extracted_node));
+        continue;
+      }
+      const auto it = data_.index.find(e.term);
+      if (it == data_.index.end()) {
+        continue;
+      }
+      auto& postings = it->second;
+      const auto lo = std::ranges::lower_bound(
+          postings, u->rowid, std::less<>{}, [](const Fts5Posting& p) noexcept { return p.rowid; });
+      const auto hi =
+          std::ranges::upper_bound(lo, postings.end(), u->rowid, std::less<>{},
+                                   [](const Fts5Posting& p) noexcept { return p.rowid; });
+      if (e.old_postings.empty()) {
+        postings.erase(lo, hi);
+        if (postings.empty()) {
+          data_.index.erase(it);
+        }
+      } else {
+        const auto ins_pos = postings.erase(lo, hi);
+        postings.insert(ins_pos, e.old_postings.begin(), e.old_postings.end());
+      }
+    }
+    for (std::size_t i = u->pending_entries.size(); i > 0U; --i) {
+      PendingDeltaUndo& e = u->pending_entries[i - 1U];
+      if (!e.extracted_node.empty()) {
+        data_.pending_delta.insert(std::move(e.extracted_node));
+        continue;
+      }
+      const auto it = data_.pending_delta.find(e.key);
+      if (it == data_.pending_delta.end()) {
+        continue;
+      }
+      auto& entries = it->second;
+      const auto e_it =
+          std::ranges::lower_bound(entries, u->rowid, std::less<>{},
+                                   [](const Fts5DocPosEntry& d) noexcept { return d.rowid; });
+      if (!e.old_entry.has_value()) {
+        if (e_it != entries.end() && e_it->rowid == u->rowid) {
+          entries.erase(e_it);
+        }
+        if (entries.empty()) {
+          data_.pending_delta.erase(it);
+        }
+      } else {
+        if (e_it != entries.end() && e_it->rowid == u->rowid) {
+          *e_it = std::move(*e.old_entry);
+        } else {
+          entries.insert(e_it, std::move(*e.old_entry));
+        }
+      }
+    }
+    return;
   }
+  if (auto* u = std::get_if<FlushPendingUndo>(&entry)) {
+    if (u->added_segid.has_value()) {
+      const auto seg_node = data_.segments.extract(*u->added_segid);
+      if (!seg_node.empty()) {
+        data_.pending_delta.swap(seg_node.mapped());
+      }
+    } else if (u->moved_pending_delta != nullptr) {
+      data_.pending_delta.swap(*u->moved_pending_delta);
+    }
+    data_.structure = std::move(u->old_structure);
+    data_.averages_dirty = u->old_averages_dirty;
+    return;
+  }
+  if (auto* u = std::get_if<SegmentMergeUndo>(&entry)) {
+    if (u->added_segid.has_value()) {
+      data_.segments.erase(*u->added_segid);
+    }
+    for (auto& node : u->removed_segments) {
+      if (!node.empty()) {
+        data_.segments.insert(std::move(node));
+      }
+    }
+    data_.structure = std::move(u->old_structure);
+    data_.averages_dirty = u->old_averages_dirty;
+    return;
+  }
+  if (auto* u = std::get_if<OptimizeUndo>(&entry)) {
+    if (u->old_pending_delta != nullptr) {
+      data_.pending_delta.swap(*u->old_pending_delta);
+    }
+    if (u->old_segments != nullptr) {
+      data_.segments.swap(*u->old_segments);
+    }
+    data_.structure = std::move(u->old_structure);
+    data_.averages_dirty = u->old_averages_dirty;
+    data_.persisted_integrity_error = std::move(u->old_persisted_integrity_error);
+    data_.strict_orphan_error = std::move(u->old_strict_orphan_error);
+    return;
+  }
+  if (auto* u = std::get_if<TableResetUndo>(&entry)) {
+    if (u->old_index != nullptr) {
+      data_.index.swap(*u->old_index);
+    }
+    if (u->old_doc_sizes != nullptr) {
+      data_.doc_sizes.swap(*u->old_doc_sizes);
+    }
+    if (u->old_segments != nullptr) {
+      data_.segments.swap(*u->old_segments);
+    }
+    if (u->old_pending_delta != nullptr) {
+      data_.pending_delta.swap(*u->old_pending_delta);
+    }
+    for (auto& saved : u->old_doc_tokens) {
+      if (const auto it = data_.docs.find(saved.rowid); it != data_.docs.end()) {
+        it->second.tokens = std::move(saved.old_tokens);
+        it->second.total_tokens = saved.old_total_tokens;
+      }
+    }
+    data_.structure = std::move(u->old_structure);
+    data_.total_docs = u->old_total_docs;
+    data_.col_token_totals = std::move(u->old_col_token_totals);
+    data_.averages_dirty = u->old_averages_dirty;
+    data_.load_corruption_error = std::move(u->old_load_corruption_error);
+    data_.persisted_integrity_error = std::move(u->old_persisted_integrity_error);
+    data_.strict_orphan_error = std::move(u->old_strict_orphan_error);
+    return;
+  }
+  if (const auto* u = std::get_if<AveragesDirtyUndo>(&entry)) {
+    data_.averages_dirty = u->old_averages_dirty;
+    return;
+  }
+  if (auto* u = std::get_if<ConfigUndo>(&entry)) {
+    data_.config = std::move(u->old_config);
+    data_.structure.cookie = u->old_cookie;
+    return;
+  }
+  if (auto* u = std::get_if<ExternalContentUndo>(&entry)) {
+    if (u->old_docs != nullptr) {
+      data_.docs.swap(*u->old_docs);
+    }
+    data_.next_rowid = u->old_next_rowid;
+    data_.external_content_exists = u->old_exists;
+    data_.external_content_error = std::move(u->old_error);
+  }
+}
+
+void Fts5Table::UnwindUndoLog(std::size_t target_size) noexcept {
+  while (undo_log_.size() > target_size) {
+    ApplyUndoEntry(undo_log_.back());
+    undo_log_.pop_back();
+  }
+}
+
+Fts5Table::RowMutationUndo* Fts5Table::BeginRowMutationUndo(std::int64_t rowid) {
+  if (!in_transaction_) {
+    return nullptr;
+  }
+  RowMutationUndo rec{};
+  rec.rowid = rowid;
+  rec.old_total_docs = data_.total_docs;
+  rec.old_col_token_totals = data_.col_token_totals;
+  rec.old_next_rowid = data_.next_rowid;
+  rec.old_averages_dirty = data_.averages_dirty;
+  undo_log_.emplace_back(std::move(rec));
+  return &std::get<RowMutationUndo>(undo_log_.back());
+}
+
+Status Fts5Table::Begin() {
+  in_transaction_ = true;
   return {};
-} catch (const std::bad_alloc&) {
-  return std::unexpected(Error::OutOfMemory());
 }
 
 Status Fts5Table::Commit() {
-  tx_snapshot_.reset();
+  in_transaction_ = false;
+  undo_log_.clear();
   savepoints_.clear();
   return {};
 }
 
 Status Fts5Table::Rollback() {
-  if (tx_snapshot_.has_value()) {
-    data_ = std::move(*tx_snapshot_);
-    tx_snapshot_.reset();
-  }
+  UnwindUndoLog(0U);
+  in_transaction_ = false;
   savepoints_.clear();
   shadow_ops_.clear();
   return {};
 }
 
 Status Fts5Table::Savepoint(int savepoint_id) try {
-  if (!tx_snapshot_.has_value()) {
-    tx_snapshot_ = data_.Clone();
-  }
-  for (auto& sp : savepoints_) {
-    if (sp.id == savepoint_id) {
-      sp.data = data_.Clone();
-      sp.shadow_ops_size = shadow_ops_.size();
-      return {};
-    }
-  }
-  SavepointEntry sp_entry{};
-  sp_entry.id = savepoint_id;
-  sp_entry.data = data_.Clone();
-  sp_entry.shadow_ops_size = shadow_ops_.size();
-  savepoints_.push_back(std::move(sp_entry));
+  in_transaction_ = true;
+  savepoints_.reserve(savepoints_.size() + 1U);
+  std::erase_if(savepoints_, [savepoint_id](const SavepointEntry& sp) noexcept {
+    return sp.id == savepoint_id;
+  });
+  savepoints_.push_back(SavepointEntry{
+      .id = savepoint_id,
+      .undo_log_size = undo_log_.size(),
+      .shadow_ops_size = shadow_ops_.size(),
+  });
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -780,25 +953,26 @@ Status Fts5Table::Release(int savepoint_id) {
   return {};
 }
 
-Status Fts5Table::RollbackTo(int savepoint_id) try {
+Status Fts5Table::RollbackTo(int savepoint_id) {
   for (std::size_t idx = savepoints_.size(); idx > 0U; --idx) {
     if (savepoints_[idx - 1U].id == savepoint_id) {
-      if (shadow_ops_.size() > savepoints_[idx - 1U].shadow_ops_size) {
-        shadow_ops_.resize(savepoints_[idx - 1U].shadow_ops_size);
+      const std::size_t target_undo = savepoints_[idx - 1U].undo_log_size;
+      const std::size_t target_shadow = savepoints_[idx - 1U].shadow_ops_size;
+      if (shadow_ops_.size() > target_shadow) {
+        shadow_ops_.resize(target_shadow);
+      }
+      if (undo_log_.size() > target_undo) {
+        UnwindUndoLog(target_undo);
       }
       if (savepoint_id < 0) {
-        data_ = std::move(savepoints_[idx - 1U].data);
         savepoints_.resize(idx - 1U);
       } else {
-        data_ = savepoints_[idx - 1U].data.Clone();
         savepoints_.resize(idx);
       }
       return {};
     }
   }
   return {};
-} catch (const std::bad_alloc&) {
-  return std::unexpected(Error::OutOfMemory());
 }
 
 Status Fts5Table::BestIndex(VirtualTableIndexInfo& info) {
@@ -883,9 +1057,35 @@ Status Fts5Table::BestIndex(VirtualTableIndexInfo& info) {
 }
 
 Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try {
-  if (!tx_snapshot_.has_value()) {
-    tx_snapshot_ = data_.Clone();
-  }
+  in_transaction_ = true;
+  struct UpdateRollbackGuard {
+    Fts5Table& self;
+    std::size_t undo_mark = 0U;
+    std::size_t shadow_mark = 0U;
+    bool armed = true;
+
+    ~UpdateRollbackGuard() noexcept {
+      if (!armed) {
+        return;
+      }
+      if (self.shadow_ops_.size() > shadow_mark) {
+        self.shadow_ops_.resize(shadow_mark);
+      }
+      if (self.undo_log_.size() > undo_mark) {
+        self.UnwindUndoLog(undo_mark);
+      }
+    }
+  };
+  UpdateRollbackGuard rollback_guard{
+      .self = *this,
+      .undo_mark = undo_log_.size(),
+      .shadow_mark = shadow_ops_.size(),
+      .armed = true,
+  };
+  const auto finish_ok = [&](std::int64_t rid) noexcept -> Result<std::int64_t> {
+    rollback_guard.armed = false;
+    return rid;
+  };
   const std::size_t num_user_cols = col_names_.size();
   const std::size_t hidden_tbl_col = num_user_cols;
   const std::size_t rank_col = num_user_cols + 1U;
@@ -919,7 +1119,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
           .columns = {},
       });
     }
-    return *req.old_rowid;
+    return finish_ok(*req.old_rowid);
   }
 
   // 2. Special FTS5 commands: INSERT INTO t(t [, rank | rowid, c0...]) VALUES(...)
@@ -934,13 +1134,13 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       if (auto st = RunRebuildCommand(); !st.has_value()) {
         return std::unexpected(std::move(st.error()));
       }
-      return 0;
+      return finish_ok(0);
     }
     if (AsciiEqualNoCase(cmd, "delete-all")) {
       if (auto st = RunDeleteAllCommand(); !st.has_value()) {
         return std::unexpected(std::move(st.error()));
       }
-      return 0;
+      return finish_ok(0);
     }
     if (AsciiEqualNoCase(cmd, "delete")) {
       if (data_.load_corruption_error.has_value()) {
@@ -968,7 +1168,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
             .columns = {},
         });
       }
-      return *req.new_rowid;
+      return finish_ok(*req.new_rowid);
     }
     if (AsciiEqualNoCase(cmd, "optimize")) {
       if (data_.load_corruption_error.has_value()) {
@@ -977,7 +1177,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       if (auto st = RunOptimizeCommand(); !st.has_value()) {
         return std::unexpected(std::move(st.error()));
       }
-      return 0;
+      return finish_ok(0);
     }
     if (AsciiEqualNoCase(cmd, "merge")) {
       if (data_.load_corruption_error.has_value()) {
@@ -990,7 +1190,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       if (auto st = RunMergeCommand(*n_pages); !st.has_value()) {
         return std::unexpected(std::move(st.error()));
       }
-      return 0;
+      return finish_ok(0);
     }
     if (AsciiEqualNoCase(cmd, "integrity-check")) {
       bool strict_check = false;
@@ -1002,7 +1202,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       if (auto st = RunIntegrityCheckCommand(strict_check); !st.has_value()) {
         return std::unexpected(std::move(st.error()));
       }
-      return 0;
+      return finish_ok(0);
     }
     if (AsciiEqualNoCase(cmd, "pgsz") || AsciiEqualNoCase(cmd, "automerge") ||
         AsciiEqualNoCase(cmd, "crisismerge") || AsciiEqualNoCase(cmd, "usermerge") ||
@@ -1014,7 +1214,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       if (auto st = RunConfigCommand(cmd, rank_arg); !st.has_value()) {
         return std::unexpected(std::move(st.error()));
       }
-      return 0;
+      return finish_ok(0);
     }
     return std::unexpected(
         Fts5Error(ErrorCode::Generic, "SQL logic error: unknown fts5 command: " + cmd));
@@ -1046,7 +1246,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
     target_rowid = req.new_rowid.value_or(*req.old_rowid);
     if (target_rowid != *req.old_rowid && has_rowid_conflict(target_rowid)) {
       if (req.on_conflict == VirtualTableConflictAction::Ignore) {
-        return *req.old_rowid;
+        return finish_ok(*req.old_rowid);
       }
       if (req.on_conflict != VirtualTableConflictAction::Replace) {
         return std::unexpected(Fts5Error(ErrorCode::Constraint, "UNIQUE constraint failed: rowid"));
@@ -1093,7 +1293,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       target_rowid = *req.new_rowid;
       if (has_rowid_conflict(target_rowid)) {
         if (req.on_conflict == VirtualTableConflictAction::Ignore) {
-          return target_rowid;
+          return finish_ok(target_rowid);
         }
         if (req.on_conflict != VirtualTableConflictAction::Replace) {
           return std::unexpected(
@@ -1116,11 +1316,6 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
         ++target_rowid;
       }
     }
-  }
-
-  if (target_rowid >= data_.next_rowid &&
-      target_rowid < (std::numeric_limits<std::int64_t>::max)()) {
-    data_.next_rowid = target_rowid + 1;
   }
 
   std::vector<SqlValue> user_vals;
@@ -1162,7 +1357,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
         .columns = std::move(sz_cols),
     });
   }
-  return target_rowid;
+  return finish_ok(target_rowid);
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
 }
@@ -1176,12 +1371,32 @@ Result<std::unique_ptr<VirtualTableCursor>> Fts5Table::OpenCursor() {
 }
 
 void Fts5Table::AddTokensToLiveIndex(std::int64_t rowid,
-                                     std::span<const std::vector<Fts5Token>> col_tokens) {
+                                     std::span<const std::vector<Fts5Token>> col_tokens,
+                                     RowMutationUndo* undo) {
+  std::set<std::string_view> logged_terms;
   for (std::size_t c = 0U; c < col_tokens.size(); ++c) {
     if (unindexed_[c]) {
       continue;
     }
     for (const Fts5Token& tok : col_tokens[c]) {
+      if (undo != nullptr && logged_terms.insert(tok.term).second) {
+        IndexTermUndo rec{};
+        rec.term = tok.term;
+        const auto existing_it = data_.index.find(tok.term);
+        if (existing_it != data_.index.end()) {
+          const auto& existing = existing_it->second;
+          const auto lo =
+              std::ranges::lower_bound(existing, rowid, std::less<>{},
+                                       [](const Fts5Posting& p) noexcept { return p.rowid; });
+          const auto hi =
+              std::ranges::upper_bound(lo, existing.end(), rowid, std::less<>{},
+                                       [](const Fts5Posting& p) noexcept { return p.rowid; });
+          if (lo != hi) {
+            rec.old_postings.assign(lo, hi);
+          }
+        }
+        undo->index_entries.push_back(std::move(rec));
+      }
       auto& postings = data_.index[tok.term];
       const Fts5Posting entry{
           .rowid = rowid,
@@ -1209,21 +1424,50 @@ void Fts5Table::AddTokensToLiveIndex(std::int64_t rowid,
 }
 
 void Fts5Table::RemoveTokensFromLiveIndex(std::int64_t rowid,
-                                          std::span<const std::vector<Fts5Token>> col_tokens) {
+                                          std::span<const std::vector<Fts5Token>> col_tokens,
+                                          RowMutationUndo* undo) {
+  std::set<std::string_view> unique_terms;
   for (std::size_t c = 0U; c < col_tokens.size(); ++c) {
     if (unindexed_[c]) {
       continue;
     }
     for (const Fts5Token& tok : col_tokens[c]) {
-      const auto idx_it = data_.index.find(tok.term);
-      if (idx_it != data_.index.end()) {
-        std::erase_if(idx_it->second,
-                      [rowid](const Fts5Posting& p) noexcept { return p.rowid == rowid; });
-        if (idx_it->second.empty()) {
-          data_.index.erase(idx_it);
-        }
-      }
+      unique_terms.insert(tok.term);
     }
+  }
+  if (undo != nullptr) {
+    undo->index_entries.reserve(undo->index_entries.size() + unique_terms.size());
+  }
+  for (const std::string_view term : unique_terms) {
+    const auto idx_it = data_.index.find(term);
+    if (idx_it == data_.index.end()) {
+      continue;
+    }
+    auto& postings = idx_it->second;
+    const auto lo = std::ranges::lower_bound(postings, rowid, std::less<>{},
+                                             [](const Fts5Posting& p) noexcept { return p.rowid; });
+    const auto hi = std::ranges::upper_bound(lo, postings.end(), rowid, std::less<>{},
+                                             [](const Fts5Posting& p) noexcept { return p.rowid; });
+    if (lo == hi) {
+      continue;
+    }
+    if (lo == postings.begin() && hi == postings.end()) {
+      if (undo != nullptr) {
+        IndexTermUndo rec{};
+        rec.extracted_node = data_.index.extract(idx_it);
+        undo->index_entries.push_back(std::move(rec));
+      } else {
+        data_.index.erase(idx_it);
+      }
+      continue;
+    }
+    if (undo != nullptr) {
+      IndexTermUndo rec{};
+      rec.term = std::string{term};
+      rec.old_postings.assign(lo, hi);
+      undo->index_entries.push_back(std::move(rec));
+    }
+    postings.erase(lo, hi);
   }
 }
 
@@ -1255,8 +1499,67 @@ bool Fts5Table::HasCommittedLivePosting(std::string_view prefixed_term,
   return false;
 }
 
+void Fts5Table::RecordPendingInsert(std::int64_t rowid,
+                                    std::span<const std::vector<Fts5Token>> col_tokens,
+                                    RowMutationUndo* undo) {
+  Fts5DocTermPositions doc_map =
+      BuildDocumentSegmentTermMap(col_tokens, unindexed_, options_.detail, options_.prefix_lengths);
+  if (undo != nullptr) {
+    undo->pending_entries.reserve(undo->pending_entries.size() + doc_map.size());
+  }
+  for (auto& [key, positions] : doc_map) {
+    const auto it = data_.pending_delta.find(key);
+    if (it != data_.pending_delta.end()) {
+      auto& entries = it->second;
+      const auto e_it = std::ranges::lower_bound(
+          entries, rowid, std::less<>{}, [](const Fts5DocPosEntry& e) noexcept { return e.rowid; });
+      if (e_it != entries.end() && e_it->rowid == rowid) {
+        if (undo != nullptr) {
+          PendingDeltaUndo rec{};
+          rec.key = key;
+          rec.old_entry = Fts5DocPosEntry{
+              .rowid = e_it->rowid,
+              .is_delete = e_it->is_delete,
+              .has_payload = e_it->has_payload,
+              .positions = std::move(e_it->positions),
+          };
+          undo->pending_entries.push_back(std::move(rec));
+        }
+        e_it->has_payload = true;
+        e_it->positions = std::move(positions);
+      } else {
+        if (undo != nullptr) {
+          PendingDeltaUndo rec{};
+          rec.key = key;
+          undo->pending_entries.push_back(std::move(rec));
+        }
+        entries.insert(e_it, Fts5DocPosEntry{
+                                 .rowid = rowid,
+                                 .is_delete = false,
+                                 .has_payload = true,
+                                 .positions = std::move(positions),
+                             });
+      }
+      continue;
+    }
+    if (undo != nullptr) {
+      PendingDeltaUndo rec{};
+      rec.key = key;
+      undo->pending_entries.push_back(std::move(rec));
+    }
+    auto& entries = data_.pending_delta[key];
+    entries.push_back(Fts5DocPosEntry{
+        .rowid = rowid,
+        .is_delete = false,
+        .has_payload = true,
+        .positions = std::move(positions),
+    });
+  }
+}
+
 void Fts5Table::RecordPendingDelete(std::int64_t rowid,
-                                    std::span<const std::vector<Fts5Token>> col_tokens) {
+                                    std::span<const std::vector<Fts5Token>> col_tokens,
+                                    RowMutationUndo* undo) {
   std::set<std::string> terms;
   std::string scratch;
   for (std::size_t c = 0U; c < col_tokens.size(); ++c) {
@@ -1280,34 +1583,87 @@ void Fts5Table::RecordPendingDelete(std::int64_t rowid,
     }
   }
 
+  if (undo != nullptr) {
+    undo->pending_entries.reserve(undo->pending_entries.size() + terms.size());
+  }
   for (const std::string& key : terms) {
     const bool committed = HasCommittedLivePosting(key, rowid);
+    const auto it = data_.pending_delta.find(key);
     if (!committed) {
-      const auto it = data_.pending_delta.find(key);
-      if (it != data_.pending_delta.end()) {
-        std::erase_if(it->second,
-                      [rowid](const Fts5DocPosEntry& e) noexcept { return e.rowid == rowid; });
-        if (it->second.empty()) {
+      if (it == data_.pending_delta.end()) {
+        continue;
+      }
+      auto& entries = it->second;
+      const auto e_it = std::ranges::lower_bound(
+          entries, rowid, std::less<>{}, [](const Fts5DocPosEntry& e) noexcept { return e.rowid; });
+      if (e_it == entries.end() || e_it->rowid != rowid) {
+        continue;
+      }
+      if (entries.size() == 1U) {
+        if (undo != nullptr) {
+          PendingDeltaUndo rec{};
+          rec.extracted_node = data_.pending_delta.extract(it);
+          undo->pending_entries.push_back(std::move(rec));
+        } else {
           data_.pending_delta.erase(it);
         }
+      } else {
+        if (undo != nullptr) {
+          PendingDeltaUndo rec{};
+          rec.key = key;
+          rec.old_entry = std::move(*e_it);
+          undo->pending_entries.push_back(std::move(rec));
+        }
+        entries.erase(e_it);
       }
       continue;
     }
-    auto& entries = data_.pending_delta[key];
-    const auto e_it = std::ranges::lower_bound(
-        entries, rowid, std::less<>{}, [](const Fts5DocPosEntry& e) noexcept { return e.rowid; });
-    if (e_it != entries.end() && e_it->rowid == rowid) {
-      e_it->is_delete = true;
-      e_it->has_payload = false;
-      e_it->positions.clear();
-    } else {
-      entries.insert(e_it, Fts5DocPosEntry{
-                               .rowid = rowid,
-                               .is_delete = true,
-                               .has_payload = false,
-                               .positions = {},
-                           });
+    if (it != data_.pending_delta.end()) {
+      auto& entries = it->second;
+      const auto e_it = std::ranges::lower_bound(
+          entries, rowid, std::less<>{}, [](const Fts5DocPosEntry& e) noexcept { return e.rowid; });
+      if (e_it != entries.end() && e_it->rowid == rowid) {
+        if (undo != nullptr) {
+          PendingDeltaUndo rec{};
+          rec.key = key;
+          rec.old_entry = Fts5DocPosEntry{
+              .rowid = e_it->rowid,
+              .is_delete = e_it->is_delete,
+              .has_payload = e_it->has_payload,
+              .positions = std::move(e_it->positions),
+          };
+          undo->pending_entries.push_back(std::move(rec));
+        }
+        e_it->is_delete = true;
+        e_it->has_payload = false;
+        e_it->positions.clear();
+      } else {
+        if (undo != nullptr) {
+          PendingDeltaUndo rec{};
+          rec.key = key;
+          undo->pending_entries.push_back(std::move(rec));
+        }
+        entries.insert(e_it, Fts5DocPosEntry{
+                                 .rowid = rowid,
+                                 .is_delete = true,
+                                 .has_payload = false,
+                                 .positions = {},
+                             });
+      }
+      continue;
     }
+    if (undo != nullptr) {
+      PendingDeltaUndo rec{};
+      rec.key = key;
+      undo->pending_entries.push_back(std::move(rec));
+    }
+    auto& entries = data_.pending_delta[key];
+    entries.push_back(Fts5DocPosEntry{
+        .rowid = rowid,
+        .is_delete = true,
+        .has_payload = false,
+        .positions = {},
+    });
   }
 }
 
@@ -1324,17 +1680,29 @@ void Fts5Table::IndexDocument(std::int64_t rowid, std::vector<SqlValue> values,
       const auto cnt = static_cast<std::uint32_t>(toks.size());
       col_counts_out[c] = cnt;
       total_toks += cnt;
-      data_.col_token_totals[c] += cnt;
     }
     col_tokens[c] = std::move(toks);
   }
 
-  AddTokensToLiveIndex(rowid, col_tokens);
-  AddDocumentTokensToSegmentPostings(rowid, col_tokens, unindexed_, options_.detail,
-                                     options_.prefix_lengths, data_.pending_delta);
+  RowMutationUndo* undo = BeginRowMutationUndo(rowid);
+  if (rowid >= data_.next_rowid && rowid < (std::numeric_limits<std::int64_t>::max)()) {
+    data_.next_rowid = rowid + 1;
+  }
+  for (std::size_t c = 0U; c < num_cols; ++c) {
+    if (!unindexed_[c]) {
+      data_.col_token_totals[c] += col_counts_out[c];
+    }
+  }
   ++data_.total_docs;
   data_.averages_dirty = true;
+
+  AddTokensToLiveIndex(rowid, col_tokens, undo);
+  RecordPendingInsert(rowid, col_tokens, undo);
   if (options_.columnsize) {
+    if (undo != nullptr) {
+      undo->doc_sizes_touched = true;
+      undo->old_doc_size_node = data_.doc_sizes.extract(rowid);
+    }
     data_.doc_sizes.insert_or_assign(rowid, col_counts_out);
   }
 
@@ -1343,6 +1711,10 @@ void Fts5Table::IndexDocument(std::int64_t rowid, std::vector<SqlValue> values,
     doc.values = std::move(values);
     doc.tokens = std::move(col_tokens);
     doc.total_tokens = total_toks;
+    if (undo != nullptr) {
+      undo->docs_touched = true;
+      undo->old_doc_node = data_.docs.extract(rowid);
+    }
     data_.docs.insert_or_assign(rowid, std::move(doc));
   }
 }
@@ -1352,6 +1724,7 @@ void Fts5Table::RemoveDocument(std::int64_t rowid) {
   if (it == data_.docs.end()) {
     return;
   }
+  RowMutationUndo* undo = BeginRowMutationUndo(rowid);
   const Fts5StoredDoc& doc = it->second;
   if (data_.total_docs > 0U) {
     --data_.total_docs;
@@ -1367,12 +1740,22 @@ void Fts5Table::RemoveDocument(std::int64_t rowid) {
       data_.col_token_totals[c] = 0U;
     }
   }
-  RemoveTokensFromLiveIndex(rowid, doc.tokens);
-  RecordPendingDelete(rowid, doc.tokens);
-  data_.doc_sizes.erase(rowid);
+  RemoveTokensFromLiveIndex(rowid, doc.tokens, undo);
+  RecordPendingDelete(rowid, doc.tokens, undo);
+  if (undo != nullptr) {
+    undo->doc_sizes_touched = true;
+    undo->old_doc_size_node = data_.doc_sizes.extract(rowid);
+  } else {
+    data_.doc_sizes.erase(rowid);
+  }
   data_.averages_dirty = true;
   if (options_.content_mode == Fts5ContentMode::Internal) {
-    data_.docs.erase(it);
+    if (undo != nullptr) {
+      undo->docs_touched = true;
+      undo->old_doc_node = data_.docs.extract(it);
+    } else {
+      data_.docs.erase(it);
+    }
   }
 }
 
@@ -1381,23 +1764,31 @@ void Fts5Table::RemoveContentlessDocument(std::int64_t rowid, std::span<const Sq
   std::vector<std::vector<Fts5Token>> col_tokens(num_cols);
   for (std::size_t c = 0U; c < num_cols; ++c) {
     const std::string text = c < values.size() ? SqlValueToFts5Text(values[c]) : std::string{};
-    auto toks = TokenizeFts5Text(tokenizer_, text);
+    col_tokens[c] = TokenizeFts5Text(tokenizer_, text);
+  }
+
+  RowMutationUndo* undo = BeginRowMutationUndo(rowid);
+  for (std::size_t c = 0U; c < num_cols; ++c) {
     if (!unindexed_[c]) {
-      const std::uint64_t cnt = toks.size();
+      const std::uint64_t cnt = col_tokens[c].size();
       if (data_.col_token_totals[c] >= cnt) {
         data_.col_token_totals[c] -= cnt;
       } else {
         data_.col_token_totals[c] = 0U;
       }
     }
-    col_tokens[c] = std::move(toks);
   }
   if (data_.total_docs > 0U) {
     --data_.total_docs;
   }
-  RemoveTokensFromLiveIndex(rowid, col_tokens);
-  RecordPendingDelete(rowid, col_tokens);
-  data_.doc_sizes.erase(rowid);
+  RemoveTokensFromLiveIndex(rowid, col_tokens, undo);
+  RecordPendingDelete(rowid, col_tokens, undo);
+  if (undo != nullptr) {
+    undo->doc_sizes_touched = true;
+    undo->old_doc_size_node = data_.doc_sizes.extract(rowid);
+  } else {
+    data_.doc_sizes.erase(rowid);
+  }
   data_.averages_dirty = true;
 }
 

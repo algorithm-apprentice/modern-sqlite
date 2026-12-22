@@ -10,6 +10,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <variant>
 #include <vector>
 
 #include "fts5_format.hpp"
@@ -51,17 +53,6 @@ struct Fts5StoredDoc {
   Fts5StoredDoc(Fts5StoredDoc&&) noexcept = default;
   Fts5StoredDoc& operator=(Fts5StoredDoc&&) noexcept = default;
   ~Fts5StoredDoc() = default;
-
-  [[nodiscard]] Fts5StoredDoc Clone() const {
-    Fts5StoredDoc copy{};
-    copy.values.reserve(values.size());
-    for (const SqlValue& v : values) {
-      copy.values.push_back(v.Clone());
-    }
-    copy.tokens = tokens;
-    copy.total_tokens = total_tokens;
-    return copy;
-  }
 };
 
 [[nodiscard]] Result<SqlValue> EncodeFts5MatchDescriptor(std::size_t num_cols,
@@ -93,32 +84,10 @@ struct Fts5TableData {
   Fts5TableData() = default;
   Fts5TableData(const Fts5TableData&) = delete;
   Fts5TableData& operator=(const Fts5TableData&) = delete;
-  Fts5TableData(Fts5TableData&&) noexcept = default;
-  Fts5TableData& operator=(Fts5TableData&&) noexcept = default;
+  // std::map move-construction may allocate a sentinel node on MSVC STL, so do not force noexcept.
+  Fts5TableData(Fts5TableData&&) = default;
+  Fts5TableData& operator=(Fts5TableData&&) = default;
   ~Fts5TableData() = default;
-
-  [[nodiscard]] Fts5TableData Clone() const {
-    Fts5TableData copy{};
-    for (const auto& [rid, doc] : docs) {
-      copy.docs.emplace(rid, doc.Clone());
-    }
-    copy.index = index;
-    copy.doc_sizes = doc_sizes;
-    copy.total_docs = total_docs;
-    copy.col_token_totals = col_token_totals;
-    copy.next_rowid = next_rowid;
-    copy.config = config;
-    copy.structure = structure;
-    copy.segments = segments;
-    copy.pending_delta = pending_delta;
-    copy.averages_dirty = averages_dirty;
-    copy.external_content_exists = external_content_exists;
-    copy.external_content_error = external_content_error;
-    copy.load_corruption_error = load_corruption_error;
-    copy.persisted_integrity_error = persisted_integrity_error;
-    copy.strict_orphan_error = strict_orphan_error;
-    return copy;
-  }
 };
 
 class Fts5Table final : public VirtualTable, public std::enable_shared_from_this<Fts5Table> {
@@ -167,12 +136,183 @@ class Fts5Table final : public VirtualTable, public std::enable_shared_from_this
   [[nodiscard]] std::span<const std::string> col_names() const noexcept { return col_names_; }
 
  private:
-  void AddTokensToLiveIndex(std::int64_t rowid, std::span<const std::vector<Fts5Token>> col_tokens);
+  struct IndexTermUndo {
+    std::string term{};
+    // Non-empty iff the entire map node was extracted when removing this rowid.
+    Fts5InvertedIndex::node_type extracted_node{};
+    // Previous postings for `rowid` (empty if `rowid` had no postings for `term`).
+    std::vector<Fts5Posting> old_postings{};
+
+    IndexTermUndo() = default;
+    IndexTermUndo(const IndexTermUndo&) = delete;
+    IndexTermUndo& operator=(const IndexTermUndo&) = delete;
+    IndexTermUndo(IndexTermUndo&&) noexcept = default;
+    IndexTermUndo& operator=(IndexTermUndo&&) noexcept = default;
+    ~IndexTermUndo() = default;
+  };
+
+  struct PendingDeltaUndo {
+    std::string key{};
+    // Non-empty iff the entire map node was extracted when removing this rowid.
+    Fts5SegmentPostings::node_type extracted_node{};
+    // Previous entry for `rowid` (nullopt if `rowid` had no entry for `key`).
+    std::optional<Fts5DocPosEntry> old_entry{};
+
+    PendingDeltaUndo() = default;
+    PendingDeltaUndo(const PendingDeltaUndo&) = delete;
+    PendingDeltaUndo& operator=(const PendingDeltaUndo&) = delete;
+    PendingDeltaUndo(PendingDeltaUndo&&) noexcept = default;
+    PendingDeltaUndo& operator=(PendingDeltaUndo&&) noexcept = default;
+    ~PendingDeltaUndo() = default;
+  };
+
+  struct RowMutationUndo {
+    std::int64_t rowid = 0;
+    std::uint64_t old_total_docs = 0U;
+    std::vector<std::uint64_t> old_col_token_totals{};
+    std::int64_t old_next_rowid = 1;
+    bool old_averages_dirty = false;
+    bool docs_touched = false;
+    std::map<std::int64_t, Fts5StoredDoc>::node_type old_doc_node{};
+    bool doc_sizes_touched = false;
+    std::map<std::int64_t, std::vector<std::uint32_t>>::node_type old_doc_size_node{};
+    std::vector<IndexTermUndo> index_entries{};
+    std::vector<PendingDeltaUndo> pending_entries{};
+
+    RowMutationUndo() = default;
+    RowMutationUndo(const RowMutationUndo&) = delete;
+    RowMutationUndo& operator=(const RowMutationUndo&) = delete;
+    RowMutationUndo(RowMutationUndo&&) noexcept = default;
+    RowMutationUndo& operator=(RowMutationUndo&&) noexcept = default;
+    ~RowMutationUndo() = default;
+  };
+
+  struct FlushPendingUndo {
+    Fts5StructureRecord old_structure{};
+    bool old_averages_dirty = false;
+    std::optional<std::uint32_t> added_segid{};
+    // Heap-boxed so moving FlushPendingUndo never move-constructs std::map (allocates on MSVC).
+    std::unique_ptr<Fts5SegmentPostings> moved_pending_delta{};
+
+    FlushPendingUndo() = default;
+    FlushPendingUndo(const FlushPendingUndo&) = delete;
+    FlushPendingUndo& operator=(const FlushPendingUndo&) = delete;
+    FlushPendingUndo(FlushPendingUndo&&) noexcept = default;
+    FlushPendingUndo& operator=(FlushPendingUndo&&) noexcept = default;
+    ~FlushPendingUndo() = default;
+  };
+
+  struct SegmentMergeUndo {
+    Fts5StructureRecord old_structure{};
+    bool old_averages_dirty = false;
+    std::optional<std::uint32_t> added_segid{};
+    std::vector<std::map<std::uint32_t, Fts5SegmentPostings>::node_type> removed_segments{};
+
+    SegmentMergeUndo() = default;
+    SegmentMergeUndo(const SegmentMergeUndo&) = delete;
+    SegmentMergeUndo& operator=(const SegmentMergeUndo&) = delete;
+    SegmentMergeUndo(SegmentMergeUndo&&) noexcept = default;
+    SegmentMergeUndo& operator=(SegmentMergeUndo&&) noexcept = default;
+    ~SegmentMergeUndo() = default;
+  };
+
+  struct OptimizeUndo {
+    Fts5StructureRecord old_structure{};
+    bool old_averages_dirty = false;
+    std::optional<Error> old_persisted_integrity_error{};
+    std::optional<Error> old_strict_orphan_error{};
+    // Original maps swapped via std::map::swap() so rollback is zero-allocation and preserves
+    // every vector capacity inside pending_delta for earlier RowMutationUndo entries.
+    std::unique_ptr<Fts5SegmentPostings> old_pending_delta{};
+    std::unique_ptr<std::map<std::uint32_t, Fts5SegmentPostings>> old_segments{};
+
+    OptimizeUndo() = default;
+    OptimizeUndo(const OptimizeUndo&) = delete;
+    OptimizeUndo& operator=(const OptimizeUndo&) = delete;
+    OptimizeUndo(OptimizeUndo&&) noexcept = default;
+    OptimizeUndo& operator=(OptimizeUndo&&) noexcept = default;
+    ~OptimizeUndo() = default;
+  };
+
+  struct SavedDocTokens {
+    std::int64_t rowid = 0;
+    std::vector<std::vector<Fts5Token>> old_tokens{};
+    std::uint32_t old_total_tokens = 0U;
+  };
+
+  struct TableResetUndo {
+    Fts5StructureRecord old_structure{};
+    std::uint64_t old_total_docs = 0U;
+    std::vector<std::uint64_t> old_col_token_totals{};
+    bool old_averages_dirty = false;
+    std::optional<Error> old_load_corruption_error{};
+    std::optional<Error> old_persisted_integrity_error{};
+    std::optional<Error> old_strict_orphan_error{};
+    // Original maps swapped via std::map::swap() so rollback preserves all vector capacities.
+    std::unique_ptr<Fts5InvertedIndex> old_index{};
+    std::unique_ptr<std::map<std::int64_t, std::vector<std::uint32_t>>> old_doc_sizes{};
+    std::unique_ptr<std::map<std::uint32_t, Fts5SegmentPostings>> old_segments{};
+    std::unique_ptr<Fts5SegmentPostings> old_pending_delta{};
+    std::vector<SavedDocTokens> old_doc_tokens{};
+
+    TableResetUndo() = default;
+    TableResetUndo(const TableResetUndo&) = delete;
+    TableResetUndo& operator=(const TableResetUndo&) = delete;
+    TableResetUndo(TableResetUndo&&) noexcept = default;
+    TableResetUndo& operator=(TableResetUndo&&) noexcept = default;
+    ~TableResetUndo() = default;
+  };
+
+  struct AveragesDirtyUndo {
+    bool old_averages_dirty = false;
+  };
+
+  struct ConfigUndo {
+    Fts5ConfigState old_config{};
+    std::uint32_t old_cookie = 0U;
+  };
+
+  struct ExternalContentUndo {
+    std::unique_ptr<std::map<std::int64_t, Fts5StoredDoc>> old_docs{};
+    std::int64_t old_next_rowid = 1;
+    bool old_exists = false;
+    std::optional<Error> old_error{};
+
+    ExternalContentUndo() = default;
+    ExternalContentUndo(const ExternalContentUndo&) = delete;
+    ExternalContentUndo& operator=(const ExternalContentUndo&) = delete;
+    ExternalContentUndo(ExternalContentUndo&&) noexcept = default;
+    ExternalContentUndo& operator=(ExternalContentUndo&&) noexcept = default;
+    ~ExternalContentUndo() = default;
+  };
+
+  using UndoEntry =
+      std::variant<RowMutationUndo, FlushPendingUndo, SegmentMergeUndo, OptimizeUndo,
+                   TableResetUndo, AveragesDirtyUndo, ConfigUndo, ExternalContentUndo>;
+  static_assert(std::is_nothrow_move_constructible_v<UndoEntry>,
+                "UndoEntry must be nothrow move-constructible across all STLs (including MSVC)");
+
+  struct SavepointEntry {
+    int id = 0;
+    std::size_t undo_log_size = 0U;
+    std::size_t shadow_ops_size = 0U;
+  };
+
+  void ApplyUndoEntry(UndoEntry& entry) noexcept;
+  void UnwindUndoLog(std::size_t target_size) noexcept;
+  [[nodiscard]] RowMutationUndo* BeginRowMutationUndo(std::int64_t rowid);
+
+  void AddTokensToLiveIndex(std::int64_t rowid, std::span<const std::vector<Fts5Token>> col_tokens,
+                            RowMutationUndo* undo = nullptr);
   void RemoveTokensFromLiveIndex(std::int64_t rowid,
-                                 std::span<const std::vector<Fts5Token>> col_tokens);
+                                 std::span<const std::vector<Fts5Token>> col_tokens,
+                                 RowMutationUndo* undo = nullptr);
   [[nodiscard]] bool HasCommittedLivePosting(std::string_view prefixed_term,
                                              std::int64_t rowid) const noexcept;
-  void RecordPendingDelete(std::int64_t rowid, std::span<const std::vector<Fts5Token>> col_tokens);
+  void RecordPendingInsert(std::int64_t rowid, std::span<const std::vector<Fts5Token>> col_tokens,
+                           RowMutationUndo* undo = nullptr);
+  void RecordPendingDelete(std::int64_t rowid, std::span<const std::vector<Fts5Token>> col_tokens,
+                           RowMutationUndo* undo = nullptr);
   void IndexDocument(std::int64_t rowid, std::vector<SqlValue> values,
                      std::vector<std::uint32_t>& col_counts_out);
   void RemoveDocument(std::int64_t rowid);
@@ -180,30 +320,18 @@ class Fts5Table final : public VirtualTable, public std::enable_shared_from_this
 
   void EmitEncodedSegmentOps(Fts5EncodedSegment&& enc);
   void EmitDeleteSegmentOps(std::uint32_t segid);
-  [[nodiscard]] Status EmitStructureAndAveragesOps(bool emit_structure, bool emit_averages);
+  [[nodiscard]] Status EmitStructureAndAveragesOps(bool emit_structure, bool emit_averages,
+                                                   bool record_undo = true);
   void TrimEmptyStructureLevels() noexcept;
-  [[nodiscard]] Status MergeLevelIntoNext(std::size_t lvl_idx);
-  [[nodiscard]] Status MaybeRunAutoOrCrisisMerge();
-  [[nodiscard]] Status FlushPendingToLevel0(bool run_auto_merge);
-  [[nodiscard]] Status RunOptimizeCommand();
+  [[nodiscard]] Status MergeLevelIntoNext(std::size_t lvl_idx, bool record_undo = true);
+  [[nodiscard]] Status MaybeRunAutoOrCrisisMerge(bool record_undo = true);
+  [[nodiscard]] Status FlushPendingToLevel0(bool run_auto_merge, bool record_undo = true);
+  [[nodiscard]] Status RunOptimizeCommand(bool record_undo = true);
   [[nodiscard]] Status RunMergeCommand(std::int64_t n_pages);
   [[nodiscard]] Status RunRebuildCommand();
   [[nodiscard]] Status RunDeleteAllCommand();
   [[nodiscard]] Status RunConfigCommand(std::string_view key, const SqlValue& val);
   [[nodiscard]] Status RunIntegrityCheckCommand(bool strict_check);
-
-  struct SavepointEntry {
-    int id = 0;
-    Fts5TableData data{};
-    std::size_t shadow_ops_size = 0U;
-
-    SavepointEntry() = default;
-    SavepointEntry(const SavepointEntry&) = delete;
-    SavepointEntry& operator=(const SavepointEntry&) = delete;
-    SavepointEntry(SavepointEntry&&) noexcept = default;
-    SavepointEntry& operator=(SavepointEntry&&) noexcept = default;
-    ~SavepointEntry() = default;
-  };
 
   std::string table_name_{};
   std::string data_table_name_{};
@@ -217,7 +345,8 @@ class Fts5Table final : public VirtualTable, public std::enable_shared_from_this
   Fts5TableOptions options_{};
   VirtualTableSchema schema_{};
   Fts5TableData data_{};
-  std::optional<Fts5TableData> tx_snapshot_{};
+  bool in_transaction_ = false;
+  std::vector<UndoEntry> undo_log_{};
   std::vector<SavepointEntry> savepoints_{};
   std::vector<VirtualTableShadowWriteOp> shadow_ops_{};
   mutable std::atomic<std::size_t> open_cursors_{0U};

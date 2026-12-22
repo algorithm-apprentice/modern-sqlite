@@ -1,16 +1,23 @@
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/runtime/virtual_table.hpp"
 #include "modern_sqlite/session/write_session.hpp"
 #include "modern_sqlite/text/text.hpp"
+#include "src/runtime/fts5_vtab.hpp"
 #include "tests/support/aligned_allocation.hpp"
 
 // NOLINTBEGIN(modernize-use-std-print)
@@ -69,6 +76,7 @@ struct SweepCase {
   std::string_view label{};
   std::string_view sql{};
   std::size_t max_points = 0U;
+  std::string_view fts5_integrity_table{};
 };
 
 [[nodiscard]] modern_sqlite::Status ExecuteScript(modern_sqlite::WriteSession& session,
@@ -114,7 +122,8 @@ struct SweepCase {
   return true;
 }
 
-[[nodiscard]] bool CheckIntegrity(modern_sqlite::WriteSession& session, std::string_view label) {
+[[nodiscard]] bool CheckIntegrity(modern_sqlite::WriteSession& session, std::string_view label,
+                                  std::string_view fts5_integrity_table = {}) {
   g_counting = false;
   if (!session.autocommit()) {
     const auto rb = ExecuteScript(session, "ROLLBACK;");
@@ -142,7 +151,20 @@ struct SweepCase {
     std::fprintf(stderr, "[%s] integrity_check returned non-ok\n", std::string{label}.c_str());
   }
   [[maybe_unused]] const auto fin = stmt.Finalize();
-  return ok;
+  if (!ok) {
+    return false;
+  }
+  if (!fts5_integrity_table.empty()) {
+    const std::string tbl{fts5_integrity_table};
+    const auto fts_ok = ExecuteScript(
+        session, "INSERT INTO " + tbl + "(" + tbl + ", rank) VALUES('integrity-check', 1);");
+    if (!fts_ok.has_value()) {
+      std::fprintf(stderr, "[%s] fts5 integrity-check failed after OOM: %s\n",
+                   std::string{label}.c_str(), fts_ok.error().ToString().c_str());
+      return false;
+    }
+  }
+  return true;
 }
 
 // Sweeps OOM directly during Step() + Finalize() of a pre-prepared statement so every execution-
@@ -190,7 +212,7 @@ template <typename SetupFn>
       return false;
     }
     const bool triggered = g_oom_triggered;
-    if (!CheckIntegrity(session, spec.label)) {
+    if (!CheckIntegrity(session, spec.label, spec.fts5_integrity_table)) {
       return false;
     }
     if (!triggered) {
@@ -261,7 +283,8 @@ template <typename SetupFn>
                               .sql = "INSERT INTO articles(rowid, title, body) VALUES "
                                      "(4, 'Inverted Index', 'Multi-level LSM segment merging'),"
                                      "(5, 'Query Planner', 'Cost-based join ordering');",
-                              .max_points = 96U},
+                              .max_points = 96U,
+                              .fts5_integrity_table = "articles"},
                     setup)) {
     return false;
   }
@@ -272,30 +295,411 @@ template <typename SetupFn>
                                      "snippet(articles, 1, '<', '>', '...', 8) "
                                      "FROM articles WHERE articles MATCH 'WAL OR JSONB OR search*' "
                                      "ORDER BY rank;",
-                              .max_points = 96U},
+                              .max_points = 96U,
+                              .fts5_integrity_table = "articles"},
                     setup)) {
     return false;
   }
 
   if (!SweepStepOom(SweepCase{.label = "fts5_delete_step",
                               .sql = "DELETE FROM articles WHERE rowid = 2;",
-                              .max_points = 80U},
+                              .max_points = 80U,
+                              .fts5_integrity_table = "articles"},
                     setup)) {
+    return false;
+  }
+
+  if (!SweepStepOom(
+          SweepCase{.label = "fts5_update_replace_in_tx_step",
+                    .sql = "UPDATE OR REPLACE articles SET rowid = 3, title = 'Replaced Engine', "
+                           "body = 'WAL undo log atomic savepoint rollback' WHERE rowid = 1;",
+                    .max_points = 96U,
+                    .fts5_integrity_table = "articles"},
+          [&](modern_sqlite::WriteSession& db) {
+            return setup(db) && ExecNoOom(db, "BEGIN; SAVEPOINT sp_oom;");
+          })) {
+    return false;
+  }
+
+  if (!SweepStepOom(
+          SweepCase{.label = "fts5_automerge_sync_step",
+                    .sql = "INSERT INTO articles(rowid, title, body) VALUES "
+                           "(4, 'Automerge Trigger', 'LSM level merge undo verification');",
+                    .max_points = 96U,
+                    .fts5_integrity_table = "articles"},
+          [&](modern_sqlite::WriteSession& db) {
+            return setup(db) &&
+                   ExecNoOom(db, "INSERT INTO articles(articles, rank) VALUES('automerge', 2);");
+          })) {
     return false;
   }
 
   if (!SweepStepOom(SweepCase{.label = "fts5_optimize_step",
                               .sql = "INSERT INTO articles(articles) VALUES('optimize');",
-                              .max_points = 96U},
+                              .max_points = 96U,
+                              .fts5_integrity_table = "articles"},
                     setup)) {
     return false;
   }
 
-  return SweepStepOom(
-      SweepCase{.label = "fts5_create_table_step",
-                .sql = "CREATE VIRTUAL TABLE ft USING fts5(a, b, tokenize='porter unicode61');",
-                .max_points = 80U},
-      [](modern_sqlite::WriteSession&) { return true; });
+  if (!SweepStepOom(
+          SweepCase{.label = "fts5_create_table_step",
+                    .sql = "CREATE VIRTUAL TABLE ft USING fts5(a, b, tokenize='porter unicode61');",
+                    .max_points = 80U},
+          [](modern_sqlite::WriteSession&) { return true; })) {
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] modern_sqlite::VirtualTableUpdateRequest MakeFts5InsertReq(
+    std::int64_t rowid, std::string_view title, std::string_view body,
+    modern_sqlite::VirtualTableConflictAction action =
+        modern_sqlite::VirtualTableConflictAction::Abort) {
+  modern_sqlite::VirtualTableUpdateRequest req{};
+  req.kind = modern_sqlite::VirtualTableUpdateRequest::Kind::Insert;
+  req.new_rowid = rowid;
+  req.on_conflict = action;
+  req.column_values.push_back(modern_sqlite::SqlValue::Text(std::string{title}));
+  req.column_values.push_back(modern_sqlite::SqlValue::Text(std::string{body}));
+  req.column_values.emplace_back();
+  req.column_values.emplace_back();
+  return req;
+}
+
+[[nodiscard]] modern_sqlite::VirtualTableUpdateRequest MakeFts5CommandReq(
+    std::string_view cmd, modern_sqlite::SqlValue rank_arg = {}) {
+  modern_sqlite::VirtualTableUpdateRequest req{};
+  req.kind = modern_sqlite::VirtualTableUpdateRequest::Kind::Insert;
+  req.column_values.emplace_back();
+  req.column_values.emplace_back();
+  req.column_values.push_back(modern_sqlite::SqlValue::Text(std::string{cmd}));
+  req.column_values.push_back(std::move(rank_arg));
+  return req;
+}
+
+[[nodiscard]] bool VerifyDirectFts5Integrity(modern_sqlite::VirtualTable& tbl,
+                                             std::string_view label, std::size_t fail_at) {
+  g_counting = false;
+  const auto st =
+      tbl.Update(MakeFts5CommandReq("integrity-check", modern_sqlite::SqlValue::Integer(1)));
+  if (!st.has_value()) {
+    std::fprintf(stderr, "[%s] direct integrity-check failed at alloc #%zu: %s\n",
+                 std::string{label}.c_str(), fail_at, st.error().ToString().c_str());
+    return false;
+  }
+  const auto cm = tbl.Commit();
+  return cm.has_value();
+}
+
+// Directly sweeps 100% of execution-time allocations inside Fts5Table undo-log mutations and
+// verifies zero-allocation Rollback()/RollbackTo() under ScopedOomBudget{0}.
+[[nodiscard]] bool TestFts5UndoLogDirectOom() {
+  const auto mod = modern_sqlite::fts5_detail::CreateFts5Module();
+
+  const auto make_seeded_table = [&](bool contentless = false,
+                                     bool external =
+                                         false) -> std::shared_ptr<modern_sqlite::VirtualTable> {
+    g_counting = false;
+    std::vector<std::string_view> args = {"title", "body", "prefix='2'"};
+    if (contentless) {
+      args.push_back("content=''");
+    } else if (external) {
+      args.push_back("content='ext_src'");
+    }
+    auto created = mod->Create("main", "t", args);
+    if (!created.has_value()) {
+      return nullptr;
+    }
+    auto& tbl = **created;
+    if (external) {
+      const std::array<std::pair<std::string_view, std::string_view>, 3> seed_docs = {{
+          {"alpha one", "alpha shared wal search"},
+          {"alpha two", "alpha shared btree page"},
+          {"alpha three", "alpha delta pending"},
+      }};
+      std::vector<modern_sqlite::VirtualTableShadowRow> ext_rows;
+      for (std::size_t i = 0U; i < seed_docs.size(); ++i) {
+        modern_sqlite::VirtualTableShadowRow row{};
+        row.rowid = static_cast<std::int64_t>(i + 1U);
+        row.columns.push_back(modern_sqlite::SqlValue::Text(std::string{seed_docs[i].first}));
+        row.columns.push_back(modern_sqlite::SqlValue::Text(std::string{seed_docs[i].second}));
+        ext_rows.push_back(std::move(row));
+      }
+      if (!tbl.RefreshExternalContent(true, ext_rows).has_value()) {
+        return nullptr;
+      }
+    }
+    if (!tbl.Begin().has_value() ||
+        !tbl.Update(MakeFts5InsertReq(1, "alpha one", "alpha shared wal search")).has_value() ||
+        !tbl.Update(MakeFts5InsertReq(2, "alpha two", "alpha shared btree page")).has_value() ||
+        !tbl.Sync().has_value() || !tbl.Commit().has_value()) {
+      return nullptr;
+    }
+    if (!tbl.Begin().has_value() ||
+        !tbl.Update(MakeFts5InsertReq(3, "alpha three", "alpha delta pending")).has_value() ||
+        !tbl.Sync().has_value() || !tbl.Commit().has_value()) {
+      return nullptr;
+    }
+    return *created;
+  };
+
+  // Part A: Zero-allocation rollback proof (ScopedOomBudget{0}) across DELETE + optimize /
+  // rebuild / delete-all / automerge Sync / config / RefreshExternalContent.
+  {
+    const auto assert_zero_alloc_rb = [&](std::string_view label, modern_sqlite::VirtualTable& tbl,
+                                          std::optional<int> sp_id) -> bool {
+      {
+        const ScopedOomBudget zero_alloc{0U};
+        const auto st = sp_id.has_value() ? tbl.RollbackTo(*sp_id) : tbl.Rollback();
+        if (!st.has_value()) {
+          g_counting = false;
+          std::fprintf(stderr, "[%s] zero-alloc rollback returned error: %s\n",
+                       std::string{label}.c_str(), st.error().ToString().c_str());
+          return false;
+        }
+        if (g_oom_triggered) {
+          g_counting = false;
+          std::fprintf(stderr, "[%s] rollback attempted heap allocation!\n",
+                       std::string{label}.c_str());
+          return false;
+        }
+      }
+      if (sp_id.has_value()) {
+        const ScopedOomBudget zero_alloc{0U};
+        const auto rb = tbl.Rollback();
+        if (!rb.has_value() || g_oom_triggered) {
+          g_counting = false;
+          std::fprintf(stderr, "[%s] outer zero-alloc Rollback() allocated or failed!\n",
+                       std::string{label}.c_str());
+          return false;
+        }
+      }
+      return VerifyDirectFts5Integrity(tbl, label, 0U);
+    };
+
+    // 1. DELETE (shrinks shared term 'alpha' vector) + optimize + zero-alloc Rollback
+    auto t1 = make_seeded_table();
+    if (t1 == nullptr || !t1->Begin().has_value() || !t1->Savepoint(1).has_value()) {
+      return false;
+    }
+    modern_sqlite::VirtualTableUpdateRequest del1{};
+    del1.kind = modern_sqlite::VirtualTableUpdateRequest::Kind::Delete;
+    del1.old_rowid = 1;
+    if (!t1->Update(del1).has_value() ||
+        !t1->Update(MakeFts5InsertReq(4, "alpha four", "alpha pending")).has_value() ||
+        !t1->Update(MakeFts5CommandReq("optimize")).has_value()) {
+      return false;
+    }
+    if (!assert_zero_alloc_rb("zero_alloc_delete_optimize", *t1, 1)) {
+      return false;
+    }
+
+    // 2. DELETE + rebuild + zero-alloc RollbackTo
+    auto t2 = make_seeded_table();
+    if (t2 == nullptr || !t2->Begin().has_value() || !t2->Savepoint(1).has_value() ||
+        !t2->Update(del1).has_value() || !t2->Update(MakeFts5CommandReq("rebuild")).has_value()) {
+      return false;
+    }
+    if (!assert_zero_alloc_rb("zero_alloc_delete_rebuild", *t2, 1)) {
+      return false;
+    }
+
+    // 3. Contentless delete + delete-all + zero-alloc RollbackTo
+    auto t3 = make_seeded_table(/*contentless=*/true);
+    if (t3 == nullptr || !t3->Begin().has_value() || !t3->Savepoint(1).has_value()) {
+      return false;
+    }
+    modern_sqlite::VirtualTableUpdateRequest cl_del{};
+    cl_del.kind = modern_sqlite::VirtualTableUpdateRequest::Kind::Insert;
+    cl_del.new_rowid = 1;
+    cl_del.column_values.push_back(modern_sqlite::SqlValue::Text("alpha one"));
+    cl_del.column_values.push_back(modern_sqlite::SqlValue::Text("alpha shared wal search"));
+    cl_del.column_values.push_back(modern_sqlite::SqlValue::Text("delete"));
+    cl_del.column_values.emplace_back();
+    if (!t3->Update(cl_del).has_value() ||
+        !t3->Update(MakeFts5CommandReq("delete-all")).has_value()) {
+      return false;
+    }
+    if (!assert_zero_alloc_rb("zero_alloc_contentless_delete_all", *t3, 1)) {
+      return false;
+    }
+
+    // 4. Automerge Sync (-2) + zero-alloc RollbackTo(-2) + outer zero-alloc Rollback
+    auto t4 = make_seeded_table();
+    if (t4 == nullptr || !t4->Begin().has_value() ||
+        !t4->Update(MakeFts5CommandReq("automerge", modern_sqlite::SqlValue::Integer(2)))
+             .has_value() ||
+        !t4->Update(del1).has_value() ||
+        !t4->Update(MakeFts5InsertReq(4, "alpha four", "automerge trigger")).has_value() ||
+        !t4->Savepoint(-2).has_value() || !t4->Sync().has_value()) {
+      return false;
+    }
+    if (!assert_zero_alloc_rb("zero_alloc_sync_automerge", *t4, -2)) {
+      return false;
+    }
+
+    // 5. External content RefreshExternalContent in-tx + zero-alloc Rollback
+    auto t5 = make_seeded_table(/*contentless=*/false, /*external=*/true);
+    if (t5 == nullptr || !t5->Begin().has_value()) {
+      return false;
+    }
+    std::vector<modern_sqlite::VirtualTableShadowRow> changed;
+    if (!t5->RefreshExternalContent(true, changed).has_value()) {
+      return false;
+    }
+    if (!assert_zero_alloc_rb("zero_alloc_external_refresh", *t5, std::nullopt)) {
+      return false;
+    }
+  }
+
+  // Part B: Complete per-allocation OOM sweep directly on Fts5Table operations (no truncation).
+  // Request objects are built before ScopedOomBudget so only Fts5Table methods are faulted.
+  const auto sweep_direct = [&](std::string_view label, bool contentless, bool external,
+                                auto&& prep_fn, auto&& action_fn) -> bool {
+    std::size_t injected = 0U;
+    for (std::size_t fail_at = 0U; fail_at < 512U; ++fail_at) {
+      auto tbl = make_seeded_table(contentless, external);
+      if (tbl == nullptr) {
+        return false;
+      }
+      if (!tbl->Begin().has_value() || !tbl->Savepoint(1).has_value()) {
+        return false;
+      }
+      // Establish a long heap-allocated rank config before the sweep to catch P0 #3.
+      if (!tbl->Update(MakeFts5CommandReq("rank", modern_sqlite::SqlValue::Text(
+                                                      "bm25(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)")))
+               .has_value() ||
+          !tbl->Update(MakeFts5CommandReq("automerge", modern_sqlite::SqlValue::Integer(2)))
+               .has_value() ||
+          !tbl->Savepoint(2).has_value()) {
+        return false;
+      }
+      auto prepared_input = prep_fn();
+      bool triggered = false;
+      try {
+        const ScopedOomBudget budget{fail_at};
+        [[maybe_unused]] const bool ok = action_fn(*tbl, prepared_input);
+        triggered = g_oom_triggered;
+      } catch (const std::bad_alloc&) {
+        g_counting = false;
+        std::fprintf(stderr, "[%s] UNCAUGHT std::bad_alloc at #%zu!\n", std::string{label}.c_str(),
+                     fail_at);
+        return false;
+      }
+      // Rollback under zero-alloc budget MUST succeed with zero allocations even after mid-op OOM!
+      {
+        const ScopedOomBudget zero_alloc{0U};
+        const auto rb2 = tbl->RollbackTo(2);
+        const auto rb = tbl->Rollback();
+        if (!rb2.has_value() || !rb.has_value() || g_oom_triggered) {
+          g_counting = false;
+          std::fprintf(stderr, "[%s] post-OOM rollback failed or allocated at #%zu!\n",
+                       std::string{label}.c_str(), fail_at);
+          return false;
+        }
+      }
+      if (!VerifyDirectFts5Integrity(*tbl, label, fail_at)) {
+        return false;
+      }
+      if (!triggered) {
+        break;
+      }
+      ++injected;
+    }
+    if (injected == 0U) {
+      std::fprintf(stderr, "[%s] direct OOM sweep never triggered!\n", std::string{label}.c_str());
+      return false;
+    }
+    return true;
+  };
+
+  if (!sweep_direct(
+          "direct_update_replace", false, false,
+          []() {
+            modern_sqlite::VirtualTableUpdateRequest req{};
+            req.kind = modern_sqlite::VirtualTableUpdateRequest::Kind::Update;
+            req.old_rowid = 1;
+            req.new_rowid = 2;
+            req.on_conflict = modern_sqlite::VirtualTableConflictAction::Replace;
+            req.column_values.push_back(modern_sqlite::SqlValue::Text("alpha replaced"));
+            req.column_values.push_back(modern_sqlite::SqlValue::Text("wal undo btree"));
+            req.column_values.emplace_back();
+            req.column_values.emplace_back();
+            return req;
+          },
+          [](modern_sqlite::VirtualTable& tbl,
+             const modern_sqlite::VirtualTableUpdateRequest& req) {
+            return tbl.Update(req).has_value();
+          })) {
+    return false;
+  }
+  if (!sweep_direct(
+          "direct_sync_automerge", false, false,
+          []() { return MakeFts5InsertReq(4, "alpha four", "new segment merge"); },
+          [](modern_sqlite::VirtualTable& tbl,
+             const modern_sqlite::VirtualTableUpdateRequest& req) {
+            return tbl.Update(req).has_value() && tbl.Sync().has_value();
+          })) {
+    return false;
+  }
+  if (!sweep_direct(
+          "direct_optimize_with_pending", false, false,
+          []() {
+            return std::pair{MakeFts5InsertReq(4, "alpha four", "pending opt"),
+                             MakeFts5CommandReq("optimize")};
+          },
+          [](modern_sqlite::VirtualTable& tbl, const auto& reqs) {
+            return tbl.Update(reqs.first).has_value() && tbl.Update(reqs.second).has_value();
+          })) {
+    return false;
+  }
+  if (!sweep_direct(
+          "direct_rebuild", false, false, []() { return MakeFts5CommandReq("rebuild"); },
+          [](modern_sqlite::VirtualTable& tbl,
+             const modern_sqlite::VirtualTableUpdateRequest& req) {
+            return tbl.Update(req).has_value();
+          })) {
+    return false;
+  }
+  if (!sweep_direct(
+          "direct_delete_all", true, false, []() { return MakeFts5CommandReq("delete-all"); },
+          [](modern_sqlite::VirtualTable& tbl,
+             const modern_sqlite::VirtualTableUpdateRequest& req) {
+            return tbl.Update(req).has_value();
+          })) {
+    return false;
+  }
+  if (!sweep_direct(
+          "direct_config_rank", false, false,
+          []() {
+            return MakeFts5CommandReq(
+                "rank", modern_sqlite::SqlValue::Text("bm25(10.0, 20.0, 30.0, 40.0, 50.0, 60.0)"));
+          },
+          [](modern_sqlite::VirtualTable& tbl,
+             const modern_sqlite::VirtualTableUpdateRequest& req) {
+            return tbl.Update(req).has_value();
+          })) {
+    return false;
+  }
+  if (!sweep_direct(
+          "direct_refresh_external", false, true,
+          []() {
+            std::vector<modern_sqlite::VirtualTableShadowRow> rows;
+            modern_sqlite::VirtualTableShadowRow row{};
+            row.rowid = 10;
+            row.columns.push_back(modern_sqlite::SqlValue::Text("fresh external title"));
+            row.columns.push_back(modern_sqlite::SqlValue::Text("fresh external body"));
+            rows.push_back(std::move(row));
+            return rows;
+          },
+          [](modern_sqlite::VirtualTable& tbl,
+             const std::vector<modern_sqlite::VirtualTableShadowRow>& rows) {
+            return tbl.RefreshExternalContent(true, rows).has_value();
+          })) {
+    return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -368,6 +772,9 @@ int main() {
       return 1;
     }
     if (!TestFts5BinaryLsmOom()) {
+      return 1;
+    }
+    if (!TestFts5UndoLogDirectOom()) {
       return 1;
     }
     return 0;

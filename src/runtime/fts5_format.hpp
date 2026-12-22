@@ -219,6 +219,16 @@ struct Fts5EncodedSegment {
 [[nodiscard]] Result<Fts5InvertedIndex> MaterializeMainInvertedIndex(
     const Fts5SegmentPostings& merged_live, Fts5DetailMode detail);
 
+// Per-document prefixed term -> sorted (col_index, position) list built for segment insertion.
+using Fts5DocTermPositions =
+    std::map<std::string, std::vector<std::pair<std::uint32_t, std::uint32_t>>, std::less<>>;
+
+// Builds per-document entries (main index '0' + configured prefix indexes '1'..'k') from a
+// single document's tokenized columns without mutating any segment map.
+[[nodiscard]] Fts5DocTermPositions BuildDocumentSegmentTermMap(
+    std::span<const std::vector<Fts5Token>> col_tokens, const std::vector<bool>& unindexed,
+    Fts5DetailMode detail, std::span<const std::uint32_t> prefix_lengths);
+
 // Populates per-document entries (main index '0' + configured prefix indexes '1'..'k') into a
 // postings map for a single document's tokenized columns.
 void AddDocumentTokensToSegmentPostings(std::int64_t rowid,

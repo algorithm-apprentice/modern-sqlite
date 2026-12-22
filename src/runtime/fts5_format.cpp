@@ -1500,12 +1500,11 @@ Result<Fts5InvertedIndex> MaterializeMainInvertedIndex(const Fts5SegmentPostings
   return std::unexpected(Error::OutOfMemory());
 }
 
-void AddDocumentTokensToSegmentPostings(std::int64_t rowid,
-                                        std::span<const std::vector<Fts5Token>> col_tokens,
-                                        const std::vector<bool>& unindexed, Fts5DetailMode detail,
-                                        std::span<const std::uint32_t> prefix_lengths,
-                                        Fts5SegmentPostings& out) {
-  std::map<std::string, std::vector<std::pair<std::uint32_t, std::uint32_t>>, std::less<>> doc_map;
+Fts5DocTermPositions BuildDocumentSegmentTermMap(std::span<const std::vector<Fts5Token>> col_tokens,
+                                                 const std::vector<bool>& unindexed,
+                                                 Fts5DetailMode detail,
+                                                 std::span<const std::uint32_t> prefix_lengths) {
+  Fts5DocTermPositions doc_map;
 
   const auto record_term = [&](std::string_view prefixed_term, std::uint32_t col,
                                std::uint32_t pos) {
@@ -1550,7 +1549,16 @@ void AddDocumentTokensToSegmentPostings(std::int64_t rowid,
       }
     }
   }
+  return doc_map;
+}
 
+void AddDocumentTokensToSegmentPostings(std::int64_t rowid,
+                                        std::span<const std::vector<Fts5Token>> col_tokens,
+                                        const std::vector<bool>& unindexed, Fts5DetailMode detail,
+                                        std::span<const std::uint32_t> prefix_lengths,
+                                        Fts5SegmentPostings& out) {
+  Fts5DocTermPositions doc_map =
+      BuildDocumentSegmentTermMap(col_tokens, unindexed, detail, prefix_lengths);
   for (auto& [key, positions] : doc_map) {
     auto& entries = out[key];
     const auto it = std::ranges::lower_bound(

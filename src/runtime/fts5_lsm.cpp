@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <new>
 #include <optional>
 #include <ranges>
@@ -10,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "fts5_format.hpp"
@@ -118,7 +120,8 @@ Status Fts5Table::LoadPersistedShadowState(const VirtualTableShadowSnapshot& sna
   const std::size_t num_cols = col_names_.size();
   data_ = Fts5TableData{};
   data_.col_token_totals.assign(num_cols, 0U);
-  tx_snapshot_.reset();
+  in_transaction_ = false;
+  undo_log_.clear();
   savepoints_.clear();
   shadow_ops_.clear();
 
@@ -439,6 +442,7 @@ Status Fts5Table::RefreshExternalContent(bool exists, std::span<const VirtualTab
   }
   const std::size_t num_cols = col_names_.size();
   std::map<std::int64_t, Fts5StoredDoc> next_docs;
+  std::int64_t next_next_rowid = data_.next_rowid;
   if (exists && !error.has_value()) {
     for (const VirtualTableShadowRow& row : rows) {
       Fts5StoredDoc doc{};
@@ -456,14 +460,26 @@ Status Fts5Table::RefreshExternalContent(bool exists, std::span<const VirtualTab
         doc.tokens[c] = std::move(toks);
       }
       next_docs.insert_or_assign(row.rowid, std::move(doc));
-      if (row.rowid >= data_.next_rowid && row.rowid < (std::numeric_limits<std::int64_t>::max)()) {
-        data_.next_rowid = row.rowid + 1;
+      if (row.rowid >= next_next_rowid && row.rowid < (std::numeric_limits<std::int64_t>::max)()) {
+        next_next_rowid = row.rowid + 1;
       }
     }
   }
+  if (in_transaction_) {
+    auto old_docs_box = std::make_unique<std::map<std::int64_t, Fts5StoredDoc>>();
+    undo_log_.reserve(undo_log_.size() + 1U);
+    ExternalContentUndo rec{};
+    rec.old_docs = std::move(old_docs_box);
+    rec.old_docs->swap(data_.docs);
+    rec.old_next_rowid = data_.next_rowid;
+    rec.old_exists = data_.external_content_exists;
+    rec.old_error = std::move(data_.external_content_error);
+    undo_log_.emplace_back(std::move(rec));
+  }
   data_.external_content_exists = exists;
   data_.external_content_error = std::move(error);
-  data_.docs = std::move(next_docs);
+  data_.docs.swap(next_docs);
+  data_.next_rowid = next_next_rowid;
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -525,7 +541,8 @@ void Fts5Table::EmitDeleteSegmentOps(std::uint32_t segid) {
   });
 }
 
-Status Fts5Table::EmitStructureAndAveragesOps(bool emit_structure, bool emit_averages) {
+Status Fts5Table::EmitStructureAndAveragesOps(bool emit_structure, bool emit_averages,
+                                              bool record_undo) {
   if (emit_averages) {
     auto avg_buf = EncodeFts5AveragesRecord(data_.total_docs, data_.col_token_totals);
     if (!avg_buf.has_value()) {
@@ -533,6 +550,9 @@ Status Fts5Table::EmitStructureAndAveragesOps(bool emit_structure, bool emit_ave
     }
     std::vector<SqlValue> avg_cols;
     avg_cols.push_back(SqlValue::Blob(std::move(*avg_buf)));
+    if (record_undo && in_transaction_ && data_.averages_dirty) {
+      undo_log_.emplace_back(AveragesDirtyUndo{.old_averages_dirty = true});
+    }
     shadow_ops_.push_back(VirtualTableShadowWriteOp{
         .target_table = data_table_name_,
         .kind = VirtualTableShadowWriteOp::Kind::Upsert,
@@ -568,24 +588,24 @@ void Fts5Table::TrimEmptyStructureLevels() noexcept {
   }
 }
 
-Status Fts5Table::MergeLevelIntoNext(std::size_t lvl_idx) {
+Status Fts5Table::MergeLevelIntoNext(std::size_t lvl_idx, bool record_undo) {
   if (lvl_idx >= data_.structure.levels.size() ||
       data_.structure.levels[lvl_idx].segments.empty()) {
     return {};
   }
-  Fts5LevelDesc& src_lvl = data_.structure.levels[lvl_idx];
+  const Fts5LevelDesc& src_lvl_ro = data_.structure.levels[lvl_idx];
   std::vector<std::uint32_t> consumed_segids;
   std::vector<const Fts5SegmentPostings*> inputs;
-  inputs.reserve(src_lvl.segments.size() + 1U);
+  inputs.reserve(src_lvl_ro.segments.size() + 1U);
 
-  for (const Fts5SegmentDesc& seg : std::views::reverse(src_lvl.segments)) {
+  for (const Fts5SegmentDesc& seg : std::views::reverse(src_lvl_ro.segments)) {
     consumed_segids.push_back(seg.segid);
     const auto seg_it = data_.segments.find(seg.segid);
     if (seg_it != data_.segments.end()) {
       inputs.push_back(&seg_it->second);
     }
   }
-  const bool absorb_partial_output = src_lvl.n_merge > 0U &&
+  const bool absorb_partial_output = src_lvl_ro.n_merge > 0U &&
                                      lvl_idx + 1U < data_.structure.levels.size() &&
                                      !data_.structure.levels[lvl_idx + 1U].segments.empty();
   if (absorb_partial_output) {
@@ -595,13 +615,13 @@ Status Fts5Table::MergeLevelIntoNext(std::size_t lvl_idx) {
     if (seg_it != data_.segments.end()) {
       inputs.push_back(&seg_it->second);
     }
-    data_.structure.levels[lvl_idx + 1U].segments.pop_back();
   }
-  src_lvl.n_merge = 0U;
 
   bool has_older_segments = false;
   for (std::size_t l = lvl_idx + 1U; l < data_.structure.levels.size(); ++l) {
-    if (!data_.structure.levels[l].segments.empty()) {
+    const std::size_t remaining = data_.structure.levels[l].segments.size() -
+                                  ((l == lvl_idx + 1U && absorb_partial_output) ? 1U : 0U);
+    if (remaining > 0U) {
       has_older_segments = true;
       break;
     }
@@ -611,20 +631,11 @@ Status Fts5Table::MergeLevelIntoNext(std::size_t lvl_idx) {
     return std::unexpected(std::move(merged.error()));
   }
 
-  std::optional<std::uint32_t> new_segid;
+  std::optional<Fts5EncodedSegment> encoded;
   if (!merged->empty()) {
-    new_segid = AllocateFts5SegmentId(data_.structure);
-  }
-
-  src_lvl.segments.clear();
-  for (const std::uint32_t old_id : consumed_segids) {
-    data_.segments.erase(old_id);
-    EmitDeleteSegmentOps(old_id);
-  }
-
-  if (!merged->empty()) {
-    if (!new_segid.has_value()) {
-      new_segid = AllocateFts5SegmentId(data_.structure);
+    std::optional<std::uint32_t> new_segid = AllocateFts5SegmentId(data_.structure);
+    if (!new_segid.has_value() && !consumed_segids.empty()) {
+      new_segid = *std::ranges::min_element(consumed_segids);
     }
     if (!new_segid.has_value()) {
       return std::unexpected(Fts5Error(ErrorCode::Full, "fts5 segment id space exhausted"));
@@ -633,24 +644,71 @@ Status Fts5Table::MergeLevelIntoNext(std::size_t lvl_idx) {
     if (!enc.has_value()) {
       return std::unexpected(std::move(enc.error()));
     }
-    if (!enc->data_rows.empty()) {
-      if (data_.structure.levels.size() <= lvl_idx + 1U) {
-        data_.structure.levels.resize(lvl_idx + 2U);
+    encoded = std::move(*enc);
+  }
+
+  const bool has_new_segment = encoded.has_value() && !encoded->data_rows.empty();
+  SegmentMergeUndo* merge_undo = nullptr;
+  if (record_undo && in_transaction_) {
+    SegmentMergeUndo rec{};
+    rec.old_structure = data_.structure;
+    rec.old_averages_dirty = data_.averages_dirty;
+    rec.removed_segments.reserve(consumed_segids.size());
+    undo_log_.emplace_back(std::move(rec));
+    merge_undo = &std::get<SegmentMergeUndo>(undo_log_.back());
+  }
+
+  // Pre-allocate destination containers before any destructive mutation so the commit step is
+  // exception-free (if allocation fails here, merge_undo cleanly restores old_structure).
+  if (has_new_segment) {
+    if (data_.structure.levels.size() <= lvl_idx + 1U) {
+      data_.structure.levels.resize(lvl_idx + 2U);
+    }
+    data_.structure.levels[lvl_idx + 1U].segments.reserve(
+        data_.structure.levels[lvl_idx + 1U].segments.size() + 1U);
+  }
+
+  if (absorb_partial_output) {
+    data_.structure.levels[lvl_idx + 1U].segments.pop_back();
+  }
+  data_.structure.levels[lvl_idx].n_merge = 0U;
+  data_.structure.levels[lvl_idx].segments.clear();
+  for (const std::uint32_t old_id : consumed_segids) {
+    if (merge_undo != nullptr) {
+      auto node = data_.segments.extract(old_id);
+      if (!node.empty()) {
+        merge_undo->removed_segments.push_back(std::move(node));
       }
-      data_.structure.levels[lvl_idx + 1U].segments.push_back(Fts5SegmentDesc{
-          .segid = enc->segid,
-          .pgno_first = enc->pgno_first,
-          .pgno_last = enc->pgno_last,
-      });
-      data_.segments.insert_or_assign(enc->segid, std::move(*merged));
-      EmitEncodedSegmentOps(std::move(*enc));
+    } else {
+      data_.segments.erase(old_id);
     }
   }
+
+  if (has_new_segment) {
+    auto [seg_it, _inserted] = data_.segments.try_emplace(encoded->segid);
+    static_cast<void>(_inserted);
+    seg_it->second.swap(*merged);
+    if (merge_undo != nullptr) {
+      merge_undo->added_segid = encoded->segid;
+    }
+    data_.structure.levels[lvl_idx + 1U].segments.push_back(Fts5SegmentDesc{
+        .segid = encoded->segid,
+        .pgno_first = encoded->pgno_first,
+        .pgno_last = encoded->pgno_last,
+    });
+  }
   TrimEmptyStructureLevels();
+
+  for (const std::uint32_t old_id : consumed_segids) {
+    EmitDeleteSegmentOps(old_id);
+  }
+  if (has_new_segment) {
+    EmitEncodedSegmentOps(std::move(*encoded));
+  }
   return {};
 }
 
-Status Fts5Table::MaybeRunAutoOrCrisisMerge() {
+Status Fts5Table::MaybeRunAutoOrCrisisMerge(bool record_undo) {
   const std::uint32_t effective_crisis =
       (data_.config.crisismerge == 0U) ? kFts5DefaultCrisismerge
                                        : std::max<std::uint32_t>(data_.config.crisismerge, 2U);
@@ -659,7 +717,7 @@ Status Fts5Table::MaybeRunAutoOrCrisisMerge() {
     const bool hit_crisis = n_seg >= effective_crisis;
     const bool hit_auto = data_.config.automerge > 0U && n_seg >= data_.config.automerge;
     if (hit_crisis || hit_auto) {
-      if (auto st = MergeLevelIntoNext(lvl); !st.has_value()) {
+      if (auto st = MergeLevelIntoNext(lvl, record_undo); !st.has_value()) {
         return st;
       }
     }
@@ -667,23 +725,19 @@ Status Fts5Table::MaybeRunAutoOrCrisisMerge() {
   return {};
 }
 
-Status Fts5Table::FlushPendingToLevel0(bool run_auto_merge) {
+Status Fts5Table::FlushPendingToLevel0(bool run_auto_merge, bool record_undo) {
   if (data_.pending_delta.empty()) {
     if (data_.averages_dirty) {
-      return EmitStructureAndAveragesOps(/*emit_structure=*/false, /*emit_averages=*/true);
+      return EmitStructureAndAveragesOps(/*emit_structure=*/false, /*emit_averages=*/true,
+                                         record_undo);
     }
     return {};
   }
 
-  auto segid_opt = AllocateFts5SegmentId(data_.structure);
+  const auto segid_opt = AllocateFts5SegmentId(data_.structure);
   if (!segid_opt.has_value()) {
-    if (auto opt = RunOptimizeCommand(); !opt.has_value()) {
-      return opt;
-    }
-    segid_opt = AllocateFts5SegmentId(data_.structure);
-    if (!segid_opt.has_value()) {
-      return std::unexpected(Fts5Error(ErrorCode::Full, "fts5 segment id space exhausted"));
-    }
+    // All segment IDs are occupied; compact all existing segments + pending_delta in one pass.
+    return RunOptimizeCommand(record_undo);
   }
 
   auto enc = EncodeFts5Segment(*segid_opt, data_.pending_delta, options_.detail, data_.config.pgsz);
@@ -691,15 +745,43 @@ Status Fts5Table::FlushPendingToLevel0(bool run_auto_merge) {
     return std::unexpected(std::move(enc.error()));
   }
   if (enc->data_rows.empty()) {
-    data_.pending_delta.clear();
+    if (record_undo && in_transaction_) {
+      auto moved_delta = std::make_unique<Fts5SegmentPostings>();
+      FlushPendingUndo rec{};
+      rec.old_structure = data_.structure;
+      rec.old_averages_dirty = data_.averages_dirty;
+      rec.moved_pending_delta = std::move(moved_delta);
+      undo_log_.reserve(undo_log_.size() + 1U);
+      rec.moved_pending_delta->swap(data_.pending_delta);
+      undo_log_.emplace_back(std::move(rec));
+    } else {
+      data_.pending_delta.clear();
+    }
     if (data_.averages_dirty) {
-      return EmitStructureAndAveragesOps(/*emit_structure=*/false, /*emit_averages=*/true);
+      return EmitStructureAndAveragesOps(/*emit_structure=*/false, /*emit_averages=*/true,
+                                         record_undo);
     }
     return {};
   }
 
+  FlushPendingUndo* flush_undo = nullptr;
+  if (record_undo && in_transaction_) {
+    FlushPendingUndo rec{};
+    rec.old_structure = data_.structure;
+    rec.old_averages_dirty = data_.averages_dirty;
+    undo_log_.emplace_back(std::move(rec));
+    flush_undo = &std::get<FlushPendingUndo>(undo_log_.back());
+  }
+
   if (data_.structure.levels.empty()) {
     data_.structure.levels.emplace_back();
+  }
+  data_.structure.levels[0].segments.reserve(data_.structure.levels[0].segments.size() + 1U);
+  auto [seg_it, _inserted] = data_.segments.try_emplace(enc->segid);
+  static_cast<void>(_inserted);
+  seg_it->second.swap(data_.pending_delta);
+  if (flush_undo != nullptr) {
+    flush_undo->added_segid = enc->segid;
   }
   data_.structure.levels[0].segments.push_back(Fts5SegmentDesc{
       .segid = enc->segid,
@@ -707,32 +789,39 @@ Status Fts5Table::FlushPendingToLevel0(bool run_auto_merge) {
       .pgno_last = enc->pgno_last,
   });
   data_.structure.write_counter += (enc->pgno_last - enc->pgno_first + 1U);
-  data_.segments.insert_or_assign(enc->segid, std::move(data_.pending_delta));
-  data_.pending_delta.clear();
   EmitEncodedSegmentOps(std::move(*enc));
 
   if (run_auto_merge) {
-    if (auto st = MaybeRunAutoOrCrisisMerge(); !st.has_value()) {
+    if (auto st = MaybeRunAutoOrCrisisMerge(record_undo); !st.has_value()) {
       return st;
     }
   }
-  return EmitStructureAndAveragesOps(/*emit_structure=*/true, /*emit_averages=*/true);
+  return EmitStructureAndAveragesOps(/*emit_structure=*/true, /*emit_averages=*/true, record_undo);
 }
 
-Status Fts5Table::RunOptimizeCommand() {
-  if (!data_.pending_delta.empty()) {
-    if (auto fl = FlushPendingToLevel0(/*run_auto_merge=*/false); !fl.has_value()) {
-      return fl;
+Status Fts5Table::RunOptimizeCommand(bool record_undo) {
+  const bool has_pending = !data_.pending_delta.empty();
+  if (!has_pending && data_.structure.TotalSegmentCount() == 0U) {
+    if (!data_.structure.levels.empty()) {
+      if (record_undo && in_transaction_) {
+        OptimizeUndo rec{};
+        rec.old_structure = data_.structure;
+        rec.old_averages_dirty = data_.averages_dirty;
+        rec.old_persisted_integrity_error = data_.persisted_integrity_error;
+        rec.old_strict_orphan_error = data_.strict_orphan_error;
+        undo_log_.emplace_back(std::move(rec));
+      }
+      data_.structure.levels.clear();
     }
-  }
-  if (data_.structure.TotalSegmentCount() == 0U) {
-    data_.structure.levels.clear();
     return EmitStructureAndAveragesOps(/*emit_structure=*/true,
-                                       /*emit_averages=*/data_.averages_dirty);
+                                       /*emit_averages=*/data_.averages_dirty, record_undo);
   }
 
   std::vector<std::uint32_t> old_segids;
   std::vector<const Fts5SegmentPostings*> inputs;
+  if (has_pending) {
+    inputs.push_back(&data_.pending_delta);
+  }
   for (const Fts5LevelDesc& lvl : data_.structure.levels) {
     for (const Fts5SegmentDesc& seg : std::views::reverse(lvl.segments)) {
       old_segids.push_back(seg.segid);
@@ -748,41 +837,70 @@ Status Fts5Table::RunOptimizeCommand() {
     return std::unexpected(std::move(merged.error()));
   }
 
-  const std::size_t target_level = std::max<std::size_t>(1U, data_.structure.levels.size() - 1U);
-  std::optional<std::uint32_t> new_segid;
+  const std::size_t target_level =
+      data_.structure.levels.size() > 1U ? (data_.structure.levels.size() - 1U) : 1U;
+  std::optional<Fts5EncodedSegment> encoded;
   if (!merged->empty()) {
-    new_segid = AllocateFts5SegmentId(data_.structure);
-  }
-
-  data_.structure.levels.clear();
-  data_.segments.clear();
-  for (const std::uint32_t old_id : old_segids) {
-    EmitDeleteSegmentOps(old_id);
-  }
-
-  if (!merged->empty()) {
-    if (!new_segid.has_value()) {
-      new_segid = 1U;
-    }
-    auto enc = EncodeFts5Segment(*new_segid, *merged, options_.detail, data_.config.pgsz);
+    const std::uint32_t new_segid = AllocateFts5SegmentId(data_.structure).value_or(1U);
+    auto enc = EncodeFts5Segment(new_segid, *merged, options_.detail, data_.config.pgsz);
     if (!enc.has_value()) {
       return std::unexpected(std::move(enc.error()));
     }
-    if (!enc->data_rows.empty()) {
-      data_.structure.levels.resize(target_level + 1U);
-      data_.structure.levels[target_level].segments.push_back(Fts5SegmentDesc{
-          .segid = enc->segid,
-          .pgno_first = enc->pgno_first,
-          .pgno_last = enc->pgno_last,
-      });
-      data_.segments.insert_or_assign(enc->segid, std::move(*merged));
-      EmitEncodedSegmentOps(std::move(*enc));
-    }
+    encoded = std::move(*enc);
+  }
+
+  const bool has_new_segment = encoded.has_value() && !encoded->data_rows.empty();
+  std::vector<Fts5LevelDesc> next_levels;
+  std::map<std::uint32_t, Fts5SegmentPostings> next_segments;
+  if (has_new_segment) {
+    next_levels.resize(target_level + 1U);
+    next_levels[target_level].segments.push_back(Fts5SegmentDesc{
+        .segid = encoded->segid,
+        .pgno_first = encoded->pgno_first,
+        .pgno_last = encoded->pgno_last,
+    });
+    auto [seg_it, _inserted] = next_segments.try_emplace(encoded->segid);
+    static_cast<void>(_inserted);
+    seg_it->second.swap(*merged);
+  }
+
+  if (record_undo && in_transaction_) {
+    auto old_pending_box = std::make_unique<Fts5SegmentPostings>();
+    auto old_segments_box = std::make_unique<std::map<std::uint32_t, Fts5SegmentPostings>>();
+    OptimizeUndo rec{};
+    rec.old_structure = data_.structure;
+    rec.old_averages_dirty = data_.averages_dirty;
+    rec.old_persisted_integrity_error = data_.persisted_integrity_error;
+    rec.old_strict_orphan_error = data_.strict_orphan_error;
+    rec.old_pending_delta = std::move(old_pending_box);
+    rec.old_segments = std::move(old_segments_box);
+    undo_log_.reserve(undo_log_.size() + 1U);
+    rec.old_pending_delta->swap(data_.pending_delta);
+    rec.old_segments->swap(data_.segments);
+    undo_log_.emplace_back(std::move(rec));
+  } else {
+    data_.pending_delta.clear();
+    data_.segments.clear();
+  }
+
+  // Exception-free commit of the compacted LSM state.
+  data_.segments.swap(next_segments);
+  data_.structure.levels.swap(next_levels);
+  if (has_pending && has_new_segment) {
+    data_.structure.write_counter += (encoded->pgno_last - encoded->pgno_first + 1U);
   }
   data_.persisted_integrity_error.reset();
   data_.strict_orphan_error.reset();
+
+  for (const std::uint32_t old_id : old_segids) {
+    EmitDeleteSegmentOps(old_id);
+  }
+  if (has_new_segment) {
+    EmitEncodedSegmentOps(std::move(*encoded));
+  }
   return EmitStructureAndAveragesOps(/*emit_structure=*/true,
-                                     /*emit_averages=*/data_.averages_dirty);
+                                     /*emit_averages=*/data_.averages_dirty,
+                                     /*record_undo=*/false);
 }
 
 Status Fts5Table::RunMergeCommand(std::int64_t n_pages) {
@@ -839,15 +957,44 @@ Status Fts5Table::RunRebuildCommand() {
   }
 
   const std::size_t num_cols = col_names_.size();
+  std::vector<std::uint64_t> zero_totals(num_cols, 0U);
+  TableResetUndo* reset_undo = nullptr;
+  if (in_transaction_) {
+    auto old_index_box = std::make_unique<Fts5InvertedIndex>();
+    auto old_doc_sizes_box = std::make_unique<std::map<std::int64_t, std::vector<std::uint32_t>>>();
+    auto old_segments_box = std::make_unique<std::map<std::uint32_t, Fts5SegmentPostings>>();
+    auto old_pending_box = std::make_unique<Fts5SegmentPostings>();
+    TableResetUndo rec{};
+    rec.old_structure = data_.structure;
+    rec.old_total_docs = data_.total_docs;
+    rec.old_averages_dirty = data_.averages_dirty;
+    rec.old_load_corruption_error = data_.load_corruption_error;
+    rec.old_persisted_integrity_error = data_.persisted_integrity_error;
+    rec.old_strict_orphan_error = data_.strict_orphan_error;
+    rec.old_index = std::move(old_index_box);
+    rec.old_doc_sizes = std::move(old_doc_sizes_box);
+    rec.old_segments = std::move(old_segments_box);
+    rec.old_pending_delta = std::move(old_pending_box);
+    rec.old_doc_tokens.reserve(data_.docs.size());
+    undo_log_.reserve(undo_log_.size() + 1U);
+    rec.old_col_token_totals = std::move(data_.col_token_totals);
+    rec.old_index->swap(data_.index);
+    rec.old_doc_sizes->swap(data_.doc_sizes);
+    rec.old_segments->swap(data_.segments);
+    rec.old_pending_delta->swap(data_.pending_delta);
+    undo_log_.emplace_back(std::move(rec));
+    reset_undo = &std::get<TableResetUndo>(undo_log_.back());
+  } else {
+    data_.index.clear();
+    data_.doc_sizes.clear();
+    data_.segments.clear();
+    data_.pending_delta.clear();
+  }
   data_.load_corruption_error.reset();
   data_.persisted_integrity_error.reset();
   data_.strict_orphan_error.reset();
-  data_.index.clear();
-  data_.doc_sizes.clear();
   data_.total_docs = 0U;
-  data_.col_token_totals.assign(num_cols, 0U);
-  data_.segments.clear();
-  data_.pending_delta.clear();
+  data_.col_token_totals = std::move(zero_totals);
   data_.structure.levels.clear();
   data_.structure.write_counter = 0U;
 
@@ -874,19 +1021,32 @@ Status Fts5Table::RunRebuildCommand() {
 
   Fts5SegmentPostings all_postings;
   for (auto& [rid, doc] : data_.docs) {
-    doc.tokens.assign(num_cols, {});
-    doc.total_tokens = 0U;
+    std::vector<std::vector<Fts5Token>> new_tokens(num_cols);
     std::vector<std::uint32_t> col_counts(num_cols, 0U);
+    std::uint32_t new_total_tokens = 0U;
     for (std::size_t c = 0U; c < num_cols; ++c) {
       const std::string text = SqlValueToFts5Text(doc.values[c]);
       auto toks = TokenizeFts5Text(tokenizer_, text);
       if (!unindexed_[c]) {
         const auto cnt = static_cast<std::uint32_t>(toks.size());
         col_counts[c] = cnt;
-        doc.total_tokens += cnt;
-        data_.col_token_totals[c] += cnt;
+        new_total_tokens += cnt;
       }
-      doc.tokens[c] = std::move(toks);
+      new_tokens[c] = std::move(toks);
+    }
+    if (reset_undo != nullptr) {
+      reset_undo->old_doc_tokens.push_back(SavedDocTokens{
+          .rowid = rid,
+          .old_tokens = std::move(doc.tokens),
+          .old_total_tokens = doc.total_tokens,
+      });
+    }
+    doc.tokens = std::move(new_tokens);
+    doc.total_tokens = new_total_tokens;
+    for (std::size_t c = 0U; c < num_cols; ++c) {
+      if (!unindexed_[c]) {
+        data_.col_token_totals[c] += col_counts[c];
+      }
     }
     ++data_.total_docs;
     AddTokensToLiveIndex(rid, doc.tokens);
@@ -922,11 +1082,14 @@ Status Fts5Table::RunRebuildCommand() {
           .pgno_last = enc->pgno_last,
       });
       data_.structure.write_counter = enc->pgno_last - enc->pgno_first + 1U;
-      data_.segments.emplace(1U, std::move(all_postings));
+      auto [seg_it, _inserted] = data_.segments.try_emplace(1U);
+      static_cast<void>(_inserted);
+      seg_it->second.swap(all_postings);
       EmitEncodedSegmentOps(std::move(*enc));
     }
   }
-  return EmitStructureAndAveragesOps(/*emit_structure=*/true, /*emit_averages=*/true);
+  return EmitStructureAndAveragesOps(/*emit_structure=*/true, /*emit_averages=*/true,
+                                     /*record_undo=*/false);
 }
 
 Status Fts5Table::RunDeleteAllCommand() {
@@ -935,15 +1098,41 @@ Status Fts5Table::RunDeleteAllCommand() {
         ErrorCode::Generic,
         "'delete-all' may only be used with a contentless or external content fts5 table"));
   }
+  std::vector<std::uint64_t> zero_totals(col_names_.size(), 0U);
+  if (in_transaction_) {
+    auto old_index_box = std::make_unique<Fts5InvertedIndex>();
+    auto old_doc_sizes_box = std::make_unique<std::map<std::int64_t, std::vector<std::uint32_t>>>();
+    auto old_segments_box = std::make_unique<std::map<std::uint32_t, Fts5SegmentPostings>>();
+    auto old_pending_box = std::make_unique<Fts5SegmentPostings>();
+    TableResetUndo rec{};
+    rec.old_structure = data_.structure;
+    rec.old_total_docs = data_.total_docs;
+    rec.old_averages_dirty = data_.averages_dirty;
+    rec.old_load_corruption_error = data_.load_corruption_error;
+    rec.old_persisted_integrity_error = data_.persisted_integrity_error;
+    rec.old_strict_orphan_error = data_.strict_orphan_error;
+    rec.old_index = std::move(old_index_box);
+    rec.old_doc_sizes = std::move(old_doc_sizes_box);
+    rec.old_segments = std::move(old_segments_box);
+    rec.old_pending_delta = std::move(old_pending_box);
+    undo_log_.reserve(undo_log_.size() + 1U);
+    rec.old_col_token_totals = std::move(data_.col_token_totals);
+    rec.old_index->swap(data_.index);
+    rec.old_doc_sizes->swap(data_.doc_sizes);
+    rec.old_segments->swap(data_.segments);
+    rec.old_pending_delta->swap(data_.pending_delta);
+    undo_log_.emplace_back(std::move(rec));
+  } else {
+    data_.index.clear();
+    data_.doc_sizes.clear();
+    data_.segments.clear();
+    data_.pending_delta.clear();
+  }
   data_.load_corruption_error.reset();
   data_.persisted_integrity_error.reset();
   data_.strict_orphan_error.reset();
-  data_.index.clear();
-  data_.doc_sizes.clear();
   data_.total_docs = 0U;
-  data_.col_token_totals.assign(col_names_.size(), 0U);
-  data_.segments.clear();
-  data_.pending_delta.clear();
+  data_.col_token_totals = std::move(zero_totals);
   data_.structure.levels.clear();
   data_.structure.write_counter = 0U;
 
@@ -967,10 +1156,12 @@ Status Fts5Table::RunDeleteAllCommand() {
         .columns = {},
     });
   }
-  return EmitStructureAndAveragesOps(/*emit_structure=*/true, /*emit_averages=*/true);
+  return EmitStructureAndAveragesOps(/*emit_structure=*/true, /*emit_averages=*/true,
+                                     /*record_undo=*/false);
 }
 
 Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
+  Fts5ConfigState next_config = data_.config;
   SqlValue persisted_val{};
   std::string canonical_key;
   if (AsciiEqualNoCase(key, "pgsz")) {
@@ -979,7 +1170,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
         std::cmp_greater(*iv, kFts5MaxPgsz)) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
     }
-    data_.config.pgsz = static_cast<std::uint32_t>(*iv);
+    next_config.pgsz = static_cast<std::uint32_t>(*iv);
     canonical_key = "pgsz";
     persisted_val = SqlValue::Integer(*iv);
   } else if (AsciiEqualNoCase(key, "automerge")) {
@@ -987,7 +1178,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
     if (!iv.has_value() || *iv < 0 || *iv > 64) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
     }
-    data_.config.automerge = static_cast<std::uint32_t>(*iv);
+    next_config.automerge = static_cast<std::uint32_t>(*iv);
     canonical_key = "automerge";
     persisted_val = SqlValue::Integer(*iv);
   } else if (AsciiEqualNoCase(key, "crisismerge")) {
@@ -995,7 +1186,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
     if (!iv.has_value() || *iv < 0) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
     }
-    data_.config.crisismerge = static_cast<std::uint32_t>(
+    next_config.crisismerge = static_cast<std::uint32_t>(
         std::min<std::int64_t>(*iv, (std::numeric_limits<std::uint32_t>::max)()));
     canonical_key = "crisismerge";
     persisted_val = SqlValue::Integer(*iv);
@@ -1004,7 +1195,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
     if (!iv.has_value() || *iv < 2 || *iv > 16) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
     }
-    data_.config.usermerge = static_cast<std::uint32_t>(*iv);
+    next_config.usermerge = static_cast<std::uint32_t>(*iv);
     canonical_key = "usermerge";
     persisted_val = SqlValue::Integer(*iv);
   } else if (AsciiEqualNoCase(key, "deletemerge")) {
@@ -1012,7 +1203,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
     if (!iv.has_value()) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
     }
-    data_.config.deletemerge = static_cast<std::int32_t>(
+    next_config.deletemerge = static_cast<std::int32_t>(
         std::clamp<std::int64_t>(*iv, (std::numeric_limits<std::int32_t>::min)(),
                                  (std::numeric_limits<std::int32_t>::max)()));
     canonical_key = "deletemerge";
@@ -1022,7 +1213,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
     if (!iv.has_value() || *iv < 0) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
     }
-    data_.config.secure_delete = static_cast<std::uint32_t>(
+    next_config.secure_delete = static_cast<std::uint32_t>(
         std::min<std::int64_t>(*iv, (std::numeric_limits<std::uint32_t>::max)()));
     canonical_key = "secure-delete";
     persisted_val = SqlValue::Integer(*iv);
@@ -1031,12 +1222,22 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
     if (expr.empty()) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
     }
-    data_.config.rank_expr = expr;
+    next_config.rank_expr = expr;
     canonical_key = "rank";
     persisted_val = SqlValue::Text(expr);
   } else {
     return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
   }
+
+  if (in_transaction_) {
+    undo_log_.reserve(undo_log_.size() + 1U);
+    undo_log_.emplace_back(ConfigUndo{
+        .old_config = std::move(data_.config),
+        .old_cookie = data_.structure.cookie,
+    });
+  }
+  data_.config = std::move(next_config);
+  ++data_.structure.cookie;
 
   std::vector<SqlValue> cfg_cols;
   cfg_cols.reserve(2U);
@@ -1048,7 +1249,6 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
       .rowid = 0,
       .columns = std::move(cfg_cols),
   });
-  ++data_.structure.cookie;
   return EmitStructureAndAveragesOps(/*emit_structure=*/true, /*emit_averages=*/false);
 }
 
