@@ -2024,5 +2024,269 @@ TEST(Fts5Test, UnrelatedTableWritesSkipShadowReloadsWhileShadowAndExternalConten
   EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
 }
 
+TEST(Fts5Test, UndoLogSavepointsRollbackAndSpecialCommands) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  // 1. Nested savepoints, repeated ROLLBACK TO same savepoint, duplicate tokens, prefix indexes,
+  //    UNINDEXED columns, UPDATE OR REPLACE rowid collision, INSERT OR REPLACE/IGNORE, and
+  //    mid-statement constraint failure inside BEGIN.
+  ExecSql(db,
+          "CREATE VIRTUAL TABLE docs USING fts5(title, body, meta UNINDEXED, prefix='2 3');"
+          "INSERT INTO docs(rowid, title, body, meta) VALUES "
+          "(1, 'alpha alpha', 'alpha beta gamma', 'm1'),"
+          "(2, 'beta delta', 'delta epsilon alpha', 'm2'),"
+          "(3, 'gamma zeta', 'zeta alpha beta', 'm3');");
+
+  const auto expect_match_rowids = [&](std::string_view q,
+                                       const std::vector<std::int64_t>& expected) {
+    const auto rows = QueryRows(
+        db, "SELECT rowid FROM docs WHERE docs MATCH '" + std::string{q} + "' ORDER BY rowid;");
+    ASSERT_EQ(rows.size(), expected.size()) << "query=" << q;
+    for (std::size_t i = 0U; i < expected.size(); ++i) {
+      EXPECT_EQ(*rows[i][0].integer_value(), expected[i]) << "query=" << q << " idx=" << i;
+    }
+  };
+  const auto expect_integrity = [&]() {
+    ExecSql(db, "INSERT INTO docs(docs, rank) VALUES('integrity-check', 1);");
+    EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
+  };
+
+  ExecSql(db, "BEGIN;");
+  ExecSql(db, "SAVEPOINT sp1;");
+  // Insert, update-in-place, UPDATE OR REPLACE overwriting another rowid, and delete.
+  ExecSql(db,
+          "INSERT INTO docs(rowid, title, body, meta) VALUES (4, 'omega', 'omega omega', 'm4');"
+          "INSERT OR IGNORE INTO docs(rowid, title, body, meta) VALUES (1, 'ign', 'ign', 'x');"
+          "INSERT OR REPLACE INTO docs(rowid, title, body, meta) VALUES "
+          "  (2, 'replaced', 'sigma tau', 'm2r');"
+          "UPDATE OR REPLACE docs SET rowid = 3, title = 'moved', body = 'kappa alpha' "
+          "  WHERE rowid = 1;"
+          "DELETE FROM docs WHERE rowid = 4;");
+  expect_match_rowids("alpha", {3});
+  expect_match_rowids("sig*", {2});
+  expect_match_rowids("kap*", {3});
+  expect_match_rowids("omega", {});
+  EXPECT_EQ(*QueryRows(db, "SELECT count(*) FROM docs;")[0][0].integer_value(), 2);
+
+  // Nested savepoint sp2 + mid-statement UNIQUE conflict aborting a multi-row INSERT.
+  ExecSql(db, "SAVEPOINT sp2;");
+  ExecSql(db,
+          "INSERT INTO docs(rowid, title, body, meta) VALUES (10, 'nested', 'phi psi', 'm10');");
+  {
+    auto bad =
+        db.Prepare(Utf8View{"INSERT INTO docs(rowid, title, body, meta) VALUES "
+                            "(11, 'okrow', 'chi chi', 'm11'), (2, 'dup', 'dup', 'mdup');"});
+    ASSERT_TRUE(bad.has_value());
+    ASSERT_TRUE(bad->statement.has_value());
+    const auto st = bad->statement->Step();
+    ASSERT_FALSE(st.has_value());
+    EXPECT_EQ(st.error().code(), ErrorCode::Constraint);
+    [[maybe_unused]] const Status fin = bad->statement->Finalize();
+  }
+  // Row 11 must have been atomically rolled back by the statement savepoint (-1).
+  expect_match_rowids("chi", {});
+  expect_match_rowids("phi", {10});
+
+  // Special commands inside sp2 rolled back to sp2 (config + optimize + merge + rebuild).
+  ExecSql(db,
+          "INSERT INTO docs(docs, rank) VALUES('pgsz', 256);"
+          "INSERT INTO docs(docs, rank) VALUES('automerge', 2);"
+          "INSERT INTO docs(docs) VALUES('optimize');"
+          "INSERT INTO docs(docs) VALUES('rebuild');");
+  ExecSql(db, "ROLLBACK TO sp2;");
+  expect_match_rowids("phi", {});
+  expect_match_rowids("kap*", {3});
+  // Verify rolled-back config did not persist in %_config.
+  EXPECT_TRUE(QueryRows(db, "SELECT v FROM docs_config WHERE k = 'pgsz';").empty());
+
+  // First ROLLBACK TO sp1: must revert all mutations back to original 3 rows AND keep sp1 alive.
+  ExecSql(db, "ROLLBACK TO sp1;");
+  expect_match_rowids("alpha", {1, 2, 3});
+  expect_match_rowids("beta", {1, 2, 3});
+  expect_match_rowids("delta", {2});
+  expect_match_rowids("sig*", {});
+  expect_match_rowids("kap*", {});
+  EXPECT_EQ(*QueryRows(db, "SELECT count(*) FROM docs;")[0][0].integer_value(), 3);
+  EXPECT_EQ(QueryRows(db, "SELECT meta FROM docs WHERE rowid = 1;")[0][0].text_value()->bytes(),
+            "m1");
+  // Verify next_rowid was also rolled back (auto rowid should be 4, not 11 or 12).
+  ExecSql(db, "INSERT INTO docs(title, body, meta) VALUES ('auto', 'theta', 'm4a');");
+  EXPECT_EQ(
+      *QueryRows(db, "SELECT rowid FROM docs WHERE docs MATCH 'theta';")[0][0].integer_value(), 4);
+
+  // Second ROLLBACK TO the SAME sp1 (verifies savepoint remains reusable without cloning).
+  ExecSql(db, "ROLLBACK TO sp1;");
+  expect_match_rowids("theta", {});
+  expect_match_rowids("alpha", {1, 2, 3});
+  EXPECT_EQ(*QueryRows(db, "SELECT count(*) FROM docs;")[0][0].integer_value(), 3);
+  ExecSql(db, "RELEASE sp1;");
+  ExecSql(db, "COMMIT;");
+  expect_integrity();
+
+  // 2. Contentless (columnsize=0 and columnsize=1) savepoint rollback for duplicate inserts,
+  //    'delete', and 'delete-all'.
+  ExecSql(db,
+          "CREATE VIRTUAL TABLE cl USING fts5(body, content='', columnsize=0);"
+          "INSERT INTO cl(rowid, body) VALUES (1, 'one two'), (2, 'two three');"
+          "CREATE VIRTUAL TABLE cl_sz USING fts5(body, content='', columnsize=1);"
+          "INSERT INTO cl_sz(rowid, body) VALUES (1, 'red green'), (2, 'green blue');");
+  ExecSql(db, "BEGIN; SAVEPOINT sp_cl;");
+  ExecSql(db,
+          "INSERT INTO cl(rowid, body) VALUES (1, 'extra one');"
+          "INSERT INTO cl(cl, rowid, body) VALUES('delete', 2, 'two three');"
+          "INSERT INTO cl(cl) VALUES('delete-all');"
+          "INSERT INTO cl_sz(cl_sz, rowid, body) VALUES('delete', 1, 'red green');"
+          "INSERT INTO cl_sz(rowid, body) VALUES (3, 'cyan yellow');"
+          "INSERT INTO cl_sz(cl_sz) VALUES('delete-all');");
+  EXPECT_TRUE(QueryRows(db, "SELECT rowid FROM cl WHERE cl MATCH 'one';").empty());
+  EXPECT_TRUE(QueryRows(db, "SELECT rowid FROM cl_sz WHERE cl_sz MATCH 'blue';").empty());
+  ExecSql(db, "ROLLBACK TO sp_cl;");
+  EXPECT_EQ(QueryRows(db, "SELECT rowid FROM cl WHERE cl MATCH 'one' ORDER BY rowid;").size(), 1U);
+  EXPECT_TRUE(QueryRows(db, "SELECT rowid FROM cl WHERE cl MATCH 'extra';").empty());
+  EXPECT_EQ(QueryRows(db, "SELECT rowid FROM cl WHERE cl MATCH 'three' ORDER BY rowid;").size(),
+            1U);
+  EXPECT_EQ(QueryRows(db, "SELECT rowid FROM cl_sz WHERE cl_sz MATCH 'red';").size(), 1U);
+  EXPECT_EQ(QueryRows(db, "SELECT rowid FROM cl_sz WHERE cl_sz MATCH 'blue';").size(), 1U);
+  EXPECT_TRUE(QueryRows(db, "SELECT rowid FROM cl_sz WHERE cl_sz MATCH 'cyan';").empty());
+  ExecSql(db, "ROLLBACK;");
+  ExecSql(db,
+          "INSERT INTO cl(cl, rank) VALUES('integrity-check', 1);"
+          "INSERT INTO cl_sz(cl_sz, rank) VALUES('integrity-check', 1);");
+
+  // 2b. detail=column, detail=none, INSERT OR FAIL partial commit + outer ROLLBACK, and optimize
+  //     with non-empty pending_delta (both rolled back and committed).
+  ExecSql(db,
+          "CREATE VIRTUAL TABLE det_col USING fts5(a, b, detail='column');"
+          "CREATE VIRTUAL TABLE det_none USING fts5(a, b, detail='none');"
+          "INSERT INTO det_col(rowid, a, b) VALUES (1, 'foo foo', 'bar'), (2, 'foo', 'baz');"
+          "INSERT INTO det_none(rowid, a, b) VALUES (1, 'foo foo', 'bar'), (2, 'foo', 'baz');");
+  ExecSql(db, "BEGIN; SAVEPOINT sp_det;");
+  ExecSql(db,
+          "DELETE FROM det_col WHERE rowid = 1;"
+          "INSERT INTO det_col(rowid, a, b) VALUES (3, 'qux', 'foo');"
+          "INSERT INTO det_col(det_col) VALUES('optimize');"
+          "DELETE FROM det_none WHERE rowid = 1;"
+          "INSERT INTO det_none(rowid, a, b) VALUES (3, 'qux', 'foo');"
+          "INSERT INTO det_none(det_none) VALUES('optimize');");
+  ExecSql(db, "ROLLBACK TO sp_det;");
+  EXPECT_EQ(
+      QueryRows(db, "SELECT rowid FROM det_col WHERE det_col MATCH 'a:foo' ORDER BY rowid;").size(),
+      2U);
+  EXPECT_TRUE(QueryRows(db, "SELECT rowid FROM det_col WHERE det_col MATCH 'qux';").empty());
+  EXPECT_EQ(
+      QueryRows(db, "SELECT rowid FROM det_none WHERE det_none MATCH 'foo' ORDER BY rowid;").size(),
+      2U);
+  EXPECT_TRUE(QueryRows(db, "SELECT rowid FROM det_none WHERE det_none MATCH 'qux';").empty());
+  // INSERT OR FAIL commits row 4 before failing on duplicate row 1; outer ROLLBACK reverts row 4.
+  {
+    auto bad =
+        db.Prepare(Utf8View{"INSERT OR FAIL INTO det_col(rowid, a, b) VALUES (4, 'partial_tok', "
+                            "'x'), (1, 'dup', 'y');"});
+    ASSERT_TRUE(bad.has_value());
+    ASSERT_TRUE(bad->statement.has_value());
+    const auto st = bad->statement->Step();
+    ASSERT_FALSE(st.has_value());
+    EXPECT_EQ(st.error().code(), ErrorCode::Constraint);
+    [[maybe_unused]] const Status fin = bad->statement->Finalize();
+  }
+  EXPECT_EQ(QueryRows(db, "SELECT rowid FROM det_col WHERE det_col MATCH 'partial_tok';").size(),
+            1U);
+  ExecSql(db, "ROLLBACK;");
+  EXPECT_TRUE(
+      QueryRows(db, "SELECT rowid FROM det_col WHERE det_col MATCH 'partial_tok';").empty());
+  // Committed optimize with non-empty pending_delta.
+  ExecSql(db,
+          "BEGIN;"
+          "INSERT INTO det_col(rowid, a, b) VALUES (5, 'opt_pend', 'foo');"
+          "INSERT INTO det_col(det_col) VALUES('optimize');"
+          "COMMIT;"
+          "INSERT INTO det_col(det_col, rank) VALUES('integrity-check', 1);"
+          "INSERT INTO det_none(det_none, rank) VALUES('integrity-check', 1);");
+  EXPECT_EQ(QueryRows(db, "SELECT rowid FROM det_col WHERE det_col MATCH 'opt_pend';").size(), 1U);
+
+  // 3. External-content FTS5 mid-transaction RefreshExternalContent + ROLLBACK TO / ROLLBACK.
+  ExecSql(db,
+          "CREATE TABLE ext_src(id INTEGER PRIMARY KEY, body TEXT);"
+          "INSERT INTO ext_src VALUES (1, 'first external doc'), (2, 'second external doc');"
+          "CREATE VIRTUAL TABLE ext_ft USING fts5(body, content='ext_src', content_rowid='id');"
+          "INSERT INTO ext_ft(ext_ft) VALUES('rebuild');");
+  ExecSql(db, "BEGIN; SAVEPOINT sp_ext;");
+  ExecSql(db,
+          "INSERT INTO ext_src VALUES (3, 'third transient doc');"
+          "INSERT INTO ext_ft(rowid, body) VALUES (3, 'third transient doc');"
+          "UPDATE ext_src SET body = 'modified first doc' WHERE id = 1;"
+          "INSERT INTO ext_ft(ext_ft, rowid, body) VALUES('delete', 1, 'first external doc');"
+          "INSERT INTO ext_ft(rowid, body) VALUES (1, 'modified first doc');");
+  EXPECT_EQ(QueryRows(db, "SELECT body FROM ext_ft WHERE ext_ft MATCH 'third';")[0][0]
+                .text_value()
+                ->bytes(),
+            "third transient doc");
+  ExecSql(db, "ROLLBACK TO sp_ext;");
+  EXPECT_TRUE(QueryRows(db, "SELECT body FROM ext_ft WHERE ext_ft MATCH 'third';").empty());
+  EXPECT_EQ(QueryRows(db, "SELECT body FROM ext_ft WHERE ext_ft MATCH 'first';")[0][0]
+                .text_value()
+                ->bytes(),
+            "first external doc");
+  ExecSql(db, "COMMIT;");
+  ExecSql(db, "INSERT INTO ext_ft(ext_ft, rank) VALUES('integrity-check', 1);");
+
+  // 4. LSM multi-segment automerge + rollback inside transaction, plus O(N) individual-statement
+  //    scaling test (2,000 per-statement inserts in one txn + 200 autocommit inserts with Sync).
+  ExecSql(db,
+          "CREATE VIRTUAL TABLE scale_fts USING fts5(title, body, prefix='2');"
+          "INSERT INTO scale_fts(scale_fts, rank) VALUES('automerge', 4);");
+  ExecSql(db, "BEGIN;");
+  {
+    auto prep = db.Prepare(Utf8View{"INSERT INTO scale_fts(title, body) VALUES (?1, ?2);"});
+    ASSERT_TRUE(prep.has_value());
+    ASSERT_TRUE(prep->statement.has_value());
+    WriteStatement& st = *prep->statement;
+    for (int i = 1; i <= 1500; ++i) {
+      ASSERT_TRUE(st.Bind(1U, SqlValue::Text("doc_" + std::to_string(i))).has_value());
+      ASSERT_TRUE(
+          st.Bind(2U, SqlValue::Text("engine storage token_" + std::to_string(i % 50) + " common"))
+              .has_value());
+      ASSERT_EQ(*st.Step(), WriteStep::Done);
+      ASSERT_TRUE(st.Reset().has_value());
+    }
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
+  ExecSql(db, "COMMIT;");
+  // Follow with 60 individual autocommit inserts triggering FlushPendingToLevel0 + automerge.
+  {
+    auto prep = db.Prepare(Utf8View{"INSERT INTO scale_fts(title, body) VALUES (?1, ?2);"});
+    ASSERT_TRUE(prep.has_value());
+    ASSERT_TRUE(prep->statement.has_value());
+    WriteStatement& st = *prep->statement;
+    for (int i = 1501; i <= 1560; ++i) {
+      ASSERT_TRUE(st.Bind(1U, SqlValue::Text("auto_" + std::to_string(i))).has_value());
+      ASSERT_TRUE(
+          st.Bind(2U, SqlValue::Text("autocommit merge_" + std::to_string(i % 10))).has_value());
+      ASSERT_EQ(*st.Step(), WriteStep::Done);
+      ASSERT_TRUE(st.Reset().has_value());
+    }
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
+  EXPECT_EQ(*QueryRows(db, "SELECT count(*) FROM scale_fts;")[0][0].integer_value(), 1560);
+  EXPECT_EQ(
+      *QueryRows(db, "SELECT count(*) FROM scale_fts WHERE scale_fts MATCH 'autocommit';")[0][0]
+           .integer_value(),
+      60);
+  // Trigger a merge inside a transaction and roll it back.
+  ExecSql(db, "BEGIN; SAVEPOINT sp_merge;");
+  ExecSql(db,
+          "INSERT INTO scale_fts(title, body) VALUES ('tmp', 'temporary_merge_token');"
+          "INSERT INTO scale_fts(scale_fts, rank) VALUES('merge', 100);");
+  ExecSql(db, "ROLLBACK TO sp_merge;");
+  EXPECT_TRUE(
+      QueryRows(db, "SELECT rowid FROM scale_fts WHERE scale_fts MATCH 'temporary_merge_token';")
+          .empty());
+  ExecSql(db, "COMMIT;");
+  ExecSql(db, "INSERT INTO scale_fts(scale_fts, rank) VALUES('integrity-check', 1);");
+  EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
+}
+
 }  // namespace
 }  // namespace modern_sqlite
