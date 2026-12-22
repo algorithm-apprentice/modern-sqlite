@@ -481,12 +481,53 @@ sqlite3_int64 ConfigureHardHeapLimit64(sqlite3_int64 limit) noexcept {
 using namespace modern_sqlite;
 using namespace modern_sqlite::c_api_detail;
 
-bool sqlite3_mutex::EnterContended() noexcept {
+std::uint64_t sqlite3_mutex::AllocThreadTag() noexcept {
+  static std::atomic<std::uint64_t> next_tag{1U};
+  return next_tag.fetch_add(1U, std::memory_order_relaxed);
+}
+
+bool sqlite3_mutex::EnterContended(std::uint64_t self) noexcept {
   try {
-    native.lock();
-    return true;
+    std::unique_lock<std::mutex> guard(wait_mutex);
+    ++waiters;
+    struct WaiterScope final {
+      std::uint32_t& count;
+      explicit WaiterScope(std::uint32_t& c) noexcept : count(c) {}
+      WaiterScope(const WaiterScope&) = delete;
+      WaiterScope& operator=(const WaiterScope&) = delete;
+      ~WaiterScope() noexcept { --count; }
+    };
+    const WaiterScope waiter_scope{waiters};
+    while (true) {
+      std::uint64_t cur = owner_tag.load(std::memory_order_relaxed);
+      while ((cur & ~kWaiterBit) == 0U) {
+        const std::uint64_t desired = self | (waiters > 1U ? kWaiterBit : 0U);
+        if (owner_tag.compare_exchange_weak(cur, desired, std::memory_order_acquire,
+                                            std::memory_order_relaxed)) {
+          depth = 1U;
+          return true;
+        }
+      }
+      if ((cur & kWaiterBit) == 0U) {
+        if (!owner_tag.compare_exchange_weak(cur, cur | kWaiterBit, std::memory_order_relaxed,
+                                             std::memory_order_relaxed)) {
+          continue;
+        }
+      }
+      wait_cv.wait(guard);
+    }
   } catch (...) {
     return false;
+  }
+}
+
+void sqlite3_mutex::LeaveContended() noexcept {
+  try {
+    const std::scoped_lock guard(wait_mutex);
+    owner_tag.store(0U, std::memory_order_release);
+    wait_cv.notify_one();
+  } catch (...) {
+    owner_tag.store(0U, std::memory_order_release);
   }
 }
 

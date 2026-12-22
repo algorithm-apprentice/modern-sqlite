@@ -1002,8 +1002,11 @@ struct Vm::Impl {
         last_table_rowid_ == rowid && last_table_fast_row_epoch_ == fast_row_epoch_ &&
         last_table_write_counter_ == column_write_counter_ && pager_ != nullptr &&
         last_table_data_version_ == pager_->data_version()) {
-      if (const PageFrame* const frame = pager_->TryPeekCachedFrame(last_table_leaf_);
-          frame != nullptr) [[likely]] {
+      const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
+      const PageFrame* const frame = fast_cache != nullptr
+                                         ? fast_cache->TryPeekCachedFrameFast(last_table_leaf_)
+                                         : pager_->TryPeekCachedFrame(last_table_leaf_);
+      if (frame != nullptr) [[likely]] {
         const ByteView bytes = frame->bytes();
         if (last_table_payload_offset_ <= bytes.size() &&
             last_table_payload_size_ <= bytes.size() - last_table_payload_offset_) [[likely]] {

@@ -1110,4 +1110,320 @@ TEST(Sqlite3CApiTest, CachedRowPointerAndContendedMutexSemantics) {
   EXPECT_EQ(sqlite3_mutex_held(mtx), 0);
   sqlite3_mutex_free(mtx);
 }
+
+TEST(CApiTest, AtomicRecursiveMutexContentionAndTryEnter) {
+  // Non-recursive fast mutex must reject recursive sqlite3_mutex_try on the same thread.
+  sqlite3_mutex* fast_mtx = sqlite3_mutex_alloc(SQLITE_MUTEX_FAST);
+  ASSERT_NE(fast_mtx, nullptr);
+  EXPECT_EQ(sqlite3_mutex_try(fast_mtx), SQLITE_OK);
+  EXPECT_EQ(sqlite3_mutex_held(fast_mtx), 1);
+  EXPECT_EQ(sqlite3_mutex_try(fast_mtx), SQLITE_BUSY);
+  sqlite3_mutex_leave(fast_mtx);
+  EXPECT_EQ(sqlite3_mutex_notheld(fast_mtx), 1);
+  EXPECT_EQ(sqlite3_mutex_try(fast_mtx), SQLITE_OK);
+  sqlite3_mutex_leave(fast_mtx);
+  sqlite3_mutex_free(fast_mtx);
+
+  // Multi-thread contention + recursive re-entry + immediate post-handoff free.
+  constexpr int kThreads = 4;
+  constexpr int kIters = 2500;
+  sqlite3_mutex* rec_mtx = sqlite3_mutex_alloc(SQLITE_MUTEX_RECURSIVE);
+  ASSERT_NE(rec_mtx, nullptr);
+  int shared_counter = 0;
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&]() {
+      for (int i = 0; i < kIters; ++i) {
+        sqlite3_mutex_enter(rec_mtx);
+        if ((i % 4) == 0) {
+          EXPECT_EQ(sqlite3_mutex_try(rec_mtx), SQLITE_OK);
+          ++shared_counter;
+          sqlite3_mutex_leave(rec_mtx);
+        } else {
+          ++shared_counter;
+        }
+        EXPECT_EQ(sqlite3_mutex_held(rec_mtx), 1);
+        sqlite3_mutex_leave(rec_mtx);
+      }
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+  EXPECT_EQ(shared_counter, kThreads * kIters);
+  EXPECT_EQ(sqlite3_mutex_notheld(rec_mtx), 1);
+  sqlite3_mutex_free(rec_mtx);
+
+  // Handoff + immediate destruction under contention (verifies LeaveContended holds mutex
+  // while signaling wait_cv so waiter cannot destroy mutex prematurely).
+  for (int round = 0; round < 64; ++round) {
+    sqlite3_mutex* handoff = sqlite3_mutex_alloc(SQLITE_MUTEX_RECURSIVE);
+    ASSERT_NE(handoff, nullptr);
+    sqlite3_mutex_enter(handoff);
+    std::atomic<bool> started{false};
+    std::thread destroyer([&]() {
+      started.store(true, std::memory_order_release);
+      sqlite3_mutex_enter(handoff);
+      sqlite3_mutex_leave(handoff);
+      sqlite3_mutex_free(handoff);
+    });
+    while (!started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    sqlite3_mutex_leave(handoff);
+    destroyer.join();
+  }
+}
+
+TEST(CApiTest, FastBindAndResetEdgeCases) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE t(k INTEGER PRIMARY KEY, v INT, tag TEXT);", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+
+  // Overwriting a bound pointer via sqlite3_bind_int64 / sqlite3_bind_text must still invoke
+  // the pointer destructor callback cleanly.
+  sqlite3_stmt* stmt = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT ?1, ?2;", -1, &stmt, nullptr), SQLITE_OK);
+  int destroyed_count = 0;
+  const auto destroy_ptr = [](void* p) { ++(*static_cast<int*>(p)); };
+  ASSERT_EQ(sqlite3_bind_pointer(stmt, 1, &destroyed_count, "test_ptr", destroy_ptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_bind_pointer(stmt, 2, &destroyed_count, "test_ptr", destroy_ptr), SQLITE_OK);
+  EXPECT_EQ(destroyed_count, 0);
+  ASSERT_EQ(sqlite3_bind_int64(stmt, 1, 42), SQLITE_OK);
+  EXPECT_EQ(destroyed_count, 1);
+  ASSERT_EQ(sqlite3_bind_text(stmt, 2, "hello", 5, SQLITE_STATIC), SQLITE_OK);
+  EXPECT_EQ(destroyed_count, 2);
+  ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_int64(stmt, 0), 42);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1)), "hello");
+  ASSERT_EQ(sqlite3_reset(stmt), SQLITE_OK);
+
+  // Dynamically lowering SQLITE_LIMIT_LENGTH after prepare must still be enforced by bind_text.
+  const int prev_limit = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 4);
+  EXPECT_EQ(sqlite3_bind_text(stmt, 2, "12345", 5, SQLITE_STATIC), SQLITE_TOOBIG);
+  EXPECT_EQ(sqlite3_bind_text(stmt, 2, "1234", 4, SQLITE_STATIC), SQLITE_OK);
+  (void)sqlite3_limit(db, SQLITE_LIMIT_LENGTH, prev_limit);
+  ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+
+  // Mid-scan sqlite3_reset on a virtual table (pragma_table_info) must cleanly invoke slow path.
+  sqlite3_stmt* vtab_stmt = nullptr;
+  ASSERT_EQ(
+      sqlite3_prepare_v2(db, "SELECT name FROM pragma_table_info('t');", -1, &vtab_stmt, nullptr),
+      SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(vtab_stmt), SQLITE_ROW);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(vtab_stmt, 0)), "k");
+  ASSERT_EQ(sqlite3_reset(vtab_stmt), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(vtab_stmt), SQLITE_ROW);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(vtab_stmt, 0)), "k");
+  ASSERT_EQ(sqlite3_finalize(vtab_stmt), SQLITE_OK);
+
+  // Mid-row sqlite3_reset when a VM register or cached column_values holds a pointer with a
+  // re-entrant destructor (calling sqlite3_finalize + sqlite3_mutex_leave) must use ResetSlow.
+  struct ReentrantPtrCtx {
+    sqlite3* db = nullptr;
+    sqlite3_stmt* stmt = nullptr;
+    int destroyed = 0;
+  };
+  ReentrantPtrCtx rctx{.db = db, .stmt = nullptr, .destroyed = 0};
+  const auto make_ptr_fn = [](sqlite3_context* ctx, int, sqlite3_value**) {
+    auto* c = static_cast<ReentrantPtrCtx*>(sqlite3_user_data(ctx));
+    sqlite3_result_pointer(ctx, c, "reentrant_ptr", [](void* p) {
+      auto* rc = static_cast<ReentrantPtrCtx*>(p);
+      ++rc->destroyed;
+      if (rc->stmt != nullptr) {
+        (void)sqlite3_finalize(rc->stmt);
+        rc->stmt = nullptr;
+      }
+      sqlite3_mutex_leave(sqlite3_db_mutex(rc->db));
+    });
+  };
+  ASSERT_EQ(sqlite3_create_function_v2(db, "make_reentrant_ptr", 0, SQLITE_UTF8, &rctx, make_ptr_fn,
+                                       nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  // Case A: Pointer held only in VM register (column_values empty).
+  {
+    sqlite3_stmt* ptr_stmt = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT make_reentrant_ptr();", -1, &ptr_stmt, nullptr),
+              SQLITE_OK);
+    rctx.stmt = ptr_stmt;
+    ASSERT_EQ(sqlite3_step(ptr_stmt), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_reset(ptr_stmt), SQLITE_OK);
+    EXPECT_EQ(rctx.destroyed, 1);
+  }
+  // Case B: Pointer also materialized in pStmt->column_values via sqlite3_column_value.
+  {
+    sqlite3_stmt* ptr_stmt = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT make_reentrant_ptr();", -1, &ptr_stmt, nullptr),
+              SQLITE_OK);
+    rctx.stmt = ptr_stmt;
+    ASSERT_EQ(sqlite3_step(ptr_stmt), SQLITE_ROW);
+    ASSERT_NE(sqlite3_column_value(ptr_stmt, 0), nullptr);
+    EXPECT_EQ(sqlite3_reset(ptr_stmt), SQLITE_OK);
+    EXPECT_EQ(rctx.destroyed, 2);
+  }
+
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+
+  // Case C: Custom C-API VFS in WAL mode where xShmLock fires during mid-row sqlite3_reset
+  // and re-entrantly invokes sqlite3_finalize + sqlite3_mutex_leave.
+  struct ShmHookState {
+    sqlite3_vfs* inner = nullptr;
+    sqlite3* db = nullptr;
+    sqlite3_stmt* stmt = nullptr;
+    bool armed = false;
+    int fired = 0;
+  };
+  struct ShmWrapFile {
+    sqlite3_file base;
+    sqlite3_file* inner;
+    ShmHookState* state;
+  };
+  static const sqlite3_io_methods kShmWrapIo = {
+      .iVersion = 2,
+      .xClose = [](sqlite3_file* f) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        const int rc = wf->inner->pMethods->xClose(wf->inner);
+        std::free(wf->inner);
+        wf->inner = nullptr;
+        return rc;
+      },
+      .xRead = [](sqlite3_file* f, void* p, int n, sqlite3_int64 off) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        return wf->inner->pMethods->xRead(wf->inner, p, n, off);
+      },
+      .xWrite = [](sqlite3_file* f, const void* p, int n, sqlite3_int64 off) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        return wf->inner->pMethods->xWrite(wf->inner, p, n, off);
+      },
+      .xTruncate = [](sqlite3_file* f, sqlite3_int64 sz) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        return wf->inner->pMethods->xTruncate(wf->inner, sz);
+      },
+      .xSync = [](sqlite3_file* f, int fl) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        return wf->inner->pMethods->xSync(wf->inner, fl);
+      },
+      .xFileSize = [](sqlite3_file* f, sqlite3_int64* sz) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        return wf->inner->pMethods->xFileSize(wf->inner, sz);
+      },
+      .xLock = [](sqlite3_file* f, int lvl) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        return wf->inner->pMethods->xLock(wf->inner, lvl);
+      },
+      .xUnlock = [](sqlite3_file* f, int lvl) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        return wf->inner->pMethods->xUnlock(wf->inner, lvl);
+      },
+      .xCheckReservedLock = [](sqlite3_file* f, int* out) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        return wf->inner->pMethods->xCheckReservedLock(wf->inner, out);
+      },
+      .xFileControl = [](sqlite3_file* f, int op, void* arg) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        return wf->inner->pMethods->xFileControl(wf->inner, op, arg);
+      },
+      .xSectorSize = [](sqlite3_file* f) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        return wf->inner->pMethods->xSectorSize(wf->inner);
+      },
+      .xDeviceCharacteristics = [](sqlite3_file* f) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        return wf->inner->pMethods->xDeviceCharacteristics(wf->inner);
+      },
+      .xShmMap = [](sqlite3_file* f, int pg, int sz, int ext, void volatile** pp) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        return wf->inner->pMethods->xShmMap(wf->inner, pg, sz, ext, pp);
+      },
+      .xShmLock = [](sqlite3_file* f, int off, int n, int fl) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        if (wf->state->armed && wf->state->stmt != nullptr) {
+          wf->state->armed = false;
+          ++wf->state->fired;
+          sqlite3_stmt* s = wf->state->stmt;
+          wf->state->stmt = nullptr;
+          (void)sqlite3_finalize(s);
+          sqlite3_mutex_leave(sqlite3_db_mutex(wf->state->db));
+        }
+        return wf->inner->pMethods->xShmLock(wf->inner, off, n, fl);
+      },
+      .xShmBarrier =
+          [](sqlite3_file* f) {
+            auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+            wf->inner->pMethods->xShmBarrier(wf->inner);
+          },
+      .xShmUnmap = [](sqlite3_file* f, int del) -> int {
+        auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+        return wf->inner->pMethods->xShmUnmap(wf->inner, del);
+      },
+      .xFetch = nullptr,
+      .xUnfetch = nullptr,
+  };
+  sqlite3_vfs* const default_vfs = sqlite3_vfs_find(nullptr);
+  ASSERT_NE(default_vfs, nullptr);
+  ShmHookState shm_state{.inner = default_vfs, .db = nullptr, .stmt = nullptr};
+  sqlite3_vfs shm_vfs = *default_vfs;
+  shm_vfs.szOsFile = static_cast<int>(sizeof(ShmWrapFile));
+  shm_vfs.zName = "test_reentrant_shm_vfs";
+  shm_vfs.pAppData = &shm_state;
+  shm_vfs.xOpen = [](sqlite3_vfs* vfs, sqlite3_filename name, sqlite3_file* f, int flags,
+                     int* out_flags) -> int {
+    auto* st = static_cast<ShmHookState*>(vfs->pAppData);
+    auto* wf = reinterpret_cast<ShmWrapFile*>(f);
+    wf->base.pMethods = nullptr;
+    wf->state = st;
+    wf->inner =
+        static_cast<sqlite3_file*>(std::calloc(1U, static_cast<std::size_t>(st->inner->szOsFile)));
+    if (wf->inner == nullptr) {
+      return SQLITE_NOMEM;
+    }
+    const int rc = st->inner->xOpen(st->inner, name, wf->inner, flags, out_flags);
+    if (rc != SQLITE_OK) {
+      std::free(wf->inner);
+      wf->inner = nullptr;
+      return rc;
+    }
+    wf->base.pMethods = &kShmWrapIo;
+    return SQLITE_OK;
+  };
+  shm_vfs.xDelete = [](sqlite3_vfs* vfs, const char* name, int sync_dir) -> int {
+    auto* st = static_cast<ShmHookState*>(vfs->pAppData);
+    return st->inner->xDelete(st->inner, name, sync_dir);
+  };
+  shm_vfs.xAccess = [](sqlite3_vfs* vfs, const char* name, int flags, int* out) -> int {
+    auto* st = static_cast<ShmHookState*>(vfs->pAppData);
+    return st->inner->xAccess(st->inner, name, flags, out);
+  };
+  shm_vfs.xFullPathname = [](sqlite3_vfs* vfs, const char* name, int n, char* out) -> int {
+    auto* st = static_cast<ShmHookState*>(vfs->pAppData);
+    return st->inner->xFullPathname(st->inner, name, n, out);
+  };
+  ASSERT_EQ(sqlite3_vfs_register(&shm_vfs, 0), SQLITE_OK);
+  {
+    const TempDbPath wal_path{"wal_reentrant_shm_reset"};
+    sqlite3* wal_db = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(wal_path.path_str().c_str(), &wal_db,
+                              SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, "test_reentrant_shm_vfs"),
+              SQLITE_OK);
+    shm_state.db = wal_db;
+    ASSERT_EQ(sqlite3_exec(wal_db,
+                           "PRAGMA journal_mode=WAL; CREATE TABLE wt(id INTEGER PRIMARY KEY, v "
+                           "INT); INSERT INTO wt VALUES(1, 10), (2, 20);",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_stmt* ws = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(wal_db, "SELECT id, v FROM wt ORDER BY id;", -1, &ws, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(ws), SQLITE_ROW);
+    shm_state.stmt = ws;
+    shm_state.armed = true;
+    EXPECT_EQ(sqlite3_reset(ws), SQLITE_OK);
+    EXPECT_EQ(shm_state.fired, 1);
+    ASSERT_EQ(sqlite3_close(wal_db), SQLITE_OK);
+  }
+  ASSERT_EQ(sqlite3_vfs_unregister(&shm_vfs), SQLITE_OK);
+}
 }  // namespace

@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -35,11 +36,17 @@ struct CAbiMainFileSlot {
 }  // namespace modern_sqlite::c_api_detail
 
 struct sqlite3_mutex final {
-  std::recursive_mutex native{};
+  static constexpr std::uint64_t kWaiterBit = std::uint64_t{1} << 63U;
+
+  // Lower 63 bits hold the owning thread's non-zero tag (0 when unlocked); bit 63 indicates
+  // contended threads waiting on `wait_cv`.
   std::atomic<std::uint64_t> owner_tag{0U};
   std::uint32_t depth = 0U;
   bool recursive = true;
   bool is_static = false;
+  std::mutex wait_mutex{};
+  std::condition_variable wait_cv{};
+  std::uint32_t waiters = 0U;
 
   sqlite3_mutex() = default;
   sqlite3_mutex(bool is_recursive, bool static_owned)
@@ -49,59 +56,80 @@ struct sqlite3_mutex final {
   sqlite3_mutex(sqlite3_mutex&&) = delete;
   sqlite3_mutex& operator=(sqlite3_mutex&&) = delete;
 
+  [[nodiscard]] static std::uint64_t AllocThreadTag() noexcept;
+
   [[nodiscard]] static std::uint64_t CurrentThreadTag() noexcept {
-    static std::atomic<std::uint64_t> next_tag{1U};
-    thread_local const std::uint64_t kTag = next_tag.fetch_add(1U, std::memory_order_relaxed);
-    return kTag;
+    thread_local std::uint64_t tag = 0U;
+    if (tag == 0U) [[unlikely]] {
+      tag = AllocThreadTag();
+    }
+    return tag;
   }
 
-  [[nodiscard]] bool EnterContended() noexcept;
+  [[nodiscard]] bool EnterContended(std::uint64_t self) noexcept;
+  void LeaveContended() noexcept;
 
   [[nodiscard]] bool Enter() noexcept {
-    if (!native.try_lock()) [[unlikely]] {
-      if (!EnterContended()) {
-        return false;
-      }
+    const std::uint64_t self = CurrentThreadTag();
+    std::uint64_t expected = 0U;
+    if (owner_tag.compare_exchange_strong(expected, self, std::memory_order_acquire,
+                                          std::memory_order_relaxed)) [[likely]] {
+      depth = 1U;
+      return true;
     }
-    if (depth++ == 0U) {
-      owner_tag.store(CurrentThreadTag(), std::memory_order_release);
+    if ((expected & ~kWaiterBit) == self) {
+      ++depth;
+      return true;
     }
-    return true;
+    return EnterContended(self);
   }
 
   [[nodiscard]] bool TryEnter() noexcept {
     const std::uint64_t self = CurrentThreadTag();
-    if (!recursive && owner_tag.load(std::memory_order_acquire) == self) {
-      return false;
+    std::uint64_t expected = 0U;
+    if (owner_tag.compare_exchange_strong(expected, self, std::memory_order_acquire,
+                                          std::memory_order_relaxed)) [[likely]] {
+      depth = 1U;
+      return true;
     }
-    if (!native.try_lock()) {
-      return false;
+    if ((expected & ~kWaiterBit) == self) {
+      if (!recursive) {
+        return false;
+      }
+      ++depth;
+      return true;
     }
-    if (depth++ == 0U) {
-      owner_tag.store(self, std::memory_order_release);
-    }
-    return true;
+    return false;
   }
 
-  // Precondition: current thread holds `native` (`depth >= 1U`) and no user callback could have
+  // Precondition: current thread holds the mutex (`depth >= 1U`) and no user callback could have
   // performed an unbalanced `sqlite3_mutex_leave()` on this mutex.
-  void LeaveHeld() noexcept {
-    assert(depth > 0U);
-    if (--depth == 0U) {
-      owner_tag.store(0U, std::memory_order_release);
-    }
-    native.unlock();
-  }
+  void LeaveHeld() noexcept { LeaveHeldWithTag(CurrentThreadTag()); }
 
   void Leave() noexcept {
-    if (!HeldByCurrentThread()) {
+    const std::uint64_t self = CurrentThreadTag();
+    if ((owner_tag.load(std::memory_order_acquire) & ~kWaiterBit) != self) {
       return;
     }
-    LeaveHeld();
+    LeaveHeldWithTag(self);
   }
 
   [[nodiscard]] bool HeldByCurrentThread() const noexcept {
-    return owner_tag.load(std::memory_order_acquire) == CurrentThreadTag();
+    return (owner_tag.load(std::memory_order_acquire) & ~kWaiterBit) == CurrentThreadTag();
+  }
+
+ private:
+  void LeaveHeldWithTag(std::uint64_t self) noexcept {
+    assert(depth > 0U);
+    if (--depth != 0U) [[unlikely]] {
+      return;
+    }
+    std::uint64_t expected = self;
+    if (owner_tag.compare_exchange_strong(expected, 0U, std::memory_order_release,
+                                          std::memory_order_relaxed)) [[likely]] {
+      return;
+    }
+    LeaveContended();
   }
 };
 

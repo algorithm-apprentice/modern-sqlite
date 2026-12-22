@@ -401,6 +401,119 @@ bool PlanLowerer::TryCollectMutationExpressionColumns(std::span<const BoundExpre
   return true;
 }
 
+bool PlanLowerer::TryComputeRequiredDeleteColumns(std::span<const BoundExpressionId> residuals,
+                                                  std::vector<std::uint8_t>& required) const {
+  if (bound_delete_ == nullptr || bound_delete_->target().has_virtual_columns) {
+    return false;
+  }
+  if (!TryCollectMutationExpressionColumns(residuals, required)) {
+    return false;
+  }
+  for (const BoundIndexMaintenance& maintenance : bound_delete_->target().indexes) {
+    if (maintenance.partial_predicate.has_value()) {
+      return false;
+    }
+    for (const BoundIndexTerm& term : maintenance.terms) {
+      if (term.expression.has_value()) {
+        return false;
+      }
+      if (term.column.has_value()) {
+        const ColumnId term_col = *term.column;
+        bool matched_col = false;
+        for (std::size_t col_idx = 0U; col_idx < source_columns_.size(); ++col_idx) {
+          if (source_columns_[col_idx].catalog_column == term_col) {
+            required[col_idx] = 1U;
+            matched_col = true;
+            break;
+          }
+        }
+        if (!matched_col) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool PlanLowerer::TryComputeRequiredUpdateColumns(std::span<const BoundExpressionId> residuals,
+                                                  std::vector<std::uint8_t>& required) const {
+  if (bound_update_ == nullptr || bound_update_->target().has_virtual_columns) {
+    return false;
+  }
+  const BoundMutationTarget& target = bound_update_->target();
+  const auto assignments = bound_update_->assignments();
+  std::vector<BoundExpressionId> roots;
+  roots.reserve(residuals.size() + assignments.size() + 1U);
+  for (const BoundExpressionId pred : residuals) {
+    roots.push_back(pred);
+  }
+  if (const auto rowid_expr = EffectiveMutationExpression(
+          assignments, BoundMutationField{.column = target.rowid_alias, .rowid = true});
+      rowid_expr.has_value()) {
+    roots.push_back(*rowid_expr);
+  }
+  std::vector<std::uint8_t> assigned_target_col(target.columns.size(), 0U);
+  for (std::size_t idx = 0U; idx < target.columns.size(); ++idx) {
+    const BoundMutationColumn& col = target.columns[idx];
+    if (col.generated_kind != GeneratedColumnKind::None || col.rowid_alias) {
+      continue;
+    }
+    if (const auto expr =
+            EffectiveMutationExpression(assignments, BoundMutationField{.column = col.column});
+        expr.has_value()) {
+      roots.push_back(*expr);
+      assigned_target_col[idx] = 1U;
+    }
+  }
+  if (!TryCollectMutationExpressionColumns(roots, required)) {
+    return false;
+  }
+  const auto mark_catalog_column = [&](ColumnId col_id) -> bool {
+    for (std::size_t col_idx = 0U; col_idx < source_columns_.size(); ++col_idx) {
+      if (source_columns_[col_idx].catalog_column == col_id) {
+        required[col_idx] = 1U;
+        return true;
+      }
+    }
+    return false;
+  };
+  for (std::size_t idx = 0U; idx < target.columns.size(); ++idx) {
+    const BoundMutationColumn& col = target.columns[idx];
+    if (col.generated_kind != GeneratedColumnKind::None || col.rowid_alias ||
+        assigned_target_col[idx] != 0U) {
+      continue;
+    }
+    if (!mark_catalog_column(col.column)) {
+      return false;
+    }
+  }
+  for (const MutationIndexCursor& index_cursor : mut_->index_write_cursors) {
+    if (!index_cursor.updated_by_statement) {
+      continue;
+    }
+    const BoundIndexMaintenance& maintenance = target.indexes[index_cursor.target_index];
+    if (maintenance.partial_predicate.has_value()) {
+      return false;
+    }
+    for (const BoundIndexTerm& term : maintenance.terms) {
+      if (term.expression.has_value()) {
+        return false;
+      }
+      if (term.column.has_value()) {
+        const std::optional<std::uint32_t> target_idx = TargetColumnIndex(target, *term.column);
+        if (!target_idx.has_value()) {
+          return false;
+        }
+        if (!target.columns[*target_idx].rowid_alias && !mark_catalog_column(*term.column)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 LoweringResult<void> PlanLowerer::SnapshotMutationRow(
     bool close_cursor, const std::vector<std::uint8_t>* required_columns) {
   if (!read_registers_->cursor.has_value() || !source_rowid_register_.has_value() ||
@@ -515,7 +628,8 @@ std::optional<RegisterId> PlanLowerer::SourceColumnRegister(ColumnId column) con
   return std::nullopt;
 }
 
-LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_row) {
+LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_row,
+                                                      bool rowid_alias_snapshotted) {
   if (!mut_->update_values_first.has_value() || !mut_->update_new_rowid_register.has_value() ||
       !mut_->update_record_register.has_value() || !source_rowid_register_.has_value()) {
     return std::unexpected(InternalFailure("UPDATE replacement resources are incomplete"));
@@ -569,10 +683,23 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
       }
       continue;
     }
+    if (column.rowid_alias) {
+      const std::optional<RegisterId> source = SourceColumnRegister(column.column);
+      if (!rowid_alias_snapshotted || !source.has_value() || AssumeValue(source) != destination) {
+        auto null_const = EnsureNullConstant();
+        if (!null_const.has_value()) {
+          return std::unexpected(null_const.error());
+        }
+        if (auto loaded =
+                Append(LoadConstantInstruction{.constant = *null_const, .output = destination});
+            !loaded.has_value()) {
+          return loaded;
+        }
+      }
+      continue;
+    }
     const auto assignment =
-        column.rowid_alias
-            ? std::nullopt
-            : EffectiveMutationExpression(assignments, BoundMutationField{.column = column.column});
+        EffectiveMutationExpression(assignments, BoundMutationField{.column = column.column});
     if (assignment.has_value()) {
       if (auto emitted = EmitExpression(*assignment, destination); !emitted.has_value()) {
         return emitted;
@@ -648,12 +775,13 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
   });
 }
 
-LoweringResult<void> PlanLowerer::EmitUpdatePoint(Label skip_row) {
+LoweringResult<void> PlanLowerer::EmitUpdatePoint(Label skip_row, bool rowid_alias_snapshotted) {
   if (!mut_->write_cursor.has_value() || !source_rowid_register_.has_value() ||
       !mut_->update_new_rowid_register.has_value() || !mut_->update_record_register.has_value()) {
     return std::unexpected(InternalFailure("UPDATE point mutation resources are incomplete"));
   }
-  if (auto prepared = PrepareUpdateRecord(skip_row); !prepared.has_value()) {
+  if (auto prepared = PrepareUpdateRecord(skip_row, rowid_alias_snapshotted);
+      !prepared.has_value()) {
     return prepared;
   }
   const BoundMutationTarget& target = bound_update_->target();
@@ -704,12 +832,13 @@ LoweringResult<void> PlanLowerer::EmitUpdatePoint(Label skip_row) {
   });
 }
 
-LoweringResult<void> PlanLowerer::EmitPointMutation(PointMutationKind kind, Label skip_row) {
+LoweringResult<void> PlanLowerer::EmitPointMutation(PointMutationKind kind, Label skip_row,
+                                                    bool rowid_alias_snapshotted) {
   switch (kind) {
     case PointMutationKind::Delete:
       return EmitDeletePoint();
     case PointMutationKind::Update:
-      return EmitUpdatePoint(skip_row);
+      return EmitUpdatePoint(skip_row, rowid_alias_snapshotted);
   }
   return std::unexpected(InternalFailure("point mutation kind is invalid"));
 }
@@ -804,14 +933,33 @@ LoweringResult<void> PlanLowerer::EmitMutationExact(const PhysicalMutationAccess
   if (!sought.has_value()) {
     return std::unexpected(sought.error());
   }
-  if (auto snapshot = SnapshotMutationRow(); !snapshot.has_value()) {
+  std::vector<std::uint8_t> exact_required;
+  const bool prune_exact = kind == PointMutationKind::Delete
+                               ? TryComputeRequiredDeleteColumns(access.residuals, exact_required)
+                               : TryComputeRequiredUpdateColumns(access.residuals, exact_required);
+  bool rowid_alias_snapshotted = true;
+  if (prune_exact && kind == PointMutationKind::Update && bound_update_ != nullptr &&
+      bound_update_->target().rowid_alias.has_value() &&
+      bound_update_->target().rowid_alias->value < bound_update_->target().columns.size()) {
+    const ColumnId alias_col =
+        bound_update_->target().columns[bound_update_->target().rowid_alias->value].column;
+    for (std::size_t ci = 0U; ci < source_columns_.size() && ci < exact_required.size(); ++ci) {
+      if (source_columns_[ci].catalog_column == alias_col) {
+        rowid_alias_snapshotted = exact_required[ci] != 0U;
+        break;
+      }
+    }
+  }
+  if (auto snapshot = SnapshotMutationRow(true, prune_exact ? &exact_required : nullptr);
+      !snapshot.has_value()) {
     return snapshot;
   }
   if (auto residuals = EmitMutationPredicates(access.residuals, *rejected);
       !residuals.has_value()) {
     return residuals;
   }
-  if (auto mutated = EmitPointMutation(kind, *rejected); !mutated.has_value()) {
+  if (auto mutated = EmitPointMutation(kind, *rejected, rowid_alias_snapshotted);
+      !mutated.has_value()) {
     return mutated;
   }
   if (auto bound = BindLabel(*rejected); !bound.has_value()) {
@@ -954,40 +1102,8 @@ LoweringResult<void> PlanLowerer::EmitDeleteScan(const PhysicalMutationAccess& a
     }
   }
   std::vector<std::uint8_t> delete_scan_required;
-  bool prune_delete_scan =
-      TryCollectMutationExpressionColumns(access.residuals, delete_scan_required);
-  if (prune_delete_scan && !target.indexes.empty()) {
-    for (const BoundIndexMaintenance& maintenance : target.indexes) {
-      if (maintenance.partial_predicate.has_value()) {
-        prune_delete_scan = false;
-        break;
-      }
-      for (const BoundIndexTerm& term : maintenance.terms) {
-        if (term.expression.has_value()) {
-          prune_delete_scan = false;
-          break;
-        }
-        if (term.column.has_value()) {
-          const ColumnId term_col = *term.column;
-          bool matched_col = false;
-          for (std::size_t col_idx = 0U; col_idx < source_columns_.size(); ++col_idx) {
-            if (source_columns_[col_idx].catalog_column == term_col) {
-              delete_scan_required[col_idx] = 1U;
-              matched_col = true;
-              break;
-            }
-          }
-          if (!matched_col) {
-            prune_delete_scan = false;
-            break;
-          }
-        }
-      }
-      if (!prune_delete_scan) {
-        break;
-      }
-    }
-  }
+  const bool prune_delete_scan =
+      TryComputeRequiredDeleteColumns(access.residuals, delete_scan_required);
   if (auto snapshot =
           SnapshotMutationRow(false, prune_delete_scan ? &delete_scan_required : nullptr);
       !snapshot.has_value()) {
@@ -1171,13 +1287,33 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
       return checked;
     }
   }
-  if (auto snapshot = SnapshotMutationRow(false); !snapshot.has_value()) {
+  std::vector<std::uint8_t> update_scan_required;
+  const bool prune_update_scan =
+      TryComputeRequiredUpdateColumns(access.residuals, update_scan_required);
+  bool rowid_alias_snapshotted = true;
+  if (prune_update_scan && bound_update_ != nullptr &&
+      bound_update_->target().rowid_alias.has_value() &&
+      bound_update_->target().rowid_alias->value < bound_update_->target().columns.size()) {
+    const ColumnId alias_col =
+        bound_update_->target().columns[bound_update_->target().rowid_alias->value].column;
+    for (std::size_t ci = 0U; ci < source_columns_.size() && ci < update_scan_required.size();
+         ++ci) {
+      if (source_columns_[ci].catalog_column == alias_col) {
+        rowid_alias_snapshotted = update_scan_required[ci] != 0U;
+        break;
+      }
+    }
+  }
+  if (auto snapshot =
+          SnapshotMutationRow(false, prune_update_scan ? &update_scan_required : nullptr);
+      !snapshot.has_value()) {
     return snapshot;
   }
   if (auto residuals = EmitMutationPredicates(access.residuals, *advance); !residuals.has_value()) {
     return residuals;
   }
-  if (auto prepared = PrepareUpdateRecord(*advance); !prepared.has_value()) {
+  if (auto prepared = PrepareUpdateRecord(*advance, rowid_alias_snapshotted);
+      !prepared.has_value()) {
     return prepared;
   }
   const BoundMutationTarget& target = bound_update_->target();
@@ -1484,49 +1620,29 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
   if (!row_sought.has_value()) {
     return std::unexpected(row_sought.error());
   }
-  std::vector<std::uint8_t> delete_pass2_required;
-  bool prune_delete_pass2 = false;
-  if (kind == PointMutationKind::Delete && bound_delete_ != nullptr &&
-      !bound_delete_->target().has_virtual_columns) {
-    delete_pass2_required.assign(source_columns_.size(), 0U);
-    prune_delete_pass2 = true;
-    for (const BoundIndexMaintenance& maintenance : bound_delete_->target().indexes) {
-      if (maintenance.partial_predicate.has_value()) {
-        prune_delete_pass2 = false;
-        break;
-      }
-      for (const BoundIndexTerm& term : maintenance.terms) {
-        if (term.expression.has_value()) {
-          prune_delete_pass2 = false;
-          break;
-        }
-        if (term.column.has_value()) {
-          const ColumnId term_col = *term.column;
-          bool matched_col = false;
-          for (std::size_t col_idx = 0U; col_idx < source_columns_.size(); ++col_idx) {
-            if (source_columns_[col_idx].catalog_column == term_col) {
-              delete_pass2_required[col_idx] = 1U;
-              matched_col = true;
-              break;
-            }
-          }
-          if (!matched_col) {
-            prune_delete_pass2 = false;
-            break;
-          }
-        }
-      }
-      if (!prune_delete_pass2) {
+  std::vector<std::uint8_t> pass2_required;
+  const bool prune_pass2 = kind == PointMutationKind::Delete
+                               ? TryComputeRequiredDeleteColumns({}, pass2_required)
+                               : TryComputeRequiredUpdateColumns({}, pass2_required);
+  bool rowid_alias_snapshotted = true;
+  if (prune_pass2 && kind == PointMutationKind::Update && bound_update_ != nullptr &&
+      bound_update_->target().rowid_alias.has_value() &&
+      bound_update_->target().rowid_alias->value < bound_update_->target().columns.size()) {
+    const ColumnId alias_col =
+        bound_update_->target().columns[bound_update_->target().rowid_alias->value].column;
+    for (std::size_t ci = 0U; ci < source_columns_.size() && ci < pass2_required.size(); ++ci) {
+      if (source_columns_[ci].catalog_column == alias_col) {
+        rowid_alias_snapshotted = pass2_required[ci] != 0U;
         break;
       }
     }
   }
-  if (auto snapshot =
-          SnapshotMutationRow(true, prune_delete_pass2 ? &delete_pass2_required : nullptr);
+  if (auto snapshot = SnapshotMutationRow(true, prune_pass2 ? &pass2_required : nullptr);
       !snapshot.has_value()) {
     return snapshot;
   }
-  if (auto mutated = EmitPointMutation(kind, *list_advance); !mutated.has_value()) {
+  if (auto mutated = EmitPointMutation(kind, *list_advance, rowid_alias_snapshotted);
+      !mutated.has_value()) {
     return mutated;
   }
   if (auto jumped = EmitJump(*list_advance); !jumped.has_value()) {
@@ -1652,16 +1768,18 @@ LoweringResult<std::uint32_t> PlanLowerer::EmitMutationIndexKey(
       if (!column_index.has_value()) {
         return std::unexpected(InternalFailure("index maintenance term targets an unknown column"));
       }
-      if (registers.first_values.has_value()) {
-        source =
-            RegisterId{registers.first_values->value() + static_cast<std::uint32_t>(*column_index)};
-      } else {
-        const std::optional<RegisterId> source_register = SourceColumnRegister(*term.column);
-        if (!source_register.has_value()) {
-          return std::unexpected(
-              InternalFailure("index maintenance term has no source snapshot column"));
+      if (!target.columns[*column_index].rowid_alias) {
+        if (registers.first_values.has_value()) {
+          source = RegisterId{registers.first_values->value() +
+                              static_cast<std::uint32_t>(*column_index)};
+        } else {
+          const std::optional<RegisterId> source_register = SourceColumnRegister(*term.column);
+          if (!source_register.has_value()) {
+            return std::unexpected(
+                InternalFailure("index maintenance term has no source snapshot column"));
+          }
+          source = *source_register;
         }
-        source = *source_register;
       }
     } else if (!term.rowid) {
       return std::unexpected(InternalFailure("index maintenance term has no physical source"));
