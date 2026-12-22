@@ -395,6 +395,10 @@ struct CollectedVtabParameters {
 
   const auto ensure_index_writer = [&](CachedShadowTarget& target) -> Result<IndexBtreeWriter*> {
     if (!target.index_writer.has_value()) {
+      if (!target.pk_cmp.has_value()) {
+        return std::unexpected(
+            VtabError(ErrorCode::Internal, "WITHOUT ROWID shadow target missing comparison info"));
+      }
       auto iw = flush_ctx.writer->OpenIndexBtree(PageNumber{target.table->root_page.value},
                                                  *target.pk_cmp);
       if (!iw.has_value()) {
@@ -426,6 +430,10 @@ struct CollectedVtabParameters {
     const CatalogTable& shadow_tbl = *target.table;
 
     if (shadow_tbl.without_rowid) {
+      if (target.pk_idx == nullptr || !target.pk_cmp.has_value()) {
+        return std::unexpected(
+            VtabError(ErrorCode::Internal, "WITHOUT ROWID shadow target metadata is incomplete"));
+      }
       const CatalogIndex& pk_idx = *target.pk_idx;
       const IndexComparisonInfo& pk_cmp = *target.pk_cmp;
       if (op.kind == VirtualTableShadowWriteOp::Kind::DeleteAll) {
