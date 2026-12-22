@@ -838,6 +838,15 @@ bool BtreeWriteSession::TryContainsTableRowIdFast(const FastWriteRootHandle& han
                                           handle.entry_);
 }
 
+bool BtreeWriteSession::TryPeekTableRowFast(const FastWriteRootHandle& handle, std::int64_t rowid,
+                                            std::optional<TableLeafHint> hint, bool& found_out,
+                                            ByteView& local_payload_out,
+                                            TableLeafHint* hint_out) noexcept {
+  return core_ != nullptr && core_->TryValidateFastWriteRoot(handle, true) &&
+         core_->TryPeekTableRowFast(handle.root_page_, rowid, hint, found_out, local_payload_out,
+                                    hint_out, handle.entry_);
+}
+
 bool BtreeWriteSession::TryInsertTableRightmostFast(const FastWriteRootHandle& handle,
                                                     std::int64_t rowid, ByteView payload) noexcept {
   return core_ != nullptr && core_->TryValidateFastWriteRoot(handle, true) &&

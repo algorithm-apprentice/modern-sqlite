@@ -374,7 +374,8 @@ bool Vm::Impl::TryDetachExecutionContextFast() noexcept {
 }
 
 bool Vm::Impl::TryBindInt64Fast(ParameterId parameter, std::int64_t value) noexcept {
-  if (state_ != VmState::Ready || parameter.value() >= parameters_.size()) {
+  if (state_ != VmState::Ready || parameter.value() >= parameters_.size() ||
+      parameters_[parameter.value()].has_pointer()) {
     return false;
   }
   SqlValueAccess::SetInteger(parameters_[parameter.value()], value);
@@ -383,7 +384,7 @@ bool Vm::Impl::TryBindInt64Fast(ParameterId parameter, std::int64_t value) noexc
 
 bool Vm::Impl::TryBindTextFast(ParameterId parameter, std::string_view text) noexcept {
   if (state_ != VmState::Ready || parameter.value() >= parameters_.size() ||
-      text.size() > limits_.maximum_value_bytes) {
+      text.size() > limits_.maximum_value_bytes || parameters_[parameter.value()].has_pointer()) {
     return false;
   }
   SqlValue& dst = parameters_[parameter.value()];
@@ -413,7 +414,13 @@ bool Vm::Impl::TryResetFast() noexcept {
     return true;
   }
   if (state_ == VmState::Row && program_ != nullptr && program_->read_only() &&
-      extra_databases_.empty()) {
+      extra_databases_.empty() && !has_any_aux_capabilities_ &&
+      !statement_temporary_storage_.has_value()) {
+    for (const SqlValue& value : registers_) {
+      if (value.has_pointer()) [[unlikely]] {
+        return false;
+      }
+    }
     ClearExecution();
     program_counter_ = 0;
     executed_instruction_count_ = 0;

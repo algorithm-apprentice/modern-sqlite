@@ -1000,5 +1000,168 @@ TEST(UpsertReturningStrict, NativeBytecodeUpsertReviewerParityRegressions) {
   EXPECT_EQ((std::vector<std::string>{"ok"}), QueryRows(session, "PRAGMA integrity_check"));
 }
 
+TEST(UpsertReturningStrict, PrunedMutationColumnReadsAndMultiAssignInPlaceUpdate) {
+  const TempDatabase db{"pruned_mutation_inplace_update"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+
+  // 1. Multi-assignment UPDATE column pruning + in-place update + cross-column dependencies.
+  Exec(session,
+       "CREATE TABLE u_t(k INTEGER PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, tag TEXT NOT "
+       "NULL)");
+  Exec(session, "BEGIN");
+  for (int i = 1; i <= 40; ++i) {
+    Exec(session, "INSERT INTO u_t VALUES(" + std::to_string(i) + ", " + std::to_string(i * 10) +
+                      ", " + std::to_string(i * 100) + ", 'init_" + std::to_string(i) + "')");
+  }
+  Exec(session, "COMMIT");
+
+  // Verify EXPLAIN prunes unused `tag` and IPK `k` reads for exact UPDATE & UPSERT.
+  {
+    const auto upd_explain =
+        QueryRows(session, "EXPLAIN UPDATE u_t SET a = a + 1, tag = 'new' WHERE k = 5");
+    int read_field_count = 0;
+    for (const std::string& row : upd_explain) {
+      if (row.find("|read_field|") != std::string::npos) {
+        ++read_field_count;
+      }
+    }
+    EXPECT_EQ(read_field_count, 2);  // Reads `a` (for a+1) and `b` (unmodified), NOT `tag` or `k`.
+  }
+  {
+    const auto ups_explain =
+        QueryRows(session,
+                  "EXPLAIN INSERT INTO u_t(k, a, b, tag) VALUES(5, 1, 2, 'z') "
+                  "ON CONFLICT(k) DO UPDATE SET a = u_t.a + excluded.a, b = excluded.b, "
+                  "tag = excluded.tag");
+    int read_field_count = 0;
+    for (const std::string& row : ups_explain) {
+      if (row.find("|read_field|") != std::string::npos) {
+        ++read_field_count;
+      }
+    }
+    EXPECT_EQ(read_field_count, 1);  // Reads ONLY `a`, NOT `k`, `b`, or `tag`.
+  }
+  {
+    // Pure overwrite UPSERT needs ZERO target row reads and zero open_read.
+    const auto pure_ups_explain = QueryRows(
+        session,
+        "EXPLAIN INSERT INTO u_t(k, a, b, tag) VALUES(5, 1, 2, 'z') "
+        "ON CONFLICT(k) DO UPDATE SET a = excluded.a, b = excluded.b, tag = excluded.tag");
+    int read_field_count = 0;
+    int open_read_count = 0;
+    for (const std::string& row : pure_ups_explain) {
+      if (row.find("|read_field|") != std::string::npos) {
+        ++read_field_count;
+      }
+      if (row.find("|open_read|") != std::string::npos) {
+        ++open_read_count;
+      }
+    }
+    EXPECT_EQ(read_field_count, 0);
+    EXPECT_EQ(open_read_count, 0);
+  }
+
+  // Cross-column dependency: b = a + 1 must read OLD `a`, not newly written `a = 999`.
+  Exec(session, "UPDATE u_t SET a = 999, b = a + 1, tag = 'dep1' WHERE k = 1");
+  EXPECT_EQ((std::vector<std::string>{"1|999|11|dep1"}),
+            QueryRows(session, "SELECT k, a, b, tag FROM u_t WHERE k = 1"));
+
+  // Reverse order dependency: a = b + 1, b = 777 (safe in-place because a runs before b).
+  Exec(session, "UPDATE u_t SET b = 777, a = b + 1, tag = 'dep2' WHERE k = 2");
+  EXPECT_EQ((std::vector<std::string>{"2|201|777|dep2"}),
+            QueryRows(session, "SELECT k, a, b, tag FROM u_t WHERE k = 2"));
+
+  // Simultaneous swap: a = b, b = a (must NOT clobber `a` before reading it for `b`).
+  Exec(session, "UPDATE u_t SET a = b, b = a WHERE k = 3");
+  EXPECT_EQ((std::vector<std::string>{"3|300|30|init_3"}),
+            QueryRows(session, "SELECT k, a, b, tag FROM u_t WHERE k = 3"));
+
+  // Reference IPK `k` inside multi-column UPDATE.
+  Exec(session, "UPDATE u_t SET a = k + 5, tag = 'ipk' WHERE k = 4");
+  EXPECT_EQ((std::vector<std::string>{"4|9|400|ipk"}),
+            QueryRows(session, "SELECT k, a, b, tag FROM u_t WHERE k = 4"));
+
+  // One-pass range UPDATE + two-pass rowid-shifting UPDATE.
+  Exec(session, "UPDATE u_t SET a = a + 1, tag = 'rng' WHERE k BETWEEN 5 AND 7");
+  EXPECT_EQ((std::vector<std::string>{"5|51|500|rng", "6|61|600|rng", "7|71|700|rng"}),
+            QueryRows(session, "SELECT k, a, b, tag FROM u_t WHERE k BETWEEN 5 AND 7 ORDER BY k"));
+  Exec(session, "UPDATE u_t SET k = k + 100, a = a + 2, tag = 'shift' WHERE k = 8");
+  EXPECT_EQ((std::vector<std::string>{"108|82|800|shift"}),
+            QueryRows(session, "SELECT k, a, b, tag FROM u_t WHERE k = 108"));
+
+  // 2. UPSERT DO UPDATE: pruned columns, pure overwrite, WHERE target ref, and rowid shift.
+  Exec(session,
+       "INSERT INTO u_t VALUES(5, 10, 999, 'ups1') "
+       "ON CONFLICT(k) DO UPDATE SET a = u_t.a + excluded.a, b = excluded.b, tag = excluded.tag");
+  EXPECT_EQ((std::vector<std::string>{"5|61|999|ups1"}),
+            QueryRows(session, "SELECT k, a, b, tag FROM u_t WHERE k = 5"));
+
+  Exec(session,
+       "INSERT INTO u_t VALUES(6, 111, 222, 'pure') "
+       "ON CONFLICT(k) DO UPDATE SET a = excluded.a, b = excluded.b, tag = excluded.tag");
+  EXPECT_EQ((std::vector<std::string>{"6|111|222|pure"}),
+            QueryRows(session, "SELECT k, a, b, tag FROM u_t WHERE k = 6"));
+
+  // WHERE clause referencing overwritten target column `tag`: must read old `tag`!
+  Exec(session,
+       "INSERT INTO u_t VALUES(6, 0, 0, 'nope') "
+       "ON CONFLICT(k) DO UPDATE SET tag = excluded.tag WHERE u_t.tag = 'mismatch'");
+  EXPECT_EQ((std::vector<std::string>{"6|111|222|pure"}),
+            QueryRows(session, "SELECT k, a, b, tag FROM u_t WHERE k = 6"));
+  Exec(session,
+       "INSERT INTO u_t VALUES(6, 0, 0, 'matched') "
+       "ON CONFLICT(k) DO UPDATE SET tag = excluded.tag WHERE u_t.tag = 'pure'");
+  EXPECT_EQ((std::vector<std::string>{"6|111|222|matched"}),
+            QueryRows(session, "SELECT k, a, b, tag FROM u_t WHERE k = 6"));
+
+  // 3. ALTER TABLE ADD COLUMN DEFAULT '42' missing-value affinity inside UPSERT DO UPDATE.
+  Exec(session, "CREATE TABLE def_t(k INTEGER PRIMARY KEY, v INT)");
+  Exec(session, "INSERT INTO def_t VALUES(1, 10)");
+  Exec(session, "ALTER TABLE def_t ADD COLUMN c INTEGER DEFAULT '42'");
+  Exec(session,
+       "INSERT INTO def_t(k, v, c) VALUES(1, 5, 0) "
+       "ON CONFLICT(k) DO UPDATE SET v = def_t.v + def_t.c, c = def_t.c");
+  EXPECT_EQ((std::vector<std::string>{"1|52|42|integer"}),
+            QueryRows(session, "SELECT k, v, c, typeof(c) FROM def_t WHERE k = 1"));
+
+  // 4. Overflow payload (> 4KB page) UPDATE & UPSERT via unified TryPeekTableRowFast fallback.
+  Exec(session, "CREATE TABLE ovf_t(k INTEGER PRIMARY KEY, v INT NOT NULL, big TEXT NOT NULL)");
+  const std::string big1(6000, 'A');
+  const std::string big2(6500, 'B');
+  Exec(session, "INSERT INTO ovf_t VALUES(1, 10, '" + big1 + "')");
+  Exec(session, "INSERT INTO ovf_t VALUES(2, 20, 'small')");
+  Exec(session, "BEGIN");
+  Exec(session, "UPDATE ovf_t SET v = v + 5 WHERE k = 1");
+  Exec(session, "UPDATE ovf_t SET v = v + 1, big = '" + big2 + "' WHERE k = 2");
+  Exec(session,
+       "INSERT INTO ovf_t VALUES(1, 7, 'shrunk') "
+       "ON CONFLICT(k) DO UPDATE SET v = ovf_t.v + excluded.v, big = excluded.big");
+  Exec(session, "COMMIT");
+  EXPECT_EQ((std::vector<std::string>{"1|22|6", "2|21|6500"}),
+            QueryRows(session, "SELECT k, v, length(big) FROM ovf_t ORDER BY k"));
+
+  // 5. Secondary, partial, and expression indexes + CHECK referencing IPK under pruned
+  // UPDATE/UPSERT.
+  Exec(session, "CREATE TABLE idx_t(k INTEGER PRIMARY KEY, a INT CHECK(k > 0), b TEXT, c INT)");
+  Exec(session, "CREATE INDEX idx_t_a ON idx_t(a)");
+  Exec(session, "CREATE INDEX idx_t_partial ON idx_t(b) WHERE c > 0");
+  Exec(session, "CREATE INDEX idx_t_expr ON idx_t(a + c)");
+  Exec(session, "INSERT INTO idx_t VALUES(1, 10, 'old', 1)");
+  Exec(session, "UPDATE idx_t SET a = a + 5, b = 'mid', c = 2 WHERE k = 1");
+  Exec(session,
+       "INSERT INTO idx_t VALUES(1, 3, 'new', 0) "
+       "ON CONFLICT(k) DO UPDATE SET a = idx_t.a + excluded.a, b = excluded.b, c = excluded.c");
+  EXPECT_EQ((std::vector<std::string>{"1|18|new|0"}),
+            QueryRows(session, "SELECT k, a, b, c FROM idx_t WHERE k = 1"));
+  EXPECT_EQ((std::vector<std::string>{"1"}),
+            QueryRows(session, "SELECT k FROM idx_t WHERE a = 18"));
+  EXPECT_EQ((std::vector<std::string>{}),
+            QueryRows(session, "SELECT k FROM idx_t WHERE b = 'mid' AND c > 0"));
+  EXPECT_EQ((std::vector<std::string>{"1"}),
+            QueryRows(session, "SELECT k FROM idx_t WHERE a + c = 18"));
+
+  EXPECT_EQ((std::vector<std::string>{"ok"}), QueryRows(session, "PRAGMA integrity_check"));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

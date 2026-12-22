@@ -542,13 +542,18 @@ class BtreeWriterCore final {
   [[nodiscard]] bool TryFastTableLeafDeleteBorrowOnly(
       PageNumber root_page, std::int64_t rowid, bool& deleted_out,
       std::optional<TableLeafHint> hint = std::nullopt) noexcept;
+  [[nodiscard]] bool TryLookupTableRowFast(PageNumber root_page, std::int64_t rowid,
+                                           std::optional<TableLeafHint> hint, bool& found_out,
+                                           ByteView* local_payload_out, TableLeafHint* hint_out,
+                                           const FastRootEntry* known_entry) const noexcept;
   [[nodiscard]] bool TryContainsTableRowIdFast(
       PageNumber root_page, std::int64_t rowid, bool& found_out, TableLeafHint* hint_out = nullptr,
       const FastRootEntry* known_entry = nullptr) const noexcept;
   [[nodiscard]] bool TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid,
                                          std::optional<TableLeafHint> hint, bool& found_out,
                                          ByteView& local_payload_out,
-                                         TableLeafHint* hint_out = nullptr) const noexcept;
+                                         TableLeafHint* hint_out = nullptr,
+                                         const FastRootEntry* known_entry = nullptr) const noexcept;
   [[nodiscard]] IndexBtreeWriter::FastMutationStatus TryEncodeAndFastInsertIndex(
       PageNumber root_page, std::span<const SqlValue> values, const IndexComparisonInfo& info,
       std::optional<std::size_t> unique_key_count, const FastRootEntry* known_entry = nullptr,

@@ -804,6 +804,11 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           regs[op.c].set_subtype(st);
           continue;
         }
+        if (SqlValueAccess::IsStaticBorrow(src) &&
+            ValueByteSize(src) <= limits_.maximum_value_bytes) [[likely]] {
+          SqlValueAccess::BorrowStable(regs[op.c], src);
+          continue;
+        }
         if (ValueByteSize(src) <= limits_.maximum_value_bytes) {
           auto copied = SqlValueAccess::Copy(regs[op.c], src);
           if (!copied.has_value()) {
@@ -1848,6 +1853,31 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
       case FastOpCode::OpenRead:
       case FastOpCode::NullRow: {
         step_instruction_count += op.b;
+        if (op.op == FastOpCode::OpenRead &&
+            (op.flags & vm_detail::kFastOpFlagOpenReadTable) != 0U) {
+          RuntimeCursor& rt = cursors_[op.a];
+          if (rt.peek_single_row_eligible && rt.columns.prepared_field_count() == op.c &&
+              !rt.column_cache.bytes &&
+              (writer_ != nullptr || (database_ != nullptr && pager_ != nullptr &&
+                                      pager_->TryPeekCachedFrame(PageNumber(op.d)) != nullptr)))
+              [[likely]] {
+            rt.row_state = RuntimeCursor::RowState::Ordinary;
+            rt.row_bytes = {};
+            rt.column_cache_status = 0U;
+            rt.fast_row_counter = 0U;
+            rt.has_fast_local_row = false;
+            rt.has_fast_rowid = false;
+            rt.fast_columns_ready = false;
+            rt.has_deferred_peek_rowid = false;
+            if (!rt.peek_single_row_active) {
+              rt.peek_single_row_active = true;
+              ++peek_single_row_active_count_;
+            }
+            rt.peek_single_row_rowid.reset();
+            rt.peek_leaf_cache.Reset();
+            continue;
+          }
+        }
         if (op.op == FastOpCode::NullRow && active_batch.cursor_id == op.a) {
           flush_active_batch();
         }
@@ -1868,6 +1898,14 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         step_instruction_count += op.b;
         if (active_batch.cursor_id == op.a) {
           flush_active_batch();
+        }
+        RuntimeCursor& rt = cursors_[op.a];
+        if (rt.peek_single_row_active && rt.IsClosed()) [[likely]] {
+          rt.peek_single_row_active = false;
+          --peek_single_row_active_count_;
+          rt.peek_single_row_rowid.reset();
+          rt.ClearRecordCacheAndBytes();
+          continue;
         }
         if (!ExecFastClose(op, step_instruction_count)) {
           return false;

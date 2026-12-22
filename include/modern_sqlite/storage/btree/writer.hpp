@@ -140,6 +140,10 @@ class BtreeWriteSession final {
   [[nodiscard]] bool TryContainsTableRowIdFast(const FastWriteRootHandle& handle,
                                                std::int64_t rowid, bool& found_out,
                                                TableLeafHint* hint_out = nullptr) noexcept;
+  [[nodiscard]] bool TryPeekTableRowFast(const FastWriteRootHandle& handle, std::int64_t rowid,
+                                         std::optional<TableLeafHint> hint, bool& found_out,
+                                         ByteView& local_payload_out,
+                                         TableLeafHint* hint_out = nullptr) noexcept;
   [[nodiscard]] bool TryInsertTableRightmostFast(const FastWriteRootHandle& handle,
                                                  std::int64_t rowid, ByteView payload) noexcept;
   [[nodiscard]] bool TryUpdateTableInPlaceFast(

@@ -508,11 +508,18 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
       bool close_cursor = true, const std::vector<std::uint8_t>* required_columns = nullptr);
   [[nodiscard]] bool TryCollectMutationExpressionColumns(std::span<const BoundExpressionId> roots,
                                                          std::vector<std::uint8_t>& required) const;
+  [[nodiscard]] bool TryComputeRequiredDeleteColumns(std::span<const BoundExpressionId> residuals,
+                                                     std::vector<std::uint8_t>& required) const;
+  [[nodiscard]] bool TryComputeRequiredUpdateColumns(std::span<const BoundExpressionId> residuals,
+                                                     std::vector<std::uint8_t>& required) const;
   [[nodiscard]] LoweringResult<void> EmitDeletePoint();
   [[nodiscard]] std::optional<RegisterId> SourceColumnRegister(ColumnId column) const noexcept;
-  [[nodiscard]] LoweringResult<void> PrepareUpdateRecord(std::optional<Label> skip_row = {});
-  [[nodiscard]] LoweringResult<void> EmitUpdatePoint(Label skip_row);
-  [[nodiscard]] LoweringResult<void> EmitPointMutation(PointMutationKind kind, Label skip_row);
+  [[nodiscard]] LoweringResult<void> PrepareUpdateRecord(std::optional<Label> skip_row = {},
+                                                         bool rowid_alias_snapshotted = true);
+  [[nodiscard]] LoweringResult<void> EmitUpdatePoint(Label skip_row,
+                                                     bool rowid_alias_snapshotted = true);
+  [[nodiscard]] LoweringResult<void> EmitPointMutation(PointMutationKind kind, Label skip_row,
+                                                       bool rowid_alias_snapshotted = true);
   [[nodiscard]] static ConflictAction EffectiveConflictAction(
       ConflictAction statement_conflict, ConflictAction constraint_conflict) noexcept;
   [[nodiscard]] static bool HasAnyReplaceConflict(const BoundMutationTarget& target,

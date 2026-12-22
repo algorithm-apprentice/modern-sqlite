@@ -1506,6 +1506,10 @@ bool WriteStatement::TryBindTextFast(std::size_t parameter_index_value,
       parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
     return false;
   }
+  const int max_len = impl_->state->limits.Get(WriteSession::LimitId::Length);
+  if (max_len < 0 || text.size() > static_cast<std::size_t>(max_len)) [[unlikely]] {
+    return false;
+  }
   return impl_->execution->vm.TryBindTextFast(
       ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), text);
 }
@@ -1916,8 +1920,9 @@ bool WriteStatement::TryResetFast() noexcept {
     return true;
   }
   if (impl_->lifecycle == StatementState::Row && impl_->fast_step_eligible &&
-      impl_->cold == nullptr && impl_->execution->program->read_only() &&
-      !impl_->active_statement.has_value() && impl_->extra_statements.empty() &&
+      !impl_->execution->uses_virtual_tables && impl_->cold == nullptr &&
+      impl_->execution->program->read_only() && !impl_->active_statement.has_value() &&
+      impl_->extra_statements.empty() &&
       !impl_->state->coordinator.pending_completion().has_value() &&
       !impl_->state->interrupted.load(std::memory_order_acquire)) {
     if (!impl_->execution->vm.TryResetFast()) {

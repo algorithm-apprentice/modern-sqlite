@@ -969,8 +969,24 @@ bool Vm::Impl::TryPeekSingleRowLookup(CursorId cursor_id, std::int64_t key_int, 
     }
     const std::optional<TableLeafHint> leaf_hint = TryMatchTableLeafHint(root_page, key_int);
     TableLeafHint new_hint{};
-    if (!writer_->TryPeekTableRowFast(root_page, key_int, leaf_hint, found_out, local_payload,
-                                      &new_hint)) {
+    bool peeked = false;
+    if (active_write_session_ != nullptr) [[likely]] {
+      if (!write_cursors_.empty() && write_cursors_[0].fast_open &&
+          program_->write_cursor(WriteCursorId{0}).database_index == 0U &&
+          program_->write_cursor(WriteCursorId{0}).storage == WriteCursorStorageKind::RowIdTable &&
+          program_->write_cursor(WriteCursorId{0}).root_page.value() == root_page.value())
+          [[likely]] {
+        peeked = active_write_session_->TryPeekTableRowFast(
+            write_cursors_[0].fast_root, key_int, leaf_hint, found_out, local_payload, &new_hint);
+      } else {
+        peeked = active_write_session_->TryPeekTableRowFast(root_page, key_int, leaf_hint,
+                                                            found_out, local_payload, &new_hint);
+      }
+    } else {
+      peeked = writer_->TryPeekTableRowFast(root_page, key_int, leaf_hint, found_out, local_payload,
+                                            &new_hint);
+    }
+    if (!peeked) {
       return false;
     }
     rt.ClearRecordCache();

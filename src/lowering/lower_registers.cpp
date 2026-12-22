@@ -2225,11 +2225,38 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
   bool can_update_in_place =
       !rowid_assigned && bound_update_->conflict_action() != ConflictAction::Replace &&
       target.generated_columns.empty() && !source_snapshot_registers_.empty() &&
-      source_snapshot_registers_.size() == target.columns.size() && assignments.size() == 1U &&
-      is_single_write_expr(assignments[0].expression);
+      source_snapshot_registers_.size() == target.columns.size() && !assignments.empty();
   for (std::size_t i = 0; can_update_in_place && i < target.columns.size(); ++i) {
     if (source_columns_[i].catalog_column != target.columns[i].column) {
       can_update_in_place = false;
+    }
+  }
+  if (can_update_in_place) {
+    std::vector<std::uint8_t> assigned_in_place(target.columns.size(), 0U);
+    std::vector<std::uint8_t> expr_cols;
+    for (std::size_t i = 0U; can_update_in_place && i < target.columns.size(); ++i) {
+      const BoundMutationColumn& col = target.columns[i];
+      if (col.rowid_alias) {
+        continue;
+      }
+      const auto expr =
+          EffectiveMutationExpression(assignments, BoundMutationField{.column = col.column});
+      if (!expr.has_value()) {
+        continue;
+      }
+      if (!is_single_write_expr(*expr) ||
+          !TryCollectMutationExpressionColumns(std::span<const BoundExpressionId>{&*expr, 1U},
+                                               expr_cols)) {
+        can_update_in_place = false;
+        break;
+      }
+      for (std::size_t prev = 0U; prev < i; ++prev) {
+        if (assigned_in_place[prev] != 0U && expr_cols[prev] != 0U) {
+          can_update_in_place = false;
+          break;
+        }
+      }
+      assigned_in_place[i] = 1U;
     }
   }
   if (can_update_in_place) {
