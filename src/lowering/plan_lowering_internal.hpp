@@ -298,6 +298,27 @@ class ProgramBuilderEmitter : protected LoweringErrorContext {
              : (inclusive ? IndexRangeEndMode::Inclusive : IndexRangeEndMode::Exclusive);
 }
 
+[[nodiscard]] inline bool IsUniqueExactIndexLookup(const CatalogSnapshot& catalog,
+                                                   const PhysicalIndexScanNode& index) noexcept {
+  if (index.range.has_value() || index.two_pass_null_order || index.like_blob_fallback) {
+    return false;
+  }
+  const CatalogIndex& cat_index = catalog.index(index.index);
+  if (!cat_index.unique || cat_index.key_term_count == 0U ||
+      index.equalities.size() != cat_index.key_term_count) {
+    return false;
+  }
+  for (const PhysicalIndexEquality& eq : index.equalities) {
+    if (eq.in_source.has_value()) {
+      return false;
+    }
+    if (!eq.reject_null && !cat_index.unique_not_null) {
+      return false;
+    }
+  }
+  return true;
+}
+
 [[nodiscard]] inline ProgramResult<InstructionAddress> EmitIndexTraversalSeek(
     ProgramBuilder& builder, const PhysicalIndexScanNode& index, const IndexTraversal& traversal,
     CursorId cursor, RegisterId first, std::uint32_t count, Label missing) {

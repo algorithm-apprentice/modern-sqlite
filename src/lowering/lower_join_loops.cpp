@@ -694,7 +694,7 @@ LoweringResult<void> PlanLowerer::EmitJoinedAutomaticPosition(
 LoweringResult<std::uint32_t> PlanLowerer::EmitJoinedIndexPosition(
     const JoinedSourcePlan& source, const PhysicalIndexScanNode& index_scan,
     const IndexTraversal& traversal, const std::optional<IndexNullScan>& null_scan, CursorId cursor,
-    Label done, bool reverse, std::optional<JoinedInLoopLabels>& in_labels) {
+    Label done, bool reverse, std::optional<JoinedInLoopLabels>& in_labels, bool unique_exact) {
   const PhysicalInKeySource* in_source = nullptr;
   for (const PhysicalIndexEquality& equality : index_scan.equalities) {
     if (equality.in_source.has_value()) {
@@ -728,6 +728,15 @@ LoweringResult<std::uint32_t> PlanLowerer::EmitJoinedIndexPosition(
           !started.has_value()) {
         return std::unexpected(started.error());
       }
+    } else if (unique_exact) {
+      auto sought =
+          ConvertProgramResult(AssumeValue(builder_).EmitSeekIndex(
+                                   cursor, first, *count, seek_miss_target, IndexSeekMode::Equal),
+                               "unable to position unique joined index lookup");
+      if (!sought.has_value()) {
+        return std::unexpected(sought.error());
+      }
+      return start_key_count;
     } else {
       auto sought =
           ConvertProgramResult(EmitIndexTraversalSeek(AssumeValue(builder_), index_scan, traversal,
@@ -905,6 +914,9 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
   std::optional<IndexTraversal> index_traversal;
   std::optional<IndexNullScan> null_scan;
   std::optional<lowering_internal::RowIdTraversal> rowid_traversal;
+  const bool unique_index_lookup =
+      index_scan != nullptr && !right &&
+      lowering_internal::IsUniqueExactIndexLookup(*bound_select_->catalog(), *index_scan);
   if (index_scan != nullptr) {
     auto resolved_traversal = ResolveIndexTraversal(*index_scan, *bound_select_->catalog());
     if (!resolved_traversal.has_value()) {
@@ -923,7 +935,7 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
         (!source.access_key_first.has_value() || source.access_key_capacity == 0U)) {
       return std::unexpected(InternalFailure("joined index has no retained prefix registers"));
     }
-    if (index_traversal->has_end_key && !null_scan.has_value()) {
+    if (index_traversal->has_end_key && !null_scan.has_value() && !unique_index_lookup) {
       auto label = CreateLabel();
       if (!label.has_value()) {
         return std::unexpected(label.error());
@@ -1041,8 +1053,9 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
       return positioned;
     }
   } else if (index_scan != nullptr) {
-    auto positioned = EmitJoinedIndexPosition(source, *index_scan, AssumeValue(index_traversal),
-                                              null_scan, cursor, *done, reverse, in_labels);
+    auto positioned =
+        EmitJoinedIndexPosition(source, *index_scan, AssumeValue(index_traversal), null_scan,
+                                cursor, *done, reverse, in_labels, unique_index_lookup);
     if (!positioned.has_value()) {
       return std::unexpected(positioned.error());
     }
@@ -1135,6 +1148,7 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
       .has_inner = has_inner,
       .left = left,
       .right = right,
+      .unique_index_lookup = unique_index_lookup,
       .row = *row,
       .done = *done,
       .advance = advance,
@@ -1204,7 +1218,7 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
         return cleared;
       }
     }
-    if (lookup != nullptr) {
+    if (lookup != nullptr || loop.unique_index_lookup) {
       if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
           !cleared.has_value()) {
         return cleared;

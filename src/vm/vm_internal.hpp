@@ -748,7 +748,7 @@ struct Vm::Impl {
                                                       bool allow_format4_ints) noexcept;
   [[nodiscard]] bool TryPopulateFastRowForReadField(CursorId cursor_id,
                                                     vm_detail::RuntimeCursor& rt) noexcept;
-  [[nodiscard]] std::uint8_t ExecFastSeekIndex1(const vm_detail::FastOp& op, bool any_peek_used);
+  [[nodiscard]] std::uint8_t ExecFastSeekIndex1(const vm_detail::FastOp& op, bool& any_peek_used);
   [[nodiscard]] Status ExecFastReadHashJoinField(const vm_detail::FastOp& op);
   [[nodiscard]] Result<bool> ExecFastCallColumnScalar(const vm_detail::FastOp& op,
                                                       bool allow_format4_ints);

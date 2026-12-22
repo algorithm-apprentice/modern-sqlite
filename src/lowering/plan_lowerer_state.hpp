@@ -348,6 +348,7 @@ struct JoinedLoopFrame {
   bool has_inner;
   bool left;
   bool right;
+  bool unique_index_lookup;
   Label row;
   Label done;
   std::optional<Label> advance;

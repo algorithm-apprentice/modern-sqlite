@@ -274,15 +274,32 @@ class CursorCore final : public CursorState {
                                                 BtreeSeekLocalResult& out) noexcept;
   [[nodiscard]] bool TryPeekTableEqualLocalFast(std::int64_t target,
                                                 BtreeSeekLocalResult& out) const noexcept;
+  [[nodiscard]] bool TrySeekIndexInt64EqualLocalFast(std::int64_t target,
+                                                     BtreeSeekLocalResult& out) noexcept;
+  [[nodiscard]] bool TryPeekIndexInt64EqualLocalFast(std::int64_t target,
+                                                     BtreeSeekLocalResult& out) const noexcept;
   [[nodiscard]] bool TrySeekIndexInt64GeLocalFast(std::int64_t target,
                                                   BtreeSeekLocalResult& out) noexcept;
   [[nodiscard]] bool TrySeekIndexInt64LeLocalFast(std::int64_t target,
                                                   BtreeSeekLocalResult& out) noexcept;
+  [[nodiscard]] bool TrySeekIndexEqualLocalFast(std::span<const SqlValue> key,
+                                                BtreeSeekLocalResult& out) noexcept;
+  [[nodiscard]] bool TryPeekIndexEqualLocalFast(std::span<const SqlValue> key,
+                                                BtreeSeekLocalResult& out) const noexcept;
   [[nodiscard]] bool TrySeekIndexGeLocalFast(std::span<const SqlValue> key,
                                              BtreeSeekLocalResult& out) noexcept;
+  template <bool ExactEqual, typename PageSearchFn>
+  [[nodiscard]] bool TrySeekIndexWithPageSearch(PageSearchFn&& search_page,
+                                                BtreeSeekLocalResult& out) noexcept;
   template <typename PageSearchFn>
-  [[nodiscard]] bool TrySeekIndexGeWithPageSearch(PageSearchFn&& search_page,
-                                                  BtreeSeekLocalResult& out) noexcept;
+  [[nodiscard]] bool TryPeekIndexEqualWithPageSearch(PageSearchFn&& search_page,
+                                                     BtreeSeekLocalResult& out) const noexcept;
+  template <bool ExactEqual, typename RunSearchFn>
+  [[nodiscard]] bool DispatchIndexInt64LocalFast(std::int64_t target,
+                                                 RunSearchFn&& run_search) const noexcept;
+  template <bool ExactEqual, typename RunSearchFn>
+  [[nodiscard]] bool DispatchIndexLocalFast(std::span<const SqlValue> key,
+                                            RunSearchFn&& run_search) const noexcept;
   [[nodiscard]] Result<BtreeSeekLocalResult> FinishTableSeekFromCurrentDepth(std::int64_t target,
                                                                              BtreeSeekMode mode);
   [[nodiscard]] Result<BtreeSeekLocalResult> SeekTableWithLocal(std::int64_t target,

@@ -1515,6 +1515,236 @@ TEST_F(VmTest, MovedFromMachinesRejectOperations) {
   EXPECT_EQ(TakeValue(destination.Step()), VmStep::Done);
 }
 
+TEST_F(VmTest, IndexEqualPeekAndDeferredMaterialization) {
+  // 1) Direct B-tree cursor check: TryPeekEqualLocalFast leaves the cursor unpositioned (zero-pin).
+  {
+    const ReadCursorDescriptor desc = BinaryIndexDescriptor();
+    std::vector<IndexColumnOrder> cols;
+    cols.emplace_back(BinaryCollation(), IndexSortDirection::Ascending);
+    cols.emplace_back(BinaryCollation(), IndexSortDirection::Ascending);
+    IndexBtreeCursor cursor =
+        TakeValue(IndexBtreeCursor::Open(*database_, PageNumber(desc.root_page.value()),
+                                         TakeValue(IndexComparisonInfo::CopyOf(cols))));
+    // Prime the page cache via one normal seek, then clear cursor position.
+    const std::array<SqlValue, 1> hit_key{SqlValue::Text("bin-05")};
+    ASSERT_TRUE(TakeValue(cursor.Seek(hit_key, BtreeSeekMode::Equal)));
+    RequireStatus(cursor.ClearPosition());
+    ASSERT_FALSE(cursor.HasPosition());
+
+    BtreeSeekLocalResult hit_res{};
+    ASSERT_TRUE(cursor.TryPeekEqualLocalFast(hit_key, hit_res));
+    EXPECT_TRUE(hit_res.found);
+    EXPECT_TRUE(hit_res.has_local);
+    EXPECT_FALSE(hit_res.local_payload.empty());
+    EXPECT_FALSE(cursor.HasPosition());
+
+    const std::array<SqlValue, 1> miss_key{SqlValue::Text("zzz-missing")};
+    ASSERT_FALSE(TakeValue(cursor.Seek(miss_key, BtreeSeekMode::Equal)));
+    RequireStatus(cursor.ClearPosition());
+    BtreeSeekLocalResult miss_res{};
+    ASSERT_TRUE(cursor.TryPeekEqualLocalFast(miss_key, miss_res));
+    EXPECT_FALSE(miss_res.found);
+    EXPECT_FALSE(cursor.HasPosition());
+  }
+
+  // 2) VM check: Cursor(0) uses the exact lowered 2-write key pattern (Copy + ApplyAffinity) and
+  //    SeekIndex(Equal) (peek-eligible), then Cursor(1) executes a non-peek SeekIndex(GE) which
+  //    bumps fast_row_epoch_ so ReadField on Cursor(0) exercises ExecFastMaterializeDeferredPeek.
+  //    Run >16 passes to exceed the fast-ops compile threshold.
+  const BytecodeProgram epoch_bump_program = BuildProgram(
+      *pager_, 4, 1, {}, {"BINARY"}, {BinaryIndexDescriptor(), BinaryIndexDescriptor()},
+      {ResultColumn("k"), ResultColumn("id")},
+      {
+          LoadParameterInstruction{.parameter = Parameter(0), .output = Reg(0)},
+          CopyInstruction{.input = Reg(0), .output = Reg(1)},
+          ApplyAffinityInstruction{
+              .input = Reg(1), .affinity = TypeAffinity::Text, .output = Reg(1)},
+          OpenReadCursorInstruction{.cursor = Cursor(0)},
+          SeekIndexInstruction{
+              .cursor = Cursor(0),
+              .first_key = Reg(1),
+              .key_count = 1,
+              .missing_target = Address(16),
+              .mode = IndexSeekMode::Equal,
+          },
+          OpenReadCursorInstruction{.cursor = Cursor(1)},
+          SeekIndexInstruction{
+              .cursor = Cursor(1),
+              .first_key = Reg(1),
+              .key_count = 1,
+              .missing_target = Address(13),
+              .mode = IndexSeekMode::GreaterOrEqual,
+          },
+          ReadFieldInstruction{.cursor = Cursor(0), .field = Field(0), .output = Reg(2)},
+          ReadFieldInstruction{.cursor = Cursor(0), .field = Field(1), .output = Reg(3)},
+          ResultRowInstruction{.first = Reg(2), .count = 2},
+          CloseCursorInstruction{.cursor = Cursor(1)},
+          CloseCursorInstruction{.cursor = Cursor(0)},
+          HaltInstruction{},
+          CloseCursorInstruction{.cursor = Cursor(1)},
+          CloseCursorInstruction{.cursor = Cursor(0)},
+          HaltInstruction{},
+          CloseCursorInstruction{.cursor = Cursor(0)},
+          HaltInstruction{},
+      });
+  {
+    Vm vm = CreateCoreVm(epoch_bump_program);
+    for (int pass = 0; pass < 24; ++pass) {
+      if (pass > 0) {
+        RequireStatus(
+            vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
+      }
+      RequireStatus(vm.Bind(Parameter(0), SqlValue::Text("bin-05")));
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+      ASSERT_EQ(2U, vm.row().size());
+      ExpectText(vm.row()[0], "bin-05");
+      EXPECT_TRUE(vm.row()[1].integer_value().has_value());
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
+      RequireStatus(vm.Reset());
+    }
+    RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
+    RequireStatus(vm.Bind(Parameter(0), SqlValue::Text("zzz-missing")));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
+  }
+
+  // 3) Slow-interpreter resume after a peeked SeekIndex(Equal): warm up past the 16-step fast-ops
+  //    threshold with interval=0, then enable the progress handler (interval=1) after Row 1 so
+  //    Step 2 enters the slow interpreter and exercises vm_step.cpp deferred-peek materialization.
+  const BytecodeProgram resume_program = BuildProgram(
+      *pager_, 4, 1, {}, {"BINARY"}, {BinaryIndexDescriptor()}, {ResultColumn("v")},
+      {
+          LoadParameterInstruction{.parameter = Parameter(0), .output = Reg(0)},
+          CopyInstruction{.input = Reg(0), .output = Reg(1)},
+          ApplyAffinityInstruction{
+              .input = Reg(1), .affinity = TypeAffinity::Text, .output = Reg(1)},
+          OpenReadCursorInstruction{.cursor = Cursor(0)},
+          SeekIndexInstruction{
+              .cursor = Cursor(0),
+              .first_key = Reg(1),
+              .key_count = 1,
+              .missing_target = Address(11),
+              .mode = IndexSeekMode::Equal,
+          },
+          ReadFieldInstruction{.cursor = Cursor(0), .field = Field(0), .output = Reg(2)},
+          ResultRowInstruction{.first = Reg(2), .count = 1},
+          ReadFieldInstruction{.cursor = Cursor(0), .field = Field(1), .output = Reg(3)},
+          ResultRowInstruction{.first = Reg(3), .count = 1},
+          CloseCursorInstruction{.cursor = Cursor(0)},
+          HaltInstruction{},
+          CloseCursorInstruction{.cursor = Cursor(0)},
+          HaltInstruction{},
+      });
+  {
+    std::uint64_t progress_calls = 0;
+    VmProgressHandler handler{
+        .callback = [](void* ctx) noexcept -> int {
+          ++(*static_cast<std::uint64_t*>(ctx));
+          return 0;
+        },
+        .user_data = &progress_calls,
+        .interval = 0U,
+    };
+    Vm vm = TakeValue(Vm::Create(resume_program, VmEnvironment::Core()));
+    for (int pass = 0; pass < 20; ++pass) {
+      handler.interval = 0U;
+      VmExecutionContext ctx{*database_, kCatalogGeneration};
+      ctx.WithProgressHandler(&handler);
+      RequireStatus(vm.AttachExecutionContext(ctx));
+      RequireStatus(vm.Bind(Parameter(0), SqlValue::Text("bin-05")));
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+      ExpectText(OnlyRowValue(vm), "bin-05");
+      if (pass == 19) {
+        handler.interval = 1U;
+      }
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+      EXPECT_TRUE(OnlyRowValue(vm).integer_value().has_value());
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
+      RequireStatus(vm.Reset());
+    }
+    EXPECT_GT(progress_calls, 0U);
+  }
+
+  // 4) Adversarial verifier-legal loop where a non-branching ReadField(Cursor(0)) appears in the
+  //    same basic block between writing the SeekIndex key register and SeekIndex(Cursor(0)):
+  //    peek eligibility MUST be rejected so iteration 2 reads the previous row ("bin-05"), never
+  //    the newly overwritten key ("bin-06").
+  std::vector<SqlValue> adv_consts;
+  adv_consts.push_back(SqlValue::Text("bin-05"));
+  adv_consts.push_back(SqlValue::Text("bin-06"));
+  adv_consts.push_back(SqlValue::Integer(0));
+  adv_consts.push_back(SqlValue::Integer(1));
+  adv_consts.push_back(SqlValue::Integer(2));
+  const BytecodeProgram adv_program = BuildProgram(
+      *pager_, 7, 0, std::move(adv_consts), {"BINARY"},
+      {BinaryIndexDescriptor(), BinaryIndexDescriptor()}, {ResultColumn("k")},
+      {
+          OpenReadCursorInstruction{.cursor = Cursor(0)},
+          OpenReadCursorInstruction{.cursor = Cursor(1)},
+          LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+          LoadConstantInstruction{.constant = Constant(2), .output = Reg(5)},
+          NullRowInstruction{.cursor = Cursor(0), .enabled = true},
+          CopyInstruction{.input = Reg(0), .output = Reg(1)},
+          ReadFieldInstruction{.cursor = Cursor(0), .field = Field(0), .output = Reg(2)},
+          SeekIndexInstruction{
+              .cursor = Cursor(0),
+              .first_key = Reg(1),
+              .key_count = 1,
+              .missing_target = Address(20),
+              .mode = IndexSeekMode::Equal,
+          },
+          SeekIndexInstruction{
+              .cursor = Cursor(1),
+              .first_key = Reg(1),
+              .key_count = 1,
+              .missing_target = Address(17),
+              .mode = IndexSeekMode::GreaterOrEqual,
+          },
+          NullRowInstruction{.cursor = Cursor(1), .enabled = false},
+          LoadConstantInstruction{.constant = Constant(1), .output = Reg(0)},
+          LoadConstantInstruction{.constant = Constant(3), .output = Reg(3)},
+          BinaryInstruction{
+              .operation = BinaryOperation::Add,
+              .left = Reg(5),
+              .right = Reg(3),
+              .output = Reg(5),
+          },
+          LoadConstantInstruction{.constant = Constant(4), .output = Reg(4)},
+          CompareInstruction{
+              .comparison = SqlComparison::Less,
+              .affinity = TypeAffinity::None,
+              .collation = Symbol(0),
+              .left = Reg(5),
+              .right = Reg(4),
+              .output = Reg(6),
+          },
+          JumpIfInstruction{
+              .condition = JumpCondition::IfTrue,
+              .input = Reg(6),
+              .target = Address(5),
+          },
+          ResultRowInstruction{.first = Reg(2), .count = 1},
+          CloseCursorInstruction{.cursor = Cursor(1)},
+          CloseCursorInstruction{.cursor = Cursor(0)},
+          HaltInstruction{},
+          CloseCursorInstruction{.cursor = Cursor(1)},
+          CloseCursorInstruction{.cursor = Cursor(0)},
+          HaltInstruction{},
+      });
+  {
+    Vm vm = CreateCoreVm(adv_program);
+    for (int pass = 0; pass < 20; ++pass) {
+      if (pass > 0) {
+        RequireStatus(
+            vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
+      }
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+      ExpectText(OnlyRowValue(vm), "bin-05");
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
+      RequireStatus(vm.Reset());
+    }
+  }
+}
+
 TEST(Vm, ExecutesSnapshotFreeProgramsAndPublishesBindingsWithoutAReadTransaction) {
   NativeVfs vfs;
   std::unique_ptr<BtreeDatabase> pager_database =

@@ -1,3 +1,4 @@
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -10,9 +11,15 @@ namespace modern_sqlite::vm_detail {
 namespace {
 
 void AnalyzeCursorPeekEligibility(const BytecodeProgram& program,
+                                  std::span<const InsnPass1> insn_info,
+                                  std::span<const RegPass1> reg_info,
+                                  std::uint32_t earliest_back_target,
                                   std::span<std::uint8_t> cursor_peek_eligible) noexcept {
   if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION != 0) {
     (void)program;
+    (void)insn_info;
+    (void)reg_info;
+    (void)earliest_back_target;
     (void)cursor_peek_eligible;
     return;
   }
@@ -22,20 +29,22 @@ void AnalyzeCursorPeekEligibility(const BytecodeProgram& program,
   }
   const std::size_t cursor_count = cursor_peek_eligible.size();
   for (std::size_t ci = 0U; ci < cursor_count; ++ci) {
-    if (program.cursor(CursorId{static_cast<std::uint32_t>(ci)}).storage ==
-        CursorStorageKind::RowIdTable) {
+    const CursorStorageKind storage =
+        program.cursor(CursorId{static_cast<std::uint32_t>(ci)}).storage;
+    if (storage == CursorStorageKind::RowIdTable || storage == CursorStorageKind::Index) {
       cursor_peek_eligible[ci] = 1U;
     }
   }
+  std::array<std::uint8_t, 64U> index_seek_count{};
   const std::span<const Instruction> insns = program.instructions();
-  for (const Instruction& ins : insns) {
-    DispatchInstruction(ins, [&](const auto& op) noexcept {
+  for (std::uint32_t pc = 0U; pc < insns.size(); ++pc) {
+    DispatchInstruction(insns[pc], [&](const auto& op) noexcept {
       using Op = std::remove_cvref_t<decltype(op)>;
       if constexpr (std::is_same_v<Op, OpenReadCursorInstruction> ||
                     std::is_same_v<Op, CloseCursorInstruction> ||
                     std::is_same_v<Op, NullRowInstruction> ||
                     std::is_same_v<Op, ReadRowIdInstruction>) {
-        // Compatible with peek-only table cursor (cursor/register IDs bounded at entry).
+        // Compatible with peek-only cursor (cursor/register IDs bounded at entry).
       } else if constexpr (std::is_same_v<Op, ReadFieldInstruction>) {
         const ReadCursorDescriptor& cdesc = program.cursor(op.cursor);
         const CursorFieldSource& fsrc = cdesc.fields[op.field.value()];
@@ -54,6 +63,47 @@ void AnalyzeCursorPeekEligibility(const BytecodeProgram& program,
         if (op.without_rowid_pk_count != 0U) {
           cursor_peek_eligible[op.cursor.value()] = 0U;
         }
+      } else if constexpr (std::is_same_v<Op, SeekIndexInstruction>) {
+        const std::uint32_t ci = op.cursor.value();
+        bool ok = ci < index_seek_count.size() && index_seek_count[ci] == 0U &&
+                  op.mode == IndexSeekMode::Equal && (op.key_count == 1U || op.key_count == 2U);
+        if (ok) {
+          index_seek_count[ci] = 1U;
+          const std::uint32_t seek_bb = insn_info[pc].bb;
+          for (std::uint32_t k = 0U; ok && k < op.key_count; ++k) {
+            const std::uint32_t r = op.first_key.value() + k;
+            if (r >= reg_info.size()) {
+              ok = false;
+              break;
+            }
+            const RegPass1& ri = reg_info[r];
+            // Key register must be written strictly before SeekIndex, and every write must either
+            // be in the same basic block as SeekIndex (falling straight through to SeekIndex) or
+            // strictly before earliest_back_target (unreachable from any back-edge).
+            const bool all_in_seek_bb =
+                ri.write_count > 0U && ri.min_write_bb == seek_bb && ri.def_bb == seek_bb;
+            const bool pre_loop_and_seek_bb = ri.write_count > 0U && ri.def_bb == seek_bb &&
+                                              ri.max_non_def_bb_write_pc < earliest_back_target;
+            const bool pre_loop_only =
+                ri.write_count > 0U && ri.max_write_pc < earliest_back_target;
+            ok = ri.max_write_pc < pc && (all_in_seek_bb || pre_loop_and_seek_bb || pre_loop_only);
+          }
+          // Reject any cursor read on `ci` earlier in `seek_bb`: a non-branching ReadField/
+          // ReadRowId between a key write in `seek_bb` and `SeekIndex(ci)` could trigger deferred
+          // materialization using the newly overwritten key on a back-edge loop.
+          for (std::uint32_t q = pc; ok && q > 0U && insn_info[q - 1U].bb == seek_bb; --q) {
+            const Instruction& prev = insns[q - 1U];
+            const auto* rf = InstructionAs<ReadFieldInstruction>(&prev);
+            const auto* rr = InstructionAs<ReadRowIdInstruction>(&prev);
+            if ((rf != nullptr && rf->cursor.value() == ci) ||
+                (rr != nullptr && rr->cursor.value() == ci)) {
+              ok = false;
+            }
+          }
+        }
+        if (!ok) {
+          cursor_peek_eligible[ci] = 0U;
+        }
       } else if constexpr (requires { op.cursor; }) {
         if constexpr (std::is_same_v<std::remove_cvref_t<decltype(op.cursor)>, CursorId>) {
           if (op.cursor.value() < cursor_count) {
@@ -62,6 +112,14 @@ void AnalyzeCursorPeekEligibility(const BytecodeProgram& program,
         }
       }
     });
+  }
+  for (std::size_t ci = 0U; ci < cursor_count; ++ci) {
+    if (cursor_peek_eligible[ci] != 0U &&
+        program.cursor(CursorId{static_cast<std::uint32_t>(ci)}).storage ==
+            CursorStorageKind::Index &&
+        (ci >= index_seek_count.size() || index_seek_count[ci] == 0U)) {
+      cursor_peek_eligible[ci] = 0U;
+    }
   }
 }
 
@@ -88,10 +146,15 @@ void HoistLoopInvariantConstants(const BytecodeProgram& program, std::span<const
 
 // Exhaustive jump-target / basic-block-boundary collector.
 void MarkBasicBlockLeaders(const Instruction& ins, std::uint32_t pc, std::size_t insn_count,
-                           std::span<InsnPass1> insn_info) noexcept {
+                           std::span<InsnPass1> insn_info,
+                           std::uint32_t* earliest_back_target) noexcept {
   const auto mark = [&](InstructionAddress target) noexcept {
     if (target.value() < insn_count) {
       insn_info[target.value()].is_leader = 1U;
+      if (earliest_back_target != nullptr && target.value() <= pc &&
+          target.value() < *earliest_back_target) {
+        *earliest_back_target = target.value();
+      }
     }
   };
   const auto mark_next = [&]() noexcept {
@@ -199,8 +262,15 @@ void AnalyzeInstructionRegisters(const FastOpBuildContext& ctx, const Instructio
   const auto note_write = [&](RegisterId reg) noexcept {
     const std::uint32_t r = reg.value();
     if (r < out.size()) {
-      ++out[r].write_count;
-      out[r].def_bb = bb;
+      RegPass1& entry = out[r];
+      if (entry.write_count == 0U) {
+        entry.min_write_bb = bb;
+      } else if (bb != entry.def_bb) {
+        entry.max_non_def_bb_write_pc = entry.max_write_pc;
+      }
+      ++entry.write_count;
+      entry.def_bb = bb;
+      entry.max_write_pc = pc;
     }
   };
   const auto note_write_range = [&](RegisterId first, std::uint32_t count) noexcept {
@@ -261,8 +331,14 @@ void AnalyzeInstructionRegisters(const FastOpBuildContext& ctx, const Instructio
       const std::uint32_t r = op.output.value();
       if (r < out.size()) {
         RegPass1& entry = out[r];
+        if (entry.write_count == 0U) {
+          entry.min_write_bb = bb;
+        } else if (bb != entry.def_bb) {
+          entry.max_non_def_bb_write_pc = entry.max_write_pc;
+        }
         ++entry.write_count;
         entry.def_bb = bb;
+        entry.max_write_pc = pc;
         entry.sole_const_pc = pc;
       }
     } else if constexpr (std::is_same_v<Op, LoadParameterInstruction> ||
@@ -546,8 +622,12 @@ void RunFastOpsPass1(const FastOpBuildContext& ctx, FastOpPass1Buffers out,
   const std::size_t n = insns.size();
 
   out.insn_info[0].is_leader = 1U;
+  std::uint32_t earliest_back_target =
+      (!ctx.program.subroutines().empty() || !ctx.program.coroutines().empty())
+          ? 0U
+          : static_cast<std::uint32_t>(n);
   for (std::uint32_t pc = 0U; pc < n; ++pc) {
-    MarkBasicBlockLeaders(insns[pc], pc, n, out.insn_info);
+    MarkBasicBlockLeaders(insns[pc], pc, n, out.insn_info, &earliest_back_target);
   }
 
   std::uint32_t current_bb = 0U;
@@ -561,8 +641,6 @@ void RunFastOpsPass1(const FastOpBuildContext& ctx, FastOpPass1Buffers out,
   for (std::size_t r = 0U; r < out.reg_info.size(); ++r) {
     out.reg_info[r].alias = static_cast<std::uint16_t>(r);
   }
-
-  AnalyzeCursorPeekEligibility(ctx.program, out.cursor_peek_eligible);
 
   for (std::uint32_t pc = 0U; pc < n; ++pc) {
     AnalyzeInstructionRegisters(
@@ -580,6 +658,9 @@ void RunFastOpsPass1(const FastOpBuildContext& ctx, FastOpPass1Buffers out,
       }
     }
   }
+
+  AnalyzeCursorPeekEligibility(ctx.program, out.insn_info, out.reg_info, earliest_back_target,
+                               out.cursor_peek_eligible);
 
   HoistLoopInvariantConstants(ctx.program, out.reg_info, out.insn_info, hoisted_constants);
 }

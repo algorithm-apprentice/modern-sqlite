@@ -33,6 +33,11 @@ struct PartialIndexImplicationContext {
                                               std::span<const ReadPredicateTerm> terms,
                                               const CatalogIndex& index);
 
+void CollectTermsImpliedByPartialIndex(const BoundQueryView& bound, const BoundSelectCore& core,
+                                       std::size_t position, std::span<const SourceJoinKind> joins,
+                                       std::span<const ReadPredicateTerm> terms,
+                                       const CatalogIndex& index, SmallBitset& selected_terms);
+
 [[nodiscard]] bool PartialIndexImpliedByExpression(const PartialIndexImplicationContext& ctx,
                                                    std::optional<BoundExpressionId> where,
                                                    const CatalogIndex& index);

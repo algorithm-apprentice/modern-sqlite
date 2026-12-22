@@ -174,8 +174,16 @@ class IndexBtreeCursor final {
   [[nodiscard]] Result<bool> Seek(std::span<const SqlValue> key, BtreeSeekMode mode);
   [[nodiscard]] Result<BtreeSeekLocalResult> SeekWithLocal(std::span<const SqlValue> key,
                                                            BtreeSeekMode mode);
+  [[nodiscard]] bool TrySeekInt64EqualLocalFast(std::int64_t key,
+                                                BtreeSeekLocalResult& out) noexcept;
+  [[nodiscard]] bool TryPeekInt64EqualLocalFast(std::int64_t key,
+                                                BtreeSeekLocalResult& out) const noexcept;
   [[nodiscard]] bool TrySeekInt64GeLocalFast(std::int64_t key, BtreeSeekLocalResult& out) noexcept;
   [[nodiscard]] bool TrySeekInt64LeLocalFast(std::int64_t key, BtreeSeekLocalResult& out) noexcept;
+  [[nodiscard]] bool TrySeekEqualLocalFast(std::span<const SqlValue> key,
+                                           BtreeSeekLocalResult& out) noexcept;
+  [[nodiscard]] bool TryPeekEqualLocalFast(std::span<const SqlValue> key,
+                                           BtreeSeekLocalResult& out) const noexcept;
   [[nodiscard]] bool TrySeekGeLocalFast(std::span<const SqlValue> key,
                                         BtreeSeekLocalResult& out) noexcept;
   [[nodiscard]] Result<std::weak_ordering> CompareCurrent(std::span<const SqlValue> key);

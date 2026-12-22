@@ -347,9 +347,9 @@ namespace {
 
 }  // namespace
 
-template <typename PageSearchFn>
-bool CursorCore::TrySeekIndexGeWithPageSearch(PageSearchFn&& search_page,
-                                              BtreeSeekLocalResult& out) noexcept {
+template <bool ExactEqual, typename PageSearchFn>
+bool CursorCore::TrySeekIndexWithPageSearch(PageSearchFn&& search_page,
+                                            BtreeSeekLocalResult& out) noexcept {
   if (!geometry_.has_value() || !root_page_view_.has_value()) {
     return false;
   }
@@ -379,19 +379,12 @@ bool CursorCore::TrySeekIndexGeWithPageSearch(PageSearchFn&& search_page,
       if (depth == 0U) {
         page_view_ = root_page_view_;
       }
-      if (cur_page->is_leaf() && found_pos.comparison < 0 &&
-          found_pos.insertion_index < cur_page->cell_count()) {
-        FrameAt(depth).index = found_pos.insertion_index;
-        state_ = BtreeCursorPhase::Valid;
-        out = BtreeSeekLocalResult{.found = true};
-        if (cur_page->TryDecodeLeafLocalCell(found_pos.insertion_index, out.local_payload)) {
-          MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
-              instrumentation::BtreeReadWorkMetric::CellDecode);
-          out.has_local = true;
+      if constexpr (ExactEqual) {
+        if (found_pos.comparison != 0) {
+          state_ = BtreeCursorPhase::Invalid;
+          out = BtreeSeekLocalResult{.found = false};
+          return true;
         }
-        return true;
-      }
-      if (found_pos.comparison >= 0) {
         FrameAt(depth).index = found_pos.cell_index;
         state_ = BtreeCursorPhase::Valid;
         out = BtreeSeekLocalResult{.found = true};
@@ -405,12 +398,40 @@ bool CursorCore::TrySeekIndexGeWithPageSearch(PageSearchFn&& search_page,
               cur_page->TryDecodeIndexLocalCell(found_pos.cell_index, out.local_payload);
         }
         return true;
+      } else {
+        if (cur_page->is_leaf() && found_pos.comparison < 0 &&
+            found_pos.insertion_index < cur_page->cell_count()) {
+          FrameAt(depth).index = found_pos.insertion_index;
+          state_ = BtreeCursorPhase::Valid;
+          out = BtreeSeekLocalResult{.found = true};
+          if (cur_page->TryDecodeLeafLocalCell(found_pos.insertion_index, out.local_payload)) {
+            MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
+                instrumentation::BtreeReadWorkMetric::CellDecode);
+            out.has_local = true;
+          }
+          return true;
+        }
+        if (found_pos.comparison >= 0) {
+          FrameAt(depth).index = found_pos.cell_index;
+          state_ = BtreeCursorPhase::Valid;
+          out = BtreeSeekLocalResult{.found = true};
+          if (cur_page->is_leaf() &&
+              cur_page->TryDecodeLeafLocalCell(found_pos.cell_index, out.local_payload)) {
+            MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
+                instrumentation::BtreeReadWorkMetric::CellDecode);
+            out.has_local = true;
+          } else {
+            out.has_local =
+                cur_page->TryDecodeIndexLocalCell(found_pos.cell_index, out.local_payload);
+          }
+          return true;
+        }
+        // Past last cell on leaf: leave positioned at cell_index so fallback advances to next leaf.
+        FrameAt(depth).index = found_pos.cell_index;
+        state_ = BtreeCursorPhase::Valid;
+        resume_seek_from_leaf_advance_ = true;
+        return false;
       }
-      // Past last cell on leaf: leave positioned at cell_index so fallback advances to next leaf.
-      FrameAt(depth).index = found_pos.cell_index;
-      state_ = BtreeCursorPhase::Valid;
-      resume_seek_from_leaf_advance_ = true;
-      return false;
     }
     const std::size_t next_depth = depth + 1U;
     PageNumber child_page{};
@@ -438,8 +459,79 @@ bool CursorCore::TrySeekIndexGeWithPageSearch(PageSearchFn&& search_page,
   }
 }
 
-bool CursorCore::TrySeekIndexInt64GeLocalFast(std::int64_t target,
-                                              BtreeSeekLocalResult& out) noexcept {
+template <typename PageSearchFn>
+bool CursorCore::TryPeekIndexEqualWithPageSearch(PageSearchFn&& search_page,
+                                                 BtreeSeekLocalResult& out) const noexcept {
+  const std::optional<Frame>& root_frame = frames_[0];
+  if (!geometry_.has_value() || !root_page_view_.has_value() || frame_count_ < 1U ||
+      !root_frame.has_value()) {
+    return false;
+  }
+  const BtreePageGeometry geom = *geometry_;
+  BtreePageView cur_page = *root_page_view_;
+  const PageFrame* cur_frame = &root_frame->pin.frame();
+  const PageCache* const fast_cache = pager_->TryFastReadCacheForPeek();
+  std::size_t depth = 0U;
+  while (true) {
+    BtreePageSearchResult found_pos{};
+    if (!search_page(*cur_frame, cur_page, geom, found_pos)) {
+      return false;
+    }
+    if (found_pos.comparison == 0) {
+      BtreeSeekLocalResult res{.found = true};
+      const bool decoded =
+          cur_page.is_leaf()
+              ? cur_page.TryDecodeLeafLocalCell(found_pos.cell_index, res.local_payload)
+              : cur_page.TryDecodeIndexLocalCell(found_pos.cell_index, res.local_payload);
+      if (!decoded || res.local_payload.empty()) {
+        return false;
+      }
+      if (cur_page.is_leaf()) {
+        MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
+      }
+      res.has_local = true;
+      out = res;
+      return true;
+    }
+    if (cur_page.is_leaf()) {
+      out = BtreeSeekLocalResult{.found = false};
+      return true;
+    }
+    const std::size_t next_depth = depth + 1U;
+    PageNumber child_page{};
+    if (next_depth >= kMaximumBtreeDepth ||
+        !cur_page.TryReadInteriorChild(found_pos.insertion_index, child_page)) {
+      return false;
+    }
+    const PageFrame* const peek = fast_cache != nullptr
+                                      ? fast_cache->TryPeekCachedFrameFast(child_page)
+                                      : pager_->TryPeekCachedFrame(child_page);
+    if (peek == nullptr) {
+      return false;
+    }
+    const ByteView bytes = peek->bytes();
+    const std::uint64_t key = BtreePageView::HeaderHintKey(child_page, geom);
+    const PageFrame::HeaderHint& hint = peek->header_hint();
+    if (bytes.size() != geom.page_size().value() || child_page.value() == 0U ||
+        peek->page_number() != child_page || hint.key != key) {
+      return false;
+    }
+    const BtreePageView next_view =
+        BtreePageView::FromCachedHeader(bytes, child_page, geom, hint.word0, hint.word1);
+    if (next_view.cell_count() == 0U || next_view.is_table()) {
+      return false;
+    }
+    MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
+        instrumentation::BtreeReadWorkMetric::PageHeaderParse);
+    cur_page = next_view;
+    cur_frame = peek;
+    depth = next_depth;
+  }
+}
+
+template <bool ExactEqual, typename RunSearchFn>
+bool CursorCore::DispatchIndexInt64LocalFast(std::int64_t target,
+                                             RunSearchFn&& run_search) const noexcept {
   if (table_ || empty_database_ || resume_seek_from_depth_ || resume_descend_child_ ||
       resume_seek_from_leaf_advance_ ||
       (state_ != BtreeCursorPhase::Invalid && state_ != BtreeCursorPhase::Valid) ||
@@ -458,20 +550,39 @@ bool CursorCore::TrySeekIndexInt64GeLocalFast(std::int64_t target,
   }
   const IndexInt64ProbeOptions probe{
       .target = target,
-      .prefix_bias = 1,
+      .prefix_bias = ExactEqual ? 0 : 1,
       .descending = columns[0].direction() == IndexSortDirection::Descending,
       .allow_const_ints = record_options_.schema_format >= DatabaseSchemaFormat::Four,
   };
-  return TrySeekIndexGeWithPageSearch(
-      [&](const PageFrame& frame, const BtreePageView& page, BtreePageGeometry geom,
-          BtreePageSearchResult& found) noexcept {
-        return TrySearchIndexInt64WithPivots(frame, page, geom, probe, found);
-      },
-      out);
+  return run_search([&](const PageFrame& frame, const BtreePageView& page, BtreePageGeometry geom,
+                        BtreePageSearchResult& found) noexcept {
+    return TrySearchIndexInt64WithPivots(frame, page, geom, probe, found);
+  });
 }
 
-bool CursorCore::TrySeekIndexGeLocalFast(std::span<const SqlValue> key,
-                                         BtreeSeekLocalResult& out) noexcept {
+bool CursorCore::TrySeekIndexInt64EqualLocalFast(std::int64_t target,
+                                                 BtreeSeekLocalResult& out) noexcept {
+  return DispatchIndexInt64LocalFast<true>(target, [&](auto&& search) noexcept {
+    return TrySeekIndexWithPageSearch<true>(search, out);
+  });
+}
+
+bool CursorCore::TryPeekIndexInt64EqualLocalFast(std::int64_t target,
+                                                 BtreeSeekLocalResult& out) const noexcept {
+  return DispatchIndexInt64LocalFast<true>(
+      target, [&](auto&& search) noexcept { return TryPeekIndexEqualWithPageSearch(search, out); });
+}
+
+bool CursorCore::TrySeekIndexInt64GeLocalFast(std::int64_t target,
+                                              BtreeSeekLocalResult& out) noexcept {
+  return DispatchIndexInt64LocalFast<false>(target, [&](auto&& search) noexcept {
+    return TrySeekIndexWithPageSearch<false>(search, out);
+  });
+}
+
+template <bool ExactEqual, typename RunSearchFn>
+bool CursorCore::DispatchIndexLocalFast(std::span<const SqlValue> key,
+                                        RunSearchFn&& run_search) const noexcept {
   if (key.empty() || table_ || empty_database_ || resume_seek_from_depth_ ||
       resume_descend_child_ || resume_seek_from_leaf_advance_ ||
       (state_ != BtreeCursorPhase::Invalid && state_ != BtreeCursorPhase::Valid) ||
@@ -493,20 +604,19 @@ bool CursorCore::TrySeekIndexGeLocalFast(std::span<const SqlValue> key,
   if (!valid_fast_col(columns[0])) {
     return false;
   }
+  constexpr int kPrefixBias = ExactEqual ? 0 : 1;
   const bool allow_const_ints = record_options_.schema_format >= DatabaseSchemaFormat::Four;
   if (key.size() == 1U && key[0].type() == SqlValueType::Integer) {
     const IndexInt64ProbeOptions probe{
         .target = key[0].integer_value().value_or(0),
-        .prefix_bias = 1,
+        .prefix_bias = kPrefixBias,
         .descending = columns[0].direction() == IndexSortDirection::Descending,
         .allow_const_ints = allow_const_ints,
     };
-    return TrySeekIndexGeWithPageSearch(
-        [&](const PageFrame& frame, const BtreePageView& page, BtreePageGeometry geom,
-            BtreePageSearchResult& found) noexcept {
-          return TrySearchIndexInt64WithPivots(frame, page, geom, probe, found);
-        },
-        out);
+    return run_search([&](const PageFrame& frame, const BtreePageView& page, BtreePageGeometry geom,
+                          BtreePageSearchResult& found) noexcept {
+      return TrySearchIndexInt64WithPivots(frame, page, geom, probe, found);
+    });
   }
   if ((key.size() == 2U || (key.size() == 3U && key[2].type() == SqlValueType::Integer &&
                             valid_fast_col(columns[2]))) &&
@@ -515,7 +625,7 @@ bool CursorCore::TrySeekIndexGeLocalFast(std::span<const SqlValue> key,
     const IndexTwoInt64ProbeOptions probe{
         .target0 = key[0].integer_value().value_or(0),
         .target1 = key[1].integer_value().value_or(0),
-        .prefix_bias = 1,
+        .prefix_bias = kPrefixBias,
         .descending0 = columns[0].direction() == IndexSortDirection::Descending,
         .descending1 = columns[1].direction() == IndexSortDirection::Descending,
         .allow_const_ints = allow_const_ints,
@@ -523,12 +633,10 @@ bool CursorCore::TrySeekIndexGeLocalFast(std::span<const SqlValue> key,
         .target2 = key.size() == 3U ? key[2].integer_value().value_or(0) : 0,
         .descending2 = key.size() == 3U && columns[2].direction() == IndexSortDirection::Descending,
     };
-    return TrySeekIndexGeWithPageSearch(
-        [&](const PageFrame&, const BtreePageView& page, BtreePageGeometry,
-            BtreePageSearchResult& found) noexcept {
-          return page.TrySearchIndexTwoInt64(probe, found);
-        },
-        out);
+    return run_search([&](const PageFrame&, const BtreePageView& page, BtreePageGeometry,
+                          BtreePageSearchResult& found) noexcept {
+      return page.TrySearchIndexTwoInt64(probe, found);
+    });
   }
   if (key[0].type() == SqlValueType::Text && &columns[0].collation() == &BinaryCollation() &&
       (key.size() == 1U ||
@@ -538,7 +646,7 @@ bool CursorCore::TrySeekIndexGeLocalFast(std::span<const SqlValue> key,
         valid_fast_col(columns[2])))) {
     const IndexTextProbeOptions probe{
         .target = key[0].text_value().value_or(Utf8View{}).bytes(),
-        .prefix_bias = 1,
+        .prefix_bias = kPrefixBias,
         .descending = columns[0].direction() == IndexSortDirection::Descending,
         .allow_const_ints = allow_const_ints,
         .has_second_int64 = key.size() >= 2U,
@@ -548,14 +656,30 @@ bool CursorCore::TrySeekIndexGeLocalFast(std::span<const SqlValue> key,
         .target2 = key.size() == 3U ? key[2].integer_value().value_or(0) : 0,
         .descending2 = key.size() == 3U && columns[2].direction() == IndexSortDirection::Descending,
     };
-    return TrySeekIndexGeWithPageSearch(
-        [&](const PageFrame&, const BtreePageView& page, BtreePageGeometry,
-            BtreePageSearchResult& found) noexcept {
-          return page.TrySearchIndexTextBinary(probe, found);
-        },
-        out);
+    return run_search([&](const PageFrame&, const BtreePageView& page, BtreePageGeometry,
+                          BtreePageSearchResult& found) noexcept {
+      return page.TrySearchIndexTextBinary(probe, found);
+    });
   }
   return false;
+}
+
+bool CursorCore::TrySeekIndexEqualLocalFast(std::span<const SqlValue> key,
+                                            BtreeSeekLocalResult& out) noexcept {
+  return DispatchIndexLocalFast<true>(
+      key, [&](auto&& search) noexcept { return TrySeekIndexWithPageSearch<true>(search, out); });
+}
+
+bool CursorCore::TryPeekIndexEqualLocalFast(std::span<const SqlValue> key,
+                                            BtreeSeekLocalResult& out) const noexcept {
+  return DispatchIndexLocalFast<true>(
+      key, [&](auto&& search) noexcept { return TryPeekIndexEqualWithPageSearch(search, out); });
+}
+
+bool CursorCore::TrySeekIndexGeLocalFast(std::span<const SqlValue> key,
+                                         BtreeSeekLocalResult& out) noexcept {
+  return DispatchIndexLocalFast<false>(
+      key, [&](auto&& search) noexcept { return TrySeekIndexWithPageSearch<false>(search, out); });
 }
 
 bool CursorCore::TrySeekIndexInt64LeLocalFast(std::int64_t target,
@@ -1279,6 +1403,16 @@ Result<BtreeSeekLocalResult> IndexBtreeCursor::SeekWithLocal(std::span<const Sql
   return impl_->core.SeekIndexWithLocal(key, mode);
 }
 
+bool IndexBtreeCursor::TrySeekInt64EqualLocalFast(std::int64_t key,
+                                                  BtreeSeekLocalResult& out) noexcept {
+  return impl_ != nullptr && impl_->core.TrySeekIndexInt64EqualLocalFast(key, out);
+}
+
+bool IndexBtreeCursor::TryPeekInt64EqualLocalFast(std::int64_t key,
+                                                  BtreeSeekLocalResult& out) const noexcept {
+  return impl_ != nullptr && impl_->core.TryPeekIndexInt64EqualLocalFast(key, out);
+}
+
 bool IndexBtreeCursor::TrySeekInt64GeLocalFast(std::int64_t key,
                                                BtreeSeekLocalResult& out) noexcept {
   return impl_ != nullptr && impl_->core.TrySeekIndexInt64GeLocalFast(key, out);
@@ -1287,6 +1421,16 @@ bool IndexBtreeCursor::TrySeekInt64GeLocalFast(std::int64_t key,
 bool IndexBtreeCursor::TrySeekInt64LeLocalFast(std::int64_t key,
                                                BtreeSeekLocalResult& out) noexcept {
   return impl_ != nullptr && impl_->core.TrySeekIndexInt64LeLocalFast(key, out);
+}
+
+bool IndexBtreeCursor::TrySeekEqualLocalFast(std::span<const SqlValue> key,
+                                             BtreeSeekLocalResult& out) noexcept {
+  return impl_ != nullptr && impl_->core.TrySeekIndexEqualLocalFast(key, out);
+}
+
+bool IndexBtreeCursor::TryPeekEqualLocalFast(std::span<const SqlValue> key,
+                                             BtreeSeekLocalResult& out) const noexcept {
+  return impl_ != nullptr && impl_->core.TryPeekIndexEqualLocalFast(key, out);
 }
 
 bool IndexBtreeCursor::TrySeekGeLocalFast(std::span<const SqlValue> key,

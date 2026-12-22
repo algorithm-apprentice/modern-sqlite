@@ -171,6 +171,17 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           if (!found.has_value()) {
             return FailFast(std::move(found.error()));
           }
+        } else if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+          const std::size_t first = rt.deferred_peek_key_first;
+          const std::size_t count = rt.deferred_peek_key_count;
+          rt.deferred_peek_key_count = 0U;
+          if (count > 0U && first <= registers_.size() && count <= registers_.size() - first) {
+            const std::span<const SqlValue> key{registers_.data() + first, count};
+            auto found = idx->Seek(key, BtreeSeekMode::Equal);
+            if (!found.has_value()) {
+              return FailFast(std::move(found.error()));
+            }
+          }
         }
       }
     }
@@ -1133,7 +1144,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekIndexInstruction& oper
   auto& cursor = runtime.VerifiedStorage<IndexBtreeCursor>();
   BtreeSeekLocalResult seek_res{};
   bool fast_done = false;
-  if (operation.key_count == 1U && key[0].type() == SqlValueType::Integer) {
+  if (operation.mode == IndexSeekMode::Equal) {
+    fast_done = (operation.key_count == 1U && key[0].type() == SqlValueType::Integer)
+                    ? cursor.TrySeekInt64EqualLocalFast(SqlValueAccess::Integer(key[0]), seek_res)
+                    : cursor.TrySeekEqualLocalFast(key, seek_res);
+  } else if (operation.key_count == 1U && key[0].type() == SqlValueType::Integer) {
     if (operation.mode == IndexSeekMode::GreaterOrEqual) {
       fast_done = cursor.TrySeekInt64GeLocalFast(SqlValueAccess::Integer(key[0]), seek_res);
     } else if (operation.mode == IndexSeekMode::LessOrEqual) {
