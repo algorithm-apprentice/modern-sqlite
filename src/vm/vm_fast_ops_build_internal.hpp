@@ -52,7 +52,8 @@ struct FastOpPass1Buffers {
 }
 
 void MarkBasicBlockLeaders(const Instruction& ins, std::uint32_t pc, std::size_t insn_count,
-                           std::span<InsnPass1> insn_info) noexcept;
+                           std::span<InsnPass1> insn_info,
+                           std::uint32_t* earliest_back_target = nullptr) noexcept;
 
 void AnalyzeInstructionRegisters(const FastOpBuildContext& ctx, const Instruction& ins,
                                  InstructionLocation loc, std::span<RegPass1> out) noexcept;

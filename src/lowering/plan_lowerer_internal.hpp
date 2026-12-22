@@ -664,7 +664,8 @@ class PlanLowerer final : private lowering_internal::LoweringErrorContext,
   [[nodiscard]] LoweringResult<std::uint32_t> EmitJoinedIndexPosition(
       const JoinedSourcePlan& source, const PhysicalIndexScanNode& index_scan,
       const IndexTraversal& traversal, const std::optional<IndexNullScan>& null_scan,
-      CursorId cursor, Label done, bool reverse, std::optional<JoinedInLoopLabels>& in_labels);
+      CursorId cursor, Label done, bool reverse, std::optional<JoinedInLoopLabels>& in_labels,
+      bool unique_exact);
   [[nodiscard]] LoweringResult<void> EmitJoinedLoopPredicates(
       const StreamingCorePlan& core, std::size_t depth, const JoinedSourcePlan& source,
       const RightJoinContinuation* replay, Label skip_target, std::optional<Label> published);

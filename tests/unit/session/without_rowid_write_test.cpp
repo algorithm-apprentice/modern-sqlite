@@ -705,5 +705,214 @@ TEST(WithoutRowIdWriteTest, RegressionAuditEdgeCasesAllNineContracts) {
   ExpectIntegrityOk(session);
 }
 
+TEST(WithoutRowIdWriteTest, UniqueIndexExactEqualSeekAndPeekSoundness) {
+  TempDir temp{"unique_exact_seek"};
+  auto session = Must(WriteSession::Open(temp.DbPath().string()));
+
+  // 1) Multi-page composite INT WITHOUT ROWID PK (both short and >140B 2-byte-varint payloads)
+  //    plus overflow payload (>5000B) to exercise both fast inline seek/peek and overflow fallback.
+  Exec(session,
+       "CREATE TABLE wr_i2(k1 INT NOT NULL, k2 INT NOT NULL, val TEXT NOT NULL, "
+       "PRIMARY KEY(k1, k2)) WITHOUT ROWID");
+  Exec(session, "BEGIN");
+  for (int i = 1; i <= 320; ++i) {
+    const int k1 = (i - 1) / 20;
+    const int k2 = (i - 1) % 20;
+    std::string val = (i % 40 == 0) ? std::string(160U, 'L') : ("v-" + std::to_string(i));
+    if (i == 160) {
+      val = std::string(5200U, 'O');
+    }
+    Exec(session, "INSERT INTO wr_i2 VALUES (" + std::to_string(k1) + ", " + std::to_string(k2) +
+                      ", '" + val + "')");
+  }
+  Exec(session, "COMMIT");
+  {
+    auto prepared =
+        Must(session.Prepare(Utf8View{"SELECT val FROM wr_i2 WHERE k1 = ? AND k2 = ?"}));
+    ASSERT_TRUE(prepared.statement.has_value());
+    WriteStatement& st = *prepared.statement;
+    for (const int probe : {1, 20, 40, 159, 160, 161, 240, 320}) {
+      const int k1 = (probe - 1) / 20;
+      const int k2 = (probe - 1) % 20;
+      ASSERT_TRUE(st.Bind(1U, SqlValue::Integer(k1)).has_value());
+      ASSERT_TRUE(st.Bind(2U, SqlValue::Integer(k2)).has_value());
+      ASSERT_EQ(WriteStep::Row, Must(st.Step()));
+      const auto got_text = st.row()[0U].text_value();
+      ASSERT_TRUE(got_text.has_value());
+      const std::string_view got = got_text->bytes();
+      if (probe == 160) {
+        EXPECT_EQ(5200U, got.size());
+      } else if (probe % 40 == 0) {
+        EXPECT_EQ(160U, got.size());
+      } else {
+        EXPECT_EQ("v-" + std::to_string(probe), got);
+      }
+      EXPECT_EQ(WriteStep::Done, Must(st.Step()));
+      ASSERT_TRUE(st.Reset().has_value());
+    }
+    // Misses: before first, between existing keys, after last, and NULL bound parameter.
+    for (const auto [mk1, mk2] : std::vector<std::pair<int, int>>{{-1, 0}, {5, 99}, {99, 0}}) {
+      ASSERT_TRUE(st.Bind(1U, SqlValue::Integer(mk1)).has_value());
+      ASSERT_TRUE(st.Bind(2U, SqlValue::Integer(mk2)).has_value());
+      EXPECT_EQ(WriteStep::Done, Must(st.Step()));
+      ASSERT_TRUE(st.Reset().has_value());
+    }
+    ASSERT_TRUE(st.Bind(1U, SqlValue{}).has_value());
+    ASSERT_TRUE(st.Bind(2U, SqlValue::Integer(0)).has_value());
+    EXPECT_EQ(WriteStep::Done, Must(st.Step()));
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
+
+  // 2) Multi-page 4-column (TEXT, INT, TEXT, REAL) WITHOUT ROWID table exercising
+  //    TrySearchIndexTextBinaryFast (hdr == 5U) and TryPeekIndexEqualLocalFast across resets.
+  Exec(session,
+       "CREATE TABLE kv_t(ns TEXT NOT NULL, k INT NOT NULL, val TEXT NOT NULL, "
+       "score REAL NOT NULL, PRIMARY KEY(ns, k)) WITHOUT ROWID");
+  const std::vector<std::string> namespaces = {"alpha", "beta", "gamma", "delta"};
+  Exec(session, "BEGIN");
+  for (int i = 1; i <= 400; ++i) {
+    Exec(session, "INSERT INTO kv_t VALUES ('" + namespaces[static_cast<std::size_t>(i % 4)] +
+                      "', " + std::to_string(i) + ", 'payload-" + std::to_string(i) + "', " +
+                      std::to_string(i) + ".5)");
+  }
+  Exec(session, "COMMIT");
+  {
+    auto prepared =
+        Must(session.Prepare(Utf8View{"SELECT val, score FROM kv_t WHERE ns = ? AND k = ?"}));
+    ASSERT_TRUE(prepared.statement.has_value());
+    WriteStatement& st = *prepared.statement;
+    for (int i = 1; i <= 400; i += 13) {
+      ASSERT_TRUE(st.Bind(1U, SqlValue::Text(Utf8View{namespaces[static_cast<std::size_t>(i % 4)]}))
+                      .has_value());
+      ASSERT_TRUE(st.Bind(2U, SqlValue::Integer(i)).has_value());
+      ASSERT_EQ(WriteStep::Row, Must(st.Step()));
+      const auto val_text = st.row()[0U].text_value();
+      const auto score_real = st.row()[1U].real_value();
+      ASSERT_TRUE(val_text.has_value());
+      ASSERT_TRUE(score_real.has_value());
+      EXPECT_EQ("payload-" + std::to_string(i), val_text->bytes());
+      EXPECT_DOUBLE_EQ(static_cast<double>(i) + 0.5, *score_real);
+      EXPECT_EQ(WriteStep::Done, Must(st.Step()));
+      ASSERT_TRUE(st.Reset().has_value());
+    }
+    ASSERT_TRUE(st.Bind(1U, SqlValue::Text(Utf8View{"alpha"})).has_value());
+    ASSERT_TRUE(st.Bind(2U, SqlValue::Integer(1)).has_value());  // 1 % 4 == 1 ('beta'), not 'alpha'
+    EXPECT_EQ(WriteStep::Done, Must(st.Step()));
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
+
+  // 3) DESC keys + COLLATE NOCASE + REAL/INTEGER cross-type equality.
+  Exec(session,
+       "CREATE TABLE wr_desc(k1 INT NOT NULL, k2 INT NOT NULL, v TEXT, "
+       "PRIMARY KEY(k1 DESC, k2 ASC)) WITHOUT ROWID");
+  Exec(session, "INSERT INTO wr_desc VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')");
+  EXPECT_EQ((std::vector<std::string>{"b"}),
+            QueryRows(session, "SELECT v FROM wr_desc WHERE k1 = 2 AND k2 = 20"));
+  EXPECT_EQ((std::vector<std::string>{}),
+            QueryRows(session, "SELECT v FROM wr_desc WHERE k1 = 2 AND k2 = 99"));
+
+  Exec(session,
+       "CREATE TABLE u_mixed(id INTEGER PRIMARY KEY, nc TEXT COLLATE NOCASE UNIQUE, "
+       "r REAL UNIQUE, nn INT NOT NULL UNIQUE, pad TEXT)");
+  Exec(session,
+       "INSERT INTO u_mixed VALUES "
+       "(1, 'Hello', 1.0, 10, 'p1'), (2, 'World', 2.5, 20, 'p2'), "
+       "(3, NULL, NULL, 30, 'p3'), (4, NULL, NULL, 40, 'p4')");
+  EXPECT_EQ((std::vector<std::string>{"1|p1"}),
+            QueryRows(session, "SELECT id, pad FROM u_mixed WHERE nc = 'HELLO'"));
+  EXPECT_EQ((std::vector<std::string>{"1|p1"}),
+            QueryRows(session, "SELECT id, pad FROM u_mixed WHERE r = 1"));
+  EXPECT_EQ((std::vector<std::string>{"1|p1"}),
+            QueryRows(session, "SELECT id, pad FROM u_mixed WHERE r = 1.0"));
+  EXPECT_EQ((std::vector<std::string>{}),
+            QueryRows(session, "SELECT id, pad FROM u_mixed WHERE r = 1.5"));
+
+  // 4) Nullable UNIQUE with IS NULL / IS ? MUST return all NULL rows; UNIQUE NOT NULL returns 0.
+  EXPECT_EQ((std::vector<std::string>{"3", "4"}),
+            QueryRows(session, "SELECT id FROM u_mixed WHERE nc IS NULL ORDER BY id"));
+  {
+    auto prep_null =
+        Must(session.Prepare(Utf8View{"SELECT id FROM u_mixed WHERE nc IS ? ORDER BY id"}));
+    ASSERT_TRUE(prep_null.statement.has_value());
+    WriteStatement& st = *prep_null.statement;
+    ASSERT_TRUE(st.Bind(1U, SqlValue{}).has_value());
+    std::vector<std::int64_t> ids;
+    while (Must(st.Step()) == WriteStep::Row) {
+      const auto id_val = st.row()[0U].integer_value();
+      ASSERT_TRUE(id_val.has_value());
+      ids.push_back(*id_val);
+    }
+    EXPECT_EQ((std::vector<std::int64_t>{3, 4}), ids);
+    ASSERT_TRUE(st.Reset().has_value());
+    ASSERT_TRUE(st.Bind(1U, SqlValue::Text(Utf8View{"world"})).has_value());
+    ASSERT_EQ(WriteStep::Row, Must(st.Step()));
+    EXPECT_EQ(2, st.row()[0U].integer_value());
+    EXPECT_EQ(WriteStep::Done, Must(st.Step()));
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
+  EXPECT_EQ((std::vector<std::string>{}),
+            QueryRows(session, "SELECT id FROM u_mixed WHERE nn IS NULL"));
+  EXPECT_EQ((std::vector<std::string>{"2|p2"}),
+            QueryRows(session, "SELECT id, pad FROM u_mixed WHERE nn IS 20"));
+
+  // 5) LIMIT / OFFSET / residual filter / UNION ALL LIMIT on covering & noncovering unique seeks.
+  EXPECT_EQ((std::vector<std::string>{}),
+            QueryRows(session, "SELECT val FROM kv_t WHERE ns = 'beta' AND k = 1 LIMIT 0"));
+  EXPECT_EQ((std::vector<std::string>{"payload-1"}),
+            QueryRows(session, "SELECT val FROM kv_t WHERE ns = 'beta' AND k = 1 LIMIT 1"));
+  EXPECT_EQ(
+      (std::vector<std::string>{}),
+      QueryRows(session, "SELECT val FROM kv_t WHERE ns = 'beta' AND k = 1 LIMIT 1 OFFSET 1"));
+  EXPECT_EQ((std::vector<std::string>{}),
+            QueryRows(session, "SELECT pad FROM u_mixed WHERE nn = 10 AND pad = 'nope'"));
+  EXPECT_EQ((std::vector<std::string>{"1|p1"}),
+            QueryRows(session,
+                      "SELECT id, pad FROM u_mixed WHERE nn = 10 "
+                      "UNION ALL SELECT id, pad FROM u_mixed WHERE nn = 20 LIMIT 1"));
+
+  // 6) Non-covering UNIQUE secondary index on a WITHOUT ROWID table + JOINs (INNER, LEFT, RIGHT).
+  Exec(session,
+       "CREATE TABLE wr_sec(k1 INT NOT NULL, k2 INT NOT NULL, code TEXT NOT NULL UNIQUE, "
+       "extra TEXT NOT NULL, PRIMARY KEY(k1, k2)) WITHOUT ROWID");
+  Exec(session,
+       "INSERT INTO wr_sec VALUES (1, 10, 'c1', 'e1'), (2, 20, 'c2', 'e2'), (3, 30, 'c3', 'e3')");
+  EXPECT_EQ((std::vector<std::string>{"2|20|e2"}),
+            QueryRows(session, "SELECT k1, k2, extra FROM wr_sec WHERE code = 'c2'"));
+  EXPECT_EQ((std::vector<std::string>{}),
+            QueryRows(session, "SELECT k1, k2, extra FROM wr_sec WHERE code = 'missing'"));
+
+  Exec(session, "CREATE TABLE drv(id INTEGER PRIMARY KEY, ns TEXT, k INT, code TEXT, want TEXT)");
+  Exec(session,
+       "INSERT INTO drv VALUES "
+       "(1, 'beta', 1, 'c1', 'e1'), "
+       "(2, 'alpha', 999, 'missing', 'none'), "
+       "(3, 'gamma', 2, 'c2', 'mismatch')");
+  const auto check_join = [&](std::string_view sql, std::string_view ref_sql) {
+    EXPECT_EQ(QueryRows(session, ref_sql), QueryRows(session, sql)) << sql;
+  };
+  check_join(
+      "SELECT drv.id, kv_t.val FROM drv JOIN kv_t ON kv_t.ns = drv.ns AND kv_t.k = drv.k "
+      "ORDER BY drv.id",
+      "SELECT drv.id, kv_t.val FROM drv NOT INDEXED JOIN kv_t NOT INDEXED "
+      "ON kv_t.ns = drv.ns AND kv_t.k = drv.k ORDER BY drv.id");
+  check_join(
+      "SELECT drv.id, kv_t.val FROM drv LEFT JOIN kv_t "
+      "ON kv_t.ns = drv.ns AND kv_t.k = drv.k AND kv_t.score > 2.0 ORDER BY drv.id",
+      "SELECT drv.id, kv_t.val FROM drv NOT INDEXED LEFT JOIN kv_t NOT INDEXED "
+      "ON kv_t.ns = drv.ns AND kv_t.k = drv.k AND kv_t.score > 2.0 ORDER BY drv.id");
+  check_join(
+      "SELECT drv.id, wr_sec.extra FROM drv LEFT JOIN wr_sec "
+      "ON wr_sec.code = drv.code AND wr_sec.extra = drv.want ORDER BY drv.id",
+      "SELECT drv.id, wr_sec.extra FROM drv NOT INDEXED LEFT JOIN wr_sec NOT INDEXED "
+      "ON wr_sec.code = drv.code AND wr_sec.extra = drv.want ORDER BY drv.id");
+  check_join(
+      "SELECT drv.id, wr_sec.code FROM drv RIGHT JOIN wr_sec ON wr_sec.code = drv.code "
+      "ORDER BY wr_sec.code",
+      "SELECT drv.id, wr_sec.code FROM drv NOT INDEXED RIGHT JOIN wr_sec NOT INDEXED "
+      "ON wr_sec.code = drv.code ORDER BY wr_sec.code");
+
+  ExpectIntegrityOk(session);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

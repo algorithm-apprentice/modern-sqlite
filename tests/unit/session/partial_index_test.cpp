@@ -830,5 +830,176 @@ TEST(PartialIndexTest, AdversarialSoundnessAndSchemaIsolationRegressions) {
   AssertIntegrityOk(session);
 }
 
+TEST(PartialIndexTest, ElidesImpliedTermsToEnableCoveringScansAndPreservesNonImpliedTerms) {
+  TempDatabase db{"elide_covering"};
+  auto session = Must(WriteSession::Open(db.path().string()));
+
+  // 1) Exact match (P <=> T) restores COVERING scan for global aggregate and ordered SELECT.
+  Exec(session,
+       "CREATE TABLE orders(id INTEGER PRIMARY KEY, status INT, amount INT, payload TEXT)");
+  Exec(session, "CREATE INDEX idx_active_amt ON orders(amount) WHERE status = 1");
+  Exec(session,
+       "INSERT INTO orders VALUES "
+       "(1, 0, 10, 'off'), (2, 1, 25, 'a'), (3, 1, 40, 'b'), (4, 2, 99, 'c'), "
+       "(5, NULL, 50, NULL), (6, 1, 15, NULL)");
+
+  const std::string agg_plan =
+      ExplainPlanText(db.path(), "SELECT count(*), sum(amount) FROM orders WHERE status = 1");
+  EXPECT_NE(std::string::npos, agg_plan.find("COVERING INDEX \"idx_active_amt\"")) << agg_plan;
+  EXPECT_EQ(
+      QueryRows(session, "SELECT count(*), sum(amount) FROM orders NOT INDEXED WHERE status = 1"),
+      QueryRows(session, "SELECT count(*), sum(amount) FROM orders WHERE status = 1"));
+
+  const std::string sel_plan =
+      ExplainPlanText(db.path(), "SELECT amount FROM orders WHERE status = 1 ORDER BY amount");
+  EXPECT_NE(std::string::npos, sel_plan.find("COVERING INDEX \"idx_active_amt\"")) << sel_plan;
+  EXPECT_EQ(
+      QueryRows(session, "SELECT amount FROM orders NOT INDEXED WHERE status = 1 ORDER BY amount"),
+      QueryRows(session, "SELECT amount FROM orders WHERE status = 1 ORDER BY amount"));
+
+  // 2) Stronger partial predicate implies weaker query terms (P => T): elided into COVERING scan.
+  Exec(session, "CREATE INDEX idx_gt10 ON orders(amount) WHERE status > 10");
+  Exec(session, "INSERT INTO orders VALUES (7, 15, 70, 'hi'), (8, 5, 30, 'mid')");
+  const std::string weaker_plan = ExplainPlanText(
+      db.path(),
+      "SELECT amount FROM orders INDEXED BY idx_gt10 "
+      "WHERE status > 10 AND status >= 5 AND status IS NOT NULL AND NOT (status IS NULL)");
+  EXPECT_NE(std::string::npos, weaker_plan.find("COVERING INDEX \"idx_gt10\"")) << weaker_plan;
+  EXPECT_EQ((std::vector<std::string>{"70"}),
+            QueryRows(session,
+                      "SELECT amount FROM orders INDEXED BY idx_gt10 "
+                      "WHERE status > 10 AND status >= 5 AND status IS NOT NULL "
+                      "AND NOT (status IS NULL)"));
+
+  // 3) Negative soundness: T => P WITHOUT P => T MUST NOT elide T and MUST NOT be COVERING.
+  Exec(session, "CREATE INDEX idx_pos ON orders(amount) WHERE status > 0");
+  const std::string tighter_plan =
+      ExplainPlanText(db.path(), "SELECT amount FROM orders INDEXED BY idx_pos WHERE status > 10");
+  EXPECT_EQ(std::string::npos, tighter_plan.find("COVERING")) << tighter_plan;
+  EXPECT_EQ(
+      QueryRows(session, "SELECT amount FROM orders NOT INDEXED WHERE status > 10 ORDER BY amount"),
+      QueryRows(session,
+                "SELECT amount FROM orders INDEXED BY idx_pos WHERE status > 10 ORDER BY amount"));
+
+  Exec(session, "CREATE INDEX idx_nn ON orders(amount) WHERE status IS NOT NULL");
+  const std::string eq_on_nn_plan =
+      ExplainPlanText(db.path(), "SELECT amount FROM orders INDEXED BY idx_nn WHERE status = 2");
+  EXPECT_EQ(std::string::npos, eq_on_nn_plan.find("COVERING")) << eq_on_nn_plan;
+  EXPECT_EQ((std::vector<std::string>{"99"}),
+            QueryRows(session, "SELECT amount FROM orders INDEXED BY idx_nn WHERE status = 2"));
+
+  // 4) Multi-conjunct AND partial predicate: full match is COVERING, partial match keeps residual.
+  Exec(session, "CREATE INDEX idx_and ON orders(amount) WHERE status = 1 AND payload IS NOT NULL");
+  const std::string and_full_plan = ExplainPlanText(
+      db.path(),
+      "SELECT amount FROM orders INDEXED BY idx_and WHERE status = 1 AND payload IS NOT NULL");
+  EXPECT_NE(std::string::npos, and_full_plan.find("COVERING INDEX \"idx_and\"")) << and_full_plan;
+  EXPECT_EQ(
+      QueryRows(session,
+                "SELECT amount FROM orders NOT INDEXED WHERE status = 1 AND payload IS NOT NULL "
+                "ORDER BY amount"),
+      QueryRows(session,
+                "SELECT amount FROM orders INDEXED BY idx_and "
+                "WHERE status = 1 AND payload IS NOT NULL ORDER BY amount"));
+
+  const std::string and_part_plan = ExplainPlanText(
+      db.path(), "SELECT amount FROM orders INDEXED BY idx_and WHERE status = 1 AND payload = 'b'");
+  EXPECT_EQ(std::string::npos, and_part_plan.find("COVERING")) << and_part_plan;
+  EXPECT_EQ((std::vector<std::string>{"40"}),
+            QueryRows(session,
+                      "SELECT amount FROM orders INDEXED BY idx_and "
+                      "WHERE status = 1 AND payload = 'b'"));
+
+  // 5) Partial predicate column is ALSO the leading index key: equality + range seek still works.
+  Exec(session, "CREATE INDEX idx_st_amt ON orders(status, amount) WHERE status = 1");
+  const std::string lead_plan = ExplainPlanText(
+      db.path(),
+      "SELECT amount FROM orders INDEXED BY idx_st_amt WHERE status = 1 AND amount > 20");
+  EXPECT_NE(std::string::npos, lead_plan.find("COVERING INDEX \"idx_st_amt\"")) << lead_plan;
+  EXPECT_NE(std::string::npos, lead_plan.find("\"amount\">?")) << lead_plan;
+  EXPECT_EQ((std::vector<std::string>{"25", "40"}),
+            QueryRows(session,
+                      "SELECT amount FROM orders INDEXED BY idx_st_amt "
+                      "WHERE status = 1 AND amount > 20 ORDER BY amount"));
+
+  // 6) Outer join soundness (LEFT ON vs LEFT WHERE, RIGHT JOIN replay, FULL JOIN).
+  Exec(session, "CREATE TABLE p_j(id INTEGER PRIMARY KEY, k INT)");
+  Exec(session, "CREATE TABLE c_j(id INTEGER PRIMARY KEY, k INT, active INT, v INT, pad TEXT)");
+  Exec(session, "CREATE INDEX idx_cj_act ON c_j(k, v) WHERE active = 1");
+  Exec(session, "INSERT INTO p_j VALUES (1, 10), (2, 20), (3, 30)");
+  Exec(session,
+       "INSERT INTO c_j VALUES "
+       "(1, 10, 1, 100, 'p1'), (2, 20, 0, 200, 'p2'), (3, 40, 0, 400, 'p3'), "
+       "(4, 50, 1, 500, 'p4')");
+  const auto check_eq = [&](std::string_view sql, std::string_view ref_sql) {
+    EXPECT_EQ(QueryRows(session, ref_sql), QueryRows(session, sql)) << sql;
+  };
+  const std::string left_on_plan =
+      ExplainPlanText(db.path(),
+                      "SELECT p_j.id, c_j.v FROM p_j LEFT JOIN c_j INDEXED BY idx_cj_act "
+                      "ON p_j.k = c_j.k AND c_j.active = 1 ORDER BY p_j.id");
+  EXPECT_NE(std::string::npos, left_on_plan.find("\"idx_cj_act\"")) << left_on_plan;
+  check_eq(
+      "SELECT p_j.id, c_j.v FROM p_j LEFT JOIN c_j INDEXED BY idx_cj_act "
+      "ON p_j.k = c_j.k AND c_j.active = 1 ORDER BY p_j.id",
+      "SELECT p_j.id, c_j.v FROM p_j NOT INDEXED LEFT JOIN c_j NOT INDEXED "
+      "ON p_j.k = c_j.k AND c_j.active = 1 ORDER BY p_j.id");
+  check_eq(
+      "SELECT p_j.id, c_j.v FROM p_j LEFT JOIN c_j ON p_j.k = c_j.k "
+      "WHERE c_j.active = 1 ORDER BY p_j.id",
+      "SELECT p_j.id, c_j.v FROM p_j NOT INDEXED LEFT JOIN c_j NOT INDEXED "
+      "ON p_j.k = c_j.k WHERE c_j.active = 1 ORDER BY p_j.id");
+  // RIGHT JOIN replay scans the full table cursor when non-covering: active=0 MUST NOT leak!
+  check_eq(
+      "SELECT p_j.id, c_j.id, c_j.pad FROM p_j RIGHT JOIN c_j INDEXED BY idx_cj_act "
+      "ON p_j.k = c_j.k WHERE c_j.active = 1 ORDER BY c_j.id",
+      "SELECT p_j.id, c_j.id, c_j.pad FROM p_j NOT INDEXED RIGHT JOIN c_j NOT INDEXED "
+      "ON p_j.k = c_j.k WHERE c_j.active = 1 ORDER BY c_j.id");
+  check_eq(
+      "SELECT p_j.id, c_j.id, c_j.v FROM p_j RIGHT JOIN c_j INDEXED BY idx_cj_act "
+      "ON p_j.k = c_j.k WHERE c_j.active = 1 ORDER BY c_j.id",
+      "SELECT p_j.id, c_j.id, c_j.v FROM p_j NOT INDEXED RIGHT JOIN c_j NOT INDEXED "
+      "ON p_j.k = c_j.k WHERE c_j.active = 1 ORDER BY c_j.id");
+  check_eq(
+      "SELECT p_j.id, c_j.id, c_j.pad FROM p_j FULL JOIN c_j "
+      "ON p_j.k = c_j.k WHERE c_j.active = 1 ORDER BY coalesce(p_j.id, 99), c_j.id",
+      "SELECT p_j.id, c_j.id, c_j.pad FROM p_j NOT INDEXED FULL JOIN c_j NOT INDEXED "
+      "ON p_j.k = c_j.k WHERE c_j.active = 1 ORDER BY coalesce(p_j.id, 99), c_j.id");
+
+  // 7) Collation soundness: BINARY query term on NOCASE partial index must NOT be elided.
+  Exec(session, "CREATE TABLE coll_p(id INTEGER PRIMARY KEY, tag TEXT COLLATE NOCASE, v INT)");
+  Exec(session, "INSERT INTO coll_p VALUES (1, 'abc', 10), (2, 'ABC', 20), (3, 'xyz', 30)");
+  Exec(session, "CREATE INDEX idx_cp_nc ON coll_p(v) WHERE tag = 'abc'");
+  Exec(session, "CREATE INDEX idx_cp_bin ON coll_p(v) WHERE tag COLLATE BINARY = 'abc'");
+  const std::string cp_bin_plan = ExplainPlanText(
+      db.path(), "SELECT v FROM coll_p INDEXED BY idx_cp_bin WHERE tag COLLATE BINARY = 'abc'");
+  EXPECT_NE(std::string::npos, cp_bin_plan.find("COVERING INDEX \"idx_cp_bin\"")) << cp_bin_plan;
+  EXPECT_EQ(
+      (std::vector<std::string>{"10"}),
+      QueryRows(session,
+                "SELECT v FROM coll_p INDEXED BY idx_cp_bin WHERE tag COLLATE BINARY = 'abc'"));
+  // NOCASE `tag = 'abc'` does NOT imply `tag COLLATE BINARY = 'abc'`: BINARY term must NOT elide!
+  const std::string cp_nc_plan =
+      ExplainPlanText(db.path(),
+                      "SELECT v FROM coll_p INDEXED BY idx_cp_nc "
+                      "WHERE tag = 'abc' AND tag COLLATE BINARY = 'abc'");
+  EXPECT_EQ(std::string::npos, cp_nc_plan.find("COVERING")) << cp_nc_plan;
+  EXPECT_EQ((std::vector<std::string>{"10"}),
+            QueryRows(session,
+                      "SELECT v FROM coll_p INDEXED BY idx_cp_nc "
+                      "WHERE tag = 'abc' AND tag COLLATE BINARY = 'abc'"));
+  EXPECT_EQ((std::vector<std::string>{"10", "20"}),
+            QueryRows(session, "SELECT v FROM coll_p WHERE tag = 'abc' ORDER BY v"));
+
+  // 8) Single-table column-equivalence partial predicate (`a = b`) remains sound with transitive
+  // eq.
+  Exec(session, "CREATE TABLE eq_p(id INTEGER PRIMARY KEY, a INT, b INT, c INT)");
+  Exec(session, "INSERT INTO eq_p VALUES (1, 5, 5, 100), (2, 4, 5, 200), (3, 6, 6, 300)");
+  Exec(session, "CREATE INDEX idx_eq_p ON eq_p(c) WHERE a = b");
+  EXPECT_EQ((std::vector<std::string>{"100"}),
+            QueryRows(session, "SELECT c FROM eq_p INDEXED BY idx_eq_p WHERE a = b AND b = 5"));
+  AssertIntegrityOk(session);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

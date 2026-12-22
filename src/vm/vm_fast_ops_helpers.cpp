@@ -453,11 +453,13 @@ std::uint8_t Vm::Impl::ExecFastCheckIndexRange1(const FastOp& op,
 }
 
 // Returns 0 = found (continue), 1 = missing (jump to op.d), 2 = fallback to Execute.
-std::uint8_t Vm::Impl::ExecFastSeekIndex1(const FastOp& op, bool any_peek_used) {
+std::uint8_t Vm::Impl::ExecFastSeekIndex1(const FastOp& op, bool& any_peek_used) {
   RuntimeCursor& rt = cursors_[op.a];
   const bool two_keys = (op.flags & vm_detail::kFastOpFlagSeekIndex2Keys) != 0U;
+  const bool is_eq = (op.flags & vm_detail::kFastOpFlagSeekIndexEq) != 0U;
   if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
     const bool is_le = (op.flags & vm_detail::kFastOpFlagSeekIndexLe) != 0U;
+    const bool peek_only = (op.flags & vm_detail::kFastOpFlagSeekIndexPeekOnly) != 0U;
     const SqlValue& key0 = registers_[op.b];
     if (!two_keys && key0.type() != SqlValueType::Integer &&
         (is_le || key0.type() != SqlValueType::Text)) {
@@ -467,30 +469,47 @@ std::uint8_t Vm::Impl::ExecFastSeekIndex1(const FastOp& op, bool any_peek_used) 
     BtreeSeekLocalResult seek_res{};
     bool seek_ok = false;
     if (two_keys) {
-      seek_ok = idx->TrySeekGeLocalFast(std::span<const SqlValue>{&registers_[op.b], 2U}, seek_res);
+      const std::span<const SqlValue> key2{&registers_[op.b], 2U};
+      seek_ok = peek_only ? idx->TryPeekEqualLocalFast(key2, seek_res)
+                          : (is_eq ? idx->TrySeekEqualLocalFast(key2, seek_res)
+                                   : idx->TrySeekGeLocalFast(key2, seek_res));
     } else if (key0.type() == SqlValueType::Integer) {
-      seek_ok = is_le ? idx->TrySeekInt64LeLocalFast(SqlValueAccess::Integer(key0), seek_res)
-                      : idx->TrySeekInt64GeLocalFast(SqlValueAccess::Integer(key0), seek_res);
+      const std::int64_t kv = SqlValueAccess::Integer(key0);
+      seek_ok = peek_only ? idx->TryPeekInt64EqualLocalFast(kv, seek_res)
+                          : (is_eq ? idx->TrySeekInt64EqualLocalFast(kv, seek_res)
+                                   : (is_le ? idx->TrySeekInt64LeLocalFast(kv, seek_res)
+                                            : idx->TrySeekInt64GeLocalFast(kv, seek_res)));
     } else {
-      seek_ok = idx->TrySeekGeLocalFast(std::span<const SqlValue>{&key0, 1U}, seek_res);
+      const std::span<const SqlValue> key1{&key0, 1U};
+      seek_ok = peek_only ? idx->TryPeekEqualLocalFast(key1, seek_res)
+                          : (is_eq ? idx->TrySeekEqualLocalFast(key1, seek_res)
+                                   : idx->TrySeekGeLocalFast(key1, seek_res));
     }
     if (!seek_ok) {
       return 2U;
     }
-    if (any_peek_used) {
+    if (!peek_only && any_peek_used) {
       fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
     }
     if (!seek_res.found) {
       return 1U;
     }
+    if (peek_only) {
+      any_peek_used = true;
+    }
     if (seek_res.has_local) {
       rt.row_bytes = seek_res.local_payload;
       rt.fast_row_counter = fast_row_epoch_;
       rt.has_fast_local_row = true;
+      if (peek_only) {
+        rt.has_deferred_peek_rowid = true;
+        rt.deferred_peek_key_first = op.b;
+        rt.deferred_peek_key_count = two_keys ? 2U : 1U;
+      }
     }
     return 0U;
   }
-  if (two_keys) {
+  if (two_keys || is_eq) {
     return 2U;
   }
   const SqlValue& key = registers_[op.b];
@@ -798,6 +817,18 @@ bool Vm::Impl::ExecFastMaterializeDeferredPeek(RuntimeCursor& crt, FastStepLoc l
       return FailFastStep(loc.orig_pc, std::move(found.error()), loc.step_count);
     }
     fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+  } else if (auto* idx = std::get_if<IndexBtreeCursor>(&crt.storage); idx != nullptr) {
+    const std::size_t first = crt.deferred_peek_key_first;
+    const std::size_t count = crt.deferred_peek_key_count;
+    crt.deferred_peek_key_count = 0U;
+    if (count > 0U && first <= registers_.size() && count <= registers_.size() - first) {
+      const std::span<const SqlValue> key{registers_.data() + first, count};
+      auto found = idx->Seek(key, BtreeSeekMode::Equal);
+      if (!found.has_value()) {
+        return FailFastStep(loc.orig_pc, std::move(found.error()), loc.step_count);
+      }
+      fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    }
   }
   return true;
 }

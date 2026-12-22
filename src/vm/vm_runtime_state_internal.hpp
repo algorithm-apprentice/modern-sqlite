@@ -56,6 +56,9 @@ struct RegPass1 {
   std::uint32_t read_count = 0U;
   std::uint32_t sole_const_pc = std::numeric_limits<std::uint32_t>::max();
   std::uint32_t def_bb = 0U;
+  std::uint32_t min_write_bb = std::numeric_limits<std::uint32_t>::max();
+  std::uint32_t max_write_pc = 0U;
+  std::uint32_t max_non_def_bb_write_pc = 0U;
   std::uint32_t min_read_bb = std::numeric_limits<std::uint32_t>::max();
   std::uint32_t max_read_bb = 0U;
   std::uint16_t alias = 0U;
@@ -136,6 +139,7 @@ struct RuntimeCursor {
     has_fast_rowid = false;
     fast_columns_ready = false;
     has_deferred_peek_rowid = false;
+    deferred_peek_key_count = 0;
   }
 
   void ClearRecordCacheAndBytes() noexcept {
@@ -198,6 +202,8 @@ struct RuntimeCursor {
   bool has_deferred_peek_rowid = false;
   bool peek_single_row_eligible = false;
   bool peek_single_row_active = false;
+  std::uint8_t deferred_peek_key_count = 0;
+  std::uint16_t deferred_peek_key_first = 0;
   std::optional<std::int64_t> peek_single_row_rowid{};
   TablePeekLeafCache peek_leaf_cache{};
 };

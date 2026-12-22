@@ -1837,6 +1837,144 @@ class PartialIndexImplicationChecker final {
   return !term.outer_on;
 }
 
+[[nodiscard]] std::optional<AstNullCheck> ExtractBoundNullCheck(
+    const PartialIndexImplicationContext& ctx, const CatalogTable& table, BoundExpressionId id,
+    std::size_t depth = 0U) noexcept {
+  if (depth >= kMaxImplicationDepth) {
+    return std::nullopt;
+  }
+  id = UnwrapBoundTransparent(ctx, id);
+  if (!IsValidBoundId(ctx, id)) {
+    return std::nullopt;
+  }
+  const auto& payload = ctx.expressions[id.value()].payload;
+  if (const auto* unary = std::get_if<BoundUnaryExpression>(&payload);
+      unary != nullptr && unary->operation == BoundUnaryOperation::LogicalNot) {
+    const auto inner = ExtractBoundNullCheck(ctx, table, unary->operand, depth + 1U);
+    if (inner.has_value()) {
+      return AstNullCheck{.column = inner->column, .is_not_null = !inner->is_not_null};
+    }
+    return std::nullopt;
+  }
+  const auto* cmp = std::get_if<BoundComparisonExpression>(&payload);
+  if (cmp == nullptr ||
+      (cmp->comparison != SqlComparison::Is && cmp->comparison != SqlComparison::IsNot)) {
+    return std::nullopt;
+  }
+  const bool is_not_null = cmp->comparison == SqlComparison::IsNot;
+  if (const auto lc = ResolveBoundColumn(ctx, table, cmp->left, /*allow_collate=*/true);
+      lc.has_value() && IsBoundNullLiteral(ctx, StripBoundCollate(ctx, cmp->right))) {
+    return AstNullCheck{.column = *lc, .is_not_null = is_not_null};
+  }
+  if (const auto rc = ResolveBoundColumn(ctx, table, cmp->right, /*allow_collate=*/true);
+      rc.has_value() && IsBoundNullLiteral(ctx, StripBoundCollate(ctx, cmp->left))) {
+    return AstNullCheck{.column = *rc, .is_not_null = is_not_null};
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] bool AstTermImpliesColumnNull(const SyntaxTree& tree, ExpressionId ast_id,
+                                            const CatalogTable& table, const ColumnRef& target) {
+  const auto check = ExtractAstNullCheck(tree, ast_id, table);
+  return check.has_value() && !check->is_not_null && check->column == target;
+}
+
+[[nodiscard]] bool AstTermImpliesColumnNotNull(const SyntaxTree& tree, ExpressionId ast_id,
+                                               const CatalogTable& table, const ColumnRef& target) {
+  ast_id = UnwrapAstParens(tree, ast_id);
+  if (const auto check = ExtractAstNullCheck(tree, ast_id, table);
+      check.has_value() && check->is_not_null && check->column == target) {
+    return true;
+  }
+  if (const auto col = ResolveAstColumn(tree, ast_id, table); col == target) {
+    return true;
+  }
+  if (const auto cmp = ExtractAstColConstCmp(tree, ast_id, table);
+      cmp.has_value() && cmp->column == target && cmp->op != SqlComparison::Is &&
+      cmp->op != SqlComparison::IsNot && cmp->value.type() != SqlValueType::Null) {
+    return true;
+  }
+  if (ast_id.value < tree.expressions().size()) {
+    if (const auto* in = std::get_if<InExpression>(&tree.expression(ast_id).payload);
+        in != nullptr && !in->negated && !in->values.empty()) {
+      const ExpressionId op_id = StripAstCollate(tree, in->operand, nullptr);
+      if (ResolveAstColumn(tree, op_id, table) == target) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void CollectAstAndConjuncts(const SyntaxTree& tree, ExpressionId root,
+                            std::vector<ExpressionId>& out) {
+  std::vector<ExpressionId> stack{root};
+  while (!stack.empty() && out.size() < 64U) {
+    const ExpressionId cur = UnwrapAstParens(tree, stack.back());
+    stack.pop_back();
+    if (cur.value >= tree.expressions().size()) {
+      continue;
+    }
+    if (const auto* bin = std::get_if<BinaryExpression>(&tree.expression(cur).payload);
+        bin != nullptr && bin->op == BinaryOperator::And) {
+      stack.push_back(bin->right);
+      stack.push_back(bin->left);
+    } else {
+      out.push_back(cur);
+    }
+  }
+}
+
+[[nodiscard]] bool PartialIndexConjunctsImplyBound(const PartialIndexImplicationContext& ctx,
+                                                   const CatalogTable& table,
+                                                   const SyntaxTree& idx_tree,
+                                                   std::span<const ExpressionId> idx_conjuncts,
+                                                   BoundExpressionId q_id, std::size_t depth) {
+  if (depth >= kMaxImplicationDepth) {
+    return false;
+  }
+  q_id = UnwrapBoundTransparent(ctx, q_id);
+  if (!IsValidBoundId(ctx, q_id)) {
+    return false;
+  }
+  if (const auto* q_bin =
+          std::get_if<BoundBinaryExpression>(&ctx.expressions[q_id.value()].payload);
+      q_bin != nullptr && q_bin->operation == BoundBinaryOperation::LogicalAnd) {
+    return PartialIndexConjunctsImplyBound(ctx, table, idx_tree, idx_conjuncts, q_bin->left,
+                                           depth + 1U) &&
+           PartialIndexConjunctsImplyBound(ctx, table, idx_tree, idx_conjuncts, q_bin->right,
+                                           depth + 1U);
+  }
+  const auto q_null = ExtractBoundNullCheck(ctx, table, q_id);
+  const auto q_cmp = !q_null.has_value() ? ExtractBoundColConstCmp(ctx, table, q_id) : std::nullopt;
+  for (const ExpressionId idx_expr : idx_conjuncts) {
+    if (AstEqualsBound(idx_tree, idx_expr, ctx, table, q_id)) {
+      return true;
+    }
+    if (q_cmp.has_value()) {
+      if (const auto idx_cmp = ExtractAstColConstCmp(idx_tree, idx_expr, table);
+          idx_cmp.has_value() && idx_cmp->column == q_cmp->column &&
+          NormalizeComparisonAffinity(idx_cmp->affinity) ==
+              NormalizeComparisonAffinity(q_cmp->affinity) &&
+          CatalogNamesEqual(idx_cmp->collation, q_cmp->collation) &&
+          CompareImplies(idx_cmp->op, idx_cmp->value, q_cmp->op, q_cmp->value, idx_cmp->affinity,
+                         idx_cmp->collation)) {
+        return true;
+      }
+    }
+    if (q_null.has_value()) {
+      const bool implied =
+          q_null->is_not_null
+              ? AstTermImpliesColumnNotNull(idx_tree, idx_expr, table, q_null->column)
+              : AstTermImpliesColumnNull(idx_tree, idx_expr, table, q_null->column);
+      if (implied) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 bool PartialIndexImpliedByExpression(const PartialIndexImplicationContext& ctx,
@@ -1908,6 +2046,49 @@ bool PartialIndexImpliedByTerms(const BoundQueryView& bound, const BoundSelectCo
   };
   return PartialIndexImplicationChecker{ctx, table, idx_tree, eligible}.Check(
       index.partial_predicate->expression);
+}
+
+void CollectTermsImpliedByPartialIndex(const BoundQueryView& bound, const BoundSelectCore& core,
+                                       std::size_t position, std::span<const SourceJoinKind> joins,
+                                       std::span<const ReadPredicateTerm> terms,
+                                       const CatalogIndex& index, SmallBitset& selected_terms) {
+  if (!index.partial_predicate.has_value() || position >= core.table_sources.size() ||
+      position >= joins.size() || SourceJoinPreservesRight(joins[position]) ||
+      bound.catalog() == nullptr) {
+    return;
+  }
+  const BoundTableSource& source = core.table_sources[position];
+  if (!source.table.has_value() || (*source.table).value >= bound.catalog()->tables().size()) {
+    return;
+  }
+  const CatalogTable& table = bound.catalog()->table(*source.table);
+  const SyntaxTree& idx_tree = bound.catalog()->definition(index.partial_predicate->definition);
+  std::vector<ExpressionId> idx_conjuncts;
+  CollectAstAndConjuncts(idx_tree, index.partial_predicate->expression, idx_conjuncts);
+  if (idx_conjuncts.empty()) {
+    return;
+  }
+  const PartialIndexImplicationContext ctx{
+      .expressions = bound.expressions(),
+      .source_columns = bound.source_columns(),
+      .collations = bound.collations(),
+      .scalar_functions = bound.functions(),
+      .catalog = bound.catalog(),
+      .source_id = source.id,
+      .table_id = *source.table,
+  };
+  for (std::size_t ti = 0U; ti < terms.size() && ti < selected_terms.size(); ++ti) {
+    if (selected_terms.Test(ti)) {
+      continue;
+    }
+    const ReadPredicateTerm& term = terms[ti];
+    if (term.equivalence || !TermCanImplyPartialIndex(core, position, joins, term)) {
+      continue;
+    }
+    if (PartialIndexConjunctsImplyBound(ctx, table, idx_tree, idx_conjuncts, term.predicate, 0U)) {
+      selected_terms.Set(ti);
+    }
+  }
 }
 
 bool BoundExpressionMatchesIndexExpression(const BoundQueryView& bound, BoundSourceId source_id,

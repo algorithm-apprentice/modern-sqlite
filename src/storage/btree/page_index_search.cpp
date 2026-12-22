@@ -147,12 +147,18 @@ struct DecodedTwoInt64 {
     }
     cursor = 4U;
   }
+  std::size_t payload_size = 0U;
   const auto b0 = std::to_integer<std::uint8_t>(cell_ptr[cursor]);
-  if (b0 >= 0x80U) {
+  if (b0 < 0x80U) [[likely]] {
+    payload_size = b0;
+    ++cursor;
+  } else if (cursor + 1U < avail && std::to_integer<std::uint8_t>(cell_ptr[cursor + 1U]) < 0x80U) {
+    payload_size = (static_cast<std::size_t>(b0 & 0x7FU) << 7U) |
+                   static_cast<std::size_t>(std::to_integer<std::uint8_t>(cell_ptr[cursor + 1U]));
+    cursor += 2U;
+  } else {
     return false;
   }
-  const std::size_t payload_size = b0;
-  ++cursor;
   if (payload_size > ctx.max_local || payload_size > avail - cursor || payload_size < 3U) {
     return false;
   }
@@ -161,10 +167,7 @@ struct DecodedTwoInt64 {
   }
   const std::byte* const rec = cell_ptr + cursor;
   const auto hdr_size = std::to_integer<std::uint8_t>(rec[0]);
-  if (hdr_size != 3U && hdr_size != 4U) {
-    return false;
-  }
-  if (payload_size < hdr_size) {
+  if (hdr_size < 3U || hdr_size >= 0x80U || hdr_size > payload_size) {
     return false;
   }
   const auto st0 = std::to_integer<std::uint8_t>(rec[1]);
@@ -175,24 +178,38 @@ struct DecodedTwoInt64 {
   }
   const std::size_t sz0 = RecordSmallSerialTypeByteSize(st0);
   const std::size_t sz1 = RecordSmallSerialTypeByteSize(st1);
+  std::size_t body = hdr_size + sz0 + sz1;
+  if (body > payload_size) {
+    return false;
+  }
   std::uint8_t st2 = 0U;
-  if (hdr_size == 3U) {
-    if (3U + sz0 + sz1 != payload_size) {
+  bool third_is_int = false;
+  for (std::size_t h = 3U; h < hdr_size; ++h) {
+    const auto st = std::to_integer<std::uint8_t>(rec[h]);
+    if (st >= 0x80U || st == 10U || st == 11U ||
+        (!ctx.allow_const_ints && (st == 8U || st == 9U))) {
       return false;
     }
-  } else {
-    st2 = std::to_integer<std::uint8_t>(rec[3]);
-    if (!IsRecordIntSerialType(st2, ctx.allow_const_ints) ||
-        4U + sz0 + sz1 + RecordSmallSerialTypeByteSize(st2) != payload_size) {
+    if (h == 3U && IsRecordIntSerialType(st, ctx.allow_const_ints)) {
+      st2 = st;
+      third_is_int = true;
+    }
+    const std::size_t sz = st < 12U ? static_cast<std::size_t>(RecordSmallSerialTypeByteSize(st))
+                                    : static_cast<std::size_t>((st - 12U) >> 1U);
+    if (sz > payload_size - body) {
       return false;
     }
+    body += sz;
+  }
+  if (body != payload_size) {
+    return false;
   }
   const std::size_t body0_off = offset + cursor + hdr_size;
   values_out.first =
       DecodeRecordSignedIntFast(ByteView{rec + hdr_size, ctx.usable_size - body0_off}, st0);
   values_out.second = DecodeRecordSignedIntFast(
       ByteView{rec + hdr_size + sz0, ctx.usable_size - body0_off - sz0}, st1);
-  if (hdr_size == 4U) {
+  if (third_is_int) {
     values_out.third = DecodeRecordSignedIntFast(
         ByteView{rec + hdr_size + sz0 + sz1, ctx.usable_size - body0_off - sz0 - sz1}, st2);
     values_out.has_third = true;
@@ -501,7 +518,7 @@ template <bool kLeaf, bool kDesc0, bool kDesc1, bool kHasGuess = false, bool kHa
   const std::uint32_t off_span = max_off - content_off;
   const auto usable_size = static_cast<std::uint32_t>(ctx.usable_size);
   const auto max_local = static_cast<std::uint32_t>(ctx.max_local);
-  constexpr std::uint32_t kFastMargin = kHasThird ? 36U : 24U;
+  constexpr std::uint32_t kFastMargin = kHasThird ? 36U : 32U;
   const std::uint32_t fast_max_off = usable_size >= kFastMargin ? (usable_size - kFastMargin) : 0U;
   const std::uint32_t locking_page = ctx.locking_page;
   const std::uint32_t valid_st_mask = ctx.allow_const_ints ? 0x37EU : 0x07EU;
@@ -652,37 +669,51 @@ template <bool kLeaf, bool kDesc0, bool kDesc1, bool kHasGuess = false, bool kHa
       const auto st0 = std::to_integer<std::uint8_t>(rec[1]);
       const auto st1 = std::to_integer<std::uint8_t>(rec[2]);
       if constexpr (!kHasThird) {
-        if (std::to_integer<std::uint8_t>(rec[0]) == 3U && st0 < 10U && st1 < 10U &&
+        const auto hdr = std::to_integer<std::uint8_t>(rec[0]);
+        if ((hdr == 3U || hdr == 4U) && payload_size < 0x80U && payload_size <= max_local &&
+            payload_size <= usable_size - (offset + kPrefix) && st0 < 10U && st1 < 10U &&
             (((valid_st_mask >> st0) & (valid_st_mask >> st1) & 1U) != 0U)) [[likely]] {
           const std::uint32_t sz0 = decode_size(st0);
           const std::uint32_t sz1 = decode_size(st1);
-          if (3U + sz0 + sz1 != payload_size) [[unlikely]] {
-            return false;
-          }
-          const std::int64_t v0 = sz0 == 0U ? static_cast<std::int64_t>(st0 - 8U)
-                                            : DecodeBigEndianSigned64Fast(rec + 3U, sz0);
-          bool gr = false;
-          if (v0 != target.target0) [[likely]] {
-            gr = kDesc0 ? (v0 > target.target0) : (v0 < target.target0);
+          bool payload_ok = false;
+          if (hdr == 3U) {
+            payload_ok = (3U + sz0 + sz1 == payload_size);
           } else {
-            const std::int64_t v1 = sz1 == 0U ? static_cast<std::int64_t>(st1 - 8U)
-                                              : DecodeBigEndianSigned64Fast(rec + 3U + sz0, sz1);
-            if (v1 != target.target1) {
-              gr = kDesc1 ? (v1 > target.target1) : (v1 < target.target1);
-            } else if (target.prefix_bias == 0) {
-              result = BtreePageSearchResult{
-                  .cell_index = mid,
-                  .insertion_index = mid,
-                  .comparison = 0,
-              };
-              return true;
-            } else {
-              gr = target.prefix_bias < 0;
+            const auto st2 = std::to_integer<std::uint8_t>(rec[3]);
+            if (st2 < 0x80U && st2 != 10U && st2 != 11U &&
+                (ctx.allow_const_ints || (st2 != 8U && st2 != 9U))) [[likely]] {
+              const std::uint32_t sz2 =
+                  st2 < 12U ? static_cast<std::uint32_t>(RecordSmallSerialTypeByteSize(st2))
+                            : ((static_cast<std::uint32_t>(st2) - 12U) >> 1U);
+              payload_ok = (4U + sz0 + sz1 + sz2 == payload_size);
             }
           }
-          base = gr ? (mid + 1U) : base;
-          len = gr ? (len - half - 1U) : half;
-          continue;
+          if (payload_ok) [[likely]] {
+            const std::int64_t v0 = sz0 == 0U ? static_cast<std::int64_t>(st0 - 8U)
+                                              : DecodeBigEndianSigned64Fast(rec + hdr, sz0);
+            bool gr = false;
+            if (v0 != target.target0) [[likely]] {
+              gr = kDesc0 ? (v0 > target.target0) : (v0 < target.target0);
+            } else {
+              const std::int64_t v1 = sz1 == 0U ? static_cast<std::int64_t>(st1 - 8U)
+                                                : DecodeBigEndianSigned64Fast(rec + hdr + sz0, sz1);
+              if (v1 != target.target1) {
+                gr = kDesc1 ? (v1 > target.target1) : (v1 < target.target1);
+              } else if (target.prefix_bias == 0) {
+                result = BtreePageSearchResult{
+                    .cell_index = mid,
+                    .insertion_index = mid,
+                    .comparison = 0,
+                };
+                return true;
+              } else {
+                gr = target.prefix_bias < 0;
+              }
+            }
+            base = gr ? (mid + 1U) : base;
+            len = gr ? (len - half - 1U) : half;
+            continue;
+          }
         }
       } else if (std::to_integer<std::uint8_t>(rec[0]) == 4U) [[likely]] {
         const auto st2 = std::to_integer<std::uint8_t>(rec[3]);
@@ -1335,7 +1366,7 @@ template <bool kLeaf, bool kDesc0, bool kShortTarget>
   const auto usable_size = static_cast<std::uint32_t>(p.usable_size);
   const std::uint32_t fast_payload_cap =
       p.max_local < 68U ? static_cast<std::uint32_t>(p.max_local) : 68U;
-  constexpr std::uint32_t kFastCellMargin = kPrefix + 72U;
+  constexpr std::uint32_t kFastCellMargin = kPrefix + 76U;
   const std::uint32_t fast_max_off =
       usable_size >= kFastCellMargin ? (usable_size - kFastCellMargin) : 0U;
   const std::uint32_t locking_page = p.locking_page;
@@ -1370,13 +1401,14 @@ template <bool kLeaf, bool kDesc0, bool kShortTarget>
     if (offset <= fast_max_off) [[likely]] {
       const std::uint32_t payload_size = std::to_integer<std::uint8_t>(cell[kPrefix - 1U]);
       const std::byte* const rec = cell + kPrefix;
+      const std::uint32_t hdr = std::to_integer<std::uint8_t>(rec[0]);
       const std::uint32_t s0 = std::to_integer<std::uint8_t>(rec[1]);
-      if (std::to_integer<std::uint8_t>(rec[0]) == 3U && payload_size <= fast_payload_cap &&
-          (s0 - 13U) <= 114U && (s0 & 1U) != 0U) [[likely]] {
+      if (hdr >= 3U && hdr <= 12U && payload_size <= fast_payload_cap && (s0 - 13U) <= 114U &&
+          (s0 & 1U) != 0U) [[likely]] {
         const std::uint32_t text_len = (s0 - 13U) >> 1U;
-        if (3U + text_len <= payload_size) [[likely]] {
+        if (hdr + text_len <= payload_size) [[likely]] {
           std::uint64_t wa0 = 0U;
-          std::memcpy(&wa0, rec + 3U, 8U);
+          std::memcpy(&wa0, rec + hdr, 8U);
           if constexpr (std::endian::native == std::endian::little) {
             wa0 = std::byteswap(wa0);
           }
@@ -1399,10 +1431,12 @@ template <bool kLeaf, bool kDesc0, bool kShortTarget>
               const auto st1 = std::to_integer<std::uint8_t>(rec[2]);
               if (st1 < 10U && ((valid_st_mask >> st1) & 1U) != 0U) [[likely]] {
                 const std::uint32_t sz1 = kIntSizes.data()[st1];
-                if (3U + text_len + sz1 == payload_size) [[likely]] {
+                const bool payload_ok = hdr == 3U ? (3U + text_len + sz1 == payload_size)
+                                                  : (hdr + text_len + sz1 <= payload_size);
+                if (payload_ok) [[likely]] {
                   const std::int64_t v1 =
                       sz1 == 0U ? static_cast<std::int64_t>(st1 - 8U)
-                                : DecodeBigEndianSigned64Fast(rec + 3U + text_len, sz1);
+                                : DecodeBigEndianSigned64Fast(rec + hdr + text_len, sz1);
                   if (v1 != options.target1) [[likely]] {
                     const bool go_right =
                         options.descending1 ? (v1 > options.target1) : (v1 < options.target1);

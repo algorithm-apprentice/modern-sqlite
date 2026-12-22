@@ -580,7 +580,7 @@ IndexCandidatePlan WhereLoopBuilder::IndexTemplate(std::size_t position, IndexId
   const auto& declaration = core_.table_sources[position];
   const auto& table = catalog_->table(AssumePresent(declaration.table));
   const auto& index = catalog_->index(id);
-  return IndexCandidatePlan{
+  IndexCandidatePlan plan{
       .node =
           IndexCandidateNode{
               .core_index = core_index_,
@@ -592,6 +592,11 @@ IndexCandidatePlan WhereLoopBuilder::IndexTemplate(std::size_t position, IndexId
           },
       .selected_terms = SmallBitset{terms_.size()},
   };
+  if (index.partial_predicate.has_value()) {
+    CollectTermsImpliedByPartialIndex(bound_, core_, position, joins_, terms_, index,
+                                      plan.selected_terms);
+  }
+  return plan;
 }
 
 void WhereLoopBuilder::SetCovering(IndexCandidatePlan& candidate, const SourceInfo& source,

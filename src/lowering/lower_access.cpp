@@ -531,9 +531,11 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
     return std::unexpected(resolved_traversal.error());
   }
   const IndexTraversal& traversal = *resolved_traversal;
+  const bool unique_exact =
+      lowering_internal::IsUniqueExactIndexLookup(*bound_select_->catalog(), index);
   const bool reverse = index.direction == PhysicalScanDirection::Reverse;
   const bool has_start_key = traversal.has_start_key;
-  const bool has_end_key = traversal.has_end_key;
+  const bool has_end_key = !unique_exact && traversal.has_end_key;
   const PhysicalInKeySource* in_source = nullptr;
   for (const PhysicalIndexEquality& equality : index.equalities) {
     if (equality.in_source.has_value()) {
@@ -665,11 +667,59 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
   }
 
   auto unpositioned_completion = CreateLabel();
-  auto row_loop = CreateLabel();
-  auto advance = CreateLabel();
   if (!unpositioned_completion.has_value()) {
     return std::unexpected(unpositioned_completion.error());
   }
+  if (unique_exact) {
+    auto sought = ConvertProgramResult(
+        AssumeValue(builder_).EmitSeekIndex(
+            AssumeValue(read_registers_->cursor), AssumeValue(read_registers_->index_key_first),
+            start_key_count, *unpositioned_completion, IndexSeekMode::Equal),
+        "unable to emit unique covering index seek");
+    if (!sought.has_value()) {
+      return std::unexpected(sought.error());
+    }
+    auto done_label = CreateLabel();
+    if (!done_label.has_value()) {
+      return std::unexpected(done_label.error());
+    }
+    if (auto filters = EmitFilters(*done_label); !filters.has_value()) {
+      return filters;
+    }
+    if (auto offset = EmitOffset(*done_label); !offset.has_value()) {
+      return offset;
+    }
+    if (auto projection = EmitProjection(*done_label); !projection.has_value()) {
+      return projection;
+    }
+    if (AppliesLimitToSourceRows()) {
+      if (auto countdown =
+              EmitLimitCountdown({.continue_target = *done_label, .exhausted_target = *done_label});
+          !countdown.has_value()) {
+        return countdown;
+      }
+    }
+    std::array<ReadExitSite, 3U> exits{};
+    std::size_t exit_count = 0U;
+    exits[exit_count++] = ReadExitSite{
+        .label = *done_label,
+        .cursor = read_registers_->cursor,
+    };
+    exits[exit_count++] = ReadExitSite{
+        .label = *unpositioned_completion,
+        .cursor = read_registers_->cursor,
+    };
+    if (closed_completion.has_value()) {
+      exits[exit_count++] = ReadExitSite{
+          .label = closed_completion,
+          .is_prelimit_closed = true,
+      };
+    }
+    return EmitReadExitSites(std::span<const ReadExitSite>{exits.data(), exit_count},
+                             limit_already_initialized);
+  }
+  auto row_loop = CreateLabel();
+  auto advance = CreateLabel();
   if (!row_loop.has_value()) {
     return std::unexpected(row_loop.error());
   }
@@ -856,9 +906,11 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
     return std::unexpected(resolved_traversal.error());
   }
   const IndexTraversal& traversal = *resolved_traversal;
+  const bool unique_exact =
+      lowering_internal::IsUniqueExactIndexLookup(*bound_select_->catalog(), index);
   const bool reverse = index.direction == PhysicalScanDirection::Reverse;
   const bool has_start_key = traversal.has_start_key;
-  const bool has_end_key = traversal.has_end_key;
+  const bool has_end_key = !unique_exact && traversal.has_end_key;
   const PhysicalInKeySource* in_source = nullptr;
   for (const PhysicalIndexEquality& equality : index.equalities) {
     if (equality.in_source.has_value()) {
@@ -991,6 +1043,66 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
       }
       start_key_count = *key;
     }
+  }
+
+  if (unique_exact) {
+    auto index_missing = CreateLabel();
+    if (!index_missing.has_value()) {
+      return std::unexpected(index_missing.error());
+    }
+    auto sought =
+        ConvertProgramResult(AssumeValue(builder_).EmitSeekIndex(
+                                 index_cursor, AssumeValue(read_registers_->index_key_first),
+                                 start_key_count, *index_missing, IndexSeekMode::Equal),
+                             "unable to emit unique noncovering index seek");
+    if (!sought.has_value()) {
+      return std::unexpected(sought.error());
+    }
+    auto done_label = CreateLabel();
+    if (!done_label.has_value()) {
+      return std::unexpected(done_label.error());
+    }
+    if (auto table_sought = EmitIndexTableLookup(AssumeValue(builder_), index_cursor, table_cursor,
+                                                 AssumeValue(read_registers_->index_rowid_register),
+                                                 true, read_registers_->index_lookup_pk_count);
+        !table_sought.has_value()) {
+      return table_sought;
+    }
+    if (auto filters = EmitFilters(*done_label); !filters.has_value()) {
+      return filters;
+    }
+    if (auto offset = EmitOffset(*done_label); !offset.has_value()) {
+      return offset;
+    }
+    if (auto projection = EmitProjection(*done_label); !projection.has_value()) {
+      return projection;
+    }
+    if (AppliesLimitToSourceRows()) {
+      if (auto countdown =
+              EmitLimitCountdown({.continue_target = *done_label, .exhausted_target = *done_label});
+          !countdown.has_value()) {
+        return countdown;
+      }
+    }
+    std::array<ReadExitSite, 3U> exits{};
+    std::size_t exit_count = 0U;
+    exits[exit_count++] = ReadExitSite{
+        .label = *done_label,
+        .cursor = read_registers_->cursor,
+        .index_cursor = read_registers_->index_cursor,
+    };
+    exits[exit_count++] = ReadExitSite{
+        .label = *index_missing,
+        .index_cursor = read_registers_->index_cursor,
+    };
+    if (closed_completion.has_value()) {
+      exits[exit_count++] = ReadExitSite{
+          .label = closed_completion,
+          .is_prelimit_closed = true,
+      };
+    }
+    return EmitReadExitSites(std::span<const ReadExitSite>{exits.data(), exit_count},
+                             limit_already_initialized);
   }
 
   auto index_exhausted = CreateLabel();

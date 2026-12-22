@@ -44,8 +44,10 @@ using vm_detail::kFastOpFlagRelPure;
 using vm_detail::kFastOpFlagRelQueue;
 using vm_detail::kFastOpFlagRelReplace;
 using vm_detail::kFastOpFlagSeekIndex2Keys;
+using vm_detail::kFastOpFlagSeekIndexEq;
 using vm_detail::kFastOpFlagSeekIndexGt;
 using vm_detail::kFastOpFlagSeekIndexLe;
+using vm_detail::kFastOpFlagSeekIndexPeekOnly;
 using vm_detail::kFastOpFlagSeekPeekOnly;
 using vm_detail::kFastOpFlagSorterPure;
 using vm_detail::kFastOpFlagTopNPure;
@@ -690,21 +692,30 @@ void LowerReadField(FastOpEmitState& st, const ReadFieldInstruction& rf, std::ui
     case InstructionKind::SeekIndex: {
       const auto& sidx = InstructionGet<SeekIndexInstruction>(ins);
       const ReadCursorDescriptor& scdesc = st.ctx.program.cursor(sidx.cursor);
+      const bool is_eq =
+          sidx.mode == IndexSeekMode::Equal && scdesc.storage == CursorStorageKind::Index;
       const bool is_ge = sidx.mode == IndexSeekMode::GreaterOrEqual;
       const bool is_gt = sidx.mode == IndexSeekMode::Greater &&
                          scdesc.storage == CursorStorageKind::EphemeralIndex;
       const bool is_le =
           (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) && sidx.mode == IndexSeekMode::LessOrEqual;
-      const bool ok_1 = (is_ge || is_gt || is_le) && sidx.key_count == 1U;
-      const bool ok_2 = is_ge && sidx.key_count == 2U && scdesc.storage == CursorStorageKind::Index;
+      const bool ok_1 = (is_eq || is_ge || is_gt || is_le) && sidx.key_count == 1U;
+      const bool ok_2 =
+          (is_eq || is_ge) && sidx.key_count == 2U && scdesc.storage == CursorStorageKind::Index;
       if (!ok_1 && !ok_2) {
         return false;
       }
       ++st.pending_steps;
-      const std::uint8_t sflags =
-          ok_2 ? kFastOpFlagSeekIndex2Keys
-               : (is_le ? kFastOpFlagSeekIndexLe
-                        : (is_gt ? kFastOpFlagSeekIndexGt : std::uint8_t{0U}));
+      std::uint8_t sflags = ok_2 ? kFastOpFlagSeekIndex2Keys
+                                 : (is_le ? kFastOpFlagSeekIndexLe
+                                          : (is_gt ? kFastOpFlagSeekIndexGt : std::uint8_t{0U}));
+      if (is_eq) {
+        sflags |= kFastOpFlagSeekIndexEq;
+        if (sidx.cursor.value() < st.cursor_peek_eligible.size() &&
+            st.cursor_peek_eligible[sidx.cursor.value()] != 0U) {
+          sflags |= kFastOpFlagSeekIndexPeekOnly;
+        }
+      }
       st.EmitSync(FastOp{.op = FastOpCode::SeekIndex1,
                          .flags = sflags,
                          .a = static_cast<std::uint16_t>(sidx.cursor.value()),

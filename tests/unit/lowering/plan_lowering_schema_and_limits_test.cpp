@@ -1642,5 +1642,72 @@ TEST_F(ReadLoweringAggregateIntegration,
     pool.TryRecycle(*trusted);
   }
 }
+
+TEST(PlanLowering, EmitsLoopFreeEqualSeekForUniqueExactIndexLookups) {
+  const CatalogSnapshotPtr nullable_unique = IndexedMutationCatalog(/*name_not_null=*/false);
+  const CatalogSnapshotPtr not_null_unique = IndexedMutationCatalog(/*name_not_null=*/true);
+
+  const auto expect_loop_free_equal = [](const BytecodeProgram& program, bool expect_table_lookup) {
+    const std::vector<InstructionKind> kinds = InstructionKinds(program);
+    EXPECT_EQ((std::vector<IndexSeekMode>{IndexSeekMode::Equal}), IndexSeekModes(program));
+    EXPECT_EQ(
+        0U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::CheckIndexRange)));
+    EXPECT_EQ(0U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::Next)));
+    EXPECT_EQ(0U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::Previous)));
+    EXPECT_EQ(expect_table_lookup ? 1U : 0U,
+              static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::SeekTableRowId)));
+  };
+
+  // Covering and non-covering unique equality lookups emit Equal seek with no range check/loop.
+  expect_loop_free_equal(LowerOrThrow("SELECT id FROM items WHERE name = ?1", nullable_unique),
+                         /*expect_table_lookup=*/false);
+  expect_loop_free_equal(LowerOrThrow("SELECT score FROM items WHERE name = ?1", nullable_unique),
+                         /*expect_table_lookup=*/true);
+  expect_loop_free_equal(
+      LowerOrThrow("SELECT score FROM items WHERE name = ?1 LIMIT 1", nullable_unique),
+      /*expect_table_lookup=*/true);
+
+  // Nullable UNIQUE with `IS NULL` / `IS ?` may return multiple NULL rows: keep range loop!
+  const BytecodeProgram nullable_is =
+      LowerOrThrow("SELECT id FROM items WHERE name IS ?1", nullable_unique);
+  EXPECT_EQ((std::vector<IndexSeekMode>{IndexSeekMode::GreaterOrEqual}),
+            IndexSeekModes(nullable_is));
+  const std::vector<InstructionKind> nullable_is_kinds = InstructionKinds(nullable_is);
+  EXPECT_NE(nullable_is_kinds.end(),
+            std::ranges::find(nullable_is_kinds, InstructionKind::CheckIndexRange));
+  EXPECT_NE(nullable_is_kinds.end(), std::ranges::find(nullable_is_kinds, InstructionKind::Next));
+
+  // NOT NULL UNIQUE with `IS ?` can match at most one row: loop-free Equal seek!
+  expect_loop_free_equal(LowerOrThrow("SELECT id FROM items WHERE name IS ?1", not_null_unique),
+                         /*expect_table_lookup=*/false);
+
+  // Joined unique exact lookup emits Equal seek without CheckIndexRange on the inner unique index.
+  const BytecodeProgram joined_inner = LowerOrThrow(
+      "SELECT a.id, b.score FROM items a NOT INDEXED "
+      "JOIN items b INDEXED BY items_name ON b.name = a.name",
+      nullable_unique);
+  EXPECT_EQ((std::vector<IndexSeekMode>{IndexSeekMode::Equal}), IndexSeekModes(joined_inner));
+  const std::vector<InstructionKind> joined_kinds = InstructionKinds(joined_inner);
+  EXPECT_EQ(0U, static_cast<std::size_t>(
+                    std::ranges::count(joined_kinds, InstructionKind::CheckIndexRange)));
+  EXPECT_EQ(1U, static_cast<std::size_t>(std::ranges::count(joined_kinds, InstructionKind::Next)));
+
+  // WITHOUT ROWID PK covering exact lookup emits loop-free Equal seek.
+  NativeVfs vfs;
+  std::unique_ptr<BtreeDatabase> db =
+      TakeValue(BtreeDatabase::Open(vfs, AlterDefaultsFixturePath().string()));
+  RequireStatus(db->pager().BeginRead());
+  const CatalogSnapshotPtr wr_catalog =
+      TakeValue(LoadCatalog(*db, CatalogLoadOptions{.generation = 91}));
+  const BytecodeProgram wr_point =
+      LowerOrThrow("SELECT existing, added FROM wr WHERE key = ?1", wr_catalog);
+  expect_loop_free_equal(wr_point, /*expect_table_lookup=*/false);
+  const auto wr_hit =
+      ExecuteRows(wr_point, *db, wr_catalog->version().generation, VmEnvironment::Core(), nullptr,
+                  std::array{SqlValue::Text("old")});
+  ASSERT_EQ(1U, wr_hit.size());
+  EXPECT_EQ("before", TextBytes(wr_hit[0][0]));
+  EXPECT_EQ("wr-default", TextBytes(wr_hit[0][1]));
+}
 }  // namespace
 }  // namespace modern_sqlite
