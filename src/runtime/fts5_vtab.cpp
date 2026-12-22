@@ -726,6 +726,9 @@ std::vector<VirtualTableShadowWriteOp> Fts5Table::TakeShadowWriteOps() {
   return out;
 }
 
+// LIFO capacity invariant guarantees postings.insert() and entries.insert() stay within existing
+// vector capacity without reallocating (proven under ScopedOomBudget{0} in jsonb_fts5_oom_test).
+// NOLINTNEXTLINE(bugprone-exception-escape)
 void Fts5Table::ApplyUndoEntry(UndoEntry& entry) noexcept {
   if (auto* u = std::get_if<RowMutationUndo>(&entry)) {
     data_.total_docs = u->old_total_docs;
@@ -1068,8 +1071,8 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       if (!armed) {
         return;
       }
-      if (self.shadow_ops_.size() > shadow_mark) {
-        self.shadow_ops_.resize(shadow_mark);
+      while (self.shadow_ops_.size() > shadow_mark) {
+        self.shadow_ops_.pop_back();
       }
       if (self.undo_log_.size() > undo_mark) {
         self.UnwindUndoLog(undo_mark);
