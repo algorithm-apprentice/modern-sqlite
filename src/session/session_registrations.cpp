@@ -606,22 +606,31 @@ SessionRegistrationTable::FindConnectedVirtualTableSnapshot(std::string_view tab
 }
 
 bool SessionRegistrationTable::NeedsShadowVirtualTableSync(
-    std::uint64_t live_data_version,
-    std::optional<std::uint64_t> live_mutation_generation) const noexcept {
+    std::uint64_t live_data_version, std::optional<std::uint64_t> live_mutation_generation,
+    std::span<const std::shared_ptr<VirtualTable>> skip_reload_instances) const noexcept {
   if (!has_shadow_tables_) {
     return false;
   }
-  return std::ranges::any_of(connected_tables_,
-                             [&](const ConnectedVirtualTableRecord& rec) noexcept {
-                               if (!rec.is_shadow) {
-                                 return false;
-                               }
-                               if (rec.needs_load || rec.synced_data_version != live_data_version) {
-                                 return true;
-                               }
-                               return live_mutation_generation.has_value() &&
-                                      rec.synced_mutation_generation != *live_mutation_generation;
-                             });
+  const auto is_skipped = [&](const VirtualTable* ptr) noexcept {
+    return std::ranges::any_of(
+        skip_reload_instances,
+        [&](const std::shared_ptr<VirtualTable>& p) noexcept { return p.get() == ptr; });
+  };
+  return std::ranges::any_of(
+      connected_tables_, [&](const ConnectedVirtualTableRecord& rec) noexcept {
+        if (!rec.is_shadow || rec.entry.instance == nullptr ||
+            rec.entry.instance->has_open_cursors()) {
+          return false;
+        }
+        if (is_skipped(rec.entry.instance.get()) && !rec.has_external_content) {
+          return false;
+        }
+        if (rec.needs_load || rec.synced_data_version != live_data_version) {
+          return true;
+        }
+        return live_mutation_generation.has_value() &&
+               rec.synced_mutation_generation != *live_mutation_generation;
+      });
 }
 
 namespace {

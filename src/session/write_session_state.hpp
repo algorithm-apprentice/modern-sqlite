@@ -12,6 +12,7 @@
 #include <variant>
 #include <vector>
 
+#include "internal_sql_cache.hpp"
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/bytecode/program_pool.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
@@ -291,6 +292,7 @@ struct WriteSession::State final : public session_detail::PragmaVtabSessionHost 
   std::atomic<bool> interrupted{false};
   session_detail::AttachedDatabaseManager attached_dbs{};
   session_detail::PreparedReadCache prepared_cache{};
+  session_detail::InternalSqlCache internal_sql_cache{};
   session_detail::SessionLimitsState limits{};
   VmProgressHandler progress_handler{};
   session_detail::SessionAuthorizerState authorizer{};
@@ -299,6 +301,10 @@ struct WriteSession::State final : public session_detail::PragmaVtabSessionHost 
   void* collation_needed_user_data = nullptr;
   std::optional<Error> pending_deserialized_error{};
   void ClearRecycledPools() noexcept;
+  void ClearStatementCaches() noexcept {
+    prepared_cache.Clear();
+    internal_sql_cache.Clear();
+  }
 
   std::vector<std::string> touched_tables{};
   std::uint64_t touched_roots_generation = 0U;

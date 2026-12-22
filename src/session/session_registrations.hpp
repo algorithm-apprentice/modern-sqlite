@@ -133,7 +133,8 @@ class SessionRegistrationTable final {
   }
   [[nodiscard]] bool NeedsShadowVirtualTableSync(
       std::uint64_t live_data_version,
-      std::optional<std::uint64_t> live_mutation_generation = std::nullopt) const noexcept;
+      std::optional<std::uint64_t> live_mutation_generation = std::nullopt,
+      std::span<const std::shared_ptr<VirtualTable>> skip_reload_instances = {}) const noexcept;
   [[nodiscard]] Status SyncConnectedVirtualTables(
       const CatalogSnapshotPtr& catalog, BtreeDatabase* database = nullptr,
       std::uint32_t schema_format = 4U, std::optional<std::uint64_t> data_version = std::nullopt,

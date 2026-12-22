@@ -47,6 +47,12 @@ inline constexpr std::size_t kMaxTriggerDepth = 1000U;
                                          SchemaScope target_scope = SchemaScope::Main);
 [[nodiscard]] bool TableHasForeignKeyInvolvement(const CatalogSnapshot& catalog,
                                                  const CatalogTable& table) noexcept;
+[[nodiscard]] bool TableHasMatchingTriggers(const CatalogSnapshot& catalog,
+                                            std::string_view target_name, TriggerTiming timing,
+                                            TriggerEvent event,
+                                            std::span<const std::string> updated_columns = {},
+                                            SchemaScope target_scope = SchemaScope::Main) noexcept;
+
 [[nodiscard]] std::vector<TriggerId> CollectMatchingTriggersLifo(
     const CatalogSnapshot& catalog, std::string_view target_name, TriggerTiming timing,
     TriggerEvent event, std::span<const std::string> updated_columns = {},
@@ -383,9 +389,12 @@ struct TableUpdateFrame {
   std::optional<std::string> trigger_or_view{};
   std::size_t row_index = 0;
   Phase phase = Phase::NextRow;
+  bool ran_before_triggers = false;
+  bool deleted_conflicts = false;
   // Per-row state:
   RowKey old_key{};
   RowKey new_key{};
+  std::vector<SqlValue> cached_old_vals{};
   std::optional<TriggerRowValues> old_row{};
   std::optional<TriggerRowValues> after_new_row{};
   std::vector<SqlValue> new_vals{};
@@ -453,7 +462,8 @@ class TriggerExecutor final {
   [[nodiscard]] std::expected<SubQueryResult, TriggeredExecutionFailure> ExecuteSubSelect(
       std::string_view sql, std::span<const SqlValue> params,
       const TriggerBindContext* trigger_bind_ctx, bool check_authorizer = false,
-      const AuthorizeSelectOptions& auth_opts = {}, bool allow_reverse = true);
+      const AuthorizeSelectOptions& auth_opts = {}, bool allow_reverse = true,
+      std::size_t synthetic_parameter_count = 0U);
 
   [[nodiscard]] std::expected<SubDmlResult, TriggeredExecutionFailure> ExecuteFastPathDml(
       SyntaxTree tree, std::span<const SqlValue> params,
@@ -525,9 +535,15 @@ class TriggerExecutor final {
   [[nodiscard]] std::expected<ResolvedDmlTarget, TriggeredExecutionFailure> ResolveTargetName(
       const SyntaxTree& tree, const QualifiedName& qname, bool inside_trigger) const;
 
+  struct DmlFrameSource {
+    std::string_view full_sql{};
+    std::string_view stmt_sql{};
+    const SyntaxTree* tree = nullptr;
+    const TriggerBodyStatement* body_stmt_override = nullptr;
+  };
+
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> PushDmlFrame(
-      std::string_view sql, SyntaxTree tree,
-      std::span<const TriggeredParameterOccurrence> param_occurrences,
+      const DmlFrameSource& source, std::span<const TriggeredParameterOccurrence> param_occurrences,
       std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
       bool is_top_level, const char* trigger_or_view = nullptr,
       bool allow_qualified_target = false);

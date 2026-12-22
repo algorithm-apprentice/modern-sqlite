@@ -827,15 +827,26 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
   const bool explicit_rowid_supplied = !table.without_rowid && candidate_rowid.has_value();
   std::int64_t effective_rowid = table.without_rowid ? -1 : candidate_rowid.value_or(1);
   if (!table.without_rowid && !explicit_rowid_supplied) {
-    const std::string max_sql = "SELECT COALESCE(MAX(" + *rowid_ref + "), 0) FROM " +
-                                QualifiedTableSql(*ctx_.catalog, table);
-    auto max_res = ExecuteSubSelect(max_sql, {}, nullptr);
-    if (!max_res.has_value()) {
-      return std::unexpected(std::move(max_res.error()));
+    BtreeDatabase* const db = DatabaseFor(table.database_index);
+    if (db == nullptr) {
+      return std::unexpected(
+          MakeFailure(TriggerError(ErrorCode::Internal, "UPSERT database is unavailable")));
+    }
+    auto cursor = TableBtreeCursor::Open(*db, PageNumber{table.root_page.value});
+    if (!cursor.has_value()) {
+      return std::unexpected(MakeFailure(std::move(cursor.error())));
+    }
+    auto has_last = cursor->Last();
+    if (!has_last.has_value()) {
+      return std::unexpected(MakeFailure(std::move(has_last.error())));
     }
     std::int64_t max_rid = 0;
-    if (!max_res->rows.empty() && !max_res->rows[0].empty()) {
-      max_rid = max_res->rows[0][0].integer_value().value_or(0);
+    if (*has_last) {
+      auto last_rid = cursor->rowid();
+      if (!last_rid.has_value()) {
+        return std::unexpected(MakeFailure(std::move(last_rid.error())));
+      }
+      max_rid = *last_rid;
     }
     if (table.autoincrement && ctx_.catalog->FindTable("sqlite_sequence").has_value()) {
       std::vector<SqlValue> seq_params;
@@ -927,14 +938,20 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
     if (table.without_rowid || !explicit_rowid_supplied) {
       return std::optional<UpsertConflictHit>{};
     }
-    const std::string sql = "SELECT " + *rowid_ref + " FROM " +
-                            QualifiedTableSql(*ctx_.catalog, table) + " WHERE " + *rowid_ref +
-                            " = " + std::to_string(effective_rowid) + " LIMIT 1";
-    auto found = ExecuteSubSelect(sql, {}, nullptr);
-    if (!found.has_value()) {
-      return std::unexpected(std::move(found.error()));
+    BtreeDatabase* const db = DatabaseFor(table.database_index);
+    if (db == nullptr) {
+      return std::unexpected(
+          MakeFailure(TriggerError(ErrorCode::Internal, "UPSERT database is unavailable")));
     }
-    if (!found->rows.empty()) {
+    auto cursor = TableBtreeCursor::Open(*db, PageNumber{table.root_page.value});
+    if (!cursor.has_value()) {
+      return std::unexpected(MakeFailure(std::move(cursor.error())));
+    }
+    auto found = cursor->Seek(effective_rowid, BtreeSeekMode::Equal);
+    if (!found.has_value()) {
+      return std::unexpected(MakeFailure(std::move(found.error())));
+    }
+    if (*found) {
       return UpsertConflictHit{
           .conflict_key = MakeRowIdKey(effective_rowid),
           .is_rowid_conflict = true,

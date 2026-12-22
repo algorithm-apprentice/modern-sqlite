@@ -33,21 +33,44 @@ std::string FormatIndexHintSql(const SyntaxTree& tree, const IndexHint& hint) {
 }
 
 std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
-    std::string_view sql, SyntaxTree tree,
-    std::span<const TriggeredParameterOccurrence> param_occurrences,
+    const DmlFrameSource& source, std::span<const TriggeredParameterOccurrence> param_occurrences,
     std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
     bool is_top_level, const char* trigger_or_view, bool allow_qualified_target) {
+  const std::string_view full_sql = source.full_sql;
+  const std::string_view stmt_sql = source.stmt_sql;
+  const SyntaxTree& tree = *source.tree;
+  const TriggerBodyStatement* const body_stmt_override = source.body_stmt_override;
   if (!is_top_level) {
     executed_nested_dml_ = true;
   }
   const bool inside_trigger = trigger_bind_ctx != nullptr && !allow_qualified_target;
+  std::optional<SyntaxTree> lazy_stmt_tree;
+  const auto ensure_standalone_tree =
+      [&]() -> std::expected<const SyntaxTree*, TriggeredExecutionFailure> {
+    if (body_stmt_override == nullptr) {
+      return &tree;
+    }
+    if (!lazy_stmt_tree.has_value()) {
+      auto parsed = ParseOne(Utf8View{stmt_sql});
+      if (!parsed.has_value() || !parsed->tree.has_value()) {
+        return std::unexpected(MakeFailure(
+            TriggerError(ErrorCode::Internal, "unable to parse trigger body statement")));
+      }
+      lazy_stmt_tree.emplace(std::move(*parsed->tree));
+    }
+    return &*lazy_stmt_tree;
+  };
   const auto auth_non_fast_path = [&]() -> std::expected<bool, TriggeredExecutionFailure> {
     if (is_top_level || ctx_.authorizer == nullptr || ctx_.authorizer->callback == nullptr ||
         ctx_.catalog == nullptr) {
       return true;
     }
+    auto stmt_tree = ensure_standalone_tree();
+    if (!stmt_tree.has_value()) {
+      return std::unexpected(std::move(stmt_tree.error()));
+    }
     auto auth =
-        AuthorizeSyntaxDmlStatement(*ctx_.authorizer, tree, ctx_.catalog, ctx_.registrations,
+        AuthorizeSyntaxDmlStatement(*ctx_.authorizer, **stmt_tree, ctx_.catalog, ctx_.registrations,
                                     ctx_.limits, false, trigger_or_view);
     if (!auth.has_value()) {
       return std::unexpected(MakeFailure(std::move(auth.error())));
@@ -68,6 +91,10 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
   };
   const auto try_execute_vtab_dml =
       [&](ConflictAction effective_conflict) -> std::expected<bool, TriggeredExecutionFailure> {
+    auto stmt_tree = ensure_standalone_tree();
+    if (!stmt_tree.has_value()) {
+      return std::unexpected(std::move(stmt_tree.error()));
+    }
     const VirtualTableMutationContext vtab_ctx{
         .database = ctx_.database,
         .writer = ctx_.writer,
@@ -77,6 +104,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
         .temporary_storage = ctx_.temporary_storage,
         .interrupted = ctx_.interrupted,
         .registrations = ctx_.registrations,
+        .registrations_owner = ctx_.registrations_owner,
+        .internal_sql_cache = ctx_.internal_sql_cache,
         .extra_databases = ctx_.extra_databases,
         .tx_state = ctx_.vtab_tx_state,
         .authorizer = ctx_.authorizer,
@@ -87,7 +116,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
         .trigger_or_view = trigger_or_view,
         .conflict_override = effective_conflict,
     };
-    auto res = TryExecuteTriggeredVirtualTableDml(tree, bound_parameters, vtab_ctx, !is_top_level);
+    auto res =
+        TryExecuteTriggeredVirtualTableDml(**stmt_tree, bound_parameters, vtab_ctx, !is_top_level);
     if (!res.has_value()) {
       return std::unexpected(MakeFailure(std::move(res.error().error), res.error().action));
     }
@@ -114,7 +144,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     }
     return ctx_.catalog->FindVirtualTable(target.name).has_value();
   };
-  if (const auto* ins = std::get_if<InsertStatement>(&tree.statement()); ins != nullptr) {
+  const auto* ins = body_stmt_override != nullptr ? std::get_if<InsertStatement>(body_stmt_override)
+                                                  : std::get_if<InsertStatement>(&tree.statement());
+  if (ins != nullptr) {
     auto target = ResolveTargetName(tree, ins->table, inside_trigger);
     if (!target.has_value()) {
       return std::unexpected(std::move(target.error()));
@@ -137,7 +169,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       if (!*allowed) {
         return {};
       }
-      return PrepareViewInsertFrame(sql, tree, *ins, *view_id, effective_conflict,
+      return PrepareViewInsertFrame(full_sql, tree, *ins, *view_id, effective_conflict,
                                     param_occurrences, bound_parameters, trigger_bind_ctx);
     }
     const auto table_id = find_target_table(*target);
@@ -177,14 +209,14 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
           if (!*allowed) {
             return {};
           }
-          return PrepareTableInsertFrame(sql, tree, *ins, *table_id, effective_conflict,
+          return PrepareTableInsertFrame(full_sql, tree, *ins, *table_id, effective_conflict,
                                          param_occurrences, bound_parameters, trigger_bind_ctx,
                                          is_top_level, trigger_or_view);
         }
       }
     }
-    auto fast = ExecuteFastPathDml(std::move(tree), bound_parameters, trigger_bind_ctx,
-                                   is_top_level, !is_top_level, trigger_or_view);
+    auto fast = ExecuteFastPathSql(stmt_sql, bound_parameters, trigger_bind_ctx, is_top_level,
+                                   !is_top_level, trigger_or_view);
     if (!fast.has_value()) {
       return std::unexpected(std::move(fast.error()));
     }
@@ -196,7 +228,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     }
     return {};
   }
-  if (const auto* upd = std::get_if<UpdateStatement>(&tree.statement()); upd != nullptr) {
+  const auto* upd = body_stmt_override != nullptr ? std::get_if<UpdateStatement>(body_stmt_override)
+                                                  : std::get_if<UpdateStatement>(&tree.statement());
+  if (upd != nullptr) {
     auto target = ResolveTargetName(tree, upd->table, inside_trigger);
     if (!target.has_value()) {
       return std::unexpected(std::move(target.error()));
@@ -230,8 +264,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       if (!*allowed) {
         return {};
       }
-      return PrepareViewUpdateFrame(sql, tree, *upd, *view_id, effective_conflict, updated_cols,
-                                    param_occurrences, bound_parameters, trigger_bind_ctx);
+      return PrepareViewUpdateFrame(full_sql, tree, *upd, *view_id, effective_conflict,
+                                    updated_cols, param_occurrences, bound_parameters,
+                                    trigger_bind_ctx);
     }
     const auto table_id = find_target_table(*target);
     if (prefer_main_vtab_over_table(*target, table_id)) {
@@ -281,14 +316,14 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
           if (!*allowed) {
             return {};
           }
-          return PrepareTableUpdateFrame(sql, tree, *upd, *table_id, effective_conflict,
+          return PrepareTableUpdateFrame(full_sql, tree, *upd, *table_id, effective_conflict,
                                          updated_cols, param_occurrences, bound_parameters,
                                          trigger_bind_ctx, is_top_level, trigger_or_view);
         }
       }
     }
-    auto fast = ExecuteFastPathDml(std::move(tree), bound_parameters, trigger_bind_ctx,
-                                   is_top_level, !is_top_level, trigger_or_view);
+    auto fast = ExecuteFastPathSql(stmt_sql, bound_parameters, trigger_bind_ctx, is_top_level,
+                                   !is_top_level, trigger_or_view);
     if (!fast.has_value()) {
       return std::unexpected(std::move(fast.error()));
     }
@@ -297,7 +332,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     }
     return {};
   }
-  if (const auto* del = std::get_if<DeleteStatement>(&tree.statement()); del != nullptr) {
+  const auto* del = body_stmt_override != nullptr ? std::get_if<DeleteStatement>(body_stmt_override)
+                                                  : std::get_if<DeleteStatement>(&tree.statement());
+  if (del != nullptr) {
     auto target = ResolveTargetName(tree, del->table, inside_trigger);
     if (!target.has_value()) {
       return std::unexpected(std::move(target.error()));
@@ -316,8 +353,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       if (!*allowed) {
         return {};
       }
-      return PrepareViewDeleteFrame(sql, tree, *del, *view_id, param_occurrences, bound_parameters,
-                                    trigger_bind_ctx);
+      return PrepareViewDeleteFrame(full_sql, tree, *del, *view_id, param_occurrences,
+                                    bound_parameters, trigger_bind_ctx);
     }
     const auto table_id = find_target_table(*target);
     if (prefer_main_vtab_over_table(*target, table_id)) {
@@ -350,13 +387,13 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
           if (!*allowed) {
             return {};
           }
-          return PrepareTableDeleteFrame(sql, tree, *del, *table_id, param_occurrences,
+          return PrepareTableDeleteFrame(full_sql, tree, *del, *table_id, param_occurrences,
                                          bound_parameters, trigger_bind_ctx, is_top_level);
         }
       }
     }
-    auto fast = ExecuteFastPathDml(std::move(tree), bound_parameters, trigger_bind_ctx,
-                                   is_top_level, !is_top_level, trigger_or_view);
+    auto fast = ExecuteFastPathSql(stmt_sql, bound_parameters, trigger_bind_ctx, is_top_level,
+                                   !is_top_level, trigger_or_view);
     if (!fast.has_value()) {
       return std::unexpected(std::move(fast.error()));
     }

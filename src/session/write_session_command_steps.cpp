@@ -476,7 +476,7 @@ Result<WriteStep> WriteStatement::Impl::StepAttachDetach() {
         return stmt.Fail(std::move(attached.error()));
       }
       InvalidateCatalog(*stmt.state);
-      stmt.state->prepared_cache.Clear();
+      stmt.state->ClearStatementCaches();
       if (auto refreshed = stmt.state->RefreshCatalog(); !refreshed.has_value()) {
         [[maybe_unused]] const Status det = stmt.state->attached_dbs.Detach(cmd.schema_name);
         stmt.state->catalog_initialized = false;
@@ -487,7 +487,7 @@ Result<WriteStep> WriteStatement::Impl::StepAttachDetach() {
         return stmt.Fail(std::move(detached.error()));
       }
       InvalidateCatalog(*stmt.state);
-      stmt.state->prepared_cache.Clear();
+      stmt.state->ClearStatementCaches();
       stmt.state->ClearRecycledPools();
     }
     stmt.lifecycle = StatementState::Done;
@@ -584,7 +584,7 @@ Result<WriteStep> WriteStatement::Impl::StepVacuum() {
       InvalidateCatalog(*stmt.state);
       ++stmt.state->mutation_generation;
       ++stmt.state->shadow_vtab_mutation_generation;
-      stmt.state->prepared_cache.Clear();
+      stmt.state->ClearStatementCaches();
       if (cmd.database_index == kMainDatabaseIndex) {
         if (auto cleared = stmt.state->registrations.ClearConnectedVirtualTables();
             !cleared.has_value()) {
@@ -684,7 +684,7 @@ Result<WriteStep> WriteStatement::Impl::FinishSteppedExecution(Result<VmStep> st
     stmt.state->catalog_generation = *stmt.candidate_generation;
     stmt.state->catalog_initialized = true;
     stmt.state->attached_dbs.RecordLoadedCatalogCookies();
-    stmt.state->prepared_cache.Clear();
+    stmt.state->ClearStatementCaches();
   }
   if (stmt.execution->program->mutation_result().publishes_changes) {
     stmt.pending_changes = stmt.execution->vm.change_count();

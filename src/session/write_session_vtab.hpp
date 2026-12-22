@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "internal_sql_cache.hpp"
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
@@ -73,6 +74,7 @@ struct PreparedVirtualTableMutation {
   Kind kind = Kind::Insert;
   std::string table_name{};
   std::string sql_text{};
+  std::optional<SyntaxTree> parsed_tree{};
   CatalogVersion required_catalog_version{};
   std::vector<std::optional<std::string>> parameter_names{};
   ConflictAction conflict_action = ConflictAction::Abort;
@@ -92,6 +94,8 @@ struct VirtualTableMutationContext {
   TemporaryStorageFactory* temporary_storage = nullptr;
   const std::atomic<bool>* interrupted = nullptr;
   const SessionRegistrationSnapshot* registrations = nullptr;
+  std::shared_ptr<const SessionRegistrationSnapshot> registrations_owner{};
+  InternalSqlCache* internal_sql_cache = nullptr;
   std::span<const VmAttachedDatabase> extra_databases{};
   VirtualTableTransactionState* tx_state = nullptr;
   const SessionAuthorizerState* authorizer = nullptr;
@@ -111,7 +115,7 @@ struct VirtualTableMutationResult {
 [[nodiscard]] Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
     const PreparedVirtualTableMutation& mutation, std::span<const SqlValue> parameters,
     const VirtualTableMutationContext& ctx, VirtualTableMutationResult* partial_on_fail = nullptr,
-    VmFailureAction* failure_action_out = nullptr);
+    VmFailureAction* failure_action_out = nullptr, const SyntaxTree* tree_override = nullptr);
 
 struct TriggeredVirtualTableDmlFailure {
   Error error;

@@ -307,7 +307,7 @@ Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image
 
     // Commit point: swap out coordinator and temporary storage before replacing VFS so old
     // handles close first. All operations below return Status or are noexcept (no C++ exceptions).
-    state_->prepared_cache.Clear();
+    state_->ClearStatementCaches();
     [[maybe_unused]] const Status cleaned = state_->CleanupPreparation();
     [[maybe_unused]] const Status cleared_vtabs =
         state_->registrations.ClearConnectedVirtualTables();
@@ -557,7 +557,7 @@ Status WriteSession::ReplaceDatabaseFromPages(std::string_view schema,
     if (auto committed = stmt->Succeed(); !committed.has_value()) {
       return std::unexpected(std::move(committed.error()));
     }
-    state_->prepared_cache.Clear();
+    state_->ClearStatementCaches();
     state_->catalog_initialized = false;
     state_->pending_deserialized_error.reset();
     if (target->is_main) {

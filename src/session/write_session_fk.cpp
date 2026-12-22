@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -418,21 +419,26 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
       [&](const CatalogTable& parent, const ResolvedForeignKey& resolved,
           std::span<const SqlValue> child_vals,
           std::span<const ColumnId> child_cols) -> std::expected<bool, TriggeredExecutionFailure> {
-    if (resolved.is_parent_ipk) {
+    if (resolved.is_parent_ipk && !parent.without_rowid) {
       const SqlValue& raw = child_vals[child_cols[0].value];
       const auto coerced = LosslessRowIdValue(raw);
       if (!coerced.has_value()) {
         return false;
       }
-      const std::string sql = "SELECT 1 FROM " + QualifiedTableSql(*ctx_.catalog, parent) +
-                              " AS __fk_parent WHERE __fk_parent." +
-                              QuoteIdent(parent.columns[resolved.parent_columns[0].value].name) +
-                              " = " + std::to_string(*coerced) + " LIMIT 1";
-      auto res = ExecuteSubSelect(sql, {}, nullptr);
-      if (!res.has_value()) {
-        return std::unexpected(std::move(res.error()));
+      BtreeDatabase* const parent_db = DatabaseFor(parent.database_index);
+      if (parent_db == nullptr) {
+        return std::unexpected(
+            MakeFailure(TriggerError(ErrorCode::Internal, "parent database is unavailable")));
       }
-      return !res->rows.empty();
+      auto cursor = TableBtreeCursor::Open(*parent_db, PageNumber{parent.root_page.value});
+      if (!cursor.has_value()) {
+        return std::unexpected(MakeFailure(std::move(cursor.error())));
+      }
+      auto seeked = cursor->Seek(*coerced, BtreeSeekMode::Equal);
+      if (!seeked.has_value()) {
+        return std::unexpected(MakeFailure(std::move(seeked.error())));
+      }
+      return *seeked;
     }
     std::string sql =
         "SELECT 1 FROM " + QualifiedTableSql(*ctx_.catalog, parent) + " AS __fk_parent WHERE ";
@@ -517,8 +523,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
     if (const auto rowid_ref = RowIdReferenceForTable(child); rowid_ref.has_value()) {
       const std::string sql = "SELECT COUNT(*) FROM " + QualifiedTableSql(*ctx_.catalog, child) +
                               " AS __fk_child WHERE " + pred + " AND __fk_child." + *rowid_ref +
-                              " != " + std::to_string(exclude_rowid);
-      auto res = ExecuteSubSelect(sql, {}, &bind_ctx);
+                              " != ?1";
+      const std::array<SqlValue, 1U> params{SqlValue::Integer(exclude_rowid)};
+      auto res = ExecuteSubSelect(sql, params, &bind_ctx);
       if (!res.has_value()) {
         return std::unexpected(std::move(res.error()));
       }
@@ -947,8 +954,14 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
         return a.span.begin().value() < b.span.begin().value();
       });
     }
-    auto pushed = PushDmlFrame(dml_sql, std::move(*parsed->tree), param_occs, bound_params,
-                               &check_ctx, false, nullptr, true);
+    auto pushed = PushDmlFrame(
+        DmlFrameSource{
+            .full_sql = dml_sql,
+            .stmt_sql = dml_sql,
+            .tree = &*parsed->tree,
+            .body_stmt_override = nullptr,
+        },
+        param_occs, bound_params, &check_ctx, false, nullptr, true);
     if (!pushed.has_value()) {
       return std::unexpected(std::move(pushed.error()));
     }

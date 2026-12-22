@@ -174,7 +174,39 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
   if (trigger_context_ == nullptr || qualified_parts.empty() || qualified_parts.size() > 3U) {
     return std::optional<BoundExpressionId>{};
   }
-  const auto bind_from_row = [&](const TriggerRowValues& row, std::size_t index,
+  const auto try_allocate_trigger_param =
+      [&](TriggerRowSource source, std::uint32_t extra_index, std::uint32_t column_index,
+          bool is_rowid, bool prefer_unqualified) -> std::optional<BoundParameterId> {
+    if (trigger_context_->parameter_slots == nullptr) {
+      return std::nullopt;
+    }
+    auto& collector = *trigger_context_->parameter_slots;
+    for (const TriggerBoundValueSlot& existing : collector.slots) {
+      if (existing.source == source && existing.extra_index == extra_index &&
+          existing.column_index == column_index && existing.is_rowid == is_rowid &&
+          existing.prefer_unqualified == prefer_unqualified) {
+        return existing.parameter;
+      }
+    }
+    if (impl_->parameters.size() >= options_.maximum_parameters ||
+        impl_->parameters.size() >= std::numeric_limits<std::uint32_t>::max()) {
+      collector.literal_fallback = true;
+      return std::nullopt;
+    }
+    const BoundParameterId param_id{static_cast<std::uint32_t>(impl_->parameters.size())};
+    impl_->parameters.emplace_back();
+    collector.slots.push_back(TriggerBoundValueSlot{
+        .source = source,
+        .extra_index = extra_index,
+        .column_index = column_index,
+        .is_rowid = is_rowid,
+        .prefer_unqualified = prefer_unqualified,
+        .parameter = param_id,
+    });
+    return param_id;
+  };
+  const auto bind_from_row = [&](TriggerRowSource source, std::uint32_t extra_index,
+                                 const TriggerRowValues& row, std::size_t index,
                                  bool is_outer_query_row,
                                  bool prefer_unqualified) -> BindExpected<BoundExpressionId> {
     const bool is_rowid_alias = row.rowid_alias.has_value() && *row.rowid_alias == index;
@@ -189,20 +221,44 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
     }
     const TypeAffinity affinity =
         index < row.column_affinities.size() ? row.column_affinities[index] : TypeAffinity::None;
-    SqlValue value;
-    if (prefer_unqualified && index < row.unqualified_values.size() &&
-        row.unqualified_values[index].has_value()) {
-      value = row.unqualified_values[index]->Clone();
-    } else if (index < row.values.size()) {
-      value = row.values[index].Clone();
+    const ExpressionProperties props{
+        .affinity = affinity,
+        .collation = *collation,
+        .explicit_collation = false,
+    };
+    BindExpected<BoundExpressionId> expr = std::unexpected(
+        BinderError(BindErrorCode::InternalInvariant, span, "uninitialized trigger column"));
+    if (index <= std::numeric_limits<std::uint32_t>::max()) {
+      if (const auto param_id = try_allocate_trigger_param(
+              source, extra_index, static_cast<std::uint32_t>(index), false, prefer_unqualified);
+          param_id.has_value()) {
+        expr = AppendExpression(span, BoundParameterExpression{.parameter = *param_id}, props,
+                                ExpressionFlagSource::Syntax);
+      } else {
+        SqlValue value;
+        if (prefer_unqualified && index < row.unqualified_values.size() &&
+            row.unqualified_values[index].has_value()) {
+          value = row.unqualified_values[index]->Clone();
+        } else if (index < row.values.size()) {
+          value = row.values[index].Clone();
+        }
+        expr = AppendExpression(span, BoundLiteralExpression{.value = std::move(value)}, props,
+                                ExpressionFlagSource::Syntax);
+      }
+    } else {
+      if (trigger_context_->parameter_slots != nullptr) {
+        trigger_context_->parameter_slots->literal_fallback = true;
+      }
+      SqlValue value;
+      if (prefer_unqualified && index < row.unqualified_values.size() &&
+          row.unqualified_values[index].has_value()) {
+        value = row.unqualified_values[index]->Clone();
+      } else if (index < row.values.size()) {
+        value = row.values[index].Clone();
+      }
+      expr = AppendExpression(span, BoundLiteralExpression{.value = std::move(value)}, props,
+                              ExpressionFlagSource::Syntax);
     }
-    auto expr = AppendExpression(span, BoundLiteralExpression{.value = std::move(value)},
-                                 ExpressionProperties{
-                                     .affinity = affinity,
-                                     .collation = *collation,
-                                     .explicit_collation = false,
-                                 },
-                                 ExpressionFlagSource::Syntax);
     if (expr.has_value() && is_outer_query_row) {
       impl_->expressions[expr->value()].properties.outer_trigger_row_ref = true;
       for (std::optional<BoundQueryId> q = active_query_; q.has_value(); q = Query(*q).parent) {
@@ -211,16 +267,24 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
     }
     return expr;
   };
-  const auto bind_rowid = [&](const TriggerRowValues& row,
+  const auto bind_rowid = [&](TriggerRowSource source, std::uint32_t extra_index,
+                              const TriggerRowValues& row,
                               bool is_outer_query_row) -> BindExpected<BoundExpressionId> {
-    auto expr =
-        AppendExpression(span, BoundLiteralExpression{.value = SqlValue::Integer(row.rowid)},
-                         ExpressionProperties{
-                             .affinity = TypeAffinity::Integer,
-                             .collation = std::nullopt,
-                             .explicit_collation = false,
-                         },
-                         ExpressionFlagSource::Syntax);
+    const ExpressionProperties props{
+        .affinity = TypeAffinity::Integer,
+        .collation = std::nullopt,
+        .explicit_collation = false,
+    };
+    BindExpected<BoundExpressionId> expr = std::unexpected(
+        BinderError(BindErrorCode::InternalInvariant, span, "uninitialized trigger rowid"));
+    if (const auto param_id = try_allocate_trigger_param(source, extra_index, 0U, true, false);
+        param_id.has_value()) {
+      expr = AppendExpression(span, BoundParameterExpression{.parameter = *param_id}, props,
+                              ExpressionFlagSource::Syntax);
+    } else {
+      expr = AppendExpression(span, BoundLiteralExpression{.value = SqlValue::Integer(row.rowid)},
+                              props, ExpressionFlagSource::Syntax);
+    }
     if (expr.has_value() && is_outer_query_row) {
       impl_->expressions[expr->value()].properties.outer_trigger_row_ref = true;
       for (std::optional<BoundQueryId> q = active_query_; q.has_value(); q = Query(*q).parent) {
@@ -242,9 +306,12 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
   if (qualified_parts.size() == 1U) {
     const std::string_view column = qualified_parts[0];
     const TriggerRowValues* matched_row = nullptr;
+    TriggerRowSource matched_source = TriggerRowSource::Returning;
+    std::uint32_t matched_extra_index = 0U;
     std::size_t matched_index = 0U;
     std::size_t match_count = 0U;
-    const auto check_row = [&](const TriggerRowValues* candidate) {
+    const auto check_row = [&](TriggerRowSource src, std::uint32_t extra_idx,
+                               const TriggerRowValues* candidate) {
       if (candidate == nullptr) {
         return;
       }
@@ -255,6 +322,8 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
         }
         if (NamesEqual(candidate->column_names[index], column)) {
           matched_row = candidate;
+          matched_source = src;
+          matched_extra_index = extra_idx;
           matched_index = index;
           ++match_count;
           if (!candidate->duplicate_columns_ambiguous) {
@@ -263,16 +332,18 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
         }
       }
     };
-    check_row(trigger_context_->returning_row);
-    for (const TriggerNamedRow& extra : trigger_context_->extra_outer_rows) {
-      check_row(extra.row);
+    check_row(TriggerRowSource::Returning, 0U, trigger_context_->returning_row);
+    for (std::size_t ei = 0U; ei < trigger_context_->extra_outer_rows.size(); ++ei) {
+      check_row(TriggerRowSource::ExtraOuter, static_cast<std::uint32_t>(ei),
+                trigger_context_->extra_outer_rows[ei].row);
     }
     if (match_count > 1U) {
       return std::unexpected(BinderError(BindErrorCode::AmbiguousColumn, span,
                                          "ambiguous column name: " + std::string{column}));
     }
     if (match_count == 1U) {
-      auto expr = bind_from_row(*matched_row, matched_index, true, true);
+      auto expr = bind_from_row(matched_source, matched_extra_index, *matched_row, matched_index,
+                                true, true);
       if (!expr.has_value()) {
         return std::unexpected(expr.error());
       }
@@ -280,23 +351,29 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
     }
     if (IsRowIdName(column)) {
       const TriggerRowValues* rowid_row = nullptr;
+      TriggerRowSource rowid_source = TriggerRowSource::Returning;
+      std::uint32_t rowid_extra_index = 0U;
       std::size_t rowid_hits = 0U;
-      const auto check_rowid = [&](const TriggerRowValues* candidate) {
+      const auto check_rowid = [&](TriggerRowSource src, std::uint32_t extra_idx,
+                                   const TriggerRowValues* candidate) {
         if (candidate != nullptr && candidate->has_rowid) {
           rowid_row = candidate;
+          rowid_source = src;
+          rowid_extra_index = extra_idx;
           ++rowid_hits;
         }
       };
-      check_rowid(trigger_context_->returning_row);
-      for (const TriggerNamedRow& extra : trigger_context_->extra_outer_rows) {
-        check_rowid(extra.row);
+      check_rowid(TriggerRowSource::Returning, 0U, trigger_context_->returning_row);
+      for (std::size_t ei = 0U; ei < trigger_context_->extra_outer_rows.size(); ++ei) {
+        check_rowid(TriggerRowSource::ExtraOuter, static_cast<std::uint32_t>(ei),
+                    trigger_context_->extra_outer_rows[ei].row);
       }
       if (rowid_hits > 1U) {
         return std::unexpected(BinderError(BindErrorCode::AmbiguousColumn, span,
                                            "ambiguous column name: " + std::string{column}));
       }
       if (rowid_hits == 1U) {
-        auto expr = bind_rowid(*rowid_row, true);
+        auto expr = bind_rowid(rowid_source, rowid_extra_index, *rowid_row, true);
         if (!expr.has_value()) {
           return std::unexpected(expr.error());
         }
@@ -313,23 +390,27 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
 
   if (!has_schema) {
     const TriggerRowValues* special_row = nullptr;
+    TriggerRowSource special_source = TriggerRowSource::New;
     if (NamesEqual(qualifier, "NEW") && trigger_context_->new_row != nullptr) {
       special_row = trigger_context_->new_row;
+      special_source = TriggerRowSource::New;
     } else if (NamesEqual(qualifier, "OLD") && trigger_context_->old_row != nullptr) {
       special_row = trigger_context_->old_row;
+      special_source = TriggerRowSource::Old;
     } else if (NamesEqual(qualifier, "EXCLUDED") && trigger_context_->excluded_row != nullptr) {
       special_row = trigger_context_->excluded_row;
+      special_source = TriggerRowSource::Excluded;
     }
     if (special_row != nullptr) {
       if (const auto idx = find_col_in_row(*special_row, column); idx.has_value()) {
-        auto expr = bind_from_row(*special_row, *idx, false, false);
+        auto expr = bind_from_row(special_source, 0U, *special_row, *idx, false, false);
         if (!expr.has_value()) {
           return std::unexpected(expr.error());
         }
         return std::optional{*expr};
       }
       if (special_row->has_rowid && IsRowIdName(column)) {
-        auto expr = bind_rowid(*special_row, false);
+        auto expr = bind_rowid(special_source, 0U, *special_row, false);
         if (!expr.has_value()) {
           return std::unexpected(expr.error());
         }
@@ -339,10 +420,13 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
   }
 
   const TriggerRowValues* matched_row = nullptr;
+  TriggerRowSource matched_source = TriggerRowSource::Returning;
+  std::uint32_t matched_extra_index = 0U;
   std::size_t matched_idx = 0U;
   bool matched_is_rowid = false;
   std::size_t hits = 0U;
-  const auto check_qualified = [&](std::string_view cand_schema, std::string_view cand_qual,
+  const auto check_qualified = [&](TriggerRowSource src, std::uint32_t extra_idx,
+                                   std::string_view cand_schema, std::string_view cand_qual,
                                    const TriggerRowValues* cand_row) {
     if (cand_row == nullptr || cand_qual.empty() || !NamesEqual(qualifier, cand_qual)) {
       return;
@@ -352,19 +436,25 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
     }
     if (const auto col_idx = find_col_in_row(*cand_row, column); col_idx.has_value()) {
       matched_row = cand_row;
+      matched_source = src;
+      matched_extra_index = extra_idx;
       matched_idx = *col_idx;
       matched_is_rowid = false;
       ++hits;
     } else if (cand_row->has_rowid && IsRowIdName(column)) {
       matched_row = cand_row;
+      matched_source = src;
+      matched_extra_index = extra_idx;
       matched_is_rowid = true;
       ++hits;
     }
   };
-  check_qualified(trigger_context_->returning_schema_name, trigger_context_->returning_table_name,
-                  trigger_context_->returning_row);
-  for (const TriggerNamedRow& extra : trigger_context_->extra_outer_rows) {
-    check_qualified(extra.schema_name, extra.qualifier, extra.row);
+  check_qualified(TriggerRowSource::Returning, 0U, trigger_context_->returning_schema_name,
+                  trigger_context_->returning_table_name, trigger_context_->returning_row);
+  for (std::size_t ei = 0U; ei < trigger_context_->extra_outer_rows.size(); ++ei) {
+    const TriggerNamedRow& extra = trigger_context_->extra_outer_rows[ei];
+    check_qualified(TriggerRowSource::ExtraOuter, static_cast<std::uint32_t>(ei), extra.schema_name,
+                    extra.qualifier, extra.row);
   }
   if (hits > 1U) {
     std::string full_name;
@@ -377,8 +467,10 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
         BinderError(BindErrorCode::AmbiguousColumn, span, "ambiguous column name: " + full_name));
   }
   if (hits == 1U) {
-    auto expr = matched_is_rowid ? bind_rowid(*matched_row, true)
-                                 : bind_from_row(*matched_row, matched_idx, true, false);
+    auto expr = matched_is_rowid
+                    ? bind_rowid(matched_source, matched_extra_index, *matched_row, true)
+                    : bind_from_row(matched_source, matched_extra_index, *matched_row, matched_idx,
+                                    true, false);
     if (!expr.has_value()) {
       return std::unexpected(expr.error());
     }

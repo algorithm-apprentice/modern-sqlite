@@ -319,7 +319,7 @@ void WriteSession::ReleaseMemory() noexcept {
   if (!valid()) {
     return;
   }
-  state_->prepared_cache.Clear();
+  state_->ClearStatementCaches();
 }
 
 std::uint64_t WriteSession::changes() const noexcept { return valid() ? state_->changes : 0U; }
@@ -523,7 +523,7 @@ Status WriteSession::RegisterScalarFunction(std::string name, FunctionArity arit
   if (!valid()) {
     return std::unexpected(Error::Misuse("cannot register function on a moved-from write session"));
   }
-  state_->prepared_cache.Clear();
+  state_->ClearStatementCaches();
   return state_->registrations.RegisterScalar(std::move(name), arity, determinism, callback,
                                               std::move(user_data));
 }
@@ -536,7 +536,7 @@ Status WriteSession::RegisterAggregateFunction(std::string name, FunctionArity a
     return std::unexpected(
         Error::Misuse("cannot register aggregate on a moved-from write session"));
   }
-  state_->prepared_cache.Clear();
+  state_->ClearStatementCaches();
   return state_->registrations.RegisterAggregate(std::move(name), arity, determinism, hooks,
                                                  std::move(user_data));
 }
@@ -545,7 +545,7 @@ Status WriteSession::RemoveFunction(std::string_view name, std::optional<Functio
   if (!valid()) {
     return std::unexpected(Error::Misuse("cannot remove function on a moved-from write session"));
   }
-  state_->prepared_cache.Clear();
+  state_->ClearStatementCaches();
   return state_->registrations.RemoveFunction(name, arity);
 }
 
@@ -554,7 +554,7 @@ Status WriteSession::RegisterCollation(std::shared_ptr<Collation> collation) {
     return std::unexpected(
         Error::Misuse("cannot register collation on a moved-from write session"));
   }
-  state_->prepared_cache.Clear();
+  state_->ClearStatementCaches();
   return state_->registrations.RegisterCollation(std::move(collation));
 }
 
@@ -562,7 +562,7 @@ Status WriteSession::RemoveCollation(std::string_view name) {
   if (!valid()) {
     return std::unexpected(Error::Misuse("cannot remove collation on a moved-from write session"));
   }
-  state_->prepared_cache.Clear();
+  state_->ClearStatementCaches();
   return state_->registrations.RemoveCollation(name);
 }
 
@@ -635,7 +635,7 @@ Status WriteSession::RegisterVirtualTableModule(std::shared_ptr<VirtualTableModu
     return std::unexpected(
         Error::Misuse("cannot register virtual table module on a moved-from write session"));
   }
-  state_->prepared_cache.Clear();
+  state_->ClearStatementCaches();
   return state_->registrations.RegisterModule(std::move(module));
 }
 
@@ -644,7 +644,7 @@ Status WriteSession::RemoveVirtualTableModule(std::string_view name) {
     return std::unexpected(
         Error::Misuse("cannot remove virtual table module on a moved-from write session"));
   }
-  state_->prepared_cache.Clear();
+  state_->ClearStatementCaches();
   return state_->registrations.RemoveModule(name);
 }
 
@@ -653,7 +653,7 @@ Status WriteSession::DropVirtualTableModules(std::span<const std::string_view> k
     return std::unexpected(
         Error::Misuse("cannot drop virtual table modules on a moved-from write session"));
   }
-  state_->prepared_cache.Clear();
+  state_->ClearStatementCaches();
   return state_->registrations.DropModules(keep_names);
 }
 

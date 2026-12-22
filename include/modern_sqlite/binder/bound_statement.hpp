@@ -608,6 +608,28 @@ struct TriggerNamedRow {
   const TriggerRowValues* row = nullptr;
 };
 
+enum class TriggerRowSource : std::uint8_t {
+  Old,
+  New,
+  Excluded,
+  Returning,
+  ExtraOuter,
+};
+
+struct TriggerBoundValueSlot {
+  TriggerRowSource source = TriggerRowSource::Old;
+  std::uint32_t extra_index = 0U;
+  std::uint32_t column_index = 0U;
+  bool is_rowid = false;
+  bool prefer_unqualified = false;
+  BoundParameterId parameter{0U};
+};
+
+struct TriggerParameterSlots {
+  std::vector<TriggerBoundValueSlot> slots{};
+  bool literal_fallback = false;
+};
+
 struct TriggerBindContext {
   const TriggerRowValues* old_row = nullptr;
   const TriggerRowValues* new_row = nullptr;
@@ -617,6 +639,7 @@ struct TriggerBindContext {
   std::string_view returning_table_name{};
   std::span<const TriggerNamedRow> extra_outer_rows{};
   ConflictAction conflict_override = ConflictAction::Default;
+  TriggerParameterSlots* parameter_slots = nullptr;
 };
 
 struct BoundBeginTransaction {

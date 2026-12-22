@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "internal_sql_cache.hpp"
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
@@ -37,6 +38,7 @@ struct TriggeredMutation {
   std::uint16_t target_database_index = kMainDatabaseIndex;
   std::optional<RootPageId> target_table_root_page{};
   std::string sql{};
+  std::optional<SyntaxTree> parsed_tree{};
   std::vector<std::optional<std::string>> parameter_names{};
   std::vector<TriggeredParameterOccurrence> parameter_occurrences{};
   std::vector<ResultColumnMetadata> returning_columns{};
@@ -62,6 +64,8 @@ struct TriggeredExecutionContext {
   std::int64_t initial_deferred_imm_fk = 0;
   bool suppress_top_level_triggers = false;
   const SessionRegistrationSnapshot* registrations = nullptr;
+  std::shared_ptr<const SessionRegistrationSnapshot> registrations_owner{};
+  InternalSqlCache* internal_sql_cache = nullptr;
   const SessionAuthorizerState* authorizer = nullptr;
   const SessionLimitsState* limits = nullptr;
   const VmUpdateHook* update_hook = nullptr;

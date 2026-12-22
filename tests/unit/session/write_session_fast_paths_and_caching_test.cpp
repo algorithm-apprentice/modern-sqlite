@@ -1224,5 +1224,281 @@ TEST(WriteSessionTest, Stage5SelectFastPathCacheAdmissionUnsteppedFinalizeAndVer
   EXPECT_EQ(7, copied[0][2].integer_value());
   ExecuteDone(db, "DROP TABLE t_copy");
 }
+
+TEST(WriteSessionTest, InternalSqlCacheParameterizedTriggerSlotsAndDirectProbes) {
+  auto db = TakeValue(WriteSession::Open(":memory:"));
+
+  // 1. Parameterized NEW.* / OLD.* / rowid trigger slots across changing storage classes
+  //    (INTEGER, TEXT, REAL, BLOB, NULL) must never cache stale literal values.
+  ExecuteDone(db, "CREATE TABLE dyn(id INTEGER PRIMARY KEY, v)");
+  ExecuteDone(db, "CREATE TABLE log(kind TEXT, rid INTEGER, old_t TEXT, new_t TEXT, new_v)");
+  ExecuteDone(db,
+              "CREATE TRIGGER tr_dyn_ai AFTER INSERT ON dyn WHEN NEW.v IS NOT NULL BEGIN "
+              "INSERT INTO log VALUES('ins', NEW.rowid, 'none', typeof(NEW.v), NEW.v); "
+              "END");
+  ExecuteDone(db,
+              "CREATE TRIGGER tr_dyn_au AFTER UPDATE ON dyn BEGIN "
+              "INSERT INTO log VALUES('upd', NEW.rowid, typeof(OLD.v), typeof(NEW.v), NEW.v); "
+              "END");
+  {
+    auto ins = TakeValue(db.Prepare(Utf8View{"INSERT INTO dyn(id, v) VALUES(?1, ?2)"}));
+    ASSERT_TRUE(ins.statement.has_value());
+    ByteBuffer raw_blob{ByteCount{2}};
+    raw_blob.mutable_view()[0] = std::byte{0xAB};
+    raw_blob.mutable_view()[1] = std::byte{0xCD};
+    const std::array<SqlValue, 5> vals{
+        SqlValue::Integer(42),
+        SqlValue::Text("hello"),
+        SqlValue::Real(3.5),
+        SqlValue::Blob(std::move(raw_blob)),
+        SqlValue{},
+    };
+    ExecuteDone(db, "BEGIN");
+    for (std::size_t i = 0U; i < vals.size(); ++i) {
+      RequireStatus(ins.statement->Reset());
+      RequireStatus(ins.statement->Bind(1, SqlValue::Integer(static_cast<std::int64_t>(i + 1U))));
+      RequireStatus(ins.statement->Bind(2, vals[i]));
+      ASSERT_EQ(WriteStep::Done, TakeValue(ins.statement->Step()));
+    }
+    RequireStatus(ins.statement->Finalize());
+
+    auto upd = TakeValue(db.Prepare(Utf8View{"UPDATE dyn SET v = ?1 WHERE id = ?2"}));
+    ASSERT_TRUE(upd.statement.has_value());
+    for (std::int64_t id = 1; id <= 5; ++id) {
+      RequireStatus(upd.statement->Reset());
+      if (id % 2 == 0) {
+        RequireStatus(upd.statement->Bind(1, SqlValue::Integer(id * 100)));
+      } else {
+        RequireStatus(upd.statement->Bind(1, SqlValue::Text("s" + std::to_string(id))));
+      }
+      RequireStatus(upd.statement->Bind(2, SqlValue::Integer(id)));
+      ASSERT_EQ(WriteStep::Done, TakeValue(upd.statement->Step()));
+    }
+    RequireStatus(upd.statement->Finalize());
+    ExecuteDone(db, "COMMIT");
+  }
+  const auto log_rows = QueryRows(db, "SELECT kind, rid, old_t, new_t FROM log ORDER BY rowid");
+  ASSERT_EQ(9U, log_rows.size());  // 4 non-NULL inserts + 5 updates
+  EXPECT_EQ("integer", Text(log_rows[0][3]));
+  EXPECT_EQ("text", Text(log_rows[1][3]));
+  EXPECT_EQ("real", Text(log_rows[2][3]));
+  EXPECT_EQ("blob", Text(log_rows[3][3]));
+  EXPECT_EQ("integer", Text(log_rows[4][2]));
+  EXPECT_EQ("text", Text(log_rows[4][3]));
+  EXPECT_EQ("null", Text(log_rows[8][2]));
+  EXPECT_EQ("text", Text(log_rows[8][3]));
+
+  // 2. Parameterized EXCLUDED.* + RETURNING + tight SQLITE_LIMIT_VARIABLE_NUMBER:
+  //    synthetic trigger/rowid slots must never falsely trip the user variable limit.
+  ExecuteDone(db, "CREATE TABLE up_lim(k INTEGER PRIMARY KEY, v INTEGER NOT NULL, tag TEXT)");
+  const int prev_var_limit = db.Limit(WriteSession::LimitId::VariableNumber, 3);
+  {
+    auto up = TakeValue(db.Prepare(
+        Utf8View{"INSERT INTO up_lim(k, v, tag) VALUES(?1, ?2, ?3) "
+                 "ON CONFLICT(k) DO UPDATE SET v = up_lim.v + excluded.v, tag = excluded.tag "
+                 "WHERE excluded.v > 0 RETURNING k, v, tag, k + v"}));
+    ASSERT_TRUE(up.statement.has_value());
+    std::int64_t sum_ret = 0;
+    for (int i = 1; i <= 12; ++i) {
+      RequireStatus(up.statement->Reset());
+      const int key = (i % 4) + 1;
+      const int val = (i == 9) ? 0 : i;
+      RequireStatus(up.statement->Bind(1, SqlValue::Integer(key)));
+      RequireStatus(up.statement->Bind(2, SqlValue::Integer(val)));
+      RequireStatus(up.statement->Bind(3, SqlValue::Text("t" + std::to_string(i))));
+      int rows_seen = 0;
+      while (TakeValue(up.statement->Step()) == WriteStep::Row) {
+        ++rows_seen;
+        sum_ret += *up.statement->row()[3].integer_value();
+      }
+      // On i == 9, key 2 already exists and excluded.v == 0 fails DO UPDATE WHERE -> 0 rows.
+      EXPECT_EQ(i == 9 ? 0 : 1, rows_seen);
+    }
+    EXPECT_GT(sum_ret, 0);
+    RequireStatus(up.statement->Finalize());
+
+    // 4 user parameters must still fail the limit.
+    const auto too_many = db.Prepare(Utf8View{"SELECT ?1, ?2, ?3, ?4"});
+    EXPECT_FALSE(too_many.has_value());
+  }
+  (void)db.Limit(WriteSession::LimitId::VariableNumber, prev_var_limit);
+
+  // 3. Recursive triggers executing the exact same body SQL re-entrantly (exercises borrowed
+  //    cache entry with empty idle_vm fallback on shared CompiledInternalProgram).
+  ExecuteDone(db, "PRAGMA recursive_triggers = ON");
+  ExecuteDone(db, "CREATE TABLE rec_t(id INTEGER PRIMARY KEY, n INTEGER NOT NULL)");
+  ExecuteDone(db,
+              "CREATE TRIGGER tr_rec AFTER INSERT ON rec_t WHEN NEW.n > 0 BEGIN "
+              "INSERT INTO rec_t(n) VALUES(NEW.n - 1); "
+              "END");
+  ExecuteDone(db, "INSERT INTO rec_t(n) VALUES(8)");
+  const auto rec_rows = QueryRows(db, "SELECT COUNT(*), SUM(n) FROM rec_t");
+  ASSERT_EQ(1U, rec_rows.size());
+  EXPECT_EQ(9, rec_rows[0][0].integer_value());
+  EXPECT_EQ(36, rec_rows[0][1].integer_value());
+
+  // 4. Mid-step cache invalidation via UDF calling Limit() while a cached RETURNING VM runs.
+  int udf_calls = 0;
+  struct ClearCtx {
+    WriteSession* session = nullptr;
+    int* calls = nullptr;
+  } clear_ctx{.session = &db, .calls = &udf_calls};
+  ASSERT_TRUE(db.RegisterScalarFunction(
+                    "clear_internal_cache_udf", FunctionArity::Exact(1U),
+                    FunctionDeterminism::NonDeterministic,
+                    [](const ScalarFunctionContext&, std::span<const SqlValue> args,
+                       void* user_data) -> Result<SqlValue> {
+                      const auto* ctx = static_cast<const ClearCtx*>(user_data);
+                      ++(*ctx->calls);
+                      (void)ctx->session->Limit(WriteSession::LimitId::FunctionArg, 100);
+                      return args[0].Clone();
+                    },
+                    std::shared_ptr<void>(&clear_ctx, [](void*) {}))
+                  .has_value());
+  ExecuteDone(db, "CREATE TABLE ret_udf(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+  {
+    auto st = TakeValue(db.Prepare(
+        Utf8View{"INSERT INTO ret_udf(v) VALUES(?1) RETURNING id, clear_internal_cache_udf(v)"}));
+    ASSERT_TRUE(st.statement.has_value());
+    for (std::int64_t i = 1; i <= 5; ++i) {
+      RequireStatus(st.statement->Reset());
+      RequireStatus(st.statement->Bind(1, SqlValue::Integer(i * 10)));
+      ASSERT_EQ(WriteStep::Row, TakeValue(st.statement->Step()));
+      EXPECT_EQ(i, st.statement->row()[0].integer_value());
+      EXPECT_EQ(i * 10, st.statement->row()[1].integer_value());
+      ASSERT_EQ(WriteStep::Done, TakeValue(st.statement->Step()));
+    }
+    RequireStatus(st.statement->Finalize());
+  }
+  EXPECT_EQ(5, udf_calls);
+
+  // 5. Direct ReadTableRowByRowId (REAL affinity missing_record_value + virtual column + temp &
+  //    ATTACH DBs) and direct IPK FK probes + self-ref FK UPDATE/DELETE.
+  ExecuteDone(db, "PRAGMA foreign_keys = ON");
+  ExecuteDone(db, "CREATE TABLE fk_p(id INTEGER PRIMARY KEY, label TEXT)");
+  ExecuteDone(db, "INSERT INTO fk_p VALUES(1, 'p1'), (2, 'p2')");
+  ExecuteDone(db, "ALTER TABLE fk_p ADD COLUMN rdef REAL DEFAULT 5");
+  ExecuteDone(db,
+              "CREATE TABLE fk_c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p(id), v INT)");
+  ExecuteDone(db,
+              "CREATE TABLE self_fk(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES self_fk(id))");
+  ExecuteDone(db, "CREATE TEMP TABLE temp_p(id INTEGER PRIMARY KEY, name TEXT)");
+  ExecuteDone(
+      db, "CREATE TEMP TABLE temp_c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES temp_p(id))");
+  ExecuteDone(db, "ATTACH ':memory:' AS aux");
+  ExecuteDone(db, "CREATE TABLE aux.aux_p(id INTEGER PRIMARY KEY, name TEXT)");
+  ExecuteDone(db,
+              "CREATE TABLE aux.aux_c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES aux_p(id))");
+
+  ExecuteDone(db, "INSERT INTO temp_p VALUES(10, 'tp')");
+  ExecuteDone(db, "INSERT INTO aux.aux_p VALUES(20, 'ap')");
+  ExecuteDone(db, "INSERT INTO self_fk VALUES(1, 1), (2, 1)");
+  ExecuteDone(db, "UPDATE fk_p SET label = 'p1_u' WHERE id = 1");
+  const auto rdef_check = QueryRows(db, "SELECT typeof(rdef), rdef FROM fk_p WHERE id = 1");
+  ASSERT_EQ(1U, rdef_check.size());
+  EXPECT_EQ("real", Text(rdef_check[0][0]));
+  EXPECT_DOUBLE_EQ(5.0, *rdef_check[0][1].real_value());
+
+  {
+    auto ins_c = TakeValue(db.Prepare(Utf8View{"INSERT INTO fk_c VALUES(?1, ?2, ?3)"}));
+    ASSERT_TRUE(ins_c.statement.has_value());
+    for (std::int64_t i = 1; i <= 10; ++i) {
+      RequireStatus(ins_c.statement->Reset());
+      RequireStatus(ins_c.statement->Bind(1, SqlValue::Integer(i)));
+      RequireStatus(ins_c.statement->Bind(2, SqlValue::Integer((i % 2) + 1)));
+      RequireStatus(ins_c.statement->Bind(3, SqlValue::Integer(i * 3)));
+      ASSERT_EQ(WriteStep::Done, TakeValue(ins_c.statement->Step()));
+    }
+    RequireStatus(ins_c.statement->Reset());
+    RequireStatus(ins_c.statement->Bind(1, SqlValue::Integer(99)));
+    RequireStatus(ins_c.statement->Bind(2, SqlValue::Integer(999)));
+    RequireStatus(ins_c.statement->Bind(3, SqlValue::Integer(0)));
+    EXPECT_FALSE(ins_c.statement->Step().has_value());
+    const Status fin = ins_c.statement->Finalize();
+    EXPECT_FALSE(fin.has_value());
+  }
+  const auto step_fails = [&](std::string_view sql) -> bool {
+    auto p = TakeValue(db.Prepare(Utf8View{sql}));
+    if (!p.statement.has_value()) {
+      return true;
+    }
+    const bool failed = !p.statement->Step().has_value();
+    [[maybe_unused]] const Status fin = p.statement->Finalize();
+    return failed;
+  };
+  ExecuteDone(db, "INSERT INTO temp_c VALUES(1, 10)");
+  ExecuteDone(db, "INSERT INTO aux.aux_c VALUES(1, 20)");
+  EXPECT_TRUE(step_fails("INSERT INTO temp_c VALUES(2, 999)"));
+  EXPECT_TRUE(step_fails("INSERT INTO aux.aux_c VALUES(2, 999)"));
+  // Self-referencing FK: deleting row 1 must fail while row 2 references it, succeed after row 2.
+  EXPECT_TRUE(step_fails("DELETE FROM self_fk WHERE id = 1"));
+  ExecuteDone(db, "DELETE FROM self_fk WHERE id = 2");
+  ExecuteDone(db, "DELETE FROM self_fk WHERE id = 1");
+
+  // 6. Authorizer must bypass InternalSqlCache and fire on every repeated step (including
+  //    transitioning from uncached/cached to DENY when an authorizer is installed later).
+  ExecuteDone(db, "CREATE TABLE auth_t(id INTEGER PRIMARY KEY, v INTEGER) WITHOUT ROWID");
+  {
+    auto ins_a = TakeValue(
+        db.Prepare(Utf8View{"INSERT INTO auth_t VALUES(?1, abs(?2)) RETURNING id, abs(v)"}));
+    ASSERT_TRUE(ins_a.statement.has_value());
+    // Warm InternalSqlCache without an authorizer first.
+    for (std::int64_t i = 1; i <= 2; ++i) {
+      RequireStatus(ins_a.statement->Reset());
+      RequireStatus(ins_a.statement->Bind(1, SqlValue::Integer(i)));
+      RequireStatus(ins_a.statement->Bind(2, SqlValue::Integer(-i * 5)));
+      ASSERT_EQ(WriteStep::Row, TakeValue(ins_a.statement->Step()));
+      EXPECT_EQ(i * 5, ins_a.statement->row()[1].integer_value());
+      ASSERT_EQ(WriteStep::Done, TakeValue(ins_a.statement->Step()));
+    }
+    int auth_calls = 0;
+    db.SetAuthorizer(
+        [](void* ud, int, const char*, const char*, const char*, const char*) noexcept -> int {
+          ++(*static_cast<int*>(ud));
+          return 0;
+        },
+        &auth_calls);
+    for (std::int64_t i = 3; i <= 6; ++i) {
+      const int before = auth_calls;
+      RequireStatus(ins_a.statement->Reset());
+      RequireStatus(ins_a.statement->Bind(1, SqlValue::Integer(i)));
+      RequireStatus(ins_a.statement->Bind(2, SqlValue::Integer(-i * 5)));
+      ASSERT_EQ(WriteStep::Row, TakeValue(ins_a.statement->Step()));
+      EXPECT_EQ(i * 5, ins_a.statement->row()[1].integer_value());
+      ASSERT_EQ(WriteStep::Done, TakeValue(ins_a.statement->Step()));
+      EXPECT_GT(auth_calls, before);
+    }
+    RequireStatus(ins_a.statement->Finalize());
+  }
+  db.SetAuthorizer(nullptr, nullptr);
+
+  // 7. FTS5 prepared INSERT/UPDATE/DELETE with shadow writer reuse + savepoint rollback.
+  ExecuteDone(db, "CREATE VIRTUAL TABLE fts_c USING fts5(title, body)");
+  ExecuteDone(db, "BEGIN");
+  {
+    auto fi = TakeValue(db.Prepare(Utf8View{"INSERT INTO fts_c(title, body) VALUES(?1, ?2)"}));
+    ASSERT_TRUE(fi.statement.has_value());
+    for (int i = 1; i <= 25; ++i) {
+      RequireStatus(fi.statement->Reset());
+      RequireStatus(fi.statement->Bind(1, SqlValue::Text("doc " + std::to_string(i))));
+      RequireStatus(fi.statement->Bind(2, SqlValue::Text("alpha beta " + std::to_string(i % 5))));
+      ASSERT_EQ(WriteStep::Done, TakeValue(fi.statement->Step()));
+    }
+    RequireStatus(fi.statement->Finalize());
+  }
+  ExecuteDone(db, "SAVEPOINT sp_fts");
+  ExecuteDone(db, "DELETE FROM fts_c WHERE rowid <= 5");
+  ExecuteDone(db, "UPDATE fts_c SET body = 'gamma' WHERE rowid = 6");
+  ExecuteDone(db, "ROLLBACK TO sp_fts");
+  ExecuteDone(db, "RELEASE sp_fts");
+  ExecuteDone(db, "COMMIT");
+  const auto fts_cnt = QueryRows(db, "SELECT COUNT(*) FROM fts_c WHERE fts_c MATCH 'alpha'");
+  ASSERT_EQ(1U, fts_cnt.size());
+  EXPECT_EQ(25, fts_cnt[0][0].integer_value());
+
+  const auto ic = QueryRows(db, "PRAGMA integrity_check");
+  ASSERT_EQ(1U, ic.size());
+  EXPECT_EQ("ok", Text(ic[0][0]));
+}
 }  // namespace
 }  // namespace modern_sqlite

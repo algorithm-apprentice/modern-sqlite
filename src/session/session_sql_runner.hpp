@@ -2,14 +2,17 @@
 #define MODERN_SQLITE_SRC_SESSION_SESSION_SQL_RUNNER_HPP_
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "internal_sql_cache.hpp"
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
@@ -33,6 +36,8 @@ struct InternalSqlContext {
   const TemporaryStorageFactory* temporary_storage = nullptr;
   const std::atomic<bool>* interrupted = nullptr;
   const SessionRegistrationSnapshot* registrations = nullptr;
+  std::shared_ptr<const SessionRegistrationSnapshot> registrations_owner{};
+  InternalSqlCache* internal_sql_cache = nullptr;
   std::span<const VmAttachedDatabase> extra_databases{};
   const TriggerBindContext* trigger_bind_context = nullptr;
   const SessionLimitsState* limits = nullptr;
@@ -40,6 +45,7 @@ struct InternalSqlContext {
   const VmUpdateHook* update_hook = nullptr;
   AuthorizeSelectOptions auth_options{};
   VmLimits vm_limits{};
+  std::size_t synthetic_parameter_count = 0U;
   bool check_limits = false;
   bool check_authorizer = false;
   bool allow_empty_sql = false;
@@ -71,6 +77,9 @@ struct InternalSqlFailure {
 
 [[nodiscard]] std::expected<InternalDmlResult, InternalSqlFailure> RunInternalDml(
     const InternalSqlContext& ctx, SyntaxTree tree, std::span<const SqlValue> params = {});
+
+[[nodiscard]] std::expected<InternalDmlResult, InternalSqlFailure> RunInternalDmlSql(
+    const InternalSqlContext& ctx, std::string_view sql, std::span<const SqlValue> params = {});
 
 }  // namespace modern_sqlite::session_detail
 
