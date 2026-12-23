@@ -31,10 +31,6 @@
 namespace modern_sqlite::session_detail {
 namespace trigger_internal {
 
-[[nodiscard]] Error TriggerError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 [[nodiscard]] std::string QualifiedTargetSql(const CatalogSnapshot& catalog,
                                              std::string_view name) {
   return QuoteIdent(catalog.schema_name()) + "." + QuoteIdent(name);
@@ -69,7 +65,7 @@ namespace trigger_internal {
   const std::string_view text = SliceSpan(tree, span);
   auto decoded = internal::DequoteSqlToken(text);
   if (!decoded.has_value()) {
-    return std::unexpected(TriggerError(ErrorCode::Generic, "invalid SQL identifier"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "invalid SQL identifier"));
   }
   return std::move(*decoded);
 }
@@ -337,7 +333,7 @@ std::expected<TriggeredExecutionOutcome, TriggeredExecutionFailure> TriggerExecu
     auto parsed = ParseOne(Utf8View{mutation.sql});
     if (!parsed.has_value() || !parsed->tree.has_value()) {
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Internal, "unable to reparse triggered statement")));
+          MakeFailure(Error::Create(ErrorCode::Internal, "unable to reparse triggered statement")));
     }
     fallback_tree.emplace(std::move(*parsed->tree));
     active_tree = &*fallback_tree;
@@ -359,7 +355,7 @@ std::expected<TriggeredExecutionOutcome, TriggeredExecutionFailure> TriggerExecu
     if (fail.action == VmFailureAction::Fail) {
       if (ctx_.foreign_keys && immediate_fk_violations_ != 0) {
         return std::unexpected(
-            MakeFailure(TriggerError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"),
+            MakeFailure(Error::Create(ErrorCode::Constraint, "FOREIGN KEY constraint failed"),
                         VmFailureAction::Abort));
       }
       fail.delta_deferred_fk = delta_deferred_fk_;
@@ -369,7 +365,7 @@ std::expected<TriggeredExecutionOutcome, TriggeredExecutionFailure> TriggerExecu
   }
   if (ctx_.foreign_keys && immediate_fk_violations_ != 0) {
     return std::unexpected(
-        MakeFailure(TriggerError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"),
+        MakeFailure(Error::Create(ErrorCode::Constraint, "FOREIGN KEY constraint failed"),
                     VmFailureAction::Abort));
   }
   return TriggeredExecutionOutcome{
@@ -635,7 +631,7 @@ TriggerExecutor::ReadTableRowByRowId(const CatalogTable& table, std::int64_t row
   BtreeDatabase* const db = DatabaseFor(table.database_index);
   if (db == nullptr) {
     return std::unexpected(
-        MakeFailure(TriggerError(ErrorCode::Internal, "table database is unavailable")));
+        MakeFailure(Error::Create(ErrorCode::Internal, "table database is unavailable")));
   }
   auto cursor = TableBtreeCursor::Open(*db, PageNumber{table.root_page.value});
   if (!cursor.has_value()) {
@@ -684,14 +680,14 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::DeleteR
   }
   // Direct B-tree deletion when all three implicit rowid names are shadowed by user columns.
   if (!ctx_.catalog->table_indexes(table_id).empty()) {
-    return std::unexpected(MakeFailure(TriggerError(
+    return std::unexpected(MakeFailure(Error::Create(
         ErrorCode::Generic,
         "indexed table shadowing rowid, _rowid_, and oid is not supported in triggers")));
   }
   TransactionWriter* const target_writer = WriterFor(table.database_index);
   if (target_writer == nullptr) {
     return std::unexpected(
-        MakeFailure(TriggerError(ErrorCode::ReadOnly, "attempt to write a readonly database")));
+        MakeFailure(Error::Create(ErrorCode::ReadOnly, "attempt to write a readonly database")));
   }
   auto writer = target_writer->OpenTableBtree(PageNumber{table.root_page.value});
   if (!writer.has_value()) {
@@ -723,7 +719,7 @@ TriggerExecutor::ReadTableRowByKey(TableId table_id, const CatalogTable& table, 
   BtreeDatabase* const db = DatabaseFor(table.database_index);
   if (db == nullptr) {
     return std::unexpected(
-        MakeFailure(TriggerError(ErrorCode::Internal, "WITHOUT ROWID database is unavailable")));
+        MakeFailure(Error::Create(ErrorCode::Internal, "WITHOUT ROWID database is unavailable")));
   }
   auto row = ReadWithoutRowIdRowByPk(*db, *ctx_.catalog, table_id, key.pk_values,
                                      RecordOptionsFor(table.database_index), ctx_.registrations);
@@ -750,7 +746,7 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::DeleteR
   TransactionWriter* const writer = WriterFor(table.database_index);
   if (db == nullptr || writer == nullptr) {
     return std::unexpected(MakeFailure(
-        TriggerError(ErrorCode::Internal, "WITHOUT ROWID transaction writer is unavailable")));
+        Error::Create(ErrorCode::Internal, "WITHOUT ROWID transaction writer is unavailable")));
   }
   const RecordCodecOptions rec_opts = RecordOptionsFor(table.database_index);
   auto existing = ReadWithoutRowIdRowByPk(*db, *ctx_.catalog, table_id, key.pk_values, rec_opts,
@@ -795,13 +791,13 @@ std::expected<ResolvedDmlTarget, TriggeredExecutionFailure> TriggerExecutor::Res
     const SyntaxTree& tree, const QualifiedName& qname, bool inside_trigger) const {
   if (qname.parts.empty() || qname.parts.size() > 2U) {
     return std::unexpected(
-        MakeFailure(TriggerError(ErrorCode::Generic, "invalid target table name")));
+        MakeFailure(Error::Create(ErrorCode::Generic, "invalid target table name")));
   }
   std::optional<SchemaScope> schema_scope;
   std::optional<std::uint16_t> db_index;
   if (qname.parts.size() == 2U) {
     if (inside_trigger) {
-      return std::unexpected(MakeFailure(TriggerError(
+      return std::unexpected(MakeFailure(Error::Create(
           ErrorCode::Generic,
           "qualified table names are not allowed on INSERT, UPDATE, and DELETE statements "
           "within triggers")));
@@ -821,7 +817,7 @@ std::expected<ResolvedDmlTarget, TriggeredExecutionFailure> TriggerExecutor::Res
       db_index = resolved_db;
     } else {
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Generic, "no such table: " + *schema)));
+          MakeFailure(Error::Create(ErrorCode::Generic, "no such table: " + *schema)));
     }
   }
   auto name = DequoteIdent(tree, qname.parts.back());
@@ -986,7 +982,6 @@ using trigger_internal::TableHasAnyTriggerFor;
 using trigger_internal::TableHasForeignKeyInvolvement;
 using trigger_internal::TableHasReplaceConstraint;
 using trigger_internal::TableHasVirtualColumnIndex;
-using trigger_internal::TriggerError;
 using trigger_internal::ValidateUpsertAndReturningAtPrepare;
 
 [[nodiscard]] Result<
@@ -1018,7 +1013,7 @@ CollectParameters(const SyntaxTree& tree) {
           std::from_chars(token.data() + 1U, token.data() + token.size(), parsed);
       if (ec != std::errc{} || ptr != token.data() + token.size() || parsed == 0U ||
           parsed > 32'766U) {
-        return std::unexpected(TriggerError(ErrorCode::Generic, "invalid parameter number"));
+        return std::unexpected(Error::Create(ErrorCode::Generic, "invalid parameter number"));
       }
       assigned = parsed;
       if (assigned > names.size()) {
@@ -1347,7 +1342,8 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
     }
     auto reparsed = ParseOne(Utf8View{base_sql});
     if (!reparsed.has_value() || !reparsed->tree.has_value()) {
-      return std::unexpected(TriggerError(ErrorCode::Internal, "unable to validate triggered SQL"));
+      return std::unexpected(
+          Error::Create(ErrorCode::Internal, "unable to validate triggered SQL"));
     }
     auto bound =
         BindStatement(std::move(*reparsed->tree), catalog, BindEnvOrCore(options.registrations));
@@ -1355,7 +1351,7 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
       if (schema_check != nullptr) {
         *schema_check = bound.error().requires_schema_check;
       }
-      return std::unexpected(TriggerError(bound.error().base_error_code(), bound.error().detail));
+      return std::unexpected(Error::Create(bound.error().base_error_code(), bound.error().detail));
     }
   }
   std::vector<ResultColumnMetadata> returning_columns;

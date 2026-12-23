@@ -112,14 +112,14 @@ struct NormalizedToken {
           if constexpr (std::is_same_v<T, WildcardExpression>) {
             if (node.qualifier.has_value()) {
               return std::unexpected(
-                  TriggerError(ErrorCode::Generic, "RETURNING may not use \"TABLE.*\" wildcards"));
+                  Error::Create(ErrorCode::Generic, "RETURNING may not use \"TABLE.*\" wildcards"));
             }
             return {};
           } else if constexpr (std::is_same_v<T, SubqueryExpression>) {
             has_subquery = true;
             return {};  // Aggregates/windows inside scalar subqueries are permitted.
           } else if constexpr (std::is_same_v<T, RaiseExpression>) {
-            return std::unexpected(TriggerError(
+            return std::unexpected(Error::Create(
                 ErrorCode::Generic, "RAISE() may only be used within a trigger-program"));
           } else if constexpr (std::is_same_v<T, UnaryExpression> ||
                                std::is_same_v<T, CollateExpression> ||
@@ -162,19 +162,19 @@ struct NormalizedToken {
             return {};
           } else if constexpr (std::is_same_v<T, FunctionCallExpression>) {
             if (node.over.has_value()) {
-              return std::unexpected(TriggerError(ErrorCode::Generic,
-                                                  "window functions may not be used in RETURNING"));
+              return std::unexpected(Error::Create(
+                  ErrorCode::Generic, "window functions may not be used in RETURNING"));
             }
             if (node.distinct || node.filter.has_value() || !node.order_by.empty()) {
               return std::unexpected(
-                  TriggerError(ErrorCode::Generic, "misuse of aggregate function in RETURNING"));
+                  Error::Create(ErrorCode::Generic, "misuse of aggregate function in RETURNING"));
             }
             if (node.name.parts.size() == 1U) {
               auto fname = DequoteIdent(tree, node.name.parts.front());
               if (fname.has_value()) {
                 if (IsPureAggregateFunctionName(*fname) ||
                     (IsMinMaxFunctionName(*fname) && node.arguments.size() == 1U)) {
-                  return std::unexpected(TriggerError(
+                  return std::unexpected(Error::Create(
                       ErrorCode::Generic, "misuse of aggregate function " + *fname + "()"));
                 }
               }
@@ -206,14 +206,14 @@ struct NormalizedToken {
   auto parsed = ParseOne(Utf8View{probe_sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
     return std::unexpected(
-        TriggerError(ErrorCode::Generic, "invalid ON CONFLICT target WHERE clause"));
+        Error::Create(ErrorCode::Generic, "invalid ON CONFLICT target WHERE clause"));
   }
   auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
   if (!bound.has_value()) {
     if (schema_check != nullptr) {
       *schema_check = bound.error().requires_schema_check;
     }
-    return std::unexpected(TriggerError(bound.error().base_error_code(), bound.error().detail));
+    return std::unexpected(Error::Create(bound.error().base_error_code(), bound.error().detail));
   }
   const auto& bound_select = std::get<BoundSelect>(*bound);
   if (auto ok = ValidateBoundSelectHasNoAggOrWindow(bound_select, "ON CONFLICT WHERE");
@@ -222,7 +222,7 @@ struct NormalizedToken {
   }
   if (bound_select.query_count() > 1U) {
     return std::unexpected(
-        TriggerError(ErrorCode::Generic, "subqueries prohibited in ON CONFLICT target WHERE"));
+        Error::Create(ErrorCode::Generic, "subqueries prohibited in ON CONFLICT target WHERE"));
   }
   return {};
 }
@@ -298,7 +298,7 @@ struct NormalizedToken {
   }
   auto parsed = ParseOne(Utf8View{probe_sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
-    return std::unexpected(TriggerError(ErrorCode::Generic, "invalid UPSERT DO UPDATE clause"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "invalid UPSERT DO UPDATE clause"));
   }
   auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations),
                              BindOptions{}, &excl_ctx);
@@ -306,7 +306,7 @@ struct NormalizedToken {
     if (schema_check != nullptr) {
       *schema_check = bound.error().requires_schema_check;
     }
-    return std::unexpected(TriggerError(bound.error().base_error_code(), bound.error().detail));
+    return std::unexpected(Error::Create(bound.error().base_error_code(), bound.error().detail));
   }
   if (auto ok = ValidateBoundSelectHasNoAggOrWindow(std::get<BoundSelect>(*bound), "DO UPDATE");
       !ok.has_value()) {
@@ -394,7 +394,7 @@ struct ResolvedUpsertTarget {
         info.column = table.rowid_alias;
         info.collation = "BINARY";
       } else {
-        return std::unexpected(TriggerError(ErrorCode::Generic, "no such column: " + *col_name));
+        return std::unexpected(Error::Create(ErrorCode::Generic, "no such column: " + *col_name));
       }
     } else {
       info.expr_sql = std::string{SliceSpan(tree, inner.span)};
@@ -489,8 +489,8 @@ struct ResolvedUpsertTarget {
   }
 
   return std::unexpected(
-      TriggerError(ErrorCode::Generic,
-                   "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"));
+      Error::Create(ErrorCode::Generic,
+                    "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"));
 }
 
 [[nodiscard]] std::string BuildReturningSelectListSql(
@@ -564,8 +564,8 @@ Status CheckStrictRowTypes(const CatalogTable& table, std::vector<SqlValue>& val
     }
     if (!valid) {
       return std::unexpected(
-          TriggerError(ErrorCode::Constraint, "cannot store value in " + std::string{type_name} +
-                                                  " column " + table.name + "." + col.name));
+          Error::Create(ErrorCode::Constraint, "cannot store value in " + std::string{type_name} +
+                                                   " column " + table.name + "." + col.name));
     }
   }
   return {};
@@ -583,7 +583,7 @@ Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
     if (!ins->upserts.empty()) {
       if (!table_id.has_value()) {
         return std::unexpected(
-            TriggerError(ErrorCode::Generic, "ON CONFLICT clause is not allowed on views"));
+            Error::Create(ErrorCode::Generic, "ON CONFLICT clause is not allowed on views"));
       }
       for (const UpsertClause& clause : ins->upserts) {
         auto resolved =
@@ -626,7 +626,7 @@ Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
     } else if (view_id.has_value()) {
       target_sql = QualifiedViewSql(*catalog, catalog->view(*view_id));
     } else {
-      return std::unexpected(TriggerError(ErrorCode::Generic, "no target for RETURNING clause"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "no target for RETURNING clause"));
     }
     std::string probe_sql;
     if (with_clause != nullptr && with_clause->has_value()) {
@@ -639,14 +639,14 @@ Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
     probe_sql.append(" FROM " + target_sql);
     auto parsed = ParseOne(Utf8View{probe_sql});
     if (!parsed.has_value() || !parsed->tree.has_value()) {
-      return std::unexpected(TriggerError(ErrorCode::Generic, "invalid RETURNING clause"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "invalid RETURNING clause"));
     }
     auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
     if (!bound.has_value()) {
       if (schema_check != nullptr) {
         *schema_check = bound.error().requires_schema_check;
       }
-      return std::unexpected(TriggerError(bound.error().base_error_code(), bound.error().detail));
+      return std::unexpected(Error::Create(bound.error().base_error_code(), bound.error().detail));
     }
     const auto& bound_select = std::get<BoundSelect>(*bound);
     if (auto ok = ValidateBoundSelectHasNoAggOrWindow(bound_select, "RETURNING"); !ok.has_value()) {
@@ -711,8 +711,8 @@ Result<std::vector<PreparedUpsertClause>> BuildPreparedUpsertClauses(
     rowid_ref = RowIdReferenceForTable(table);
     if (!rowid_ref.has_value()) {
       return std::unexpected(
-          TriggerError(ErrorCode::Generic,
-                       "UPSERT on table shadowing rowid, _rowid_, and oid is not supported"));
+          Error::Create(ErrorCode::Generic,
+                        "UPSERT on table shadowing rowid, _rowid_, and oid is not supported"));
     }
   }
   std::string with_sql;
@@ -817,8 +817,8 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
     rowid_ref = RowIdReferenceForTable(table);
     if (!rowid_ref.has_value()) {
       return std::unexpected(MakeFailure(
-          TriggerError(ErrorCode::Generic,
-                       "UPSERT on table shadowing rowid, _rowid_, and oid is not supported")));
+          Error::Create(ErrorCode::Generic,
+                        "UPSERT on table shadowing rowid, _rowid_, and oid is not supported")));
     }
   }
 
@@ -830,7 +830,7 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
     BtreeDatabase* const db = DatabaseFor(table.database_index);
     if (db == nullptr) {
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Internal, "UPSERT database is unavailable")));
+          MakeFailure(Error::Create(ErrorCode::Internal, "UPSERT database is unavailable")));
     }
     auto cursor = TableBtreeCursor::Open(*db, PageNumber{table.root_page.value});
     if (!cursor.has_value()) {
@@ -941,7 +941,7 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
     BtreeDatabase* const db = DatabaseFor(table.database_index);
     if (db == nullptr) {
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Internal, "UPSERT database is unavailable")));
+          MakeFailure(Error::Create(ErrorCode::Internal, "UPSERT database is unavailable")));
     }
     auto cursor = TableBtreeCursor::Open(*db, PageNumber{table.root_page.value});
     if (!cursor.has_value()) {
@@ -971,7 +971,7 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
       BtreeDatabase* const db = DatabaseFor(table.database_index);
       if (db == nullptr) {
         return std::unexpected(MakeFailure(
-            TriggerError(ErrorCode::Internal, "WITHOUT ROWID database is unavailable")));
+            Error::Create(ErrorCode::Internal, "WITHOUT ROWID database is unavailable")));
       }
       std::optional<TriggeredExecutionFailure> eval_failure;
       const auto eval_expr = [&](const SchemaExpression& expr_ref) -> Result<SqlValue> {

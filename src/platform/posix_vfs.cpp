@@ -120,22 +120,6 @@ constexpr int kCloseOnExecOpenFlag = 0;
   return Error::Create(ErrorCode::Busy, std::move(message));
 }
 
-[[nodiscard]] Error MisuseError(std::string message) {
-  return Error::Create(ErrorCode::Misuse, std::move(message));
-}
-
-[[nodiscard]] Error ReadOnlyError(std::string message) {
-  return Error::Create(ErrorCode::ReadOnly, std::move(message));
-}
-
-[[nodiscard]] Error TooLargeError(std::string message) {
-  return Error::Create(ErrorCode::TooLarge, std::move(message));
-}
-
-[[nodiscard]] Error IoError(std::string message) {
-  return Error::Create(ErrorCode::Io, std::move(message));
-}
-
 void CloseNoRetry(int descriptor) noexcept {
   if (descriptor >= 0) {
     static_cast<void>(::close(descriptor));
@@ -720,7 +704,7 @@ struct SharedMemoryState {
 
   const long page_size_result = ::sysconf(_SC_PAGESIZE);
   if (page_size_result <= 0) {
-    return std::unexpected(IoError("sysconf(_SC_PAGESIZE) failed"));
+    return std::unexpected(Error::Io("sysconf(_SC_PAGESIZE) failed"));
   }
   const auto page_size = static_cast<std::uint64_t>(page_size_result);
   const std::byte zero{0};
@@ -762,7 +746,7 @@ struct SharedMemoryState {
     if (error_number == EACCES || error_number == EROFS) {
       std::string message{"shared memory must be writable: "};
       message += std::generic_category().message(error_number);
-      return std::unexpected(ReadOnlyError(std::move(message)));
+      return std::unexpected(Error::Create(ErrorCode::ReadOnly, std::move(message)));
     }
     return std::unexpected(
         SystemError(ErrorCode::CannotOpen, "open shared memory", state->path, error_number));
@@ -875,7 +859,7 @@ class PosixFile final : public File {
 
 Result<ByteCount> PosixFile::DoReadAt(MutableByteView destination, FileOffset offset) {
   if (!IsPosixRangeRepresentable(offset, destination.size())) {
-    return std::unexpected(TooLargeError("the read range exceeds POSIX off_t"));
+    return std::unexpected(Error::TooLarge("the read range exceeds POSIX off_t"));
   }
 
   std::size_t total = 0;
@@ -902,10 +886,10 @@ Result<ByteCount> PosixFile::DoReadAt(MutableByteView destination, FileOffset of
 
 Status PosixFile::DoWriteAt(ByteView source, FileOffset offset) {
   if (access_ == FileAccessMode::ReadOnly) {
-    return std::unexpected(ReadOnlyError("cannot write through a read-only file"));
+    return std::unexpected(Error::ReadOnly("cannot write through a read-only file"));
   }
   if (!IsPosixRangeRepresentable(offset, source.size())) {
-    return std::unexpected(TooLargeError("the write range exceeds POSIX off_t"));
+    return std::unexpected(Error::TooLarge("the write range exceeds POSIX off_t"));
   }
 
   std::size_t total = 0;
@@ -923,7 +907,7 @@ Status PosixFile::DoWriteAt(ByteView source, FileOffset offset) {
       return std::unexpected(SystemError(ErrorCode::Io, "pwrite", path_, errno, true));
     }
     if (bytes_written == 0) {
-      return std::unexpected(IoError("pwrite made no progress"));
+      return std::unexpected(Error::Io("pwrite made no progress"));
     }
     total += static_cast<std::size_t>(bytes_written);
   }
@@ -932,10 +916,10 @@ Status PosixFile::DoWriteAt(ByteView source, FileOffset offset) {
 
 Status PosixFile::DoTruncate(FileSize size) {
   if (access_ == FileAccessMode::ReadOnly) {
-    return std::unexpected(ReadOnlyError("cannot truncate a read-only file"));
+    return std::unexpected(Error::ReadOnly("cannot truncate a read-only file"));
   }
   if (!IsPosixSizeRepresentable(size)) {
-    return std::unexpected(TooLargeError("the truncate size exceeds POSIX off_t"));
+    return std::unexpected(Error::TooLarge("the truncate size exceeds POSIX off_t"));
   }
   return TruncateDescriptor(descriptor_.get(), static_cast<off_t>(size.value()), path_);
 }
@@ -963,14 +947,14 @@ Result<FileSize> PosixFile::DoSize() {
     return std::unexpected(std::move(status.error()));
   }
   if (status->st_size < 0) {
-    return std::unexpected(IoError("fstat returned a negative file size"));
+    return std::unexpected(Error::Io("fstat returned a negative file size"));
   }
   return FileSize{static_cast<std::uint64_t>(status->st_size)};
 }
 
 Status PosixFile::CheckDatabaseLockFile() const {
   if (kind_ != FileKind::MainDatabase) {
-    return std::unexpected(MisuseError("database locks require a main database file"));
+    return std::unexpected(Error::Misuse("database locks require a main database file"));
   }
   return {};
 }
@@ -989,7 +973,7 @@ Status PosixFile::DoLock(DatabaseLock requested_lock) {
 
   if (requested_lock == DatabaseLock::Shared) {
     if (lock_ != DatabaseLock::None) {
-      return std::unexpected(MisuseError("a shared lock requires an unlocked file"));
+      return std::unexpected(Error::Misuse("a shared lock requires an unlocked file"));
     }
     if (state.process_lock == DatabaseLock::Pending ||
         state.process_lock == DatabaseLock::Exclusive) {
@@ -1043,10 +1027,10 @@ Status PosixFile::DoLock(DatabaseLock requested_lock) {
   if (lock_ != DatabaseLock::Shared && lock_ != DatabaseLock::Reserved &&
       lock_ != DatabaseLock::Pending) {
     return std::unexpected(
-        MisuseError("reserved and exclusive locks require an existing shared lock"));
+        Error::Misuse("reserved and exclusive locks require an existing shared lock"));
   }
   if (access_ == FileAccessMode::ReadOnly) {
-    return std::unexpected(ReadOnlyError("a read-only file cannot obtain a write lock"));
+    return std::unexpected(Error::ReadOnly("a read-only file cannot obtain a write lock"));
   }
   if (state.elevated_owner.has_value() && *state.elevated_owner != connection_id_) {
     return std::unexpected(BusyError("database write lock", path_));
@@ -1054,7 +1038,7 @@ Status PosixFile::DoLock(DatabaseLock requested_lock) {
 
   if (requested_lock == DatabaseLock::Reserved) {
     if (lock_ != DatabaseLock::Shared) {
-      return std::unexpected(MisuseError("a reserved lock requires a shared lock"));
+      return std::unexpected(Error::Misuse("a reserved lock requires a shared lock"));
     }
     auto reserved = SetAdvisoryLock(descriptor_.get(),
                                     AdvisoryLockRange{
@@ -1074,7 +1058,7 @@ Status PosixFile::DoLock(DatabaseLock requested_lock) {
   }
 
   if (requested_lock != DatabaseLock::Exclusive) {
-    return std::unexpected(MisuseError("the database lock transition is invalid"));
+    return std::unexpected(Error::Misuse("the database lock transition is invalid"));
   }
 
   if (lock_ == DatabaseLock::Shared || lock_ == DatabaseLock::Reserved) {
@@ -1163,7 +1147,7 @@ Status PosixFile::DoUnlock(DatabaseLock target_lock) {
   }
 
   if (state.shared_count == 0) {
-    return std::unexpected(IoError("database lock accounting underflow"));
+    return std::unexpected(Error::Io("database lock accounting underflow"));
   }
   if (state.shared_count > 1) {
     --state.shared_count;
@@ -1268,7 +1252,7 @@ FileProperties PosixFile::DoProperties() const noexcept {
 
 Result<std::shared_ptr<SharedMemoryState>> PosixFile::EnsureSharedMemory() {
   if (kind_ != FileKind::MainDatabase) {
-    return std::unexpected(MisuseError("shared memory requires a main database file"));
+    return std::unexpected(Error::Misuse("shared memory requires a main database file"));
   }
   if (shared_memory_ != nullptr) {
     return shared_memory_;
@@ -1279,7 +1263,7 @@ Result<std::shared_ptr<SharedMemoryState>> PosixFile::EnsureSharedMemory() {
   auto state = inode.shared_memory.lock();
   if (state == nullptr) {
     if (inode.database_path.empty()) {
-      return std::unexpected(IoError("the database has no stable path for shared memory"));
+      return std::unexpected(Error::Io("the database has no stable path for shared memory"));
     }
     auto created = CreateSharedMemoryState(descriptor_.get(), inode.database_path);
     if (!created.has_value()) {
@@ -1310,7 +1294,7 @@ Result<std::optional<MutableByteView>> PosixFile::DoMapSharedMemory(SharedMemory
   if (state.region_size == 0) {
     state.region_size = region_size.value();
   } else if (state.region_size != region_size.value()) {
-    return std::unexpected(MisuseError("shared-memory region size must remain constant"));
+    return std::unexpected(Error::Misuse("shared-memory region size must remain constant"));
   }
 
   const auto region_number = static_cast<std::uint64_t>(region.value());
@@ -1318,7 +1302,7 @@ Result<std::optional<MutableByteView>> PosixFile::DoMapSharedMemory(SharedMemory
   const auto offset = region_number * size;
   const auto end = offset + size;
   if (end > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())) {
-    return std::unexpected(TooLargeError("the shared-memory range exceeds POSIX off_t"));
+    return std::unexpected(Error::TooLarge("the shared-memory range exceeds POSIX off_t"));
   }
 
   auto status = DescriptorStatus(state.descriptor, state.path);
@@ -1326,7 +1310,7 @@ Result<std::optional<MutableByteView>> PosixFile::DoMapSharedMemory(SharedMemory
     return std::unexpected(std::move(status.error()));
   }
   if (status->st_size < 0) {
-    return std::unexpected(IoError("fstat returned a negative shared-memory size"));
+    return std::unexpected(Error::Io("fstat returned a negative shared-memory size"));
   }
   const auto current_size = static_cast<std::uint64_t>(status->st_size);
   if (current_size < end) {
@@ -1346,13 +1330,13 @@ Result<std::optional<MutableByteView>> PosixFile::DoMapSharedMemory(SharedMemory
   if (state.mappings[index] == nullptr) {
     const long page_size_result = ::sysconf(_SC_PAGESIZE);
     if (page_size_result <= 0) {
-      return std::unexpected(IoError("sysconf(_SC_PAGESIZE) failed"));
+      return std::unexpected(Error::Io("sysconf(_SC_PAGESIZE) failed"));
     }
     const auto page_size = static_cast<std::uint64_t>(page_size_result);
     const auto aligned_offset = offset - (offset % page_size);
     const auto prefix = static_cast<std::size_t>(offset - aligned_offset);
     if (region_size.value() > std::numeric_limits<std::size_t>::max() - prefix) {
-      return std::unexpected(TooLargeError("the shared-memory mapping size is too large"));
+      return std::unexpected(Error::TooLarge("the shared-memory mapping size is too large"));
     }
     const std::size_t mapping_size = prefix + region_size.value();
     void* const mapping = ::mmap(nullptr, mapping_size, PROT_READ | PROT_WRITE, MAP_SHARED,
@@ -1372,7 +1356,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
                                      SharedMemoryLockOperation operation,
                                      SharedMemoryLockMode mode) {
   if (shared_memory_ == nullptr) {
-    return std::unexpected(MisuseError("shared-memory locks require an attached mapping"));
+    return std::unexpected(Error::Misuse("shared-memory locks require an attached mapping"));
   }
   SharedMemoryState& state = *shared_memory_;
   const std::uint16_t mask = SharedMemoryMask(range);
@@ -1385,7 +1369,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
         return {};
       }
       if (HasAnyBits(shared_memory_exclusive_mask_, mask)) {
-        return std::unexpected(MisuseError("shared-memory locks cannot change mode in place"));
+        return std::unexpected(Error::Misuse("shared-memory locks cannot change mode in place"));
       }
       const auto fast = state.locks.TryAcquireSharedFast(slot);
       if (fast == platform_detail::ShmFastPathOutcome::Completed) {
@@ -1397,7 +1381,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
       }
     } else {
       if (!HasAllBits(shared_memory_shared_mask_, mask)) {
-        return std::unexpected(MisuseError("the shared-memory shared lock is not held"));
+        return std::unexpected(Error::Misuse("the shared-memory shared lock is not held"));
       }
       if (state.locks.TryReleaseSharedFast(slot) ==
           platform_detail::ShmFastPathOutcome::Completed) {
@@ -1412,7 +1396,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
   if (operation == SharedMemoryLockOperation::Unlock) {
     if (mode == SharedMemoryLockMode::Shared) {
       if (!HasAllBits(shared_memory_shared_mask_, mask)) {
-        return std::unexpected(MisuseError("the shared-memory shared lock is not held"));
+        return std::unexpected(Error::Misuse("the shared-memory shared lock is not held"));
       }
       auto unlocked = state.locks.ReleaseSharedLocked(range.offset, [&]() {
         return SetAdvisoryLock(
@@ -1432,7 +1416,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
     }
 
     if (!HasAllBits(shared_memory_exclusive_mask_, mask)) {
-      return std::unexpected(MisuseError("the shared-memory exclusive lock is not held"));
+      return std::unexpected(Error::Misuse("the shared-memory exclusive lock is not held"));
     }
     auto unlocked =
         SetAdvisoryLock(state.descriptor,
@@ -1455,7 +1439,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
       return {};
     }
     if (HasAnyBits(shared_memory_exclusive_mask_, mask)) {
-      return std::unexpected(MisuseError("shared-memory locks cannot change mode in place"));
+      return std::unexpected(Error::Misuse("shared-memory locks cannot change mode in place"));
     }
     auto locked = state.locks.AcquireSharedLocked(
         range.offset,
@@ -1479,7 +1463,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
   }
 
   if (HasAnyBits(AddBits(shared_memory_shared_mask_, shared_memory_exclusive_mask_), mask)) {
-    return std::unexpected(MisuseError("shared-memory locks cannot change mode in place"));
+    return std::unexpected(Error::Misuse("shared-memory locks cannot change mode in place"));
   }
   if (!state.locks.AreSlotsUnlocked(range.offset, range.count)) {
     return std::unexpected(BusyError("shared-memory exclusive lock", state.path));
@@ -1633,7 +1617,7 @@ Status PosixFile::DoUnmapSharedMemory(SharedMemoryUnmapMode mode) {
         return released;
       }
       if (state.connections == 0) {
-        return std::unexpected(IoError("shared-memory connection accounting underflow"));
+        return std::unexpected(Error::Io("shared-memory connection accounting underflow"));
       }
       --state.connections;
       if (state.connections == 0) {
@@ -1948,7 +1932,7 @@ Result<std::chrono::microseconds> PosixVfs::DoSleepFor(std::chrono::microseconds
   const auto maximum =
       std::chrono::duration_cast<std::chrono::microseconds>(SteadyClock::duration::max());
   if (duration > maximum) {
-    return std::unexpected(TooLargeError("the sleep duration is too large"));
+    return std::unexpected(Error::TooLarge("the sleep duration is too large"));
   }
 
   const auto started = SteadyClock::now();

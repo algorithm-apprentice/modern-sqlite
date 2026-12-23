@@ -54,7 +54,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       auto parsed = ParseOne(Utf8View{stmt_sql});
       if (!parsed.has_value() || !parsed->tree.has_value()) {
         return std::unexpected(MakeFailure(
-            TriggerError(ErrorCode::Internal, "unable to parse trigger body statement")));
+            Error::Create(ErrorCode::Internal, "unable to parse trigger body statement")));
       }
       lazy_stmt_tree.emplace(std::move(*parsed->tree));
     }
@@ -159,7 +159,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       const CatalogView& view = ctx_.catalog->view(*view_id);
       if (!TableHasAnyTriggerFor(*ctx_.catalog, view.name, TriggerEvent::Insert, true, {},
                                  view.scope)) {
-        return std::unexpected(MakeFailure(TriggerError(
+        return std::unexpected(MakeFailure(Error::Create(
             ErrorCode::Generic, "cannot modify " + view.name + " because it is a view")));
       }
       auto allowed = auth_non_fast_path();
@@ -254,7 +254,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       const CatalogView& view = ctx_.catalog->view(*view_id);
       if (!TableHasAnyTriggerFor(*ctx_.catalog, view.name, TriggerEvent::Update, true, updated_cols,
                                  view.scope)) {
-        return std::unexpected(MakeFailure(TriggerError(
+        return std::unexpected(MakeFailure(Error::Create(
             ErrorCode::Generic, "cannot modify " + view.name + " because it is a view")));
       }
       auto allowed = auth_non_fast_path();
@@ -343,7 +343,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       const CatalogView& view = ctx_.catalog->view(*view_id);
       if (!TableHasAnyTriggerFor(*ctx_.catalog, view.name, TriggerEvent::Delete, true, {},
                                  view.scope)) {
-        return std::unexpected(MakeFailure(TriggerError(
+        return std::unexpected(MakeFailure(Error::Create(
             ErrorCode::Generic, "cannot modify " + view.name + " because it is a view")));
       }
       auto allowed = auth_non_fast_path();
@@ -403,7 +403,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     return {};
   }
   return std::unexpected(
-      MakeFailure(TriggerError(ErrorCode::Internal, "unsupported statement in trigger engine")));
+      MakeFailure(Error::Create(ErrorCode::Internal, "unsupported statement in trigger engine")));
 }
 
 std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableInsertFrame(
@@ -415,7 +415,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableInse
   const CatalogTable& table = ctx_.catalog->table(table_id);
   const bool is_default_values = std::holds_alternative<InsertDefaultValuesSource>(ins.source);
   if (is_default_values && !ins.columns.empty()) {
-    return std::unexpected(MakeFailure(TriggerError(
+    return std::unexpected(MakeFailure(Error::Create(
         ErrorCode::Generic, "0 values for " + std::to_string(ins.columns.size()) + " columns")));
   }
   std::vector<TableInsertTargetSlot> slots;
@@ -441,8 +441,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableInse
         if (const auto found = ctx_.catalog->FindColumn(table_id, *col_name); found.has_value()) {
           if (table.columns[found->value].is_generated()) {
             return std::unexpected(MakeFailure(
-                TriggerError(ErrorCode::Generic, "cannot INSERT into generated column \"" +
-                                                     table.columns[found->value].name + "\"")));
+                Error::Create(ErrorCode::Generic, "cannot INSERT into generated column \"" +
+                                                      table.columns[found->value].name + "\"")));
           }
           slots.push_back(TableInsertTargetSlot{
               .column = found->value,
@@ -457,7 +457,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableInse
           });
         } else {
           return std::unexpected(
-              MakeFailure(TriggerError(ErrorCode::Generic, "no such column: " + *col_name)));
+              MakeFailure(Error::Create(ErrorCode::Generic, "no such column: " + *col_name)));
         }
       }
     }
@@ -531,8 +531,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableInse
   }
   if (!is_default_values && source->column_count != slots.size()) {
     return std::unexpected(MakeFailure(
-        TriggerError(ErrorCode::Generic, std::to_string(source->column_count) + " values for " +
-                                             std::to_string(slots.size()) + " columns")));
+        Error::Create(ErrorCode::Generic, std::to_string(source->column_count) + " values for " +
+                                              std::to_string(slots.size()) + " columns")));
   }
   TableInsertFrame frame{
       .table_id = table_id,
@@ -575,7 +575,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
   if (!table.without_rowid) {
     rowid_ref_opt = RowIdReferenceForTable(table);
     if (!rowid_ref_opt.has_value()) {
-      return std::unexpected(MakeFailure(TriggerError(
+      return std::unexpected(MakeFailure(Error::Create(
           ErrorCode::Generic,
           "UPDATE on table shadowing rowid, _rowid_, and oid is not supported in triggers")));
     }
@@ -624,7 +624,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
     const auto pk_id = ctx_.catalog->primary_key_index(table_id);
     if (!pk_id.has_value()) {
       return std::unexpected(MakeFailure(
-          TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+          Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
     }
     wr_pk_idx = &ctx_.catalog->index(*pk_id);
     pk_col_count = wr_pk_idx->key_term_count;
@@ -635,7 +635,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
       const auto* col_id = std::get_if<ColumnId>(&wr_pk_idx->terms[t].target);
       if (col_id == nullptr || col_id->value >= table.columns.size()) {
         return std::unexpected(MakeFailure(
-            TriggerError(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range")));
+            Error::Create(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range")));
       }
       pk_select_sql.append(qual_dot + QuoteIdent(table.columns[col_id->value].name));
     }
@@ -839,7 +839,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
             return std::unexpected(std::move(sub.error()));
           }
           if (sub->column_names.size() != grp.target_count) {
-            return std::unexpected(MakeFailure(TriggerError(
+            return std::unexpected(MakeFailure(Error::Create(
                 ErrorCode::Generic, std::to_string(grp.target_count) + " columns assigned " +
                                         std::to_string(sub->column_names.size()) + " values")));
           }
@@ -920,7 +920,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
           return std::unexpected(std::move(sub.error()));
         }
         if (sub->column_names.size() != grp.target_count) {
-          return std::unexpected(MakeFailure(TriggerError(
+          return std::unexpected(MakeFailure(Error::Create(
               ErrorCode::Generic, std::to_string(grp.target_count) + " columns assigned " +
                                       std::to_string(sub->column_names.size()) + " values")));
         }
@@ -1024,7 +1024,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableDele
     const auto pk_id = ctx_.catalog->primary_key_index(table_id);
     if (!pk_id.has_value()) {
       return std::unexpected(MakeFailure(
-          TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+          Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
     }
     const CatalogIndex& pk_idx = ctx_.catalog->index(*pk_id);
     std::string find_sql;
@@ -1041,7 +1041,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableDele
       const auto* col_id = std::get_if<ColumnId>(&pk_idx.terms[t].target);
       if (col_id == nullptr || col_id->value >= table.columns.size()) {
         return std::unexpected(MakeFailure(
-            TriggerError(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range")));
+            Error::Create(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range")));
       }
       find_sql.append(qual_dot + QuoteIdent(table.columns[col_id->value].name));
     }
@@ -1196,7 +1196,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewInser
     std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx) {
   if (!ins.upserts.empty()) {
     return std::unexpected(MakeFailure(
-        TriggerError(ErrorCode::Generic, "ON CONFLICT clause is not allowed on views")));
+        Error::Create(ErrorCode::Generic, "ON CONFLICT clause is not allowed on views")));
   }
   const CatalogView& view = ctx_.catalog->view(view_id);
   auto view_cols = ProbeViewColumns(view);
@@ -1205,7 +1205,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewInser
   }
   const bool is_default_values = std::holds_alternative<InsertDefaultValuesSource>(ins.source);
   if (is_default_values && !ins.columns.empty()) {
-    return std::unexpected(MakeFailure(TriggerError(
+    return std::unexpected(MakeFailure(Error::Create(
         ErrorCode::Generic, "0 values for " + std::to_string(ins.columns.size()) + " columns")));
   }
   std::vector<std::size_t> slot_indices;
@@ -1229,7 +1229,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewInser
         }
         if (!matched.has_value()) {
           return std::unexpected(
-              MakeFailure(TriggerError(ErrorCode::Generic, "no such column: " + *name)));
+              MakeFailure(Error::Create(ErrorCode::Generic, "no such column: " + *name)));
         }
         slot_indices.push_back(*matched);
       }
@@ -1242,8 +1242,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewInser
   }
   if (!is_default_values && source->column_count != slot_indices.size()) {
     return std::unexpected(MakeFailure(
-        TriggerError(ErrorCode::Generic, std::to_string(source->column_count) + " values for " +
-                                             std::to_string(slot_indices.size()) + " columns")));
+        Error::Create(ErrorCode::Generic, std::to_string(source->column_count) + " values for " +
+                                              std::to_string(slot_indices.size()) + " columns")));
   }
   std::optional<PreparedReturning> prepared_ret;
   if (trigger_bind_ctx == nullptr && !ins.returning.empty()) {

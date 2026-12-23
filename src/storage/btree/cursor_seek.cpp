@@ -45,14 +45,6 @@ using btree_internal::PrefixResultFor;
 using btree_internal::RecordOptionsFor;
 using btree_internal::TryParseCachedPage;
 
-[[nodiscard]] Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  return btree_internal::MakeCursorError(code, message);
-}
-
-[[nodiscard]] Error Misuse(std::string_view message) noexcept {
-  return btree_internal::MakeCursorError(ErrorCode::Misuse, message);
-}
-
 using btree_internal::CursorCore;
 using btree_internal::MovedFromCursor;
 
@@ -64,7 +56,7 @@ Result<bool> CursorCore::SeekTable(std::int64_t target, BtreeSeekMode mode) {
   DiscardSavedPosition();
   if (!IsValidSeekMode(mode)) {
     InvalidatePosition();
-    return std::unexpected(Misuse("invalid B-tree seek mode"));
+    return std::unexpected(Error::Misuse("invalid B-tree seek mode"));
   }
   auto nearest = MoveToTableKey(target);
   if (!nearest.has_value()) {
@@ -912,10 +904,10 @@ Result<bool> CursorCore::SeekIndexValues(std::span<const SqlValue> key, BtreeSee
     DiscardSavedPosition();
     if (!IsValidSeekMode(mode)) {
       InvalidatePosition();
-      return std::unexpected(Misuse("invalid B-tree seek mode"));
+      return std::unexpected(Error::Misuse("invalid B-tree seek mode"));
     }
     if (table_) {
-      return FailMovement(Misuse("index positioning requires an index cursor"));
+      return FailMovement(Error::Misuse("index positioning requires an index cursor"));
     }
     const bool root_live =
         !empty_database_ &&
@@ -954,7 +946,7 @@ Result<bool> CursorCore::SeekIndexValues(std::span<const SqlValue> key, BtreeSee
   const EqualPrefixResult prefix_result = PrefixResultFor(mode);
   const std::span<const IndexColumnOrder> columns = IndexColumns();
   if (columns.empty()) {
-    return FailMovement(Misuse("index cursor has no comparison metadata"));
+    return FailMovement(Error::Misuse("index cursor has no comparison metadata"));
   }
   const auto valid_fast_col = [](const IndexColumnOrder& col) noexcept {
     return (col.direction() == IndexSortDirection::Ascending ||
@@ -1100,7 +1092,7 @@ Result<std::weak_ordering> CursorCore::CompareCurrentValues(std::span<const SqlV
     const std::size_t current_index = CurrentFrame().index;
     const auto columns = IndexColumns();
     if (columns.empty()) {
-      return std::unexpected(Misuse("index cursor has no comparison metadata"));
+      return std::unexpected(Error::Misuse("index cursor has no comparison metadata"));
     }
     if (key.size() == 1U && key[0].type() == SqlValueType::Integer &&
         (columns[0].direction() == IndexSortDirection::Ascending ||
@@ -1150,7 +1142,7 @@ Result<RecordPrefixView> CursorCore::ReadCellRecordPrefix(const BtreeCellView& c
   }
   if (cell.payload_size() > maximum_record_bytes) {
     return std::unexpected(
-        MakeError(ErrorCode::TooLarge, "B-tree record exceeds the requested size limit"));
+        Error::Make(ErrorCode::TooLarge, "B-tree record exceeds the requested size limit"));
   }
   if (cell.local_payload().size() == cell.payload_size().value()) {
     return RecordPrefixView::Parse(cell.local_payload(), cell.payload_size(), requested_fields,
@@ -1280,7 +1272,7 @@ Result<bool> CursorCore::ApplySeekMode(int comparison, BtreeSeekMode mode) {
 
 Result<int> CursorCore::MoveToTableKey(std::int64_t target) {
   if (!table_) {
-    return std::unexpected(Misuse("rowid positioning requires a table cursor"));
+    return std::unexpected(Error::Misuse("rowid positioning requires a table cursor"));
   }
   const bool root_live =
       !empty_database_ &&
@@ -1370,15 +1362,15 @@ Result<bool> IndexBtreeCursor::Seek(std::span<const SqlValue> key, BtreeSeekMode
   }
   if (!impl_->core.has_index_info()) {
     impl_->core.ClearPosition();
-    return std::unexpected(Misuse("index cursor is closed"));
+    return std::unexpected(Error::Misuse("index cursor is closed"));
   }
   if (key.empty()) {
     impl_->core.ClearPosition();
-    return std::unexpected(Misuse("index seek key must not be empty"));
+    return std::unexpected(Error::Misuse("index seek key must not be empty"));
   }
   if (key.size() > impl_->core.IndexColumns().size()) {
     impl_->core.ClearPosition();
-    return std::unexpected(Misuse("index seek key is longer than the comparison metadata"));
+    return std::unexpected(Error::Misuse("index seek key is longer than the comparison metadata"));
   }
   return impl_->core.SeekIndexValues(key, mode);
 }
@@ -1390,15 +1382,15 @@ Result<BtreeSeekLocalResult> IndexBtreeCursor::SeekWithLocal(std::span<const Sql
   }
   if (!impl_->core.has_index_info()) {
     impl_->core.ClearPosition();
-    return std::unexpected(Misuse("index cursor is closed"));
+    return std::unexpected(Error::Misuse("index cursor is closed"));
   }
   if (key.empty()) {
     impl_->core.ClearPosition();
-    return std::unexpected(Misuse("index seek key must not be empty"));
+    return std::unexpected(Error::Misuse("index seek key must not be empty"));
   }
   if (key.size() > impl_->core.IndexColumns().size()) {
     impl_->core.ClearPosition();
-    return std::unexpected(Misuse("index seek key is longer than the comparison metadata"));
+    return std::unexpected(Error::Misuse("index seek key is longer than the comparison metadata"));
   }
   return impl_->core.SeekIndexWithLocal(key, mode);
 }
@@ -1443,13 +1435,14 @@ Result<std::weak_ordering> IndexBtreeCursor::CompareCurrent(std::span<const SqlV
     return std::unexpected(MovedFromCursor());
   }
   if (!impl_->core.has_index_info()) {
-    return std::unexpected(Misuse("index cursor is closed"));
+    return std::unexpected(Error::Misuse("index cursor is closed"));
   }
   if (key.empty()) {
-    return std::unexpected(Misuse("index comparison key must not be empty"));
+    return std::unexpected(Error::Misuse("index comparison key must not be empty"));
   }
   if (key.size() > impl_->core.IndexColumns().size()) {
-    return std::unexpected(Misuse("index comparison key is longer than the comparison metadata"));
+    return std::unexpected(
+        Error::Misuse("index comparison key is longer than the comparison metadata"));
   }
   return impl_->core.CompareCurrentValues(key);
 }
@@ -1460,11 +1453,11 @@ Result<std::weak_ordering> IndexBtreeCursor::CompareCurrentRecordPrefix(
     return std::unexpected(MovedFromCursor());
   }
   if (!impl_->core.has_index_info()) {
-    return std::unexpected(Misuse("index cursor is closed"));
+    return std::unexpected(Error::Misuse("index cursor is closed"));
   }
   if (key_field_count == 0U || key_field_count > key.field_count() ||
       key_field_count > impl_->core.IndexColumns().size()) {
-    return std::unexpected(Misuse("encoded index comparison prefix is invalid"));
+    return std::unexpected(Error::Misuse("encoded index comparison prefix is invalid"));
   }
   auto cell = impl_->core.CurrentCell();
   if (!cell.has_value()) {
@@ -1482,7 +1475,8 @@ Result<RecordPrefixView> IndexBtreeCursor::ReadRecordPrefix(std::size_t requeste
     return std::unexpected(MovedFromCursor());
   }
   if (requested_fields == 0U) {
-    return std::unexpected(Misuse("index record prefix requires at least one requested field"));
+    return std::unexpected(
+        Error::Misuse("index record prefix requires at least one requested field"));
   }
   auto cell = impl_->core.CurrentCell();
   if (!cell.has_value()) {

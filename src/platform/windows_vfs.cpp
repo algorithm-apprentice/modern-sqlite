@@ -37,10 +37,6 @@ constexpr DWORD kIoRetryDelay = 25;
 constexpr std::size_t kMaximumWidePath = 32'767;
 constexpr std::size_t kTemporarySuffixLength = 15;
 
-[[nodiscard]] Error Failure(ErrorCode code, std::string_view message) noexcept {
-  return Error::Make(code, message);
-}
-
 [[nodiscard]] Error OsError(std::string_view operation, DWORD error,
                             ErrorCode fallback = ErrorCode::Io) noexcept {
   ErrorCode code = fallback;
@@ -137,7 +133,8 @@ class Handle final {
 
 [[nodiscard]] Result<std::wstring> ToWide(std::string_view input) {
   if (input.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-    return std::unexpected(Failure(ErrorCode::TooLarge, "UTF-8 path exceeds the Windows limit"));
+    return std::unexpected(
+        Error::Make(ErrorCode::TooLarge, "UTF-8 path exceeds the Windows limit"));
   }
   const int count = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(),
                                           static_cast<int>(input.size()), nullptr, 0);
@@ -145,7 +142,8 @@ class Handle final {
     return std::unexpected(OsError("MultiByteToWideChar", ::GetLastError(), ErrorCode::CannotOpen));
   }
   if (std::cmp_greater(count, kMaximumWidePath)) {
-    return std::unexpected(Failure(ErrorCode::TooLarge, "UTF-16 path exceeds the Windows limit"));
+    return std::unexpected(
+        Error::Make(ErrorCode::TooLarge, "UTF-16 path exceeds the Windows limit"));
   }
   std::wstring result(static_cast<std::size_t>(count), L'\0');
   if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(),
@@ -157,7 +155,8 @@ class Handle final {
 
 [[nodiscard]] Result<std::string> ToUtf8(std::wstring_view input) {
   if (input.size() > kMaximumWidePath) {
-    return std::unexpected(Failure(ErrorCode::TooLarge, "UTF-16 path exceeds the Windows limit"));
+    return std::unexpected(
+        Error::Make(ErrorCode::TooLarge, "UTF-16 path exceeds the Windows limit"));
   }
   const int count =
       ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, input.data(),
@@ -192,7 +191,8 @@ class Handle final {
     }
     count = written;
   }
-  return std::unexpected(Failure(ErrorCode::TooLarge, "absolute path exceeds the Windows limit"));
+  return std::unexpected(
+      Error::Make(ErrorCode::TooLarge, "absolute path exceeds the Windows limit"));
 }
 
 [[nodiscard]] Result<std::wstring> ResolveFullPath(std::string_view input) {
@@ -205,7 +205,7 @@ class Handle final {
 
 [[nodiscard]] Result<std::wstring> ApiPath(std::wstring_view path) {
   if (path.size() > kMaximumWidePath) {
-    return std::unexpected(Failure(ErrorCode::TooLarge, "path exceeds the Windows limit"));
+    return std::unexpected(Error::Make(ErrorCode::TooLarge, "path exceeds the Windows limit"));
   }
   if (path.size() < MAX_PATH || path.starts_with(L"\\\\?\\")) {
     return std::wstring{path};
@@ -213,7 +213,8 @@ class Handle final {
   std::wstring result = path.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + std::wstring{path.substr(2)}
                                                   : L"\\\\?\\" + std::wstring{path};
   if (result.size() > kMaximumWidePath) {
-    return std::unexpected(Failure(ErrorCode::TooLarge, "extended path exceeds the Windows limit"));
+    return std::unexpected(
+        Error::Make(ErrorCode::TooLarge, "extended path exceeds the Windows limit"));
   }
   return result;
 }
@@ -229,7 +230,7 @@ class Handle final {
   constexpr auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
   if (offset > maximum || count > maximum - offset) {
     return std::unexpected(
-        Failure(ErrorCode::TooLarge, "file range exceeds signed Windows offsets"));
+        Error::Make(ErrorCode::TooLarge, "file range exceeds signed Windows offsets"));
   }
   return {};
 }
@@ -240,7 +241,7 @@ class Handle final {
     return std::unexpected(OsError("GetFileSizeEx", ::GetLastError()));
   }
   if (size.QuadPart < 0) {
-    return std::unexpected(Failure(ErrorCode::Io, "Windows returned a negative file size"));
+    return std::unexpected(Error::Make(ErrorCode::Io, "Windows returned a negative file size"));
   }
   return FileSize{static_cast<std::uint64_t>(size.QuadPart)};
 }
@@ -291,7 +292,8 @@ class Handle final {
     return std::unexpected(std::move(result.error()));
   }
   if (!*result) {
-    return std::unexpected(Failure(ErrorCode::Busy, "Windows file lock is held by another handle"));
+    return std::unexpected(
+        Error::Make(ErrorCode::Busy, "Windows file lock is held by another handle"));
   }
   return {};
 }
@@ -325,11 +327,11 @@ class Handle final {
       }
       if ((information.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
         return std::unexpected(
-            Failure(ErrorCode::CannotOpen, "directories cannot be opened as files"));
+            Error::Make(ErrorCode::CannotOpen, "directories cannot be opened as files"));
       }
       if (options.no_follow && (information.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U) {
         return std::unexpected(
-            Failure(ErrorCode::CannotOpen, "Windows open rejected a reparse point"));
+            Error::Make(ErrorCode::CannotOpen, "Windows open rejected a reparse point"));
       }
       return opened;
     }
@@ -338,7 +340,7 @@ class Handle final {
     if (existing_attributes != INVALID_FILE_ATTRIBUTES &&
         (existing_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
       return std::unexpected(
-          Failure(ErrorCode::CannotOpen, "directories cannot be opened as files"));
+          Error::Make(ErrorCode::CannotOpen, "directories cannot be opened as files"));
     }
     if (options.access == FileAccessMode::ReadWrite &&
         existing_attributes != INVALID_FILE_ATTRIBUTES) {
@@ -367,7 +369,8 @@ class Handle final {
       return std::unexpected(OsError("GetFileAttributesW", error));
     }
     if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
-      return std::unexpected(Failure(ErrorCode::Io, "Windows file deletion rejected a directory"));
+      return std::unexpected(
+          Error::Make(ErrorCode::Io, "Windows file deletion rejected a directory"));
     }
     if (::DeleteFileW(native->c_str()) != 0) {
       return {};
@@ -422,7 +425,7 @@ class Handle final {
     }
     count = written;
   }
-  return std::unexpected(Failure(ErrorCode::TooLarge, "Windows temporary path is too long"));
+  return std::unexpected(Error::Make(ErrorCode::TooLarge, "Windows temporary path is too long"));
 }
 
 // Removed unused UsesSharedLockHandle helper; all shared-memory locks now use the unified
@@ -534,7 +537,7 @@ struct SharedMemoryRegistry {
       return locked;
     }
   }
-  return std::unexpected(Failure(ErrorCode::Busy, "shared-memory deadman switch is busy"));
+  return std::unexpected(Error::Make(ErrorCode::Busy, "shared-memory deadman switch is busy"));
 }
 
 class WindowsFile final : public File {
@@ -607,7 +610,7 @@ class WindowsFile final : public File {
         return std::unexpected(OsError("WriteFile", error));
       }
       if (written == 0 || written > count) {
-        return std::unexpected(Failure(ErrorCode::Io, "Windows did not complete a file write"));
+        return std::unexpected(Error::Make(ErrorCode::Io, "Windows did not complete a file write"));
       }
       done += written;
     }
@@ -632,7 +635,8 @@ class WindowsFile final : public File {
 
   [[nodiscard]] Status DoLock(DatabaseLock requested) override {
     if (kind_ != FileKind::MainDatabase) {
-      return std::unexpected(Failure(ErrorCode::Misuse, "database locks require a main database"));
+      return std::unexpected(
+          Error::Make(ErrorCode::Misuse, "database locks require a main database"));
     }
     if (lock_ >= requested) {
       return {};
@@ -644,7 +648,7 @@ class WindowsFile final : public File {
       if (lock_ == DatabaseLock::None ||
           (requested == DatabaseLock::Reserved && lock_ != DatabaseLock::Shared)) {
         return std::unexpected(
-            Failure(ErrorCode::Misuse, "invalid Windows database lock sequence"));
+            Error::Make(ErrorCode::Misuse, "invalid Windows database lock sequence"));
       }
     }
     if (requested == DatabaseLock::Shared ||
@@ -717,7 +721,8 @@ class WindowsFile final : public File {
 
   [[nodiscard]] Status DoUnlock(DatabaseLock requested) override {
     if (kind_ != FileKind::MainDatabase) {
-      return std::unexpected(Failure(ErrorCode::Misuse, "database locks require a main database"));
+      return std::unexpected(
+          Error::Make(ErrorCode::Misuse, "database locks require a main database"));
     }
     if (lock_ <= requested && !pending_) {
       return {};
@@ -766,7 +771,8 @@ class WindowsFile final : public File {
 
   [[nodiscard]] Result<bool> DoHasReservedLock() override {
     if (kind_ != FileKind::MainDatabase) {
-      return std::unexpected(Failure(ErrorCode::Misuse, "database locks require a main database"));
+      return std::unexpected(
+          Error::Make(ErrorCode::Misuse, "database locks require a main database"));
     }
     if (reserved_) {
       return true;
@@ -808,10 +814,10 @@ class WindowsFile final : public File {
       SharedMemoryState& state = *shared_memory_;
       const std::scoped_lock guard{state.mutex};
       if (state.retiring.load(std::memory_order_acquire)) {
-        return std::unexpected(Failure(ErrorCode::Io, "shared-memory cleanup requires retry"));
+        return std::unexpected(Error::Make(ErrorCode::Io, "shared-memory cleanup requires retry"));
       }
       if (state.region_size != 0 && state.region_size != region_size.value()) {
-        return std::unexpected(Failure(ErrorCode::Misuse, "shared-memory region size changed"));
+        return std::unexpected(Error::Make(ErrorCode::Misuse, "shared-memory region size changed"));
       }
       if (auto initialized = InitializeSharedMemory(state); !initialized.has_value()) {
         return std::unexpected(std::move(initialized.error()));
@@ -841,13 +847,14 @@ class WindowsFile final : public File {
       SYSTEM_INFO system{};
       ::GetSystemInfo(&system);
       if (system.dwAllocationGranularity == 0) {
-        return std::unexpected(Failure(ErrorCode::Internal, "Windows mapping granularity is zero"));
+        return std::unexpected(
+            Error::Make(ErrorCode::Internal, "Windows mapping granularity is zero"));
       }
       while (state.mappings.size() <= region.value()) {
         const std::uint64_t offset = state.mappings.size() * region_size.value();
         const auto shift = static_cast<std::size_t>(offset % system.dwAllocationGranularity);
         if (region_size.value() > std::numeric_limits<std::size_t>::max() - shift) {
-          return std::unexpected(Failure(ErrorCode::TooLarge, "Windows mapping size overflow"));
+          return std::unexpected(Error::Make(ErrorCode::TooLarge, "Windows mapping size overflow"));
         }
         const std::size_t mapped_size = region_size.value() + shift;
         Handle mapping{::CreateFileMappingW(state.mapping_file.get(), nullptr, PAGE_READWRITE,
@@ -877,11 +884,11 @@ class WindowsFile final : public File {
                                           SharedMemoryLockOperation operation,
                                           SharedMemoryLockMode mode) override {
     if (shared_memory_ == nullptr || !connection_.has_value()) {
-      return std::unexpected(Failure(ErrorCode::Misuse, "shared memory has not been attached"));
+      return std::unexpected(Error::Make(ErrorCode::Misuse, "shared memory has not been attached"));
     }
     SharedMemoryState& state = *shared_memory_;
     if (state.retiring.load(std::memory_order_acquire)) {
-      return std::unexpected(Failure(ErrorCode::Io, "shared-memory cleanup requires retry"));
+      return std::unexpected(Error::Make(ErrorCode::Io, "shared-memory cleanup requires retry"));
     }
     const std::uint16_t mask = LockMask(range);
     SharedMemoryConnection& connection = *connection_;
@@ -895,7 +902,7 @@ class WindowsFile final : public File {
         }
         if ((connection.exclusive_mask & mask) != 0U) {
           return std::unexpected(
-              Failure(ErrorCode::Misuse, "overlapping shared-memory lock request"));
+              Error::Make(ErrorCode::Misuse, "overlapping shared-memory lock request"));
         }
         const auto fast = state.locks.TryAcquireSharedFast(slot);
         if (fast == platform_detail::ShmFastPathOutcome::Completed) {
@@ -904,7 +911,7 @@ class WindowsFile final : public File {
         }
         if (fast == platform_detail::ShmFastPathOutcome::CounterOverflow) {
           return std::unexpected(
-              Failure(ErrorCode::Busy, "shared-memory shared lock counter overflow"));
+              Error::Make(ErrorCode::Busy, "shared-memory shared lock counter overflow"));
         }
       } else {
         const auto combined_mask = static_cast<std::uint32_t>(connection.exclusive_mask) |
@@ -915,7 +922,7 @@ class WindowsFile final : public File {
         if ((static_cast<std::uint32_t>(connection.shared_mask) &
              static_cast<std::uint32_t>(mask)) != static_cast<std::uint32_t>(mask)) {
           return std::unexpected(
-              Failure(ErrorCode::Misuse, "shared-memory lock mode does not match"));
+              Error::Make(ErrorCode::Misuse, "shared-memory lock mode does not match"));
         }
         if (state.locks.TryReleaseSharedFast(slot) ==
             platform_detail::ShmFastPathOutcome::Completed) {
@@ -927,7 +934,7 @@ class WindowsFile final : public File {
 
     const std::scoped_lock guard{state.mutex};
     if (state.retiring.load(std::memory_order_acquire)) {
-      return std::unexpected(Failure(ErrorCode::Io, "shared-memory cleanup requires retry"));
+      return std::unexpected(Error::Make(ErrorCode::Io, "shared-memory cleanup requires retry"));
     }
     if (operation == SharedMemoryLockOperation::Unlock) {
       return ReleaseSharedMemoryRange(state, connection, range, mode);
@@ -941,7 +948,8 @@ class WindowsFile final : public File {
     const auto combined_held = static_cast<std::uint32_t>(connection.exclusive_mask) |
                                static_cast<std::uint32_t>(connection.shared_mask);
     if ((combined_held & static_cast<std::uint32_t>(mask)) != 0U) {
-      return std::unexpected(Failure(ErrorCode::Misuse, "overlapping shared-memory lock request"));
+      return std::unexpected(
+          Error::Make(ErrorCode::Misuse, "overlapping shared-memory lock request"));
     }
     const HANDLE handle = state.mapping_file.get();
     if (!exclusive) {
@@ -951,8 +959,10 @@ class WindowsFile final : public File {
             return RequireLock(TryLock(handle, FileOffset{kSharedMemoryLockBase + range.offset},
                                        ByteCount{range.count}, false));
           },
-          []() { return Failure(ErrorCode::Busy, "shared-memory lock is held locally"); },
-          []() { return Failure(ErrorCode::Busy, "shared-memory shared lock counter overflow"); });
+          []() { return Error::Make(ErrorCode::Busy, "shared-memory lock is held locally"); },
+          []() {
+            return Error::Make(ErrorCode::Busy, "shared-memory shared lock counter overflow");
+          });
       if (!acquired.has_value()) {
         return acquired;
       }
@@ -961,7 +971,7 @@ class WindowsFile final : public File {
     }
 
     if (!state.locks.AreSlotsUnlocked(range.offset, range.count)) {
-      return std::unexpected(Failure(ErrorCode::Busy, "shared-memory lock is held locally"));
+      return std::unexpected(Error::Make(ErrorCode::Busy, "shared-memory lock is held locally"));
     }
     if (auto acquired =
             RequireLock(TryLock(handle, FileOffset{kSharedMemoryLockBase + range.offset},
@@ -979,7 +989,7 @@ class WindowsFile final : public File {
     if (free_slot == nullptr) {
       [[maybe_unused]] const Status rolled_back = UnlockRange(
           handle, FileOffset{kSharedMemoryLockBase + range.offset}, ByteCount{range.count});
-      return std::unexpected(Failure(ErrorCode::Internal, "shared-memory range owner is full"));
+      return std::unexpected(Error::Make(ErrorCode::Internal, "shared-memory range owner is full"));
     }
     state.locks.MarkSlotsExclusive(range.offset, range.count);
     *free_slot = range;
@@ -1001,7 +1011,8 @@ class WindowsFile final : public File {
       return {};
     }
     if (!connection_.has_value()) {
-      return std::unexpected(Failure(ErrorCode::Internal, "shared-memory connection is missing"));
+      return std::unexpected(
+          Error::Make(ErrorCode::Internal, "shared-memory connection is missing"));
     }
     try {
       SharedMemoryRegistry& registry = Registry();
@@ -1034,7 +1045,8 @@ class WindowsFile final : public File {
         }
       }
       if (!DetachConnection(registry, state, *connection_)) {
-        return std::unexpected(Failure(ErrorCode::Internal, "shared-memory attachment is missing"));
+        return std::unexpected(
+            Error::Make(ErrorCode::Internal, "shared-memory attachment is missing"));
       }
       connection_.reset();
       shared_memory_.reset();
@@ -1047,14 +1059,15 @@ class WindowsFile final : public File {
  private:
   [[nodiscard]] Status RequireWritable() const noexcept {
     if (access_ == FileAccessMode::ReadOnly) {
-      return std::unexpected(Failure(ErrorCode::ReadOnly, "Windows file was opened read-only"));
+      return std::unexpected(Error::Make(ErrorCode::ReadOnly, "Windows file was opened read-only"));
     }
     return {};
   }
 
   [[nodiscard]] Status AttachSharedMemory() {
     if (kind_ != FileKind::MainDatabase) {
-      return std::unexpected(Failure(ErrorCode::Misuse, "shared memory requires a main database"));
+      return std::unexpected(
+          Error::Make(ErrorCode::Misuse, "shared memory requires a main database"));
     }
     if (shared_memory_ != nullptr) {
       return {};
@@ -1086,7 +1099,7 @@ class WindowsFile final : public File {
     }
     const std::scoped_lock state_guard{state->mutex};
     if (state->retiring.load(std::memory_order_acquire)) {
-      return std::unexpected(Failure(ErrorCode::Io, "shared-memory cleanup requires retry"));
+      return std::unexpected(Error::Make(ErrorCode::Io, "shared-memory cleanup requires retry"));
     }
     state->connections.reserve(state->connections.size() + 1U);
     connection_.emplace();
@@ -1125,7 +1138,8 @@ class WindowsFile final : public File {
     }
     if ((static_cast<std::uint32_t>(held) & static_cast<std::uint32_t>(mask)) !=
         static_cast<std::uint32_t>(mask)) {
-      return std::unexpected(Failure(ErrorCode::Misuse, "shared-memory lock mode does not match"));
+      return std::unexpected(
+          Error::Make(ErrorCode::Misuse, "shared-memory lock mode does not match"));
     }
     const HANDLE handle = state.mapping_file.get();
     if (exclusive) {
@@ -1137,7 +1151,7 @@ class WindowsFile final : public File {
         const std::uint32_t overlap = entry_mask & static_cast<std::uint32_t>(mask);
         if (overlap != 0U && overlap != entry_mask) {
           return std::unexpected(
-              Failure(ErrorCode::Misuse, "Windows unlock splits an acquired lock range"));
+              Error::Make(ErrorCode::Misuse, "Windows unlock splits an acquired lock range"));
         }
       }
       for (auto& entry : connection.exclusive_ranges) {
@@ -1380,7 +1394,7 @@ Result<std::chrono::microseconds> WindowsVfs::DoSleepFor(std::chrono::microsecon
   using namespace std::chrono;
   constexpr auto maximum = static_cast<std::int64_t>(std::numeric_limits<DWORD>::max() - 1U);
   if (duration.count() / 1000 + (duration.count() % 1000 != 0 ? 1 : 0) > maximum) {
-    return std::unexpected(Failure(ErrorCode::TooLarge, "Windows sleep duration is too large"));
+    return std::unexpected(Error::Make(ErrorCode::TooLarge, "Windows sleep duration is too large"));
   }
   const auto start = steady_clock::now();
   microseconds elapsed{0};

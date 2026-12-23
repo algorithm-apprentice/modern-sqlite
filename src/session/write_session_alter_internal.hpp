@@ -37,8 +37,6 @@ struct RenameColumnSpec {
   bool force_quote_new = false;
 };
 
-[[nodiscard]] Error AlterError(ErrorCode code, std::string message);
-
 [[nodiscard]] Result<SyntaxTree> ParseAlterSql(Utf8View sql, std::string_view context);
 
 [[nodiscard]] bool HasSqliteInternalPrefix(std::string_view name) noexcept;

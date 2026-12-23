@@ -28,10 +28,6 @@ constexpr std::size_t kOverflowPageListGrowthFactor = 2U;
 constexpr std::uint32_t kMaximumTablePageNumber = 0xfffffffeU;
 #endif
 
-[[nodiscard]] Error CursorMisuse(std::string_view message) noexcept {
-  return Error::Misuse(message);
-}
-
 [[nodiscard]] Error CursorTripError(int sqlite_code) noexcept {
   try {
     auto error = Error::FromSqliteCode(sqlite_code, "B-tree cursor was invalidated by rollback");
@@ -180,7 +176,7 @@ Status BtreeDatabase::TripCursors(BtreeCursorTripMode mode) {
     case BtreeCursorTripMode::WriteOnly:
       break;
     default:
-      return std::unexpected(CursorMisuse("B-tree cursor trip mode is invalid"));
+      return std::unexpected(Error::Misuse("B-tree cursor trip mode is invalid"));
   }
   if (cursors_ != nullptr) {
     ++cursor_invalidation_epoch_;
@@ -1013,7 +1009,7 @@ Result<std::optional<PageNumber>> OverflowPageCandidate(PageNumber current,
                                                         BtreePageGeometry geometry,
                                                         std::uint32_t page_count) try {
   if (current == PageNumber{}) {
-    return std::unexpected(CursorMisuse("overflow candidate requires a nonzero current page"));
+    return std::unexpected(Error::Misuse("overflow candidate requires a nonzero current page"));
   }
   if (current.value() > page_count) {
     return std::unexpected(
@@ -1325,7 +1321,7 @@ Result<std::optional<bool>> CursorState::PrepareStep(bool forward) {
     }
   }
   if (state_ != BtreeCursorPhase::Valid) {
-    return std::unexpected(CursorMisuse("movement requires a valid B-tree cursor position"));
+    return std::unexpected(Error::Misuse("movement requires a valid B-tree cursor position"));
   }
   return std::optional<bool>{};
 }

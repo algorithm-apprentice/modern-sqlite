@@ -34,10 +34,6 @@ namespace {
 
 constexpr std::string_view kStagingFilename = "vacuum_stage.db";
 
-[[nodiscard]] Error VacuumError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 [[nodiscard]] bool IsSqliteStatTableName(std::string_view name) noexcept {
   return CatalogNamesEqual(name, "sqlite_stat1") || CatalogNamesEqual(name, "sqlite_stat2") ||
          CatalogNamesEqual(name, "sqlite_stat3") || CatalogNamesEqual(name, "sqlite_stat4");
@@ -214,7 +210,7 @@ struct CapturedSourceSnapshot {
     return std::unexpected(std::move(prepared.error()));
   }
   if (!prepared->statement.has_value()) {
-    return std::unexpected(VacuumError(ErrorCode::Internal, "VACUUM INSERT preparation failed"));
+    return std::unexpected(Error::Create(ErrorCode::Internal, "VACUUM INSERT preparation failed"));
   }
   WriteStatement insert_stmt = std::move(*prepared->statement);
 
@@ -223,7 +219,7 @@ struct CapturedSourceSnapshot {
     if (!pk_id.has_value()) {
       [[maybe_unused]] const Status fin = insert_stmt.Finalize();
       return std::unexpected(
-          VacuumError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
+          Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
     }
     const CatalogIndex& pk_idx = catalog.index(*pk_id);
     auto cmp = BuildWithoutRowIdPkComparisonInfo(pk_idx, nullptr);
@@ -698,11 +694,11 @@ Status ExecuteVacuum(const VacuumExecutionContext& ctx, bool has_into,
       if (!ec && existed_before) {
         if (std::filesystem::is_directory(target_fs_path, ec)) {
           return std::unexpected(
-              VacuumError(ErrorCode::CannotOpen, "VACUUM INTO target is a directory"));
+              Error::Create(ErrorCode::CannotOpen, "VACUUM INTO target is a directory"));
         }
         const auto sz = std::filesystem::file_size(target_fs_path, ec);
         if (!ec && sz > 0U) {
-          return std::unexpected(VacuumError(ErrorCode::Generic, "output file already exists"));
+          return std::unexpected(Error::Create(ErrorCode::Generic, "output file already exists"));
         }
       }
     }
@@ -734,7 +730,7 @@ Status ExecuteVacuum(const VacuumExecutionContext& ctx, bool has_into,
   // so no concurrent transaction can commit in between and be silently overwritten.
   if (ctx.source_read_only) {
     return std::unexpected(
-        VacuumError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
+        Error::Create(ErrorCode::ReadOnly, "attempt to write a readonly database"));
   }
   if (ctx.source_database == nullptr || ctx.source_pager == nullptr ||
       ctx.source_coordinator == nullptr) {
@@ -763,8 +759,8 @@ Status ExecuteVacuum(const VacuumExecutionContext& ctx, bool has_into,
   };
   TransactionWriter* const writer = write_tx.writer();
   if (writer == nullptr) {
-    return fail_write(
-        std::unexpected(VacuumError(ErrorCode::Internal, "VACUUM requires a transaction writer")));
+    return fail_write(std::unexpected(
+        Error::Create(ErrorCode::Internal, "VACUUM requires a transaction writer")));
   }
 
   std::size_t page_size = ctx.source_pager->page_size().value();
@@ -800,7 +796,7 @@ Status ExecuteVacuum(const VacuumExecutionContext& ctx, bool has_into,
   const std::size_t total_bytes = file_size->value();
   if (total_bytes == 0U || page_size == 0U || (total_bytes % page_size) != 0U) {
     return fail_write(std::unexpected(
-        VacuumError(ErrorCode::Internal, "VACUUM produced an invalid compacted database image")));
+        Error::Create(ErrorCode::Internal, "VACUUM produced an invalid compacted database image")));
   }
   ByteBuffer image{ByteCount{total_bytes}};
   auto read_st = opened_file->file->ReadAt(image.mutable_view(), FileOffset{0U});
@@ -809,7 +805,7 @@ Status ExecuteVacuum(const VacuumExecutionContext& ctx, bool has_into,
   }
   if (read_st->bytes_read().value() != total_bytes) {
     return fail_write(
-        std::unexpected(VacuumError(ErrorCode::Io, "short read reading VACUUM staging image")));
+        std::unexpected(Error::Create(ErrorCode::Io, "short read reading VACUUM staging image")));
   }
 
   const std::size_t num_pages = total_bytes / page_size;

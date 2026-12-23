@@ -632,7 +632,7 @@ Status Fts5Table::MergeLevelIntoNext(std::size_t lvl_idx, bool record_undo) {
       new_segid = *std::ranges::min_element(consumed_segids);
     }
     if (!new_segid.has_value()) {
-      return std::unexpected(Fts5Error(ErrorCode::Full, "fts5 segment id space exhausted"));
+      return std::unexpected(Error::Create(ErrorCode::Full, "fts5 segment id space exhausted"));
     }
     auto enc = EncodeFts5Segment(*new_segid, *merged, options_.detail, data_.config.pgsz);
     if (!enc.has_value()) {
@@ -937,16 +937,16 @@ Status Fts5Table::RunMergeCommand(std::int64_t n_pages) {
 
 Status Fts5Table::RunRebuildCommand() {
   if (options_.content_mode == Fts5ContentMode::Contentless) {
-    return std::unexpected(
-        Fts5Error(ErrorCode::Generic, "'rebuild' may not be used with a contentless fts5 table"));
+    return std::unexpected(Error::Create(
+        ErrorCode::Generic, "'rebuild' may not be used with a contentless fts5 table"));
   }
   if (options_.content_mode == Fts5ContentMode::External) {
     if (data_.external_content_error.has_value()) {
       return std::unexpected(*data_.external_content_error);
     }
     if (!data_.external_content_exists) {
-      return std::unexpected(
-          Fts5Error(ErrorCode::Generic, "no such table: main." + options_.external_content_table));
+      return std::unexpected(Error::Create(
+          ErrorCode::Generic, "no such table: main." + options_.external_content_table));
     }
   }
 
@@ -1088,7 +1088,7 @@ Status Fts5Table::RunRebuildCommand() {
 
 Status Fts5Table::RunDeleteAllCommand() {
   if (options_.content_mode == Fts5ContentMode::Internal) {
-    return std::unexpected(Fts5Error(
+    return std::unexpected(Error::Create(
         ErrorCode::Generic,
         "'delete-all' may only be used with a contentless or external content fts5 table"));
   }
@@ -1162,7 +1162,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
     const auto iv = TryExtractFts5ConfigInt(val);
     if (!iv.has_value() || std::cmp_less(*iv, kFts5MinPgsz) ||
         std::cmp_greater(*iv, kFts5MaxPgsz)) {
-      return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "SQL logic error"));
     }
     next_config.pgsz = static_cast<std::uint32_t>(*iv);
     canonical_key = "pgsz";
@@ -1170,7 +1170,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
   } else if (EqualAsciiCaseInsensitive(key, "automerge")) {
     const auto iv = TryExtractFts5ConfigInt(val);
     if (!iv.has_value() || *iv < 0 || *iv > 64) {
-      return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "SQL logic error"));
     }
     next_config.automerge = static_cast<std::uint32_t>(*iv);
     canonical_key = "automerge";
@@ -1178,7 +1178,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
   } else if (EqualAsciiCaseInsensitive(key, "crisismerge")) {
     const auto iv = TryExtractFts5ConfigInt(val);
     if (!iv.has_value() || *iv < 0) {
-      return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "SQL logic error"));
     }
     next_config.crisismerge = static_cast<std::uint32_t>(
         std::min<std::int64_t>(*iv, (std::numeric_limits<std::uint32_t>::max)()));
@@ -1187,7 +1187,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
   } else if (EqualAsciiCaseInsensitive(key, "usermerge")) {
     const auto iv = TryExtractFts5ConfigInt(val);
     if (!iv.has_value() || *iv < 2 || *iv > 16) {
-      return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "SQL logic error"));
     }
     next_config.usermerge = static_cast<std::uint32_t>(*iv);
     canonical_key = "usermerge";
@@ -1195,7 +1195,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
   } else if (EqualAsciiCaseInsensitive(key, "deletemerge")) {
     const auto iv = TryExtractFts5ConfigInt(val);
     if (!iv.has_value()) {
-      return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "SQL logic error"));
     }
     next_config.deletemerge = static_cast<std::int32_t>(
         std::clamp<std::int64_t>(*iv, (std::numeric_limits<std::int32_t>::min)(),
@@ -1205,7 +1205,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
   } else if (EqualAsciiCaseInsensitive(key, "secure-delete")) {
     const auto iv = TryExtractFts5ConfigInt(val);
     if (!iv.has_value() || *iv < 0) {
-      return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "SQL logic error"));
     }
     next_config.secure_delete = static_cast<std::uint32_t>(
         std::min<std::int64_t>(*iv, (std::numeric_limits<std::uint32_t>::max)()));
@@ -1214,13 +1214,13 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
   } else if (EqualAsciiCaseInsensitive(key, "rank")) {
     const std::string expr = SqlValueToFts5Text(val);
     if (expr.empty()) {
-      return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "SQL logic error"));
     }
     next_config.rank_expr = expr;
     canonical_key = "rank";
     persisted_val = SqlValue::Text(expr);
   } else {
-    return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "SQL logic error"));
   }
 
   if (in_transaction_) {
@@ -1322,8 +1322,8 @@ Status Fts5Table::RunIntegrityCheckCommand(bool strict_check) {
       return std::unexpected(*data_.external_content_error);
     }
     if (!data_.external_content_exists) {
-      return std::unexpected(
-          Fts5Error(ErrorCode::Generic, "no such table: main." + options_.external_content_table));
+      return std::unexpected(Error::Create(
+          ErrorCode::Generic, "no such table: main." + options_.external_content_table));
     }
   }
 

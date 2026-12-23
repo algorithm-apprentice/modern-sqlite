@@ -19,10 +19,6 @@ constexpr std::size_t kHashSlots = kUnionBytes / sizeof(std::uint32_t);
 constexpr std::size_t kMaximumHashEntries = kHashSlots / 2U;
 constexpr std::size_t kPointerSlots = kUnionBytes / sizeof(void*);
 
-[[nodiscard]] Error OutOfRange(std::string_view message) noexcept {
-  return Error::OutOfRange(message);
-}
-
 }  // namespace
 
 class PageBitvecNode {
@@ -103,7 +99,7 @@ struct ChildPosition {
   const std::size_t child_index = index / position.divisor;
   const std::uint32_t child_page = index % position.divisor + 1U;
   if (child_index >= children.size()) {
-    return std::unexpected(OutOfRange("page bit is outside the recursive node"));
+    return std::unexpected(Error::OutOfRange("page bit is outside the recursive node"));
   }
   if (children[child_index] == nullptr) {
     try {
@@ -220,7 +216,7 @@ Status PageBitvec::Set(PageNumber page_number) {
     return std::unexpected(Error::Misuse("page bit-vector is moved from"));
   }
   if (page_number.value() == 0U || page_number.value() > page_count_) {
-    return std::unexpected(OutOfRange("page bit is outside the vector"));
+    return std::unexpected(Error::OutOfRange("page bit is outside the vector"));
   }
   return SetNode(*root_, page_number.value());
 }

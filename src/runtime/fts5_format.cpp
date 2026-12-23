@@ -33,10 +33,6 @@ constexpr std::size_t kMaxLeafSplitPgsz = 65000U;
                                       : "database disk image is malformed: " + std::move(detail));
 }
 
-[[nodiscard]] Error Fts5FormatError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 void AppendVarint(std::vector<std::uint8_t>& out, std::uint64_t value) {
   std::array<std::byte, 9U> buf{};
   const auto encoded = EncodeSqliteVarint(value, MutableByteView{buf.data(), buf.size()});
@@ -561,7 +557,7 @@ Result<Fts5StructureRecord> DecodeFts5StructureRecord(ByteView blob) try {
   std::size_t pos = 4U;
   if (pos < blob.size() && std::to_integer<std::uint8_t>(blob[pos]) == 0xffU) {
     return std::unexpected(
-        Fts5FormatError(ErrorCode::Generic, "fts5: contentless_delete=1 format is not supported"));
+        Error::Create(ErrorCode::Generic, "fts5: contentless_delete=1 format is not supported"));
   }
   std::uint64_t n_lvl = 0U;
   std::uint64_t n_total_seg = 0U;
@@ -626,7 +622,7 @@ Result<Fts5EncodedSegment> EncodeFts5Segment(std::uint32_t segid,
                                              const Fts5SegmentPostings& postings,
                                              Fts5DetailMode detail, std::uint32_t pgsz) try {
   if (segid == 0U || segid > kFts5MaxSegid) {
-    return std::unexpected(Fts5FormatError(ErrorCode::Internal, "invalid fts5 segment id"));
+    return std::unexpected(Error::Create(ErrorCode::Internal, "invalid fts5 segment id"));
   }
   const std::size_t split_pgsz = std::clamp<std::size_t>(pgsz, kFts5MinPgsz, kMaxLeafSplitPgsz);
 
@@ -737,8 +733,7 @@ Result<Fts5EncodedSegment> EncodeFts5Segment(std::uint32_t segid,
       continue;
     }
     if (term.empty() || term.size() > kMaxFts5TermBytes) {
-      return std::unexpected(
-          Fts5FormatError(ErrorCode::TooLarge, "fts5 term length out of bounds"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "fts5 term length out of bounds"));
     }
 
     // Before starting a new term, finalize any DLIDX for the preceding term if it spanned pages.

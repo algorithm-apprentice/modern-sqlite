@@ -112,7 +112,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFireTriggers
     const auto* create_trig = std::get_if<CreateTriggerStatement>(&trigger_tree.statement());
     if (create_trig == nullptr) {
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Internal, "invalid catalog trigger definition")));
+          MakeFailure(Error::Create(ErrorCode::Internal, "invalid catalog trigger definition")));
     }
     const TriggerBindContext body_ctx{
         .old_row = f.old_row.has_value() ? &*f.old_row : nullptr,
@@ -122,7 +122,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFireTriggers
     if (!f.trig_active) {
       if (depth_ >= kMaxTriggerDepth) {
         return std::unexpected(
-            MakeFailure(TriggerError(ErrorCode::Generic, "too many levels of trigger recursion")));
+            MakeFailure(Error::Create(ErrorCode::Generic, "too many levels of trigger recursion")));
       }
       if (!ctx_.recursive_triggers &&
           std::ranges::find(active_triggers_, trig_id) != active_triggers_.end()) {
@@ -345,7 +345,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
       f.explicit_rowid_int = LosslessRowIdValue(*f.explicit_rowid_val);
       if (!f.explicit_rowid_int.has_value()) {
         return std::unexpected(
-            MakeFailure(TriggerError(ErrorCode::TypeMismatch, "datatype mismatch")));
+            MakeFailure(Error::Create(ErrorCode::TypeMismatch, "datatype mismatch")));
       }
       if (table.rowid_alias.has_value() && table.rowid_alias->value < f.new_vals.size()) {
         f.new_vals[table.rowid_alias->value] = SqlValue::Integer(*f.explicit_rowid_int);
@@ -465,7 +465,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
             if (table.without_rowid) {
               const auto pk_id = ctx_.catalog->primary_key_index(f.table_id);
               if (!pk_id.has_value()) {
-                return std::unexpected(MakeFailure(TriggerError(
+                return std::unexpected(MakeFailure(Error::Create(
                     ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
               }
               const std::string qual =
@@ -481,7 +481,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
               const auto rowid_ref = RowIdReferenceForTable(table);
               if (!rowid_ref.has_value()) {
                 return std::unexpected(MakeFailure(
-                    TriggerError(ErrorCode::Internal, "missing rowid reference for UPSERT")));
+                    Error::Create(ErrorCode::Internal, "missing rowid reference for UPSERT")));
               }
               if (where_params.size() < 32'766U) {
                 where_params.push_back(SqlValue::Integer(hit.conflict_key.rowid));
@@ -623,7 +623,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
       // BEFORE DELETE raised IGNORE on a conflicting row: row was NOT deleted, so conflict
       // remains.
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Constraint, "UNIQUE constraint failed")));
+          MakeFailure(Error::Create(ErrorCode::Constraint, "UNIQUE constraint failed")));
     }
     if (f.conflict_index < f.conflict_keys.size()) {
       frames_.push_back(std::make_unique<ExecFrame>(DeleteRowIdFrame{
@@ -664,7 +664,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
       const auto pk_id = ctx_.catalog->primary_key_index(f.table_id);
       if (!pk_id.has_value()) {
         return std::unexpected(MakeFailure(
-            TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+            Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
       }
       auto pk_vals = ExtractWithoutRowIdPkValues(ctx_.catalog->index(*pk_id), f.new_vals);
       if (!pk_vals.has_value()) {
@@ -796,7 +796,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
     rowid_ref_opt = RowIdReferenceForTable(table);
     if (!rowid_ref_opt.has_value()) {
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Internal, "missing rowid reference for UPDATE")));
+          MakeFailure(Error::Create(ErrorCode::Internal, "missing rowid reference for UPDATE")));
     }
   }
   if (f.phase == TableUpdateFrame::Phase::AfterAfter) {
@@ -830,7 +830,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
           if (table.without_rowid) {
             const auto pk_id = ctx_.catalog->primary_key_index(f.table_id);
             if (!pk_id.has_value()) {
-              return std::unexpected(MakeFailure(TriggerError(
+              return std::unexpected(MakeFailure(Error::Create(
                   ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
             }
             const std::string qual =
@@ -919,7 +919,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
               return std::unexpected(std::move(sub.error()));
             }
             if (sub->column_names.size() != grp.target_count) {
-              return std::unexpected(MakeFailure(TriggerError(
+              return std::unexpected(MakeFailure(Error::Create(
                   ErrorCode::Generic, std::to_string(grp.target_count) + " columns assigned " +
                                           std::to_string(sub->column_names.size()) + " values")));
             }
@@ -957,7 +957,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
               f.targets[i].ignored = true;
             } else if (rc != 0) {
               return std::unexpected(
-                  MakeFailure(TriggerError(ErrorCode::Authorization, "not authorized")));
+                  MakeFailure(Error::Create(ErrorCode::Authorization, "not authorized")));
             }
           }
         }
@@ -970,12 +970,12 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
           f.explicit_new_rowid_val = rhs.Clone();
           if (rhs.type() == SqlValueType::Null) {
             return std::unexpected(
-                MakeFailure(TriggerError(ErrorCode::TypeMismatch, "datatype mismatch")));
+                MakeFailure(Error::Create(ErrorCode::TypeMismatch, "datatype mismatch")));
           }
           const auto rid = LosslessRowIdValue(rhs);
           if (!rid.has_value()) {
             return std::unexpected(
-                MakeFailure(TriggerError(ErrorCode::TypeMismatch, "datatype mismatch")));
+                MakeFailure(Error::Create(ErrorCode::TypeMismatch, "datatype mismatch")));
           }
           f.new_key.rowid = *rid;
           if (col_idx.has_value()) {
@@ -1090,7 +1090,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
   if (f.phase == TableUpdateFrame::Phase::ReplacingConflicts) {
     if (!f.conflict_keys.empty() && last_outcome_ == TriggerOutcome::IgnoreRow) {
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Constraint, "UNIQUE constraint failed")));
+          MakeFailure(Error::Create(ErrorCode::Constraint, "UNIQUE constraint failed")));
     }
     if (f.conflict_index < f.conflict_keys.size()) {
       frames_.push_back(std::make_unique<ExecFrame>(DeleteRowIdFrame{

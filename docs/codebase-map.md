@@ -96,6 +96,7 @@ Verified automatically by `tools/check_engineering_discipline.py` and tested in
 | Production function ceiling | `<= 500` lines (`MAX_PRODUCTION_FUNCTION_LINES`) | `src/**/*.cpp` (sole exemption: `src/vm/vm_fast_ops_exec.cpp:TryRunFastOps`) |
 | Test file ceilings | `.cpp`/`.c <= 2,500L` (`MAX_TEST_CPP_LINES`), `.hpp`/`.h <= 2,200L` (`MAX_TEST_HPP_LINES`) | `tests/**/*.{cpp,c,hpp,h}` |
 | Raw byte ownership | `ByteBuffer`/`ByteView`; `std::vector<std::byte>` requires `BYTE_VECTOR_RESIZABLE_SCRATCH` | Mechanically checked on `BTREE_WRITER_TESTS`; `include/` & `src/` governed by `AGENTS.md` |
+| Single canonical owners | Zero trivial per-TU `Error` forwarding wrappers or copy-pasted canonical text/affinity/quoting helpers (`check_single_canonical_owners`) | `src/**/*.cpp` |
 
 ## Search Hygiene
 

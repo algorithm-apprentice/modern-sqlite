@@ -23,10 +23,6 @@
 namespace modern_sqlite::session_detail {
 namespace {
 
-[[nodiscard]] Error RunnerError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 [[nodiscard]] InternalSqlFailure MakeSqlFailure(
     Error error, VmFailureAction action = VmFailureAction::Abort,
     std::uint64_t partial_changes = 0U,
@@ -75,7 +71,7 @@ namespace {
   }
   if (ctx.database == nullptr) {
     return std::unexpected(
-        RunnerError(ErrorCode::Internal, "internal SQL runner requires database or writer"));
+        Error::Create(ErrorCode::Internal, "internal SQL runner requires database or writer"));
   }
   VmExecutionContext exec_ctx =
       ctx.temporary_storage != nullptr
@@ -164,7 +160,7 @@ namespace {
     const TriggerRowValues* const row = ResolveTriggerSlotRow(trigger_ctx, slot);
     if (row == nullptr) {
       return std::unexpected(
-          RunnerError(ErrorCode::Internal, "missing trigger row for cached parameter slot"));
+          Error::Create(ErrorCode::Internal, "missing trigger row for cached parameter slot"));
     }
     const ParameterId param{slot.parameter.value()};
     if (slot.is_rowid) {
@@ -265,10 +261,10 @@ struct PreparedInternalVm final {
       if (!expect_mutation && ctx.allow_empty_sql) {
         return PreparedInternalVm{true};
       }
-      return std::unexpected(MakeSqlFailure(
-          RunnerError(expect_mutation ? ErrorCode::Internal : ErrorCode::Generic,
-                      expect_mutation ? "internal trigger DML failed to parse"
-                                      : ("unable to parse internal query: " + std::string{sql}))));
+      return std::unexpected(MakeSqlFailure(Error::Create(
+          expect_mutation ? ErrorCode::Internal : ErrorCode::Generic,
+          expect_mutation ? "internal trigger DML failed to parse"
+                          : ("unable to parse internal query: " + std::string{sql}))));
     }
     tree.emplace(std::move(*parsed->tree));
   }
@@ -286,7 +282,7 @@ struct PreparedInternalVm final {
                              BindOptions{}, effective_trigger_ctx);
   if (!bound.has_value()) {
     return std::unexpected(MakeSqlFailure(
-        RunnerError(bound.error().base_error_code(), std::string{bound.error().detail})));
+        Error::Create(bound.error().base_error_code(), std::string{bound.error().detail})));
   }
   if (ctx.check_limits && ctx.limits != nullptr) {
     const std::size_t total_synthetic =
@@ -309,37 +305,37 @@ struct PreparedInternalVm final {
   auto logical = BuildLogicalStatementPlan(std::move(*bound));
   if (!logical.has_value()) {
     return std::unexpected(MakeSqlFailure(
-        RunnerError(logical.error().base_error_code(), std::string{logical.error().detail})));
+        Error::Create(logical.error().base_error_code(), std::string{logical.error().detail})));
   }
   auto physical =
       OptimizeLogicalStatementPlan(std::move(*logical), MakeInternalOptimizerOptions(ctx));
   if (!physical.has_value()) {
     return std::unexpected(MakeSqlFailure(
-        RunnerError(physical.error().base_error_code(), std::string{physical.error().detail})));
+        Error::Create(physical.error().base_error_code(), std::string{physical.error().detail})));
   }
   std::unique_ptr<BytecodeProgram> program;
   if (expect_mutation) {
     const auto* mutation_plan = std::get_if<PhysicalMutationPlan>(&*physical);
     if (mutation_plan == nullptr) {
       return std::unexpected(
-          MakeSqlFailure(RunnerError(ErrorCode::Internal, "expected mutation physical plan")));
+          MakeSqlFailure(Error::Create(ErrorCode::Internal, "expected mutation physical plan")));
     }
     auto lowered = LowerPlan(*mutation_plan);
     if (!lowered.has_value()) {
       return std::unexpected(MakeSqlFailure(
-          RunnerError(lowered.error().base_error_code(), std::string{lowered.error().detail})));
+          Error::Create(lowered.error().base_error_code(), std::string{lowered.error().detail})));
     }
     program = std::make_unique<BytecodeProgram>(std::move(*lowered));
   } else {
     const auto* read_plan = std::get_if<PhysicalPlan>(&*physical);
     if (read_plan == nullptr) {
       return std::unexpected(
-          MakeSqlFailure(RunnerError(ErrorCode::Internal, "expected SELECT physical plan")));
+          MakeSqlFailure(Error::Create(ErrorCode::Internal, "expected SELECT physical plan")));
     }
     auto lowered = LowerPlan(*read_plan);
     if (!lowered.has_value()) {
       return std::unexpected(MakeSqlFailure(
-          RunnerError(lowered.error().base_error_code(), std::string{lowered.error().detail})));
+          Error::Create(lowered.error().base_error_code(), std::string{lowered.error().detail})));
     }
     program = std::make_unique<BytecodeProgram>(std::move(*lowered));
   }

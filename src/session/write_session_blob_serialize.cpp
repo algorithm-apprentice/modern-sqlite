@@ -38,10 +38,6 @@
 namespace modern_sqlite {
 namespace {
 
-[[nodiscard]] Error ExtError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 [[nodiscard]] bool ColumnIsIndexed(const CatalogSnapshot& catalog, TableId table_id,
                                    ColumnId col_id) noexcept {
   for (const IndexId idx_id : catalog.table_indexes(table_id)) {
@@ -131,14 +127,14 @@ Result<WriteSession::CapturedDatabaseImage> WriteSession::SerializeDatabase(
     std::string_view schema) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "write session is invalid"));
     }
     if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
       return std::unexpected(std::move(cleaned.error()));
     }
     const auto target = state_->ResolveTargetSchema(schema);
     if (!target.has_value()) {
-      return std::unexpected(ExtError(ErrorCode::Generic, "unknown database"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "unknown database"));
     }
     if (target->is_main && state_->pending_deserialized_error.has_value()) {
       return std::unexpected(*state_->pending_deserialized_error);
@@ -165,7 +161,8 @@ Result<WriteSession::CapturedDatabaseImage> WriteSession::SerializeDatabase(
         static_cast<std::uint64_t>(page_count) * static_cast<std::uint64_t>(page_size);
     if (total_bytes_u64 > std::numeric_limits<std::size_t>::max()) {
       [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::TooLarge);
-      return std::unexpected(ExtError(ErrorCode::TooLarge, "serialized database is too large"));
+      return std::unexpected(
+          Error::Create(ErrorCode::TooLarge, "serialized database is too large"));
     }
     ByteBuffer out{ByteCount{static_cast<std::size_t>(total_bytes_u64)}};
     for (std::uint32_t p = 1U; p <= page_count; ++p) {
@@ -177,7 +174,7 @@ Result<WriteSession::CapturedDatabaseImage> WriteSession::SerializeDatabase(
       const ByteView view = pin->frame().bytes();
       if (view.size() != page_size) {
         [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Corruption);
-        return std::unexpected(ExtError(ErrorCode::Corruption, "short page during serialize"));
+        return std::unexpected(Error::Create(ErrorCode::Corruption, "short page during serialize"));
       }
       const std::size_t offset = static_cast<std::size_t>(p - 1U) * page_size;
       std::memcpy(out.mutable_view().data() + offset, view.data(), page_size);
@@ -196,14 +193,14 @@ Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image
                                          std::optional<std::uint64_t> max_bytes) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "write session is invalid"));
     }
     if (!schema.empty() && !CatalogNamesEqual(schema, "main")) {
       return std::unexpected(
-          ExtError(ErrorCode::Generic, "deserialize is only supported for the main database"));
+          Error::Create(ErrorCode::Generic, "deserialize is only supported for the main database"));
     }
     if (state_->coordinator.statement_active() || !state_->coordinator.autocommit()) {
-      return std::unexpected(ExtError(
+      return std::unexpected(Error::Create(
           ErrorCode::Busy, "cannot deserialize while a transaction or statement is active"));
     }
 
@@ -233,10 +230,10 @@ Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image
 
     std::optional<Error> deferred_corrupt_error;
     if (obviously_corrupt) {
-      deferred_corrupt_error = ExtError(ErrorCode::NotDatabase, "file is not a database");
+      deferred_corrupt_error = Error::Create(ErrorCode::NotDatabase, "file is not a database");
     }
     Result<std::unique_ptr<BtreeDatabase>> new_db =
-        std::unexpected(ExtError(ErrorCode::Internal, "uninitialized"));
+        std::unexpected(Error::Create(ErrorCode::Internal, "uninitialized"));
     const auto open_memory_db = [&](MemoryVfs& vfs_ref,
                                     bool ro) -> Result<std::unique_ptr<BtreeDatabase>> {
       if (ro) {
@@ -258,7 +255,7 @@ Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image
           new_db.error().code() == ErrorCode::Corruption ||
           new_db.error().code() == ErrorCode::Format) {
         // Defer corrupt-image detection during deserialize until the first SQL query.
-        deferred_corrupt_error = ExtError(ErrorCode::NotDatabase, "file is not a database");
+        deferred_corrupt_error = Error::Create(ErrorCode::NotDatabase, "file is not a database");
         new_vfs = std::make_unique<MemoryVfs>();
         {
           auto file = new_vfs->Open(":memory:", FileOpenOptions{
@@ -342,14 +339,14 @@ Result<std::pair<std::uint32_t, std::uint32_t>> WriteSession::DatabasePageGeomet
     std::string_view schema) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "write session is invalid"));
     }
     if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
       return std::unexpected(std::move(cleaned.error()));
     }
     const auto target = state_->ResolveTargetSchema(schema);
     if (!target.has_value()) {
-      return std::unexpected(ExtError(ErrorCode::Generic, "unknown database"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "unknown database"));
     }
     if (target->is_main && state_->pending_deserialized_error.has_value()) {
       return std::unexpected(*state_->pending_deserialized_error);
@@ -374,17 +371,17 @@ Result<ByteBuffer> WriteSession::ReadDatabasePage(std::string_view schema,
                                                   std::uint32_t page_number) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "write session is invalid"));
     }
     if (page_number == 0U) {
-      return std::unexpected(ExtError(ErrorCode::OutOfRange, "page number must be >= 1"));
+      return std::unexpected(Error::Create(ErrorCode::OutOfRange, "page number must be >= 1"));
     }
     if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
       return std::unexpected(std::move(cleaned.error()));
     }
     const auto target = state_->ResolveTargetSchema(schema);
     if (!target.has_value()) {
-      return std::unexpected(ExtError(ErrorCode::Generic, "unknown database"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "unknown database"));
     }
     if (target->is_main && state_->pending_deserialized_error.has_value()) {
       return std::unexpected(*state_->pending_deserialized_error);
@@ -417,21 +414,22 @@ Status WriteSession::ReplaceDatabaseFromPages(std::string_view schema,
                                               std::uint32_t page_size) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "write session is invalid"));
     }
     if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
       return std::unexpected(std::move(cleaned.error()));
     }
     const auto target = state_->ResolveTargetSchema(schema);
     if (!target.has_value()) {
-      return std::unexpected(ExtError(ErrorCode::Generic, "unknown database"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "unknown database"));
     }
     if (target->read_only) {
-      return std::unexpected(ExtError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
+      return std::unexpected(
+          Error::Create(ErrorCode::ReadOnly, "attempt to write a readonly database"));
     }
     if (!target->coordinator->autocommit() || target->coordinator->statement_active()) {
-      return std::unexpected(
-          ExtError(ErrorCode::Generic, "cannot backup into a database with an open transaction"));
+      return std::unexpected(Error::Create(
+          ErrorCode::Generic, "cannot backup into a database with an open transaction"));
     }
     if (pages.empty() && target->is_main && state_->in_memory) {
       return DeserializeDatabase("main", ByteView{}, false);
@@ -443,7 +441,7 @@ Status WriteSession::ReplaceDatabaseFromPages(std::string_view schema,
         ByteBuffer flat{ByteCount{pages.size() * page_size}};
         for (std::size_t i = 0U; i < pages.size(); ++i) {
           if (pages[i].size() != page_size) {
-            return std::unexpected(ExtError(ErrorCode::Misuse, "mismatched page buffer size"));
+            return std::unexpected(Error::Create(ErrorCode::Misuse, "mismatched page buffer size"));
           }
           std::memcpy(flat.mutable_view().data() + (i * page_size), pages[i].data(), page_size);
         }
@@ -467,7 +465,8 @@ Status WriteSession::ReplaceDatabaseFromPages(std::string_view schema,
     TransactionWriter* const writer = stmt->writer();
     if (writer == nullptr) {
       [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Internal);
-      return std::unexpected(ExtError(ErrorCode::Internal, "backup requires a transaction writer"));
+      return std::unexpected(
+          Error::Create(ErrorCode::Internal, "backup requires a transaction writer"));
     }
     std::vector<ByteBuffer> owned_empty_page;
     std::vector<ByteView> empty_page_views;
@@ -582,7 +581,7 @@ Result<WriteSession::BlobHandleState> WriteSession::OpenBlob(std::string_view sc
                                                              std::int64_t rowid, bool writable) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "write session is invalid"));
     }
     if (state_->pending_deserialized_error.has_value()) {
       return std::unexpected(*state_->pending_deserialized_error);
@@ -591,29 +590,30 @@ Result<WriteSession::BlobHandleState> WriteSession::OpenBlob(std::string_view sc
       return std::unexpected(std::move(refreshed.error()));
     }
     if (state_->catalog == nullptr) {
-      return std::unexpected(ExtError(ErrorCode::Internal, "catalog unavailable"));
+      return std::unexpected(Error::Create(ErrorCode::Internal, "catalog unavailable"));
     }
     const std::string_view eff_schema = schema.empty() ? "main" : schema;
     const auto target = state_->ResolveTargetSchema(eff_schema);
     if (!target.has_value()) {
       return std::unexpected(
-          ExtError(ErrorCode::Generic,
-                   "no such table: " + std::string{eff_schema} + "." + std::string{table}));
+          Error::Create(ErrorCode::Generic,
+                        "no such table: " + std::string{eff_schema} + "." + std::string{table}));
     }
     if (writable && target->read_only) {
-      return std::unexpected(ExtError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
+      return std::unexpected(
+          Error::Create(ErrorCode::ReadOnly, "attempt to write a readonly database"));
     }
 
     const auto found_table_id = state_->catalog->FindTable(table, target->database_index);
     if (!found_table_id.has_value()) {
       return std::unexpected(
-          ExtError(ErrorCode::Generic,
-                   "no such table: " + std::string{eff_schema} + "." + std::string{table}));
+          Error::Create(ErrorCode::Generic,
+                        "no such table: " + std::string{eff_schema} + "." + std::string{table}));
     }
     const CatalogTable& found_table = state_->catalog->table(*found_table_id);
     if (found_table.without_rowid) {
-      return std::unexpected(
-          ExtError(ErrorCode::Generic, "cannot open table without rowid: " + found_table.name));
+      return std::unexpected(Error::Create(ErrorCode::Generic,
+                                           "cannot open table without rowid: " + found_table.name));
     }
 
     std::optional<std::size_t> stored_slot;
@@ -625,8 +625,8 @@ Result<WriteSession::BlobHandleState> WriteSession::OpenBlob(std::string_view sc
       const bool is_stored = !col.is_virtual();
       if (CatalogNamesEqual(col.name, column)) {
         if (col.is_generated()) {
-          return std::unexpected(
-              ExtError(ErrorCode::Generic, "cannot open generated column for incremental I/O"));
+          return std::unexpected(Error::Create(ErrorCode::Generic,
+                                               "cannot open generated column for incremental I/O"));
         }
         found_col = &col;
         found_col_id = ColumnId{static_cast<std::uint32_t>(col_idx)};
@@ -639,11 +639,11 @@ Result<WriteSession::BlobHandleState> WriteSession::OpenBlob(std::string_view sc
     }
     if (found_col == nullptr || !found_col_id.has_value() || !stored_slot.has_value()) {
       return std::unexpected(
-          ExtError(ErrorCode::Generic, "no such column: \"" + std::string{column} + "\""));
+          Error::Create(ErrorCode::Generic, "no such column: \"" + std::string{column} + "\""));
     }
     if (writable && ColumnIsIndexed(*state_->catalog, *found_table_id, *found_col_id)) {
       return std::unexpected(
-          ExtError(ErrorCode::Generic, "cannot open indexed column for writing"));
+          Error::Create(ErrorCode::Generic, "cannot open indexed column for writing"));
     }
 
     BlobHandleState handle{
@@ -688,14 +688,14 @@ Status WriteSession::ReopenBlob(BlobHandleState& blob, std::int64_t rowid) {
   try {
     if (!valid()) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "write session is invalid"));
     }
     if (!state_->catalog_initialized || blob.catalog_generation != state_->catalog_generation ||
         blob.catalog_generation <= state_->expired_catalog_generation ||
         blob.invalidation_generation != state_->blob_invalidation_generation ||
         state_->pending_deserialized_error.has_value()) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+      return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
     if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
       blob.expired = true;
@@ -704,7 +704,7 @@ Status WriteSession::ReopenBlob(BlobHandleState& blob, std::int64_t rowid) {
     const auto target = state_->ResolveTargetSchema(blob.schema);
     if (!target.has_value() || blob.table_root_page < 2U) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Aborted, "blob handle expired"));
+      return std::unexpected(Error::Create(ErrorCode::Aborted, "blob handle expired"));
     }
     auto stmt = target->coordinator->BeginStatement(
         TransactionStatementOptions{.access = StatementAccess::Read});
@@ -731,7 +731,7 @@ Status WriteSession::ReopenBlob(BlobHandleState& blob, std::int64_t rowid) {
         [[maybe_unused]] const Status ok = stmt->Succeed();
         blob.expired = true;
         return std::unexpected(
-            ExtError(ErrorCode::Generic, "no such rowid: " + std::to_string(rowid)));
+            Error::Create(ErrorCode::Generic, "no such rowid: " + std::to_string(rowid)));
       }
       auto payload = cursor->CopyPayload();
       if (!payload.has_value()) {
@@ -760,7 +760,7 @@ Status WriteSession::ReopenBlob(BlobHandleState& blob, std::int64_t rowid) {
     }
     if (blob.stored_slot >= decoded->size()) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Generic, "cannot open value of type null"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "cannot open value of type null"));
     }
     const SqlValue& cell = (*decoded)[blob.stored_slot];
     if (cell.type() == SqlValueType::Blob) {
@@ -779,8 +779,8 @@ Status WriteSession::ReopenBlob(BlobHandleState& blob, std::int64_t rowid) {
     } else {
       blob.expired = true;
       return std::unexpected(
-          ExtError(ErrorCode::Generic,
-                   "cannot open value of type " + std::string{SqlValueTypeName(cell.type())}));
+          Error::Create(ErrorCode::Generic,
+                        "cannot open value of type " + std::string{SqlValueTypeName(cell.type())}));
     }
     blob.rowid = rowid;
     blob.mutation_generation = state_->mutation_generation;
@@ -809,7 +809,7 @@ template <typename SessionState>
   const auto target = state.ResolveTargetSchema(blob.schema);
   if (!target.has_value()) {
     blob.expired = true;
-    return std::unexpected(ExtError(ErrorCode::Aborted, "blob handle expired"));
+    return std::unexpected(Error::Create(ErrorCode::Aborted, "blob handle expired"));
   }
   auto stmt = target->coordinator->BeginStatement(
       TransactionStatementOptions{.access = StatementAccess::Read});
@@ -818,7 +818,7 @@ template <typename SessionState>
       return std::unexpected(std::move(stmt.error()));
     }
     blob.expired = true;
-    return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+    return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
   }
   ByteBuffer payload_copy{};
   {
@@ -829,7 +829,7 @@ template <typename SessionState>
         return std::unexpected(std::move(cursor.error()));
       }
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+      return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
     auto found = cursor->Seek(blob.rowid, BtreeSeekMode::Equal);
     if (!found.has_value()) {
@@ -838,13 +838,13 @@ template <typename SessionState>
         return std::unexpected(std::move(found.error()));
       }
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+      return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
     if (!*found) {
       cursor->Close();
       [[maybe_unused]] const Status ok = stmt->Succeed();
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+      return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
     auto payload = cursor->CopyPayload();
     if (!payload.has_value()) {
@@ -854,7 +854,7 @@ template <typename SessionState>
         return std::unexpected(std::move(payload.error()));
       }
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+      return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
     payload_copy = std::move(*payload);
   }
@@ -865,7 +865,7 @@ template <typename SessionState>
       return std::unexpected(std::move(rec_opts.error()));
     }
     blob.expired = true;
-    return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+    return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
   }
   auto decoded = DecodeRecord(payload_copy.view(), *rec_opts);
   if (!decoded.has_value()) {
@@ -874,25 +874,25 @@ template <typename SessionState>
       return std::unexpected(std::move(decoded.error()));
     }
     blob.expired = true;
-    return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+    return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
   }
   if (auto ok = stmt->Succeed(); !ok.has_value()) {
     if (IsTransientBlobError(ok.error().code())) {
       return std::unexpected(std::move(ok.error()));
     }
     blob.expired = true;
-    return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+    return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
   }
   if (blob.stored_slot >= decoded->size()) {
     blob.expired = true;
-    return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+    return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
   }
   const SqlValue& cell = (*decoded)[blob.stored_slot];
   if (blob.is_text) {
     const auto tv = cell.text_value();
     if (!tv.has_value() || tv->bytes().size() != expected_len) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+      return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
     if (expected_len > 0U) {
       std::memcpy(blob.data.mutable_view().data(), tv->bytes().data(), expected_len);
@@ -901,7 +901,7 @@ template <typename SessionState>
     const auto bv = cell.blob_value();
     if (!bv.has_value() || bv->size() != expected_len) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+      return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
     if (expected_len > 0U) {
       std::memcpy(blob.data.mutable_view().data(), bv->data(), expected_len);
@@ -916,15 +916,15 @@ template <typename SessionState>
 Status WriteSession::ReadBlob(BlobHandleState& blob, std::size_t offset, MutableByteView dst) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "write session is invalid"));
     }
     if (!IsBlobValid(blob)) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+      return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
     const std::size_t blob_len = blob.data.size().value();
     if (offset > blob_len || dst.size() > blob_len - offset) {
-      return std::unexpected(ExtError(ErrorCode::Generic, "invalid offset or length"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "invalid offset or length"));
     }
     // Always refresh against live B-tree storage so external-connection writes, concurrent blob
     // handles, and SQL updates/deletes are observed accurately without stale cached reads.
@@ -943,18 +943,18 @@ Status WriteSession::ReadBlob(BlobHandleState& blob, std::size_t offset, Mutable
 Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteView src) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "write session is invalid"));
     }
     if (!blob.writable) {
-      return std::unexpected(ExtError(ErrorCode::ReadOnly, "readonly blob handle"));
+      return std::unexpected(Error::Create(ErrorCode::ReadOnly, "readonly blob handle"));
     }
     if (!IsBlobValid(blob)) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+      return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
     const std::size_t blob_len = blob.data.size().value();
     if (offset > blob_len || src.size() > blob_len - offset) {
-      return std::unexpected(ExtError(ErrorCode::Generic, "invalid offset or length"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "invalid offset or length"));
     }
     if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
       return std::unexpected(std::move(cleaned.error()));
@@ -962,10 +962,11 @@ Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteVi
     const auto target = state_->ResolveTargetSchema(blob.schema);
     if (!target.has_value()) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Aborted, "blob handle expired"));
+      return std::unexpected(Error::Create(ErrorCode::Aborted, "blob handle expired"));
     }
     if (target->read_only) {
-      return std::unexpected(ExtError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
+      return std::unexpected(
+          Error::Create(ErrorCode::ReadOnly, "attempt to write a readonly database"));
     }
     if (src.empty()) {
       // Still validate row existence & length against live storage on zero-length writes.
@@ -983,7 +984,7 @@ Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteVi
     TransactionWriter* const writer = stmt->writer();
     if (writer == nullptr) {
       [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Internal);
-      return std::unexpected(ExtError(ErrorCode::Internal, "blob write requires a writer"));
+      return std::unexpected(Error::Create(ErrorCode::Internal, "blob write requires a writer"));
     }
     ByteBuffer payload_copy{};
     {
@@ -998,7 +999,7 @@ Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteVi
         cursor->Close();
         [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Aborted);
         blob.expired = true;
-        return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+        return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
       }
       auto payload = cursor->CopyPayload();
       if (!payload.has_value()) {
@@ -1021,7 +1022,7 @@ Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteVi
     if (blob.stored_slot >= decoded->size()) {
       [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Aborted);
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+      return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
     // Copy from the live decoded column bytes (not stale cached blob.data) so concurrent writes
     // via another blob handle or same-length SQL UPDATE are preserved cleanly.
@@ -1032,7 +1033,7 @@ Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteVi
       if (!tv.has_value() || tv->bytes().size() != blob_len) {
         [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Aborted);
         blob.expired = true;
-        return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+        return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
       }
       updated = ByteBuffer::CopyOf(
           ByteView{reinterpret_cast<const std::byte*>(tv->bytes().data()), tv->bytes().size()});
@@ -1041,7 +1042,7 @@ Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteVi
       if (!bv.has_value() || bv->size() != blob_len) {
         [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Aborted);
         blob.expired = true;
-        return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+        return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
       }
       updated = ByteBuffer::CopyOf(*bv);
     }
@@ -1074,7 +1075,7 @@ Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteVi
       if (!*updated_row) {
         [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Aborted);
         blob.expired = true;
-        return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
+        return std::unexpected(Error::Create(ErrorCode::Aborted, "abort due to ROLLBACK"));
       }
     }
     if (auto ok = stmt->Succeed(); !ok.has_value()) {

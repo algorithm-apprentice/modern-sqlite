@@ -744,6 +744,65 @@ def check_test_tu_line_limits(root: Path = ROOT) -> list[str]:
     return errors
 
 
+
+_TRIVIAL_ERROR_WRAPPER_RE = re.compile(
+    r"^[ \t]*(?:\[\[nodiscard\]\]\s+)?(?:static\s+)?(?:inline\s+)?Error\s+"
+    r"([A-Z][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:noexcept\s*)?\{\s*"
+    r"return\s+Error::(?:Create|Make|[A-Z][a-zA-Z]+)\("
+    r"(?:ErrorCode::[A-Za-z]+,\s*)?(?:[a-z_][a-zA-Z0-9_]*,\s*)?"
+    r"(?:std::move\()?[a-z_][a-zA-Z0-9_]*\)?\);\s*\}",
+    re.MULTILINE,
+)
+
+_CANONICAL_HELPER_DUPLICATE_RE = re.compile(
+    r"^[ \t]*(?:\[\[nodiscard\]\]\s+)?(?:static\s+)?(?:inline\s+)?(?:constexpr\s+)?"
+    r"(?:bool|void|std::string|std::string_view)\s+"
+    r"(AsciiEquals?NoCase|QuoteSqlIdent|QuoteDoubleSqlIdent|"
+    r"AppendUtf8CodePoint|IsNumericAffinity|IsNumericIndexAffinity)\s*\(",
+    re.MULTILINE,
+)
+
+_CANONICAL_HELPER_OWNERS: dict[str, str] = {
+    "AsciiEqualNoCase": "EqualAsciiCaseInsensitive in include/modern_sqlite/text/text.hpp",
+    "AsciiEqualsNoCase": "EqualAsciiCaseInsensitive in include/modern_sqlite/text/text.hpp",
+    "AppendUtf8CodePoint": "AppendUtf8CodePoint in include/modern_sqlite/text/text.hpp",
+    "QuoteSqlIdent": "QuoteSqlIdentifier in include/modern_sqlite/catalog/catalog.hpp",
+    "QuoteDoubleSqlIdent": "QuoteSqlIdentifier in include/modern_sqlite/catalog/catalog.hpp",
+    "IsNumericAffinity": "IsNumericAffinity in include/modern_sqlite/runtime/sql_value.hpp",
+    "IsNumericIndexAffinity": "IsNumericAffinity in include/modern_sqlite/runtime/sql_value.hpp",
+}
+
+
+def check_single_canonical_owners(root: Path = ROOT) -> list[str]:
+    """Enforce single-canonical-owner rules across production .cpp translation units."""
+    errors: list[str] = []
+    src_dir = root / "src"
+    if not src_dir.exists():
+        return errors
+
+    for path in sorted(src_dir.rglob("*.cpp")):
+        rel = path.relative_to(root).as_posix()
+        raw = path.read_text(encoding="utf-8")
+        cleaned = _strip_cpp_comments_and_strings(raw)
+
+        for match in _TRIVIAL_ERROR_WRAPPER_RE.finditer(cleaned):
+            line_no = cleaned[: match.start()].count("\n") + 1
+            errors.append(
+                f"{rel}:{line_no}: trivial Error forwarding wrapper `{match.group(1)}()` "
+                "obscures std::source_location; call canonical `Error::*` factories directly"
+            )
+
+        for match in _CANONICAL_HELPER_DUPLICATE_RE.finditer(cleaned):
+            line_no = cleaned[: match.start()].count("\n") + 1
+            name = match.group(1)
+            owner = _CANONICAL_HELPER_OWNERS.get(name, "its canonical header owner")
+            errors.append(
+                f"{rel}:{line_no}: duplicate per-TU helper `{name}()`; use {owner}"
+            )
+
+    return errors
+
+
 def check_byte_ownership(path: Path) -> list[str]:
     if not path.exists():
         return []
@@ -771,6 +830,7 @@ def main() -> int:
     errors.extend(check_production_function_line_limits())
     errors.extend(check_test_tu_line_limits())
     errors.extend(check_architecture_dag())
+    errors.extend(check_single_canonical_owners())
 
     cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
     if "set(CMAKE_CXX_EXTENSIONS OFF)" not in cmake:

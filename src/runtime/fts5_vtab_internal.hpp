@@ -30,7 +30,6 @@ struct Fts5Bm25DocStats {
   std::uint32_t doc_token_len = 0U;
 };
 
-[[nodiscard]] Error Fts5Error(ErrorCode code, std::string message);
 [[nodiscard]] std::string SqlValueToFts5Text(const SqlValue& val);
 [[nodiscard]] std::optional<std::int64_t> TryExtractFts5ConfigInt(const SqlValue& val) noexcept;
 [[nodiscard]] std::string SingleQuoteFts5Ident(std::string_view name);

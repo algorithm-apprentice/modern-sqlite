@@ -24,20 +24,20 @@ Status ValidateBoundSelectHasNoAggOrWindow(const BoundSelect& bound_select,
                                            bool allow_from_subquery_window) {
   const BoundQuery& root = bound_select.root_query();
   if (root.window != nullptr) {
-    return std::unexpected(TriggerError(
+    return std::unexpected(Error::Create(
         ErrorCode::Generic, "misuse of window function in " + std::string{context_label}));
   }
   if (root.core_count > 0U && root.core_begin < bound_select.query_cores().size()) {
     const auto* core = std::get_if<BoundSelectCore>(&bound_select.query_cores()[root.core_begin]);
     if (core != nullptr) {
       if (core->aggregate.has_value()) {
-        return std::unexpected(TriggerError(
+        return std::unexpected(Error::Create(
             ErrorCode::Generic, "misuse of aggregate in " + std::string{context_label}));
       }
       if (!allow_from_subquery_window) {
         for (const BoundTableSource& src : core->table_sources) {
           if (src.subquery.has_value() && bound_select.query(*src.subquery).window != nullptr) {
-            return std::unexpected(TriggerError(
+            return std::unexpected(Error::Create(
                 ErrorCode::Generic, "misuse of window function in " + std::string{context_label}));
           }
         }
@@ -62,7 +62,7 @@ Result<ExpandedUpdateAssignments> ExpandTableUpdateAssignments(
     }
     if (const auto found = catalog.FindColumn(table_id, *col_name); found.has_value()) {
       if (table.columns[found->value].is_generated()) {
-        return std::unexpected(TriggerError(
+        return std::unexpected(Error::Create(
             ErrorCode::Generic,
             "cannot UPDATE generated column \"" + table.columns[found->value].name + "\""));
       }
@@ -92,7 +92,7 @@ Result<ExpandedUpdateAssignments> ExpandTableUpdateAssignments(
       });
       return {};
     }
-    return std::unexpected(TriggerError(ErrorCode::Generic, "no such column: " + *col_name));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "no such column: " + *col_name));
   };
 
   for (const UpdateAssignment& assign : assignments) {
@@ -107,7 +107,7 @@ Result<ExpandedUpdateAssignments> ExpandTableUpdateAssignments(
     }
     if (!assign.tuple_expressions.empty()) {
       if (assign.tuple_expressions.size() != assign.columns.size()) {
-        return std::unexpected(TriggerError(
+        return std::unexpected(Error::Create(
             ErrorCode::Generic, std::to_string(assign.columns.size()) + " columns assigned " +
                                     std::to_string(assign.tuple_expressions.size()) + " values"));
       }
@@ -133,8 +133,8 @@ Result<ExpandedUpdateAssignments> ExpandTableUpdateAssignments(
     const std::optional<SourceSpan> subq_span = UnwrappedSubquerySpan(tree, assign.expression);
     if (!subq_span.has_value()) {
       return std::unexpected(
-          TriggerError(ErrorCode::Generic,
-                       std::to_string(assign.columns.size()) + " columns assigned 1 values"));
+          Error::Create(ErrorCode::Generic,
+                        std::to_string(assign.columns.size()) + " columns assigned 1 values"));
     }
     const std::size_t group_begin = out.targets.size();
     for (const SourceSpan col_span : assign.columns) {
@@ -159,7 +159,7 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
     const TriggerBindContext* outer_ctx) {
   auto parsed = ParseOne(Utf8View{find_sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
-    return std::unexpected(TriggerError(ErrorCode::Internal, "unable to parse UPDATE FROM probe"));
+    return std::unexpected(Error::Create(ErrorCode::Internal, "unable to parse UPDATE FROM probe"));
   }
   const SyntaxTree ast_copy_owner = [&]() {
     auto p2 = ParseOne(Utf8View{find_sql});
@@ -168,7 +168,7 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
   auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations),
                              BindOptions{}, outer_ctx);
   if (!bound.has_value()) {
-    return std::unexpected(TriggerError(bound.error().base_error_code(), bound.error().detail));
+    return std::unexpected(Error::Create(bound.error().base_error_code(), bound.error().detail));
   }
   const auto& parsed_sel = std::get<SelectStatement>(ast_copy_owner.statement());
   const auto& parsed_core = std::get<SelectCore>(parsed_sel.first);
@@ -722,7 +722,7 @@ Status ValidateSubqueryTupleGroupsForRow(
     auto parsed = ParseOne(Utf8View{grp.subquery_sql});
     if (!parsed.has_value() || !parsed->tree.has_value()) {
       return std::unexpected(
-          TriggerError(ErrorCode::Generic, "invalid multi-column subquery in UPDATE SET"));
+          Error::Create(ErrorCode::Generic, "invalid multi-column subquery in UPDATE SET"));
     }
     auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations),
                                BindOptions{}, &sub_ctx);
@@ -730,17 +730,17 @@ Status ValidateSubqueryTupleGroupsForRow(
       if (schema_check != nullptr) {
         *schema_check = bound.error().requires_schema_check;
       }
-      return std::unexpected(TriggerError(bound.error().base_error_code(), bound.error().detail));
+      return std::unexpected(Error::Create(bound.error().base_error_code(), bound.error().detail));
     }
     const auto* sel = std::get_if<BoundSelect>(&*bound);
     if (sel == nullptr) {
       return std::unexpected(
-          TriggerError(ErrorCode::Generic, "invalid multi-column subquery in UPDATE SET"));
+          Error::Create(ErrorCode::Generic, "invalid multi-column subquery in UPDATE SET"));
     }
     const std::size_t actual_cols = sel->result_columns().size();
     if (actual_cols != grp.target_count) {
-      return std::unexpected(
-          TriggerError(ErrorCode::Generic, std::to_string(grp.target_count) + " columns assigned " +
+      return std::unexpected(Error::Create(ErrorCode::Generic,
+                                           std::to_string(grp.target_count) + " columns assigned " +
                                                std::to_string(actual_cols) + " values"));
     }
     grp.is_uncorrelated = from_schemas.empty() &&
@@ -978,7 +978,7 @@ Status ValidateComplexUpdateAtPrepare(
   }
   auto parsed = ParseOne(Utf8View{probe_sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
-    return std::unexpected(TriggerError(ErrorCode::Generic, "invalid UPDATE statement"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "invalid UPDATE statement"));
   }
   auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations),
                              BindOptions{}, nullptr);
@@ -986,7 +986,7 @@ Status ValidateComplexUpdateAtPrepare(
     if (schema_check != nullptr) {
       *schema_check = bound.error().requires_schema_check;
     }
-    return std::unexpected(TriggerError(bound.error().base_error_code(), bound.error().detail));
+    return std::unexpected(Error::Create(bound.error().base_error_code(), bound.error().detail));
   }
   if (auto ok =
           ValidateBoundSelectHasNoAggOrWindow(std::get<BoundSelect>(*bound), "UPDATE",
@@ -1024,7 +1024,7 @@ Status ValidateViewDmlAtPrepare(const SyntaxTree& tree, const CatalogSnapshotPtr
   const std::string probe_sql = "SELECT * FROM " + QualifiedViewSql(*catalog, view) + " WHERE 0";
   auto probe_parsed = ParseOne(Utf8View{probe_sql});
   if (!probe_parsed.has_value() || !probe_parsed->tree.has_value()) {
-    return std::unexpected(TriggerError(ErrorCode::Internal, "unable to parse view probe"));
+    return std::unexpected(Error::Create(ErrorCode::Internal, "unable to parse view probe"));
   }
   auto probe_bound =
       BindStatement(std::move(*probe_parsed->tree), catalog, BindEnvOrCore(registrations));
@@ -1033,7 +1033,7 @@ Status ValidateViewDmlAtPrepare(const SyntaxTree& tree, const CatalogSnapshotPtr
       *schema_check = probe_bound.error().requires_schema_check;
     }
     return std::unexpected(
-        TriggerError(probe_bound.error().base_error_code(), probe_bound.error().detail));
+        Error::Create(probe_bound.error().base_error_code(), probe_bound.error().detail));
   }
   const auto& bound_select = std::get<BoundSelect>(*probe_bound);
   std::vector<std::string> view_cols;
@@ -1052,14 +1052,14 @@ Status ValidateViewDmlAtPrepare(const SyntaxTree& tree, const CatalogSnapshotPtr
                                      bool allow_from_subq_win = false) -> Result<std::size_t> {
     auto parsed = ParseOne(Utf8View{check_sql});
     if (!parsed.has_value() || !parsed->tree.has_value()) {
-      return std::unexpected(TriggerError(ErrorCode::Generic, "invalid view DML expression"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "invalid view DML expression"));
     }
     auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
     if (!bound.has_value()) {
       if (schema_check != nullptr) {
         *schema_check = bound.error().requires_schema_check;
       }
-      return std::unexpected(TriggerError(bound.error().base_error_code(), bound.error().detail));
+      return std::unexpected(Error::Create(bound.error().base_error_code(), bound.error().detail));
     }
     const auto& bsel = std::get<BoundSelect>(*bound);
     if (forbid_agg_label.has_value()) {
@@ -1076,8 +1076,8 @@ Status ValidateViewDmlAtPrepare(const SyntaxTree& tree, const CatalogSnapshotPtr
     if (std::holds_alternative<InsertDefaultValuesSource>(ins->source)) {
       if (!ins->columns.empty()) {
         return std::unexpected(
-            TriggerError(ErrorCode::Generic,
-                         "0 values for " + std::to_string(ins->columns.size()) + " columns"));
+            Error::Create(ErrorCode::Generic,
+                          "0 values for " + std::to_string(ins->columns.size()) + " columns"));
       }
       return {};
     }
@@ -1087,7 +1087,7 @@ Status ValidateViewDmlAtPrepare(const SyntaxTree& tree, const CatalogSnapshotPtr
         return std::unexpected(std::move(col_name.error()));
       }
       if (!has_view_col(*col_name)) {
-        return std::unexpected(TriggerError(
+        return std::unexpected(Error::Create(
             ErrorCode::Generic, "table " + view.name + " has no column named " + *col_name));
       }
     }
@@ -1115,7 +1115,7 @@ Status ValidateViewDmlAtPrepare(const SyntaxTree& tree, const CatalogSnapshotPtr
       return std::unexpected(std::move(src_cols.error()));
     }
     if (*src_cols != target_count) {
-      return std::unexpected(TriggerError(
+      return std::unexpected(Error::Create(
           ErrorCode::Generic,
           std::to_string(*src_cols) + " values for " + std::to_string(target_count) + " columns"));
     }
@@ -1146,14 +1146,14 @@ Status ValidateViewDmlAtPrepare(const SyntaxTree& tree, const CatalogSnapshotPtr
           return std::unexpected(std::move(col_name.error()));
         }
         if (!has_view_col(*col_name)) {
-          return std::unexpected(TriggerError(ErrorCode::Generic, "no such column: " + *col_name));
+          return std::unexpected(Error::Create(ErrorCode::Generic, "no such column: " + *col_name));
         }
       }
       if (!a.is_column_list() || (a.columns.size() == 1U && a.tuple_expressions.empty())) {
         scalar_spans.push_back(tree.expression(a.expression).span);
       } else if (!a.tuple_expressions.empty()) {
         if (a.tuple_expressions.size() != a.columns.size()) {
-          return std::unexpected(TriggerError(
+          return std::unexpected(Error::Create(
               ErrorCode::Generic, std::to_string(a.columns.size()) + " columns assigned " +
                                       std::to_string(a.tuple_expressions.size()) + " values"));
         }
@@ -1163,7 +1163,7 @@ Status ValidateViewDmlAtPrepare(const SyntaxTree& tree, const CatalogSnapshotPtr
       } else {
         const auto subq_span = UnwrappedSubquerySpan(tree, a.expression);
         if (!subq_span.has_value()) {
-          return std::unexpected(TriggerError(
+          return std::unexpected(Error::Create(
               ErrorCode::Generic, std::to_string(a.columns.size()) + " columns assigned 1 values"));
         }
         subq_groups.push_back(SubqueryTupleGroup{
@@ -1306,7 +1306,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewUpdat
           return i;
         }
       }
-      return std::unexpected(TriggerError(ErrorCode::Generic, "no such column: " + *name));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "no such column: " + *name));
     };
     if (!a.is_column_list() || (a.columns.size() == 1U && a.tuple_expressions.empty())) {
       auto slot = resolve_vcol(a.column);
@@ -1321,7 +1321,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewUpdat
       scalar_expr_spans.push_back(tree.expression(a.expression).span);
     } else if (!a.tuple_expressions.empty()) {
       if (a.tuple_expressions.size() != a.columns.size()) {
-        return std::unexpected(MakeFailure(TriggerError(
+        return std::unexpected(MakeFailure(Error::Create(
             ErrorCode::Generic, std::to_string(a.columns.size()) + " columns assigned " +
                                     std::to_string(a.tuple_expressions.size()) + " values")));
       }
@@ -1340,7 +1340,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewUpdat
     } else {
       const auto subq_span = UnwrappedSubquerySpan(tree, a.expression);
       if (!subq_span.has_value()) {
-        return std::unexpected(MakeFailure(TriggerError(
+        return std::unexpected(MakeFailure(Error::Create(
             ErrorCode::Generic, std::to_string(a.columns.size()) + " columns assigned 1 values")));
       }
       const std::size_t begin = assign_slots.size();
@@ -1413,14 +1413,14 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewUpdat
     }
     auto agg_parsed = ParseOne(Utf8View{agg_check_sql});
     if (!agg_parsed.has_value() || !agg_parsed->tree.has_value()) {
-      return std::unexpected(MakeFailure(TriggerError(ErrorCode::Generic, "invalid view UPDATE")));
+      return std::unexpected(MakeFailure(Error::Create(ErrorCode::Generic, "invalid view UPDATE")));
     }
     auto agg_bound =
         BindStatement(std::move(*agg_parsed->tree), ctx_.catalog, BindEnvOrCore(ctx_.registrations),
                       BindOptions{}, trigger_bind_ctx);
     if (!agg_bound.has_value()) {
-      return std::unexpected(
-          MakeFailure(TriggerError(agg_bound.error().base_error_code(), agg_bound.error().detail)));
+      return std::unexpected(MakeFailure(
+          Error::Create(agg_bound.error().base_error_code(), agg_bound.error().detail)));
     }
     if (auto ok = ValidateBoundSelectHasNoAggOrWindow(std::get<BoundSelect>(*agg_bound), "UPDATE",
                                                       !upd.from.empty());
@@ -1542,7 +1542,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewUpdat
           return std::unexpected(std::move(sub.error()));
         }
         if (sub->column_names.size() != grp.target_count) {
-          return std::unexpected(MakeFailure(TriggerError(
+          return std::unexpected(MakeFailure(Error::Create(
               ErrorCode::Generic, std::to_string(grp.target_count) + " columns assigned " +
                                       std::to_string(sub->column_names.size()) + " values")));
         }

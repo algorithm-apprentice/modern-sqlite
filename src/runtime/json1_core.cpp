@@ -20,10 +20,6 @@
 namespace modern_sqlite::json1 {
 namespace {
 
-[[nodiscard]] Error JsonError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 [[nodiscard]] constexpr bool IsRfcSpace(unsigned char c) noexcept {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
@@ -758,11 +754,11 @@ class JsonParser final {
 
   while (!stack.empty()) {
     if (out.size() > max_bytes.value()) {
-      return std::unexpected(JsonError(ErrorCode::TooLarge, "string or blob too big"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
     }
     Frame& top = stack.back();
     if (top.depth > kJsonMaxDepth) {
-      return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "JSON nesting depth exceeded"));
     }
     const JsonNode& node = doc.nodes[top.node_id];
     if (node.kind == JsonNodeKind::Array) {
@@ -880,7 +876,7 @@ class JsonParser final {
     stack.pop_back();
   }
   if (out.size() > max_bytes.value()) {
-    return std::unexpected(JsonError(ErrorCode::TooLarge, "string or blob too big"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
   }
   return {};
 }
@@ -904,7 +900,7 @@ class JsonParser final {
   };
 
   if (start_depth > kJsonMaxDepth) {
-    return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "JSON nesting depth exceeded"));
   }
   const std::uint32_t dst_root = clone_shallow(src_root);
   std::vector<CloneItem> stack;
@@ -916,7 +912,7 @@ class JsonParser final {
     const JsonNode& s = src.nodes[item.src_id];
     if (s.kind == JsonNodeKind::Array) {
       if (item.depth + 1U > kJsonMaxDepth) {
-        return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
+        return std::unexpected(Error::Create(ErrorCode::Generic, "JSON nesting depth exceeded"));
       }
       std::vector<std::uint32_t> elems;
       elems.reserve(s.array_elements.size());
@@ -931,7 +927,7 @@ class JsonParser final {
       dst.nodes[item.dst_id].array_elements = std::move(elems);
     } else if (s.kind == JsonNodeKind::Object) {
       if (item.depth + 1U > kJsonMaxDepth) {
-        return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
+        return std::unexpected(Error::Create(ErrorCode::Generic, "JSON nesting depth exceeded"));
       }
       std::vector<JsonObjectMember> members;
       members.reserve(s.object_members.size());
@@ -1059,7 +1055,7 @@ std::expected<JsonDocument, JsonParseFailure> ParseJson(std::string_view input,
 Result<JsonPath> ParseJsonPath(std::string_view path_text) {
   const auto bad = [&]() {
     return std::unexpected(
-        JsonError(ErrorCode::Generic, "bad JSON path: '" + std::string{path_text} + "'"));
+        Error::Create(ErrorCode::Generic, "bad JSON path: '" + std::string{path_text} + "'"));
   };
   if (path_text.empty() || path_text[0] != '$') {
     return bad();
@@ -1300,7 +1296,7 @@ Result<JsonPath> ParseArrowPath(const SqlValue& rhs) {
     case SqlValueType::Text: {
       const std::string_view text = rhs.text_value().value_or(Utf8View{}).bytes();
       if (text.empty()) {
-        return std::unexpected(JsonError(ErrorCode::Generic, "bad JSON path: ''"));
+        return std::unexpected(Error::Create(ErrorCode::Generic, "bad JSON path: ''"));
       }
       if (text[0] == '$') {
         return ParseJsonPath(text);
@@ -1316,7 +1312,7 @@ Result<JsonPath> ParseArrowPath(const SqlValue& rhs) {
       const ByteView blob = rhs.blob_value().value_or(ByteView{});
       const std::string_view text{reinterpret_cast<const char*>(blob.data()), blob.size()};
       if (text.empty()) {
-        return std::unexpected(JsonError(ErrorCode::Generic, "bad JSON path: ''"));
+        return std::unexpected(Error::Create(ErrorCode::Generic, "bad JSON path: ''"));
       }
       if (text[0] == '$') {
         return ParseJsonPath(text);
@@ -1436,11 +1432,12 @@ Result<std::uint32_t> SqlValueToJsonNode(JsonDocument& doc, const SqlValue& valu
     case SqlValueType::Blob: {
       const ByteView blob = value.blob_value().value_or(ByteView{});
       if (!IsSuperficialJsonb(blob)) {
-        return std::unexpected(JsonError(ErrorCode::Generic, "JSON cannot hold BLOB values"));
+        return std::unexpected(Error::Create(ErrorCode::Generic, "JSON cannot hold BLOB values"));
       }
       auto decoded = DecodeJsonb(blob);
       if (!decoded.has_value()) {
-        return std::unexpected(JsonError(ErrorCode::Generic, std::move(decoded.error().message)));
+        return std::unexpected(
+            Error::Create(ErrorCode::Generic, std::move(decoded.error().message)));
       }
       return CloneSubtree(*decoded, decoded->root, doc, 0U);
     }
@@ -1467,7 +1464,7 @@ Result<SqlValue> JsonNodeToSqlValue(const JsonDocument& doc, std::uint32_t node_
       return SqlValue::Real(node.real_value);
     case JsonNodeKind::String:
       if (node.text_value.size() > max_bytes.value()) {
-        return std::unexpected(JsonError(ErrorCode::TooLarge, "string or blob too big"));
+        return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
       }
       return SqlValue::Text(node.text_value);
     case JsonNodeKind::Array:
@@ -1512,7 +1509,7 @@ Result<std::string> SqlValueToJsonText(const SqlValue& value, ByteCount max_byte
       const std::string_view text = value.text_value().value_or(Utf8View{}).bytes();
       if (value.subtype() == kJsonSqlValueSubtype) {
         if (text.size() > max_bytes.value()) {
-          return std::unexpected(JsonError(ErrorCode::TooLarge, "string or blob too big"));
+          return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
         }
         return std::string{text};
       }
@@ -1520,18 +1517,19 @@ Result<std::string> SqlValueToJsonText(const SqlValue& value, ByteCount max_byte
       out.reserve(text.size() + 2U);
       AppendJsonEscapedString(out, text);
       if (out.size() > max_bytes.value()) {
-        return std::unexpected(JsonError(ErrorCode::TooLarge, "string or blob too big"));
+        return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
       }
       return out;
     }
     case SqlValueType::Blob: {
       const ByteView blob = value.blob_value().value_or(ByteView{});
       if (!IsSuperficialJsonb(blob)) {
-        return std::unexpected(JsonError(ErrorCode::Generic, "JSON cannot hold BLOB values"));
+        return std::unexpected(Error::Create(ErrorCode::Generic, "JSON cannot hold BLOB values"));
       }
       auto decoded = DecodeJsonb(blob);
       if (!decoded.has_value()) {
-        return std::unexpected(JsonError(ErrorCode::Generic, std::move(decoded.error().message)));
+        return std::unexpected(
+            Error::Create(ErrorCode::Generic, std::move(decoded.error().message)));
       }
       return SerializeJson(*decoded, decoded->root, max_bytes);
     }
@@ -1569,7 +1567,7 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
                          JsonMutationMode mode) {
   if (value.type() == SqlValueType::Blob &&
       !IsSuperficialJsonb(value.blob_value().value_or(ByteView{}))) {
-    return std::unexpected(JsonError(ErrorCode::Generic, "JSON cannot hold BLOB values"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "JSON cannot hold BLOB values"));
   }
   if (path.steps.empty()) {
     if (mode == JsonMutationMode::Insert || mode == JsonMutationMode::ArrayInsert) {
@@ -1584,7 +1582,7 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
   }
   if (mode == JsonMutationMode::ArrayInsert &&
       path.steps.back().kind == JsonPathStepKind::ObjectKey) {
-    return std::unexpected(JsonError(ErrorCode::Generic, "not an array element"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "not an array element"));
   }
 
   const bool auto_create = mode != JsonMutationMode::Replace;
@@ -1622,7 +1620,7 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
         parent_id = *found_child;
       } else if (auto_create && can_auto_create_suffix(i + 1U)) {
         if (i + 2U >= kJsonMaxDepth) {
-          return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
+          return std::unexpected(Error::Create(ErrorCode::Generic, "JSON nesting depth exceeded"));
         }
         const std::uint32_t created = doc.AddNode(JsonNode{.kind = next_container_kind});
         doc.nodes[parent_id].object_members.push_back(
@@ -1644,7 +1642,7 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
           return {};
         }
         if (i + 2U >= kJsonMaxDepth) {
-          return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
+          return std::unexpected(Error::Create(ErrorCode::Generic, "JSON nesting depth exceeded"));
         }
         const std::uint32_t created = doc.AddNode(JsonNode{.kind = next_container_kind});
         doc.nodes[parent_id].array_elements.push_back(created);
@@ -1795,7 +1793,7 @@ Result<std::uint32_t> ApplyJsonPatch(JsonDocument& target_doc, std::uint32_t roo
                                      const JsonDocument& patch_doc, std::uint32_t root_patch_id,
                                      std::size_t start_depth) {
   if (start_depth > kJsonMaxDepth) {
-    return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "JSON nesting depth exceeded"));
   }
   if (patch_doc.nodes[root_patch_id].kind != JsonNodeKind::Object) {
     return CloneSubtree(patch_doc, root_patch_id, target_doc, start_depth);
@@ -1818,7 +1816,7 @@ Result<std::uint32_t> ApplyJsonPatch(JsonDocument& target_doc, std::uint32_t roo
     const PatchTask task = stack.back();
     stack.pop_back();
     if (task.depth > kJsonMaxDepth) {
-      return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "JSON nesting depth exceeded"));
     }
     const JsonNode& patch_node = patch_doc.nodes[task.patch_obj];
     std::vector<PatchTask> child_tasks;

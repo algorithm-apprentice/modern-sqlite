@@ -116,39 +116,39 @@ struct DecodedMatchDescriptor {
   const auto blob_opt = arg.blob_value();
   if (arg.type() != SqlValueType::Blob || !blob_opt.has_value()) {
     return std::unexpected(
-        Fts5Error(ErrorCode::Generic, "unable to use function in the requested context"));
+        Error::Create(ErrorCode::Generic, "unable to use function in the requested context"));
   }
   const ByteView view = *blob_opt;
   if (view.size() < kMatchDescMagic.size() ||
       std::memcmp(view.data(), kMatchDescMagic.data(), kMatchDescMagic.size()) != 0) {
     return std::unexpected(
-        Fts5Error(ErrorCode::Generic, "unable to use function in the requested context"));
+        Error::Create(ErrorCode::Generic, "unable to use function in the requested context"));
   }
   ByteReader r{.data = view, .pos = kMatchDescMagic.size()};
   DecodedMatchDescriptor desc{};
   std::uint32_t num_phrases = 0U;
   if (!r.ReadU32(desc.num_cols) || !r.ReadU32(desc.doc_token_len) ||
       !r.ReadDouble(desc.avg_doc_len) || !r.ReadU64(desc.total_docs) || !r.ReadU32(num_phrases)) {
-    return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+    return std::unexpected(Error::Create(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
   }
   constexpr std::uint32_t kMaxMatchDescCols = 4096U;
   if (desc.num_cols == 0U || desc.num_cols > kMaxMatchDescCols) {
-    return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+    return std::unexpected(Error::Create(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
   }
   if (!std::isfinite(desc.avg_doc_len) || desc.avg_doc_len <= 0.0) {
     desc.avg_doc_len = 1.0;
   }
   if (static_cast<std::size_t>(num_phrases) > r.Remaining() / sizeof(std::uint64_t)) {
-    return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+    return std::unexpected(Error::Create(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
   }
   desc.phrase_dfs.resize(num_phrases);
   for (std::uint32_t p = 0U; p < num_phrases; ++p) {
     if (!r.ReadU64(desc.phrase_dfs[p])) {
-      return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+      return std::unexpected(Error::Create(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
   }
   if (static_cast<std::size_t>(desc.num_cols) > r.Remaining() / (2U * sizeof(std::uint32_t))) {
-    return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+    return std::unexpected(Error::Create(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
   }
   desc.col_texts.resize(desc.num_cols);
   desc.col_is_null.assign(desc.num_cols, false);
@@ -156,40 +156,41 @@ struct DecodedMatchDescriptor {
   for (std::uint32_t c = 0U; c < desc.num_cols; ++c) {
     bool is_null = false;
     if (!r.ReadNullableString(desc.col_texts[c], is_null)) {
-      return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+      return std::unexpected(Error::Create(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
     desc.col_is_null[c] = is_null;
     const std::size_t text_len = desc.col_texts[c].size();
     std::uint32_t tok_count = 0U;
     if (!r.ReadU32(tok_count) ||
         static_cast<std::size_t>(tok_count) > r.Remaining() / (2U * sizeof(std::uint32_t))) {
-      return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+      return std::unexpected(Error::Create(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
     desc.col_tokens[c].resize(tok_count);
     for (std::uint32_t t = 0U; t < tok_count; ++t) {
       auto& span = desc.col_tokens[c][t];
       if (!r.ReadU32(span.byte_start) || !r.ReadU32(span.byte_end) ||
           span.byte_start > span.byte_end || static_cast<std::size_t>(span.byte_end) > text_len) {
-        return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+        return std::unexpected(
+            Error::Create(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
       }
     }
   }
   std::uint32_t hit_count = 0U;
   if (!r.ReadU32(hit_count) ||
       static_cast<std::size_t>(hit_count) > r.Remaining() / (4U * sizeof(std::uint32_t))) {
-    return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+    return std::unexpected(Error::Create(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
   }
   desc.hits.resize(hit_count);
   for (std::uint32_t h = 0U; h < hit_count; ++h) {
     auto& hit = desc.hits[h];
     if (!r.ReadU32(hit.col_index) || !r.ReadU32(hit.pos_start) || !r.ReadU32(hit.pos_end) ||
         !r.ReadU32(hit.phrase_id)) {
-      return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+      return std::unexpected(Error::Create(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
     if (hit.col_index >= desc.num_cols || hit.pos_start > hit.pos_end ||
         static_cast<std::size_t>(hit.pos_end) > desc.col_tokens[hit.col_index].size() ||
         static_cast<std::size_t>(hit.phrase_id) >= desc.phrase_dfs.size()) {
-      return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+      return std::unexpected(Error::Create(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
   }
   return desc;
@@ -292,7 +293,7 @@ template <typename DocFreqT>
   const std::size_t base_len = slice_end - slice_begin;
   if (base_len > kMaxFts5HighlightOutputBytes || open_tag.size() > kMaxFts5HighlightOutputBytes ||
       close_tag.size() > kMaxFts5HighlightOutputBytes - open_tag.size()) {
-    return std::unexpected(Fts5Error(ErrorCode::TooLarge, "string or blob too big"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
   }
   const std::size_t tag_pair_len = open_tag.size() + close_tag.size();
   std::size_t effective_spans = 0U;
@@ -305,7 +306,7 @@ template <typename DocFreqT>
   }
   if (tag_pair_len > 0U &&
       effective_spans > (kMaxFts5HighlightOutputBytes - base_len) / tag_pair_len) {
-    return std::unexpected(Fts5Error(ErrorCode::TooLarge, "string or blob too big"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
   }
   std::string out;
   out.reserve(base_len + (effective_spans * tag_pair_len));
@@ -331,10 +332,6 @@ template <typename DocFreqT>
 }
 
 }  // namespace
-
-Error Fts5Error(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
 
 std::string SqlValueToFts5Text(const SqlValue& val) {
   switch (val.type()) {
@@ -569,14 +566,14 @@ Result<SqlValue> EncodeFts5MatchDescriptor(std::size_t num_cols, const Fts5Store
 Result<SqlValue> Fts5MatchFallbackFunction(const ScalarFunctionContext&,
                                            std::span<const SqlValue>) {
   return std::unexpected(
-      Fts5Error(ErrorCode::Generic, "unable to use function MATCH in the requested context"));
+      Error::Create(ErrorCode::Generic, "unable to use function MATCH in the requested context"));
 }
 
 Result<SqlValue> Fts5Bm25Function(const ScalarFunctionContext&,
                                   std::span<const SqlValue> args) try {
   if (args.empty()) {
     return std::unexpected(
-        Fts5Error(ErrorCode::Generic, "wrong number of arguments to function bm25()"));
+        Error::Create(ErrorCode::Generic, "wrong number of arguments to function bm25()"));
   }
   // Zero-allocation in-place descriptor reader for the common case (<=16 cols & <=16 phrases).
   if (const auto blob_opt = args[0].blob_value();
@@ -683,7 +680,7 @@ Result<SqlValue> Fts5Bm25Function(const ScalarFunctionContext&,
   if (args.size() > 1U) {
     if (args.size() - 1U > desc->num_cols) {
       return std::unexpected(
-          Fts5Error(ErrorCode::Generic, "wrong number of arguments to function bm25()"));
+          Error::Create(ErrorCode::Generic, "wrong number of arguments to function bm25()"));
     }
     weights.reserve(args.size() - 1U);
     for (std::size_t i = 1U; i < args.size(); ++i) {
@@ -709,7 +706,7 @@ Result<SqlValue> Fts5HighlightFunction(const ScalarFunctionContext&,
                                        std::span<const SqlValue> args) try {
   if (args.size() != 4U) {
     return std::unexpected(
-        Fts5Error(ErrorCode::Generic, "wrong number of arguments to function highlight()"));
+        Error::Create(ErrorCode::Generic, "wrong number of arguments to function highlight()"));
   }
   auto desc = DecodeMatchDescriptor(args[0]);
   if (!desc.has_value()) {
@@ -718,7 +715,7 @@ Result<SqlValue> Fts5HighlightFunction(const ScalarFunctionContext&,
   const std::int64_t col_i64 =
       args[1].type() == SqlValueType::Integer ? args[1].integer_value().value_or(-1) : -1;
   if (col_i64 < 0 || std::cmp_greater_equal(col_i64, desc->num_cols)) {
-    return std::unexpected(Fts5Error(ErrorCode::OutOfRange, "column index out of range"));
+    return std::unexpected(Error::Create(ErrorCode::OutOfRange, "column index out of range"));
   }
   const auto col_idx = static_cast<std::uint32_t>(col_i64);
   if (desc->col_is_null[col_idx]) {
@@ -744,7 +741,7 @@ Result<SqlValue> Fts5SnippetFunction(const ScalarFunctionContext&,
                                      std::span<const SqlValue> args) try {
   if (args.size() != 6U) {
     return std::unexpected(
-        Fts5Error(ErrorCode::Generic, "wrong number of arguments to function snippet()"));
+        Error::Create(ErrorCode::Generic, "wrong number of arguments to function snippet()"));
   }
   auto desc = DecodeMatchDescriptor(args[0]);
   if (!desc.has_value()) {
@@ -753,7 +750,7 @@ Result<SqlValue> Fts5SnippetFunction(const ScalarFunctionContext&,
   const std::int64_t req_col =
       args[1].type() == SqlValueType::Integer ? args[1].integer_value().value_or(-1) : -1;
   if (req_col < -1 || (req_col >= 0 && std::cmp_greater_equal(req_col, desc->num_cols))) {
-    return std::unexpected(Fts5Error(ErrorCode::OutOfRange, "column index out of range"));
+    return std::unexpected(Error::Create(ErrorCode::OutOfRange, "column index out of range"));
   }
   const std::string open_tag = SqlValueToFts5Text(args[2]);
   const std::string close_tag = SqlValueToFts5Text(args[3]);
@@ -761,7 +758,8 @@ Result<SqlValue> Fts5SnippetFunction(const ScalarFunctionContext&,
   const std::int64_t max_tok_i64 =
       args[5].type() == SqlValueType::Integer ? args[5].integer_value().value_or(0) : 0;
   if (max_tok_i64 <= 0 || max_tok_i64 > 64) {
-    return std::unexpected(Fts5Error(ErrorCode::OutOfRange, "snippet token limit out of range"));
+    return std::unexpected(
+        Error::Create(ErrorCode::OutOfRange, "snippet token limit out of range"));
   }
   const auto max_toks = static_cast<std::uint32_t>(max_tok_i64);
 
@@ -909,7 +907,7 @@ Result<SqlValue> Fts5SnippetFunction(const ScalarFunctionContext&,
       (best_start > 0U ? 1U : 0U) + (best_end < total_toks ? 1U : 0U);
   if (ellipsis_count > 0U &&
       (ellipsis.size() > (kMaxFts5HighlightOutputBytes - rendered.size()) / ellipsis_count)) {
-    return std::unexpected(Fts5Error(ErrorCode::TooLarge, "string or blob too big"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
   }
   if (best_start > 0U) {
     rendered.insert(0U, ellipsis);

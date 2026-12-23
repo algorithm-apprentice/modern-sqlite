@@ -29,7 +29,6 @@
 namespace modern_sqlite::session_detail {
 namespace {
 
-using alter_internal::AlterError;
 using alter_internal::FixSchemaDoubleQuotedStrings;
 using alter_internal::HasSqliteInternalPrefix;
 using alter_internal::ParseAlterSql;
@@ -88,7 +87,7 @@ using trigger_internal::SliceSpan;
       return std::unexpected(std::move(decoded.error()));
     }
     if (decoded->size() < 5U) {
-      return std::unexpected(AlterError(ErrorCode::Corruption, "malformed sqlite_schema row"));
+      return std::unexpected(Error::Create(ErrorCode::Corruption, "malformed sqlite_schema row"));
     }
     SchemaRow row;
     row.rowid = *rid;
@@ -182,7 +181,7 @@ using trigger_internal::SliceSpan;
                              trig_ctx);
   if (!bound.has_value()) {
     return std::unexpected(
-        AlterError(ErrorCode::Generic, std::string{err_prefix} + ": " + bound.error().detail));
+        Error::Create(ErrorCode::Generic, std::string{err_prefix} + ": " + bound.error().detail));
   }
   return {};
 }
@@ -205,7 +204,7 @@ using trigger_internal::SliceSpan;
       -> Result<std::pair<std::string, std::vector<std::string>>> {
     if (qname.parts.empty()) {
       return std::unexpected(
-          AlterError(ErrorCode::Generic, std::string{err_prefix} + ": invalid target"));
+          Error::Create(ErrorCode::Generic, std::string{err_prefix} + ": invalid target"));
     }
     auto tname = DequoteIdent(trig_tree, qname.parts.back());
     if (!tname.has_value()) {
@@ -233,7 +232,7 @@ using trigger_internal::SliceSpan;
           BindStatement(std::move(*pv), reloaded, BindEnvOrCore(registrations), bind_opts, nullptr);
       if (!bv.has_value()) {
         return std::unexpected(
-            AlterError(ErrorCode::Generic, std::string{err_prefix} + ": " + bv.error().detail));
+            Error::Create(ErrorCode::Generic, std::string{err_prefix} + ": " + bv.error().detail));
       }
       std::vector<std::string> cols;
       for (const BoundResultColumn& rc : std::get<BoundSelect>(*bv).result_columns()) {
@@ -242,7 +241,7 @@ using trigger_internal::SliceSpan;
       return std::pair{reloaded->view(*vid).name, std::move(cols)};
     }
     return std::unexpected(
-        AlterError(ErrorCode::Generic, std::string{err_prefix} + ": no such table: " + *tname));
+        Error::Create(ErrorCode::Generic, std::string{err_prefix} + ": no such table: " + *tname));
   };
 
   const auto check_col_exists = [&](std::span<const std::string> cols,
@@ -254,8 +253,8 @@ using trigger_internal::SliceSpan;
     const bool ok = std::ranges::any_of(
         cols, [&](const std::string& c) { return CatalogNamesEqual(c, *cname); });
     if (!ok) {
-      return std::unexpected(
-          AlterError(ErrorCode::Generic, std::string{err_prefix} + ": no such column: " + *cname));
+      return std::unexpected(Error::Create(
+          ErrorCode::Generic, std::string{err_prefix} + ": no such column: " + *cname));
     }
     return {};
   };
@@ -287,15 +286,15 @@ using trigger_internal::SliceSpan;
       const auto tid = reloaded->FindTable(target_info->first);
       if (!tid.has_value()) {
         return std::unexpected(
-            AlterError(ErrorCode::Generic, std::string{err_prefix} + ": missing table"));
+            Error::Create(ErrorCode::Generic, std::string{err_prefix} + ": missing table"));
       }
       const auto& parsed_insert = std::get<InsertStatement>(parsed_ins->statement());
       auto upsert_ok = BuildPreparedUpsertClauses(stmt_sql, *parsed_ins, reloaded, *tid,
                                                   parsed_insert, {}, &trig_ctx);
       if (!upsert_ok.has_value()) {
-        return std::unexpected(
-            AlterError(ErrorCode::Generic,
-                       std::string{err_prefix} + ": " + std::string{upsert_ok.error().message()}));
+        return std::unexpected(Error::Create(
+            ErrorCode::Generic,
+            std::string{err_prefix} + ": " + std::string{upsert_ok.error().message()}));
       }
       return {};
     }
@@ -438,8 +437,8 @@ using trigger_internal::SliceSpan;
   auto loaded = LoadCatalog(database, CatalogLoadOptions{.generation = next_generation});
   if (!loaded.has_value()) {
     return std::unexpected(
-        AlterError(ErrorCode::Generic, "error in schema " + std::string{context_label} + ": " +
-                                           std::string{loaded.error().message()}));
+        Error::Create(ErrorCode::Generic, "error in schema " + std::string{context_label} + ": " +
+                                              std::string{loaded.error().message()}));
   }
   const CatalogSnapshotPtr& reloaded = *loaded;
   const BindOptions bind_opts{.enable_double_quoted_strings = !disable_dqs};
@@ -528,7 +527,7 @@ using trigger_internal::SliceSpan;
     const SyntaxTree& trig_tree = reloaded->definition(trig.definition);
     const auto* create_trig = std::get_if<CreateTriggerStatement>(&trig_tree.statement());
     if (create_trig == nullptr) {
-      return std::unexpected(AlterError(ErrorCode::Generic, trig_err + ": malformed trigger"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, trig_err + ": malformed trigger"));
     }
     TriggerRowValues dummy_row;
     bool target_is_table = false;
@@ -547,7 +546,7 @@ using trigger_internal::SliceSpan;
                                       BindEnvOrCore(registrations), bind_opts, nullptr);
       if (!bound_view.has_value()) {
         return std::unexpected(
-            AlterError(ErrorCode::Generic, trig_err + ": " + bound_view.error().detail));
+            Error::Create(ErrorCode::Generic, trig_err + ": " + bound_view.error().detail));
       }
       const auto& sel = std::get<BoundSelect>(*bound_view);
       dummy_row.has_rowid = false;
@@ -559,7 +558,7 @@ using trigger_internal::SliceSpan;
       }
     } else {
       return std::unexpected(
-          AlterError(ErrorCode::Generic, trig_err + ": no such table: " + trig.target_name));
+          Error::Create(ErrorCode::Generic, trig_err + ": no such table: " + trig.target_name));
     }
 
     // Validate UPDATE OF columns on table triggers (SQLite does not validate UPDATE OF column names
@@ -573,8 +572,8 @@ using trigger_internal::SliceSpan;
                             });
         if (!exists) {
           return std::unexpected(
-              AlterError(ErrorCode::Generic,
-                         trig_err + ": no such column: " + (cname.has_value() ? *cname : "")));
+              Error::Create(ErrorCode::Generic,
+                            trig_err + ": no such column: " + (cname.has_value() ? *cname : "")));
         }
       }
     }
@@ -626,7 +625,7 @@ using trigger_internal::SliceSpan;
   const auto pk_id = catalog.primary_key_index(table_id);
   if (!pk_id.has_value()) {
     return std::unexpected(
-        AlterError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
+        Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
   }
   const CatalogIndex& pk_idx = catalog.index(*pk_id);
   auto comp_info = BuildWithoutRowIdComparisonInfo(pk_idx, registrations);
@@ -864,11 +863,11 @@ using trigger_internal::SliceSpan;
   }
   if (!(*is_empty)) {
     if (alter.add_fk_non_null_default && ctx.foreign_keys) {
-      return std::unexpected(AlterError(
+      return std::unexpected(Error::Create(
           ErrorCode::Generic, "Cannot add a REFERENCES column with non-NULL default value"));
     }
     if (alter.add_requires_empty_table) {
-      return std::unexpected(AlterError(ErrorCode::Generic, alter.add_non_empty_error));
+      return std::unexpected(Error::Create(ErrorCode::Generic, alter.add_non_empty_error));
     }
   }
 
@@ -904,7 +903,7 @@ using trigger_internal::SliceSpan;
     const auto* create_tbl = std::get_if<CreateTableStatement>(&parsed->statement());
     if (create_tbl == nullptr || create_tbl->columns.empty()) {
       return std::unexpected(
-          AlterError(ErrorCode::Corruption, "existing table definition has no columns"));
+          Error::Create(ErrorCode::Corruption, "existing table definition has no columns"));
     }
     const std::size_t insert_pos = create_tbl->columns.back().span.end().value();
     std::string updated_sql = *row.sql;
@@ -915,7 +914,7 @@ using trigger_internal::SliceSpan;
     break;
   }
   if (!found) {
-    return std::unexpected(AlterError(ErrorCode::Generic, "no such table: " + alter.table_name));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "no such table: " + alter.table_name));
   }
 
   if (auto written = WriteModifiedSchemaRows(*ctx.writer, *rows, *record_options);
@@ -928,13 +927,15 @@ using trigger_internal::SliceSpan;
 
   auto reloaded = LoadCatalog(*ctx.database, CatalogLoadOptions{.generation = next_generation});
   if (!reloaded.has_value()) {
-    return std::unexpected(AlterError(ErrorCode::Generic, std::string{reloaded.error().message()}));
+    return std::unexpected(
+        Error::Create(ErrorCode::Generic, std::string{reloaded.error().message()}));
   }
 
   if (!(*is_empty) && alter.add_needs_row_check) {
     const auto new_tid = (*reloaded)->FindTable(alter.table_name);
     if (!new_tid.has_value()) {
-      return std::unexpected(AlterError(ErrorCode::Internal, "altered table missing after reload"));
+      return std::unexpected(
+          Error::Create(ErrorCode::Internal, "altered table missing after reload"));
     }
     const CatalogTable& new_tbl = (*reloaded)->table(*new_tid);
     const CatalogColumn& new_col = new_tbl.columns.back();
@@ -957,7 +958,7 @@ using trigger_internal::SliceSpan;
         probe.back() = new_col.missing_record_value->Clone();
         if (const auto strict_ok = trigger_internal::CheckStrictRowTypes(new_tbl, probe);
             !strict_ok.has_value()) {
-          return std::unexpected(AlterError(ErrorCode::Constraint, "type mismatch on DEFAULT"));
+          return std::unexpected(Error::Create(ErrorCode::Constraint, "type mismatch on DEFAULT"));
         }
       }
     }
@@ -973,8 +974,8 @@ using trigger_internal::SliceSpan;
       }
       if (!res->rows.empty()) {
         return std::unexpected(
-            AlterError(ErrorCode::Constraint,
-                       "NOT NULL constraint failed: " + new_tbl.name + "." + new_col.name));
+            Error::Create(ErrorCode::Constraint,
+                          "NOT NULL constraint failed: " + new_tbl.name + "." + new_col.name));
       }
     }
 
@@ -991,7 +992,7 @@ using trigger_internal::SliceSpan;
         return std::unexpected(std::move(res.error()));
       }
       if (!res->rows.empty()) {
-        return std::unexpected(AlterError(ErrorCode::Constraint, "CHECK constraint failed"));
+        return std::unexpected(Error::Create(ErrorCode::Constraint, "CHECK constraint failed"));
       }
     }
   }
@@ -1087,7 +1088,7 @@ using trigger_internal::SliceSpan;
   const auto pk_id = old_catalog.primary_key_index(alter.table_id);
   if (!pk_id.has_value()) {
     return std::unexpected(
-        AlterError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
+        Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
   }
   const CatalogIndex& pk_idx = old_catalog.index(*pk_id);
   std::optional<std::size_t> drop_field_idx;
@@ -1210,8 +1211,8 @@ using trigger_internal::SliceSpan;
     const auto* create_tbl = std::get_if<CreateTableStatement>(&parsed->statement());
     if (create_tbl == nullptr || alter.drop_column_index >= create_tbl->columns.size() ||
         create_tbl->columns.size() <= 1U) {
-      return std::unexpected(
-          AlterError(ErrorCode::Corruption, "existing table definition column index out of range"));
+      return std::unexpected(Error::Create(ErrorCode::Corruption,
+                                           "existing table definition column index out of range"));
     }
     std::size_t erase_begin = 0U;
     std::size_t erase_end = 0U;
@@ -1239,7 +1240,7 @@ using trigger_internal::SliceSpan;
       }
       if (!comma_offset.has_value()) {
         return std::unexpected(
-            AlterError(ErrorCode::Corruption, "missing comma before dropped column"));
+            Error::Create(ErrorCode::Corruption, "missing comma before dropped column"));
       }
       erase_begin = *comma_offset;
       erase_end = create_tbl->columns[alter.drop_column_index].span.end().value();
@@ -1252,7 +1253,7 @@ using trigger_internal::SliceSpan;
     break;
   }
   if (!found) {
-    return std::unexpected(AlterError(ErrorCode::Generic, "no such table: " + alter.table_name));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "no such table: " + alter.table_name));
   }
 
   if (auto written = WriteModifiedSchemaRows(writer, *rows, record_options); !written.has_value()) {
@@ -1275,7 +1276,7 @@ using trigger_internal::SliceSpan;
 Status ExecuteAlterTable(const BoundAlterTable& alter, const AlterTableExecutionContext& ctx) {
   if (ctx.database == nullptr || ctx.writer == nullptr || ctx.current_catalog == nullptr) {
     return std::unexpected(
-        AlterError(ErrorCode::Internal, "ALTER TABLE requires database, writer, and catalog"));
+        Error::Create(ErrorCode::Internal, "ALTER TABLE requires database, writer, and catalog"));
   }
   if (auto ok = CheckInterruptedFlag(ctx.interrupted, "interrupted"); !ok.has_value()) {
     return ok;
@@ -1300,7 +1301,7 @@ Status ExecuteAlterTable(const BoundAlterTable& alter, const AlterTableExecution
     case BoundAlterTableKind::AddColumn:
       break;
   }
-  return std::unexpected(AlterError(ErrorCode::Internal, "unknown ALTER TABLE action"));
+  return std::unexpected(Error::Create(ErrorCode::Internal, "unknown ALTER TABLE action"));
 }
 
 }  // namespace modern_sqlite::session_detail

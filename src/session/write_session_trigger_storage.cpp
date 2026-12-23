@@ -69,12 +69,12 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::InsertW
   TransactionWriter* const writer = WriterFor(table.database_index);
   if (db == nullptr || writer == nullptr) {
     return std::unexpected(MakeFailure(
-        TriggerError(ErrorCode::Internal, "WITHOUT ROWID transaction writer is unavailable")));
+        Error::Create(ErrorCode::Internal, "WITHOUT ROWID transaction writer is unavailable")));
   }
   const auto pk_id = ctx_.catalog->primary_key_index(table_id);
   if (!pk_id.has_value()) {
     return std::unexpected(MakeFailure(
-        TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+        Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
   }
   const RecordCodecOptions rec_opts = RecordOptionsFor(table.database_index);
 
@@ -101,8 +101,8 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::InsertW
       return 0U;
     }
     return std::unexpected(
-        MakeFailure(TriggerError(ErrorCode::Constraint,
-                                 "NOT NULL constraint failed: " + table.name + "." + col.name),
+        MakeFailure(Error::Create(ErrorCode::Constraint,
+                                  "NOT NULL constraint failed: " + table.name + "." + col.name),
                     FailureActionForConflict(nn_action),
                     is_top_level ? std::optional{top_level_changes_} : std::nullopt));
   }
@@ -130,8 +130,8 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::InsertW
         return 0U;
       }
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Constraint,
-                                   "NOT NULL constraint failed: " + table.name + "." + col.name),
+          MakeFailure(Error::Create(ErrorCode::Constraint,
+                                    "NOT NULL constraint failed: " + table.name + "." + col.name),
                       FailureActionForConflict(nn_action),
                       is_top_level ? std::optional{top_level_changes_} : std::nullopt));
     }
@@ -153,7 +153,7 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::InsertW
         return 0U;
       }
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Constraint, "CHECK constraint failed"),
+          MakeFailure(Error::Create(ErrorCode::Constraint, "CHECK constraint failed"),
                       FailureActionForConflict(effective_conflict),
                       is_top_level ? std::optional{top_level_changes_} : std::nullopt));
     }
@@ -195,7 +195,7 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::InsertW
           return 0U;
         }
         return std::unexpected(MakeFailure(
-            TriggerError(ErrorCode::Constraint, FormatUniqueConstraintError(table, idx)),
+            Error::Create(ErrorCode::Constraint, FormatUniqueConstraintError(table, idx)),
             FailureActionForConflict(idx_action),
             is_top_level ? std::optional{top_level_changes_} : std::nullopt));
       }
@@ -222,12 +222,12 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::UpdateW
   TransactionWriter* const writer = WriterFor(table.database_index);
   if (db == nullptr || writer == nullptr) {
     return std::unexpected(MakeFailure(
-        TriggerError(ErrorCode::Internal, "WITHOUT ROWID transaction writer is unavailable")));
+        Error::Create(ErrorCode::Internal, "WITHOUT ROWID transaction writer is unavailable")));
   }
   const auto pk_id = ctx_.catalog->primary_key_index(table_id);
   if (!pk_id.has_value()) {
     return std::unexpected(MakeFailure(
-        TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+        Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
   }
   const CatalogIndex& pk_idx = ctx_.catalog->index(*pk_id);
   const RecordCodecOptions rec_opts = RecordOptionsFor(table.database_index);
@@ -255,8 +255,8 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::UpdateW
       return 0U;
     }
     return std::unexpected(
-        MakeFailure(TriggerError(ErrorCode::Constraint,
-                                 "NOT NULL constraint failed: " + table.name + "." + col.name),
+        MakeFailure(Error::Create(ErrorCode::Constraint,
+                                  "NOT NULL constraint failed: " + table.name + "." + col.name),
                     FailureActionForConflict(nn_action),
                     is_top_level ? std::optional{top_level_changes_} : std::nullopt));
   }
@@ -284,8 +284,8 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::UpdateW
         return 0U;
       }
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Constraint,
-                                   "NOT NULL constraint failed: " + table.name + "." + col.name),
+          MakeFailure(Error::Create(ErrorCode::Constraint,
+                                    "NOT NULL constraint failed: " + table.name + "." + col.name),
                       FailureActionForConflict(nn_action),
                       is_top_level ? std::optional{top_level_changes_} : std::nullopt));
     }
@@ -307,7 +307,7 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::UpdateW
         return 0U;
       }
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Constraint, "CHECK constraint failed"),
+          MakeFailure(Error::Create(ErrorCode::Constraint, "CHECK constraint failed"),
                       FailureActionForConflict(effective_conflict),
                       is_top_level ? std::optional{top_level_changes_} : std::nullopt));
     }
@@ -365,7 +365,7 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::UpdateW
           return 0U;
         }
         return std::unexpected(MakeFailure(
-            TriggerError(ErrorCode::Constraint, FormatUniqueConstraintError(table, idx)),
+            Error::Create(ErrorCode::Constraint, FormatUniqueConstraintError(table, idx)),
             FailureActionForConflict(idx_action),
             is_top_level ? std::optional{top_level_changes_} : std::nullopt));
       }
@@ -584,7 +584,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::ComputeGenerated
     }
     if (!col.generated_expression.has_value()) {
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Internal, "generated column expression missing")));
+          MakeFailure(Error::Create(ErrorCode::Internal, "generated column expression missing")));
     }
     available[c] = false;
     gens.push_back(GenInfo{
@@ -613,7 +613,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::ComputeGenerated
       const CatalogColumn& col = table.columns[g.col_idx];
       if (!col.generated_expression.has_value()) {
         return std::unexpected(
-            MakeFailure(TriggerError(ErrorCode::Internal, "generated column expression missing")));
+            MakeFailure(Error::Create(ErrorCode::Internal, "generated column expression missing")));
       }
       auto computed = EvaluateSchemaExprOnCandidate(table, *col.generated_expression, vals, rowid);
       if (!computed.has_value()) {
@@ -637,8 +637,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::ComputeGenerated
       for (const GenInfo& g : gens) {
         if (!g.done) {
           return std::unexpected(MakeFailure(
-              TriggerError(ErrorCode::Generic,
-                           "generated column loop on \"" + table.columns[g.col_idx].name + "\"")));
+              Error::Create(ErrorCode::Generic,
+                            "generated column loop on \"" + table.columns[g.col_idx].name + "\"")));
         }
       }
     }
@@ -663,12 +663,12 @@ TriggerExecutor::ComputeReplaceConflictKeys(TableId table_id, const CatalogTable
     BtreeDatabase* const db = DatabaseFor(table.database_index);
     if (db == nullptr) {
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Internal, "WITHOUT ROWID database is unavailable")));
+          MakeFailure(Error::Create(ErrorCode::Internal, "WITHOUT ROWID database is unavailable")));
     }
     const auto pk_id = ctx_.catalog->primary_key_index(table_id);
     if (!pk_id.has_value()) {
       return std::unexpected(MakeFailure(
-          TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+          Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
     }
     const CatalogIndex& pk_idx = ctx_.catalog->index(*pk_id);
     const RecordCodecOptions rec_opts = RecordOptionsFor(table.database_index);
@@ -950,9 +950,9 @@ TriggerExecutor::ComputeReplaceConflictKeys(TableId table_id, const CatalogTable
     if (effective_conflict == ConflictAction::Replace ||
         TableHasReplaceConstraint(*ctx_.catalog, table_id, table)) {
       return std::unexpected(MakeFailure(
-          TriggerError(ErrorCode::Generic,
-                       "ON CONFLICT REPLACE on table shadowing rowid, _rowid_, and oid is not "
-                       "supported with triggers or foreign keys")));
+          Error::Create(ErrorCode::Generic,
+                        "ON CONFLICT REPLACE on table shadowing rowid, _rowid_, and oid is not "
+                        "supported with triggers or foreign keys")));
     }
     return conflict_keys;
   }

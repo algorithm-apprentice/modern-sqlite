@@ -40,7 +40,7 @@ struct ResolvedForeignKey {
       const SchemaScope view_scope =
           child.database_index == kTempDatabaseIndex ? SchemaScope::Temp : SchemaScope::Main;
       if (const auto view_id = catalog.FindView(fk.parent_table, view_scope); view_id.has_value()) {
-        return std::unexpected(TriggerError(
+        return std::unexpected(Error::Create(
             ErrorCode::Generic, "foreign key mismatch - \"" + child.name + "\" referencing \"" +
                                     catalog.view(*view_id).name + "\""));
       }
@@ -49,7 +49,7 @@ struct ResolvedForeignKey {
         child.database_index != kMainDatabaseIndex && !child.schema_name.empty()
             ? std::string_view{child.schema_name}
             : catalog.schema_name();
-    return std::unexpected(TriggerError(
+    return std::unexpected(Error::Create(
         ErrorCode::Generic, "no such table: " + std::string{schema_label} + "." + fk.parent_table));
   }
   const CatalogTable& parent = catalog.table(*parent_id);
@@ -152,7 +152,7 @@ struct ResolvedForeignKey {
     }
   }
 
-  return std::unexpected(TriggerError(
+  return std::unexpected(Error::Create(
       ErrorCode::Generic,
       "foreign key mismatch - \"" + child.name + "\" referencing \"" + parent.name + "\""));
 }
@@ -428,7 +428,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
       BtreeDatabase* const parent_db = DatabaseFor(parent.database_index);
       if (parent_db == nullptr) {
         return std::unexpected(
-            MakeFailure(TriggerError(ErrorCode::Internal, "parent database is unavailable")));
+            MakeFailure(Error::Create(ErrorCode::Internal, "parent database is unavailable")));
       }
       auto cursor = TableBtreeCursor::Open(*parent_db, PageNumber{parent.root_page.value});
       if (!cursor.has_value()) {
@@ -498,7 +498,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
       const auto pk_id = ctx_.catalog->primary_key_index(child_id);
       if (!pk_id.has_value()) {
         return std::unexpected(MakeFailure(
-            TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+            Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
       }
       std::vector<SqlValue> params;
       auto pk_where = BuildWithoutRowIdPkWhereClause(child, ctx_.catalog->index(*pk_id),
@@ -806,7 +806,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
     if (!f.depth_entered) {
       if (depth_ >= kMaxTriggerDepth) {
         return std::unexpected(
-            MakeFailure(TriggerError(ErrorCode::Generic, "too many levels of trigger recursion")));
+            MakeFailure(Error::Create(ErrorCode::Generic, "too many levels of trigger recursion")));
       }
       ++depth_;
       f.depth_entered = true;
@@ -814,7 +814,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
 
     if (action == ForeignKeyAction::Restrict) {
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"),
+          MakeFailure(Error::Create(ErrorCode::Constraint, "FOREIGN KEY constraint failed"),
                       VmFailureAction::Abort));
     }
 
@@ -829,7 +829,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
       const auto pk_id = ctx_.catalog->primary_key_index(TableId{f.child_table_index});
       if (!pk_id.has_value()) {
         return std::unexpected(MakeFailure(
-            TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+            Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
       }
       const CatalogIndex& pk_idx = ctx_.catalog->index(*pk_id);
       std::string pk_select = "SELECT ";
@@ -840,7 +840,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
         const auto* cid = std::get_if<ColumnId>(&pk_idx.terms[t].target);
         if (cid == nullptr || cid->value >= child.columns.size()) {
           return std::unexpected(MakeFailure(
-              TriggerError(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range")));
+              Error::Create(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range")));
         }
         pk_select.append("__fk_child." + QuoteIdent(child.columns[cid->value].name));
       }
@@ -870,9 +870,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
       const auto child_rowid_ref = RowIdReferenceForTable(child);
       if (!child_rowid_ref.has_value()) {
         return std::unexpected(
-            MakeFailure(TriggerError(ErrorCode::Generic,
-                                     "FK action on table named OLD/NEW shadowing rowid, _rowid_, "
-                                     "and oid is not supported")));
+            MakeFailure(Error::Create(ErrorCode::Generic,
+                                      "FK action on table named OLD/NEW shadowing rowid, _rowid_, "
+                                      "and oid is not supported")));
       }
       dml_where = *child_rowid_ref + " IN (SELECT __fk_child." + *child_rowid_ref + " FROM " +
                   QualifiedTargetSql(*ctx_.catalog, child.name) + " AS __fk_child WHERE " +
@@ -934,7 +934,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
     auto parsed = ParseOne(Utf8View{dml_sql});
     if (!parsed.has_value() || !parsed->tree.has_value()) {
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Internal, "unable to parse FK action DML")));
+          MakeFailure(Error::Create(ErrorCode::Internal, "unable to parse FK action DML")));
     }
     if (!bound_params.empty()) {
       for (const Expression& expr : parsed->tree->expressions()) {
@@ -1021,7 +1021,7 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
       if (view_found) {
         return violations;
       }
-      return std::unexpected(TriggerError(ErrorCode::Generic, "no such table: " + *target_table));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "no such table: " + *target_table));
     }
     tables_to_check.push_back(*found);
   } else {
@@ -1106,8 +1106,8 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
     } else if (!child.without_rowid) {
       BtreeDatabase* const child_db = db_for(child.database_index);
       if (child_db == nullptr) {
-        return std::unexpected(TriggerError(ErrorCode::Internal,
-                                            "attached database unavailable for foreign_key_check"));
+        return std::unexpected(Error::Create(
+            ErrorCode::Internal, "attached database unavailable for foreign_key_check"));
       }
       auto cursor = TableBtreeCursor::Open(*child_db, PageNumber{child.root_page.value});
       if (!cursor.has_value()) {
