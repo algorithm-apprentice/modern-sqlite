@@ -99,7 +99,7 @@ Verified automatically by `tools/check_engineering_discipline.py` and tested in
 
 ## Search Hygiene
 
-`.ignore` excludes high-noise archived artifacts (`docs/adr/`, `docs/history/`,
+`.ignore` excludes high-noise archived artifacts (`docs/adr/`,
 binary `tests/fixtures/`, `tests/fuzz/corpus/`, `tests/sqllogictest/official/`,
 generated oracle/corpus JSONs, and frozen `benchmarks/*-baseline-v*/` trees)
 from default `rg`/`fd`/agent searches while leaving Git tracking untouched.

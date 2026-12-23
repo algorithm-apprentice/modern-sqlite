@@ -2,9 +2,8 @@
 # This file does NOT affect git tracking or builds; pass `--no-ignore` or an
 # explicit path (e.g. `rg foo docs/adr/`) when searching archived artifacts.
 
-# Historical architecture decision records and pre-V1.0 handoff ledger
+# Historical architecture decision records
 docs/adr/
-docs/history/
 
 # Large binary fixtures, raw fuzz seeds, and verbatim upstream test suites
 tests/fixtures/

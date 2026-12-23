@@ -1,6 +1,6 @@
 # Change-Aware Verification
 
-Traceability: `implement-advanced-sql`, ADR-0005, ADR-0102, ADR-0256.
+Traceability: ADR-0005, ADR-0102, ADR-0256.
 
 ## Choose work, not weaker assertions
 
@@ -194,10 +194,10 @@ ASan's and macOS Debug's seven native-differential owners use this mode with
 an exclusive two-slot reservation under the existing two-worker CI envelope.
 Their 60-second owner deadlines, 10-second
 child deadlines, full corpora and per-case process isolation remain unchanged.
-Other configurations retain the single-slot default. See ADR-0201 and ADR-0228.
+Other configurations retain the single-slot default.
 The verifier unit owner also reserves two slots for its explicit parallel
 fixtures. Its native Windows startup and test-body timing are separated
-under ADR-0210 as described below; other platforms retain the combined
+as described below; other platforms retain the combined
 ten-second deadline.
 
 Build `modern_sqlite_read_trace` before attributing corpus results to current
@@ -253,7 +253,7 @@ compiler and checkout, and require the architecture check before tool setup.
 The macOS installation steps explicitly select Bash with `pipefail`, so a
 failed architecture query cannot be hidden by the output filter.
 
-ADR-0212 selects the official CMake4.4.5 universal binary through one
+The macOS bootstrap selects the pinned official CMake universal binary through one
 size/SHA256-verified bootstrap in the job-owned temporary directory.
 All four macOS setup bodies verify the executable pair before PATH publication
 and report the actual selected CMake/CTest versions. This replaces the affected
@@ -261,16 +261,16 @@ image-provided GoogleTest discovery implementation without changing PRE_TEST
 registration, the five-second enumeration limit or individual test deadlines.
 The installer has no alternate-tool or source-build fallback.
 
-ADR-0213 partitions changed-source quality into three whole-translation-unit
-workers on PRs, each with one CMake build process. ADR-0214 explicitly changes
-only the PR worker job budget to twenty minutes; main retains ten minutes.
+Changed-source quality is partitioned into three whole-translation-unit
+workers on PRs, each with one CMake build process (20-minute PR worker job
+budget; 10-minute budget on `main`).
 The unchanged CMake analyzer/compiler commands retain every selected unit
 exactly once. Engineering and formatting have one owner. The legacy
 `quality` gate requires every worker; standard PR CI has twelve contexts,
 while main has ten with its one quality worker and unchanged PR-only analysis
 policy. Authenticate complete disjoint manifests and actual worker bodies,
 not just the aggregate gate or an empty shard. Full quality remains separate.
-ADR-0217 sets only its full-production job budget to45 minutes, retaining
+The full-production workflow sets its job budget to 45 minutes, retaining
 the same three build processes, both production targets and formatting.
 
 These explicit job-budget changes do not alter existing workloads, test
@@ -314,7 +314,7 @@ hashes before building. Its normalized Tcl script path and narrowly staged
 source verifier preserve the original manifest attestation; do not edit
 generated comments or pins to compensate for a different invocation.
 
-Under ADR-0178, that job first owns a unique child of `RUNNER_TEMP` and
+That job first owns a unique child of `RUNNER_TEMP` and
 propagates both `TMP` and `TEMP` to subsequent steps through `GITHUB_ENV`.
 It does not change machine/user settings or choose a drive letter.
 The paired storage control retains the saved original system temporary
@@ -347,9 +347,9 @@ Keep ordinary process stacks, existing limits, assertions and deadlines.
 The CLI byte-stream protocol is qualified; Unicode command-line argument
 conversion is not admitted by the backend's separate UTF-8 filename tests.
 
-For `differential.read_compatibility_tool` only, ADR-0210 separates native
-Windows startup/import/discovery from functional work, and ADR-0260 raises
-only the initial startup budget. The same Python
+For `differential.read_compatibility_tool` only, native Windows separates
+startup/import/discovery from functional work with an explicit initial startup
+budget. The same Python
 process loads its modules before `setUpModule` publishes `module-ready`.
 CTest allows thirty seconds to reach that record, then starts one ten-second
 functional deadline through `TIMEOUT_AFTER_MATCH`. Later markers cannot
@@ -393,7 +393,7 @@ snapshot in `tests/compatibility/profile-history`. Every other profile field,
 including the generator path, must still equal the current profile. A missing
 or modified snapshot fails; historical archives are never rewritten.
 
-ADR-0149 adds a bounded SELECT frontend family without adding a database or
+The preparation benchmark adds a bounded SELECT frontend family without adding a database or
 compatibility corpus. `parse` measures complete syntax-owner construction and
 cleanup, using an explicitly derived native copy with two guarded semantic
 callbacks; `prepare` uses the unchanged native public API and Modern session
@@ -418,7 +418,7 @@ automatically approve the parser alternative or imply full-grammar parity.
 Full/durability plans retain the existing bounded read and write SQL/database
 fuzz targets, with writable generated corpora outside repository seeds.
 
-ADR-0152's scalar-list IN family reuses the ordinary and diagnostic ORDER BY
+The scalar-list IN benchmark family reuses the ordinary and diagnostic ORDER BY
 binaries as typed-row consumers, without adding an executor or sorter.
 Its five cases retain the fixed 65,536-row fixture, zero native sorts,
 eight measured executions, nine samples per engine and the declared 10/1

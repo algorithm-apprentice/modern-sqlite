@@ -1,13 +1,14 @@
 # Agent Contract
 
 This repository implements Modern SQLite in strict standard C++23 with an
-acyclic layered architecture and SQLite 3.54.0 on-disk compatibility.
+acyclic 14-layer architecture and SQLite 3.54.0 on-disk compatibility.
 
 ## Core Priorities
 
-Ship complete, correct, maintainable database features toward V1.0. Follow
-`ROADMAP.md`, `project/module-graph.json`, `docs/codebase-map.md` (single-page
-layer/file/ratchet navigation map), and `tools/README.md` (automation catalog).
+Ship complete, correct, maintainable database features and hardening. Follow
+`docs/codebase-map.md` (single-page 14-layer layout, pure-format rules, and
+enforced ratchets), `docs/architecture.md` (design principles), `ROADMAP.md`,
+and `tools/README.md` (automation catalog).
 
 ## Compatibility Tiers
 
@@ -31,9 +32,6 @@ Every discrepancy against pinned SQLite 3.54.0 falls into one of three tiers:
     internal constructor/expression visit order, register allocation timing).
   - Speculative edge-case parity audits that halt feature delivery.
 
-The historical ADR-0111 feature-freeze requirement is superseded: do not halt
-node progress for P1/P2 divergences.
-
 ## Development Workflow
 
 - Use English for code, identifiers, comments, tests, documentation, and commit
@@ -54,8 +52,9 @@ node progress for P1/P2 divergences.
 
 ## Architecture & Code Rules
 
-- Preserve the acyclic dependency layers in `docs/architecture.md`. Lower layers
-  must never include upper layers (`session`, `planner`, `vm`, `syntax`, `api`).
+- Preserve the acyclic 14-layer dependency DAG in `docs/codebase-map.md` and
+  `tools/check_engineering_discipline.py`. Lower layers must never include upper
+  layers (`session`, `planner`, `vm`, `syntax`, `api`).
 - Persistent-format modules perform no filesystem I/O.
 - Parser produces immutable syntax data with no catalog mutation or bytecode
   emission.
@@ -63,8 +62,9 @@ node progress for P1/P2 divergences.
   verified bytecode without parser/planner types.
 - Use strict standard C++23. Compiler extensions and undefined behavior are
   forbidden.
-- Expected database errors use typed `Result` / `Status`, not exceptions or
-  silent fallbacks.
+- Expected database errors use typed `Result` / `Status` via `Error::*`
+  factories directly (not exceptions, silent fallbacks, or per-TU forwarding
+  wrappers that obscure `std::source_location`).
 - Owning raw pointers are forbidden. Owned raw bytes use `ByteBuffer`; borrowed
   bytes use `ByteView` / `MutableByteView` (`BYTE_VECTOR_RESIZABLE_SCRATCH`
   only for explicitly documented resizable scratch).
@@ -77,11 +77,14 @@ node progress for P1/P2 divergences.
   invariant-bearing representations at module boundaries; internal layers
   consume those proven types directly instead of re-validating defensively at
   every call site.
-- **Simplicity & single source of truth:** Keep code simple, shallow, and
-  easy for humans and LLMs to reason about. Prefer one clean canonical
-  implementation over duplicated fast/slow tracks or stacked micro-fast-paths;
-  retain a specialized fast path only when empirical profiling proves a
-  material win that cannot be expressed cleanly in the canonical path.
+- **Single canonical owner (generalizing *Parse, don't validate*):** Unify
+  repeated semantic logic — text/UTF-8/hex primitives, SQL affinity/collation
+  rules, reserved schema/rowid classification, SQL identifier quoting, value
+  hashing, record/cell codecs, and verification rules — in **one canonical
+  owner** at the lowest valid layer. Prefer one clean canonical implementation
+  over duplicated fast/slow tracks or copy-pasted per-TU helpers; retain a
+  specialized fast path only when empirical profiling proves a material win
+  that cannot be expressed cleanly in the canonical path.
 
 ## Testing & Verification
 

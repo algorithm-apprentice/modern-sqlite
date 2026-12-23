@@ -31,6 +31,7 @@
   "entryPoints": [
     "AGENTS.md",
     "ROADMAP.md",
+    "docs/codebase-map.md",
     "docs/architecture.md",
     "docs/dependency-dag.md",
     "docs/known-divergences.md",
