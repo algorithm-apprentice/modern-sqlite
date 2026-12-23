@@ -30,10 +30,6 @@ constexpr std::uint32_t kMaximumPageNumber = 0xfffffffeU;
 constexpr std::uint64_t kPendingByte = 0x40000000ULL;
 constexpr std::uint64_t kMaximumPayloadSize = 0x7fffffffULL;
 
-[[nodiscard]] Error OutOfRange(std::string_view message) noexcept {
-  return Error::OutOfRange(message);
-}
-
 [[nodiscard]] std::uint16_t Load16(ByteView bytes, std::size_t offset) noexcept {
   return LoadBigEndian<std::uint16_t>(std::span<const std::byte, sizeof(std::uint16_t)>{
       bytes.data() + static_cast<std::ptrdiff_t>(offset), sizeof(std::uint16_t)});
@@ -1062,7 +1058,7 @@ bool BtreePageView::TryDecodeIndexLocalCell(std::size_t index,
 
 Result<ByteCount> BtreePageView::cell_offset(std::size_t index) const {
   if (index >= cell_count_) {
-    return std::unexpected(OutOfRange("B-tree cell index is out of range"));
+    return std::unexpected(Error::OutOfRange("B-tree cell index is out of range"));
   }
   const std::size_t offset = Load16(page_, cell_pointer_array_offset_ + index * 2U);
   const std::size_t minimum_offset = cell_content_offset_;
@@ -1077,7 +1073,7 @@ Result<ByteCount> BtreePageView::cell_offset(std::size_t index) const {
 Result<BtreeCellSpan> BtreePageView::cell_span(std::size_t index) const {
   MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
   if (index >= cell_count_) {
-    return std::unexpected(OutOfRange("B-tree cell index is out of range"));
+    return std::unexpected(Error::OutOfRange("B-tree cell index is out of range"));
   }
   const std::size_t offset = Load16(page_, cell_pointer_array_offset_ + index * 2U);
   const bool leaf = is_leaf();
@@ -1155,7 +1151,7 @@ Result<BtreeCellSpan> BtreePageView::cell_span(std::size_t index) const {
 Result<BtreeCellView> BtreePageView::cell(std::size_t index) const {
   MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
   if (index >= cell_count_) {
-    return std::unexpected(OutOfRange("B-tree cell index is out of range"));
+    return std::unexpected(Error::OutOfRange("B-tree cell index is out of range"));
   }
   const std::size_t offset = Load16(page_, cell_pointer_array_offset_ + index * 2U);
   const bool leaf = is_leaf();
@@ -1358,7 +1354,7 @@ Result<FreelistTrunkView> FreelistTrunkView::Parse(ByteView page, BtreePageGeome
 
 Result<PageNumber> FreelistTrunkView::leaf_page(std::size_t index) const {
   if (index >= leaf_count_) {
-    return std::unexpected(OutOfRange("freelist trunk leaf index is out of range"));
+    return std::unexpected(Error::OutOfRange("freelist trunk leaf index is out of range"));
   }
   return DecodeRequiredPageReference(Load32(page_, 8U + index * 4U), geometry_,
                                      "freelist trunk has an invalid leaf-page reference");
@@ -1370,7 +1366,7 @@ Result<PageNumber> PointerMapPageFor(PageNumber target, BtreePageGeometry geomet
   }
   if (target == PageNumber{1} || target == geometry.locking_page() ||
       target.value() > kMaximumPageNumber) {
-    return std::unexpected(OutOfRange("page has no pointer-map entry"));
+    return std::unexpected(Error::OutOfRange("page has no pointer-map entry"));
   }
 
   const std::uint64_t pages_per_map =
@@ -1381,7 +1377,7 @@ Result<PageNumber> PointerMapPageFor(PageNumber target, BtreePageGeometry geomet
     ++map_page;
   }
   if (map_page > kMaximumPageNumber) {
-    return std::unexpected(OutOfRange("pointer-map page exceeds the page-number range"));
+    return std::unexpected(Error::OutOfRange("pointer-map page exceeds the page-number range"));
   }
   return PageNumber{static_cast<std::uint32_t>(map_page)};
 }
@@ -1394,7 +1390,7 @@ Result<bool> IsPointerMapPage(PageNumber page_number, BtreePageGeometry geometry
     return false;
   }
   if (page_number.value() > kMaximumPageNumber) {
-    return std::unexpected(OutOfRange("pointer-map page number is out of range"));
+    return std::unexpected(Error::OutOfRange("pointer-map page number is out of range"));
   }
   auto map_page = PointerMapPageFor(page_number, geometry);
   if (!map_page.has_value()) {
@@ -1424,14 +1420,15 @@ Result<PointerMapEntry> PointerMapView::raw_entry(PageNumber target) const {
     return std::unexpected(std::move(map_page.error()));
   }
   if (*map_page != page_number_ || target == page_number_) {
-    return std::unexpected(OutOfRange("pointer-map target does not belong to this map page"));
+    return std::unexpected(
+        Error::OutOfRange("pointer-map target does not belong to this map page"));
   }
 
   const std::uint64_t relative_page =
       static_cast<std::uint64_t>(target.value()) - page_number_.value() - 1U;
   const std::uint64_t raw_offset = relative_page * 5U;
   if (raw_offset + 5U > geometry_.usable_size().value()) {
-    return std::unexpected(OutOfRange("pointer-map target offset is out of range"));
+    return std::unexpected(Error::OutOfRange("pointer-map target offset is out of range"));
   }
   const auto offset = static_cast<std::size_t>(raw_offset);
   const auto raw_type = std::to_integer<std::uint8_t>(page_[offset]);

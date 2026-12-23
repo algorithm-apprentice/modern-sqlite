@@ -33,10 +33,6 @@ namespace {
 
 using trigger_internal::SliceSpan;
 
-[[nodiscard]] Error PragmaError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 [[nodiscard]] std::string TrimAsciiWhitespace(std::string_view text) {
   return std::string{TrimAsciiSpace(text)};
 }
@@ -80,12 +76,12 @@ using trigger_internal::SliceSpan;
   auto parsed = ParseOne(Utf8View{sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
     return std::unexpected(
-        PragmaError(ErrorCode::Internal, "unable to parse view introspection query"));
+        Error::Create(ErrorCode::Internal, "unable to parse view introspection query"));
   }
   auto bound = BindSelectStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
   if (!bound.has_value()) {
     return std::unexpected(
-        PragmaError(bound.error().base_error_code(), std::string{bound.error().detail}));
+        Error::Create(bound.error().base_error_code(), std::string{bound.error().detail}));
   }
   return std::move(*bound);
 }
@@ -542,7 +538,7 @@ struct PragmaTargetDb {
       };
     }
   }
-  return std::unexpected(PragmaError(
+  return std::unexpected(Error::Create(
       ErrorCode::Generic,
       "unknown database '" + pragma.attached_schema_name.value_or(std::string{}) + "'"));
 }
@@ -691,7 +687,7 @@ template <typename Fn>
           target_db_index = ResolvePragmaDatabaseIndex(**ctx.catalog, pragma.schema_scope,
                                                        pragma.attached_schema_name);
           if (!target_db_index.has_value() && pragma.attached_schema_name.has_value()) {
-            return std::unexpected(PragmaError(
+            return std::unexpected(Error::Create(
                 ErrorCode::Generic, "unknown database '" + *pragma.attached_schema_name + "'"));
           }
         }
@@ -836,10 +832,10 @@ template <typename Fn>
       return probe;
     }
     if (*requested == JournalMode::Wal || current_mode == JournalMode::Wal) {
-      return std::unexpected(
-          PragmaError(ErrorCode::Generic, std::string{"cannot change "} +
-                                              (*requested == JournalMode::Wal ? "into" : "out of") +
-                                              " wal mode from within a transaction"));
+      return std::unexpected(Error::Create(
+          ErrorCode::Generic, std::string{"cannot change "} +
+                                  (*requested == JournalMode::Wal ? "into" : "out of") +
+                                  " wal mode from within a transaction"));
     }
   }
   auto switched = target->coordinator->SetJournalMode(*requested);
@@ -852,7 +848,7 @@ template <typename Fn>
 [[nodiscard]] Result<std::vector<std::vector<SqlValue>>> ExecuteWalCheckpointPragma(
     const BoundPragma& pragma, const PragmaExecutionContext& ctx) {
   if (ctx.pager->state() != PagerState::Open) {
-    return std::unexpected(PragmaError(ErrorCode::Locked, "database table is locked"));
+    return std::unexpected(Error::Create(ErrorCode::Locked, "database table is locked"));
   }
   if (ctx.in_memory) {
     std::vector<std::vector<SqlValue>> rows;
@@ -976,10 +972,11 @@ template <typename Fn>
                           CatalogNamesEqual(enc, "UTF16be");
     if (!is_utf8 && !is_utf16) {
       return std::unexpected(
-          PragmaError(ErrorCode::Generic, "unsupported encoding: " + *text_value));
+          Error::Create(ErrorCode::Generic, "unsupported encoding: " + *text_value));
     }
     if (db_empty && is_utf16) {
-      return std::unexpected(PragmaError(ErrorCode::Protocol, "UTF-16 encoding is not supported"));
+      return std::unexpected(
+          Error::Create(ErrorCode::Protocol, "UTF-16 encoding is not supported"));
     }
   }
   return std::vector<std::vector<SqlValue>>{};
@@ -1138,8 +1135,8 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
         return std::vector<std::vector<SqlValue>>{};
       }
       if (!target->coordinator->autocommit()) {
-        return std::unexpected(PragmaError(ErrorCode::Generic,
-                                           "Safety level may not be changed inside a transaction"));
+        return std::unexpected(Error::Create(
+            ErrorCode::Generic, "Safety level may not be changed inside a transaction"));
       }
       target->coordinator->SetSynchronousLevel(
           ParseSynchronousLevel(pragma.text_value, pragma.int_value));

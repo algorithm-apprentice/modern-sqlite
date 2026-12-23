@@ -45,22 +45,6 @@ using btree_internal::PrefixResultFor;
 using btree_internal::RecordOptionsFor;
 using btree_internal::TryParseCachedPage;
 
-[[nodiscard]] Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  return btree_internal::MakeCursorError(code, message);
-}
-
-[[nodiscard]] Error Misuse(std::string_view message) noexcept {
-  return btree_internal::MakeCursorError(ErrorCode::Misuse, message);
-}
-
-[[nodiscard]] Error Corruption(std::string_view message) noexcept {
-  return btree_internal::MakeCursorError(ErrorCode::Corruption, message);
-}
-
-[[nodiscard]] Error SchemaChanged(std::string_view message) noexcept {
-  return btree_internal::MakeCursorError(ErrorCode::SchemaChanged, message);
-}
-
 using btree_internal::CursorCore;
 using btree_internal::MovedFromCursor;
 
@@ -133,10 +117,10 @@ Status CursorCore::ReopenRootCommon(BtreeDatabase& database, PageNumber root_pag
                                     RecordCodecOptions options) {
   Pager& pager = database.pager();
   if (!pager.in_read_transaction()) {
-    return std::unexpected(Misuse("opening a B-tree cursor requires a read transaction"));
+    return std::unexpected(Error::Misuse("opening a B-tree cursor requires a read transaction"));
   }
   if (root_page.value() == 0) {
-    return std::unexpected(Misuse("B-tree root page zero is invalid"));
+    return std::unexpected(Error::Misuse("B-tree root page zero is invalid"));
   }
   pager_ = &pager;
   pager_id_ = pager.id();
@@ -145,11 +129,11 @@ Status CursorCore::ReopenRootCommon(BtreeDatabase& database, PageNumber root_pag
   record_options_ = options;
   if (pager.page_count() == 0) {
     if (!table) {
-      return std::unexpected(Corruption("an empty database contains no index B-tree"));
+      return std::unexpected(Error::Corruption("an empty database contains no index B-tree"));
     }
     if (root_page != PageNumber{1}) {
       return std::unexpected(
-          Corruption("an empty database contains only an empty table root at page one"));
+          Error::Corruption("an empty database contains only an empty table root at page one"));
     }
     geometry_.reset();
     empty_database_ = true;
@@ -158,7 +142,7 @@ Status CursorCore::ReopenRootCommon(BtreeDatabase& database, PageNumber root_pag
   }
   const DatabaseHeader* header = pager.header();
   if (header == nullptr) {
-    return std::unexpected(Corruption("nonempty database is missing its header"));
+    return std::unexpected(Error::Corruption("nonempty database is missing its header"));
   }
   if (!geometry_.has_value() || geometry_->page_size() != header->page_size() ||
       geometry_->usable_size() != header->usable_size()) {
@@ -186,10 +170,11 @@ Status CursorCore::ReopenRootCommon(BtreeDatabase& database, PageNumber root_pag
   }
   const BtreePageView root_view = *page;
   if (root_view.is_table() != table) {
-    return std::unexpected(Corruption("B-tree root has the wrong tree kind"));
+    return std::unexpected(Error::Corruption("B-tree root has the wrong tree kind"));
   }
   if (root_view.cell_count() == 0 && !root_view.is_leaf() && root_page != PageNumber{1}) {
-    return std::unexpected(Corruption("only page one may contain an empty interior B-tree root"));
+    return std::unexpected(
+        Error::Corruption("only page one may contain an empty interior B-tree root"));
   }
   empty_database_ = false;
   Reattach(database, root_page, CursorAccess::Read);
@@ -330,7 +315,7 @@ Result<const BtreeCellView*> CursorCore::CurrentCell() {
       return std::unexpected(std::move(restored.error()));
     }
     if (!*restored) {
-      return std::unexpected(MakeError(ErrorCode::NotFound, "original B-tree entry was deleted"));
+      return std::unexpected(Error::Make(ErrorCode::NotFound, "original B-tree entry was deleted"));
     }
   }
   return PositionedCell();
@@ -342,7 +327,7 @@ Result<FileOffset> CursorCore::CurrentPayloadOffset() {
     return std::unexpected(std::move(cell.error()));
   }
   if (!geometry_.has_value()) {
-    return std::unexpected(Corruption("B-tree cursor is missing page geometry"));
+    return std::unexpected(Error::Corruption("B-tree cursor is missing page geometry"));
   }
   const auto geometry = *geometry_;
   const auto& frame = CurrentFrame().pin.frame();
@@ -360,7 +345,7 @@ Status CursorCore::ReadCellPayload(const BtreeCellView& cell, ByteOffset offset,
 Status CursorCore::CopyCellPayloadRange(const BtreeCellView& cell, ByteOffset offset,
                                         MutableByteView destination, PayloadReadExtent extent) {
   if (!geometry_.has_value()) {
-    return std::unexpected(Corruption("B-tree cursor is missing page geometry"));
+    return std::unexpected(Error::Corruption("B-tree cursor is missing page geometry"));
   }
   return ReadPayloadRange(cell, *geometry_, offset, destination, extent);
 }
@@ -371,14 +356,14 @@ Status CursorCore::EnsureCompletePayloadPossible(const BtreeCellView& cell) {
     return {};
   }
   if (!geometry_.has_value()) {
-    return std::unexpected(Corruption("B-tree cursor is missing page geometry"));
+    return std::unexpected(Error::Corruption("B-tree cursor is missing page geometry"));
   }
   const BtreePageGeometry geometry = geometry_.value();
   const std::size_t remaining = payload_size - local_size;
   const std::size_t capacity = geometry.overflow_payload_capacity().value();
   const std::size_t required = 1U + (remaining - 1U) / capacity;
   if (required > pager_->page_count()) {
-    return std::unexpected(Corruption("B-tree payload cannot fit in the current snapshot"));
+    return std::unexpected(Error::Corruption("B-tree payload cannot fit in the current snapshot"));
   }
   return {};
 }
@@ -407,7 +392,7 @@ Result<ByteBuffer> CursorCore::CopyPayload() try {
 Result<const BtreePageView*> CursorCore::CurrentPage() const {
   if (!page_view_.has_value()) {
     if (!geometry_.has_value()) {
-      return std::unexpected(Corruption("B-tree cursor is missing page geometry"));
+      return std::unexpected(Error::Corruption("B-tree cursor is missing page geometry"));
     }
     const Frame& frame = CurrentFrame();
     auto page =
@@ -422,7 +407,7 @@ Result<const BtreePageView*> CursorCore::CurrentPage() const {
 
 Result<const BtreeCellView*> CursorCore::PositionedCell() {
   if (state_ != BtreeCursorPhase::Valid) {
-    return std::unexpected(Misuse("B-tree cursor is not positioned"));
+    return std::unexpected(Error::Misuse("B-tree cursor is not positioned"));
   }
   if (!cell_view_.has_value()) {
     auto page = CurrentPage();
@@ -444,15 +429,17 @@ Status CursorCore::CheckSnapshot() {
     if (!tripped.has_value()) {
       return tripped;
     }
-    return std::unexpected(SchemaChanged("B-tree cursor belongs to an obsolete pager snapshot"));
+    return std::unexpected(
+        Error::SchemaChanged("B-tree cursor belongs to an obsolete pager snapshot"));
   }
   if (pager_ == nullptr || !pager_->in_read_transaction()) {
-    return std::unexpected(Misuse("B-tree cursor requires an active read transaction"));
+    return std::unexpected(Error::Misuse("B-tree cursor requires an active read transaction"));
   }
   if (pager_->data_version() != data_version_) {
     state_ = BtreeCursorPhase::Fault;
     InvalidatePosition();
-    return std::unexpected(SchemaChanged("B-tree cursor belongs to an obsolete pager snapshot"));
+    return std::unexpected(
+        Error::SchemaChanged("B-tree cursor belongs to an obsolete pager snapshot"));
   }
   return {};
 }
@@ -465,13 +452,13 @@ Result<btree_internal::CursorPositionData> CursorCore::CapturePositionKey() {
   if (table_) {
     const auto rowid = (*cell)->rowid();
     if (!rowid.has_value()) {
-      return std::unexpected(Corruption("table B-tree cell is missing its rowid"));
+      return std::unexpected(Error::Corruption("table B-tree cell is missing its rowid"));
     }
     return btree_internal::CursorPositionData{*rowid};
   }
   const std::size_t size = (*cell)->payload_size().value();
   if (size > std::numeric_limits<std::size_t>::max() - btree_internal::kSavedIndexKeyPadding) {
-    return std::unexpected(MakeError(ErrorCode::TooLarge, "saved index key is too large"));
+    return std::unexpected(Error::Make(ErrorCode::TooLarge, "saved index key is too large"));
   }
   try {
     ByteBuffer key{ByteCount{size + btree_internal::kSavedIndexKeyPadding}};
@@ -496,7 +483,7 @@ Result<int> CursorCore::MoveToSavedKey(const btree_internal::CursorPositionData&
   const auto* bytes = std::get_if<ByteBuffer>(&key);
   if (table_ || !index_info_.has_value() || bytes == nullptr ||
       bytes->size().value() < btree_internal::kSavedIndexKeyPadding) {
-    return std::unexpected(Corruption("saved index position is missing its encoded key"));
+    return std::unexpected(Error::Corruption("saved index position is missing its encoded key"));
   }
   const IndexComparisonInfo& info = *index_info_;
   const ByteView encoded =
@@ -570,7 +557,7 @@ Result<bool> CursorCore::ResetToRoot() {
   }
   if (frame_count_ == 0U) {
     if (!geometry_.has_value()) {
-      return std::unexpected(Corruption("B-tree cursor is missing page geometry"));
+      return std::unexpected(Error::Corruption("B-tree cursor is missing page geometry"));
     }
     auto root = LoadRoot(*pager_, root_page_, *geometry_, table_);
     if (!root.has_value()) {
@@ -594,7 +581,8 @@ Result<bool> CursorCore::ResetToRoot() {
     return false;
   }
   if (root_page_ != PageNumber{1}) {
-    return std::unexpected(Corruption("only page one may contain an empty interior B-tree root"));
+    return std::unexpected(
+        Error::Corruption("only page one may contain an empty interior B-tree root"));
   }
   auto descended = DescendChild(0, root);
   if (!descended.has_value()) {
@@ -605,11 +593,12 @@ Result<bool> CursorCore::ResetToRoot() {
 
 Result<PageNumber> CursorCore::ChildAt(const BtreePageView& page, std::size_t child_slot) const {
   if (page.is_leaf() || child_slot > page.cell_count()) {
-    return std::unexpected(Corruption("B-tree child slot is invalid"));
+    return std::unexpected(Error::Corruption("B-tree child slot is invalid"));
   }
   if (child_slot == page.cell_count()) {
     if (!page.rightmost_child().has_value()) {
-      return std::unexpected(Corruption("B-tree interior page is missing its rightmost child"));
+      return std::unexpected(
+          Error::Corruption("B-tree interior page is missing its rightmost child"));
     }
     return *page.rightmost_child();
   }
@@ -618,14 +607,14 @@ Result<PageNumber> CursorCore::ChildAt(const BtreePageView& page, std::size_t ch
     return std::unexpected(std::move(cell.error()));
   }
   if (!cell->left_child().has_value()) {
-    return std::unexpected(Corruption("B-tree interior cell is missing its left child"));
+    return std::unexpected(Error::Corruption("B-tree interior cell is missing its left child"));
   }
   return *cell->left_child();
 }
 
 Status CursorCore::DescendChild(std::size_t child_slot, const BtreePageView& parent) {
   if (frame_count_ >= kMaximumBtreeDepth) {
-    return std::unexpected(Corruption("B-tree depth exceeds SQLite's cursor limit"));
+    return std::unexpected(Error::Corruption("B-tree depth exceeds SQLite's cursor limit"));
   }
   PageNumber child_page_number{};
   if (!parent.TryReadInteriorChild(child_slot, child_page_number)) {
@@ -646,7 +635,7 @@ Status CursorCore::DescendChild(std::size_t child_slot, const BtreePageView& par
     child_pin.emplace(std::move(*read));
   }
   if (!geometry_.has_value()) {
-    return std::unexpected(Corruption("B-tree cursor is missing page geometry"));
+    return std::unexpected(Error::Corruption("B-tree cursor is missing page geometry"));
   }
   std::optional<BtreePageView> child =
       TryParseCachedPage(child_pin->frame(), child_page_number, geometry_.value());
@@ -659,10 +648,10 @@ Status CursorCore::DescendChild(std::size_t child_slot, const BtreePageView& par
   }
   const BtreePageView child_view = *child;
   if (child_view.cell_count() == 0) {
-    return std::unexpected(Corruption("non-root B-tree page is empty"));
+    return std::unexpected(Error::Corruption("non-root B-tree page is empty"));
   }
   if (child_view.is_table() != table_) {
-    return std::unexpected(Corruption("B-tree child has the wrong tree kind"));
+    return std::unexpected(Error::Corruption("B-tree child has the wrong tree kind"));
   }
 
   cell_view_.reset();
@@ -993,7 +982,7 @@ Result<std::int64_t> TableBtreeCursor::rowid() const {
   }
   const std::optional<std::int64_t> rowid = (*cell)->rowid();
   if (!rowid.has_value()) {
-    return std::unexpected(Corruption("table B-tree cell is missing its rowid"));
+    return std::unexpected(Error::Corruption("table B-tree cell is missing its rowid"));
   }
   return *rowid;
 }
@@ -1046,20 +1035,20 @@ Result<IndexBtreeCursor> IndexBtreeCursor::Open(BtreeDatabase& database, PageNum
                                                 IndexComparisonInfo comparison_info) try {
   const Pager& pager = database.pager();
   if (!pager.in_read_transaction()) {
-    return std::unexpected(Misuse("opening an index cursor requires a read transaction"));
+    return std::unexpected(Error::Misuse("opening an index cursor requires a read transaction"));
   }
   if (root_page.value() == 0) {
-    return std::unexpected(Misuse("B-tree root page zero is invalid"));
+    return std::unexpected(Error::Misuse("B-tree root page zero is invalid"));
   }
   if (comparison_info.columns().empty()) {
-    return std::unexpected(Misuse("index cursor requires comparison metadata"));
+    return std::unexpected(Error::Misuse("index cursor requires comparison metadata"));
   }
   if (pager.page_count() == 0) {
-    return std::unexpected(Corruption("an empty database contains no index B-tree"));
+    return std::unexpected(Error::Corruption("an empty database contains no index B-tree"));
   }
   const DatabaseHeader* header = pager.header();
   if (header == nullptr) {
-    return std::unexpected(Corruption("nonempty database is missing its header"));
+    return std::unexpected(Error::Corruption("nonempty database is missing its header"));
   }
   auto options = RecordOptionsFor(*header);
   if (!options.has_value()) {
@@ -1095,21 +1084,21 @@ void IndexBtreeCursor::CloseForReuse() noexcept {
 Status IndexBtreeCursor::Reopen(BtreeDatabase& database, PageNumber root_page) try {
   if (impl_ == nullptr || !impl_->core.has_index_info()) {
     return std::unexpected(
-        Misuse("reusing an index cursor requires preserved comparison metadata"));
+        Error::Misuse("reusing an index cursor requires preserved comparison metadata"));
   }
   const Pager& pager = database.pager();
   if (!pager.in_read_transaction()) {
-    return std::unexpected(Misuse("opening an index cursor requires a read transaction"));
+    return std::unexpected(Error::Misuse("opening an index cursor requires a read transaction"));
   }
   if (root_page.value() == 0) {
-    return std::unexpected(Misuse("B-tree root page zero is invalid"));
+    return std::unexpected(Error::Misuse("B-tree root page zero is invalid"));
   }
   if (pager.page_count() == 0) {
-    return std::unexpected(Corruption("an empty database contains no index B-tree"));
+    return std::unexpected(Error::Corruption("an empty database contains no index B-tree"));
   }
   const DatabaseHeader* header = pager.header();
   if (header == nullptr) {
-    return std::unexpected(Corruption("nonempty database is missing its header"));
+    return std::unexpected(Error::Corruption("nonempty database is missing its header"));
   }
   RecordCodecOptions options{};
   if (header->schema_format() == 4U && header->text_encoding() == 1U) {
@@ -1155,20 +1144,20 @@ Status IndexBtreeCursor::Reopen(BtreeDatabase& database, PageNumber root_page,
   }
   const Pager& pager = database.pager();
   if (!pager.in_read_transaction()) {
-    return std::unexpected(Misuse("opening an index cursor requires a read transaction"));
+    return std::unexpected(Error::Misuse("opening an index cursor requires a read transaction"));
   }
   if (root_page.value() == 0) {
-    return std::unexpected(Misuse("B-tree root page zero is invalid"));
+    return std::unexpected(Error::Misuse("B-tree root page zero is invalid"));
   }
   if (comparison_info.columns().empty()) {
-    return std::unexpected(Misuse("index cursor requires comparison metadata"));
+    return std::unexpected(Error::Misuse("index cursor requires comparison metadata"));
   }
   if (pager.page_count() == 0) {
-    return std::unexpected(Corruption("an empty database contains no index B-tree"));
+    return std::unexpected(Error::Corruption("an empty database contains no index B-tree"));
   }
   const DatabaseHeader* header = pager.header();
   if (header == nullptr) {
-    return std::unexpected(Corruption("nonempty database is missing its header"));
+    return std::unexpected(Error::Corruption("nonempty database is missing its header"));
   }
   auto options = RecordOptionsFor(*header);
   if (!options.has_value()) {

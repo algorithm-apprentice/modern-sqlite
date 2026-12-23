@@ -78,12 +78,12 @@ constexpr std::uint32_t kFts5OrderRowidDesc = 1U << 4U;
     std::int64_t val = 0;
     const auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), val);
     if (ec != std::errc{} || ptr != tok.data() + tok.size() || val < 1 || val > 999) {
-      return std::unexpected(
-          Fts5Error(ErrorCode::Generic, "malformed prefix=... directive: " + std::string{spec}));
+      return std::unexpected(Error::Create(ErrorCode::Generic,
+                                           "malformed prefix=... directive: " + std::string{spec}));
     }
     out.push_back(static_cast<std::uint32_t>(val));
     if (out.size() > 31U) {
-      return std::unexpected(Fts5Error(ErrorCode::Generic, "too many prefix indexes"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "too many prefix indexes"));
     }
   }
   return out;
@@ -104,19 +104,19 @@ constexpr std::uint32_t kFts5OrderRowidDesc = 1U << 4U;
     if (detail == Fts5DetailMode::None) {
       for (const bool allowed : node->allowed_columns) {
         if (!allowed) {
-          return std::unexpected(Fts5Error(ErrorCode::Generic,
-                                           "fts5: column queries are not supported (detail=none)"));
+          return std::unexpected(Error::Create(
+              ErrorCode::Generic, "fts5: column queries are not supported (detail=none)"));
         }
       }
     }
     if (node->kind == Fts5QueryNode::Kind::Near) {
       return std::unexpected(
-          Fts5Error(ErrorCode::Generic, "fts5: NEAR queries are not supported (detail!=full)"));
+          Error::Create(ErrorCode::Generic, "fts5: NEAR queries are not supported (detail!=full)"));
     }
     if (node->kind == Fts5QueryNode::Kind::Phrase) {
       for (const Fts5Phrase& ph : node->phrases) {
         if (ph.terms.size() > 1U || ph.initial_only) {
-          return std::unexpected(Fts5Error(
+          return std::unexpected(Error::Create(
               ErrorCode::Generic, "fts5: phrase queries are not supported (detail!=full)"));
         }
       }
@@ -334,8 +334,8 @@ class Fts5Cursor final : public VirtualTableCursor {
     }
 
     if (opts.content_mode == Fts5ContentMode::Contentless && !opts.columnsize) {
-      return std::unexpected(Fts5Error(ErrorCode::Generic,
-                                       table_->table_name() + ": table does not support scanning"));
+      return std::unexpected(Error::Create(
+          ErrorCode::Generic, table_->table_name() + ": table does not support scanning"));
     }
 
     if (opts.content_mode == Fts5ContentMode::External) {
@@ -343,8 +343,8 @@ class Fts5Cursor final : public VirtualTableCursor {
         return std::unexpected(*d.external_content_error);
       }
       if (!d.external_content_exists) {
-        return std::unexpected(
-            Fts5Error(ErrorCode::Generic, "no such table: main." + opts.external_content_table));
+        return std::unexpected(Error::Create(ErrorCode::Generic,
+                                             "no such table: main." + opts.external_content_table));
       }
     }
 
@@ -437,8 +437,8 @@ class Fts5Cursor final : public VirtualTableCursor {
           return std::unexpected(*d.external_content_error);
         }
         if (!d.external_content_exists) {
-          return std::unexpected(
-              Fts5Error(ErrorCode::Generic, "no such table: main." + opts.external_content_table));
+          return std::unexpected(Error::Create(
+              ErrorCode::Generic, "no such table: main." + opts.external_content_table));
         }
       }
       if (doc_ptr == nullptr || column_index >= doc_ptr->values.size()) {
@@ -542,7 +542,7 @@ class Fts5Cursor final : public VirtualTableCursor {
           return std::unexpected(std::move(parsed_pref.error()));
         }
         if (options.prefix_lengths.size() + parsed_pref->size() > 31U) {
-          return std::unexpected(Fts5Error(ErrorCode::Generic, "too many prefix indexes"));
+          return std::unexpected(Error::Create(ErrorCode::Generic, "too many prefix indexes"));
         }
         options.prefix_lengths.insert(options.prefix_lengths.end(), parsed_pref->begin(),
                                       parsed_pref->end());
@@ -553,7 +553,7 @@ class Fts5Cursor final : public VirtualTableCursor {
           options.columnsize = true;
         } else {
           return std::unexpected(
-              Fts5Error(ErrorCode::Generic, "malformed columnsize=... directive"));
+              Error::Create(ErrorCode::Generic, "malformed columnsize=... directive"));
         }
       } else if (EqualAsciiCaseInsensitive(key, "detail")) {
         if (EqualAsciiCaseInsensitive(val, "full")) {
@@ -564,7 +564,7 @@ class Fts5Cursor final : public VirtualTableCursor {
           options.detail = Fts5DetailMode::None;
         } else {
           return std::unexpected(
-              Fts5Error(ErrorCode::Generic, "malformed detail=... directive: " + val));
+              Error::Create(ErrorCode::Generic, "malformed detail=... directive: " + val));
         }
       } else if (EqualAsciiCaseInsensitive(key, "content")) {
         if (val.empty()) {
@@ -581,14 +581,14 @@ class Fts5Cursor final : public VirtualTableCursor {
           // Default behavior.
         } else if (val == "1") {
           return std::unexpected(
-              Fts5Error(ErrorCode::Generic, "fts5: contentless_delete=1 is not supported"));
+              Error::Create(ErrorCode::Generic, "fts5: contentless_delete=1 is not supported"));
         } else {
           return std::unexpected(
-              Fts5Error(ErrorCode::Generic, "malformed contentless_delete=... directive"));
+              Error::Create(ErrorCode::Generic, "malformed contentless_delete=... directive"));
         }
       } else {
         return std::unexpected(
-            Fts5Error(ErrorCode::Generic, "unrecognized option: \"" + std::string{key} + "\""));
+            Error::Create(ErrorCode::Generic, "unrecognized option: \"" + std::string{key} + "\""));
       }
       continue;
     }
@@ -620,16 +620,17 @@ class Fts5Cursor final : public VirtualTableCursor {
       col_name = std::string{trimmed.substr(start, i - start)};
     }
     if (col_name.empty()) {
-      return std::unexpected(Fts5Error(ErrorCode::Generic, "empty fts5 column name"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "empty fts5 column name"));
     }
     if (EqualAsciiCaseInsensitive(col_name, "rank") ||
         EqualAsciiCaseInsensitive(col_name, table_name)) {
       return std::unexpected(
-          Fts5Error(ErrorCode::Generic, "reserved fts5 column name: " + col_name));
+          Error::Create(ErrorCode::Generic, "reserved fts5 column name: " + col_name));
     }
     for (const std::string& existing : col_names) {
       if (EqualAsciiCaseInsensitive(existing, col_name)) {
-        return std::unexpected(Fts5Error(ErrorCode::Generic, "duplicate column name: " + col_name));
+        return std::unexpected(
+            Error::Create(ErrorCode::Generic, "duplicate column name: " + col_name));
       }
     }
     const std::string_view rest = TrimAsciiSpace(trimmed.substr(i));
@@ -639,7 +640,7 @@ class Fts5Cursor final : public VirtualTableCursor {
         is_unindexed = true;
       } else {
         return std::unexpected(
-            Fts5Error(ErrorCode::Generic, "unrecognized column option: " + std::string{rest}));
+            Error::Create(ErrorCode::Generic, "unrecognized column option: " + std::string{rest}));
       }
     }
     col_names.push_back(std::move(col_name));
@@ -648,7 +649,7 @@ class Fts5Cursor final : public VirtualTableCursor {
 
   if (col_names.empty()) {
     return std::unexpected(
-        Fts5Error(ErrorCode::Generic, "fts5 table requires at least one column"));
+        Error::Create(ErrorCode::Generic, "fts5 table requires at least one column"));
   }
   return std::make_shared<Fts5Table>(std::string{table_name}, std::move(col_names),
                                      std::move(unindexed), std::move(tokenizer),
@@ -1010,12 +1011,12 @@ Status Fts5Table::BestIndex(VirtualTableIndexInfo& info) {
   }
 
   if (has_any_match_constraint && match_idx < 0) {
-    return std::unexpected(
-        Fts5Error(ErrorCode::Constraint, "fts5: MATCH constraint not usable in this join order"));
+    return std::unexpected(Error::Create(ErrorCode::Constraint,
+                                         "fts5: MATCH constraint not usable in this join order"));
   }
   if (usable_match_count > 1) {
     return std::unexpected(
-        Fts5Error(ErrorCode::Constraint, "fts5: multiple MATCH constraints are not supported"));
+        Error::Create(ErrorCode::Constraint, "fts5: multiple MATCH constraints are not supported"));
   }
 
   std::uint32_t flags = kFts5ScanAll;
@@ -1094,11 +1095,11 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       return std::unexpected(*data_.load_corruption_error);
     }
     if (options_.content_mode == Fts5ContentMode::Contentless) {
-      return std::unexpected(Fts5Error(
+      return std::unexpected(Error::Create(
           ErrorCode::Generic, "cannot DELETE from contentless fts5 table: " + table_name_));
     }
     if (!req.old_rowid.has_value()) {
-      return std::unexpected(Fts5Error(ErrorCode::Generic, "DELETE requires rowid"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "DELETE requires rowid"));
     }
     RemoveDocument(*req.old_rowid);
     if (options_.content_mode == Fts5ContentMode::Internal) {
@@ -1145,12 +1146,13 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
         return std::unexpected(*data_.load_corruption_error);
       }
       if (options_.content_mode == Fts5ContentMode::Internal) {
-        return std::unexpected(Fts5Error(
+        return std::unexpected(Error::Create(
             ErrorCode::Generic,
             "'delete' may only be used with a contentless or external content fts5 table"));
       }
       if (!req.new_rowid.has_value()) {
-        return std::unexpected(Fts5Error(ErrorCode::Generic, "'delete' command requires rowid"));
+        return std::unexpected(
+            Error::Create(ErrorCode::Generic, "'delete' command requires rowid"));
       }
       std::vector<SqlValue> old_vals;
       old_vals.resize(num_user_cols);
@@ -1183,7 +1185,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       }
       const auto n_pages = TryExtractFts5ConfigInt(rank_arg);
       if (!n_pages.has_value()) {
-        return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
+        return std::unexpected(Error::Create(ErrorCode::Generic, "SQL logic error"));
       }
       if (auto st = RunMergeCommand(*n_pages); !st.has_value()) {
         return std::unexpected(std::move(st.error()));
@@ -1216,7 +1218,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       return finish_ok(0);
     }
     return std::unexpected(
-        Fts5Error(ErrorCode::Generic, "SQL logic error: unknown fts5 command: " + cmd));
+        Error::Create(ErrorCode::Generic, "SQL logic error: unknown fts5 command: " + cmd));
   }
 
   if (data_.load_corruption_error.has_value()) {
@@ -1236,11 +1238,11 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
   std::int64_t target_rowid = 0;
   if (req.kind == VirtualTableUpdateRequest::Kind::Update) {
     if (options_.content_mode == Fts5ContentMode::Contentless) {
-      return std::unexpected(
-          Fts5Error(ErrorCode::Generic, "cannot UPDATE contentless fts5 table: " + table_name_));
+      return std::unexpected(Error::Create(ErrorCode::Generic,
+                                           "cannot UPDATE contentless fts5 table: " + table_name_));
     }
     if (!req.old_rowid.has_value()) {
-      return std::unexpected(Fts5Error(ErrorCode::Generic, "UPDATE requires old rowid"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "UPDATE requires old rowid"));
     }
     target_rowid = req.new_rowid.value_or(*req.old_rowid);
     if (target_rowid != *req.old_rowid && has_rowid_conflict(target_rowid)) {
@@ -1248,7 +1250,8 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
         return finish_ok(*req.old_rowid);
       }
       if (req.on_conflict != VirtualTableConflictAction::Replace) {
-        return std::unexpected(Fts5Error(ErrorCode::Constraint, "UNIQUE constraint failed: rowid"));
+        return std::unexpected(
+            Error::Create(ErrorCode::Constraint, "UNIQUE constraint failed: rowid"));
       }
       RemoveDocument(target_rowid);
       if (options_.content_mode == Fts5ContentMode::Internal) {
@@ -1296,21 +1299,21 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
         }
         if (req.on_conflict != VirtualTableConflictAction::Replace) {
           return std::unexpected(
-              Fts5Error(ErrorCode::Constraint, "UNIQUE constraint failed: rowid"));
+              Error::Create(ErrorCode::Constraint, "UNIQUE constraint failed: rowid"));
         }
         if (options_.content_mode == Fts5ContentMode::Internal ||
             options_.content_mode == Fts5ContentMode::External) {
           RemoveDocument(target_rowid);
         } else {
           return std::unexpected(
-              Fts5Error(ErrorCode::Constraint, "UNIQUE constraint failed: rowid"));
+              Error::Create(ErrorCode::Constraint, "UNIQUE constraint failed: rowid"));
         }
       }
     } else {
       target_rowid = data_.next_rowid;
       while (has_rowid_conflict(target_rowid)) {
         if (target_rowid == (std::numeric_limits<std::int64_t>::max)()) {
-          return std::unexpected(Fts5Error(ErrorCode::Full, "database or disk is full"));
+          return std::unexpected(Error::Create(ErrorCode::Full, "database or disk is full"));
         }
         ++target_rowid;
       }

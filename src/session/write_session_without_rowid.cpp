@@ -13,10 +13,6 @@
 namespace modern_sqlite::session_detail {
 namespace {
 
-[[nodiscard]] Error WithoutRowIdError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 [[nodiscard]] SqlValue PrepareStoredColumnValue(const CatalogColumn& col, const SqlValue& value) {
   if (col.affinity == TypeAffinity::Real) {
     SqlValue out = value.Clone();
@@ -43,7 +39,7 @@ namespace {
     }
   }
   return std::unexpected(
-      WithoutRowIdError(ErrorCode::Generic, "no such collation sequence: " + std::string{name}));
+      Error::Create(ErrorCode::Generic, "no such collation sequence: " + std::string{name}));
 }
 
 }  // namespace
@@ -52,7 +48,7 @@ Result<IndexComparisonInfo> BuildWithoutRowIdPkComparisonInfo(
     const CatalogIndex& pk_idx, const SessionRegistrationSnapshot* registrations) {
   if (pk_idx.key_term_count == 0U || pk_idx.key_term_count > pk_idx.terms.size()) {
     return std::unexpected(
-        WithoutRowIdError(ErrorCode::Corruption, "WITHOUT ROWID primary key shape is invalid"));
+        Error::Create(ErrorCode::Corruption, "WITHOUT ROWID primary key shape is invalid"));
   }
   std::vector<IndexColumnOrder> orders;
   orders.reserve(pk_idx.key_term_count);
@@ -79,7 +75,7 @@ Result<IndexComparisonInfo> BuildWithoutRowIdSecondaryComparisonInfo(
   const std::size_t count = include_non_key_terms ? idx.terms.size() : idx.key_term_count;
   if (count == 0U || count > idx.terms.size()) {
     return std::unexpected(
-        WithoutRowIdError(ErrorCode::Corruption, "WITHOUT ROWID secondary index shape is invalid"));
+        Error::Create(ErrorCode::Corruption, "WITHOUT ROWID secondary index shape is invalid"));
   }
   std::vector<IndexColumnOrder> orders;
   orders.reserve(count);
@@ -109,7 +105,7 @@ Result<std::vector<SqlValue>> ExtractWithoutRowIdPkValues(const CatalogIndex& pk
     const auto* col_id = std::get_if<ColumnId>(&pk_idx.terms[t].target);
     if (col_id == nullptr || col_id->value >= row_vals.size()) {
       return std::unexpected(
-          WithoutRowIdError(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range"));
+          Error::Create(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range"));
     }
     pk.push_back(row_vals[col_id->value].Clone());
   }
@@ -182,7 +178,7 @@ Result<ByteBuffer> EncodeWithoutRowIdPkRecord(const CatalogTable& table, const C
     if (col_id == nullptr || col_id->value >= table.columns.size() ||
         col_id->value >= row_vals.size()) {
       return std::unexpected(
-          WithoutRowIdError(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range"));
+          Error::Create(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range"));
     }
     fields.push_back(
         PrepareStoredColumnValue(table.columns[col_id->value], row_vals[col_id->value]));
@@ -198,12 +194,12 @@ Result<std::optional<std::vector<SqlValue>>> ReadWithoutRowIdRowByPk(
   const auto pk_id = catalog.primary_key_index(table_id);
   if (!pk_id.has_value()) {
     return std::unexpected(
-        WithoutRowIdError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
+        Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
   }
   const CatalogIndex& pk_idx = catalog.index(*pk_id);
   if (pk_values.size() != pk_idx.key_term_count) {
     return std::unexpected(
-        WithoutRowIdError(ErrorCode::Internal, "WITHOUT ROWID primary key value count mismatch"));
+        Error::Create(ErrorCode::Internal, "WITHOUT ROWID primary key value count mismatch"));
   }
   auto cmp = BuildWithoutRowIdPkComparisonInfo(pk_idx, registrations);
   if (!cmp.has_value()) {
@@ -237,8 +233,8 @@ Result<std::optional<std::vector<SqlValue>>> BuildWithoutRowIdSecondaryEntry(
     const WithoutRowIdExprEvaluator& eval_expr) {
   if (idx.partial_predicate.has_value()) {
     if (!eval_expr) {
-      return std::unexpected(WithoutRowIdError(
-          ErrorCode::Internal, "partial index expression evaluator is unavailable"));
+      return std::unexpected(
+          Error::Create(ErrorCode::Internal, "partial index expression evaluator is unavailable"));
     }
     auto pred = eval_expr(*idx.partial_predicate);
     if (!pred.has_value()) {
@@ -254,7 +250,7 @@ Result<std::optional<std::vector<SqlValue>>> BuildWithoutRowIdSecondaryEntry(
     if (const auto* col_id = std::get_if<ColumnId>(&term.target); col_id != nullptr) {
       if (col_id->value >= table.columns.size() || col_id->value >= row_vals.size()) {
         return std::unexpected(
-            WithoutRowIdError(ErrorCode::Corruption, "WITHOUT ROWID index column out of range"));
+            Error::Create(ErrorCode::Corruption, "WITHOUT ROWID index column out of range"));
       }
       entry.push_back(
           PrepareStoredColumnValue(table.columns[col_id->value], row_vals[col_id->value]));
@@ -262,7 +258,7 @@ Result<std::optional<std::vector<SqlValue>>> BuildWithoutRowIdSecondaryEntry(
                expr_ref != nullptr) {
       if (!eval_expr) {
         return std::unexpected(
-            WithoutRowIdError(ErrorCode::Internal, "index expression evaluator is unavailable"));
+            Error::Create(ErrorCode::Internal, "index expression evaluator is unavailable"));
       }
       auto val = eval_expr(*expr_ref);
       if (!val.has_value()) {
@@ -271,7 +267,7 @@ Result<std::optional<std::vector<SqlValue>>> BuildWithoutRowIdSecondaryEntry(
       entry.push_back(std::move(*val));
     } else {
       return std::unexpected(
-          WithoutRowIdError(ErrorCode::Corruption, "unexpected rowid term on WITHOUT ROWID index"));
+          Error::Create(ErrorCode::Corruption, "unexpected rowid term on WITHOUT ROWID index"));
     }
   }
   return std::optional<std::vector<SqlValue>>{std::move(entry)};
@@ -286,7 +282,7 @@ Status InsertWithoutRowIdRowToBtrees(TransactionWriter& writer, const CatalogSna
   const auto pk_id = catalog.primary_key_index(table_id);
   if (!pk_id.has_value()) {
     return std::unexpected(
-        WithoutRowIdError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
+        Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
   }
   const CatalogIndex& pk_idx = catalog.index(*pk_id);
   auto pk_record = EncodeWithoutRowIdPkRecord(table, pk_idx, row_vals, record_options);
@@ -348,7 +344,7 @@ Result<std::uint64_t> DeleteWithoutRowIdRowFromBtrees(
   const auto pk_id = catalog.primary_key_index(table_id);
   if (!pk_id.has_value()) {
     return std::unexpected(
-        WithoutRowIdError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
+        Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
   }
   const CatalogIndex& pk_idx = catalog.index(*pk_id);
 
@@ -385,7 +381,7 @@ Result<std::uint64_t> DeleteWithoutRowIdRowFromBtrees(
     }
     if (!*deleted) {
       return std::unexpected(
-          WithoutRowIdError(ErrorCode::Corruption, "old WITHOUT ROWID secondary key missing"));
+          Error::Create(ErrorCode::Corruption, "old WITHOUT ROWID secondary key missing"));
     }
   }
 
@@ -418,7 +414,7 @@ Status UpdateWithoutRowIdRowInBtrees(TransactionWriter& writer, const CatalogSna
   const auto pk_id = catalog.primary_key_index(table_id);
   if (!pk_id.has_value()) {
     return std::unexpected(
-        WithoutRowIdError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
+        Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
   }
   const CatalogIndex& pk_idx = catalog.index(*pk_id);
 
@@ -478,7 +474,7 @@ Status UpdateWithoutRowIdRowInBtrees(TransactionWriter& writer, const CatalogSna
       }
       if (!*deleted) {
         return std::unexpected(
-            WithoutRowIdError(ErrorCode::Corruption, "old WITHOUT ROWID secondary key missing"));
+            Error::Create(ErrorCode::Corruption, "old WITHOUT ROWID secondary key missing"));
       }
     }
     if (new_encoded.has_value()) {
@@ -519,7 +515,7 @@ Status UpdateWithoutRowIdRowInBtrees(TransactionWriter& writer, const CatalogSna
   }
   if (!*deleted) {
     return std::unexpected(
-        WithoutRowIdError(ErrorCode::Corruption, "old WITHOUT ROWID primary key missing"));
+        Error::Create(ErrorCode::Corruption, "old WITHOUT ROWID primary key missing"));
   }
   return pk_writer->InsertEncoded(new_pk_record->view());
 }
@@ -532,7 +528,7 @@ Result<std::optional<std::vector<SqlValue>>> FindWithoutRowIdSecondaryConflictPk
   const auto pk_id = catalog.primary_key_index(table_id);
   if (!pk_id.has_value()) {
     return std::unexpected(
-        WithoutRowIdError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
+        Error::Create(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
   }
   const CatalogIndex& pk_idx = catalog.index(*pk_id);
   const CatalogIndex& sec_idx = catalog.index(sec_idx_id);
@@ -541,8 +537,8 @@ Result<std::optional<std::vector<SqlValue>>> FindWithoutRowIdSecondaryConflictPk
   }
   if (sec_idx.partial_predicate.has_value()) {
     if (!eval_expr) {
-      return std::unexpected(WithoutRowIdError(
-          ErrorCode::Internal, "partial index expression evaluator is unavailable"));
+      return std::unexpected(
+          Error::Create(ErrorCode::Internal, "partial index expression evaluator is unavailable"));
     }
     auto pred = eval_expr(*sec_idx.partial_predicate);
     if (!pred.has_value()) {
@@ -560,14 +556,14 @@ Result<std::optional<std::vector<SqlValue>>> FindWithoutRowIdSecondaryConflictPk
     if (const auto* col_id = std::get_if<ColumnId>(&term.target); col_id != nullptr) {
       if (col_id->value >= candidate_row_vals.size()) {
         return std::unexpected(
-            WithoutRowIdError(ErrorCode::Corruption, "WITHOUT ROWID index column out of range"));
+            Error::Create(ErrorCode::Corruption, "WITHOUT ROWID index column out of range"));
       }
       val = candidate_row_vals[col_id->value].Clone();
     } else if (const auto* expr_ref = std::get_if<SchemaExpression>(&term.target);
                expr_ref != nullptr) {
       if (!eval_expr) {
         return std::unexpected(
-            WithoutRowIdError(ErrorCode::Internal, "index expression evaluator is unavailable"));
+            Error::Create(ErrorCode::Internal, "index expression evaluator is unavailable"));
       }
       auto ev = eval_expr(*expr_ref);
       if (!ev.has_value()) {
@@ -614,7 +610,7 @@ Result<std::optional<std::vector<SqlValue>>> FindWithoutRowIdSecondaryConflictPk
     const auto* pk_col = std::get_if<ColumnId>(&pk_idx.terms[p].target);
     if (pk_col == nullptr || pk_col->value >= table.columns.size()) {
       return std::unexpected(
-          WithoutRowIdError(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range"));
+          Error::Create(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range"));
     }
     std::optional<std::size_t> matched_slot;
     for (std::size_t t = 0U; t < sec_idx.terms.size(); ++t) {
@@ -627,7 +623,7 @@ Result<std::optional<std::vector<SqlValue>>> FindWithoutRowIdSecondaryConflictPk
       }
     }
     if (!matched_slot.has_value() || *matched_slot >= decoded->size()) {
-      return std::unexpected(WithoutRowIdError(
+      return std::unexpected(Error::Create(
           ErrorCode::Corruption, "WITHOUT ROWID secondary index missing primary key suffix"));
     }
     SqlValue v = (*decoded)[*matched_slot].Clone();
@@ -649,14 +645,14 @@ Result<std::string> BuildWithoutRowIdPkWhereClause(const CatalogTable& table,
                                                    std::span<const SqlValue> pk_values) {
   if (pk_values.size() != pk_idx.key_term_count) {
     return std::unexpected(
-        WithoutRowIdError(ErrorCode::Internal, "WITHOUT ROWID primary key value count mismatch"));
+        Error::Create(ErrorCode::Internal, "WITHOUT ROWID primary key value count mismatch"));
   }
   std::string out;
   for (std::size_t t = 0U; t < pk_idx.key_term_count; ++t) {
     const auto* col_id = std::get_if<ColumnId>(&pk_idx.terms[t].target);
     if (col_id == nullptr || col_id->value >= table.columns.size()) {
       return std::unexpected(
-          WithoutRowIdError(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range"));
+          Error::Create(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range"));
     }
     if (t > 0U) {
       out.append(" AND ");

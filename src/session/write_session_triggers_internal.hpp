@@ -20,7 +20,6 @@ namespace modern_sqlite::session_detail::trigger_internal {
 
 inline constexpr std::size_t kMaxTriggerDepth = 1000U;
 
-[[nodiscard]] Error TriggerError(ErrorCode code, std::string message);
 [[nodiscard]] inline std::string QuoteIdent(std::string_view name) {
   return QuoteSqlIdentifier(name);
 }

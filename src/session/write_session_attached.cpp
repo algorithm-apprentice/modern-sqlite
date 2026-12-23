@@ -13,10 +13,6 @@ namespace {
 
 inline constexpr std::size_t kMaximumAttachedDatabases = 62U;
 
-[[nodiscard]] Error AttachedError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 [[nodiscard]] Result<std::unique_ptr<AttachedDatabaseSlot>> OpenDatabaseSlot(
     std::uint16_t database_index, std::string schema_name, std::string file_path,
     const std::atomic<bool>* interrupt_flag) {
@@ -230,16 +226,16 @@ Status AttachedDatabaseManager::EnsureTempDatabase(bool in_explicit_tx,
 Status AttachedDatabaseManager::Attach(std::string_view file_path, std::string_view schema_name,
                                        const std::atomic<bool>* interrupt_flag) {
   if (schema_name.empty()) {
-    return std::unexpected(AttachedError(ErrorCode::Generic, "invalid ATTACH schema name"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "invalid ATTACH schema name"));
   }
   if (CatalogNamesEqual(schema_name, "main") || CatalogNamesEqual(schema_name, "temp") ||
       FindBySchemaName(schema_name) != nullptr) {
-    return std::unexpected(AttachedError(
+    return std::unexpected(Error::Create(
         ErrorCode::Generic, "database " + std::string{schema_name} + " is already in use"));
   }
   if (attached_.size() >= kMaximumAttachedDatabases) {
     return std::unexpected(
-        AttachedError(ErrorCode::Generic, "too many attached databases - max 62"));
+        Error::Create(ErrorCode::Generic, "too many attached databases - max 62"));
   }
   const std::uint16_t db_index = next_attached_index_++;
   auto opened =
@@ -254,7 +250,7 @@ Status AttachedDatabaseManager::Attach(std::string_view file_path, std::string_v
 Status AttachedDatabaseManager::Detach(std::string_view schema_name) {
   if (CatalogNamesEqual(schema_name, "main") || CatalogNamesEqual(schema_name, "temp")) {
     return std::unexpected(
-        AttachedError(ErrorCode::Generic, "cannot detach database " + std::string{schema_name}));
+        Error::Create(ErrorCode::Generic, "cannot detach database " + std::string{schema_name}));
   }
   for (auto it = attached_.begin(); it != attached_.end(); ++it) {
     if (CatalogNamesEqual((*it)->schema_name, schema_name)) {
@@ -263,7 +259,7 @@ Status AttachedDatabaseManager::Detach(std::string_view schema_name) {
     }
   }
   return std::unexpected(
-      AttachedError(ErrorCode::Generic, "no such database: " + std::string{schema_name}));
+      Error::Create(ErrorCode::Generic, "no such database: " + std::string{schema_name}));
 }
 
 void AttachedDatabaseManager::FillCatalogSources(std::vector<AttachedCatalogDatabase>& out) const {

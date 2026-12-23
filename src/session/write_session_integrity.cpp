@@ -34,10 +34,6 @@ using trigger_internal::QuoteIdent;
 using trigger_internal::RunReadOnlyQuery;
 using trigger_internal::SliceSpan;
 
-[[nodiscard]] Error PragmaError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 [[nodiscard]] bool IsFatalRuntimeError(ErrorCode code) noexcept {
   return code == ErrorCode::Interrupted || code == ErrorCode::OutOfMemory || code == ErrorCode::Io;
 }
@@ -157,7 +153,7 @@ class LiveIntegrityRunner final {
       } else {
         const auto tid = catalog_->FindTable(*target, database_index_);
         if (!tid.has_value()) {
-          return std::unexpected(PragmaError(ErrorCode::Generic, "no such table: " + *target));
+          return std::unexpected(Error::Create(ErrorCode::Generic, "no such table: " + *target));
         }
         if (auto st = CheckTableAndIndexes(*tid); !st.has_value()) {
           return std::unexpected(std::move(st.error()));
@@ -1209,7 +1205,7 @@ class LiveIntegrityRunner final {
     std::uint16_t database_index, BtreeDatabase* main_database) {
   if (pager.page_count() == 0U) {
     if (target.has_value() && !IsMainSchemaTableName(*target)) {
-      return std::unexpected(PragmaError(ErrorCode::Generic, "no such table: " + *target));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "no such table: " + *target));
     }
     return std::vector<std::string>{"ok"};
   }

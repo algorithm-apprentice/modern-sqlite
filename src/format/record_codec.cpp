@@ -87,10 +87,6 @@ struct RecordMeasurements {
   return format == RecordSchemaFormat::Four;
 }
 
-[[nodiscard]] Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  return Error::Make(code, message);
-}
-
 [[nodiscard]] Result<void> ValidateOptions(RecordCodecOptions options) {
   if (!IsValidSchemaFormat(options.schema_format)) {
     return std::unexpected(Error::Misuse("invalid record schema format"));
@@ -836,7 +832,8 @@ Result<std::optional<RecordColumnField>> RecordColumnLayout::field(std::size_t i
     return std::unexpected(Error::Misuse("column layout requires a record"));
   }
   if (index >= prepared_count_) {
-    return std::unexpected(MakeError(ErrorCode::OutOfRange, "column field index is out of range"));
+    return std::unexpected(
+        Error::Make(ErrorCode::OutOfRange, "column field index is out of range"));
   }
   Entry* const entries =
       prepared_count_ <= kInlineFieldCapacity ? inline_fields_.data() : overflow_fields_.data();
@@ -893,7 +890,8 @@ RecordCursor RecordView::cursor() const noexcept {
 
 Result<RecordFieldView> RecordView::field(std::size_t index) const {
   if (index >= field_count_) {
-    return std::unexpected(MakeError(ErrorCode::OutOfRange, "record field index is out of range"));
+    return std::unexpected(
+        Error::Make(ErrorCode::OutOfRange, "record field index is out of range"));
   }
 
   RecordCursor record_cursor = cursor();

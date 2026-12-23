@@ -24,19 +24,15 @@ using trigger_internal::QualifiedTargetSql;
 using trigger_internal::QuoteIdent;
 using trigger_internal::SliceSpan;
 
-Error AlterError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 Result<SyntaxTree> ParseAlterSql(Utf8View sql, std::string_view context) {
   auto parsed = ParseOne(sql);
   if (!parsed.has_value()) {
-    return std::unexpected(AlterError(
+    return std::unexpected(Error::Create(
         ErrorCode::Generic,
         std::string{context} + ": " + std::string{ParseErrorCodeName(parsed.error().code)}));
   }
   if (!parsed->tree.has_value()) {
-    return std::unexpected(AlterError(ErrorCode::Generic, std::string{context} + ": empty SQL"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, std::string{context} + ": empty SQL"));
   }
   return std::move(*parsed->tree);
 }
@@ -143,11 +139,11 @@ struct SpanReplacement {
     }
     if (!deduped.empty() && r.end > deduped.back().begin) {
       return std::unexpected(
-          AlterError(ErrorCode::Internal, "overlapping SQL rewrite spans during ALTER TABLE"));
+          Error::Create(ErrorCode::Internal, "overlapping SQL rewrite spans during ALTER TABLE"));
     }
     if (r.begin > r.end || r.end > sql.size()) {
       return std::unexpected(
-          AlterError(ErrorCode::Internal, "out-of-range SQL rewrite span during ALTER TABLE"));
+          Error::Create(ErrorCode::Internal, "out-of-range SQL rewrite span during ALTER TABLE"));
     }
     deduped.push_back(std::move(r));
   }

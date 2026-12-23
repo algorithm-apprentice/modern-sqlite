@@ -18,6 +18,7 @@ from tools.check_engineering_discipline import (
     check_production_function_line_limits,
     check_production_tu_line_limits,
     check_test_tu_line_limits,
+    check_single_canonical_owners,
 )
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -394,6 +395,49 @@ class CodebaseMapAndToolsCatalogTest(unittest.TestCase):
                 f".ignore must NOT hide critical file: {critical}",
             )
 
+
+
+class SingleCanonicalOwnerGuardTest(unittest.TestCase):
+    def test_current_repository_passes_single_canonical_owner_guard(self) -> None:
+        self.assertEqual([], check_single_canonical_owners())
+
+    def test_rejects_trivial_error_wrapper_and_duplicate_canonical_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            src = root / "src" / "example"
+            src.mkdir(parents=True)
+            (src / "bad.cpp").write_text(
+                "namespace {\n"
+                "[[nodiscard]] Error FooError(ErrorCode code, std::string msg) {\n"
+                "  return Error::Create(code, std::move(msg));\n"
+                "}\n"
+                "[[nodiscard]] bool AsciiEqualNoCase(std::string_view a, std::string_view b) {\n"
+                "  return false;\n"
+                "}\n"
+                "[[nodiscard]] std::string QuoteSqlIdent(std::string_view s) { return {}; }\n"
+                "}  // namespace\n",
+                encoding="utf-8",
+            )
+            violations = check_single_canonical_owners(root)
+            self.assertEqual(3, len(violations), violations)
+            joined = "\n".join(violations)
+            self.assertIn("FooError()", joined)
+            self.assertIn("AsciiEqualNoCase()", joined)
+            self.assertIn("QuoteSqlIdent()", joined)
+
+    def test_allows_domain_formatting_error_helper_and_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            src = root / "src" / "example"
+            src.mkdir(parents=True)
+            (src / "good.cpp").write_text(
+                "// Error Bad(ErrorCode c, std::string m) { return Error::Create(c, std::move(m)); }\n"
+                "[[nodiscard]] Error DomainError(std::string detail) {\n"
+                '  return Error::Create(ErrorCode::Corruption, "prefix: " + std::move(detail));\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual([], check_single_canonical_owners(root))
 
 if __name__ == "__main__":
     unittest.main()

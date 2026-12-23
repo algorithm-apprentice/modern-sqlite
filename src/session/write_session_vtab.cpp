@@ -40,10 +40,6 @@ namespace {
 
 constexpr std::size_t kMaxVirtualParameters = 32'766U;
 
-[[nodiscard]] Error VtabError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 using trigger_internal::DequoteIdent;
 using trigger_internal::SliceSpan;
 
@@ -86,7 +82,7 @@ struct CollectedVtabParameters {
     std::size_t assigned = 0U;
     if (token == "?") {
       if (next_index > kMaxVirtualParameters) {
-        return std::unexpected(VtabError(ErrorCode::Generic, "too many SQL variables"));
+        return std::unexpected(Error::Create(ErrorCode::Generic, "too many SQL variables"));
       }
       assigned = next_index++;
       if (assigned > out.names.size()) {
@@ -98,7 +94,7 @@ struct CollectedVtabParameters {
           std::from_chars(token.data() + 1U, token.data() + token.size(), parsed);
       if (ec != std::errc{} || ptr != token.data() + token.size() || parsed == 0U ||
           parsed > kMaxVirtualParameters) {
-        return std::unexpected(VtabError(ErrorCode::Generic, "invalid parameter number"));
+        return std::unexpected(Error::Create(ErrorCode::Generic, "invalid parameter number"));
       }
       assigned = parsed;
       if (assigned > out.names.size()) {
@@ -119,7 +115,7 @@ struct CollectedVtabParameters {
       }
       if (!found) {
         if (next_index > kMaxVirtualParameters) {
-          return std::unexpected(VtabError(ErrorCode::Generic, "too many SQL variables"));
+          return std::unexpected(Error::Create(ErrorCode::Generic, "too many SQL variables"));
         }
         assigned = next_index++;
         if (assigned > out.names.size()) {
@@ -235,7 +231,7 @@ struct CollectedVtabParameters {
                                                                   bool allow_null) {
   if (value.type() == SqlValueType::Null) {
     if (!allow_null) {
-      return std::unexpected(VtabError(ErrorCode::TypeMismatch, "datatype mismatch"));
+      return std::unexpected(Error::Create(ErrorCode::TypeMismatch, "datatype mismatch"));
     }
     return std::optional<std::int64_t>{};
   }
@@ -249,7 +245,7 @@ struct CollectedVtabParameters {
     if (std::isfinite(d) && d >= kMinInt64 && d < kMaxInt64PlusOne && std::trunc(d) == d) {
       return std::optional<std::int64_t>{static_cast<std::int64_t>(d)};
     }
-    return std::unexpected(VtabError(ErrorCode::TypeMismatch, "datatype mismatch"));
+    return std::unexpected(Error::Create(ErrorCode::TypeMismatch, "datatype mismatch"));
   }
   if (const auto tv = value.text_value(); tv.has_value()) {
     std::string_view sv = tv->bytes();
@@ -270,7 +266,7 @@ struct CollectedVtabParameters {
       return std::optional<std::int64_t>{parsed};
     }
   }
-  return std::unexpected(VtabError(ErrorCode::TypeMismatch, "datatype mismatch"));
+  return std::unexpected(Error::Create(ErrorCode::TypeMismatch, "datatype mismatch"));
 }
 
 [[nodiscard]] bool IsPendingDropped(const VirtualTableTransactionState& tx,
@@ -330,8 +326,8 @@ struct CollectedVtabParameters {
     const auto shadow_id = flush_ctx.catalog->FindTable(target_name, kMainDatabaseIndex);
     if (!shadow_id.has_value()) {
       return std::unexpected(
-          VtabError(ErrorCode::Corruption,
-                    "virtual table shadow table is missing: " + std::string{target_name}));
+          Error::Create(ErrorCode::Corruption,
+                        "virtual table shadow table is missing: " + std::string{target_name}));
     }
     const CatalogTable& shadow_tbl = flush_ctx.catalog->table(*shadow_id);
     CachedShadowTarget entry{
@@ -341,7 +337,7 @@ struct CollectedVtabParameters {
     if (shadow_tbl.without_rowid) {
       const auto pk_id = flush_ctx.catalog->primary_key_index(*shadow_id);
       if (!pk_id.has_value()) {
-        return std::unexpected(VtabError(
+        return std::unexpected(Error::Create(
             ErrorCode::Corruption,
             "WITHOUT ROWID shadow table missing primary key: " + std::string{target_name}));
       }
@@ -359,8 +355,8 @@ struct CollectedVtabParameters {
   const auto ensure_index_writer = [&](CachedShadowTarget& target) -> Result<IndexBtreeWriter*> {
     if (!target.index_writer.has_value()) {
       if (!target.pk_cmp.has_value()) {
-        return std::unexpected(
-            VtabError(ErrorCode::Internal, "WITHOUT ROWID shadow target missing comparison info"));
+        return std::unexpected(Error::Create(
+            ErrorCode::Internal, "WITHOUT ROWID shadow target missing comparison info"));
       }
       auto iw = flush_ctx.writer->OpenIndexBtree(PageNumber{target.table->root_page.value},
                                                  *target.pk_cmp);
@@ -394,8 +390,8 @@ struct CollectedVtabParameters {
 
     if (shadow_tbl.without_rowid) {
       if (target.pk_idx == nullptr || !target.pk_cmp.has_value()) {
-        return std::unexpected(
-            VtabError(ErrorCode::Internal, "WITHOUT ROWID shadow target metadata is incomplete"));
+        return std::unexpected(Error::Create(ErrorCode::Internal,
+                                             "WITHOUT ROWID shadow target metadata is incomplete"));
       }
       const CatalogIndex& pk_idx = *target.pk_idx;
       const IndexComparisonInfo& pk_cmp = *target.pk_cmp;
@@ -596,17 +592,18 @@ Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
   if (ctx.pager == nullptr || ctx.database == nullptr || ctx.writer == nullptr ||
       ctx.registrations == nullptr) {
     return std::unexpected(
-        VtabError(ErrorCode::Internal, "CREATE VIRTUAL TABLE context is incomplete"));
+        Error::Create(ErrorCode::Internal, "CREATE VIRTUAL TABLE context is incomplete"));
   }
 
   const auto module = ctx.registrations->FindModule(vtab.module_name);
   if (module == nullptr) {
-    return std::unexpected(VtabError(ErrorCode::Generic, "no such module: " + vtab.module_name));
+    return std::unexpected(
+        Error::Create(ErrorCode::Generic, "no such module: " + vtab.module_name));
   }
   if (!module->supports_create()) {
-    return std::unexpected(
-        VtabError(ErrorCode::Generic,
-                  "cannot create a virtual table from eponymous-only module " + vtab.module_name));
+    return std::unexpected(Error::Create(
+        ErrorCode::Generic,
+        "cannot create a virtual table from eponymous-only module " + vtab.module_name));
   }
 
   std::vector<std::string_view> arg_views;
@@ -643,7 +640,7 @@ Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
                              ctx.catalog->FindIndex(shadow_name, kMainDatabaseIndex).has_value() ||
                              ctx.catalog->FindVirtualTable(shadow_name).has_value();
       if (collision) {
-        return std::unexpected(VtabError(
+        return std::unexpected(Error::Create(
             ErrorCode::Generic,
             "error creating shadow table " + std::string{shadow_name} + ": table already exists"));
       }
@@ -682,7 +679,7 @@ Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
       const std::int64_t max_allowed =
           (std::numeric_limits<std::int64_t>::max)() - static_cast<std::int64_t>(extra_schema_rows);
       if (*max_rid >= max_allowed) {
-        return std::unexpected(VtabError(ErrorCode::Full, "database or disk is full"));
+        return std::unexpected(Error::Create(ErrorCode::Full, "database or disk is full"));
       }
       schema_rowid = *max_rid + 1;
     }
@@ -849,11 +846,12 @@ Result<std::unique_ptr<PreparedVirtualTableMutation>> MaybePrepareVirtualTableMu
                                         : &CoreVirtualTableRegistry();
   const auto inst = reg->FindConnectedTable(cvtab.name);
   if (inst == nullptr) {
-    return std::unexpected(VtabError(ErrorCode::Generic, "no such module: " + cvtab.module_name));
+    return std::unexpected(
+        Error::Create(ErrorCode::Generic, "no such module: " + cvtab.module_name));
   }
   if (!inst->supports_update()) {
     return std::unexpected(
-        VtabError(ErrorCode::ReadOnly, "table " + cvtab.name + " may not be modified"));
+        Error::Create(ErrorCode::ReadOnly, "table " + cvtab.name + " may not be modified"));
   }
 
   // Validate syntax/columns eagerly at Prepare() time (H3).
@@ -868,8 +866,8 @@ Result<std::unique_ptr<PreparedVirtualTableMutation>> MaybePrepareVirtualTableMu
   };
   if (const auto* ins = std::get_if<InsertStatement>(&tree.statement()); ins != nullptr) {
     if (!ins->returning.empty() || !ins->upserts.empty()) {
-      return std::unexpected(VtabError(ErrorCode::Generic,
-                                       "UPSERT and RETURNING are not supported on virtual tables"));
+      return std::unexpected(Error::Create(
+          ErrorCode::Generic, "UPSERT and RETURNING are not supported on virtual tables"));
     }
     std::vector<int> seen;
     for (const SourceSpan col_span : ins->columns) {
@@ -883,31 +881,32 @@ Result<std::unique_ptr<PreparedVirtualTableMutation>> MaybePrepareVirtualTableMu
       } else if (!schema.without_rowid && IsRowIdAliasName(*cname)) {
         mapped = -1;
       } else {
-        return std::unexpected(VtabError(ErrorCode::Generic,
-                                         "table " + cvtab.name + " has no column named " + *cname));
+        return std::unexpected(Error::Create(
+            ErrorCode::Generic, "table " + cvtab.name + " has no column named " + *cname));
       }
       if (std::ranges::contains(seen, mapped)) {
-        return std::unexpected(VtabError(ErrorCode::Generic, "duplicate column name: " + *cname));
+        return std::unexpected(
+            Error::Create(ErrorCode::Generic, "duplicate column name: " + *cname));
       }
       seen.push_back(mapped);
     }
   } else if (const auto* del = std::get_if<DeleteStatement>(&tree.statement()); del != nullptr) {
     if (!del->returning.empty()) {
       return std::unexpected(
-          VtabError(ErrorCode::Generic, "RETURNING is not supported on virtual tables"));
+          Error::Create(ErrorCode::Generic, "RETURNING is not supported on virtual tables"));
     }
     if (schema.without_rowid) {
-      return std::unexpected(
-          VtabError(ErrorCode::Generic, "DELETE is not supported on WITHOUT ROWID virtual tables"));
+      return std::unexpected(Error::Create(
+          ErrorCode::Generic, "DELETE is not supported on WITHOUT ROWID virtual tables"));
     }
   } else if (const auto* upd = std::get_if<UpdateStatement>(&tree.statement()); upd != nullptr) {
     if (!upd->returning.empty()) {
       return std::unexpected(
-          VtabError(ErrorCode::Generic, "RETURNING is not supported on virtual tables"));
+          Error::Create(ErrorCode::Generic, "RETURNING is not supported on virtual tables"));
     }
     if (schema.without_rowid) {
-      return std::unexpected(
-          VtabError(ErrorCode::Generic, "UPDATE is not supported on WITHOUT ROWID virtual tables"));
+      return std::unexpected(Error::Create(
+          ErrorCode::Generic, "UPDATE is not supported on WITHOUT ROWID virtual tables"));
     }
     for (const UpdateAssignment& assign : upd->assignments) {
       for (std::size_t ci = 0U; ci < assign.column_count(); ++ci) {
@@ -916,12 +915,12 @@ Result<std::unique_ptr<PreparedVirtualTableMutation>> MaybePrepareVirtualTableMu
           return std::unexpected(std::move(cname.error()));
         }
         if (!find_col_index(*cname).has_value() && !IsRowIdAliasName(*cname)) {
-          return std::unexpected(VtabError(ErrorCode::Generic, "no such column: " + *cname));
+          return std::unexpected(Error::Create(ErrorCode::Generic, "no such column: " + *cname));
         }
       }
       if (assign.is_column_list() && !assign.tuple_expressions.empty() &&
           assign.tuple_expressions.size() != assign.columns.size()) {
-        return std::unexpected(VtabError(
+        return std::unexpected(Error::Create(
             ErrorCode::Generic, std::to_string(assign.columns.size()) + " columns assigned " +
                                     std::to_string(assign.tuple_expressions.size()) + " values"));
       }
@@ -954,8 +953,8 @@ Result<std::unique_ptr<PreparedVirtualTableMutation>> MaybePrepareVirtualTableMu
         const auto subq_span = trigger_internal::UnwrappedSubquerySpan(tree, assign.expression);
         if (!subq_span.has_value()) {
           return std::unexpected(
-              VtabError(ErrorCode::Generic,
-                        std::to_string(assign.columns.size()) + " columns assigned 1 values"));
+              Error::Create(ErrorCode::Generic,
+                            std::to_string(assign.columns.size()) + " columns assigned 1 values"));
         }
         subq_groups.push_back(trigger_internal::SubqueryTupleGroup{
             .target_begin = 0U,
@@ -1003,7 +1002,7 @@ Result<std::unique_ptr<PreparedVirtualTableMutation>> MaybePrepareVirtualTableMu
       auto sb = BindStatement(std::move(*sp->tree), catalog, BindEnvOrCore(registrations),
                               BindOptions{}, trigger_bind_ctx);
       if (!sb.has_value()) {
-        return std::unexpected(VtabError(sb.error().base_error_code(), sb.error().detail));
+        return std::unexpected(Error::Create(sb.error().base_error_code(), sb.error().detail));
       }
       if (const auto* bsel = std::get_if<BoundSelect>(&*sb); bsel != nullptr) {
         if (auto ok = trigger_internal::ValidateBoundSelectHasNoAggOrWindow(
@@ -1125,7 +1124,8 @@ class VirtualTableMutationRunner final {
     if (const auto* upd = std::get_if<UpdateStatement>(&tree_.statement()); upd != nullptr) {
       return RunUpdate(*upd);
     }
-    return std::unexpected(VtabError(ErrorCode::Internal, "unsupported virtual table mutation"));
+    return std::unexpected(
+        Error::Create(ErrorCode::Internal, "unsupported virtual table mutation"));
   }
 
  private:
@@ -1219,11 +1219,13 @@ class VirtualTableMutationRunner final {
       } else if (!schema_.without_rowid && IsRowIdAliasName(*cname)) {
         mapped = -1;
       } else {
-        return std::unexpected(VtabError(ErrorCode::Generic, "table " + mutation_.table_name +
-                                                                 " has no column named " + *cname));
+        return std::unexpected(
+            Error::Create(ErrorCode::Generic,
+                          "table " + mutation_.table_name + " has no column named " + *cname));
       }
       if (std::ranges::contains(target_map, mapped)) {
-        return std::unexpected(VtabError(ErrorCode::Generic, "duplicate column name: " + *cname));
+        return std::unexpected(
+            Error::Create(ErrorCode::Generic, "duplicate column name: " + *cname));
       }
       target_map.push_back(mapped);
     }
@@ -1281,8 +1283,8 @@ class VirtualTableMutationRunner final {
       }
       if (!is_default_values && src_row.size() != target_map->size()) {
         return std::unexpected(
-            VtabError(ErrorCode::Generic, std::to_string(src_row.size()) + " values for " +
-                                              std::to_string(target_map->size()) + " columns"));
+            Error::Create(ErrorCode::Generic, std::to_string(src_row.size()) + " values for " +
+                                                  std::to_string(target_map->size()) + " columns"));
       }
       VirtualTableUpdateRequest req;
       req.kind = VirtualTableUpdateRequest::Kind::Insert;
@@ -1362,7 +1364,7 @@ class VirtualTableMutationRunner final {
       auto rid = ExtractRowIdArg(row[0], false);
       if (!rid.has_value() || !rid->has_value()) {
         return std::unexpected(
-            VtabError(ErrorCode::Generic, "DELETE on virtual table requires integer rowid"));
+            Error::Create(ErrorCode::Generic, "DELETE on virtual table requires integer rowid"));
       }
       VirtualTableUpdateRequest req;
       req.kind = VirtualTableUpdateRequest::Kind::Delete;
@@ -1390,7 +1392,7 @@ class VirtualTableMutationRunner final {
     if (!schema_.without_rowid && IsRowIdAliasName(*cname)) {
       return std::make_pair(-1, std::string{"rowid"});
     }
-    return std::unexpected(VtabError(ErrorCode::Generic, "no such column: " + *cname));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "no such column: " + *cname));
   }
 
   [[nodiscard]] Result<bool> CheckUpdateColumnAuth(const std::string& canonical_col) const {
@@ -1405,7 +1407,7 @@ class VirtualTableMutationRunner final {
         return false;
       }
       if (rc != kAuthOk) {
-        return std::unexpected(VtabError(ErrorCode::Authorization, "not authorized"));
+        return std::unexpected(Error::Create(ErrorCode::Authorization, "not authorized"));
       }
     }
     return true;
@@ -1451,7 +1453,7 @@ class VirtualTableMutationRunner final {
         }
       } else if (!assign.tuple_expressions.empty()) {
         if (assign.tuple_expressions.size() != assign.columns.size()) {
-          return std::unexpected(VtabError(
+          return std::unexpected(Error::Create(
               ErrorCode::Generic, std::to_string(assign.columns.size()) + " columns assigned " +
                                       std::to_string(assign.tuple_expressions.size()) + " values"));
         }
@@ -1465,8 +1467,8 @@ class VirtualTableMutationRunner final {
         const auto subq_span = trigger_internal::UnwrappedSubquerySpan(tree_, assign.expression);
         if (!subq_span.has_value()) {
           return std::unexpected(
-              VtabError(ErrorCode::Generic,
-                        std::to_string(assign.columns.size()) + " columns assigned 1 values"));
+              Error::Create(ErrorCode::Generic,
+                            std::to_string(assign.columns.size()) + " columns assigned 1 values"));
         }
         const std::size_t group_begin = plan.assign_targets.size();
         bool group_has_effective = false;
@@ -1565,9 +1567,9 @@ class VirtualTableMutationRunner final {
         return std::unexpected(std::move(sub.error()));
       }
       if (sub->column_names.size() != grp.target_count) {
-        return std::unexpected(VtabError(ErrorCode::Generic,
-                                         std::to_string(grp.target_count) + " columns assigned " +
-                                             std::to_string(sub->column_names.size()) + " values"));
+        return std::unexpected(Error::Create(
+            ErrorCode::Generic, std::to_string(grp.target_count) + " columns assigned " +
+                                    std::to_string(sub->column_names.size()) + " values"));
       }
       std::vector<SqlValue> grp_vals;
       if (grp.is_uncorrelated) {
@@ -1599,12 +1601,12 @@ class VirtualTableMutationRunner final {
       }
       if (row.size() < 1U + col_count_ + plan.scalar_exprs.size()) {
         return std::unexpected(
-            VtabError(ErrorCode::Internal, "unexpected UPDATE column projection width"));
+            Error::Create(ErrorCode::Internal, "unexpected UPDATE column projection width"));
       }
       auto old_rid = ExtractRowIdArg(row[0], false);
       if (!old_rid.has_value() || !old_rid->has_value()) {
         return std::unexpected(
-            VtabError(ErrorCode::Generic, "UPDATE on virtual table requires integer rowid"));
+            Error::Create(ErrorCode::Generic, "UPDATE on virtual table requires integer rowid"));
       }
       const std::int64_t old_rowid_val = **old_rid;
       std::vector<SqlValue> rhs_all(plan.assign_targets.size());
@@ -1822,19 +1824,19 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
   }
   if (ctx.catalog == nullptr || ctx.database == nullptr) {
     return std::unexpected(
-        VtabError(ErrorCode::Internal, "virtual table mutation context is incomplete"));
+        Error::Create(ErrorCode::Internal, "virtual table mutation context is incomplete"));
   }
   const VirtualTableRegistry* reg = ctx.registrations != nullptr
                                         ? ctx.registrations->virtual_table_registry()
                                         : &CoreVirtualTableRegistry();
   const auto vtab = reg->FindConnectedTable(mutation.table_name);
   if (vtab == nullptr) {
-    return std::unexpected(
-        VtabError(ErrorCode::Generic, "virtual table is not connected: " + mutation.table_name));
+    return std::unexpected(Error::Create(ErrorCode::Generic,
+                                         "virtual table is not connected: " + mutation.table_name));
   }
   if (!vtab->supports_update()) {
-    return std::unexpected(
-        VtabError(ErrorCode::ReadOnly, "table " + mutation.table_name + " may not be modified"));
+    return std::unexpected(Error::Create(ErrorCode::ReadOnly,
+                                         "table " + mutation.table_name + " may not be modified"));
   }
   if (auto enlisted = EnlistVirtualTable(ctx.tx_state, vtab); !enlisted.has_value()) {
     return std::unexpected(std::move(enlisted.error()));
@@ -1857,7 +1859,7 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
     auto parsed = ParseOne(Utf8View{mutation.sql_text});
     if (!parsed.has_value() || !parsed->tree.has_value()) {
       return std::unexpected(
-          VtabError(ErrorCode::Internal, "failed to re-parse virtual table mutation"));
+          Error::Create(ErrorCode::Internal, "failed to re-parse virtual table mutation"));
     }
     fallback_tree.emplace(std::move(*parsed->tree));
     active_tree = &*fallback_tree;

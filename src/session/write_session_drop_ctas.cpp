@@ -27,10 +27,6 @@ namespace {
 
 using trigger_internal::QualifiedTargetSql;
 
-[[nodiscard]] Error DdlError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 [[nodiscard]] Status DeleteMatchingRowsByTextColumn(
     BtreeDatabase& database, TransactionWriter& writer, const CatalogSnapshot& catalog,
     std::uint16_t database_index, std::string_view table_name, std::size_t col_index,
@@ -244,14 +240,14 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
       if (drop.virtual_table_id.has_value()) {
         mod_name = ctx.current_catalog->virtual_table(*drop.virtual_table_id).module_name;
       }
-      return std::unexpected(
-          DdlError(ErrorCode::Generic, mod_name.empty()
-                                           ? "no such module for virtual table " + drop.object_name
-                                           : "no such module: " + mod_name));
+      return std::unexpected(Error::Create(
+          ErrorCode::Generic, mod_name.empty()
+                                  ? "no such module for virtual table " + drop.object_name
+                                  : "no such module: " + mod_name));
     }
     if (vtab->has_open_cursors()) {
       return std::unexpected(
-          DdlError(ErrorCode::Locked, "database table is locked: " + drop.object_name));
+          Error::Create(ErrorCode::Locked, "database table is locked: " + drop.object_name));
     }
     if (vtab->uses_shadow_tables()) {
       const VirtualTableShadowPersistence shadow = vtab->shadow_persistence();
@@ -491,7 +487,8 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
     return {};
   }
   if (select_vm == nullptr) {
-    return std::unexpected(DdlError(ErrorCode::Internal, "CTAS requires a compiled SELECT VM"));
+    return std::unexpected(
+        Error::Create(ErrorCode::Internal, "CTAS requires a compiled SELECT VM"));
   }
   if (ctx.pager->page_count() == 0U) {
     if (auto init = ctx.writer->InitializeDatabase(); !init.has_value()) {
@@ -522,7 +519,7 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
         return std::unexpected(std::move(max_rid.error()));
       }
       if (*max_rid == (std::numeric_limits<std::int64_t>::max)()) {
-        return std::unexpected(DdlError(ErrorCode::Full, "database or disk is full"));
+        return std::unexpected(Error::Create(ErrorCode::Full, "database or disk is full"));
       }
       schema_rowid = *max_rid + 1;
     }
@@ -598,7 +595,7 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
     const std::span<const SqlValue> src_row = select_vm->row();
     if (src_row.size() != ctas.columns.size()) {
       return std::unexpected(
-          DdlError(ErrorCode::Internal, "CTAS result column count mismatch during execution"));
+          Error::Create(ErrorCode::Internal, "CTAS result column count mismatch during execution"));
     }
     coerced_row.clear();
     coerced_row.reserve(src_row.size());
@@ -620,7 +617,7 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
       return std::unexpected(std::move(encoded.error()));
     }
     if (next_rowid == (std::numeric_limits<std::int64_t>::max)()) {
-      return std::unexpected(DdlError(ErrorCode::Full, "database or disk is full"));
+      return std::unexpected(Error::Create(ErrorCode::Full, "database or disk is full"));
     }
     ++next_rowid;
     if (auto ins = dest_table->Insert(next_rowid, encoded->view(), BtreeInsertMode::InsertOnly);
@@ -691,7 +688,7 @@ namespace {
 
 Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& ctx) {
   if (ctx.database == nullptr || ctx.writer == nullptr || ctx.current_catalog == nullptr) {
-    return std::unexpected(DdlError(ErrorCode::Internal, "REINDEX context is incomplete"));
+    return std::unexpected(Error::Create(ErrorCode::Internal, "REINDEX context is incomplete"));
   }
   if (reindex.indexes.empty()) {
     return {};
@@ -726,7 +723,7 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
       }
       if (target_db == nullptr || target_writer == nullptr) {
         return std::unexpected(
-            DdlError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
+            Error::Create(ErrorCode::ReadOnly, "attempt to write a readonly database"));
       }
     }
 
@@ -780,7 +777,7 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
         } else if (std::holds_alternative<RowIdIndexTerm>(term.target)) {
           if (!rowid_ref.has_value()) {
             return std::unexpected(
-                DdlError(ErrorCode::Generic, "REINDEX cannot reference shadowed rowid"));
+                Error::Create(ErrorCode::Generic, "REINDEX cannot reference shadowed rowid"));
           }
           sql.append(*rowid_ref);
         } else {
@@ -914,8 +911,8 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
         }
         if (!any_null &&
             compare_entries(prev, curr, idx.key_term_count) == std::weak_ordering::equivalent) {
-          return std::unexpected(DdlError(ErrorCode::Constraint,
-                                          "UNIQUE constraint failed: index '" + idx.name + "'"));
+          return std::unexpected(Error::Create(
+              ErrorCode::Constraint, "UNIQUE constraint failed: index '" + idx.name + "'"));
         }
       }
     }

@@ -51,10 +51,6 @@ struct ByteRange {
   std::size_t end = 0;
 };
 
-[[nodiscard]] Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  return Error::Make(code, message);
-}
-
 [[nodiscard]] bool IsContinuation(std::uint8_t value) noexcept {
   return value >= 0x80U && value <= 0xbfU;
 }
@@ -1501,7 +1497,7 @@ Result<StorageInspectionReport> InspectDatabase(Vfs& vfs, std::string_view path,
         const DatabaseHeader* header = (*pager)->header();
         if (header == nullptr) {
           return std::unexpected(
-              MakeError(ErrorCode::Internal, "nonempty snapshot has no database header"));
+              Error::Make(ErrorCode::Internal, "nonempty snapshot has no database header"));
         }
         auto schema_format = NormalizeSchemaFormat(header->schema_format());
         if (!schema_format.has_value()) {

@@ -33,10 +33,6 @@ struct JsonbHeader {
   std::size_t payload_size = 0U;
 };
 
-[[nodiscard]] Error JsonbError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 [[nodiscard]] constexpr std::byte MakeHeaderByte(unsigned int size_code,
                                                  std::uint8_t type) noexcept {
   const unsigned int raw = (size_code << 4U) | static_cast<unsigned int>(type);
@@ -577,7 +573,7 @@ void WriteJsonbStringElement(MutableByteView dst, std::size_t& pos, std::string_
 
 [[nodiscard]] Status CheckedAddSize(std::size_t& total, std::size_t delta, std::size_t max_bytes) {
   if (delta > max_bytes || total > max_bytes - delta) {
-    return std::unexpected(JsonbError(ErrorCode::TooLarge, "string or blob too big"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
   }
   total += delta;
   return {};
@@ -750,7 +746,7 @@ Result<ByteBuffer> EncodeJsonb(const JsonDocument& doc, std::uint32_t root_id,
   while (!measure_stack.empty()) {
     MeasureFrame& frame = measure_stack.back();
     if (measure_stack.size() > kJsonMaxDepth) {
-      return std::unexpected(JsonbError(ErrorCode::Generic, "JSON nesting too deep"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "JSON nesting too deep"));
     }
     const JsonNode& node = doc.nodes[frame.node_id];
     if (node.kind == JsonNodeKind::Array) {
@@ -762,7 +758,7 @@ Result<ByteBuffer> EncodeJsonb(const JsonDocument& doc, std::uint32_t root_id,
       const std::size_t payload_sz = frame.payload_acc;
       const std::size_t hdr_sz = JsonbHeaderSize(payload_sz);
       if (payload_sz > limit || hdr_sz > limit - payload_sz) {
-        return std::unexpected(JsonbError(ErrorCode::TooLarge, "string or blob too big"));
+        return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
       }
       const std::size_t elem_sz = hdr_sz + payload_sz;
       payload_sizes[frame.node_id] = payload_sz;
@@ -789,7 +785,7 @@ Result<ByteBuffer> EncodeJsonb(const JsonDocument& doc, std::uint32_t root_id,
       const std::size_t payload_sz = frame.payload_acc;
       const std::size_t hdr_sz = JsonbHeaderSize(payload_sz);
       if (payload_sz > limit || hdr_sz > limit - payload_sz) {
-        return std::unexpected(JsonbError(ErrorCode::TooLarge, "string or blob too big"));
+        return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
       }
       const std::size_t elem_sz = hdr_sz + payload_sz;
       payload_sizes[frame.node_id] = payload_sz;
@@ -830,7 +826,7 @@ Result<ByteBuffer> EncodeJsonb(const JsonDocument& doc, std::uint32_t root_id,
     }
     const std::size_t hdr_sz = JsonbHeaderSize(payload_sz);
     if (payload_sz > limit || hdr_sz > limit - payload_sz) {
-      return std::unexpected(JsonbError(ErrorCode::TooLarge, "string or blob too big"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
     }
     const std::size_t elem_sz = hdr_sz + payload_sz;
     payload_sizes[frame.node_id] = payload_sz;
@@ -936,7 +932,7 @@ Result<ByteBuffer> EncodeJsonb(const JsonDocument& doc, std::uint32_t root_id,
 Result<std::string> EncodeJsonbStringElement(std::string_view text, ByteCount max_bytes) {
   const std::size_t total = JsonbStringElementSize(text);
   if (total > max_bytes.value()) {
-    return std::unexpected(JsonbError(ErrorCode::TooLarge, "string or blob too big"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
   }
   ByteBuffer buf{ByteCount{total}};
   std::size_t pos = 0U;
@@ -966,7 +962,7 @@ Result<ByteBuffer> SqlValueToJsonb(const SqlValue& value, ByteCount max_bytes) {
       }
       const std::size_t total = JsonbStringElementSize(text);
       if (total > max_bytes.value()) {
-        return std::unexpected(JsonbError(ErrorCode::TooLarge, "string or blob too big"));
+        return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
       }
       ByteBuffer buf{ByteCount{total}};
       std::size_t pos = 0U;
@@ -976,14 +972,15 @@ Result<ByteBuffer> SqlValueToJsonb(const SqlValue& value, ByteCount max_bytes) {
     case SqlValueType::Blob: {
       const ByteView blob = value.blob_value().value_or(ByteView{});
       if (!IsSuperficialJsonb(blob)) {
-        return std::unexpected(JsonbError(ErrorCode::Generic, "JSON cannot hold BLOB values"));
+        return std::unexpected(Error::Create(ErrorCode::Generic, "JSON cannot hold BLOB values"));
       }
       auto decoded = DecodeJsonb(blob);
       if (!decoded.has_value()) {
-        return std::unexpected(JsonbError(ErrorCode::Generic, std::move(decoded.error().message)));
+        return std::unexpected(
+            Error::Create(ErrorCode::Generic, std::move(decoded.error().message)));
       }
       if (blob.size() > max_bytes.value()) {
-        return std::unexpected(JsonbError(ErrorCode::TooLarge, "string or blob too big"));
+        return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
       }
       return ByteBuffer::CopyOf(blob);
     }
@@ -996,7 +993,7 @@ Result<ByteBuffer> WrapJsonbContainer(std::string_view payload_bytes, bool is_ob
   const std::size_t hdr_size = JsonbHeaderSize(payload_bytes.size());
   if (payload_bytes.size() > max_bytes.value() ||
       hdr_size > max_bytes.value() - payload_bytes.size()) {
-    return std::unexpected(JsonbError(ErrorCode::TooLarge, "string or blob too big"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
   }
   std::string header;
   header.reserve(hdr_size);

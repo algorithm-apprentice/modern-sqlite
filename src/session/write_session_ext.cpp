@@ -72,10 +72,6 @@ constexpr int kAuthDropVtable = 30;
 constexpr int kAuthFunction = 31;
 constexpr int kAuthSavepoint = 32;
 
-[[nodiscard]] Error ExtError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 [[nodiscard]] std::string SchemaNameForDatabaseIndex(const CatalogSnapshot& catalog,
                                                      std::uint16_t db_index) {
   if (db_index == kMainDatabaseIndex) {
@@ -118,14 +114,14 @@ constexpr int kAuthSavepoint = 32;
     const int rc = CallAuthorizer(authorizer, kAuthFunction, nullptr, fn.name.c_str(), nullptr,
                                   trigger_or_view);
     if (rc != kAuthOk) {
-      return std::unexpected(ExtError(ErrorCode::Authorization, "not authorized"));
+      return std::unexpected(Error::Create(ErrorCode::Authorization, "not authorized"));
     }
   }
   for (const BoundAggregateFunction& fn : agg_fns) {
     const int rc = CallAuthorizer(authorizer, kAuthFunction, nullptr, fn.name.c_str(), nullptr,
                                   trigger_or_view);
     if (rc != kAuthOk) {
-      return std::unexpected(ExtError(ErrorCode::Authorization, "not authorized"));
+      return std::unexpected(Error::Create(ErrorCode::Authorization, "not authorized"));
     }
   }
   return kAuthOk;
@@ -141,7 +137,7 @@ constexpr int kAuthSavepoint = 32;
       return session_detail::AuthorizationOutcome::IgnoreStatement;
     }
     if (rc != kAuthOk) {
-      return std::unexpected(ExtError(ErrorCode::Authorization, "not authorized"));
+      return std::unexpected(Error::Create(ErrorCode::Authorization, "not authorized"));
     }
   }
   if (auto fn_ok = AuthorizeFunctions(authorizer, select.functions(), select.aggregate_functions(),
@@ -298,8 +294,8 @@ constexpr int kAuthSavepoint = 32;
           col_decisions[col_idx] = decision;
           if (decision != kAuthOk && decision != kAuthIgnore) {
             return std::unexpected(
-                ExtError(ErrorCode::Authorization,
-                         "access to " + resolved->first + "." + col_name + " is prohibited"));
+                Error::Create(ErrorCode::Authorization,
+                              "access to " + resolved->first + "." + col_name + " is prohibited"));
           }
         } else {
           col_decisions[col_idx] = kAuthOk;
@@ -321,8 +317,8 @@ constexpr int kAuthSavepoint = 32;
           select.MaskColumnExpressionToNull(
               BoundExpressionId{static_cast<std::uint32_t>(expr_idx)});
         } else if (rc != kAuthOk) {
-          return std::unexpected(ExtError(ErrorCode::Authorization,
-                                          "access to " + resolved->first + ".rowid is prohibited"));
+          return std::unexpected(Error::Create(
+              ErrorCode::Authorization, "access to " + resolved->first + ".rowid is prohibited"));
         }
       }
     }
@@ -341,8 +337,8 @@ constexpr int kAuthSavepoint = 32;
       const int rc = CallAuthorizer(authorizer, kAuthRead, resolved->first.c_str(), "",
                                     resolved->second.c_str(), opts.trigger_or_view);
       if (rc != kAuthOk && rc != kAuthIgnore) {
-        return std::unexpected(
-            ExtError(ErrorCode::Authorization, "access to " + resolved->first + " is prohibited"));
+        return std::unexpected(Error::Create(ErrorCode::Authorization,
+                                             "access to " + resolved->first + " is prohibited"));
       }
     }
   }
@@ -370,7 +366,7 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
     if (rc == kAuthIgnore) {
       return AuthorizationOutcome::IgnoreStatement;
     }
-    return std::unexpected(ExtError(ErrorCode::Authorization, "not authorized"));
+    return std::unexpected(Error::Create(ErrorCode::Authorization, "not authorized"));
   };
 
   if (auto* sel = std::get_if<BoundSelect>(&statement); sel != nullptr) {
@@ -403,7 +399,7 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
           std::string msg = "access to ";
           msg.append(tbl).push_back('.');
           msg.append(col_name).append(" is prohibited");
-          return std::unexpected(ExtError(ErrorCode::Authorization, std::move(msg)));
+          return std::unexpected(Error::Create(ErrorCode::Authorization, std::move(msg)));
         }
       }
       if (!clause.is_do_update) {
@@ -873,7 +869,7 @@ Result<AuthorizationOutcome> AuthorizeSyntaxDmlStatement(
     if (rc == kAuthIgnore) {
       return AuthorizationOutcome::IgnoreStatement;
     }
-    return std::unexpected(ExtError(ErrorCode::Authorization, "not authorized"));
+    return std::unexpected(Error::Create(ErrorCode::Authorization, "not authorized"));
   };
 
   const auto qualified_from = [&](const ResolvedDmlTarget& target) -> std::string {
@@ -1163,7 +1159,7 @@ Result<AuthorizationOutcome> AuthorizeSyntaxDmlStatement(
 Status ValidateParameterCountLimit(const SessionLimitsState& limits, std::size_t parameter_count) {
   const int var_limit = limits.Get(WriteSession::LimitId::VariableNumber);
   if (var_limit >= 0 && std::cmp_greater(parameter_count, var_limit)) {
-    return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "too many SQL variables"));
   }
   return {};
 }
@@ -1184,16 +1180,17 @@ namespace {
                                    ? fns[call->function.value()].name
                                    : std::string{"function"};
       return std::unexpected(
-          ExtError(ErrorCode::Generic, "too many arguments on function " + name));
+          Error::Create(ErrorCode::Generic, "too many arguments on function " + name));
     }
     if (const auto* coal = std::get_if<BoundCoalesceExpression>(&expr.payload);
         coal != nullptr && coal->arguments.size() > max_args) {
       return std::unexpected(
-          ExtError(ErrorCode::Generic, "too many arguments on function coalesce"));
+          Error::Create(ErrorCode::Generic, "too many arguments on function coalesce"));
     }
     if (const auto* cond = std::get_if<BoundConditionalExpression>(&expr.payload);
         cond != nullptr && cond->arguments.size() > max_args) {
-      return std::unexpected(ExtError(ErrorCode::Generic, "too many arguments on function iif"));
+      return std::unexpected(
+          Error::Create(ErrorCode::Generic, "too many arguments on function iif"));
     }
   }
   return {};
@@ -1208,7 +1205,7 @@ Status ValidateSelectLimits(const SessionLimitsState& limits, const BoundSelect&
                                            ? (sel.parameters().size() - synthetic_parameter_count)
                                            : 0U;
   if (var_limit >= 0 && std::cmp_greater(effective_params, var_limit)) {
-    return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "too many SQL variables"));
   }
   const int fn_arg_limit = limits.Get(WriteSession::LimitId::FunctionArg);
   if (fn_arg_limit >= 0 && sel.max_scalar_arg_count() > static_cast<std::size_t>(fn_arg_limit))
@@ -1228,7 +1225,7 @@ Status ValidateSelectLimits(const SessionLimitsState& limits, const BoundSelect&
                                      ? agg_fns[inv.function.value()].name
                                      : std::string{"aggregate"};
         return std::unexpected(
-            ExtError(ErrorCode::Generic, "too many arguments on function " + name));
+            Error::Create(ErrorCode::Generic, "too many arguments on function " + name));
       }
     }
   }
@@ -1259,7 +1256,7 @@ Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStat
   }
   if (const auto* ins = std::get_if<BoundInsert>(&statement); ins != nullptr) {
     if (exceeds_var_limit(ins->parameters().size())) {
-      return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "too many SQL variables"));
     }
     if (auto st = check_exprs(ins->expressions(), ins->functions()); !st.has_value()) {
       return st;
@@ -1269,7 +1266,7 @@ Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStat
     }
   } else if (const auto* upd = std::get_if<BoundUpdate>(&statement); upd != nullptr) {
     if (exceeds_var_limit(upd->parameters().size())) {
-      return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "too many SQL variables"));
     }
     if (auto st = check_exprs(upd->expressions(), upd->functions()); !st.has_value()) {
       return st;
@@ -1279,7 +1276,7 @@ Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStat
     }
   } else if (const auto* del = std::get_if<BoundDelete>(&statement); del != nullptr) {
     if (exceeds_var_limit(del->parameters().size())) {
-      return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "too many SQL variables"));
     }
     if (auto st = check_exprs(del->expressions(), del->functions()); !st.has_value()) {
       return st;
@@ -1305,7 +1302,7 @@ Status CheckNonVmProgressHook(const VmProgressHandler& handler) {
   void* const ud = handler.user_data;
   if (cb != nullptr && handler.interval > 0U) {
     if (cb(ud) != 0) {
-      return std::unexpected(ExtError(ErrorCode::Interrupted, "interrupted"));
+      return std::unexpected(Error::Create(ErrorCode::Interrupted, "interrupted"));
     }
   }
   return {};
@@ -1315,7 +1312,7 @@ Status InvokeCommitHookIfSet(const SessionTransactionHooks& hooks) {
   const auto cb = hooks.commit_callback;
   void* const ud = hooks.commit_user_data;
   if (cb != nullptr && cb(ud) != 0) {
-    return std::unexpected(ExtError(ErrorCode::Constraint, "constraint failed"));
+    return std::unexpected(Error::Create(ErrorCode::Constraint, "constraint failed"));
   }
   return {};
 }

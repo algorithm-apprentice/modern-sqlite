@@ -29,7 +29,7 @@
 namespace modern_sqlite::btree_internal {
 
 [[nodiscard]] inline Error MovedFromCursor() noexcept {
-  return MakeCursorError(ErrorCode::Misuse, "operation on a moved-from B-tree cursor");
+  return Error::Make(ErrorCode::Misuse, "operation on a moved-from B-tree cursor");
 }
 
 class CursorCore final : public CursorState {
@@ -79,20 +79,19 @@ class CursorCore final : public CursorState {
       RecordCodecOptions options = {}) {
     Pager& pager = database.pager();
     if (!pager.in_read_transaction()) {
-      return std::unexpected(MakeCursorError(
-          ErrorCode::Misuse, "opening a B-tree cursor requires a read transaction"));
+      return std::unexpected(
+          Error::Make(ErrorCode::Misuse, "opening a B-tree cursor requires a read transaction"));
     }
     if (root_page.value() == 0) {
-      return std::unexpected(
-          MakeCursorError(ErrorCode::Misuse, "B-tree root page zero is invalid"));
+      return std::unexpected(Error::Make(ErrorCode::Misuse, "B-tree root page zero is invalid"));
     }
 
     const std::uint64_t data_version = pager.data_version();
     if (pager.page_count() == 0) {
       if (!table || root_page != PageNumber{1}) {
         return std::unexpected(
-            MakeCursorError(ErrorCode::Corruption,
-                            "an empty database contains only an empty table root at page one"));
+            Error::Make(ErrorCode::Corruption,
+                        "an empty database contains only an empty table root at page one"));
       }
       return std::make_unique<Impl>(database, root_page, table, data_version, std::nullopt, true,
                                     std::nullopt, RecordCodecOptions{});
@@ -101,7 +100,7 @@ class CursorCore final : public CursorState {
     const DatabaseHeader* header = pager.header();
     if (header == nullptr) {
       return std::unexpected(
-          MakeCursorError(ErrorCode::Corruption, "nonempty database is missing its header"));
+          Error::Make(ErrorCode::Corruption, "nonempty database is missing its header"));
     }
     auto geometry = BtreePageGeometry::Create(header->page_size(), header->usable_size());
     if (!geometry.has_value()) {
@@ -375,7 +374,7 @@ class CursorCore final : public CursorState {
   [[nodiscard]] Result<int> MoveToIndexKey(CompareCellFn&& compare_cell) {
     if (table_) {
       return std::unexpected(
-          MakeCursorError(ErrorCode::Misuse, "index positioning requires an index cursor"));
+          Error::Make(ErrorCode::Misuse, "index positioning requires an index cursor"));
     }
     auto ready = ResetToRoot();
     if (!ready.has_value()) {
