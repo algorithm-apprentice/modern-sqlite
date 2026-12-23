@@ -37,14 +37,8 @@ constexpr std::uint32_t kFts5OrderRankAsc = 1U << 2U;
 constexpr std::uint32_t kFts5OrderRankDesc = 1U << 3U;
 constexpr std::uint32_t kFts5OrderRowidDesc = 1U << 4U;
 
-[[nodiscard]] bool AsciiEqualNoCase(std::string_view a, std::string_view b) noexcept {
-  return EqualAsciiCaseInsensitive(a, b);
-}
-
-[[nodiscard]] std::string_view TrimAscii(std::string_view s) noexcept { return TrimAsciiSpace(s); }
-
 [[nodiscard]] std::string UnquoteValue(std::string_view raw) {
-  raw = TrimAscii(raw);
+  raw = TrimAsciiSpace(raw);
   if (raw.size() >= 2U &&
       ((raw.front() == '\'' && raw.back() == '\'') || (raw.front() == '"' && raw.back() == '"') ||
        (raw.front() == '`' && raw.back() == '`') || (raw.front() == '[' && raw.back() == ']'))) {
@@ -161,7 +155,7 @@ constexpr std::uint32_t kFts5OrderRowidDesc = 1U << 4U;
     if (!tv.has_value()) {
       return std::nullopt;
     }
-    std::string_view sv = TrimAscii(tv->bytes());
+    std::string_view sv = TrimAsciiSpace(tv->bytes());
     if (sv.empty()) {
       return std::nullopt;
     }
@@ -510,7 +504,7 @@ class Fts5Cursor final : public VirtualTableCursor {
   Fts5TableOptions options{};
 
   for (const std::string_view raw_arg : args) {
-    const std::string_view trimmed = TrimAscii(raw_arg);
+    const std::string_view trimmed = TrimAsciiSpace(raw_arg);
     if (trimmed.empty()) {
       continue;
     }
@@ -534,15 +528,15 @@ class Fts5Cursor final : public VirtualTableCursor {
       }
     }
     if (eq_pos.has_value()) {
-      const std::string_view key = TrimAscii(trimmed.substr(0U, *eq_pos));
+      const std::string_view key = TrimAsciiSpace(trimmed.substr(0U, *eq_pos));
       const std::string val = UnquoteValue(trimmed.substr(*eq_pos + 1U));
-      if (AsciiEqualNoCase(key, "tokenize")) {
+      if (EqualAsciiCaseInsensitive(key, "tokenize")) {
         auto parsed_tok = ParseFts5TokenizerSpec(val);
         if (!parsed_tok.has_value()) {
           return std::unexpected(std::move(parsed_tok.error()));
         }
         tokenizer = std::move(*parsed_tok);
-      } else if (AsciiEqualNoCase(key, "prefix")) {
+      } else if (EqualAsciiCaseInsensitive(key, "prefix")) {
         auto parsed_pref = ParsePrefixLengths(val);
         if (!parsed_pref.has_value()) {
           return std::unexpected(std::move(parsed_pref.error()));
@@ -552,7 +546,7 @@ class Fts5Cursor final : public VirtualTableCursor {
         }
         options.prefix_lengths.insert(options.prefix_lengths.end(), parsed_pref->begin(),
                                       parsed_pref->end());
-      } else if (AsciiEqualNoCase(key, "columnsize")) {
+      } else if (EqualAsciiCaseInsensitive(key, "columnsize")) {
         if (val == "0") {
           options.columnsize = false;
         } else if (val == "1") {
@@ -561,18 +555,18 @@ class Fts5Cursor final : public VirtualTableCursor {
           return std::unexpected(
               Fts5Error(ErrorCode::Generic, "malformed columnsize=... directive"));
         }
-      } else if (AsciiEqualNoCase(key, "detail")) {
-        if (AsciiEqualNoCase(val, "full")) {
+      } else if (EqualAsciiCaseInsensitive(key, "detail")) {
+        if (EqualAsciiCaseInsensitive(val, "full")) {
           options.detail = Fts5DetailMode::Full;
-        } else if (AsciiEqualNoCase(val, "column")) {
+        } else if (EqualAsciiCaseInsensitive(val, "column")) {
           options.detail = Fts5DetailMode::Column;
-        } else if (AsciiEqualNoCase(val, "none")) {
+        } else if (EqualAsciiCaseInsensitive(val, "none")) {
           options.detail = Fts5DetailMode::None;
         } else {
           return std::unexpected(
               Fts5Error(ErrorCode::Generic, "malformed detail=... directive: " + val));
         }
-      } else if (AsciiEqualNoCase(key, "content")) {
+      } else if (EqualAsciiCaseInsensitive(key, "content")) {
         if (val.empty()) {
           options.content_mode = Fts5ContentMode::Contentless;
           options.external_content_table.clear();
@@ -580,9 +574,9 @@ class Fts5Cursor final : public VirtualTableCursor {
           options.content_mode = Fts5ContentMode::External;
           options.external_content_table = val;
         }
-      } else if (AsciiEqualNoCase(key, "content_rowid")) {
+      } else if (EqualAsciiCaseInsensitive(key, "content_rowid")) {
         options.external_content_rowid = val;
-      } else if (AsciiEqualNoCase(key, "contentless_delete")) {
+      } else if (EqualAsciiCaseInsensitive(key, "contentless_delete")) {
         if (val == "0") {
           // Default behavior.
         } else if (val == "1") {
@@ -628,19 +622,20 @@ class Fts5Cursor final : public VirtualTableCursor {
     if (col_name.empty()) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "empty fts5 column name"));
     }
-    if (AsciiEqualNoCase(col_name, "rank") || AsciiEqualNoCase(col_name, table_name)) {
+    if (EqualAsciiCaseInsensitive(col_name, "rank") ||
+        EqualAsciiCaseInsensitive(col_name, table_name)) {
       return std::unexpected(
           Fts5Error(ErrorCode::Generic, "reserved fts5 column name: " + col_name));
     }
     for (const std::string& existing : col_names) {
-      if (AsciiEqualNoCase(existing, col_name)) {
+      if (EqualAsciiCaseInsensitive(existing, col_name)) {
         return std::unexpected(Fts5Error(ErrorCode::Generic, "duplicate column name: " + col_name));
       }
     }
-    const std::string_view rest = TrimAscii(trimmed.substr(i));
+    const std::string_view rest = TrimAsciiSpace(trimmed.substr(i));
     bool is_unindexed = false;
     if (!rest.empty()) {
-      if (AsciiEqualNoCase(rest, "UNINDEXED")) {
+      if (EqualAsciiCaseInsensitive(rest, "UNINDEXED")) {
         is_unindexed = true;
       } else {
         return std::unexpected(
@@ -1133,19 +1128,19 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
     const SqlValue rank_arg =
         req.column_values.size() > rank_col ? req.column_values[rank_col].Clone() : SqlValue{};
 
-    if (AsciiEqualNoCase(cmd, "rebuild")) {
+    if (EqualAsciiCaseInsensitive(cmd, "rebuild")) {
       if (auto st = RunRebuildCommand(); !st.has_value()) {
         return std::unexpected(std::move(st.error()));
       }
       return finish_ok(0);
     }
-    if (AsciiEqualNoCase(cmd, "delete-all")) {
+    if (EqualAsciiCaseInsensitive(cmd, "delete-all")) {
       if (auto st = RunDeleteAllCommand(); !st.has_value()) {
         return std::unexpected(std::move(st.error()));
       }
       return finish_ok(0);
     }
-    if (AsciiEqualNoCase(cmd, "delete")) {
+    if (EqualAsciiCaseInsensitive(cmd, "delete")) {
       if (data_.load_corruption_error.has_value()) {
         return std::unexpected(*data_.load_corruption_error);
       }
@@ -1173,7 +1168,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       }
       return finish_ok(*req.new_rowid);
     }
-    if (AsciiEqualNoCase(cmd, "optimize")) {
+    if (EqualAsciiCaseInsensitive(cmd, "optimize")) {
       if (data_.load_corruption_error.has_value()) {
         return std::unexpected(*data_.load_corruption_error);
       }
@@ -1182,7 +1177,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       }
       return finish_ok(0);
     }
-    if (AsciiEqualNoCase(cmd, "merge")) {
+    if (EqualAsciiCaseInsensitive(cmd, "merge")) {
       if (data_.load_corruption_error.has_value()) {
         return std::unexpected(*data_.load_corruption_error);
       }
@@ -1195,7 +1190,7 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       }
       return finish_ok(0);
     }
-    if (AsciiEqualNoCase(cmd, "integrity-check")) {
+    if (EqualAsciiCaseInsensitive(cmd, "integrity-check")) {
       bool strict_check = false;
       if (rank_arg.type() != SqlValueType::Null) {
         if (const auto iv = TryExtractFts5ConfigInt(rank_arg); iv.has_value()) {
@@ -1207,10 +1202,11 @@ Result<std::int64_t> Fts5Table::Update(const VirtualTableUpdateRequest& req) try
       }
       return finish_ok(0);
     }
-    if (AsciiEqualNoCase(cmd, "pgsz") || AsciiEqualNoCase(cmd, "automerge") ||
-        AsciiEqualNoCase(cmd, "crisismerge") || AsciiEqualNoCase(cmd, "usermerge") ||
-        AsciiEqualNoCase(cmd, "deletemerge") || AsciiEqualNoCase(cmd, "secure-delete") ||
-        AsciiEqualNoCase(cmd, "rank")) {
+    if (EqualAsciiCaseInsensitive(cmd, "pgsz") || EqualAsciiCaseInsensitive(cmd, "automerge") ||
+        EqualAsciiCaseInsensitive(cmd, "crisismerge") ||
+        EqualAsciiCaseInsensitive(cmd, "usermerge") ||
+        EqualAsciiCaseInsensitive(cmd, "deletemerge") ||
+        EqualAsciiCaseInsensitive(cmd, "secure-delete") || EqualAsciiCaseInsensitive(cmd, "rank")) {
       if (data_.load_corruption_error.has_value()) {
         return std::unexpected(*data_.load_corruption_error);
       }

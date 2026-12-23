@@ -82,7 +82,6 @@ class ReverseCollation final : public Collation {
 [[nodiscard]] PhysicalStatementPlan OptimizeStatementOrThrow(
     std::string_view sql, const CatalogSnapshotPtr& catalog,
     BindEnvironment environment = BindEnvironment::Core(), OptimizerOptions options = {});
-[[nodiscard]] std::string QuoteSqlIdentifier(std::string_view name);
 
 }  // namespace modern_sqlite::physical_plan_test_support
 

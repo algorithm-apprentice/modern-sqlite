@@ -1,6 +1,7 @@
 #ifndef MODERN_SQLITE_SRC_SESSION_SESSION_INTERNAL_HPP_
 #define MODERN_SQLITE_SRC_SESSION_SESSION_INTERNAL_HPP_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -13,6 +14,7 @@
 
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/catalog/catalog_loader.hpp"
+#include "modern_sqlite/format/record_codec.hpp"
 #include "modern_sqlite/lowering/plan_lowering.hpp"
 #include "modern_sqlite/optimizer/physical_plan.hpp"
 #include "modern_sqlite/pager/pager.hpp"
@@ -40,6 +42,26 @@ enum class CatalogGenerationError {
     return std::unexpected(CatalogGenerationError::Overflow);
   }
   return current + 1U;
+}
+
+[[nodiscard]] inline Status CheckInterruptedFlag(
+    const std::atomic<bool>* interrupted,
+    std::string_view message = "statement execution was interrupted") noexcept {
+  if (interrupted != nullptr && interrupted->load(std::memory_order_acquire)) {
+    return std::unexpected(Error::Interrupted(message));
+  }
+  return {};
+}
+
+[[nodiscard]] inline Result<RecordCodecOptions> RecordOptionsForSchemaFormat(
+    std::uint32_t schema_format) noexcept {
+  auto normalized = NormalizeSchemaFormat(schema_format);
+  if (!normalized.has_value()) {
+    return std::unexpected(std::move(normalized.error()));
+  }
+  RecordCodecOptions options;
+  options.schema_format = static_cast<RecordSchemaFormat>(*normalized);
+  return options;
 }
 
 [[nodiscard]] inline Error CombineErrors(const Error& primary, const Error& cleanup,

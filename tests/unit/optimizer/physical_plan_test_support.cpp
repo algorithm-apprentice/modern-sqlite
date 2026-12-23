@@ -551,16 +551,4 @@ namespace modern_sqlite::physical_plan_test_support {
   return std::move(*physical);
 }
 
-[[nodiscard]] std::string QuoteSqlIdentifier(std::string_view name) {
-  std::string result{"\""};
-  for (const char byte : name) {
-    if (byte == '"') {
-      result.push_back('"');
-    }
-    result.push_back(byte);
-  }
-  result.push_back('"');
-  return result;
-}
-
 }  // namespace modern_sqlite::physical_plan_test_support

@@ -31,23 +31,6 @@ using trigger_internal::QualifiedTargetSql;
   return Error::Create(code, std::move(message));
 }
 
-[[nodiscard]] Status CheckInterrupted(const std::atomic<bool>* interrupted) {
-  if (interrupted != nullptr && interrupted->load(std::memory_order_acquire)) {
-    return std::unexpected(DdlError(ErrorCode::Interrupted, "statement execution was interrupted"));
-  }
-  return {};
-}
-
-[[nodiscard]] Result<RecordCodecOptions> RecordOptionsForSchemaFormat(std::uint32_t schema_format) {
-  auto normalized = NormalizeSchemaFormat(schema_format);
-  if (!normalized.has_value()) {
-    return std::unexpected(std::move(normalized.error()));
-  }
-  RecordCodecOptions options;
-  options.schema_format = static_cast<RecordSchemaFormat>(*normalized);
-  return options;
-}
-
 [[nodiscard]] Status DeleteMatchingRowsByTextColumn(
     BtreeDatabase& database, TransactionWriter& writer, const CatalogSnapshot& catalog,
     std::uint16_t database_index, std::string_view table_name, std::size_t col_index,
@@ -72,7 +55,7 @@ using trigger_internal::QualifiedTargetSql;
       return std::unexpected(std::move(positioned.error()));
     }
     while (*positioned) {
-      if (auto ok = CheckInterrupted(interrupted); !ok.has_value()) {
+      if (auto ok = CheckInterruptedFlag(interrupted); !ok.has_value()) {
         return ok;
       }
       auto rid = cursor->rowid();
@@ -237,7 +220,7 @@ struct StatTableClearFilter {
 
 Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
                                                const DropExecutionContext& ctx) {
-  if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+  if (auto ok = CheckInterruptedFlag(ctx.interrupted); !ok.has_value()) {
     return std::unexpected(std::move(ok.error()));
   }
   if (drop.no_op) {
@@ -350,7 +333,7 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
       return std::unexpected(std::move(positioned.error()));
     }
     while (*positioned) {
-      if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+      if (auto ok = CheckInterruptedFlag(ctx.interrupted); !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
       }
       auto rid = cursor->rowid();
@@ -478,7 +461,7 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
   };
 
   for (const std::uint32_t root_val : all_roots) {
-    if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+    if (auto ok = CheckInterruptedFlag(ctx.interrupted); !ok.has_value()) {
       return std::unexpected(std::move(ok.error()));
     }
     auto dropped = ctx.writer->DropBtreeAndCompactRoot(PageNumber{root_val});
@@ -501,7 +484,7 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
 
 Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
                                   const CtasExecutionContext& ctx) {
-  if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+  if (auto ok = CheckInterruptedFlag(ctx.interrupted); !ok.has_value()) {
     return ok;
   }
   if (ctas.no_op) {
@@ -602,7 +585,7 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
   std::int64_t next_rowid = 0;
   std::vector<SqlValue> coerced_row;
   while (true) {
-    if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+    if (auto ok = CheckInterruptedFlag(ctx.interrupted); !ok.has_value()) {
       return ok;
     }
     auto step = select_vm->Step();
@@ -720,7 +703,7 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
   const CatalogSnapshot& catalog = *ctx.current_catalog;
 
   for (const IndexId idx_id : reindex.indexes) {
-    if (auto interrupted = CheckInterrupted(ctx.interrupted); !interrupted.has_value()) {
+    if (auto interrupted = CheckInterruptedFlag(ctx.interrupted); !interrupted.has_value()) {
       return interrupted;
     }
     const CatalogIndex& idx = catalog.index(idx_id);
@@ -843,7 +826,7 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
         return std::unexpected(std::move(pos.error()));
       }
       while (*pos) {
-        if (auto interrupted = CheckInterrupted(ctx.interrupted); !interrupted.has_value()) {
+        if (auto interrupted = CheckInterruptedFlag(ctx.interrupted); !interrupted.has_value()) {
           return interrupted;
         }
         auto rowid = tbl_cursor->rowid();

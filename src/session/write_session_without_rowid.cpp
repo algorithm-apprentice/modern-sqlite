@@ -17,20 +17,6 @@ namespace {
   return Error::Create(code, std::move(message));
 }
 
-[[nodiscard]] std::string QuoteSqlIdent(std::string_view name) {
-  std::string out;
-  out.reserve(name.size() + 2U);
-  out.push_back('"');
-  for (const char ch : name) {
-    if (ch == '"') {
-      out.push_back('"');
-    }
-    out.push_back(ch);
-  }
-  out.push_back('"');
-  return out;
-}
-
 [[nodiscard]] SqlValue PrepareStoredColumnValue(const CatalogColumn& col, const SqlValue& value) {
   if (col.affinity == TypeAffinity::Real) {
     SqlValue out = value.Clone();
@@ -48,14 +34,8 @@ namespace {
 
 [[nodiscard]] Result<const Collation*> LookupRegisteredCollation(
     const SessionRegistrationSnapshot* registrations, std::string_view name) {
-  if (CatalogNamesEqual(name, "BINARY")) {
-    return &BinaryCollation();
-  }
-  if (CatalogNamesEqual(name, "NOCASE")) {
-    return &NoCaseCollation();
-  }
-  if (CatalogNamesEqual(name, "RTRIM")) {
-    return &RTrimCollation();
+  if (const Collation* builtin = FindBuiltinCollation(name); builtin != nullptr) {
+    return builtin;
   }
   for (const Collation* coll : CollationsOrEmpty(registrations)) {
     if (coll != nullptr && CatalogNamesEqual(coll->name(), name)) {
@@ -685,9 +665,9 @@ Result<std::string> BuildWithoutRowIdPkWhereClause(const CatalogTable& table,
       out.append(table_qualifier);
       out.push_back('.');
     }
-    out.append(QuoteSqlIdent(table.columns[col_id->value].name));
+    out.append(QuoteSqlIdentifier(table.columns[col_id->value].name));
     out.append(" COLLATE ");
-    out.append(QuoteSqlIdent(pk_idx.terms[t].collation_name));
+    out.append(QuoteSqlIdentifier(pk_idx.terms[t].collation_name));
     out.append(" = ?");
     params.push_back(pk_values[t].Clone());
     out.append(std::to_string(params.size()));

@@ -24,44 +24,8 @@ namespace {
   return Error::Create(code, std::move(message));
 }
 
-[[nodiscard]] constexpr bool IsAsciiHex(char c) noexcept { return IsAsciiHexDigit(c); }
-
-[[nodiscard]] constexpr std::uint32_t HexValue(char c) noexcept {
-  if (c >= '0' && c <= '9') {
-    return static_cast<std::uint32_t>(c - '0');
-  }
-  if (c >= 'a' && c <= 'f') {
-    return 10U + static_cast<std::uint32_t>(c - 'a');
-  }
-  return 10U + static_cast<std::uint32_t>(c - 'A');
-}
-
-[[nodiscard]] bool AsciiEqualNoCase(std::string_view a, std::string_view b) noexcept {
-  return EqualAsciiCaseInsensitive(a, b);
-}
-
 [[nodiscard]] constexpr bool IsRfcSpace(unsigned char c) noexcept {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r';
-}
-
-void AppendUtf8CodePoint(std::string& out, std::uint32_t cp) {
-  if (cp <= 0x7FU) {
-    out.push_back(static_cast<char>(cp));
-  } else if (cp <= 0x7FFU) {
-    out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
-    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-  } else if (cp <= 0xFFFFU) {
-    out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
-    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-  } else if (cp <= 0x10FFFFU) {
-    out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
-    out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
-    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-  } else {
-    out.append("\xEF\xBF\xBD");
-  }
 }
 
 [[nodiscard]] bool IsJson5IdentStart(unsigned char c) noexcept {
@@ -341,10 +305,10 @@ class JsonParser final {
     std::uint32_t value = 0U;
     for (std::size_t i = 0U; i < count; ++i) {
       const char c = input_[pos_ + i];
-      if (!IsAsciiHex(c)) {
+      if (!IsAsciiHexDigit(c)) {
         return FailAt(pos_ + i, "malformed JSON");
       }
-      value = (value << 4U) | HexValue(c);
+      value = (value << 4U) | AsciiHexDigitValue(c);
     }
     pos_ += count;
     return value;
@@ -512,9 +476,9 @@ class JsonParser final {
       }
       break;
     }
-    if (key.empty() || AsciiEqualNoCase(key, "true") || AsciiEqualNoCase(key, "false") ||
-        AsciiEqualNoCase(key, "null") || AsciiEqualNoCase(key, "infinity") ||
-        AsciiEqualNoCase(key, "nan")) {
+    if (key.empty() || EqualAsciiCaseInsensitive(key, "true") ||
+        EqualAsciiCaseInsensitive(key, "false") || EqualAsciiCaseInsensitive(key, "null") ||
+        EqualAsciiCaseInsensitive(key, "infinity") || EqualAsciiCaseInsensitive(key, "nan")) {
       return FailAt(key_start, "malformed JSON");
     }
     return key;
@@ -553,8 +517,8 @@ class JsonParser final {
         std::uint64_t mag = 0U;
         bool overflow = false;
         double approx = 0.0;
-        while (pos_ < input_.size() && IsAsciiHex(input_[pos_])) {
-          const std::uint32_t digit = HexValue(input_[pos_]);
+        while (pos_ < input_.size() && IsAsciiHexDigit(input_[pos_])) {
+          const std::uint32_t digit = AsciiHexDigitValue(input_[pos_]);
           approx = (approx * 16.0) + static_cast<double>(digit);
           if (!overflow) {
             if (mag > (std::numeric_limits<std::uint64_t>::max() - digit) / 16U) {
@@ -1173,12 +1137,12 @@ Result<JsonPath> ParseJsonPath(std::string_view path_text) {
                 break;
               case 'x': {
                 ++pos;
-                if (pos + 2U > path_text.size() || !IsAsciiHex(path_text[pos]) ||
-                    !IsAsciiHex(path_text[pos + 1U])) {
+                if (pos + 2U > path_text.size() || !IsAsciiHexDigit(path_text[pos]) ||
+                    !IsAsciiHexDigit(path_text[pos + 1U])) {
                   return bad();
                 }
-                const std::uint32_t cp =
-                    (HexValue(path_text[pos]) << 4U) | HexValue(path_text[pos + 1U]);
+                const std::uint32_t cp = (AsciiHexDigitValue(path_text[pos]) << 4U) |
+                                         AsciiHexDigitValue(path_text[pos + 1U]);
                 pos += 2U;
                 AppendUtf8CodePoint(key, cp);
                 break;
@@ -1190,10 +1154,10 @@ Result<JsonPath> ParseJsonPath(std::string_view path_text) {
                 }
                 std::uint32_t cp = 0U;
                 for (std::size_t i = 0U; i < 4U; ++i) {
-                  if (!IsAsciiHex(path_text[pos + i])) {
+                  if (!IsAsciiHexDigit(path_text[pos + i])) {
                     return bad();
                   }
-                  cp = (cp << 4U) | HexValue(path_text[pos + i]);
+                  cp = (cp << 4U) | AsciiHexDigitValue(path_text[pos + i]);
                 }
                 pos += 4U;
                 if (cp >= 0xD800U && cp <= 0xDBFFU && pos + 6U <= path_text.size() &&
@@ -1201,11 +1165,11 @@ Result<JsonPath> ParseJsonPath(std::string_view path_text) {
                   std::uint32_t low = 0U;
                   bool ok = true;
                   for (std::size_t i = 0U; i < 4U; ++i) {
-                    if (!IsAsciiHex(path_text[pos + 2U + i])) {
+                    if (!IsAsciiHexDigit(path_text[pos + 2U + i])) {
                       ok = false;
                       break;
                     }
-                    low = (low << 4U) | HexValue(path_text[pos + 2U + i]);
+                    low = (low << 4U) | AsciiHexDigitValue(path_text[pos + 2U + i]);
                   }
                   if (ok && low >= 0xDC00U && low <= 0xDFFFU) {
                     cp = 0x10000U + (((cp - 0xD800U) << 10U) | (low - 0xDC00U));

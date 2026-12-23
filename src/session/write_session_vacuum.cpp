@@ -26,6 +26,7 @@
 #include "modern_sqlite/storage/btree/cursor.hpp"
 #include "modern_sqlite/storage/database_format.hpp"
 #include "modern_sqlite/text/text.hpp"
+#include "session_internal.hpp"
 #include "write_session_without_rowid.hpp"
 
 namespace modern_sqlite::session_detail {
@@ -35,27 +36,6 @@ constexpr std::string_view kStagingFilename = "vacuum_stage.db";
 
 [[nodiscard]] Error VacuumError(ErrorCode code, std::string message) {
   return Error::Create(code, std::move(message));
-}
-
-[[nodiscard]] Status CheckInterrupted(const std::atomic<bool>* interrupted) {
-  if (interrupted != nullptr && interrupted->load(std::memory_order_acquire)) {
-    return std::unexpected(VacuumError(ErrorCode::Interrupted, "VACUUM was interrupted"));
-  }
-  return {};
-}
-
-[[nodiscard]] std::string QuoteSqlIdent(std::string_view name) {
-  std::string out;
-  out.reserve(name.size() + 2U);
-  out.push_back('"');
-  for (const char ch : name) {
-    if (ch == '"') {
-      out.push_back('"');
-    }
-    out.push_back(ch);
-  }
-  out.push_back('"');
-  return out;
 }
 
 [[nodiscard]] bool IsSqliteStatTableName(std::string_view name) noexcept {
@@ -213,12 +193,12 @@ struct CapturedSourceSnapshot {
     return {};
   }
 
-  std::string insert_sql = "INSERT INTO " + QuoteSqlIdent(table.name) + "(";
+  std::string insert_sql = "INSERT INTO " + QuoteSqlIdentifier(table.name) + "(";
   for (std::size_t i = 0U; i < copy_col_indices.size(); ++i) {
     if (i > 0U) {
       insert_sql.append(", ");
     }
-    insert_sql.append(QuoteSqlIdent(table.columns[copy_col_indices[i]].name));
+    insert_sql.append(QuoteSqlIdentifier(table.columns[copy_col_indices[i]].name));
   }
   insert_sql.append(") VALUES (");
   for (std::size_t i = 0U; i < copy_col_indices.size(); ++i) {
@@ -263,7 +243,7 @@ struct CapturedSourceSnapshot {
       return std::unexpected(std::move(positioned.error()));
     }
     while (*positioned) {
-      if (auto ok = CheckInterrupted(interrupted); !ok.has_value()) {
+      if (auto ok = CheckInterruptedFlag(interrupted, "VACUUM was interrupted"); !ok.has_value()) {
         [[maybe_unused]] const Status fin = insert_stmt.Finalize();
         return ok;
       }
@@ -314,7 +294,7 @@ struct CapturedSourceSnapshot {
   }
   const SqlValue null_value{};
   while (*positioned) {
-    if (auto ok = CheckInterrupted(interrupted); !ok.has_value()) {
+    if (auto ok = CheckInterruptedFlag(interrupted, "VACUUM was interrupted"); !ok.has_value()) {
       [[maybe_unused]] const Status fin = insert_stmt.Finalize();
       return ok;
     }
@@ -463,7 +443,8 @@ class StatementRollbackGuard final {
       return cleanup_read(std::unexpected(std::move(pos.error())));
     }
     while (*pos) {
-      if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+      if (auto ok = CheckInterruptedFlag(ctx.interrupted, "VACUUM was interrupted");
+          !ok.has_value()) {
         return cleanup_read(std::move(ok));
       }
       auto payload = schema_cursor->CopyPayload();
@@ -547,7 +528,8 @@ class StatementRollbackGuard final {
   // 1a. Recreate virtual tables first (this also creates their shadow tables such as FTS5
   //     <name>_content so Step 1b will not collide when recreating regular tables).
   for (const CapturedSchemaEntry& entry : snap.vtab_ddls) {
-    if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+    if (auto ok = CheckInterruptedFlag(ctx.interrupted, "VACUUM was interrupted");
+        !ok.has_value()) {
       return abort_target(std::move(ok));
     }
     if (auto st = ExecTargetSql(target_session, entry.sql); !st.has_value()) {
@@ -558,7 +540,8 @@ class StatementRollbackGuard final {
   // 1b. Create all user tables (skipping shadow tables already created by virtual tables in 1a).
   std::vector<std::string> precreated_shadow_tables;
   for (const CapturedSchemaEntry& entry : snap.table_ddls) {
-    if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+    if (auto ok = CheckInterruptedFlag(ctx.interrupted, "VACUUM was interrupted");
+        !ok.has_value()) {
       return abort_target(std::move(ok));
     }
     if (!snap.vtab_ddls.empty()) {
@@ -591,7 +574,8 @@ class StatementRollbackGuard final {
           precreated_shadow_tables,
           [&](const std::string& pre) { return CatalogNamesEqual(pre, entry.name); });
       if (was_precreated) {
-        if (auto del = ExecTargetSql(target_session, "DELETE FROM " + QuoteSqlIdent(entry.name));
+        if (auto del =
+                ExecTargetSql(target_session, "DELETE FROM " + QuoteSqlIdentifier(entry.name));
             !del.has_value()) {
           return abort_target(std::move(del));
         }
@@ -628,7 +612,8 @@ class StatementRollbackGuard final {
 
   // 4. Rebuild explicit secondary indexes (uses bottom-up bulk index builder).
   for (const CapturedSchemaEntry& entry : snap.index_ddls) {
-    if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+    if (auto ok = CheckInterruptedFlag(ctx.interrupted, "VACUUM was interrupted");
+        !ok.has_value()) {
       return abort_target(std::move(ok));
     }
     if (auto st = ExecTargetSql(target_session, entry.sql); !st.has_value()) {
@@ -698,7 +683,7 @@ class StatementRollbackGuard final {
 
 Status ExecuteVacuum(const VacuumExecutionContext& ctx, bool has_into,
                      std::string_view into_path) try {
-  if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+  if (auto ok = CheckInterruptedFlag(ctx.interrupted, "VACUUM was interrupted"); !ok.has_value()) {
     return ok;
   }
 

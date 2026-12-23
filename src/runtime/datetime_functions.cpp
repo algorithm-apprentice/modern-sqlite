@@ -31,12 +31,6 @@ inline constexpr std::int64_t kUnixEpochJdMs = 210866760000000LL;  // 2440587.5 
 inline constexpr std::int64_t kMaxValidJdMs = 464269060800000LL;   // 5373484.5 * 86400000
 inline constexpr double kMaxValidJdDouble = 5373484.5;
 
-[[nodiscard]] bool AsciiEqualsNoCase(std::string_view a, std::string_view b) noexcept {
-  return EqualAsciiCaseInsensitive(a, b);
-}
-
-[[nodiscard]] std::string_view TrimAscii(std::string_view s) noexcept { return TrimAsciiSpace(s); }
-
 [[nodiscard]] bool IsLeapYear(int year) noexcept {
   return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
 }
@@ -338,7 +332,7 @@ struct ParsedTimezone {
 }
 
 [[nodiscard]] bool ParsePureNumber(std::string_view s, double& out) noexcept {
-  s = TrimAscii(s);
+  s = TrimAsciiSpace(s);
   if (s.empty()) {
     return false;
   }
@@ -422,11 +416,11 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
     const ByteView bv = SqlValueAccess::Blob(value);
     sv = std::string_view{reinterpret_cast<const char*>(bv.data()), bv.size()};
   }
-  sv = TrimAscii(sv);
+  sv = TrimAsciiSpace(sv);
   if (sv.empty()) {
     return false;
   }
-  if (AsciiEqualsNoCase(sv, "now")) {
+  if (EqualAsciiCaseInsensitive(sv, "now")) {
     SetCurrentUtcTime(dt);
     return true;
   }
@@ -659,7 +653,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
     tmp_storage = internal::FormatSqliteReal(SqlValueAccess::Real(mod_val));
     raw = tmp_storage;
   }
-  const std::string_view mod = TrimAscii(raw);
+  const std::string_view mod = TrimAsciiSpace(raw);
   if (mod.empty()) {
     return false;
   }
@@ -668,7 +662,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
   // First-modifier-only numeric interpretation modifiers.
   switch (mod_first) {
     case 'u':
-      if (AsciiEqualsNoCase(mod, "unixepoch")) {
+      if (EqualAsciiCaseInsensitive(mod, "unixepoch")) {
         if (!is_first || !dt.raw_s) {
           return false;
         }
@@ -684,7 +678,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
       }
       break;
     case 'j':
-      if (AsciiEqualsNoCase(mod, "julianday")) {
+      if (EqualAsciiCaseInsensitive(mod, "julianday")) {
         if (!is_first || !dt.raw_s || !dt.valid_jd) {
           return false;
         }
@@ -693,7 +687,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
       }
       break;
     case 'a':
-      if (AsciiEqualsNoCase(mod, "auto")) {
+      if (EqualAsciiCaseInsensitive(mod, "auto")) {
         if (!is_first || !dt.raw_s) {
           return false;
         }
@@ -726,12 +720,12 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
 
   switch (mod_first) {
     case 's':
-      if (AsciiEqualsNoCase(mod, "subsec") || AsciiEqualsNoCase(mod, "subsecond")) {
+      if (EqualAsciiCaseInsensitive(mod, "subsec") || EqualAsciiCaseInsensitive(mod, "subsecond")) {
         dt.use_subsec = true;
         return true;
       }
       dt.month_overflow_days = 0;
-      if (AsciiEqualsNoCase(mod, "start of year")) {
+      if (EqualAsciiCaseInsensitive(mod, "start of year")) {
         ComputeYmd(dt);
         dt.month = 1;
         dt.day = 1;
@@ -744,7 +738,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
         ComputeJd(dt);
         return IsValidJdMs(dt.jd_ms);
       }
-      if (AsciiEqualsNoCase(mod, "start of month")) {
+      if (EqualAsciiCaseInsensitive(mod, "start of month")) {
         ComputeYmd(dt);
         dt.day = 1;
         dt.hour = 0;
@@ -756,7 +750,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
         ComputeJd(dt);
         return IsValidJdMs(dt.jd_ms);
       }
-      if (AsciiEqualsNoCase(mod, "start of day")) {
+      if (EqualAsciiCaseInsensitive(mod, "start of day")) {
         ComputeYmd(dt);
         dt.hour = 0;
         dt.minute = 0;
@@ -769,14 +763,14 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
       }
       break;
     case 'c':
-      if (AsciiEqualsNoCase(mod, "ceiling")) {
+      if (EqualAsciiCaseInsensitive(mod, "ceiling")) {
         dt.month_overflow_days = 0;
         return true;
       }
       dt.month_overflow_days = 0;
       break;
     case 'f':
-      if (AsciiEqualsNoCase(mod, "floor")) {
+      if (EqualAsciiCaseInsensitive(mod, "floor")) {
         if (dt.month_overflow_days > 0) {
           ComputeJd(dt);
           dt.jd_ms -= static_cast<std::int64_t>(dt.month_overflow_days) * kMsPerDay;
@@ -789,7 +783,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
       break;
     case 'l':
       dt.month_overflow_days = 0;
-      if (AsciiEqualsNoCase(mod, "localtime")) {
+      if (EqualAsciiCaseInsensitive(mod, "localtime")) {
         ComputeJd(dt);
         const auto off = LocalOffsetMsAtUtcMs(dt.jd_ms - kUnixEpochJdMs);
         if (!off.has_value()) {
@@ -802,7 +796,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
       break;
     case 'u':
       dt.month_overflow_days = 0;
-      if (AsciiEqualsNoCase(mod, "utc")) {
+      if (EqualAsciiCaseInsensitive(mod, "utc")) {
         ComputeJd(dt);
         const std::int64_t local_ms = dt.jd_ms - kUnixEpochJdMs;
         const auto off1 = LocalOffsetMsAtUtcMs(local_ms);
@@ -818,7 +812,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
     case 'w':
       dt.month_overflow_days = 0;
       // weekday N (0 = Sunday .. 6 = Saturday)
-      if (mod.size() >= 8U && AsciiEqualsNoCase(mod.substr(0U, 7U), "weekday") &&
+      if (mod.size() >= 8U && EqualAsciiCaseInsensitive(mod.substr(0U, 7U), "weekday") &&
           IsAsciiSpace(mod[7])) {
         double wd_d = 0.0;
         if (!ParsePureNumber(mod.substr(8U), wd_d) || wd_d < 0.0 || wd_d >= 7.0 ||
@@ -875,14 +869,14 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
   if (std::isnan(amount) || std::isinf(amount)) {
     return false;
   }
-  const std::string_view unit = TrimAscii(mod.substr(pos));
+  const std::string_view unit = TrimAsciiSpace(mod.substr(pos));
   if (unit.empty()) {
     return false;
   }
 
   switch (AsciiLowerChar(unit[0])) {
     case 's':
-      if (AsciiEqualsNoCase(unit, "second") || AsciiEqualsNoCase(unit, "seconds")) {
+      if (EqualAsciiCaseInsensitive(unit, "second") || EqualAsciiCaseInsensitive(unit, "seconds")) {
         ComputeJd(dt);
         dt.jd_ms +=
             static_cast<std::int64_t>(std::llround(amount * static_cast<double>(kMsPerSecond)));
@@ -891,14 +885,14 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
       }
       return false;
     case 'm':
-      if (AsciiEqualsNoCase(unit, "minute") || AsciiEqualsNoCase(unit, "minutes")) {
+      if (EqualAsciiCaseInsensitive(unit, "minute") || EqualAsciiCaseInsensitive(unit, "minutes")) {
         ComputeJd(dt);
         dt.jd_ms +=
             static_cast<std::int64_t>(std::llround(amount * static_cast<double>(kMsPerMinute)));
         ClearYmdHmsTz(dt);
         return IsValidJdMs(dt.jd_ms);
       }
-      if (AsciiEqualsNoCase(unit, "month") || AsciiEqualsNoCase(unit, "months")) {
+      if (EqualAsciiCaseInsensitive(unit, "month") || EqualAsciiCaseInsensitive(unit, "months")) {
         ComputeYmdHms(dt);
         const auto whole = static_cast<std::int64_t>(amount);
         const double frac = amount - static_cast<double>(whole);
@@ -922,7 +916,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
       }
       return false;
     case 'h':
-      if (AsciiEqualsNoCase(unit, "hour") || AsciiEqualsNoCase(unit, "hours")) {
+      if (EqualAsciiCaseInsensitive(unit, "hour") || EqualAsciiCaseInsensitive(unit, "hours")) {
         ComputeJd(dt);
         dt.jd_ms +=
             static_cast<std::int64_t>(std::llround(amount * static_cast<double>(kMsPerHour)));
@@ -931,7 +925,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
       }
       return false;
     case 'd':
-      if (AsciiEqualsNoCase(unit, "day") || AsciiEqualsNoCase(unit, "days")) {
+      if (EqualAsciiCaseInsensitive(unit, "day") || EqualAsciiCaseInsensitive(unit, "days")) {
         ComputeJd(dt);
         dt.jd_ms +=
             static_cast<std::int64_t>(std::llround(amount * static_cast<double>(kMsPerDay)));
@@ -940,7 +934,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
       }
       return false;
     case 'y':
-      if (AsciiEqualsNoCase(unit, "year") || AsciiEqualsNoCase(unit, "years")) {
+      if (EqualAsciiCaseInsensitive(unit, "year") || EqualAsciiCaseInsensitive(unit, "years")) {
         ComputeYmdHms(dt);
         const auto whole = static_cast<std::int64_t>(amount);
         const double frac = amount - static_cast<double>(whole);

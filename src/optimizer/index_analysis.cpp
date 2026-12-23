@@ -1,3 +1,4 @@
+#include "modern_sqlite/runtime/collation.hpp"
 #include "physical_plan_internal.hpp"
 
 namespace modern_sqlite::optimizer_detail {
@@ -20,9 +21,7 @@ namespace {
 
 [[nodiscard]] bool IsRegisteredCollation(const BoundQueryView& bound_select,
                                          std::string_view name) noexcept {
-  if (bound_select.has_all_core_collations() &&
-      (CatalogNamesEqual(name, "BINARY") || CatalogNamesEqual(name, "NOCASE") ||
-       CatalogNamesEqual(name, "RTRIM"))) [[likely]] {
+  if (bound_select.has_all_core_collations() && IsBuiltinCollationName(name)) [[likely]] {
     return true;
   }
   return std::ranges::any_of(
@@ -1023,15 +1022,15 @@ bool IndexAffinityMatches(TypeAffinity comparison, TypeAffinity column) noexcept
   if (comparison == TypeAffinity::Text) {
     return column == TypeAffinity::Text;
   }
-  return !IsNumericIndexAffinity(comparison) || IsNumericIndexAffinity(column);
+  return !IsNumericAffinity(comparison) || IsNumericAffinity(column);
 }
 
 TypeAffinity IndexProbeAffinity(const BoundQueryView& bound, BoundExpressionId key,
                                 TypeAffinity column) noexcept {
   const TypeAffinity operand = bound.expression(key).properties.affinity;
   if (operand != TypeAffinity::None && column != TypeAffinity::None) {
-    return IsNumericIndexAffinity(operand) || IsNumericIndexAffinity(column) ? TypeAffinity::Numeric
-                                                                             : TypeAffinity::Blob;
+    return IsNumericAffinity(operand) || IsNumericAffinity(column) ? TypeAffinity::Numeric
+                                                                   : TypeAffinity::Blob;
   }
   return operand == TypeAffinity::None ? column : operand;
 }

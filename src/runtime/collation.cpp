@@ -102,31 +102,6 @@ class RTrimCollationImplementation final : public Collation {
   }
 };
 
-[[nodiscard]] SqlTruthValue ToTruthValue(bool value) noexcept {
-  return value ? SqlTruthValue::True : SqlTruthValue::False;
-}
-
-[[nodiscard]] SqlTruthValue EvaluateOrdering(std::weak_ordering ordering,
-                                             SqlComparison comparison) noexcept {
-  switch (comparison) {
-    case SqlComparison::Equal:
-    case SqlComparison::Is:
-      return ToTruthValue(ordering == std::weak_ordering::equivalent);
-    case SqlComparison::NotEqual:
-    case SqlComparison::IsNot:
-      return ToTruthValue(ordering != std::weak_ordering::equivalent);
-    case SqlComparison::Less:
-      return ToTruthValue(ordering == std::weak_ordering::less);
-    case SqlComparison::LessEqual:
-      return ToTruthValue(ordering != std::weak_ordering::greater);
-    case SqlComparison::Greater:
-      return ToTruthValue(ordering == std::weak_ordering::greater);
-    case SqlComparison::GreaterEqual:
-      return ToTruthValue(ordering != std::weak_ordering::less);
-  }
-  std::terminate();
-}
-
 }  // namespace
 
 const Collation& BinaryCollation() noexcept {
@@ -160,7 +135,7 @@ std::weak_ordering CompareSqlValues(const SqlValue& left, const SqlValue& right,
 SqlTruthValue EvaluateSqlComparison(const SqlValue& left, const SqlValue& right,
                                     SqlComparison comparison, const Collation& collation) noexcept {
   if (left.type() == SqlValueType::Text && right.type() == SqlValueType::Text) {
-    return EvaluateOrdering(CompareSqlValues(left, right, collation), comparison);
+    return EvaluateSqlOrdering(CompareSqlValues(left, right, collation), comparison);
   }
   return EvaluateSqlComparison(left, right, comparison);
 }

@@ -35,20 +35,6 @@ namespace trigger_internal {
   return Error::Create(code, std::move(message));
 }
 
-[[nodiscard]] std::string QuoteIdent(std::string_view name) {
-  std::string out;
-  out.reserve(name.size() + 2U);
-  out.push_back('"');
-  for (const char ch : name) {
-    if (ch == '"') {
-      out.push_back('"');
-    }
-    out.push_back(ch);
-  }
-  out.push_back('"');
-  return out;
-}
-
 [[nodiscard]] std::string QualifiedTargetSql(const CatalogSnapshot& catalog,
                                              std::string_view name) {
   return QuoteIdent(catalog.schema_name()) + "." + QuoteIdent(name);
@@ -86,11 +72,6 @@ namespace trigger_internal {
     return std::unexpected(TriggerError(ErrorCode::Generic, "invalid SQL identifier"));
   }
   return std::move(*decoded);
-}
-
-[[nodiscard]] bool IsRowIdAliasName(std::string_view name) noexcept {
-  return CatalogNamesEqual(name, "rowid") || CatalogNamesEqual(name, "_rowid_") ||
-         CatalogNamesEqual(name, "oid");
 }
 
 [[nodiscard]] std::string_view ConflictPrefix(ConflictAction action) noexcept {
@@ -996,7 +977,6 @@ std::string FormatSubqueryWithPrefix(
 namespace {
 
 using trigger_internal::DequoteIdent;
-using trigger_internal::IsRowIdAliasName;
 using trigger_internal::QualifiedTargetSql;
 using trigger_internal::QualifiedViewSql;
 using trigger_internal::QuoteIdent;

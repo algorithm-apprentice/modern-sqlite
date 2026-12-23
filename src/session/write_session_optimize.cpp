@@ -46,20 +46,6 @@ constexpr std::uint64_t kOptimizeDefaultMask = 0xFFFEULL;
   return CatalogNamesEqual(name, "sqlite_");
 }
 
-[[nodiscard]] std::string QuoteSqlIdent(std::string_view name) {
-  std::string out;
-  out.reserve(name.size() + 2U);
-  out.push_back('"');
-  for (const char ch : name) {
-    if (ch == '"') {
-      out.push_back('"');
-    }
-    out.push_back(ch);
-  }
-  out.push_back('"');
-  return out;
-}
-
 [[nodiscard]] std::optional<std::uint64_t> ParseLeadingUint(std::string_view text) noexcept {
   std::size_t pos = 0U;
   while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) {
@@ -364,7 +350,7 @@ Result<std::vector<OptimizeTarget>> CollectOptimizeTargets(const BoundPragma& pr
       targets.push_back(OptimizeTarget{
           .schema_name = "main",
           .table_name = table.name,
-          .sql = "ANALYZE \"main\"." + QuoteSqlIdent(table.name),
+          .sql = "ANALYZE \"main\"." + QuoteSqlIdentifier(table.name),
       });
     }
   }

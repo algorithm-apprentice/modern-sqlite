@@ -187,24 +187,6 @@ namespace {
                     : static_cast<std::uint16_t>(b0 | (b1 << 8U));
 }
 
-void AppendUtf8CodePoint(std::string& out, std::uint32_t cp) {
-  if (cp <= 0x7FU) {
-    out.push_back(static_cast<char>(cp));
-  } else if (cp <= 0x7FFU) {
-    out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
-    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-  } else if (cp <= 0xFFFFU) {
-    out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
-    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-  } else {
-    out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
-    out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
-    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-  }
-}
-
 }  // namespace
 
 std::u16string Utf8ToUtf16(std::string_view utf8, Utf16ByteOrder order) {

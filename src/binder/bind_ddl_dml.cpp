@@ -727,7 +727,7 @@ BindExpected<BoundReindex> StatementBinder::RunReindex() {
     return !(tbl.without_rowid && idx.root_page == tbl.root_page);
   };
   const auto is_known_collation = [&](std::string_view name) {
-    if (NamesEqual(name, "BINARY") || NamesEqual(name, "NOCASE") || NamesEqual(name, "RTRIM")) {
+    if (IsBuiltinCollationName(name)) {
       return true;
     }
     for (const Collation* coll : environment_.collations()) {

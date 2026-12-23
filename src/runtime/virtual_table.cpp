@@ -22,10 +22,6 @@
 namespace modern_sqlite {
 namespace {
 
-[[nodiscard]] bool AsciiEqualNoCase(std::string_view lhs, std::string_view rhs) noexcept {
-  return EqualAsciiCaseInsensitive(lhs, rhs);
-}
-
 [[nodiscard]] bool IsIdentStart(char ch) noexcept {
   const auto u = static_cast<unsigned char>(ch);
   return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || u == '_' || u >= 0x80U;
@@ -136,18 +132,22 @@ struct SchemaToken {
   if (tok.quoted || tok.punct != '\0') {
     return false;
   }
-  return AsciiEqualNoCase(tok.text, "CONSTRAINT") || AsciiEqualNoCase(tok.text, "PRIMARY") ||
-         AsciiEqualNoCase(tok.text, "UNIQUE") || AsciiEqualNoCase(tok.text, "CHECK") ||
-         AsciiEqualNoCase(tok.text, "FOREIGN");
+  return EqualAsciiCaseInsensitive(tok.text, "CONSTRAINT") ||
+         EqualAsciiCaseInsensitive(tok.text, "PRIMARY") ||
+         EqualAsciiCaseInsensitive(tok.text, "UNIQUE") ||
+         EqualAsciiCaseInsensitive(tok.text, "CHECK") ||
+         EqualAsciiCaseInsensitive(tok.text, "FOREIGN");
 }
 
 [[nodiscard]] bool IsColumnConstraintKeyword(std::string_view word) noexcept {
-  return AsciiEqualNoCase(word, "CONSTRAINT") || AsciiEqualNoCase(word, "PRIMARY") ||
-         AsciiEqualNoCase(word, "NOT") || AsciiEqualNoCase(word, "NULL") ||
-         AsciiEqualNoCase(word, "UNIQUE") || AsciiEqualNoCase(word, "CHECK") ||
-         AsciiEqualNoCase(word, "DEFAULT") || AsciiEqualNoCase(word, "COLLATE") ||
-         AsciiEqualNoCase(word, "REFERENCES") || AsciiEqualNoCase(word, "GENERATED") ||
-         AsciiEqualNoCase(word, "AS") || AsciiEqualNoCase(word, "HIDDEN");
+  return EqualAsciiCaseInsensitive(word, "CONSTRAINT") ||
+         EqualAsciiCaseInsensitive(word, "PRIMARY") || EqualAsciiCaseInsensitive(word, "NOT") ||
+         EqualAsciiCaseInsensitive(word, "NULL") || EqualAsciiCaseInsensitive(word, "UNIQUE") ||
+         EqualAsciiCaseInsensitive(word, "CHECK") || EqualAsciiCaseInsensitive(word, "DEFAULT") ||
+         EqualAsciiCaseInsensitive(word, "COLLATE") ||
+         EqualAsciiCaseInsensitive(word, "REFERENCES") ||
+         EqualAsciiCaseInsensitive(word, "GENERATED") || EqualAsciiCaseInsensitive(word, "AS") ||
+         EqualAsciiCaseInsensitive(word, "HIDDEN");
 }
 
 // ============================================================================
@@ -674,24 +674,27 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
   }
   const auto& tokens = *tokenized;
   std::size_t pos = 0U;
-  if (pos >= tokens.size() || tokens[pos].quoted || !AsciiEqualNoCase(tokens[pos].text, "CREATE")) {
+  if (pos >= tokens.size() || tokens[pos].quoted ||
+      !EqualAsciiCaseInsensitive(tokens[pos].text, "CREATE")) {
     return std::unexpected(
         Error::Create(ErrorCode::Generic, "virtual table schema must begin with CREATE TABLE"));
   }
   ++pos;
   if (pos < tokens.size() && !tokens[pos].quoted &&
-      (AsciiEqualNoCase(tokens[pos].text, "TEMP") ||
-       AsciiEqualNoCase(tokens[pos].text, "TEMPORARY"))) {
+      (EqualAsciiCaseInsensitive(tokens[pos].text, "TEMP") ||
+       EqualAsciiCaseInsensitive(tokens[pos].text, "TEMPORARY"))) {
     ++pos;
   }
-  if (pos >= tokens.size() || tokens[pos].quoted || !AsciiEqualNoCase(tokens[pos].text, "TABLE")) {
+  if (pos >= tokens.size() || tokens[pos].quoted ||
+      !EqualAsciiCaseInsensitive(tokens[pos].text, "TABLE")) {
     return std::unexpected(
         Error::Create(ErrorCode::Generic, "virtual table schema must declare CREATE TABLE"));
   }
   ++pos;
-  if (pos + 2U < tokens.size() && !tokens[pos].quoted && AsciiEqualNoCase(tokens[pos].text, "IF") &&
-      !tokens[pos + 1U].quoted && AsciiEqualNoCase(tokens[pos + 1U].text, "NOT") &&
-      !tokens[pos + 2U].quoted && AsciiEqualNoCase(tokens[pos + 2U].text, "EXISTS")) {
+  if (pos + 2U < tokens.size() && !tokens[pos].quoted &&
+      EqualAsciiCaseInsensitive(tokens[pos].text, "IF") && !tokens[pos + 1U].quoted &&
+      EqualAsciiCaseInsensitive(tokens[pos + 1U].text, "NOT") && !tokens[pos + 2U].quoted &&
+      EqualAsciiCaseInsensitive(tokens[pos + 2U].text, "EXISTS")) {
     pos += 3U;
   }
 
@@ -740,7 +743,7 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
     VirtualTableColumnSpec col;
     col.name = item_tokens.front().text;
     for (const VirtualTableColumnSpec& existing : schema.columns) {
-      if (AsciiEqualNoCase(existing.name, col.name)) {
+      if (EqualAsciiCaseInsensitive(existing.name, col.name)) {
         return std::unexpected(Error::Create(
             ErrorCode::Generic, "duplicate column name in virtual table schema: " + col.name));
       }
@@ -768,11 +771,12 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
         continue;
       }
       if (nested == 0 && !tok.quoted && tok.punct == '\0') {
-        if (AsciiEqualNoCase(tok.text, "GENERATED") || AsciiEqualNoCase(tok.text, "AS")) {
+        if (EqualAsciiCaseInsensitive(tok.text, "GENERATED") ||
+            EqualAsciiCaseInsensitive(tok.text, "AS")) {
           return std::unexpected(Error::Create(
               ErrorCode::Generic, "generated columns are not allowed in virtual tables"));
         }
-        if (AsciiEqualNoCase(tok.text, "COLLATE")) {
+        if (EqualAsciiCaseInsensitive(tok.text, "COLLATE")) {
           collecting_type = false;
           if (k + 1U >= item_tokens.size() || !is_valid_ident_tok(item_tokens[k + 1U])) {
             return std::unexpected(
@@ -781,7 +785,8 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
           col.collation_name = item_tokens[++k].text;
           continue;
         }
-        if (AsciiEqualNoCase(tok.text, "CONSTRAINT") || AsciiEqualNoCase(tok.text, "REFERENCES")) {
+        if (EqualAsciiCaseInsensitive(tok.text, "CONSTRAINT") ||
+            EqualAsciiCaseInsensitive(tok.text, "REFERENCES")) {
           collecting_type = false;
           // Consume the constraint / referenced table identifier so it is not misclassified as
           // HIDDEN.
@@ -790,14 +795,14 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
           }
           continue;
         }
-        if (AsciiEqualNoCase(tok.text, "DEFAULT")) {
+        if (EqualAsciiCaseInsensitive(tok.text, "DEFAULT")) {
           collecting_type = false;
           if (k + 1U < item_tokens.size() && item_tokens[k + 1U].punct != '(') {
             ++k;
           }
           continue;
         }
-        if (AsciiEqualNoCase(tok.text, "HIDDEN")) {
+        if (EqualAsciiCaseInsensitive(tok.text, "HIDDEN")) {
           col.hidden = true;
           collecting_type = false;
           continue;
@@ -865,13 +870,13 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
       continue;
     }
     if (pos + 1U < tokens.size() && !tokens[pos].quoted &&
-        AsciiEqualNoCase(tokens[pos].text, "WITHOUT") && !tokens[pos + 1U].quoted &&
-        AsciiEqualNoCase(tokens[pos + 1U].text, "ROWID")) {
+        EqualAsciiCaseInsensitive(tokens[pos].text, "WITHOUT") && !tokens[pos + 1U].quoted &&
+        EqualAsciiCaseInsensitive(tokens[pos + 1U].text, "ROWID")) {
       schema.without_rowid = true;
       pos += 2U;
       continue;
     }
-    if (!tokens[pos].quoted && AsciiEqualNoCase(tokens[pos].text, "STRICT")) {
+    if (!tokens[pos].quoted && EqualAsciiCaseInsensitive(tokens[pos].text, "STRICT")) {
       ++pos;
       continue;
     }
@@ -901,7 +906,7 @@ VirtualTableRegistry::VirtualTableRegistry(
 
 std::shared_ptr<VirtualTableModule> VirtualTableRegistry::FindModule(std::string_view name) const {
   for (const auto& mod : modules_) {
-    if (mod != nullptr && AsciiEqualNoCase(mod->name(), name)) {
+    if (mod != nullptr && EqualAsciiCaseInsensitive(mod->name(), name)) {
       return mod;
     }
   }
@@ -911,7 +916,7 @@ std::shared_ptr<VirtualTableModule> VirtualTableRegistry::FindModule(std::string
 std::shared_ptr<VirtualTable> VirtualTableRegistry::FindConnectedTable(
     std::string_view table_name) const {
   for (const auto& entry : connected_tables_) {
-    if (AsciiEqualNoCase(entry.table_name, table_name)) {
+    if (EqualAsciiCaseInsensitive(entry.table_name, table_name)) {
       return entry.instance;
     }
   }
@@ -923,7 +928,7 @@ std::shared_ptr<VirtualTable> VirtualTableRegistry::FindEponymousTable(
   {
     const std::scoped_lock lock(eponymous_mutex_);
     for (const auto& [name, inst] : eponymous_tables_) {
-      if (AsciiEqualNoCase(name, module_name)) {
+      if (EqualAsciiCaseInsensitive(name, module_name)) {
         return inst;
       }
     }
@@ -936,7 +941,7 @@ std::shared_ptr<VirtualTable> VirtualTableRegistry::FindEponymousTable(
     }
     const std::scoped_lock lock(eponymous_mutex_);
     for (const auto& [name, inst] : eponymous_tables_) {
-      if (AsciiEqualNoCase(name, module_name)) {
+      if (EqualAsciiCaseInsensitive(name, module_name)) {
         return inst;
       }
     }
@@ -948,7 +953,7 @@ std::shared_ptr<VirtualTable> VirtualTableRegistry::FindEponymousTable(
     if (resolved != nullptr) {
       const std::scoped_lock lock(eponymous_mutex_);
       for (const auto& [name, inst] : eponymous_tables_) {
-        if (AsciiEqualNoCase(name, module_name)) {
+        if (EqualAsciiCaseInsensitive(name, module_name)) {
           return inst;
         }
       }
@@ -964,8 +969,9 @@ std::shared_ptr<VirtualTableModule> CreateGenerateSeriesModule() {
 }
 
 bool IsCoreVirtualTableModuleName(std::string_view name) noexcept {
-  return AsciiEqualNoCase(name, "generate_series") || AsciiEqualNoCase(name, "json_each") ||
-         AsciiEqualNoCase(name, "json_tree") || AsciiEqualNoCase(name, "fts5");
+  return EqualAsciiCaseInsensitive(name, "generate_series") ||
+         EqualAsciiCaseInsensitive(name, "json_each") ||
+         EqualAsciiCaseInsensitive(name, "json_tree") || EqualAsciiCaseInsensitive(name, "fts5");
 }
 
 const VirtualTableRegistry& CoreVirtualTableRegistry() {

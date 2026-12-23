@@ -17,10 +17,6 @@ namespace {
 
 [[nodiscard]] char AsciiLower(char ch) noexcept { return ToLowerAscii(ch); }
 
-[[nodiscard]] bool AsciiEqualNoCase(std::string_view a, std::string_view b) noexcept {
-  return EqualAsciiCaseInsensitive(a, b);
-}
-
 struct DecodedCodePoint {
   std::uint32_t cp = 0U;
   std::size_t bytes = 1U;
@@ -369,15 +365,15 @@ Result<Fts5TokenizerConfig> ParseFts5TokenizerSpec(std::string_view spec) {
   }
 
   std::size_t idx = 0U;
-  if (AsciiEqualNoCase((*args)[idx], "porter")) {
+  if (EqualAsciiCaseInsensitive((*args)[idx], "porter")) {
     cfg.use_porter = true;
     ++idx;
   }
   if (idx < args->size()) {
-    if (AsciiEqualNoCase((*args)[idx], "unicode61")) {
+    if (EqualAsciiCaseInsensitive((*args)[idx], "unicode61")) {
       cfg.base = Fts5BaseTokenizerKind::Unicode61;
       ++idx;
-    } else if (AsciiEqualNoCase((*args)[idx], "ascii")) {
+    } else if (EqualAsciiCaseInsensitive((*args)[idx], "ascii")) {
       cfg.base = Fts5BaseTokenizerKind::Ascii;
       ++idx;
     } else if (!cfg.use_porter) {
@@ -393,7 +389,7 @@ Result<Fts5TokenizerConfig> ParseFts5TokenizerSpec(std::string_view spec) {
           ErrorCode::Generic, "fts5 tokenizer option missing value: " + std::string{opt}));
     }
     const std::string_view val = (*args)[idx++];
-    if (AsciiEqualNoCase(opt, "remove_diacritics")) {
+    if (EqualAsciiCaseInsensitive(opt, "remove_diacritics")) {
       if (val == "0") {
         cfg.remove_diacritics = 0;
       } else if (val == "1") {
@@ -404,9 +400,9 @@ Result<Fts5TokenizerConfig> ParseFts5TokenizerSpec(std::string_view spec) {
         return std::unexpected(
             Error::Create(ErrorCode::Generic, "invalid remove_diacritics value"));
       }
-    } else if (AsciiEqualNoCase(opt, "tokenchars")) {
+    } else if (EqualAsciiCaseInsensitive(opt, "tokenchars")) {
       cfg.tokenchars = std::string{val};
-    } else if (AsciiEqualNoCase(opt, "separators")) {
+    } else if (EqualAsciiCaseInsensitive(opt, "separators")) {
       cfg.separators = std::string{val};
     } else {
       return std::unexpected(

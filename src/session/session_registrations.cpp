@@ -635,20 +635,6 @@ bool SessionRegistrationTable::NeedsShadowVirtualTableSync(
 
 namespace {
 
-[[nodiscard]] std::string QuoteDoubleSqlIdent(std::string_view name) {
-  std::string out;
-  out.reserve(name.size() + 2U);
-  out.push_back('"');
-  for (const char ch : name) {
-    if (ch == '"') {
-      out.push_back('"');
-    }
-    out.push_back(ch);
-  }
-  out.push_back('"');
-  return out;
-}
-
 struct ExternalContentLoadResult {
   bool exists = false;
   std::vector<VirtualTableShadowRow> rows{};
@@ -685,7 +671,7 @@ struct ExternalContentLoadResult {
 
   std::string rid_expr;
   if (!shadow.external_content_rowid.empty()) {
-    rid_expr = QuoteDoubleSqlIdent(shadow.external_content_rowid);
+    rid_expr = QuoteSqlIdentifier(shadow.external_content_rowid);
   } else if (ext_tbl_id.has_value() && !catalog->table(*ext_tbl_id).without_rowid) {
     const CatalogTable& ext_tbl = catalog->table(*ext_tbl_id);
     const auto is_shadowed = [&](std::string_view alias) noexcept {
@@ -712,10 +698,10 @@ struct ExternalContentLoadResult {
   sql.append(rid_expr);
   for (const std::string& col : shadow.external_content_columns) {
     sql.append(", ");
-    sql.append(QuoteDoubleSqlIdent(col));
+    sql.append(QuoteSqlIdentifier(col));
   }
   sql.append(" FROM main.");
-  sql.append(QuoteDoubleSqlIdent(shadow.external_content_table));
+  sql.append(QuoteSqlIdentifier(shadow.external_content_table));
 
   const InternalSqlContext sql_ctx{
       .catalog = catalog,

@@ -37,17 +37,6 @@ using trigger_internal::SliceSpan;
   return Error::Create(code, std::move(message));
 }
 
-[[nodiscard]] Status CheckInterrupted(const std::atomic<bool>* interrupted) {
-  if (interrupted != nullptr && interrupted->load(std::memory_order_acquire)) {
-    return std::unexpected(PragmaError(ErrorCode::Interrupted, "PRAGMA execution was interrupted"));
-  }
-  return {};
-}
-
-[[nodiscard]] bool IsSchemaTableName(std::string_view name) noexcept {
-  return CatalogNamesEqual(name, "sqlite_schema") || CatalogNamesEqual(name, "sqlite_master");
-}
-
 [[nodiscard]] std::string TrimAsciiWhitespace(std::string_view text) {
   return std::string{TrimAsciiSpace(text)};
 }
@@ -211,7 +200,7 @@ using trigger_internal::SliceSpan;
     if (!db_idx.has_value()) {
       return rows;
     }
-    if (IsSchemaTableName(target_name)) {
+    if (IsMainSchemaTableName(target_name)) {
       return emit_schema_table_rows();
     }
     if (const auto tid = catalog->FindTable(target_name, *db_idx); tid.has_value()) {
@@ -220,7 +209,8 @@ using trigger_internal::SliceSpan;
     return rows;
   }
   if (schema_scope == SchemaScope::Temp) {
-    if (IsSchemaTableName(target_name) || CatalogNamesEqual(target_name, "sqlite_temp_schema") ||
+    if (IsMainSchemaTableName(target_name) ||
+        CatalogNamesEqual(target_name, "sqlite_temp_schema") ||
         CatalogNamesEqual(target_name, "sqlite_temp_master")) {
       return emit_schema_table_rows();
     }
@@ -244,7 +234,7 @@ using trigger_internal::SliceSpan;
       return emit_view_rows(*vid);
     }
   }
-  if (IsSchemaTableName(target_name)) {
+  if (IsMainSchemaTableName(target_name)) {
     return emit_schema_table_rows();
   }
 
@@ -999,7 +989,8 @@ template <typename Fn>
 
 Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& pragma,
                                                          const PragmaExecutionContext& ctx) {
-  if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+  if (auto ok = CheckInterruptedFlag(ctx.interrupted, "PRAGMA execution was interrupted");
+      !ok.has_value()) {
     return std::unexpected(std::move(ok.error()));
   }
 

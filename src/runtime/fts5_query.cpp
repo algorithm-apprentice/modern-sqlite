@@ -19,10 +19,6 @@
 namespace modern_sqlite::fts5_detail {
 namespace {
 
-[[nodiscard]] bool AsciiEqualNoCase(std::string_view a, std::string_view b) noexcept {
-  return EqualAsciiCaseInsensitive(a, b);
-}
-
 enum class QTokKind : std::uint8_t {
   Eof,
   Word,
@@ -232,7 +228,7 @@ class QueryParser final {
 
   [[nodiscard]] std::optional<std::size_t> FindColumn(std::string_view name) const noexcept {
     for (std::size_t i = 0U; i < column_names_.size(); ++i) {
-      if (AsciiEqualNoCase(column_names_[i], name)) {
+      if (EqualAsciiCaseInsensitive(column_names_[i], name)) {
         return i;
       }
     }

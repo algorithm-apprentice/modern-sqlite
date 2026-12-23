@@ -1,19 +1,10 @@
+#include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/virtual_table.hpp"
 #include "where_loop_builder.hpp"
 
 namespace modern_sqlite::optimizer_detail {
 
 namespace {
-
-[[nodiscard]] bool IsBuiltinHashJoinCollation(std::string_view name) noexcept {
-  return EqualAsciiCaseInsensitive(name, "BINARY") || EqualAsciiCaseInsensitive(name, "NOCASE") ||
-         EqualAsciiCaseInsensitive(name, "RTRIM");
-}
-
-[[nodiscard]] constexpr bool IsNumericAffinity(TypeAffinity affinity) noexcept {
-  return affinity == TypeAffinity::Numeric || affinity == TypeAffinity::Integer ||
-         affinity == TypeAffinity::Real;
-}
 
 [[nodiscard]] BoundExpressionId UnwrapTransparentExpression(const BoundQueryView& bound,
                                                             BoundExpressionId expr) noexcept {
@@ -1228,7 +1219,7 @@ bool WhereLoopBuilder::VisitAutomaticDrivers(std::size_t position, const SourceI
       }
     } else {
       const std::string_view coll_name = collations_[term.comparison->collation.value()].name;
-      if (!IsBuiltinHashJoinCollation(coll_name) ||
+      if (!IsBuiltinCollationName(coll_name) ||
           !ResolveAutomaticSubqueryAffinities(bound_, decl, *column->column, *term.comparison,
                                               match->constraint.key)
                .has_value()) {

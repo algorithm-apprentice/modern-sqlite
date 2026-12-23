@@ -29,6 +29,7 @@
 #include "modern_sqlite/syntax/ast.hpp"
 #include "modern_sqlite/syntax/parser.hpp"
 #include "modern_sqlite/vm/vm.hpp"
+#include "session_internal.hpp"
 #include "session_sql_runner.hpp"
 #include "write_session_ext.hpp"
 #include "write_session_triggers_internal.hpp"
@@ -43,46 +44,8 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
   return Error::Create(code, std::move(message));
 }
 
-[[nodiscard]] Status CheckInterrupt(const std::atomic<bool>* interrupted) {
-  if (interrupted != nullptr && interrupted->load(std::memory_order_acquire)) {
-    return std::unexpected(VtabError(ErrorCode::Interrupted, "interrupted"));
-  }
-  return {};
-}
-
-[[nodiscard]] std::string_view SliceSpan(const SyntaxTree& tree, SourceSpan span) noexcept {
-  const std::string_view bytes = tree.source().bytes();
-  const std::size_t begin = std::min(span.begin().value(), bytes.size());
-  const std::size_t length = std::min(span.length().value(), bytes.size() - begin);
-  return std::string_view{bytes.data() + begin, length};
-}
-
-[[nodiscard]] Result<std::string> DequoteIdent(const SyntaxTree& tree, SourceSpan span) {
-  auto decoded = internal::DequoteSqlToken(SliceSpan(tree, span));
-  if (!decoded.has_value()) {
-    return std::unexpected(VtabError(ErrorCode::Generic, "invalid identifier in statement"));
-  }
-  return std::move(*decoded);
-}
-
-[[nodiscard]] std::string QuoteIdent(std::string_view name) {
-  std::string out;
-  out.reserve(name.size() + 2U);
-  out.push_back('"');
-  for (const char ch : name) {
-    if (ch == '"') {
-      out.push_back('"');
-    }
-    out.push_back(ch);
-  }
-  out.push_back('"');
-  return out;
-}
-
-[[nodiscard]] bool IsRowIdName(std::string_view name) noexcept {
-  return CatalogNamesEqual(name, "rowid") || CatalogNamesEqual(name, "_rowid_") ||
-         CatalogNamesEqual(name, "oid");
-}
+using trigger_internal::DequoteIdent;
+using trigger_internal::SliceSpan;
 
 [[nodiscard]] VirtualTableConflictAction MapConflictAction(ConflictAction action) noexcept {
   switch (action) {
@@ -917,7 +880,7 @@ Result<std::unique_ptr<PreparedVirtualTableMutation>> MaybePrepareVirtualTableMu
       int mapped = -2;
       if (const auto idx = find_col_index(*cname); idx.has_value()) {
         mapped = static_cast<int>(*idx);
-      } else if (!schema.without_rowid && IsRowIdName(*cname)) {
+      } else if (!schema.without_rowid && IsRowIdAliasName(*cname)) {
         mapped = -1;
       } else {
         return std::unexpected(VtabError(ErrorCode::Generic,
@@ -952,7 +915,7 @@ Result<std::unique_ptr<PreparedVirtualTableMutation>> MaybePrepareVirtualTableMu
         if (!cname.has_value()) {
           return std::unexpected(std::move(cname.error()));
         }
-        if (!find_col_index(*cname).has_value() && !IsRowIdName(*cname)) {
+        if (!find_col_index(*cname).has_value() && !IsRowIdAliasName(*cname)) {
           return std::unexpected(VtabError(ErrorCode::Generic, "no such column: " + *cname));
         }
       }
@@ -1012,11 +975,11 @@ Result<std::unique_ptr<PreparedVirtualTableMutation>> MaybePrepareVirtualTableMu
         return std::unexpected(std::move(decoded.error()));
       }
       target_qual = *decoded;
-      alias_sql = " AS " + QuoteIdent(*decoded);
+      alias_sql = " AS " + QuoteSqlIdentifier(*decoded);
     }
     const trigger_internal::FormattedUpdateFrom join_from =
         trigger_internal::FormatUpdateJoinFromClause(
-            full_sql, tree, *upd, "\"main\"." + QuoteIdent(cvtab.name) + alias_sql,
+            full_sql, tree, *upd, "\"main\"." + QuoteSqlIdentifier(cvtab.name) + alias_sql,
             params->occurrences);
     std::string scalar_probe = with_sql + "SELECT ";
     if (scalar_spans.empty()) {
@@ -1253,7 +1216,7 @@ class VirtualTableMutationRunner final {
       int mapped = -2;
       if (const auto idx = FindColumnIndex(*cname); idx.has_value()) {
         mapped = static_cast<int>(*idx);
-      } else if (!schema_.without_rowid && IsRowIdName(*cname)) {
+      } else if (!schema_.without_rowid && IsRowIdAliasName(*cname)) {
         mapped = -1;
       } else {
         return std::unexpected(VtabError(ErrorCode::Generic, "table " + mutation_.table_name +
@@ -1313,7 +1276,7 @@ class VirtualTableMutationRunner final {
     const VirtualTableConflictAction conflict = MapConflictAction(EffectiveConflict(ins.conflict));
     VirtualTableMutationResult out{};
     for (const auto& src_row : *source_rows) {
-      if (auto ok = CheckInterrupt(ctx_.interrupted); !ok.has_value()) {
+      if (auto ok = CheckInterruptedFlag(ctx_.interrupted, "interrupted"); !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
       }
       if (!is_default_values && src_row.size() != target_map->size()) {
@@ -1358,20 +1321,20 @@ class VirtualTableMutationRunner final {
       select_sql.push_back(' ');
     }
     std::string alias_sql;
-    std::string qual_dot = "\"main\"." + QuoteIdent(mutation_.table_name) + ".";
+    std::string qual_dot = "\"main\"." + QuoteSqlIdentifier(mutation_.table_name) + ".";
     if (const std::optional<SourceSpan> alias = del.alias; alias.has_value()) {
       auto decoded = DequoteIdent(tree_, *alias);
       if (!decoded.has_value()) {
         return std::unexpected(std::move(decoded.error()));
       }
-      qual_dot = "\"main\"." + QuoteIdent(*decoded) + ".";
-      alias_sql = " AS " + QuoteIdent(*decoded);
+      qual_dot = "\"main\"." + QuoteSqlIdentifier(*decoded) + ".";
+      alias_sql = " AS " + QuoteSqlIdentifier(*decoded);
     }
     select_sql.append("SELECT ");
     select_sql.append(qual_dot);
     select_sql.append(PickUnshadowedRowIdAlias(schema_));
     select_sql.append(" FROM \"main\".");
-    select_sql.append(QuoteIdent(mutation_.table_name));
+    select_sql.append(QuoteSqlIdentifier(mutation_.table_name));
     select_sql.append(alias_sql);
     if (const std::optional<ExpressionId> where = del.where; where.has_value()) {
       select_sql.append(" WHERE ");
@@ -1390,7 +1353,7 @@ class VirtualTableMutationRunner final {
     }
     VirtualTableMutationResult out{};
     for (const auto& row : *rows) {
-      if (auto ok = CheckInterrupt(ctx_.interrupted); !ok.has_value()) {
+      if (auto ok = CheckInterruptedFlag(ctx_.interrupted, "interrupted"); !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
       }
       if (row.empty()) {
@@ -1424,7 +1387,7 @@ class VirtualTableMutationRunner final {
     if (const auto idx = FindColumnIndex(*cname); idx.has_value()) {
       return std::make_pair(static_cast<int>(*idx), schema_.columns[*idx].name);
     }
-    if (!schema_.without_rowid && IsRowIdName(*cname)) {
+    if (!schema_.without_rowid && IsRowIdAliasName(*cname)) {
       return std::make_pair(-1, std::string{"rowid"});
     }
     return std::unexpected(VtabError(ErrorCode::Generic, "no such column: " + *cname));
@@ -1631,7 +1594,7 @@ class VirtualTableMutationRunner final {
     std::vector<VirtualTableUpdateRequest> prepared_requests;
     prepared_requests.reserve(rows.size());
     for (const auto& row : rows) {
-      if (auto ok = CheckInterrupt(ctx_.interrupted); !ok.has_value()) {
+      if (auto ok = CheckInterruptedFlag(ctx_.interrupted, "interrupted"); !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
       }
       if (row.size() < 1U + col_count_ + plan.scalar_exprs.size()) {
@@ -1713,13 +1676,13 @@ class VirtualTableMutationRunner final {
         return std::unexpected(std::move(decoded.error()));
       }
       target_qual = *decoded;
-      alias_sql = " AS " + QuoteIdent(*decoded);
+      alias_sql = " AS " + QuoteSqlIdentifier(*decoded);
     }
-    const std::string qual_dot = "\"main\"." + QuoteIdent(target_qual) + ".";
+    const std::string qual_dot = "\"main\"." + QuoteSqlIdentifier(target_qual) + ".";
     const trigger_internal::FormattedUpdateFrom join_from =
         trigger_internal::FormatUpdateJoinFromClause(
-            full_sql, tree_, upd, "\"main\"." + QuoteIdent(mutation_.table_name) + alias_sql,
-            param_occ);
+            full_sql, tree_, upd,
+            "\"main\"." + QuoteSqlIdentifier(mutation_.table_name) + alias_sql, param_occ);
 
     const bool need_from_rows = !upd.from.empty() && !plan.subq_groups.empty();
     trigger_internal::ProbedUpdateFromCapture probed_from;
@@ -1760,7 +1723,7 @@ class VirtualTableMutationRunner final {
     for (std::size_t i = 0U; i < col_count_; ++i) {
       select_sql.append(", ");
       select_sql.append(qual_dot);
-      select_sql.append(QuoteIdent(schema_.columns[i].name));
+      select_sql.append(QuoteSqlIdentifier(schema_.columns[i].name));
     }
     for (const std::string& expr_sql : plan.scalar_exprs) {
       select_sql.append(", (");
@@ -1821,7 +1784,7 @@ class VirtualTableMutationRunner final {
       return std::unexpected(std::move(prepared_requests.error()));
     }
     for (const VirtualTableUpdateRequest& req : *prepared_requests) {
-      if (auto ok = CheckInterrupt(ctx_.interrupted); !ok.has_value()) {
+      if (auto ok = CheckInterruptedFlag(ctx_.interrupted, "interrupted"); !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
       }
       auto res = vtab_.Update(req);

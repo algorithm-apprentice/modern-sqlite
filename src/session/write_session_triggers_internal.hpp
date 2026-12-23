@@ -21,7 +21,9 @@ namespace modern_sqlite::session_detail::trigger_internal {
 inline constexpr std::size_t kMaxTriggerDepth = 1000U;
 
 [[nodiscard]] Error TriggerError(ErrorCode code, std::string message);
-[[nodiscard]] std::string QuoteIdent(std::string_view name);
+[[nodiscard]] inline std::string QuoteIdent(std::string_view name) {
+  return QuoteSqlIdentifier(name);
+}
 [[nodiscard]] std::string QualifiedTargetSql(const CatalogSnapshot& catalog, std::string_view name);
 [[nodiscard]] std::string QualifiedTableSql(const CatalogSnapshot& catalog,
                                             const CatalogTable& table);
@@ -33,7 +35,6 @@ inline constexpr std::size_t kMaxTriggerDepth = 1000U;
 }
 [[nodiscard]] std::string_view SliceSpan(const SyntaxTree& tree, SourceSpan span) noexcept;
 [[nodiscard]] Result<std::string> DequoteIdent(const SyntaxTree& tree, SourceSpan span);
-[[nodiscard]] bool IsRowIdAliasName(std::string_view name) noexcept;
 [[nodiscard]] std::string_view ConflictPrefix(ConflictAction action) noexcept;
 [[nodiscard]] std::optional<std::string> RowIdReferenceForTable(const CatalogTable& table);
 [[nodiscard]] bool TableHasReplaceConstraint(const CatalogSnapshot& catalog, TableId table_id,
