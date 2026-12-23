@@ -748,10 +748,8 @@ struct TrustedBuilderSummary {
 void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept;
 void MoveProgramInputForReuse(ProgramInput& dst, ProgramInput& src) noexcept;
 void ResetProgramInputForPool(ProgramInput& input) noexcept;
-[[nodiscard]] ProgramResult<void> VerifyBuilderInput(
-    ProgramInput& input, ProgramLimits limits, ProgramAnalysis& out,
-    std::span<const std::size_t> bound_label_addresses = {},
-    bool has_bound_label_addresses = false);
+[[nodiscard]] ProgramResult<void> VerifyBuilderInput(ProgramInput& input, ProgramLimits limits,
+                                                     ProgramAnalysis& out);
 [[nodiscard]] ProgramInput CloneProgramInput(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckCounts(const ProgramInput& input,
                                               const ProgramLimits& limits);
@@ -762,7 +760,8 @@ void ResetProgramInputForPool(ProgramInput& input) noexcept;
 [[nodiscard]] ProgramResult<void> CheckTextAndMetadata(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckInstructions(
     const ProgramInput& input, std::optional<InstructionOwnership> ownership = std::nullopt,
-    std::span<std::uint64_t> merge_targets = {}, bool* has_rowid_list = nullptr);
+    std::span<std::uint64_t> merge_targets = {}, bool* has_rowid_list = nullptr,
+    ProgramExecutionSummary* execution_summary_out = nullptr);
 
 [[nodiscard]] bool CoroutineContains(const ProgramInput& input,
                                      std::span<const std::optional<std::uint32_t>> ownership,
@@ -775,10 +774,6 @@ void ResetProgramInputForPool(ProgramInput& input) noexcept;
     const ProgramInput& input, const ProgramLimits& limits, std::size_t owned_bytes,
     std::span<const std::uint64_t> precomputed_merge_targets = {},
     std::optional<bool> precomputed_has_rowid_list = std::nullopt);
-[[nodiscard]] bool TryVerifyAndAnalyzeSingleScopeFast(
-    const ProgramInput& input, const ProgramLimits& limits, std::size_t owned_bytes,
-    ProgramAnalysis& out, std::span<const std::size_t> bound_label_addresses = {},
-    bool has_bound_label_addresses = false);
 
 class ProgramAnalyzer final {
  public:

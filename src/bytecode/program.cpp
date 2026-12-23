@@ -30,7 +30,6 @@ using bytecode_detail::OwnedByteMeasure;
 using bytecode_detail::OwnedBytesSummary;
 using bytecode_detail::ProgramAnalysis;
 using bytecode_detail::ReserveBuilderAppend;
-using bytecode_detail::TryVerifyAndAnalyzeSingleScopeFast;
 
 [[nodiscard]] std::size_t CursorOwnedBytes(const ReadCursorDescriptor& cursor) noexcept {
   std::size_t result = sizeof(ReadCursorDescriptor);
@@ -131,10 +130,6 @@ namespace {
   if (auto checked = CheckDescriptors(input); !checked) {
     return std::unexpected(checked.error());
   }
-  ProgramAnalysis fast{};
-  if (TryVerifyAndAnalyzeSingleScopeFast(input, limits, *owned_bytes, fast)) {
-    return fast;
-  }
   static constexpr std::size_t kInlineMergeTargetWords = 16U;
   std::array<std::uint64_t, kInlineMergeTargetWords> merge_targets_buf{};
   const std::size_t target_words =
@@ -190,7 +185,9 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(const ProgramInput& input
           ? std::span<std::uint64_t>{merge_targets_buf}.first(target_words)
           : std::span<std::uint64_t>{};
   bool has_rowid_list = false;
-  if (auto checked = CheckInstructions(input, std::nullopt, merge_targets, &has_rowid_list);
+  ProgramExecutionSummary summary{};
+  if (auto checked =
+          CheckInstructions(input, std::nullopt, merge_targets, &has_rowid_list, &summary);
       !checked) {
     return std::unexpected(checked.error());
   }
@@ -204,7 +201,8 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(const ProgramInput& input
   if (!verified) {
     return std::unexpected(verified.error());
   }
-  verified->execution_summary.uses_extra_databases = uses_extra_databases;
+  summary.uses_extra_databases = uses_extra_databases;
+  verified->execution_summary = summary;
   return BytecodeProgram(std::move(canonical), verified->metrics,
                          std::move(verified->relation_borrowers),
                          std::move(verified->coroutine_ownership), verified->execution_summary);
@@ -228,17 +226,6 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   if (auto checked = CheckDescriptors(input, &uses_extra_databases); !checked) {
     return std::unexpected(checked.error());
   }
-  if (owned.retained_ok) {
-    ProgramAnalysis fast{};
-    if (TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained, fast)) {
-      fast.execution_summary.max_constant_bytes = owned.max_constant_bytes;
-      fast.execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
-      fast.execution_summary.uses_extra_databases = uses_extra_databases;
-      NormalizeRequiresDatabaseSnapshot(input);
-      return BytecodeProgram(std::move(input), fast.metrics, std::move(fast.relation_borrowers),
-                             std::move(fast.coroutine_ownership), fast.execution_summary);
-    }
-  }
   static constexpr std::size_t kInlineMergeTargetWords = 16U;
   std::array<std::uint64_t, kInlineMergeTargetWords> merge_targets_buf{};
   const std::size_t target_words =
@@ -248,7 +235,9 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
           ? std::span<std::uint64_t>{merge_targets_buf}.first(target_words)
           : std::span<std::uint64_t>{};
   bool has_rowid_list = false;
-  if (auto checked = CheckInstructions(input, std::nullopt, merge_targets, &has_rowid_list);
+  ProgramExecutionSummary summary{};
+  if (auto checked =
+          CheckInstructions(input, std::nullopt, merge_targets, &has_rowid_list, &summary);
       !checked) {
     return std::unexpected(checked.error());
   }
@@ -261,9 +250,10 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   if (!verified) {
     return std::unexpected(verified.error());
   }
-  verified->execution_summary.max_constant_bytes = owned.max_constant_bytes;
-  verified->execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
-  verified->execution_summary.uses_extra_databases = uses_extra_databases;
+  summary.max_constant_bytes = owned.max_constant_bytes;
+  summary.has_max_constant_bytes = owned.has_max_constant_bytes;
+  summary.uses_extra_databases = uses_extra_databases;
+  verified->execution_summary = summary;
   return BytecodeProgram(std::move(input), verified->metrics,
                          std::move(verified->relation_borrowers),
                          std::move(verified->coroutine_ownership), verified->execution_summary);
@@ -272,22 +262,10 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
 namespace bytecode_detail {
 
 ProgramResult<void> VerifyBuilderInput(ProgramInput& input, ProgramLimits limits,
-                                       ProgramAnalysis& out,
-                                       std::span<const std::size_t> bound_label_addresses,
-                                       bool has_bound_label_addresses) {
+                                       ProgramAnalysis& out) {
   OwnedBytesSummary owned{};
   bool uses_extra_databases = false;
-  if (TryVerifySimpleReadBuilderFrontDoor(input, limits, owned, uses_extra_databases)) [[likely]] {
-    if (TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained, out,
-                                           bound_label_addresses, has_bound_label_addresses))
-        [[likely]] {
-      out.execution_summary.max_constant_bytes = owned.max_constant_bytes;
-      out.execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
-      out.execution_summary.uses_extra_databases = uses_extra_databases;
-      NormalizeRequiresDatabaseSnapshot(input);
-      return {};
-    }
-  } else {
+  if (!TryVerifySimpleReadBuilderFrontDoor(input, limits, owned, uses_extra_databases)) {
     if (auto checked = CheckCounts(input, limits); !checked) {
       return std::unexpected(checked.error());
     }
@@ -345,17 +323,6 @@ ProgramResult<void> VerifyBuilderInput(ProgramInput& input, ProgramLimits limits
     if (auto checked = CheckDescriptors(input, &uses_extra_databases); !checked) {
       return std::unexpected(checked.error());
     }
-    if (owned.retained_ok) {
-      if (TryVerifyAndAnalyzeSingleScopeFast(input, limits, owned.retained, out,
-                                             bound_label_addresses, has_bound_label_addresses))
-          [[likely]] {
-        out.execution_summary.max_constant_bytes = owned.max_constant_bytes;
-        out.execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
-        out.execution_summary.uses_extra_databases = uses_extra_databases;
-        NormalizeRequiresDatabaseSnapshot(input);
-        return {};
-      }
-    }
   }
   static constexpr std::size_t kInlineMergeTargetWords = 16U;
   std::array<std::uint64_t, kInlineMergeTargetWords> merge_targets_buf{};
@@ -366,7 +333,9 @@ ProgramResult<void> VerifyBuilderInput(ProgramInput& input, ProgramLimits limits
           ? std::span<std::uint64_t>{merge_targets_buf}.first(target_words)
           : std::span<std::uint64_t>{};
   bool has_rowid_list = false;
-  if (auto checked = CheckInstructions(input, std::nullopt, merge_targets, &has_rowid_list);
+  ProgramExecutionSummary summary{};
+  if (auto checked =
+          CheckInstructions(input, std::nullopt, merge_targets, &has_rowid_list, &summary);
       !checked) {
     return std::unexpected(checked.error());
   }
@@ -380,9 +349,10 @@ ProgramResult<void> VerifyBuilderInput(ProgramInput& input, ProgramLimits limits
     return std::unexpected(analyzed.error());
   }
   out = std::move(*analyzed);
-  out.execution_summary.max_constant_bytes = owned.max_constant_bytes;
-  out.execution_summary.has_max_constant_bytes = owned.has_max_constant_bytes;
-  out.execution_summary.uses_extra_databases = uses_extra_databases;
+  summary.max_constant_bytes = owned.max_constant_bytes;
+  summary.has_max_constant_bytes = owned.has_max_constant_bytes;
+  summary.uses_extra_databases = uses_extra_databases;
+  out.execution_summary = summary;
   return {};
 }
 
@@ -2240,9 +2210,7 @@ ProgramResult<std::shared_ptr<BytecodeProgram>> ProgramBuilder::BuildShared(
   }
   if (borrowed_slot_ != nullptr && input_ == &borrowed_slot_->input_) {
     bytecode_detail::ProgramAnalysis verified{};
-    if (auto status = bytecode_detail::VerifyBuilderInput(*input_, limits_, verified,
-                                                          BoundLabelAddresses(), true);
-        !status) {
+    if (auto status = bytecode_detail::VerifyBuilderInput(*input_, limits_, verified); !status) {
       owner_ = 0U;
       fast_insn_remaining_ = 0U;
       input_ = nullptr;

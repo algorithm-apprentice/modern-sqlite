@@ -1912,8 +1912,8 @@ ProgramResult<std::shared_ptr<BytecodeProgram>> RecycledProgramStorage::BuildSha
     return false;
   }();
   if (!verified_ok) {
-    if (auto status = bytecode_detail::VerifyBuilderInput(
-            *builder.input_, builder.limits_, verified, builder.BoundLabelAddresses(), true);
+    if (auto status =
+            bytecode_detail::VerifyBuilderInput(*builder.input_, builder.limits_, verified);
         !status) {
       invalidate_builder();
       return std::unexpected(status.error());
