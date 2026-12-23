@@ -245,8 +245,7 @@ set(
     src/bytecode/program_analysis.cpp
     src/bytecode/program_dataflow.cpp
     src/bytecode/program_descriptors.cpp
-    src/bytecode/program_fast_verify.cpp
-    src/bytecode/program_validation.cpp
+      src/bytecode/program_validation.cpp
 )
 set(
   MODERN_SQLITE_STORAGE_SOURCES

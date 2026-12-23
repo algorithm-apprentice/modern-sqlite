@@ -25,11 +25,15 @@ class InstructionChecker final {
   InstructionChecker(const ProgramInput& input_program,
                      std::optional<InstructionOwnership> ownership_state,
                      std::span<std::uint64_t> merge_targets_out = {},
-                     bool* has_rowid_list_out = nullptr) noexcept
+                     bool* has_rowid_list_out = nullptr,
+                     ProgramExecutionSummary* execution_summary_out = nullptr) noexcept
       : input(input_program),
         ownership(ownership_state),
         merge_targets(merge_targets_out),
-        has_rowid_list(has_rowid_list_out) {}
+        has_rowid_list(has_rowid_list_out),
+        execution_summary(execution_summary_out),
+        peek_is_write(input_program.transaction_access == ProgramTransactionAccess::Write ||
+                      !input_program.write_cursors.empty()) {}
 
   [[nodiscard]] ProgramResult<void> Run();
 
@@ -1536,20 +1540,58 @@ class InstructionChecker final {
   }
 
   template <typename Operation>
+  void NoteSummaryForOp(const Operation& operation) noexcept {
+    if constexpr (std::is_same_v<Operation, CompareInstruction>) {
+      if (operation.collation.value() < 64U) [[likely]] {
+        compare_collation_mask_ |= (std::uint64_t{1} << operation.collation.value());
+      } else {
+        compare_collation_overflow_ = true;
+      }
+    } else if constexpr (std::is_same_v<Operation, CallScalarInstruction> ||
+                         std::is_same_v<Operation, CallColumnScalarInstruction>) {
+      has_scalar_calls_ = true;
+    } else if constexpr (std::is_same_v<Operation, RewindInstruction> ||
+                         std::is_same_v<Operation, LastInstruction> ||
+                         std::is_same_v<Operation, NextInstruction> ||
+                         std::is_same_v<Operation, PreviousInstruction> ||
+                         std::is_same_v<Operation, OpenMutationCursorInstruction> ||
+                         std::is_same_v<Operation, DeleteCurrentTableInstruction> ||
+                         std::is_same_v<Operation, UpdateCurrentTableInstruction>) {
+      if (operation.cursor.value() < 64U) {
+        peek_disqualified_mask_ |= (std::uint64_t{1} << operation.cursor.value());
+      }
+    } else if constexpr (std::is_same_v<Operation, SeekRowIdInstruction>) {
+      if (operation.mode != RowIdSeekMode::Equal && operation.cursor.value() < 64U) {
+        peek_disqualified_mask_ |= (std::uint64_t{1} << operation.cursor.value());
+      }
+    } else if constexpr (std::is_same_v<Operation, SeekTableRowIdInstruction>) {
+      if ((peek_is_write || operation.without_rowid_pk_count != 0U) &&
+          operation.cursor.value() < 64U) {
+        peek_disqualified_mask_ |= (std::uint64_t{1} << operation.cursor.value());
+      }
+    }
+  }
+
+  template <typename Operation>
   [[nodiscard]] bool CheckOperation(const Operation& operation, std::size_t index) {
+    bool ok = false;
     if constexpr (kIsControlAndValues<Operation>) {
-      return CheckControlAndValues(operation, index);
+      ok = CheckControlAndValues(operation, index);
     } else if constexpr (kIsCursorInstructions<Operation>) {
-      return CheckCursorInstructions(operation, index);
+      ok = CheckCursorInstructions(operation, index);
     } else if constexpr (kIsMutationAndSchemaInstructions<Operation>) {
-      return CheckMutationAndSchemaInstructions(operation, index);
+      ok = CheckMutationAndSchemaInstructions(operation, index);
     } else if constexpr (kIsSorterAndTopNInstructions<Operation>) {
-      return CheckSorterAndTopNInstructions(operation, index);
+      ok = CheckSorterAndTopNInstructions(operation, index);
     } else if constexpr (kIsRelationAndAggregateInstructions<Operation>) {
-      return CheckRelationAndAggregateInstructions(operation, index);
+      ok = CheckRelationAndAggregateInstructions(operation, index);
     } else {
       static_assert(std::is_same_v<Operation, void>);
     }
+    if (ok && execution_summary != nullptr) {
+      NoteSummaryForOp(operation);
+    }
+    return ok;
   }
 
   [[nodiscard]] bool IsMutationCursor(std::size_t cursor_index) {
@@ -1581,9 +1623,15 @@ class InstructionChecker final {
   std::optional<InstructionOwnership> ownership;
   std::span<std::uint64_t> merge_targets;
   bool* has_rowid_list = nullptr;
+  ProgramExecutionSummary* execution_summary = nullptr;
+  bool peek_is_write = false;
   bool mutation_cursors_scanned = false;
   std::uint64_t inline_mutation_cursors = 0;
   std::vector<std::uint8_t> overflow_mutation_cursors;
+  std::uint64_t peek_disqualified_mask_ = 0U;
+  std::uint64_t compare_collation_mask_ = 0U;
+  bool compare_collation_overflow_ = false;
+  bool has_scalar_calls_ = false;
   ProgramError error_{};
 };
 
@@ -1596,6 +1644,23 @@ ProgramResult<void> InstructionChecker::Run() {
       return std::unexpected(error_);
     }
   }
+  if (execution_summary != nullptr && input.cursors.size() <= 64U) {
+    std::uint64_t peek_mask = 0U;
+    if (!input.cursors.empty() &&
+        (!peek_is_write || (input.cursors.size() == 1U && !input.write_cursors.empty()))) {
+      for (std::size_t i = 0U; i < input.cursors.size(); ++i) {
+        if (input.cursors[i].database_index == 0U &&
+            input.cursors[i].storage == CursorStorageKind::RowIdTable) {
+          peek_mask |= (std::uint64_t{1} << i);
+        }
+      }
+    }
+    execution_summary->peek_single_row_cursor_mask = peek_mask & ~peek_disqualified_mask_;
+    execution_summary->compare_collation_mask = compare_collation_mask_;
+    execution_summary->instruction_summary_valid = true;
+    execution_summary->compare_collation_overflow = compare_collation_overflow_;
+    execution_summary->has_scalar_calls = has_scalar_calls_;
+  }
   return {};
 }
 
@@ -1603,9 +1668,10 @@ ProgramResult<void> InstructionChecker::Run() {
 
 ProgramResult<void> CheckInstructions(const ProgramInput& input,
                                       std::optional<InstructionOwnership> ownership,
-                                      std::span<std::uint64_t> merge_targets,
-                                      bool* has_rowid_list) {
-  return InstructionChecker(input, ownership, merge_targets, has_rowid_list).Run();
+                                      std::span<std::uint64_t> merge_targets, bool* has_rowid_list,
+                                      ProgramExecutionSummary* execution_summary_out) {
+  return InstructionChecker(input, ownership, merge_targets, has_rowid_list, execution_summary_out)
+      .Run();
 }
 
 bool TryFinalizeTrustedSimpleRead(ProgramInput& input, ProgramLimits limits,
