@@ -1043,5 +1043,24 @@ TEST(CatalogSnapshot, PrecomputesIndexCoverMaskAndFastPathFlags) {
   EXPECT_FALSE(idx_wide.has_expression_term);
 }
 
+TEST(CatalogTest, CanonicalReservedNamesAndIdentifierQuoting) {
+  EXPECT_TRUE(IsRowIdAliasName("rowid"));
+  EXPECT_TRUE(IsRowIdAliasName("_ROWID_"));
+  EXPECT_TRUE(IsRowIdAliasName("OiD"));
+  EXPECT_FALSE(IsRowIdAliasName("id"));
+
+  EXPECT_TRUE(IsMainSchemaTableName("sqlite_schema"));
+  EXPECT_TRUE(IsMainSchemaTableName("SQLITE_MASTER"));
+  EXPECT_FALSE(IsMainSchemaTableName("sqlite_temp_schema"));
+
+  EXPECT_TRUE(IsTempSchemaTableName("sqlite_temp_schema"));
+  EXPECT_TRUE(IsTempSchemaTableName("SQLITE_TEMP_MASTER"));
+  EXPECT_FALSE(IsTempSchemaTableName("sqlite_schema"));
+
+  EXPECT_EQ("\"plain\"", QuoteSqlIdentifier("plain"));
+  EXPECT_EQ("\"a\"\"b\"", QuoteSqlIdentifier("a\"b"));
+  EXPECT_EQ("\"\"", QuoteSqlIdentifier(""));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

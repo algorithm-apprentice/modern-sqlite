@@ -69,19 +69,6 @@ struct ColumnRef {
   return std::move(*decoded);
 }
 
-[[nodiscard]] const Collation* ResolveBuiltinCollation(std::string_view name) noexcept {
-  if (CatalogNamesEqual(name, "BINARY")) {
-    return &BinaryCollation();
-  }
-  if (CatalogNamesEqual(name, "NOCASE")) {
-    return &NoCaseCollation();
-  }
-  if (CatalogNamesEqual(name, "RTRIM")) {
-    return &RTrimCollation();
-  }
-  return nullptr;
-}
-
 [[nodiscard]] std::string_view BoundCollationName(const PartialIndexImplicationContext& ctx,
                                                   BoundCollationId id) noexcept {
   if (id.value() < ctx.collations.size()) {
@@ -604,7 +591,7 @@ struct ColumnRef {
   if (both_numeric || left.type() != SqlValueType::Text || right.type() != SqlValueType::Text) {
     return CompareSqlValues(left, right, BinaryCollation());
   }
-  if (const Collation* builtin = ResolveBuiltinCollation(collation_name); builtin != nullptr) {
+  if (const Collation* builtin = FindBuiltinCollation(collation_name); builtin != nullptr) {
     return CompareSqlValues(left, right, *builtin);
   }
   if (ExactValueEqual(left, right)) {

@@ -467,5 +467,23 @@ TEST(TextTest, EqualAsciiCaseInsensitiveAndSqliteToLowerBoundaries) {
   }
 }
 
+TEST(TextTest, CanonicalHexDigitValueAndAppendUtf8CodePoint) {
+  EXPECT_EQ(0U, AsciiHexDigitValue('0'));
+  EXPECT_EQ(9U, AsciiHexDigitValue('9'));
+  EXPECT_EQ(10U, AsciiHexDigitValue('a'));
+  EXPECT_EQ(15U, AsciiHexDigitValue('f'));
+  EXPECT_EQ(10U, AsciiHexDigitValue('A'));
+  EXPECT_EQ(15U, AsciiHexDigitValue('F'));
+  EXPECT_EQ(0U, AsciiHexDigitValue('g'));
+
+  std::string out;
+  AppendUtf8CodePoint(out, 0x41U);
+  AppendUtf8CodePoint(out, 0x00E9U);
+  AppendUtf8CodePoint(out, 0x20ACU);
+  AppendUtf8CodePoint(out, 0x1F600U);
+  AppendUtf8CodePoint(out, 0x110000U);  // Out-of-range -> U+FFFD
+  EXPECT_EQ(std::string("A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\xEF\xBF\xBD"), out);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

@@ -25,6 +25,7 @@
 #include "modern_sqlite/api/sqlite3ext.h"
 #include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/text/text.hpp"
 #include "sqlite3_c_api_internal.hpp"
 
 struct sqlite3_str {
@@ -46,14 +47,6 @@ sqlite3_str g_oom_str_sentinel{
 
 std::mutex g_auto_ext_mutex;
 std::vector<void (*)()> g_auto_extensions;
-
-[[nodiscard]] constexpr bool IsAsciiAlpha(unsigned char ch) noexcept {
-  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
-}
-
-[[nodiscard]] constexpr bool IsAsciiDigit(unsigned char ch) noexcept {
-  return ch >= '0' && ch <= '9';
-}
 
 [[nodiscard]] bool EndsWithCaseInsensitive(std::string_view text,
                                            std::string_view suffix) noexcept {
@@ -82,7 +75,7 @@ std::vector<void (*)()> g_auto_extensions;
       break;
     }
     const auto uch = static_cast<unsigned char>(ch);
-    if (IsAsciiAlpha(uch) || (include_digits && IsAsciiDigit(uch))) {
+    if (modern_sqlite::IsAsciiAlpha(ch) || (include_digits && modern_sqlite::IsAsciiDigit(ch))) {
       stem.push_back(static_cast<char>(AsciiToLower(uch)));
     }
   }
@@ -462,7 +455,7 @@ void (*BuiltinVfsDlSym(sqlite3_vfs*, void* handle, const char* symbol) noexcept)
   // NOLINTNEXTLINE(bugprone-bitwise-pointer-cast)
   return proc != nullptr ? std::bit_cast<void (*)()>(proc) : nullptr;
 #else
-  void* const sym = dlsym(handle, symbol);
+  const void* const sym = dlsym(handle, symbol);
   // NOLINTNEXTLINE(bugprone-bitwise-pointer-cast)
   return sym != nullptr ? std::bit_cast<void (*)()>(sym) : nullptr;
 #endif

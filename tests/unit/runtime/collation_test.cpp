@@ -225,5 +225,31 @@ TEST(CollationTest, PreservesSqlNullAndIdentitySemantics) {
             SqlTruthValue::True);
 }
 
+TEST(CollationTest, CanonicalBuiltinCollationLookupAndNumericAffinity) {
+  EXPECT_EQ(&BinaryCollation(), FindBuiltinCollation("BINARY"));
+  EXPECT_EQ(&BinaryCollation(), FindBuiltinCollation("binary"));
+  EXPECT_EQ(&NoCaseCollation(), FindBuiltinCollation("NoCase"));
+  EXPECT_EQ(&RTrimCollation(), FindBuiltinCollation("rtrim"));
+  EXPECT_EQ(nullptr, FindBuiltinCollation("custom"));
+  EXPECT_TRUE(IsBuiltinCollationName("BINARY"));
+  EXPECT_TRUE(IsBuiltinCollationName("nocase"));
+  EXPECT_TRUE(IsBuiltinCollationName("RTRIM"));
+  EXPECT_FALSE(IsBuiltinCollationName("utf8_ci"));
+
+  EXPECT_TRUE(IsNumericAffinity(TypeAffinity::Numeric));
+  EXPECT_TRUE(IsNumericAffinity(TypeAffinity::Integer));
+  EXPECT_TRUE(IsNumericAffinity(TypeAffinity::Real));
+  EXPECT_FALSE(IsNumericAffinity(TypeAffinity::Text));
+  EXPECT_FALSE(IsNumericAffinity(TypeAffinity::Blob));
+  EXPECT_FALSE(IsNumericAffinity(TypeAffinity::None));
+
+  EXPECT_EQ(SqlTruthValue::True,
+            EvaluateSqlOrdering(std::weak_ordering::equivalent, SqlComparison::Equal));
+  EXPECT_EQ(SqlTruthValue::False,
+            EvaluateSqlOrdering(std::weak_ordering::less, SqlComparison::GreaterEqual));
+  EXPECT_EQ(SqlTruthValue::True,
+            EvaluateSqlOrdering(std::weak_ordering::greater, SqlComparison::GreaterEqual));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

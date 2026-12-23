@@ -1203,25 +1203,7 @@ SqlTruthValue EvaluateSqlComparison(const SqlValue& left, const SqlValue& right,
     return SqlTruthValue::Null;
   }
 
-  const std::strong_ordering ordering = CompareSqlValues(left, right);
-  switch (comparison) {
-    case SqlComparison::Equal:
-      return ToTruthValue(ordering == std::strong_ordering::equal);
-    case SqlComparison::NotEqual:
-      return ToTruthValue(ordering != std::strong_ordering::equal);
-    case SqlComparison::Less:
-      return ToTruthValue(ordering == std::strong_ordering::less);
-    case SqlComparison::LessEqual:
-      return ToTruthValue(ordering != std::strong_ordering::greater);
-    case SqlComparison::Greater:
-      return ToTruthValue(ordering == std::strong_ordering::greater);
-    case SqlComparison::GreaterEqual:
-      return ToTruthValue(ordering != std::strong_ordering::less);
-    case SqlComparison::Is:
-    case SqlComparison::IsNot:
-      break;
-  }
-  std::terminate();
+  return EvaluateSqlOrdering(CompareSqlValues(left, right), comparison);
 }
 
 }  // namespace modern_sqlite

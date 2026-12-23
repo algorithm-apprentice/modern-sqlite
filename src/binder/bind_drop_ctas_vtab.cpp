@@ -58,11 +58,6 @@ namespace {
   return TypeAffinity::Blob;
 }
 
-[[nodiscard]] bool IsNumericAffinity(TypeAffinity affinity) noexcept {
-  return affinity == TypeAffinity::Numeric || affinity == TypeAffinity::Integer ||
-         affinity == TypeAffinity::Real;
-}
-
 struct CtasAffinityView {
   std::span<const BoundExpression> expressions{};
   std::span<const BoundSourceColumn> source_columns{};

@@ -16,6 +16,7 @@
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/text/text.hpp"
 #include "sqlite_float.hpp"
 
 namespace modern_sqlite::json1 {
@@ -104,40 +105,6 @@ struct JsonbHeader {
   };
 }
 
-[[nodiscard]] constexpr bool IsAsciiDigit(char ch) noexcept { return ch >= '0' && ch <= '9'; }
-
-[[nodiscard]] constexpr bool IsAsciiHex(char ch) noexcept {
-  return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
-}
-
-[[nodiscard]] constexpr std::uint32_t HexValue(char ch) noexcept {
-  if (ch >= '0' && ch <= '9') {
-    return static_cast<std::uint32_t>(ch - '0');
-  }
-  if (ch >= 'a' && ch <= 'f') {
-    return static_cast<std::uint32_t>(ch - 'a' + 10);
-  }
-  return static_cast<std::uint32_t>(ch - 'A' + 10);
-}
-
-void AppendUtf8CodePoint(std::string& out, std::uint32_t cp) {
-  if (cp <= 0x7FU) {
-    out.push_back(static_cast<char>(cp));
-  } else if (cp <= 0x7FFU) {
-    out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
-    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-  } else if (cp <= 0xFFFFU) {
-    out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
-    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-  } else {
-    out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
-    out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
-    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-  }
-}
-
 [[nodiscard]] std::expected<std::string, std::size_t> DecodeJsonbEscapedText(
     std::string_view payload, std::size_t payload_offset, bool allow_json5) {
   std::string out;
@@ -199,10 +166,10 @@ void AppendUtf8CodePoint(std::string& out, std::uint32_t cp) {
         }
         std::uint32_t cp = 0U;
         for (std::size_t i = 0U; i < 4U; ++i) {
-          if (!IsAsciiHex(payload[pos + i])) {
+          if (!IsAsciiHexDigit(payload[pos + i])) {
             return std::unexpected(payload_offset + pos + i + 1U);
           }
-          cp = (cp << 4U) | HexValue(payload[pos + i]);
+          cp = (cp << 4U) | AsciiHexDigitValue(payload[pos + i]);
         }
         pos += 4U;
         if (cp >= 0xD800U && cp <= 0xDBFFU && pos + 6U <= payload.size() && payload[pos] == '\\' &&
@@ -210,11 +177,11 @@ void AppendUtf8CodePoint(std::string& out, std::uint32_t cp) {
           std::uint32_t low = 0U;
           bool ok = true;
           for (std::size_t i = 0U; i < 4U; ++i) {
-            if (!IsAsciiHex(payload[pos + 2U + i])) {
+            if (!IsAsciiHexDigit(payload[pos + 2U + i])) {
               ok = false;
               break;
             }
-            low = (low << 4U) | HexValue(payload[pos + 2U + i]);
+            low = (low << 4U) | AsciiHexDigitValue(payload[pos + 2U + i]);
           }
           if (ok && low >= 0xDC00U && low <= 0xDFFFU) {
             cp = 0x10000U + (((cp - 0xD800U) << 10U) | (low - 0xDC00U));
@@ -242,11 +209,12 @@ void AppendUtf8CodePoint(std::string& out, std::uint32_t cp) {
           ++pos;
         } else if (esc == 'x') {
           ++pos;
-          if (pos + 2U > payload.size() || !IsAsciiHex(payload[pos]) ||
-              !IsAsciiHex(payload[pos + 1U])) {
+          if (pos + 2U > payload.size() || !IsAsciiHexDigit(payload[pos]) ||
+              !IsAsciiHexDigit(payload[pos + 1U])) {
             return std::unexpected(payload_offset + pos + 1U);
           }
-          const std::uint32_t cp = (HexValue(payload[pos]) << 4U) | HexValue(payload[pos + 1U]);
+          const std::uint32_t cp =
+              (AsciiHexDigitValue(payload[pos]) << 4U) | AsciiHexDigitValue(payload[pos + 1U]);
           pos += 2U;
           AppendUtf8CodePoint(out, cp);
         } else if (esc == '\n') {
@@ -301,7 +269,7 @@ void AppendUtf8CodePoint(std::string& out, std::uint32_t cp) {
   }
   i += 2U;
   for (; i < payload.size(); ++i) {
-    if (!IsAsciiHex(payload[i])) {
+    if (!IsAsciiHexDigit(payload[i])) {
       return false;
     }
   }

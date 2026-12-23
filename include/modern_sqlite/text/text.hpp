@@ -296,6 +296,39 @@ inline constexpr auto kSqliteCharacterClasses = BuildSqliteCharacterClasses();
   return true;
 }
 
+[[nodiscard]] constexpr std::uint32_t AsciiHexDigitValue(char value) noexcept {
+  if (value >= '0' && value <= '9') {
+    return static_cast<std::uint32_t>(value - '0');
+  }
+  if (value >= 'a' && value <= 'f') {
+    return 10U + static_cast<std::uint32_t>(value - 'a');
+  }
+  if (value >= 'A' && value <= 'F') {
+    return 10U + static_cast<std::uint32_t>(value - 'A');
+  }
+  return 0U;
+}
+
+inline void AppendUtf8CodePoint(std::string& out, std::uint32_t code_point) {
+  if (code_point <= 0x7FU) {
+    out.push_back(static_cast<char>(code_point));
+  } else if (code_point <= 0x7FFU) {
+    out.push_back(static_cast<char>(0xC0U | (code_point >> 6U)));
+    out.push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
+  } else if (code_point <= 0xFFFFU) {
+    out.push_back(static_cast<char>(0xE0U | (code_point >> 12U)));
+    out.push_back(static_cast<char>(0x80U | ((code_point >> 6U) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
+  } else if (code_point <= 0x10FFFFU) {
+    out.push_back(static_cast<char>(0xF0U | (code_point >> 18U)));
+    out.push_back(static_cast<char>(0x80U | ((code_point >> 12U) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | ((code_point >> 6U) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
+  } else {
+    out.append("\xEF\xBF\xBD");
+  }
+}
+
 [[nodiscard]] constexpr std::string_view TrimAsciiSpace(std::string_view value) noexcept {
   while (!value.empty() && IsAsciiSpace(value.front())) {
     value.remove_prefix(1U);

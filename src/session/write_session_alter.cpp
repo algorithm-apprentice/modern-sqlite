@@ -45,23 +45,6 @@ using trigger_internal::QuoteIdent;
 using trigger_internal::RunReadOnlyQuery;
 using trigger_internal::SliceSpan;
 
-[[nodiscard]] Status CheckInterrupted(const std::atomic<bool>* interrupted) {
-  if (interrupted != nullptr && interrupted->load(std::memory_order_acquire)) {
-    return std::unexpected(AlterError(ErrorCode::Interrupted, "interrupted"));
-  }
-  return {};
-}
-
-[[nodiscard]] Result<RecordCodecOptions> RecordOptionsForSchemaFormat(std::uint32_t schema_format) {
-  auto normalized = NormalizeSchemaFormat(schema_format);
-  if (!normalized.has_value()) {
-    return std::unexpected(std::move(normalized.error()));
-  }
-  RecordCodecOptions options;
-  options.schema_format = static_cast<RecordSchemaFormat>(*normalized);
-  return options;
-}
-
 [[nodiscard]] Result<IndexComparisonInfo> BuildWithoutRowIdComparisonInfo(
     const CatalogIndex& pk_idx, const SessionRegistrationSnapshot* registrations) {
   std::vector<IndexColumnOrder> orders;
@@ -737,7 +720,7 @@ using trigger_internal::SliceSpan;
                                              const AlterTableExecutionContext& ctx,
                                              std::uint64_t next_generation,
                                              const RecordCodecOptions& record_options) {
-  if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+  if (auto ok = CheckInterruptedFlag(ctx.interrupted, "interrupted"); !ok.has_value()) {
     return ok;
   }
   auto rows = ReadAllSchemaRows(*ctx.database, record_options);
@@ -753,7 +736,7 @@ using trigger_internal::SliceSpan;
   const std::string new_auto_prefix = "sqlite_autoindex_" + alter.new_table_name + "_";
 
   for (SchemaRow& row : *rows) {
-    if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+    if (auto ok = CheckInterruptedFlag(ctx.interrupted, "interrupted"); !ok.has_value()) {
       return ok;
     }
     if (CatalogNamesEqual(row.type, "index") && CatalogNamesEqual(row.tbl_name, alter.table_name) &&
@@ -818,7 +801,7 @@ using trigger_internal::SliceSpan;
                                               const AlterTableExecutionContext& ctx,
                                               std::uint64_t next_generation,
                                               const RecordCodecOptions& record_options) {
-  if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+  if (auto ok = CheckInterruptedFlag(ctx.interrupted, "interrupted"); !ok.has_value()) {
     return ok;
   }
   auto rows = ReadAllSchemaRows(*ctx.database, record_options);
@@ -837,7 +820,7 @@ using trigger_internal::SliceSpan;
   };
 
   for (SchemaRow& row : *rows) {
-    if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+    if (auto ok = CheckInterruptedFlag(ctx.interrupted, "interrupted"); !ok.has_value()) {
       return ok;
     }
     if (HasSqliteInternalPrefix(row.name) || !row.sql.has_value()) {
@@ -871,7 +854,7 @@ using trigger_internal::SliceSpan;
 [[nodiscard]] Status ExecuteAlterAddColumn(const BoundAlterTable& alter,
                                            const AlterTableExecutionContext& ctx,
                                            std::uint64_t next_generation) {
-  if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+  if (auto ok = CheckInterruptedFlag(ctx.interrupted, "interrupted"); !ok.has_value()) {
     return ok;
   }
   auto is_empty =
@@ -1043,7 +1026,7 @@ using trigger_internal::SliceSpan;
     std::vector<SqlValue> rebuilt;
     rebuilt.reserve(old_tbl.columns.size());
     while (*positioned) {
-      if (auto ok = CheckInterrupted(interrupted); !ok.has_value()) {
+      if (auto ok = CheckInterruptedFlag(interrupted, "interrupted"); !ok.has_value()) {
         return ok;
       }
       auto pview = cursor->payload();
@@ -1136,7 +1119,7 @@ using trigger_internal::SliceSpan;
   std::vector<SqlValue> rebuilt;
   rebuilt.reserve(pk_idx.terms.size());
   while (*positioned) {
-    if (auto ok = CheckInterrupted(interrupted); !ok.has_value()) {
+    if (auto ok = CheckInterruptedFlag(interrupted, "interrupted"); !ok.has_value()) {
       return ok;
     }
     auto payload = cursor->CopyPayload();
@@ -1185,7 +1168,7 @@ using trigger_internal::SliceSpan;
     return std::unexpected(std::move(idx_writer.error()));
   }
   for (const ByteBuffer& buf : updates) {
-    if (auto ok = CheckInterrupted(interrupted); !ok.has_value()) {
+    if (auto ok = CheckInterruptedFlag(interrupted, "interrupted"); !ok.has_value()) {
       return ok;
     }
     if (auto rep = idx_writer->ReplaceEncoded(buf.view()); !rep.has_value()) {
@@ -1202,7 +1185,7 @@ using trigger_internal::SliceSpan;
                                             const RecordCodecOptions& record_options,
                                             const std::atomic<bool>* interrupted,
                                             const SessionRegistrationSnapshot* registrations) {
-  if (auto ok = CheckInterrupted(interrupted); !ok.has_value()) {
+  if (auto ok = CheckInterruptedFlag(interrupted, "interrupted"); !ok.has_value()) {
     return ok;
   }
   auto rows = ReadAllSchemaRows(database, record_options);
@@ -1294,7 +1277,7 @@ Status ExecuteAlterTable(const BoundAlterTable& alter, const AlterTableExecution
     return std::unexpected(
         AlterError(ErrorCode::Internal, "ALTER TABLE requires database, writer, and catalog"));
   }
-  if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+  if (auto ok = CheckInterruptedFlag(ctx.interrupted, "interrupted"); !ok.has_value()) {
     return ok;
   }
   const std::uint64_t next_generation = ctx.catalog_generation + 1U;

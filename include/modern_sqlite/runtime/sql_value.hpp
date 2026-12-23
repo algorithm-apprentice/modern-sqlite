@@ -37,6 +37,11 @@ enum class TypeAffinity : std::uint8_t {
   Real,
 };
 
+[[nodiscard]] constexpr bool IsNumericAffinity(TypeAffinity affinity) noexcept {
+  return affinity == TypeAffinity::Numeric || affinity == TypeAffinity::Integer ||
+         affinity == TypeAffinity::Real;
+}
+
 enum class CastTarget : std::uint8_t {
   Integer,
   Real,
@@ -333,6 +338,34 @@ static_assert(sizeof(SqlValue) == 24U);
 [[nodiscard]] std::strong_ordering CompareSqlReals(double left, double right) noexcept;
 [[nodiscard]] std::strong_ordering CompareSqlValues(const SqlValue& left,
                                                     const SqlValue& right) noexcept;
+[[nodiscard]] constexpr SqlTruthValue EvaluateSqlOrdering(std::weak_ordering ordering,
+                                                          SqlComparison comparison) noexcept {
+  bool result = false;
+  switch (comparison) {
+    case SqlComparison::Equal:
+    case SqlComparison::Is:
+      result = ordering == std::weak_ordering::equivalent;
+      break;
+    case SqlComparison::NotEqual:
+    case SqlComparison::IsNot:
+      result = ordering != std::weak_ordering::equivalent;
+      break;
+    case SqlComparison::Less:
+      result = ordering == std::weak_ordering::less;
+      break;
+    case SqlComparison::LessEqual:
+      result = ordering != std::weak_ordering::greater;
+      break;
+    case SqlComparison::Greater:
+      result = ordering == std::weak_ordering::greater;
+      break;
+    case SqlComparison::GreaterEqual:
+      result = ordering != std::weak_ordering::less;
+      break;
+  }
+  return result ? SqlTruthValue::True : SqlTruthValue::False;
+}
+
 [[nodiscard]] SqlTruthValue EvaluateSqlComparison(const SqlValue& left, const SqlValue& right,
                                                   SqlComparison comparison) noexcept;
 

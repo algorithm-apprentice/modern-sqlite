@@ -402,6 +402,34 @@ using CatalogSnapshotResult = std::expected<CatalogSnapshotPtr, CatalogValidatio
                                                       std::string_view right) noexcept {
   return EqualAsciiCaseInsensitive(left, right);
 }
+[[nodiscard]] inline constexpr bool IsRowIdAliasName(std::string_view name) noexcept {
+  return CatalogNamesEqual(name, "rowid") || CatalogNamesEqual(name, "_rowid_") ||
+         CatalogNamesEqual(name, "oid");
+}
+
+[[nodiscard]] inline constexpr bool IsMainSchemaTableName(std::string_view name) noexcept {
+  return CatalogNamesEqual(name, "sqlite_schema") || CatalogNamesEqual(name, "sqlite_master");
+}
+
+[[nodiscard]] inline constexpr bool IsTempSchemaTableName(std::string_view name) noexcept {
+  return CatalogNamesEqual(name, "sqlite_temp_schema") ||
+         CatalogNamesEqual(name, "sqlite_temp_master");
+}
+
+[[nodiscard]] inline std::string QuoteSqlIdentifier(std::string_view name) {
+  std::string out;
+  out.reserve(name.size() + 2U);
+  out.push_back('"');
+  for (const char ch : name) {
+    if (ch == '"') {
+      out.push_back('"');
+    }
+    out.push_back(ch);
+  }
+  out.push_back('"');
+  return out;
+}
+
 [[nodiscard]] TypeAffinity DetermineTypeAffinity(
     std::optional<std::string_view> declared_type) noexcept;
 

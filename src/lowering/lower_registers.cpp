@@ -1,3 +1,4 @@
+#include "modern_sqlite/runtime/collation.hpp"
 #include "plan_lowerer_internal.hpp"
 
 namespace modern_sqlite::lowering_detail {
@@ -603,8 +604,7 @@ bool PlanLowerer::CanUseHashGroupMode() const {
       return false;
     }
     const std::string_view cname = collations_[term.collation.value()].name;
-    if (!EqualAsciiCaseInsensitive(cname, "BINARY") &&
-        !EqualAsciiCaseInsensitive(cname, "NOCASE") && !EqualAsciiCaseInsensitive(cname, "RTRIM")) {
+    if (!IsBuiltinCollationName(cname)) {
       return false;
     }
   }

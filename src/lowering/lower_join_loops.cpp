@@ -1,3 +1,4 @@
+#include "modern_sqlite/runtime/collation.hpp"
 #include "plan_lowerer_internal.hpp"
 
 namespace modern_sqlite::lowering_detail {
@@ -10,9 +11,7 @@ bool PlanLowerer::CanUseHashJoinMode(const PhysicalAutomaticIndexNode& automatic
     if (equality.in_source.has_value()) {
       return false;
     }
-    if (!EqualAsciiCaseInsensitive(equality.collation_name, "BINARY") &&
-        !EqualAsciiCaseInsensitive(equality.collation_name, "NOCASE") &&
-        !EqualAsciiCaseInsensitive(equality.collation_name, "RTRIM")) {
+    if (!IsBuiltinCollationName(equality.collation_name)) {
       return false;
     }
   }

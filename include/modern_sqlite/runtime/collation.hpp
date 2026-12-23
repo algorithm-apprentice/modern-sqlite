@@ -30,6 +30,23 @@ class Collation {
 [[nodiscard]] const Collation& NoCaseCollation() noexcept;
 [[nodiscard]] const Collation& RTrimCollation() noexcept;
 
+[[nodiscard]] inline const Collation* FindBuiltinCollation(std::string_view name) noexcept {
+  if (EqualAsciiCaseInsensitive(name, "BINARY")) {
+    return &BinaryCollation();
+  }
+  if (EqualAsciiCaseInsensitive(name, "NOCASE")) {
+    return &NoCaseCollation();
+  }
+  if (EqualAsciiCaseInsensitive(name, "RTRIM")) {
+    return &RTrimCollation();
+  }
+  return nullptr;
+}
+
+[[nodiscard]] inline bool IsBuiltinCollationName(std::string_view name) noexcept {
+  return FindBuiltinCollation(name) != nullptr;
+}
+
 [[nodiscard]] std::weak_ordering CompareSqlValues(const SqlValue& left, const SqlValue& right,
                                                   const Collation& collation) noexcept;
 [[nodiscard]] SqlTruthValue EvaluateSqlComparison(const SqlValue& left, const SqlValue& right,

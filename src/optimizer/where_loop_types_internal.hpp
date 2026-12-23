@@ -162,11 +162,6 @@ inline constexpr std::string_view kTwoPassNullOrderExplanation = " TWO-PASS NULL
   return left * right;
 }
 
-[[nodiscard]] inline constexpr bool IsNumericIndexAffinity(TypeAffinity affinity) noexcept {
-  return affinity == TypeAffinity::Numeric || affinity == TypeAffinity::Integer ||
-         affinity == TypeAffinity::Real;
-}
-
 struct SourceInfo {
   std::uint64_t estimated_rows = 0;
   std::uint64_t estimated_row_size = 1;

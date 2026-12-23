@@ -53,19 +53,15 @@ void MarkCurrentBindErrorValueRequirement(BindErrorSlot& slot) noexcept;
 }
 
 [[nodiscard]] inline bool IsRowIdName(std::string_view name) noexcept {
-  return NamesEqual(name, "rowid") || NamesEqual(name, "_rowid_") || NamesEqual(name, "oid");
+  return IsRowIdAliasName(name);
 }
 
 [[nodiscard]] inline bool IsSchemaTableName(std::string_view name) noexcept {
-  return NamesEqual(name, "sqlite_schema") || NamesEqual(name, "sqlite_master");
+  return IsMainSchemaTableName(name);
 }
 
 [[nodiscard]] inline bool IsTempSchemaName(std::string_view name) noexcept {
   return NamesEqual(name, "temp");
-}
-
-[[nodiscard]] inline bool IsTempSchemaTableName(std::string_view name) noexcept {
-  return NamesEqual(name, "sqlite_temp_schema") || NamesEqual(name, "sqlite_temp_master");
 }
 
 [[nodiscard]] inline bool IsHexadecimalLiteral(std::string_view token) noexcept {

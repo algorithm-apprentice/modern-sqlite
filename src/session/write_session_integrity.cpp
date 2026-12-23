@@ -42,27 +42,6 @@ using trigger_internal::SliceSpan;
   return code == ErrorCode::Interrupted || code == ErrorCode::OutOfMemory || code == ErrorCode::Io;
 }
 
-[[nodiscard]] Status CheckInterrupted(const std::atomic<bool>* interrupted) {
-  if (interrupted != nullptr && interrupted->load(std::memory_order_acquire)) {
-    return std::unexpected(PragmaError(ErrorCode::Interrupted, "PRAGMA execution was interrupted"));
-  }
-  return {};
-}
-
-[[nodiscard]] bool IsSchemaTableName(std::string_view name) noexcept {
-  return CatalogNamesEqual(name, "sqlite_schema") || CatalogNamesEqual(name, "sqlite_master");
-}
-
-[[nodiscard]] Result<RecordCodecOptions> RecordOptionsForSchemaFormat(std::uint32_t schema_format) {
-  auto normalized = NormalizeSchemaFormat(schema_format);
-  if (!normalized.has_value()) {
-    return std::unexpected(std::move(normalized.error()));
-  }
-  RecordCodecOptions options;
-  options.schema_format = static_cast<RecordSchemaFormat>(*normalized);
-  return options;
-}
-
 [[nodiscard]] Result<IndexComparisonInfo> BuildIndexComparisonInfo(
     const CatalogIndex& idx, bool full_key, std::span<const Collation* const> collations) {
   const std::size_t count = full_key ? idx.terms.size() : idx.key_term_count;
@@ -162,7 +141,7 @@ class LiveIntegrityRunner final {
     }
 
     if (target.has_value()) {
-      if (IsSchemaTableName(*target)) {
+      if (IsMainSchemaTableName(*target)) {
         if (auto st = CheckFreelist(header); !st.has_value()) {
           return std::unexpected(std::move(st.error()));
         }
@@ -247,7 +226,8 @@ class LiveIntegrityRunner final {
     PageNumber trunk = header.first_freelist_trunk();
     std::uint32_t observed = 0U;
     while (trunk.value() != 0U && !ReachedLimit()) {
-      if (auto ok = CheckInterrupted(interrupted_); !ok.has_value()) {
+      if (auto ok = CheckInterruptedFlag(interrupted_, "PRAGMA execution was interrupted");
+          !ok.has_value()) {
         return ok;
       }
       if (!ClaimPage(trunk, "freelist trunk")) {
@@ -297,7 +277,8 @@ class LiveIntegrityRunner final {
     std::size_t remaining = overflow_bytes;
     PageNumber current = first_overflow;
     while (remaining > 0U && !ReachedLimit()) {
-      if (auto ok = CheckInterrupted(interrupted_); !ok.has_value()) {
+      if (auto ok = CheckInterruptedFlag(interrupted_, "PRAGMA execution was interrupted");
+          !ok.has_value()) {
         return ok;
       }
       if (!ClaimPage(current, context)) {
@@ -355,7 +336,8 @@ class LiveIntegrityRunner final {
     if (ReachedLimit()) {
       return {};
     }
-    if (auto ok = CheckInterrupted(interrupted_); !ok.has_value()) {
+    if (auto ok = CheckInterruptedFlag(interrupted_, "PRAGMA execution was interrupted");
+        !ok.has_value()) {
       return ok;
     }
     if (depth >= 64U) {
@@ -584,7 +566,8 @@ class LiveIntegrityRunner final {
         return {};
       }
       while (*pos && !ReachedLimit()) {
-        if (auto ok = CheckInterrupted(interrupted_); !ok.has_value()) {
+        if (auto ok = CheckInterruptedFlag(interrupted_, "PRAGMA execution was interrupted");
+            !ok.has_value()) {
           return ok;
         }
         auto rid = cursor->rowid();
@@ -658,7 +641,8 @@ class LiveIntegrityRunner final {
           return {};
         }
         while (*pos && !ReachedLimit()) {
-          if (auto ok = CheckInterrupted(interrupted_); !ok.has_value()) {
+          if (auto ok = CheckInterruptedFlag(interrupted_, "PRAGMA execution was interrupted");
+              !ok.has_value()) {
             return ok;
           }
           auto payload = cursor->CopyPayload();
@@ -954,7 +938,8 @@ class LiveIntegrityRunner final {
         return {};
       }
       while (*pos && !ReachedLimit()) {
-        if (auto ok = CheckInterrupted(interrupted_); !ok.has_value()) {
+        if (auto ok = CheckInterruptedFlag(interrupted_, "PRAGMA execution was interrupted");
+            !ok.has_value()) {
           return ok;
         }
         auto rid = tbl_cursor->rowid();
@@ -1038,7 +1023,8 @@ class LiveIntegrityRunner final {
       return {};
     }
     while (*pos && !ReachedLimit()) {
-      if (auto ok = CheckInterrupted(interrupted_); !ok.has_value()) {
+      if (auto ok = CheckInterruptedFlag(interrupted_, "PRAGMA execution was interrupted");
+          !ok.has_value()) {
         return ok;
       }
       auto payload = tbl_cursor->CopyPayload();
@@ -1222,7 +1208,7 @@ class LiveIntegrityRunner final {
     const std::optional<std::string>& target, const SessionRegistrationSnapshot* registrations,
     std::uint16_t database_index, BtreeDatabase* main_database) {
   if (pager.page_count() == 0U) {
-    if (target.has_value() && !IsSchemaTableName(*target)) {
+    if (target.has_value() && !IsMainSchemaTableName(*target)) {
       return std::unexpected(PragmaError(ErrorCode::Generic, "no such table: " + *target));
     }
     return std::vector<std::string>{"ok"};

@@ -415,8 +415,8 @@ class NativeNonNullRowProof final {
   const auto& left_properties = bound.expression(left).properties;
   const auto& right_properties = bound.expression(right).properties;
   if (left_properties.affinity != right_properties.affinity &&
-      (!IsNumericIndexAffinity(left_properties.affinity) ||
-       !IsNumericIndexAffinity(right_properties.affinity))) {
+      (!IsNumericAffinity(left_properties.affinity) ||
+       !IsNumericAffinity(right_properties.affinity))) {
     return false;
   }
   const auto collation = [&](const BoundExpressionProperties& properties) {

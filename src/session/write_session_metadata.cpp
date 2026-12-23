@@ -21,23 +21,7 @@
 #include "write_session_state.hpp"
 
 namespace modern_sqlite {
-namespace {
-
-[[nodiscard]] bool IsRowIdName(std::string_view name) noexcept {
-  return CatalogNamesEqual(name, "rowid") || CatalogNamesEqual(name, "_rowid_") ||
-         CatalogNamesEqual(name, "oid");
-}
-
-[[nodiscard]] bool IsSchemaTableName(std::string_view name) noexcept {
-  return CatalogNamesEqual(name, "sqlite_master") || CatalogNamesEqual(name, "sqlite_schema");
-}
-
-[[nodiscard]] bool IsTempSchemaTableName(std::string_view name) noexcept {
-  return CatalogNamesEqual(name, "sqlite_temp_master") ||
-         CatalogNamesEqual(name, "sqlite_temp_schema");
-}
-
-}  // namespace
+namespace {}  // namespace
 
 std::optional<std::string_view> WriteSession::SchemaNameAt(std::size_t index) const noexcept {
   if (!valid()) {
@@ -101,7 +85,7 @@ Result<WriteSession::TableColumnMetadataInfo> WriteSession::TableColumnMetadata(
             .autoincrement = is_autoinc,
         };
       }
-      if (!tbl.without_rowid && IsRowIdName(*column_name)) {
+      if (!tbl.without_rowid && IsRowIdAliasName(*column_name)) {
         if (tbl.rowid_alias.has_value() && tbl.rowid_alias->value < tbl.columns.size()) {
           const CatalogColumn& ipk = tbl.columns[tbl.rowid_alias->value];
           return TableColumnMetadataInfo{
@@ -128,7 +112,7 @@ Result<WriteSession::TableColumnMetadataInfo> WriteSession::TableColumnMetadata(
     };
 
     const auto resolve_schema_table = [&]() -> Result<WriteSession::TableColumnMetadataInfo> {
-      if (!column_name.has_value() || IsRowIdName(*column_name)) {
+      if (!column_name.has_value() || IsRowIdAliasName(*column_name)) {
         return TableColumnMetadataInfo{
             .declared_type = std::string{"INTEGER"},
             .collation = "BINARY",
@@ -194,7 +178,7 @@ Result<WriteSession::TableColumnMetadataInfo> WriteSession::TableColumnMetadata(
           };
         }
       }
-      if (!vschema.without_rowid && IsRowIdName(*column_name)) {
+      if (!vschema.without_rowid && IsRowIdAliasName(*column_name)) {
         return TableColumnMetadataInfo{
             .declared_type = std::string{"INTEGER"},
             .collation = "BINARY",
@@ -217,7 +201,7 @@ Result<WriteSession::TableColumnMetadataInfo> WriteSession::TableColumnMetadata(
           return resolve_main_vtab(*vtab_id);
         }
       }
-      if (IsSchemaTableName(table_name) ||
+      if (IsMainSchemaTableName(table_name) ||
           (*target_db == kTempDatabaseIndex && IsTempSchemaTableName(table_name))) {
         return resolve_schema_table();
       }
@@ -251,7 +235,7 @@ Result<WriteSession::TableColumnMetadataInfo> WriteSession::TableColumnMetadata(
     if (const auto vtab_id = catalog->FindVirtualTable(table_name); vtab_id.has_value()) {
       return resolve_main_vtab(*vtab_id);
     }
-    if (IsSchemaTableName(table_name)) {
+    if (IsMainSchemaTableName(table_name)) {
       return resolve_schema_table();
     }
 

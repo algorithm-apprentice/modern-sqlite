@@ -23,13 +23,7 @@
 #include "modern_sqlite/text/text.hpp"
 
 namespace modern_sqlite::fts5_detail {
-namespace {
-
-[[nodiscard]] bool AsciiEqualNoCase(std::string_view a, std::string_view b) noexcept {
-  return EqualAsciiCaseInsensitive(a, b);
-}
-
-}  // namespace
+namespace {}  // namespace
 
 VirtualTableShadowPersistence Fts5Table::shadow_persistence() const {
   VirtualTableShadowPersistence spec{};
@@ -127,7 +121,7 @@ Status Fts5Table::LoadPersistedShadowState(const VirtualTableShadowSnapshot& sna
 
   const auto find_tbl = [&](std::string_view name) -> const VirtualTableShadowTableSnapshot* {
     for (const VirtualTableShadowTableSnapshot& t : snap.tables) {
-      if (AsciiEqualNoCase(t.table_name, name)) {
+      if (EqualAsciiCaseInsensitive(t.table_name, name)) {
         return &t;
       }
     }
@@ -163,7 +157,7 @@ Status Fts5Table::LoadPersistedShadowState(const VirtualTableShadowSnapshot& sna
       }
       const std::string key = SqlValueToFts5Text(row.columns[0]);
       const SqlValue& val = row.columns[1];
-      if (AsciiEqualNoCase(key, "version")) {
+      if (EqualAsciiCaseInsensitive(key, "version")) {
         saw_version = true;
         const auto iv = TryExtractFts5ConfigInt(val);
         if (!iv.has_value() || std::cmp_not_equal(*iv, kFts5FormatVersion)) {
@@ -171,36 +165,36 @@ Status Fts5Table::LoadPersistedShadowState(const VirtualTableShadowSnapshot& sna
         } else {
           data_.config.version = static_cast<std::uint32_t>(*iv);
         }
-      } else if (AsciiEqualNoCase(key, "pgsz")) {
+      } else if (EqualAsciiCaseInsensitive(key, "pgsz")) {
         if (const auto iv = TryExtractFts5ConfigInt(val);
             iv.has_value() && std::cmp_greater_equal(*iv, kFts5MinPgsz) &&
             std::cmp_less_equal(*iv, kFts5MaxPgsz)) {
           data_.config.pgsz = static_cast<std::uint32_t>(*iv);
         }
-      } else if (AsciiEqualNoCase(key, "automerge")) {
+      } else if (EqualAsciiCaseInsensitive(key, "automerge")) {
         if (const auto iv = TryExtractFts5ConfigInt(val); iv.has_value() && *iv >= 0 && *iv <= 64) {
           data_.config.automerge = static_cast<std::uint32_t>(*iv);
         }
-      } else if (AsciiEqualNoCase(key, "crisismerge")) {
+      } else if (EqualAsciiCaseInsensitive(key, "crisismerge")) {
         if (const auto iv = TryExtractFts5ConfigInt(val); iv.has_value() && *iv >= 0) {
           data_.config.crisismerge = static_cast<std::uint32_t>(
               std::min<std::int64_t>(*iv, (std::numeric_limits<std::uint32_t>::max)()));
         }
-      } else if (AsciiEqualNoCase(key, "usermerge")) {
+      } else if (EqualAsciiCaseInsensitive(key, "usermerge")) {
         if (const auto iv = TryExtractFts5ConfigInt(val); iv.has_value() && *iv >= 2 && *iv <= 16) {
           data_.config.usermerge = static_cast<std::uint32_t>(*iv);
         }
-      } else if (AsciiEqualNoCase(key, "deletemerge")) {
+      } else if (EqualAsciiCaseInsensitive(key, "deletemerge")) {
         if (const auto iv = TryExtractFts5ConfigInt(val); iv.has_value()) {
           data_.config.deletemerge = static_cast<std::int32_t>(
               std::clamp<std::int64_t>(*iv, (std::numeric_limits<std::int32_t>::min)(),
                                        (std::numeric_limits<std::int32_t>::max)()));
         }
-      } else if (AsciiEqualNoCase(key, "secure-delete")) {
+      } else if (EqualAsciiCaseInsensitive(key, "secure-delete")) {
         if (const auto iv = TryExtractFts5ConfigInt(val); iv.has_value() && *iv >= 0) {
           data_.config.secure_delete = static_cast<std::uint32_t>(*iv);
         }
-      } else if (AsciiEqualNoCase(key, "rank")) {
+      } else if (EqualAsciiCaseInsensitive(key, "rank")) {
         data_.config.rank_expr = SqlValueToFts5Text(val);
       }
     }
@@ -1164,7 +1158,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
   Fts5ConfigState next_config = data_.config;
   SqlValue persisted_val{};
   std::string canonical_key;
-  if (AsciiEqualNoCase(key, "pgsz")) {
+  if (EqualAsciiCaseInsensitive(key, "pgsz")) {
     const auto iv = TryExtractFts5ConfigInt(val);
     if (!iv.has_value() || std::cmp_less(*iv, kFts5MinPgsz) ||
         std::cmp_greater(*iv, kFts5MaxPgsz)) {
@@ -1173,7 +1167,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
     next_config.pgsz = static_cast<std::uint32_t>(*iv);
     canonical_key = "pgsz";
     persisted_val = SqlValue::Integer(*iv);
-  } else if (AsciiEqualNoCase(key, "automerge")) {
+  } else if (EqualAsciiCaseInsensitive(key, "automerge")) {
     const auto iv = TryExtractFts5ConfigInt(val);
     if (!iv.has_value() || *iv < 0 || *iv > 64) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
@@ -1181,7 +1175,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
     next_config.automerge = static_cast<std::uint32_t>(*iv);
     canonical_key = "automerge";
     persisted_val = SqlValue::Integer(*iv);
-  } else if (AsciiEqualNoCase(key, "crisismerge")) {
+  } else if (EqualAsciiCaseInsensitive(key, "crisismerge")) {
     const auto iv = TryExtractFts5ConfigInt(val);
     if (!iv.has_value() || *iv < 0) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
@@ -1190,7 +1184,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
         std::min<std::int64_t>(*iv, (std::numeric_limits<std::uint32_t>::max)()));
     canonical_key = "crisismerge";
     persisted_val = SqlValue::Integer(*iv);
-  } else if (AsciiEqualNoCase(key, "usermerge")) {
+  } else if (EqualAsciiCaseInsensitive(key, "usermerge")) {
     const auto iv = TryExtractFts5ConfigInt(val);
     if (!iv.has_value() || *iv < 2 || *iv > 16) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
@@ -1198,7 +1192,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
     next_config.usermerge = static_cast<std::uint32_t>(*iv);
     canonical_key = "usermerge";
     persisted_val = SqlValue::Integer(*iv);
-  } else if (AsciiEqualNoCase(key, "deletemerge")) {
+  } else if (EqualAsciiCaseInsensitive(key, "deletemerge")) {
     const auto iv = TryExtractFts5ConfigInt(val);
     if (!iv.has_value()) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
@@ -1208,7 +1202,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
                                  (std::numeric_limits<std::int32_t>::max)()));
     canonical_key = "deletemerge";
     persisted_val = SqlValue::Integer(*iv);
-  } else if (AsciiEqualNoCase(key, "secure-delete")) {
+  } else if (EqualAsciiCaseInsensitive(key, "secure-delete")) {
     const auto iv = TryExtractFts5ConfigInt(val);
     if (!iv.has_value() || *iv < 0) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));
@@ -1217,7 +1211,7 @@ Status Fts5Table::RunConfigCommand(std::string_view key, const SqlValue& val) {
         std::min<std::int64_t>(*iv, (std::numeric_limits<std::uint32_t>::max)()));
     canonical_key = "secure-delete";
     persisted_val = SqlValue::Integer(*iv);
-  } else if (AsciiEqualNoCase(key, "rank")) {
+  } else if (EqualAsciiCaseInsensitive(key, "rank")) {
     const std::string expr = SqlValueToFts5Text(val);
     if (expr.empty()) {
       return std::unexpected(Fts5Error(ErrorCode::Generic, "SQL logic error"));

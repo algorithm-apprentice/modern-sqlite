@@ -24,15 +24,6 @@ namespace {
 constexpr std::size_t kMaxDecorrelateDepth = 64U;
 constexpr std::size_t kMaxDecorrelateCloneDepth = 160U;
 
-[[nodiscard]] constexpr bool IsNumericAffinity(TypeAffinity affinity) noexcept {
-  return affinity == TypeAffinity::Numeric || affinity == TypeAffinity::Integer ||
-         affinity == TypeAffinity::Real;
-}
-
-[[nodiscard]] bool IsBuiltinHashJoinCollation(std::string_view name) noexcept {
-  return NamesEqual(name, "BINARY") || NamesEqual(name, "NOCASE") || NamesEqual(name, "RTRIM");
-}
-
 enum class EmptyGroupAggregateDefault : std::uint8_t {
   Unsupported,
   IntegerZero,
@@ -831,7 +822,7 @@ struct SubqueryDecorrelator final : protected BindErrorContext {
       if (cmp != nullptr &&
           (cmp->comparison == SqlComparison::Equal || cmp->comparison == SqlComparison::Is) &&
           cmp->collation.value() < impl->collations.size() &&
-          IsBuiltinHashJoinCollation(impl->collations[cmp->collation.value()].name)) {
+          IsBuiltinCollationName(impl->collations[cmp->collation.value()].name)) {
         const ExprInspect li =
             InspectExpr(cmp->left, inner_sources, parent_sources, qid, parent_qid);
         const ExprInspect ri =
