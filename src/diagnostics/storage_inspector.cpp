@@ -55,10 +55,6 @@ struct ByteRange {
   return Error::Make(code, message);
 }
 
-[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
-
-[[nodiscard]] Error Protocol(std::string_view message) noexcept { return Error::Protocol(message); }
-
 [[nodiscard]] bool IsContinuation(std::uint8_t value) noexcept {
   return value >= 0x80U && value <= 0xbfU;
 }
@@ -1483,7 +1479,7 @@ Result<StorageInspectionReport> InspectDatabase(Vfs& vfs, std::string_view path,
                                                 StorageInspectionOptions options) {
   try {
     if (options.max_issues == 0) {
-      return std::unexpected(Misuse("storage inspection issue limit must be nonzero"));
+      return std::unexpected(Error::Misuse("storage inspection issue limit must be nonzero"));
     }
     auto pager = Pager::Open(vfs, path);
     if (!pager.has_value()) {
@@ -1516,7 +1512,7 @@ Result<StorageInspectionReport> InspectDatabase(Vfs& vfs, std::string_view path,
           return std::unexpected(std::move(text_encoding.error()));
         }
         if (*text_encoding != DatabaseTextEncoding::Utf8) {
-          return std::unexpected(Protocol("UTF-16 storage inspection is not implemented"));
+          return std::unexpected(Error::Protocol("UTF-16 storage inspection is not implemented"));
         }
         auto geometry = BtreePageGeometry::Create(header->page_size(), header->usable_size());
         if (!geometry.has_value()) {

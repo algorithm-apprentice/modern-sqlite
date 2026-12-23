@@ -32,15 +32,7 @@
 #include "writer_ptrmap.hpp"
 
 namespace modern_sqlite {
-namespace {
-
-[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
-
-[[nodiscard]] Error Corruption(std::string_view message) noexcept {
-  return Error::Corruption(message);
-}
-
-}  // namespace
+namespace {}  // namespace
 
 namespace btree_internal {
 
@@ -1314,7 +1306,7 @@ Result<bool> BtreeWriterCore::ContainsTableRowId(PageNumber root_page, std::int6
   }
   const auto geom_opt = geometry_;
   if (!geom_opt.has_value()) {
-    return std::unexpected(Misuse("database must be initialized before B-tree lookup"));
+    return std::unexpected(Error::Misuse("database must be initialized before B-tree lookup"));
   }
   const BtreePageGeometry geom = *geom_opt;
   PageNumber cur_page = root_page;
@@ -1328,7 +1320,7 @@ Result<bool> BtreeWriterCore::ContainsTableRowId(PageNumber root_page, std::int6
       return std::unexpected(std::move(view.error()));
     }
     if (!view->is_table()) {
-      return std::unexpected(Corruption("B-tree page has the wrong tree kind"));
+      return std::unexpected(Error::Corruption("B-tree page has the wrong tree kind"));
     }
     if (view->cell_count() == 0U) {
       if (view->is_leaf()) {
@@ -1340,7 +1332,7 @@ Result<bool> BtreeWriterCore::ContainsTableRowId(PageNumber root_page, std::int6
           continue;
         }
       }
-      return std::unexpected(Corruption("non-root B-tree page is empty"));
+      return std::unexpected(Error::Corruption("non-root B-tree page is empty"));
     }
     auto search = view->SearchRowid(rowid);
     if (!search.has_value()) {
@@ -1352,20 +1344,21 @@ Result<bool> BtreeWriterCore::ContainsTableRowId(PageNumber root_page, std::int6
     PageNumber next_page{};
     if (!view->TryReadInteriorChild(search->insertion_index, next_page)) {
       if (search->insertion_index == view->cell_count()) {
-        return std::unexpected(Corruption("B-tree interior page is missing its rightmost child"));
+        return std::unexpected(
+            Error::Corruption("B-tree interior page is missing its rightmost child"));
       }
       auto cell = view->cell(search->insertion_index);
       if (!cell.has_value()) {
         return std::unexpected(std::move(cell.error()));
       }
       if (!cell->left_child().has_value()) {
-        return std::unexpected(Corruption("B-tree interior cell is missing its left child"));
+        return std::unexpected(Error::Corruption("B-tree interior cell is missing its left child"));
       }
       next_page = *cell->left_child();
     }
     cur_page = next_page;
   }
-  return std::unexpected(Corruption("B-tree depth exceeds SQLite's cursor limit"));
+  return std::unexpected(Error::Corruption("B-tree depth exceeds SQLite's cursor limit"));
 }
 
 Result<std::optional<std::int64_t>> BtreeWriterCore::FindTableMaxRowId(PageNumber root_page) const {
@@ -1376,7 +1369,7 @@ Result<std::optional<std::int64_t>> BtreeWriterCore::FindTableMaxRowId(PageNumbe
   }
   const auto geom_opt = geometry_;
   if (!geom_opt.has_value()) {
-    return std::unexpected(Misuse("database must be initialized before B-tree lookup"));
+    return std::unexpected(Error::Misuse("database must be initialized before B-tree lookup"));
   }
   const BtreePageGeometry geom = *geom_opt;
   PageNumber cur_page = root_page;
@@ -1390,7 +1383,7 @@ Result<std::optional<std::int64_t>> BtreeWriterCore::FindTableMaxRowId(PageNumbe
       return std::unexpected(std::move(view.error()));
     }
     if (!view->is_table()) {
-      return std::unexpected(Corruption("B-tree page has the wrong tree kind"));
+      return std::unexpected(Error::Corruption("B-tree page has the wrong tree kind"));
     }
     if (view->is_leaf()) {
       if (view->cell_count() == 0U) {
@@ -1406,17 +1399,18 @@ Result<std::optional<std::int64_t>> BtreeWriterCore::FindTableMaxRowId(PageNumbe
         return std::unexpected(std::move(cell.error()));
       }
       if (!cell->rowid().has_value()) {
-        return std::unexpected(Corruption("table B-tree cell is missing its rowid"));
+        return std::unexpected(Error::Corruption("table B-tree cell is missing its rowid"));
       }
       return cell->rowid();
     }
     const auto rightmost = view->rightmost_child();
     if (!rightmost.has_value()) {
-      return std::unexpected(Corruption("B-tree interior page is missing its rightmost child"));
+      return std::unexpected(
+          Error::Corruption("B-tree interior page is missing its rightmost child"));
     }
     cur_page = *rightmost;
   }
-  return std::unexpected(Corruption("B-tree depth exceeds SQLite's cursor limit"));
+  return std::unexpected(Error::Corruption("B-tree depth exceeds SQLite's cursor limit"));
 }
 
 Result<BtreeWriterCore::FastReplaceResult> BtreeWriterCore::TryFastTableReplaceInPlace(
@@ -1479,7 +1473,7 @@ Result<BtreeWriterCore::FastReplaceResult> BtreeWriterCore::TryFastTableReplaceI
         return std::unexpected(std::move(view.error()));
       }
       if (!view->is_table()) {
-        return std::unexpected(Corruption("B-tree page has the wrong tree kind"));
+        return std::unexpected(Error::Corruption("B-tree page has the wrong tree kind"));
       }
       if (view->cell_count() == 0U) {
         if (depth == 0U && view->is_leaf()) {
@@ -1496,14 +1490,15 @@ Result<BtreeWriterCore::FastReplaceResult> BtreeWriterCore::TryFastTableReplaceI
         if (!view->TryReadInteriorChild(search->insertion_index, next_page)) {
           if (search->insertion_index == view->cell_count()) {
             return std::unexpected(
-                Corruption("B-tree interior page is missing its rightmost child"));
+                Error::Corruption("B-tree interior page is missing its rightmost child"));
           }
           auto cell = view->cell(search->insertion_index);
           if (!cell.has_value()) {
             return std::unexpected(std::move(cell.error()));
           }
           if (!cell->left_child().has_value()) {
-            return std::unexpected(Corruption("B-tree interior cell is missing its left child"));
+            return std::unexpected(
+                Error::Corruption("B-tree interior cell is missing its left child"));
           }
           next_page = *cell->left_child();
         }
@@ -1524,7 +1519,7 @@ Result<BtreeWriterCore::FastReplaceResult> BtreeWriterCore::TryFastTableReplaceI
     }
   }
   if (!found_offset.has_value() || !leaf_pin.has_value()) {
-    return std::unexpected(Corruption("B-tree depth exceeds SQLite's cursor limit"));
+    return std::unexpected(Error::Corruption("B-tree depth exceeds SQLite's cursor limit"));
   }
   if (!database_->HasCursors(root_page)) {
     if (const MutableByteView fast_writable =
@@ -1532,7 +1527,7 @@ Result<BtreeWriterCore::FastReplaceResult> BtreeWriterCore::TryFastTableReplaceI
         !fast_writable.empty()) {
       if (*found_offset > fast_writable.size() ||
           payload.size() > fast_writable.size() - *found_offset) {
-        return std::unexpected(Corruption("B-tree local payload range is invalid"));
+        return std::unexpected(Error::Corruption("B-tree local payload range is invalid"));
       }
       if (!payload.empty()) {
         std::memmove(fast_writable.data() + static_cast<std::ptrdiff_t>(*found_offset),
@@ -1560,7 +1555,7 @@ Result<BtreeWriterCore::FastReplaceResult> BtreeWriterCore::TryFastTableReplaceI
     return std::unexpected(std::move(writable.error()));
   }
   if (*found_offset > writable->size() || payload.size() > writable->size() - *found_offset) {
-    return std::unexpected(Corruption("B-tree local payload range is invalid"));
+    return std::unexpected(Error::Corruption("B-tree local payload range is invalid"));
   }
   if (!payload.empty()) {
     std::memmove(writable->data() + static_cast<std::ptrdiff_t>(*found_offset), payload.data(),
@@ -1611,7 +1606,7 @@ Result<std::optional<std::int64_t>> TableBtreeWriter::MaxRowId() const {
 
 Status TableBtreeWriter::Insert(std::int64_t rowid, ByteView payload, BtreeInsertMode mode) {
   if (core_ == nullptr) {
-    return std::unexpected(Misuse("table B-tree writer is moved from"));
+    return std::unexpected(Error::Misuse("table B-tree writer is moved from"));
   }
   if (!core_->ValidateRootFast(
           root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_})) {
@@ -1669,7 +1664,7 @@ bool TableBtreeWriter::TryUpdateExistingInPlaceFast(
 Result<bool> TableBtreeWriter::UpdateExisting(std::int64_t rowid, ByteView payload,
                                               std::optional<TableLeafHint> leaf_hint) {
   if (core_ == nullptr) {
-    return std::unexpected(Misuse("table B-tree writer is moved from"));
+    return std::unexpected(Error::Misuse("table B-tree writer is moved from"));
   }
   if (!core_->ValidateRootFast(
           root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_})) {
@@ -1801,7 +1796,7 @@ bool TableBtreeMutationCursor::HasPosition() const noexcept {
 
 Result<bool> TableBtreeMutationCursor::RestorePosition() {
   if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("table mutation cursor is moved from"));
+    return std::unexpected(Error::Misuse("table mutation cursor is moved from"));
   }
   auto valid = impl_->Validate();
   if (!valid.has_value()) {
@@ -1812,7 +1807,7 @@ Result<bool> TableBtreeMutationCursor::RestorePosition() {
 
 Result<bool> TableBtreeMutationCursor::First() {
   if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("table mutation cursor is moved from"));
+    return std::unexpected(Error::Misuse("table mutation cursor is moved from"));
   }
   auto valid = impl_->Validate();
   if (!valid.has_value()) {
@@ -1823,7 +1818,7 @@ Result<bool> TableBtreeMutationCursor::First() {
 
 Result<bool> TableBtreeMutationCursor::Seek(std::int64_t rowid, BtreeSeekMode mode) {
   if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("table mutation cursor is moved from"));
+    return std::unexpected(Error::Misuse("table mutation cursor is moved from"));
   }
   auto valid = impl_->Validate();
   if (!valid.has_value()) {
@@ -1834,7 +1829,7 @@ Result<bool> TableBtreeMutationCursor::Seek(std::int64_t rowid, BtreeSeekMode mo
 
 Result<bool> TableBtreeMutationCursor::Next() {
   if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("table mutation cursor is moved from"));
+    return std::unexpected(Error::Misuse("table mutation cursor is moved from"));
   }
   auto valid = impl_->Validate();
   if (!valid.has_value()) {
@@ -1865,7 +1860,7 @@ bool TableBtreeMutationCursor::TryNextLocalFast(bool& has_next_out, ByteView& pa
 
 Result<std::int64_t> TableBtreeMutationCursor::rowid() {
   if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("table mutation cursor is moved from"));
+    return std::unexpected(Error::Misuse("table mutation cursor is moved from"));
   }
   auto valid = impl_->Validate();
   if (!valid.has_value()) {
@@ -1889,7 +1884,7 @@ Result<std::int64_t> TableBtreeMutationCursor::rowid() {
 
 Result<FileOffset> TableBtreeMutationCursor::payload_offset() {
   if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("table mutation cursor is moved from"));
+    return std::unexpected(Error::Misuse("table mutation cursor is moved from"));
   }
   auto valid = impl_->Validate();
   if (!valid.has_value()) {
@@ -1905,7 +1900,7 @@ Result<FileOffset> TableBtreeMutationCursor::payload_offset() {
 
 Result<BtreePayloadView> TableBtreeMutationCursor::payload() {
   if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("table mutation cursor is moved from"));
+    return std::unexpected(Error::Misuse("table mutation cursor is moved from"));
   }
   auto valid = impl_->Validate();
   if (!valid.has_value()) {
@@ -1925,7 +1920,7 @@ Result<BtreePayloadView> TableBtreeMutationCursor::payload() {
 
 Status TableBtreeMutationCursor::ReadPayload(ByteOffset offset, MutableByteView destination) {
   if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("table mutation cursor is moved from"));
+    return std::unexpected(Error::Misuse("table mutation cursor is moved from"));
   }
   auto valid = impl_->Validate();
   if (!valid.has_value()) {
@@ -1941,7 +1936,7 @@ Status TableBtreeMutationCursor::ReadPayload(ByteOffset offset, MutableByteView 
 
 Result<TableBtreeMutationRow> TableBtreeMutationCursor::row() {
   if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("table mutation cursor is moved from"));
+    return std::unexpected(Error::Misuse("table mutation cursor is moved from"));
   }
   auto valid = impl_->Validate();
   if (!valid.has_value()) {
@@ -1964,7 +1959,7 @@ Result<TableBtreeMutationRow> TableBtreeMutationCursor::row() {
 
 Status TableBtreeMutationCursor::ReplaceCurrent(ByteView payload) {
   if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("table mutation cursor is moved from"));
+    return std::unexpected(Error::Misuse("table mutation cursor is moved from"));
   }
   auto valid = impl_->Validate();
   if (!valid.has_value()) {
@@ -1992,7 +1987,7 @@ bool TableBtreeMutationCursor::TryReplaceCurrentFast(ByteView payload) noexcept 
 
 Result<bool> TableBtreeMutationCursor::DeleteAndNext() {
   if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("table mutation cursor is moved from"));
+    return std::unexpected(Error::Misuse("table mutation cursor is moved from"));
   }
   auto valid = impl_->Validate();
   if (!valid.has_value()) {

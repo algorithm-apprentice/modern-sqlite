@@ -16,15 +16,11 @@
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
+#include "vm_hash_common.hpp"
 
 namespace modern_sqlite::vm_detail {
 
-enum class HashJoinCollationKind : std::uint8_t {
-  Binary = 0,
-  NoCase = 1,
-  RTrim = 2,
-  Custom = 3,
-};
+using HashJoinCollationKind = HashKeyCollationKind;
 
 struct ResolvedHashJoinKeyColumn {
   const Collation* collation = nullptr;
@@ -200,11 +196,7 @@ class RuntimeHashJoin final {
   void Close() noexcept;
 
   [[nodiscard]] static constexpr std::uint64_t MixInt64(std::int64_t value) noexcept {
-    auto x = static_cast<std::uint64_t>(value);
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31U);
+    return MixHashInt64(value);
   }
 
  private:

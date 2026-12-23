@@ -34,38 +34,6 @@ constexpr std::array<std::byte, 16> kDatabaseMagic{
     std::byte{0x74}, std::byte{0x20}, std::byte{0x33}, std::byte{0x00},
 };
 
-[[nodiscard]] Error Misuse(std::string message) {
-  return Error::Create(ErrorCode::Misuse, std::move(message));
-}
-
-[[nodiscard]] Error NotDatabase(std::string message) {
-  return Error::Create(ErrorCode::NotDatabase, std::move(message));
-}
-
-[[nodiscard]] Error Corruption(std::string message) {
-  return Error::Create(ErrorCode::Corruption, std::move(message));
-}
-
-[[nodiscard]] Error Internal(std::string message) {
-  return Error::Create(ErrorCode::Internal, std::move(message));
-}
-
-[[nodiscard]] Error TooLarge(std::string message) {
-  return Error::Create(ErrorCode::TooLarge, std::move(message));
-}
-
-[[nodiscard]] Error Protocol(std::string message) {
-  return Error::Create(ErrorCode::Protocol, std::move(message));
-}
-
-[[nodiscard]] Error Busy(std::string message) {
-  return Error::Create(ErrorCode::Busy, std::move(message));
-}
-
-[[nodiscard]] Error Interrupted(std::string message) {
-  return Error::Create(ErrorCode::Interrupted, std::move(message));
-}
-
 [[nodiscard]] bool IsValidPageSize(ByteCount page_size) noexcept {
   return page_size.value() >= 512 && page_size.value() <= 65536 &&
          std::has_single_bit(page_size.value());
@@ -86,7 +54,8 @@ constexpr std::array<std::byte, 16> kDatabaseMagic{
   const std::uint64_t remainder = file_size.value() % divisor;
   const std::uint64_t pages = quotient + static_cast<std::uint64_t>(remainder != 0);
   if (pages > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(TooLarge("database page count exceeds the pager page-number range"));
+    return std::unexpected(
+        Error::TooLarge("database page count exceeds the pager page-number range"));
   }
   return static_cast<std::uint32_t>(pages);
 }
@@ -95,10 +64,10 @@ constexpr std::array<std::byte, 16> kDatabaseMagic{
 
 Result<DatabaseHeader> ParseDatabaseHeader(ByteView bytes) {
   if (bytes.size() < kDatabaseHeaderBytes) {
-    return std::unexpected(NotDatabase("database header is shorter than 100 bytes"));
+    return std::unexpected(Error::NotDatabase("database header is shorter than 100 bytes"));
   }
   if (!std::ranges::equal(kDatabaseMagic, bytes.first(kDatabaseMagic.size()))) {
-    return std::unexpected(NotDatabase("database header magic is not SQLite format 3"));
+    return std::unexpected(Error::NotDatabase("database header magic is not SQLite format 3"));
   }
 
   const auto encoded_page_size = LoadBigEndian<std::uint16_t>(
@@ -106,20 +75,20 @@ Result<DatabaseHeader> ParseDatabaseHeader(ByteView bytes) {
   const std::size_t page_size =
       encoded_page_size == 1 ? 65536 : static_cast<std::size_t>(encoded_page_size);
   if (!IsValidPageSize(ByteCount{page_size})) {
-    return std::unexpected(NotDatabase("database header page size is invalid"));
+    return std::unexpected(Error::NotDatabase("database header page size is invalid"));
   }
 
   const std::uint8_t read_version = ByteAt(bytes, 19);
   if (read_version > 2) {
-    return std::unexpected(NotDatabase("database header read version is invalid"));
+    return std::unexpected(Error::NotDatabase("database header read version is invalid"));
   }
   if (ByteAt(bytes, 21) != 64 || ByteAt(bytes, 22) != 32 || ByteAt(bytes, 23) != 32) {
-    return std::unexpected(NotDatabase("database header payload fractions are invalid"));
+    return std::unexpected(Error::NotDatabase("database header payload fractions are invalid"));
   }
 
   const std::size_t reserved_bytes = ByteAt(bytes, 20);
   if (reserved_bytes > page_size || page_size - reserved_bytes < 480) {
-    return std::unexpected(NotDatabase("database header usable page size is too small"));
+    return std::unexpected(Error::NotDatabase("database header usable page size is too small"));
   }
 
   DatabaseHeader header;
@@ -152,7 +121,7 @@ Result<std::unique_ptr<Pager>> Pager::Open(Vfs& vfs, std::string_view path, Page
   try {
     if (!IsValidPageSize(options.empty_database_page_size)) {
       return std::unexpected(
-          Misuse("empty-database page size must be a power of two from 512 through 65536"));
+          Error::Misuse("empty-database page size must be a power of two from 512 through 65536"));
     }
 
     auto full_path = vfs.FullPath(path);
@@ -179,7 +148,7 @@ Result<std::unique_ptr<Pager>> Pager::OpenWritable(Vfs& vfs, std::string_view pa
   try {
     if (!IsValidPageSize(options.pager.empty_database_page_size)) {
       return std::unexpected(
-          Misuse("empty-database page size must be a power of two from 512 through 65536"));
+          Error::Misuse("empty-database page size must be a power of two from 512 through 65536"));
     }
 
     auto full_path = vfs.FullPath(path);
@@ -223,7 +192,7 @@ Result<std::unique_ptr<Pager>> Pager::OpenEphemeral(Vfs& vfs, PagerOptions optio
   try {
     if (!IsValidPageSize(options.empty_database_page_size)) {
       return std::unexpected(
-          Misuse("empty-database page size must be a power of two from 512 through 65536"));
+          Error::Misuse("empty-database page size must be a power of two from 512 through 65536"));
     }
 
     auto opened = vfs.Open(std::nullopt, FileOpenOptions{
@@ -247,13 +216,15 @@ Result<std::unique_ptr<Pager>> Pager::OpenEphemeralMemory(Vfs& services, PagerOp
   try {
     if (!IsValidPageSize(options.empty_database_page_size)) {
       return std::unexpected(
-          Misuse("empty-database page size must be a power of two from 512 through 65536"));
+          Error::Misuse("empty-database page size must be a power of two from 512 through 65536"));
     }
     if (options.cache_capacity_pages == 0U) {
-      return std::unexpected(Misuse("in-memory ephemeral Pager requires a nonzero page limit"));
+      return std::unexpected(
+          Error::Misuse("in-memory ephemeral Pager requires a nonzero page limit"));
     }
     if (options.cache_capacity_pages > std::numeric_limits<std::uint32_t>::max()) {
-      return std::unexpected(TooLarge("in-memory ephemeral Pager page limit is not representable"));
+      return std::unexpected(
+          Error::TooLarge("in-memory ephemeral Pager page limit is not representable"));
     }
     return std::make_unique<Pager>(ConstructionKey{}, services, std::string{},
                                    std::unique_ptr<File>{}, options, StorageMode::Ephemeral);
@@ -363,7 +334,7 @@ bool Pager::IsInterrupted() const noexcept {
 
 Result<bool> Pager::WaitBusy(std::uint32_t prior_invocations) {
   if (IsInterrupted()) {
-    return std::unexpected(Interrupted("database operation was interrupted"));
+    return std::unexpected(Error::Interrupted("database operation was interrupted"));
   }
   if (!busy_handler_) {
     return false;
@@ -378,7 +349,7 @@ Result<bool> Pager::WaitBusy(std::uint32_t prior_invocations) {
   }
   const bool retry = handler(prior_invocations);
   if (IsInterrupted()) {
-    return std::unexpected(Interrupted("database operation was interrupted"));
+    return std::unexpected(Error::Interrupted("database operation was interrupted"));
   }
   return retry;
 }
@@ -396,7 +367,7 @@ Status Pager::AcquireLockWithBusy(DatabaseLock target, std::uint32_t initial_bus
   std::uint32_t busy_attempts = initial_busy_attempts;
   while (true) {
     if (IsInterrupted()) {
-      return std::unexpected(Interrupted("database lock acquisition was interrupted"));
+      return std::unexpected(Error::Interrupted("database lock acquisition was interrupted"));
     }
     auto locked = file_->Lock(target);
     SyncDatabaseLock();
@@ -430,10 +401,10 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
     return StoredError();
   }
   if (state_ != PagerState::Open) {
-    return std::unexpected(Misuse("a read transaction is already active"));
+    return std::unexpected(Error::Misuse("a read transaction is already active"));
   }
   if (IsInterrupted()) {
-    return std::unexpected(Interrupted("read transaction was interrupted"));
+    return std::unexpected(Error::Interrupted("read transaction was interrupted"));
   }
   if (storage_mode_ == StorageMode::Ephemeral) {
     try {
@@ -472,7 +443,7 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
 
   while (true) {
     if (IsInterrupted()) {
-      return std::unexpected(Interrupted("read transaction was interrupted"));
+      return std::unexpected(Error::Interrupted("read transaction was interrupted"));
     }
     auto locked = file_->Lock(DatabaseLock::Shared);
     SyncDatabaseLock();
@@ -593,11 +564,11 @@ Status Pager::EndRead() {
     return StoredError();
   }
   if (state_ != PagerState::Reader) {
-    return std::unexpected(Misuse("no read transaction is active"));
+    return std::unexpected(Error::Misuse("no read transaction is active"));
   }
   assert(cache_ != nullptr);
   if (cache_->pin_count() != 0) {
-    return std::unexpected(Busy("cannot end a read transaction with pinned pages"));
+    return std::unexpected(Error::Busy("cannot end a read transaction with pinned pages"));
   }
 
   return CleanupReadState();
@@ -608,11 +579,11 @@ Status Pager::CleanupReadState() {
     return StoredError();
   }
   if (in_write_transaction()) {
-    return std::unexpected(Misuse("cannot clean up read state during a write transaction"));
+    return std::unexpected(Error::Misuse("cannot clean up read state during a write transaction"));
   }
   if (storage_mode_ == StorageMode::Ephemeral) {
     if (cache_ != nullptr && cache_->pin_count() != 0) {
-      return std::unexpected(Busy("cannot clean up read state with pinned pages"));
+      return std::unexpected(Error::Busy("cannot clean up read state with pinned pages"));
     }
     state_ = PagerState::Open;
     current_header_.reset();
@@ -621,7 +592,7 @@ Status Pager::CleanupReadState() {
   }
   if (wal_ != nullptr) {
     if (cache_ != nullptr && cache_->pin_count() != 0) {
-      return std::unexpected(Busy("cannot clean up read state with pinned pages"));
+      return std::unexpected(Error::Busy("cannot clean up read state with pinned pages"));
     }
     auto ended = wal_->EndReadTransaction();
     if (!ended.has_value()) {
@@ -643,7 +614,7 @@ Status Pager::CleanupReadState() {
   }
   if (options_.exclusive_in_memory && wal_ == nullptr && database_lock_ == DatabaseLock::None) {
     if (cache_ != nullptr && cache_->pin_count() != 0) {
-      return std::unexpected(Busy("cannot clean up read state with pinned pages"));
+      return std::unexpected(Error::Busy("cannot clean up read state with pinned pages"));
     }
     state_ = PagerState::Open;
     current_page_count_ = 0;
@@ -656,7 +627,7 @@ Status Pager::CleanupReadState() {
     return {};
   }
   if (cache_ != nullptr && cache_->pin_count() != 0) {
-    return std::unexpected(Busy("cannot clean up read state with pinned pages"));
+    return std::unexpected(Error::Busy("cannot clean up read state with pinned pages"));
   }
 
   auto unlocked = file_->Unlock(DatabaseLock::None);
@@ -676,13 +647,15 @@ Status Pager::ValidatePageNumber(PageNumber page_number) const {
     return StoredError();
   }
   if (state_ == PagerState::WriterFinished) {
-    return std::unexpected(Misuse("page validation is unavailable while write cleanup is pending"));
+    return std::unexpected(
+        Error::Misuse("page validation is unavailable while write cleanup is pending"));
   }
   if (!in_read_transaction()) {
-    return std::unexpected(Misuse("page validation requires an active read transaction"));
+    return std::unexpected(Error::Misuse("page validation requires an active read transaction"));
   }
   if (page_number.value() == 0 || page_number.value() > current_page_count_) {
-    return std::unexpected(Corruption("database page number is outside the current snapshot"));
+    return std::unexpected(
+        Error::Corruption("database page number is outside the current snapshot"));
   }
 
   const std::uint64_t locking_page =
@@ -690,7 +663,7 @@ Status Pager::ValidatePageNumber(PageNumber page_number) const {
           ? static_cast<std::uint64_t>(cached_locking_page_)
           : ((kPendingByte / static_cast<std::uint64_t>(page_size().value())) + 1U);
   if (page_number.value() == locking_page) {
-    return std::unexpected(Corruption("database references the reserved locking page"));
+    return std::unexpected(Error::Corruption("database references the reserved locking page"));
   }
   return {};
 }
@@ -790,7 +763,8 @@ Result<bool> Pager::ReadOverflowDirect(PageNumber page_number,
   }
   if (link_and_payload.size() <= sizeof(std::uint32_t) ||
       link_and_payload.size() > page_size().value()) {
-    return std::unexpected(Misuse("direct overflow read must contain a link and page payload"));
+    return std::unexpected(
+        Error::Misuse("direct overflow read must contain a link and page payload"));
   }
   if (file_ == nullptr || cache_->dirty_page_count() != 0U || wal_ != nullptr) {
     return false;
@@ -883,7 +857,7 @@ Result<Pager::Snapshot> Pager::ReadSnapshot(std::optional<FileSize> known_databa
             }
           }
         }
-        return std::unexpected(Protocol("WAL sidecar requires WAL snapshot support"));
+        return std::unexpected(Error::Protocol("WAL sidecar requires WAL snapshot support"));
       }
     }
     return Snapshot{
@@ -907,7 +881,7 @@ Result<Pager::Snapshot> Pager::ReadSnapshot(std::optional<FileSize> known_databa
     header_bytes_read = read->bytes_read().value();
   }
   if (header_bytes_read < kDatabaseHeaderBytes) {
-    return std::unexpected(NotDatabase("nonempty database has a truncated header"));
+    return std::unexpected(Error::NotDatabase("nonempty database has a truncated header"));
   }
   if (raw_header_out != nullptr) {
     *raw_header_out = header_bytes;
@@ -927,7 +901,8 @@ Result<Pager::Snapshot> Pager::ReadSnapshot(std::optional<FileSize> known_databa
           .attach_wal = true,
       };
     }
-    return std::unexpected(Protocol("WAL database snapshots require matching format version 2"));
+    return std::unexpected(
+        Error::Protocol("WAL database snapshots require matching format version 2"));
   }
 
   auto wal = CheckWal();
@@ -944,7 +919,7 @@ Result<Pager::Snapshot> Pager::ReadSnapshot(std::optional<FileSize> known_databa
       header->file_change_counter() == header->version_valid_for()) {
     if (header->header_page_count() > *physical_pages) {
       return std::unexpected(
-          Corruption("database header page count exceeds the physical file page count"));
+          Error::Corruption("database header page count exceeds the physical file page count"));
     }
     page_count = header->header_page_count();
   }
@@ -1022,7 +997,7 @@ Status Pager::CheckWal() {
     return std::unexpected(std::move(size.error()));
   }
   if (size->value() != 0) {
-    return std::unexpected(Protocol("WAL sidecar requires WAL snapshot support"));
+    return std::unexpected(Error::Protocol("WAL sidecar requires WAL snapshot support"));
   }
   return {};
 }
@@ -1178,13 +1153,13 @@ Result<PageCache::Pin> Pager::AcquirePage(PageNumber page_number, bool exclusive
     MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::CacheMisses, 1U);
   }
   if (memory_ephemeral()) {
-    return std::unexpected(Internal("in-memory ephemeral page is absent from the cache"));
+    return std::unexpected(Error::Internal("in-memory ephemeral page is absent from the cache"));
   }
 
   const std::uint64_t page_size_value = static_cast<std::uint64_t>(cache_->page_size().value());
   const auto page_index = static_cast<std::uint64_t>(page_number.value() - 1U);
   if (page_index > std::numeric_limits<std::uint64_t>::max() / page_size_value) {
-    return std::unexpected(TooLarge("database page offset is not representable"));
+    return std::unexpected(Error::TooLarge("database page offset is not representable"));
   }
   const std::uint64_t offset = page_index * page_size_value;
   auto fill = cache_->PrepareFill(page_number);

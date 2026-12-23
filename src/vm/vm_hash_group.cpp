@@ -23,38 +23,6 @@
 namespace modern_sqlite::vm_detail {
 namespace {
 
-constexpr std::uint64_t kFnvOffsetBasis = 14695981039346656037ULL;
-constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
-constexpr std::uint64_t kNullHashTag = 0x9e3779b97f4a7c15ULL;
-constexpr std::uint64_t kRealHashTag = 0x2222222222222222ULL;
-constexpr std::uint64_t kTextHashTag = 0x3333333333333333ULL;
-constexpr std::uint64_t kBlobHashTag = 0x4444444444444444ULL;
-
-[[nodiscard]] std::uint64_t HashBytes(std::string_view bytes,
-                                      HashGroupCollationKind kind) noexcept {
-  if (kind == HashGroupCollationKind::RTrim) {
-    while (!bytes.empty() && bytes.back() == ' ') {
-      bytes.remove_suffix(1U);
-    }
-  }
-  if (kind == HashGroupCollationKind::NoCase) {
-    std::uint64_t h = kFnvOffsetBasis;
-    // Match NoCaseCollation: stop comparing at the first embedded NUL byte, then break ties
-    // strictly by total byte length.
-    for (const char ch : bytes) {
-      if (ch == '\0') {
-        break;
-      }
-      h ^= static_cast<std::uint64_t>(SqliteToLower(static_cast<unsigned char>(ch)));
-      h *= kFnvPrime;
-    }
-    h ^= static_cast<std::uint64_t>(bytes.size());
-    h *= kFnvPrime;
-    return h;
-  }
-  return RuntimeHashGroup::HashBinaryBytes(bytes);
-}
-
 [[nodiscard]] std::uint64_t PackTextSuffix8(const char* data, std::size_t size) noexcept {
   if (size >= 8U) {
     std::uint64_t w = 0U;
@@ -69,123 +37,6 @@ constexpr std::uint64_t kBlobHashTag = 0x4444444444444444ULL;
     acc |= static_cast<std::uint64_t>(static_cast<unsigned char>(data[i])) << (56U - (i * 8U));
   }
   return acc;
-}
-
-[[nodiscard]] std::uint64_t HashSingleKey(const SqlValue& value,
-                                          HashGroupCollationKind kind) noexcept {
-  switch (value.type()) {
-    case SqlValueType::Null:
-      return kNullHashTag;
-    case SqlValueType::Integer:
-      return RuntimeHashGroup::MixInt64(SqlValueAccess::Integer(value));
-    case SqlValueType::Real: {
-      const double rv = SqlValueAccess::Real(value);
-      // Match SQLite numeric equivalence: 1 == 1.0 and -0.0 == 0.
-      constexpr double kInt64MinAsDouble = -9223372036854775808.0;
-      constexpr double kInt64UpperBound = 9223372036854775808.0;
-      if (std::isfinite(rv) && rv >= kInt64MinAsDouble && rv < kInt64UpperBound) {
-        const auto as_int = static_cast<std::int64_t>(rv);
-        if (static_cast<double>(as_int) == rv) {
-          return RuntimeHashGroup::MixInt64(as_int);
-        }
-      }
-      const double normalized = (rv == 0.0) ? 0.0 : rv;
-      const auto bits = std::bit_cast<std::uint64_t>(normalized);
-      return RuntimeHashGroup::MixInt64(static_cast<std::int64_t>(bits)) ^ kRealHashTag;
-    }
-    case SqlValueType::Text:
-      if (kind == HashGroupCollationKind::Custom) {
-        return kTextHashTag;
-      }
-      return HashBytes(SqlValueAccess::Text(value).bytes(), kind) ^ kTextHashTag;
-    case SqlValueType::Blob: {
-      const ByteView bv = SqlValueAccess::Blob(value);
-      return HashBytes(AsStringView(bv), HashGroupCollationKind::Binary) ^ kBlobHashTag;
-    }
-  }
-  return kNullHashTag;
-}
-
-[[nodiscard]] std::weak_ordering CompareSingleValue(const SqlValue& left, const SqlValue& right,
-                                                    const Collation& collation) noexcept {
-  const SqlValueType lt = left.type();
-  const SqlValueType rt = right.type();
-  if (lt == SqlValueType::Integer && rt == SqlValueType::Integer) {
-    return CompareSqlIntegers(SqlValueAccess::Integer(left), SqlValueAccess::Integer(right));
-  }
-  if (lt == SqlValueType::Text && rt == SqlValueType::Text) {
-    return collation.Compare(SqlValueAccess::Text(left), SqlValueAccess::Text(right));
-  }
-  return CompareSqlValues(left, right);
-}
-
-[[nodiscard]] std::size_t EstimateValueBytes(const SqlValue& value) noexcept {
-  std::size_t bytes = sizeof(SqlValue);
-  if (value.type() == SqlValueType::Text) {
-    bytes += SqlValueAccess::Text(value).size_bytes();
-  } else if (value.type() == SqlValueType::Blob) {
-    bytes += SqlValueAccess::Blob(value).size();
-  }
-  return bytes;
-}
-
-template <typename T>
-void ReserveGeometric(std::vector<T>& vec, std::size_t needed) {
-  if (vec.capacity() < needed) {
-    const std::size_t cap = vec.capacity();
-    const std::size_t doubled =
-        cap <= (std::numeric_limits<std::size_t>::max() / 2U) ? (cap * 2U) : needed;
-    vec.reserve(std::max({needed, doubled, std::size_t{64U}}));
-  }
-}
-
-[[nodiscard]] Status DecodeRecordFieldInto(const RecordFieldView& field,
-                                           std::size_t max_value_bytes, SqlValue& dst) noexcept {
-  dst.set_subtype(0U);
-  switch (field.type()) {
-    case SqlValueType::Null:
-      SqlValueAccess::SetNull(dst);
-      return {};
-    case SqlValueType::Integer: {
-      const auto iv = field.integer_value();
-      if (!iv.has_value()) {
-        return std::unexpected(Error::Corruption("spilled hash-group integer field is invalid"));
-      }
-      SqlValueAccess::SetInteger(dst, *iv);
-      return {};
-    }
-    case SqlValueType::Real: {
-      const auto rv = field.real_value();
-      if (!rv.has_value()) {
-        return std::unexpected(Error::Corruption("spilled hash-group real field is invalid"));
-      }
-      SqlValueAccess::SetReal(dst, *rv);
-      return {};
-    }
-    case SqlValueType::Text: {
-      const auto tv = field.text_value();
-      if (!tv.has_value()) {
-        return std::unexpected(Error::Corruption("spilled hash-group text field is invalid"));
-      }
-      if (tv->size_bytes() > max_value_bytes) {
-        return std::unexpected(
-            Error::TooLarge("spilled hash-group text field exceeds the VM value limit"));
-      }
-      return SqlValueAccess::CopyText(dst, *tv);
-    }
-    case SqlValueType::Blob: {
-      const auto bv = field.blob_value();
-      if (!bv.has_value()) {
-        return std::unexpected(Error::Corruption("spilled hash-group blob field is invalid"));
-      }
-      if (bv->size() > max_value_bytes) {
-        return std::unexpected(
-            Error::TooLarge("spilled hash-group blob field exceeds the VM value limit"));
-      }
-      return SqlValueAccess::CopyBlob(dst, *bv);
-    }
-  }
-  return {};
 }
 
 }  // namespace
@@ -204,9 +55,9 @@ std::uint64_t RuntimeHashGroup::HashKeys(std::span<const SqlValue> keys) const n
   if (config_->single_binary_key && keys[0].type() == SqlValueType::Integer) {
     return MixInt64(SqlValueAccess::Integer(keys[0]));
   }
-  std::uint64_t combined = HashSingleKey(keys[0], config_->key_columns[0].kind);
+  std::uint64_t combined = HashSingleSqlKey(keys[0], config_->key_columns[0].kind);
   for (std::size_t i = 1U; i < config_->key_count; ++i) {
-    const std::uint64_t h = HashSingleKey(keys[i], config_->key_columns[i].kind);
+    const std::uint64_t h = HashSingleSqlKey(keys[i], config_->key_columns[i].kind);
     combined ^= h + 0x9e3779b97f4a7c15ULL + (combined << 6U) + (combined >> 2U);
   }
   return combined;
@@ -215,7 +66,7 @@ std::uint64_t RuntimeHashGroup::HashKeys(std::span<const SqlValue> keys) const n
 bool RuntimeHashGroup::KeysEqual(std::span<const SqlValue> left,
                                  std::span<const SqlValue> right) const noexcept {
   for (std::size_t i = 0U; i < config_->key_count; ++i) {
-    if (CompareSingleValue(left[i], right[i], *config_->key_columns[i].collation) !=
+    if (CompareSingleHashValue(left[i], right[i], *config_->key_columns[i].collation) !=
         std::weak_ordering::equivalent) {
       return false;
     }
@@ -239,7 +90,7 @@ std::weak_ordering RuntimeHashGroup::CompareKeysOrdered(
       }
       return null_first ? std::weak_ordering::greater : std::weak_ordering::less;
     }
-    const std::weak_ordering cmp = CompareSingleValue(left[i], right[i], *col.collation);
+    const std::weak_ordering cmp = CompareSingleHashValue(left[i], right[i], *col.collation);
     if (cmp != std::weak_ordering::equivalent) {
       if (col.order == BytecodeSortOrder::Descending) {
         return cmp == std::weak_ordering::less ? std::weak_ordering::greater
@@ -608,7 +459,7 @@ Status RuntimeHashGroup::Step(std::span<const SqlValue> values,
         }
         ReserveGeometric(group_keys_, (new_group + 1U) * config_->key_count);
         for (std::size_t i = 0U; i < config_->key_count; ++i) {
-          added_bytes += EstimateValueBytes(keys[i]);
+          added_bytes += EstimateSqlValueBytes(keys[i]);
           group_keys_.push_back(keys[i].Clone());
         }
       }
@@ -616,7 +467,7 @@ Status RuntimeHashGroup::Step(std::span<const SqlValue> values,
         ReserveGeometric(group_reps_, (new_group + 1U) * config_->rep_count);
         for (std::size_t i = 0U; i < config_->rep_count; ++i) {
           const SqlValue& rv = values[config_->key_count + i];
-          added_bytes += EstimateValueBytes(rv);
+          added_bytes += EstimateSqlValueBytes(rv);
           group_reps_.push_back(rv.Clone());
         }
       }
@@ -676,7 +527,7 @@ Status RuntimeHashGroup::DecodeCurrentSpillRow(RecordSorter& sorter) {
     if (!f.has_value()) {
       return std::unexpected(std::move(f.error()));
     }
-    if (auto decoded = DecodeRecordFieldInto(*f, max_value_bytes_, spill_cur_row_[i]);
+    if (auto decoded = DecodeSpilledRecordFieldInto(*f, max_value_bytes_, spill_cur_row_[i]);
         !decoded.has_value()) {
       return decoded;
     }

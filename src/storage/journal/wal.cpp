@@ -10,47 +10,24 @@
 #include <new>
 #include <utility>
 
+#include "wal_internal.hpp"
+
 namespace modern_sqlite {
 namespace {
 
+using wal_detail::AtomicLoadU16;
+using wal_detail::AtomicLoadU32;
+using wal_detail::AtomicStoreU16;
+using wal_detail::AtomicStoreU32;
+using wal_detail::IsAllZeroSalt;
+using wal_detail::IsFlagInterrupted;
+using wal_detail::RegionCapacity;
+using wal_detail::RegionPgnoByteOffset;
+
 constexpr int kWalMaxReadRetries = 100;
-
-[[nodiscard]] Error Misuse(const char* message) {
-  return Error::Create(ErrorCode::Misuse, message);
-}
-
-[[nodiscard]] Error Busy(const char* message) { return Error::Create(ErrorCode::Busy, message); }
-
-[[nodiscard]] Error Interrupted(const char* message) {
-  return Error::Create(ErrorCode::Interrupted, message);
-}
-
-[[nodiscard]] Error Protocol(const char* message) {
-  return Error::Create(ErrorCode::Protocol, message);
-}
-
-[[nodiscard]] Error Corruption(const char* message) {
-  return Error::Create(ErrorCode::Corruption, message);
-}
-
-[[nodiscard]] Error CannotOpen(const char* message) {
-  return Error::Create(ErrorCode::CannotOpen, message);
-}
-
-[[nodiscard]] Error Full(const char* message) { return Error::Create(ErrorCode::Full, message); }
-
-[[nodiscard]] Error Io(const char* message) { return Error::Create(ErrorCode::Io, message); }
-
-[[nodiscard]] bool IsFlagInterrupted(const std::atomic<bool>* flag) noexcept {
-  return flag != nullptr && flag->load(std::memory_order_acquire);
-}
 
 [[nodiscard]] bool IsReadOnlyShmError(const Error& error) noexcept {
   return error.code() == ErrorCode::ReadOnly || error.code() == ErrorCode::PermissionDenied;
-}
-
-[[nodiscard]] bool IsAllZeroSalt(const std::array<std::byte, 8>& salt) noexcept {
-  return std::ranges::all_of(salt, [](std::byte b) { return b == std::byte{0}; });
 }
 
 void IncrementSaltFirstWord(std::array<std::byte, 8>& salt) noexcept {
@@ -58,45 +35,9 @@ void IncrementSaltFirstWord(std::array<std::byte, 8>& salt) noexcept {
   StoreBigEndian<std::uint32_t>(std::span<std::byte, 4>{salt.data(), 4U}, value + 1U);
 }
 
-[[nodiscard]] std::size_t RegionPgnoByteOffset(SharedMemoryRegionIndex region,
-                                               std::uint32_t slot_one_based) noexcept {
-  const std::size_t base = region.value() == 0U ? kWalIndexTotalHdrSize : 0U;
-  return base + (static_cast<std::size_t>(slot_one_based - 1U) * sizeof(std::uint32_t));
-}
-
 [[nodiscard]] std::size_t RegionHashByteOffset(std::uint16_t hash_slot) noexcept {
   return (static_cast<std::size_t>(kWalHashtableNPage) * sizeof(std::uint32_t)) +
          (static_cast<std::size_t>(hash_slot) * sizeof(std::uint16_t));
-}
-
-[[nodiscard]] std::uint32_t RegionCapacity(std::uint32_t region) noexcept {
-  return region == 0U ? kWalHashtableNPageOne : kWalHashtableNPage;
-}
-
-[[nodiscard]] std::uint32_t AtomicLoadU32(
-    MutableByteView region, ByteOffset byte_offset,
-    std::memory_order order = std::memory_order_relaxed) noexcept {
-  auto* const slot = reinterpret_cast<std::uint32_t*>(region.data() + byte_offset.value());
-  return std::atomic_ref<std::uint32_t>{*slot}.load(order);
-}
-
-void AtomicStoreU32(MutableByteView region, ByteOffset byte_offset, std::uint32_t value,
-                    std::memory_order order = std::memory_order_relaxed) noexcept {
-  auto* const slot = reinterpret_cast<std::uint32_t*>(region.data() + byte_offset.value());
-  std::atomic_ref<std::uint32_t>{*slot}.store(value, order);
-}
-
-[[nodiscard]] std::uint16_t AtomicLoadU16(
-    MutableByteView region, ByteOffset byte_offset,
-    std::memory_order order = std::memory_order_relaxed) noexcept {
-  auto* const slot = reinterpret_cast<std::uint16_t*>(region.data() + byte_offset.value());
-  return std::atomic_ref<std::uint16_t>{*slot}.load(order);
-}
-
-void AtomicStoreU16(MutableByteView region, ByteOffset byte_offset, std::uint16_t value,
-                    std::memory_order order = std::memory_order_relaxed) noexcept {
-  auto* const slot = reinterpret_cast<std::uint16_t*>(region.data() + byte_offset.value());
-  std::atomic_ref<std::uint16_t>{*slot}.store(value, order);
 }
 
 void AtomicStoreHeaderBytes(MutableByteView region0, std::size_t copy_index,
@@ -153,7 +94,7 @@ void AtomicCopyRegionData(MutableByteView destination, ByteView source,
     }
     key = WalNextHash(key);
   }
-  return std::unexpected(Corruption("WAL-index hash table has no free slots"));
+  return std::unexpected(Error::Corruption("WAL-index hash table has no free slots"));
 }
 
 [[nodiscard]] Status InsertHashIntoPrivateBuffer(MutableByteView region_bytes, std::uint32_t region,
@@ -176,7 +117,7 @@ void AtomicCopyRegionData(MutableByteView destination, ByteView source,
     }
     key = WalNextHash(key);
   }
-  return std::unexpected(Corruption("WAL-index recovery hash table has no free slots"));
+  return std::unexpected(Error::Corruption("WAL-index recovery hash table has no free slots"));
 }
 
 }  // namespace
@@ -185,7 +126,7 @@ Result<std::unique_ptr<Wal>> Wal::Open(Vfs& vfs, File& db_file, std::string_view
                                        ByteCount page_size, bool read_only) {
   try {
     if (!IsValidWalPageSize(page_size)) {
-      return std::unexpected(Misuse("WAL requires a valid power-of-two page size"));
+      return std::unexpected(Error::Misuse("WAL requires a valid power-of-two page size"));
     }
     std::string wal_path{db_path};
     wal_path.append("-wal");
@@ -460,7 +401,7 @@ Result<MutableByteView> Wal::MapRegion(std::uint32_t region_index, bool extend,
   }
   if (!mapped->has_value()) {
     if (extend) {
-      return std::unexpected(Protocol("VFS does not support WAL shared-memory mapping"));
+      return std::unexpected(Error::Protocol("VFS does not support WAL shared-memory mapping"));
     }
     return MutableByteView{};
   }
@@ -500,7 +441,7 @@ Status Wal::BusyLockSlots(std::uint8_t first_slot, std::uint8_t count,
                           std::uint32_t& busy_attempts) {
   while (true) {
     if (IsFlagInterrupted(interrupt_flag)) {
-      return std::unexpected(Interrupted("WAL lock operation was interrupted"));
+      return std::unexpected(Error::Interrupted("WAL lock operation was interrupted"));
     }
     auto locked = LockSlots(first_slot, count, SharedMemoryLockMode::Exclusive);
     if (locked.has_value()) {
@@ -511,7 +452,7 @@ Status Wal::BusyLockSlots(std::uint8_t first_slot, std::uint8_t count,
     }
     const bool retry = (*busy_handler)(busy_attempts);
     if (IsFlagInterrupted(interrupt_flag)) {
-      return std::unexpected(Interrupted("WAL lock operation was interrupted"));
+      return std::unexpected(Error::Interrupted("WAL lock operation was interrupted"));
     }
     if (!retry) {
       return locked;
@@ -639,7 +580,7 @@ Result<bool> Wal::TryReadIndexHeader(bool& snapshot_changed, bool allow_heap_fal
     return true;
   }
   if (first.is_init != 0U && first.version != kWalFormatVersion) {
-    return std::unexpected(CannotOpen("unsupported WAL-index format version"));
+    return std::unexpected(Error::CannotOpen("unsupported WAL-index format version"));
   }
   if (!ValidateWalIndexHeader(first)) {
     return false;
@@ -780,7 +721,7 @@ Status Wal::RecoverIndex(const std::atomic<bool>* interrupt_flag) try {
         const std::size_t frame_size = kWalFrameHeaderSize + page_size_.value();
         const std::uint64_t total_frames = (wal_size - kWalHeaderSize) / frame_size;
         if (total_frames > std::numeric_limits<std::uint32_t>::max()) {
-          return std::unexpected(Corruption("WAL file frame count exceeds 32-bit range"));
+          return std::unexpected(Error::Corruption("WAL file frame count exceeds 32-bit range"));
         }
         const auto last_frame = static_cast<std::uint32_t>(total_frames);
         if (last_frame > 0U) {
@@ -805,7 +746,7 @@ Status Wal::RecoverIndex(const std::atomic<bool>* interrupt_flag) try {
             std::uint32_t frame_no = first_in_region;
             while (true) {
               if (IsFlagInterrupted(interrupt_flag)) {
-                return std::unexpected(Interrupted("WAL recovery was interrupted"));
+                return std::unexpected(Error::Interrupted("WAL recovery was interrupted"));
               }
               const auto offset = WalFrameOffset(frame_no, page_size_);
               auto read = wal_file_->ReadAt(frame_buf.mutable_view(), FileOffset{offset});
@@ -898,7 +839,7 @@ Status Wal::RecoverIndex(const std::atomic<bool>* interrupt_flag) try {
 Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
                                  const std::atomic<bool>* interrupt_flag, bool for_concurrent) try {
   if (read_lock_ >= 0) {
-    return std::unexpected(Misuse("WAL read transaction is already active"));
+    return std::unexpected(Error::Misuse("WAL read transaction is already active"));
   }
   snapshot_changed = false;
 
@@ -916,14 +857,14 @@ Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
 
   for (int attempt = 1; attempt <= kWalMaxReadRetries; ++attempt) {
     if (IsFlagInterrupted(interrupt_flag)) {
-      return std::unexpected(Interrupted("WAL read transaction was interrupted"));
+      return std::unexpected(Error::Interrupted("WAL read transaction was interrupted"));
     }
     if (attempt > 5) {
       const std::int64_t delay_us =
           attempt < 10 ? 1 : static_cast<std::int64_t>(attempt - 9) * (attempt - 9) * 39;
       [[maybe_unused]] const auto slept = vfs_.SleepFor(std::chrono::microseconds{delay_us});
       if (IsFlagInterrupted(interrupt_flag)) {
-        return std::unexpected(Interrupted("WAL read transaction was interrupted"));
+        return std::unexpected(Error::Interrupted("WAL read transaction was interrupted"));
       }
     }
 
@@ -945,7 +886,7 @@ Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
             continue;
           }
           if (rcvr.error().code() == ErrorCode::Busy) {
-            return std::unexpected(Busy("WAL recovery is in progress"));
+            return std::unexpected(Error::Busy("WAL recovery is in progress"));
           }
           return rcvr;
         }
@@ -1079,7 +1020,7 @@ Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
     return {};
   }
 
-  return std::unexpected(Protocol("WAL read snapshot retry limit exceeded"));
+  return std::unexpected(Error::Protocol("WAL read snapshot retry limit exceeded"));
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
 }
@@ -1186,7 +1127,7 @@ bool Wal::TryEndReadTransactionFast() noexcept {
 
 Result<std::optional<std::uint32_t>> Wal::FindFrame(PageNumber page_number) {
   if (read_lock_ < 0) {
-    return std::unexpected(Misuse("WAL page lookup requires an active read transaction"));
+    return std::unexpected(Error::Misuse("WAL page lookup requires an active read transaction"));
   }
   if (read_lock_ == 0 || hdr_.max_frame == 0U) {
     return std::optional<std::uint32_t>{};
@@ -1202,7 +1143,7 @@ Result<std::optional<std::uint32_t>> Wal::FindFrame(PageNumber page_number) {
       return std::unexpected(std::move(mapped.error()));
     }
     if (mapped->empty()) {
-      return std::unexpected(Corruption("WAL-index region is unexpectedly missing"));
+      return std::unexpected(Error::Corruption("WAL-index region is unexpectedly missing"));
     }
 
     const std::uint32_t i_zero = WalRegionZeroFrame(region);
@@ -1234,7 +1175,8 @@ Result<std::optional<std::uint32_t>> Wal::FindFrame(PageNumber page_number) {
     }
 
     if (!terminated) {
-      return std::unexpected(Corruption("WAL-index hash table has no terminating empty slot"));
+      return std::unexpected(
+          Error::Corruption("WAL-index hash table has no terminating empty slot"));
     }
     if (found_frame != 0U) {
       return std::optional<std::uint32_t>{found_frame};
@@ -1246,17 +1188,17 @@ Result<std::optional<std::uint32_t>> Wal::FindFrame(PageNumber page_number) {
 
 Status Wal::ReadFrame(std::uint32_t frame_number, MutableByteView output) {
   if (frame_number == 0U || frame_number > hdr_.max_frame) {
-    return std::unexpected(Misuse("WAL frame number is out of range"));
+    return std::unexpected(Error::Misuse("WAL frame number is out of range"));
   }
   if (output.size() != page_size_.value()) {
-    return std::unexpected(Misuse("WAL frame output buffer size does not match page size"));
+    return std::unexpected(Error::Misuse("WAL frame output buffer size does not match page size"));
   }
   auto ensured = EnsureWalFileOpen(false);
   if (!ensured.has_value()) {
     return ensured;
   }
   if (wal_file_ == nullptr) {
-    return std::unexpected(Io("WAL file is unavailable while reading frame"));
+    return std::unexpected(Error::Io("WAL file is unavailable while reading frame"));
   }
   const std::uint64_t payload_offset =
       WalFrameOffset(frame_number, page_size_) + kWalFrameHeaderSize;
@@ -1265,7 +1207,7 @@ Status Wal::ReadFrame(std::uint32_t frame_number, MutableByteView output) {
     return std::unexpected(std::move(read.error()));
   }
   if (read->bytes_read().value() < page_size_.value()) {
-    return std::unexpected(Io("short read while reading WAL frame payload"));
+    return std::unexpected(Error::Io("short read while reading WAL frame payload"));
   }
   return {};
 }
@@ -1275,7 +1217,8 @@ Status Wal::BeginWriteTransaction() {
     return std::unexpected(Error::Create(ErrorCode::ReadOnly, "cannot write on a read-only WAL"));
   }
   if (read_lock_ < 0) {
-    return std::unexpected(Misuse("WAL write transaction requires an active read transaction"));
+    return std::unexpected(
+        Error::Misuse("WAL write transaction requires an active read transaction"));
   }
   if (write_lock_) {
     return {};
@@ -1291,7 +1234,7 @@ Status Wal::BeginWriteTransaction() {
   const WalIndexHeader live = LoadLiveHeader(0U);
   if (live != hdr_) {
     UnlockSlotsNoThrow(kWalWriteLock, 1U, SharedMemoryLockMode::Exclusive);
-    return std::unexpected(Busy("WAL snapshot is out of date for write upgrade"));
+    return std::unexpected(Error::Busy("WAL snapshot is out of date for write upgrade"));
   }
 
   write_lock_ = true;
@@ -1306,10 +1249,11 @@ Result<WalConcurrentCommitValidation> Wal::BeginConcurrentCommit(
     return std::unexpected(Error::Create(ErrorCode::ReadOnly, "cannot write on a read-only WAL"));
   }
   if (read_lock_ < 0) {
-    return std::unexpected(Misuse("WAL concurrent commit requires an active read transaction"));
+    return std::unexpected(
+        Error::Misuse("WAL concurrent commit requires an active read transaction"));
   }
   if (write_lock_) {
-    return std::unexpected(Misuse("WAL write transaction is already active"));
+    return std::unexpected(Error::Misuse("WAL write transaction is already active"));
   }
 
   auto locked = LockSlots(kWalWriteLock, 1U, SharedMemoryLockMode::Exclusive);
@@ -1319,7 +1263,7 @@ Result<WalConcurrentCommitValidation> Wal::BeginConcurrentCommit(
 
   const auto fail_snapshot = [&]() -> Result<WalConcurrentCommitValidation> {
     UnlockSlotsNoThrow(kWalWriteLock, 1U, SharedMemoryLockMode::Exclusive);
-    return std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+    return std::unexpected(Error::Busy("concurrent transaction conflict (snapshot out of date)"));
   };
 
   ShmBarrier();
@@ -1493,7 +1437,8 @@ WalSavepoint Wal::Savepoint() const noexcept {
 
 Status Wal::RollbackToSavepoint(const WalSavepoint& savepoint) {
   if (!write_lock_) {
-    return std::unexpected(Misuse("WAL savepoint rollback requires an active write transaction"));
+    return std::unexpected(
+        Error::Misuse("WAL savepoint rollback requires an active write transaction"));
   }
   if (savepoint.checkpoint_sequence != checkpoint_sequence_) {
     // A WAL restart occurred after this savepoint was created: rewind to frame 0 of the
@@ -1503,7 +1448,7 @@ Status Wal::RollbackToSavepoint(const WalSavepoint& savepoint) {
     return CleanupHash();
   }
   if (savepoint.max_frame > hdr_.max_frame) {
-    return std::unexpected(Misuse("WAL savepoint frame exceeds current WAL frame"));
+    return std::unexpected(Error::Misuse("WAL savepoint frame exceeds current WAL frame"));
   }
   if (savepoint.max_frame == hdr_.max_frame) {
     return {};
@@ -1712,7 +1657,7 @@ Status Wal::WriteWalFileHeader() {
 Status Wal::AppendFrames(std::span<const WalFrameWrite> frames, std::uint32_t db_size_on_commit,
                          std::optional<SyncMode> sync_mode) try {
   if (!write_lock_) {
-    return std::unexpected(Misuse("WAL frame append requires an active write transaction"));
+    return std::unexpected(Error::Misuse("WAL frame append requires an active write transaction"));
   }
   if (frames.empty()) {
     return {};
@@ -1738,7 +1683,7 @@ Status Wal::AppendFrames(std::span<const WalFrameWrite> frames, std::uint32_t db
   }
 
   if (frames.size() > std::numeric_limits<std::uint32_t>::max() - hdr_.max_frame) {
-    return std::unexpected(Full("WAL frame count exceeds 32-bit limit"));
+    return std::unexpected(Error::Full("WAL frame count exceeds 32-bit limit"));
   }
 
   const WalChecksumByteOrder order = hdr_.big_endian_checksum != 0U
@@ -1777,7 +1722,7 @@ Status Wal::AppendFrames(std::span<const WalFrameWrite> frames, std::uint32_t db
     for (std::size_t b = 0U; b < batch_count; ++b) {
       const WalFrameWrite& frame = frames[i + b];
       if (frame.bytes.size() != page_size_.value()) {
-        return std::unexpected(Misuse("WAL frame payload size does not match page size"));
+        return std::unexpected(Error::Misuse("WAL frame payload size does not match page size"));
       }
       const std::uint32_t db_size = (i + b + 1U == frames.size()) ? db_size_on_commit : 0U;
       const std::size_t slot_offset = b * frame_size;
@@ -1840,7 +1785,7 @@ Result<WalCheckpointResult> Wal::Checkpoint(WalCheckpointMode mode, const BusyHa
   }
   if (read_lock_ >= 0 || write_lock_) {
     return std::unexpected(
-        Misuse("WAL checkpoint cannot execute during an active WAL transaction"));
+        Error::Misuse("WAL checkpoint cannot execute during an active WAL transaction"));
   }
 
   auto region0 = MapRegion(0U, true);
@@ -2012,7 +1957,7 @@ Result<WalCheckpointResult> Wal::Checkpoint(WalCheckpointMode mode, const BusyHa
           return std::unexpected(std::move(mapped.error()));
         }
         if (mapped->empty()) {
-          return std::unexpected(Corruption("WAL-index region missing during checkpoint"));
+          return std::unexpected(Error::Corruption("WAL-index region missing during checkpoint"));
         }
         const std::uint32_t i_zero = WalRegionZeroFrame(region);
         const std::uint32_t start_frame = std::max(initial_backfill + 1U, i_zero + 1U);
@@ -2066,7 +2011,7 @@ Result<WalCheckpointResult> Wal::Checkpoint(WalCheckpointMode mode, const BusyHa
             return std::unexpected(std::move(ensured.error()));
           }
           if (wal_file_ == nullptr) {
-            return std::unexpected(Io("WAL file missing during checkpoint backfill"));
+            return std::unexpected(Error::Io("WAL file missing during checkpoint backfill"));
           }
 
           StoreBackfillAttempted(mx_safe_frame);
@@ -2104,7 +2049,7 @@ Result<WalCheckpointResult> Wal::Checkpoint(WalCheckpointMode mode, const BusyHa
           std::size_t idx = 0U;
           while (idx < entries.size()) {
             if (IsFlagInterrupted(interrupt_flag)) {
-              return std::unexpected(Interrupted("WAL checkpoint was interrupted"));
+              return std::unexpected(Error::Interrupted("WAL checkpoint was interrupted"));
             }
             const std::uint32_t start_pgno = entries[idx].first;
             const std::uint32_t start_frame = entries[idx].second;
@@ -2125,7 +2070,7 @@ Result<WalCheckpointResult> Wal::Checkpoint(WalCheckpointMode mode, const BusyHa
                 return std::unexpected(std::move(read.error()));
               }
               if (read->bytes_read().value() < total_read) {
-                return std::unexpected(Io("short read while checkpointing WAL frame"));
+                return std::unexpected(Error::Io("short read while checkpointing WAL frame"));
               }
               // Pack page payloads contiguously at the front of scratch (dst <= src always).
               for (std::size_t k = 0U; k < run; ++k) {
@@ -2141,7 +2086,7 @@ Result<WalCheckpointResult> Wal::Checkpoint(WalCheckpointMode mode, const BusyHa
                   return std::unexpected(std::move(read.error()));
                 }
                 if (read->bytes_read().value() < ps) {
-                  return std::unexpected(Io("short read while checkpointing WAL frame"));
+                  return std::unexpected(Error::Io("short read while checkpointing WAL frame"));
                 }
               }
             }

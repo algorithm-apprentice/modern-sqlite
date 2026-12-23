@@ -57,10 +57,6 @@ using session_detail::OptimizerFailure;
 using session_detail::ParseFailure;
 using session_detail::StatementState;
 
-[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
-
-[[nodiscard]] Error Internal(std::string_view message) noexcept { return Error::Internal(message); }
-
 using session_detail::CompiledStatement;
 using session_detail::TransactionCommand;
 using StatementExecution = session_detail::PreparedStatementExecution;
@@ -327,7 +323,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree& tree, bool* s
     *schema_check = false;
   }
   if (catalog == nullptr) [[unlikely]] {
-    return std::unexpected(Internal("statement compilation requires a catalog"));
+    return std::unexpected(Error::Internal("statement compilation requires a catalog"));
   }
   if (tree.explain_mode() == ExplainMode::None &&
       std::holds_alternative<SelectStatement>(tree.statement()) && authorizer.callback == nullptr &&
@@ -677,7 +673,7 @@ Result<CompiledStatement> WriteSession::State::CompileGeneral(SyntaxTree& tree,
       output.ensure_cold().transaction.emplace(std::move(*rb_sp));
     }
     if (output.cold == nullptr || !output.cold->transaction.has_value()) {
-      return std::unexpected(Internal("physical statement plan has no executable payload"));
+      return std::unexpected(Error::Internal("physical statement plan has no executable payload"));
     }
     return output;
   };
@@ -710,7 +706,7 @@ Result<WriteSession> WriteSession::Open(std::unique_ptr<Vfs> vfs, std::string_vi
                                         WriteSessionOptions options) {
   try {
     if (vfs == nullptr) {
-      return std::unexpected(Misuse("write session requires an owned VFS"));
+      return std::unexpected(Error::Misuse("write session requires an owned VFS"));
     }
     const bool is_memory = (path == ":memory:" || path.empty());
     if (is_memory) {
@@ -722,7 +718,7 @@ Result<WriteSession> WriteSession::Open(std::unique_ptr<Vfs> vfs, std::string_vi
     }
     const std::string_view effective_path = is_memory ? ":memory:" : path;
     Result<std::unique_ptr<BtreeDatabase>> database =
-        std::unexpected(Internal("database initialization not started"));
+        std::unexpected(Error::Internal("database initialization not started"));
     if (options.read_only) {
       if (is_memory) {
         // Touch empty in-memory slot so read-only Pager::Open sees a valid 0-byte image.
@@ -865,7 +861,7 @@ std::string_view WriteSession::path() const noexcept {
 Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOptions options) {
   try {
     if (!valid()) {
-      return std::unexpected(Misuse("cannot prepare on a moved-from write session"));
+      return std::unexpected(Error::Misuse("cannot prepare on a moved-from write session"));
     }
     if (state_->pending_deserialized_error.has_value()) {
       return std::unexpected(*state_->pending_deserialized_error);
@@ -937,7 +933,7 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
     }
     const std::size_t consumed = parsed->next_offset.value();
     if (consumed > source.size_bytes()) [[unlikely]] {
-      return std::unexpected(Internal("parser returned an out-of-range tail offset"));
+      return std::unexpected(Error::Internal("parser returned an out-of-range tail offset"));
     }
     const std::string_view consumed_sql = source.bytes().substr(0, consumed);
 

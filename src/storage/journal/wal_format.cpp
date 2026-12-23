@@ -7,18 +7,6 @@
 namespace modern_sqlite {
 namespace {
 
-[[nodiscard]] Error Misuse(const char* message) {
-  return Error::Create(ErrorCode::Misuse, message);
-}
-
-[[nodiscard]] Error CannotOpen(const char* message) {
-  return Error::Create(ErrorCode::CannotOpen, message);
-}
-
-[[nodiscard]] Error Internal(const char* message) {
-  return Error::Create(ErrorCode::Internal, message);
-}
-
 void EncodeWalIndexHeaderPrefix(const WalIndexHeader& header,
                                 std::span<std::byte, 40U> output) noexcept {
   StoreNativeUint32(output.subspan<0U, 4U>(), header.version);
@@ -65,7 +53,7 @@ void StoreNativeUint16(std::span<std::byte, sizeof(std::uint16_t)> output,
 
 Status EncodeWalHeader(WalHeader& header, std::span<std::byte, kWalHeaderSize> output) {
   if (!IsValidWalPageSize(header.page_size)) {
-    return std::unexpected(Misuse("WAL header requires a valid power-of-two page size"));
+    return std::unexpected(Error::Misuse("WAL header requires a valid power-of-two page size"));
   }
   const std::uint32_t magic = header.checksum_order == WalChecksumByteOrder::BigEndian
                                   ? kWalMagicBigEndian
@@ -80,7 +68,7 @@ Status EncodeWalHeader(WalHeader& header, std::span<std::byte, kWalHeaderSize> o
   const auto checksum =
       ComputeWalChecksum(ByteView{output.data(), 24U}, header.checksum_order, WalChecksum{});
   if (!checksum.has_value()) {
-    return std::unexpected(Internal("failed to compute WAL header checksum"));
+    return std::unexpected(Error::Internal("failed to compute WAL header checksum"));
   }
   header.checksum = *checksum;
   StoreBigEndian<std::uint32_t>(output.subspan<24U, 4U>(), header.checksum.first);
@@ -104,7 +92,7 @@ Result<std::optional<WalHeader>> DecodeWalHeader(std::span<const std::byte, kWal
 
   const auto computed = ComputeWalChecksum(ByteView{input.data(), 24U}, order, WalChecksum{});
   if (!computed.has_value()) {
-    return std::unexpected(Internal("failed to verify WAL header checksum"));
+    return std::unexpected(Error::Internal("failed to verify WAL header checksum"));
   }
   const auto stored_c0 = LoadBigEndian<std::uint32_t>(input.subspan<24U, 4U>());
   const auto stored_c1 = LoadBigEndian<std::uint32_t>(input.subspan<28U, 4U>());
@@ -114,7 +102,7 @@ Result<std::optional<WalHeader>> DecodeWalHeader(std::span<const std::byte, kWal
 
   const auto version = LoadBigEndian<std::uint32_t>(input.subspan<4U, 4U>());
   if (version != kWalFormatVersion) {
-    return std::unexpected(CannotOpen("unsupported WAL file format version"));
+    return std::unexpected(Error::CannotOpen("unsupported WAL file format version"));
   }
 
   WalHeader header;
@@ -132,10 +120,11 @@ Status EncodeWalFrameHeader(PageNumber page_number, std::uint32_t db_size,
                             WalChecksum& running_checksum, ByteView page_data,
                             std::span<std::byte, kWalFrameHeaderSize> output) {
   if (page_number.value() == 0U) {
-    return std::unexpected(Misuse("WAL frame page number must be positive"));
+    return std::unexpected(Error::Misuse("WAL frame page number must be positive"));
   }
   if (!IsValidWalPageSize(ByteCount{page_data.size()})) {
-    return std::unexpected(Misuse("WAL frame payload must match a valid database page size"));
+    return std::unexpected(
+        Error::Misuse("WAL frame payload must match a valid database page size"));
   }
 
   StoreBigEndian<std::uint32_t>(output.subspan<0U, 4U>(), page_number.value());
@@ -145,11 +134,11 @@ Status EncodeWalFrameHeader(PageNumber page_number, std::uint32_t db_size,
   const auto after_header =
       ComputeWalChecksum(ByteView{output.data(), 8U}, checksum_order, running_checksum);
   if (!after_header.has_value()) {
-    return std::unexpected(Internal("failed to compute WAL frame header checksum"));
+    return std::unexpected(Error::Internal("failed to compute WAL frame header checksum"));
   }
   const auto after_page = ComputeWalChecksum(page_data, checksum_order, *after_header);
   if (!after_page.has_value()) {
-    return std::unexpected(Internal("failed to compute WAL frame page checksum"));
+    return std::unexpected(Error::Internal("failed to compute WAL frame page checksum"));
   }
 
   running_checksum = *after_page;
@@ -163,7 +152,7 @@ Result<std::optional<WalFrameHeader>> DecodeWalFrame(
     std::span<const std::byte, 8> expected_salt, WalChecksumByteOrder checksum_order,
     WalChecksum& running_checksum) {
   if (!IsValidWalPageSize(ByteCount{page_data.size()})) {
-    return std::unexpected(Misuse("WAL frame decode requires a valid page size"));
+    return std::unexpected(Error::Misuse("WAL frame decode requires a valid page size"));
   }
   if (!std::ranges::equal(frame_header.subspan<8U, 8U>(), expected_salt)) {
     return std::optional<WalFrameHeader>{};
@@ -177,11 +166,11 @@ Result<std::optional<WalFrameHeader>> DecodeWalFrame(
   const auto after_header =
       ComputeWalChecksum(ByteView{frame_header.data(), 8U}, checksum_order, running_checksum);
   if (!after_header.has_value()) {
-    return std::unexpected(Internal("failed to verify WAL frame header checksum"));
+    return std::unexpected(Error::Internal("failed to verify WAL frame header checksum"));
   }
   const auto after_page = ComputeWalChecksum(page_data, checksum_order, *after_header);
   if (!after_page.has_value()) {
-    return std::unexpected(Internal("failed to verify WAL frame page checksum"));
+    return std::unexpected(Error::Internal("failed to verify WAL frame page checksum"));
   }
 
   const auto stored_c0 = LoadBigEndian<std::uint32_t>(frame_header.subspan<16U, 4U>());
