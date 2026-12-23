@@ -455,7 +455,7 @@ void (*BuiltinVfsDlSym(sqlite3_vfs*, void* handle, const char* symbol) noexcept)
   // NOLINTNEXTLINE(bugprone-bitwise-pointer-cast)
   return proc != nullptr ? std::bit_cast<void (*)()>(proc) : nullptr;
 #else
-  void* const sym = dlsym(handle, symbol);
+  const void* const sym = dlsym(handle, symbol);
   // NOLINTNEXTLINE(bugprone-bitwise-pointer-cast)
   return sym != nullptr ? std::bit_cast<void (*)()>(sym) : nullptr;
 #endif
