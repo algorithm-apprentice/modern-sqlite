@@ -359,7 +359,6 @@ class CodebaseMapAndToolsCatalogTest(unittest.TestCase):
 
         expected_ignored = (
             "docs/adr/0045-existing-module-reference-alignment.md",
-            "docs/history/development-through-pr260.md",
             "tests/fixtures/read_compatibility/sqlite-3.54.0-read-compatibility.db",
             "tests/fuzz/corpus/seed",
             "tests/sqllogictest/official/README.md",
