@@ -19,13 +19,9 @@ constexpr std::size_t kHashSlots = kUnionBytes / sizeof(std::uint32_t);
 constexpr std::size_t kMaximumHashEntries = kHashSlots / 2U;
 constexpr std::size_t kPointerSlots = kUnionBytes / sizeof(void*);
 
-[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
-
 [[nodiscard]] Error OutOfRange(std::string_view message) noexcept {
   return Error::OutOfRange(message);
 }
-
-[[nodiscard]] Error Internal(std::string_view message) noexcept { return Error::Internal(message); }
 
 }  // namespace
 
@@ -122,7 +118,7 @@ struct ChildPosition {
 [[nodiscard]] Status Subdivide(PageBitvecNode& node, std::uint32_t new_page) {
   const auto* hash = std::get_if<PageBitvecNode::Hash>(&node.storage);
   if (hash == nullptr) {
-    return std::unexpected(Internal("page bit-vector hash storage is unavailable"));
+    return std::unexpected(Error::Internal("page bit-vector hash storage is unavailable"));
   }
   const auto old_hash = *hash;
   const std::uint32_t divisor = ChildDivisor(node.size);
@@ -150,7 +146,7 @@ struct ChildPosition {
   if (node.divisor != 0U) {
     auto* children = std::get_if<PageBitvecNode::Children>(&node.storage);
     if (children == nullptr) {
-      return std::unexpected(Internal("page bit-vector child storage is unavailable"));
+      return std::unexpected(Error::Internal("page bit-vector child storage is unavailable"));
     }
     return SetChild(*children, ChildPosition{.divisor = node.divisor, .page = page});
   }
@@ -158,7 +154,7 @@ struct ChildPosition {
   if (node.size <= kBitmapBits) {
     auto* bitmap = std::get_if<PageBitvecNode::Bitmap>(&node.storage);
     if (bitmap == nullptr) {
-      return std::unexpected(Internal("page bit-vector bitmap storage is unavailable"));
+      return std::unexpected(Error::Internal("page bit-vector bitmap storage is unavailable"));
     }
     (*bitmap)[index / 8U] |= static_cast<std::uint8_t>(1U << (index & 7U));
     return {};
@@ -166,7 +162,7 @@ struct ChildPosition {
 
   auto* hash = std::get_if<PageBitvecNode::Hash>(&node.storage);
   if (hash == nullptr) {
-    return std::unexpected(Internal("page bit-vector hash storage is unavailable"));
+    return std::unexpected(Error::Internal("page bit-vector hash storage is unavailable"));
   }
   const std::uint32_t stored = index + 1U;
   std::size_t slot = index % kHashSlots;
@@ -194,7 +190,7 @@ struct ChildPosition {
 
 Result<PageBitvec> PageBitvec::Create(std::uint32_t page_count) {
   if (page_count == 0U) {
-    return std::unexpected(Misuse("page bit-vector size must be nonzero"));
+    return std::unexpected(Error::Misuse("page bit-vector size must be nonzero"));
   }
   try {
     return PageBitvec{page_count, std::make_unique<PageBitvecNode>(page_count)};
@@ -221,7 +217,7 @@ bool PageBitvec::Test(PageNumber page_number) const noexcept {
 
 Status PageBitvec::Set(PageNumber page_number) {
   if (root_ == nullptr) {
-    return std::unexpected(Misuse("page bit-vector is moved from"));
+    return std::unexpected(Error::Misuse("page bit-vector is moved from"));
   }
   if (page_number.value() == 0U || page_number.value() > page_count_) {
     return std::unexpected(OutOfRange("page bit is outside the vector"));

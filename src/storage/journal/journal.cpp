@@ -17,18 +17,6 @@ namespace {
 
 constexpr std::uint64_t kPendingByte = 0x40000000ULL;
 
-[[nodiscard]] Error Misuse(std::string message) {
-  return Error::Create(ErrorCode::Misuse, std::move(message));
-}
-
-[[nodiscard]] Error Internal(std::string message) {
-  return Error::Create(ErrorCode::Internal, std::move(message));
-}
-
-[[nodiscard]] Error TooLarge(std::string message) {
-  return Error::Create(ErrorCode::TooLarge, std::move(message));
-}
-
 [[nodiscard]] bool IsValidPageSize(ByteCount page_size) noexcept {
   return page_size.value() >= 512U && page_size.value() <= 65536U &&
          std::has_single_bit(page_size.value());
@@ -64,7 +52,7 @@ constexpr std::uint64_t kPendingByte = 0x40000000ULL;
 
 [[nodiscard]] Status SetPage(std::optional<PageBitvec>& pages, PageNumber page_number) {
   if (!pages.has_value()) {
-    return std::unexpected(Internal("journal page set is absent for a nonempty scope"));
+    return std::unexpected(Error::Internal("journal page set is absent for a nonempty scope"));
   }
   return pages->Set(page_number);
 }
@@ -78,7 +66,7 @@ constexpr std::uint64_t kPendingByte = 0x40000000ULL;
       return token;
     }
   }
-  return std::unexpected(TooLarge("journal transaction identifier space is exhausted"));
+  return std::unexpected(Error::TooLarge("journal transaction identifier space is exhausted"));
 }
 
 struct PlaybackExpectation {
@@ -90,19 +78,20 @@ struct PlaybackExpectation {
 [[nodiscard]] Status ValidatePlaybackInfo(JournalPlaybackInfo info,
                                           const PlaybackExpectation& expected) {
   if (info.kind != expected.kind) {
-    return std::unexpected(Internal("journal backend returned the wrong playback kind"));
+    return std::unexpected(Error::Internal("journal backend returned the wrong playback kind"));
   }
   if (!IsValidPageSize(info.page_size)) {
-    return std::unexpected(Internal("journal backend returned an invalid playback page size"));
+    return std::unexpected(
+        Error::Internal("journal backend returned an invalid playback page size"));
   }
   if (expected.page_size.has_value() && info.page_size != *expected.page_size) {
     return std::unexpected(
-        Internal("journal backend playback page size does not match the transaction"));
+        Error::Internal("journal backend playback page size does not match the transaction"));
   }
   if (expected.original_page_count.has_value() &&
       info.original_page_count != *expected.original_page_count) {
     return std::unexpected(
-        Internal("journal backend playback size does not match the rollback scope"));
+        Error::Internal("journal backend playback size does not match the rollback scope"));
   }
   return {};
 }
@@ -115,7 +104,7 @@ struct PlaybackExpectation {
   if (!info.has_value()) {
     if (expected.kind == JournalPlaybackKind::SavepointRollback) {
       return std::unexpected(
-          Internal("journal backend omitted required savepoint playback metadata"));
+          Error::Internal("journal backend omitted required savepoint playback metadata"));
     }
     return {};
   }
@@ -157,7 +146,7 @@ struct PlaybackExpectation {
     const std::uint32_t page_number = image.page_number.value();
     if (page_number == 0U || page_number == LockingPage(info->page_size) ||
         image.bytes.size() != info->page_size.value()) {
-      return std::unexpected(Internal("journal backend returned an invalid page image"));
+      return std::unexpected(Error::Internal("journal backend returned an invalid page image"));
     }
     if (page_number > info->original_page_count) {
       continue;
@@ -165,10 +154,11 @@ struct PlaybackExpectation {
     if (image.main_journal_durability.has_value()) {
       if (*image.main_journal_durability != RollbackImageDurability::Durable &&
           *image.main_journal_durability != RollbackImageDurability::Unsynchronized) {
-        return std::unexpected(Internal("journal backend returned invalid image durability"));
+        return std::unexpected(
+            Error::Internal("journal backend returned invalid image durability"));
       }
     } else if (info->kind != JournalPlaybackKind::SavepointRollback) {
-      return std::unexpected(Internal("main-journal playback requires image durability"));
+      return std::unexpected(Error::Internal("main-journal playback requires image durability"));
     }
 
     if (suppress_duplicates) {
@@ -209,11 +199,11 @@ Result<std::unique_ptr<JournalTransaction>> JournalTransaction::Begin(JournalBac
   try {
     if (!IsValidPageSize(info.page_size)) {
       return std::unexpected(
-          Misuse("journal page size must be a power of two from 512 through 65536"));
+          Error::Misuse("journal page size must be a power of two from 512 through 65536"));
     }
     if (!IsValidSectorSize(info.sector_size)) {
       return std::unexpected(
-          Misuse("journal sector size must be a power of two from 32 through 65536"));
+          Error::Misuse("journal sector size must be a power of two from 32 through 65536"));
     }
 
     auto owner_token = AllocateTransactionToken();
@@ -253,10 +243,10 @@ Status JournalTransaction::CapturePage(JournalPageImage image) {
     return active;
   }
   if (!IsValidPageNumber(image.page_number)) {
-    return std::unexpected(Misuse("journal capture requires a valid database page number"));
+    return std::unexpected(Error::Misuse("journal capture requires a valid database page number"));
   }
   if (image.bytes.size() != info_.page_size.value()) {
-    return std::unexpected(Misuse("journal page image size does not match the transaction"));
+    return std::unexpected(Error::Misuse("journal page image size does not match the transaction"));
   }
 
   const std::uint32_t page_number = image.page_number.value();
@@ -361,7 +351,7 @@ Result<JournalSavepointId> JournalTransaction::CreateSavepoint(std::uint32_t cur
     return std::unexpected(std::move(active.error()));
   }
   if (next_savepoint_id_ == 0U) {
-    return std::unexpected(TooLarge("journal savepoint identifier space is exhausted"));
+    return std::unexpected(Error::TooLarge("journal savepoint identifier space is exhausted"));
   }
 
   const JournalSavepoint savepoint{
@@ -418,7 +408,7 @@ Status JournalTransaction::ReleaseSavepoint(JournalSavepointId savepoint) {
   }
   const std::optional<std::size_t> index = FindSavepoint(savepoint);
   if (!index.has_value()) {
-    return std::unexpected(Misuse("journal savepoint is not active"));
+    return std::unexpected(Error::Misuse("journal savepoint is not active"));
   }
 
   auto released =
@@ -440,7 +430,7 @@ Status JournalTransaction::RollbackToSavepoint(JournalSavepointId savepoint,
   }
   const std::optional<std::size_t> index = FindSavepoint(savepoint);
   if (!index.has_value()) {
-    return std::unexpected(Misuse("journal savepoint is not active"));
+    return std::unexpected(Error::Misuse("journal savepoint is not active"));
   }
 
   const JournalSavepoint scope = savepoints_[*index].savepoint;
@@ -452,7 +442,7 @@ Status JournalTransaction::RollbackToSavepoint(JournalSavepointId savepoint,
   }
   if (*opened == nullptr) {
     EnterFailed(ErrorCode::Internal);
-    return std::unexpected(Internal("journal backend returned a null savepoint playback"));
+    return std::unexpected(Error::Internal("journal backend returned a null savepoint playback"));
   }
 
   bool target_started = false;
@@ -511,10 +501,10 @@ Status JournalTransaction::AuthorizeDatabaseWrite(PageNumber page_number,
     return active;
   }
   if (!IsValidPageNumber(page_number)) {
-    return std::unexpected(Misuse("database write requires a valid page number"));
+    return std::unexpected(Error::Misuse("database write requires a valid page number"));
   }
   if (durability != RollbackImageDurability::Durable) {
-    return std::unexpected(Misuse("database write requires a durable rollback image"));
+    return std::unexpected(Error::Misuse("database write requires a durable rollback image"));
   }
 
   const std::uint64_t page_size = info_.page_size.value();
@@ -533,7 +523,7 @@ Status JournalTransaction::AuthorizeDatabaseWrite(PageNumber page_number,
     const auto current_page = static_cast<std::uint32_t>(current);
     if (!ContainsPage(transaction_pages_, PageNumber{current_page})) {
       return std::unexpected(
-          Misuse("database write sector contains a page absent from the main journal"));
+          Error::Misuse("database write sector contains a page absent from the main journal"));
     }
   }
 
@@ -548,22 +538,22 @@ Status JournalTransaction::AuthorizeDatabaseResize(std::span<const PageNumber> r
     return active;
   }
   if (main_journal_dirty_) {
-    return std::unexpected(Misuse("database resize requires a synchronized main journal"));
+    return std::unexpected(Error::Misuse("database resize requires a synchronized main journal"));
   }
 
   for (const PageNumber page_number : rollback_pages) {
     if (!IsValidPageNumber(page_number)) {
-      return std::unexpected(Misuse("database resize requires valid rollback page numbers"));
+      return std::unexpected(Error::Misuse("database resize requires valid rollback page numbers"));
     }
     const std::uint32_t page = page_number.value();
     if (page <= info_.original_page_count && !ContainsPage(transaction_pages_, page_number)) {
       return std::unexpected(
-          Misuse("database resize rollback page is absent from the main journal"));
+          Error::Misuse("database resize rollback page is absent from the main journal"));
     }
     for (const SavepointState& state : savepoints_) {
       if (page <= state.savepoint.original_page_count && !ContainsPage(state.pages, page_number)) {
         return std::unexpected(
-            Misuse("database resize rollback page is absent from a savepoint journal"));
+            Error::Misuse("database resize rollback page is absent from a savepoint journal"));
       }
     }
   }
@@ -585,10 +575,11 @@ Status JournalTransaction::MarkDatabaseSynced() {
     return active;
   }
   if (main_journal_dirty_) {
-    return std::unexpected(Misuse("database sync cannot complete with an unsynced main journal"));
+    return std::unexpected(
+        Error::Misuse("database sync cannot complete with an unsynced main journal"));
   }
   if (!database_may_be_modified_) {
-    return std::unexpected(Misuse("database sync requires an authorized database mutation"));
+    return std::unexpected(Error::Misuse("database sync requires an authorized database mutation"));
   }
   database_synced_ = true;
   return {};
@@ -601,7 +592,7 @@ Status JournalTransaction::Commit() {
   }
   if (main_journal_dirty_ || !database_synced_) {
     return std::unexpected(
-        Misuse("journal commit requires synchronized journal and database contents"));
+        Error::Misuse("journal commit requires synchronized journal and database contents"));
   }
 
   Status finalized;
@@ -626,7 +617,7 @@ Status JournalTransaction::Rollback(JournalRecoveryTarget& target) {
     return StoredFailure();
   }
   if (state_ == JournalTransactionState::Finished) {
-    return std::unexpected(Misuse("journal transaction is already finished"));
+    return std::unexpected(Error::Misuse("journal transaction is already finished"));
   }
 
   auto opened = backend_->DoOpenTransactionPlayback();
@@ -637,7 +628,7 @@ Status JournalTransaction::Rollback(JournalRecoveryTarget& target) {
   }
   if (*opened == nullptr) {
     EnterError(ErrorCode::Internal);
-    return std::unexpected(Internal("journal backend returned a null transaction playback"));
+    return std::unexpected(Error::Internal("journal backend returned a null transaction playback"));
   }
 
   bool target_started = false;
@@ -687,9 +678,9 @@ Status JournalTransaction::RequireActive() const {
     case JournalTransactionState::Error:
       return StoredFailure();
     case JournalTransactionState::Finished:
-      return std::unexpected(Misuse("journal transaction is already finished"));
+      return std::unexpected(Error::Misuse("journal transaction is already finished"));
   }
-  return std::unexpected(Internal("journal transaction has an unknown state"));
+  return std::unexpected(Error::Internal("journal transaction has an unknown state"));
 }
 
 Status JournalTransaction::StoredFailure() const {
@@ -746,7 +737,8 @@ Status RecoverHotJournal(JournalBackend& backend, JournalRecoveryTarget& target)
     return std::unexpected(std::move(opened.error()));
   }
   if (*opened == nullptr) {
-    return std::unexpected(Internal("journal backend returned a null hot-recovery playback"));
+    return std::unexpected(
+        Error::Internal("journal backend returned a null hot-recovery playback"));
   }
 
   bool target_started = false;

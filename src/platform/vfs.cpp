@@ -13,18 +13,6 @@
 namespace modern_sqlite {
 namespace {
 
-[[nodiscard]] Error Misuse(std::string message) {
-  return Error::Create(ErrorCode::Misuse, std::move(message));
-}
-
-[[nodiscard]] Error TooLarge(std::string message) {
-  return Error::Create(ErrorCode::TooLarge, std::move(message));
-}
-
-[[nodiscard]] Error Internal(std::string message) {
-  return Error::Create(ErrorCode::Internal, std::move(message));
-}
-
 [[nodiscard]] bool IsRangeRepresentable(FileOffset offset, std::size_t size) noexcept {
   if (size > std::numeric_limits<std::uint64_t>::max()) {
     return false;
@@ -170,31 +158,32 @@ namespace {
 [[nodiscard]] Status ValidateOpenOptions(std::optional<std::string_view> path,
                                          FileOpenOptions options) {
   if (!IsValid(options.kind) || !IsValid(options.access)) {
-    return std::unexpected(Misuse("file open options contain an invalid enum value"));
+    return std::unexpected(Error::Misuse("file open options contain an invalid enum value"));
   }
   if (path.has_value() && !IsValidPath(*path)) {
-    return std::unexpected(Misuse("file paths must be non-empty and contain no NUL bytes"));
+    return std::unexpected(Error::Misuse("file paths must be non-empty and contain no NUL bytes"));
   }
   if (options.exclusive_create && !options.create) {
-    return std::unexpected(Misuse("exclusive file creation requires create access"));
+    return std::unexpected(Error::Misuse("exclusive file creation requires create access"));
   }
   if (options.allow_read_only_fallback && (options.exclusive_create || options.delete_on_close)) {
-    return std::unexpected(
-        Misuse("read-only fallback is incompatible with exclusive or delete-on-close opens"));
+    return std::unexpected(Error::Misuse(
+        "read-only fallback is incompatible with exclusive or delete-on-close opens"));
   }
   if (options.access == FileAccessMode::ReadOnly &&
       (options.create || options.exclusive_create || options.delete_on_close)) {
-    return std::unexpected(Misuse("read-only files cannot be created or deleted on close"));
+    return std::unexpected(Error::Misuse("read-only files cannot be created or deleted on close"));
   }
   if (options.access == FileAccessMode::ReadOnly && options.allow_read_only_fallback) {
-    return std::unexpected(Misuse("read-only fallback is valid only for read-write open requests"));
+    return std::unexpected(
+        Error::Misuse("read-only fallback is valid only for read-write open requests"));
   }
   if (!path.has_value()) {
     if (!IsTemporary(options.kind) || options.access != FileAccessMode::ReadWrite ||
         !options.create || !options.exclusive_create || !options.delete_on_close ||
         options.allow_read_only_fallback || options.no_follow) {
       return std::unexpected(
-          Misuse("pathless opens require exclusive delete-on-close temporary files"));
+          Error::Misuse("pathless opens require exclusive delete-on-close temporary files"));
     }
   }
   return {};
@@ -202,17 +191,18 @@ namespace {
 
 [[nodiscard]] Status ValidateOpenedFile(const OpenedFile& opened, FileOpenOptions options) {
   if (opened.file == nullptr) {
-    return std::unexpected(Internal("the VFS returned a null file"));
+    return std::unexpected(Error::Internal("the VFS returned a null file"));
   }
   if (!IsValid(opened.access)) {
-    return std::unexpected(Internal("the VFS returned an invalid file access mode"));
+    return std::unexpected(Error::Internal("the VFS returned an invalid file access mode"));
   }
   if (options.access == FileAccessMode::ReadOnly && opened.access != FileAccessMode::ReadOnly) {
-    return std::unexpected(Internal("the VFS elevated a read-only open request"));
+    return std::unexpected(Error::Internal("the VFS elevated a read-only open request"));
   }
   if (options.access == FileAccessMode::ReadWrite && opened.access == FileAccessMode::ReadOnly &&
       !options.allow_read_only_fallback) {
-    return std::unexpected(Internal("the VFS used read-only fallback when it was not allowed"));
+    return std::unexpected(
+        Error::Internal("the VFS used read-only fallback when it was not allowed"));
   }
   return {};
 }
@@ -253,7 +243,7 @@ Result<FileReadResult> File::ReadAt(MutableByteView destination, FileOffset offs
     return FileReadResult{ByteCount{0}, true};
   }
   if (!IsRangeRepresentable(offset, destination.size())) {
-    return std::unexpected(TooLarge("the file read range is not representable"));
+    return std::unexpected(Error::TooLarge("the file read range is not representable"));
   }
 
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VfsCalls, 1U);
@@ -263,7 +253,7 @@ Result<FileReadResult> File::ReadAt(MutableByteView destination, FileOffset offs
   }
   if (bytes_read->value() > destination.size()) {
     std::ranges::fill(destination, std::byte{0});
-    return std::unexpected(Internal("the file backend over-reported a read result"));
+    return std::unexpected(Error::Internal("the file backend over-reported a read result"));
   }
 
   if (bytes_read->value() < destination.size()) [[unlikely]] {
@@ -277,7 +267,7 @@ Status File::WriteAt(ByteView source, FileOffset offset) {
     return {};
   }
   if (!IsRangeRepresentable(offset, source.size())) {
-    return std::unexpected(TooLarge("the file write range is not representable"));
+    return std::unexpected(Error::TooLarge("the file write range is not representable"));
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VfsCalls, 1U);
   return DoWriteAt(source, offset);
@@ -290,7 +280,7 @@ Status File::Truncate(FileSize size) {
 
 Status File::Sync(SyncOptions options) {
   if (!IsValid(options.mode)) {
-    return std::unexpected(Misuse("the sync mode is invalid"));
+    return std::unexpected(Error::Misuse("the sync mode is invalid"));
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VfsCalls, 1U);
   return DoSync(options);
@@ -303,7 +293,7 @@ Result<FileSize> File::Size() {
 
 Status File::Lock(DatabaseLock lock) {
   if (!IsValidLockTarget(lock)) {
-    return std::unexpected(Misuse("the requested database lock is invalid"));
+    return std::unexpected(Error::Misuse("the requested database lock is invalid"));
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VfsCalls, 1U);
   return DoLock(lock);
@@ -311,7 +301,7 @@ Status File::Lock(DatabaseLock lock) {
 
 Status File::Unlock(DatabaseLock lock) {
   if (!IsValidUnlockTarget(lock)) {
-    return std::unexpected(Misuse("the requested database unlock target is invalid"));
+    return std::unexpected(Error::Misuse("the requested database unlock target is invalid"));
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VfsCalls, 1U);
   return DoUnlock(lock);
@@ -328,7 +318,7 @@ Result<FileProperties> File::Properties() const {
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VfsCalls, 1U);
   const FileProperties properties = DoProperties();
   if (properties.sector_size.value() == 0) {
-    return std::unexpected(Internal("the file backend returned a zero sector size"));
+    return std::unexpected(Error::Internal("the file backend returned a zero sector size"));
   }
   return properties;
 }
@@ -337,16 +327,16 @@ Result<std::optional<MutableByteView>> File::MapSharedMemory(SharedMemoryRegionI
                                                              ByteCount region_size,
                                                              SharedMemoryMapMode mode) {
   if (region_size.value() == 0 || !IsValid(mode)) {
-    return std::unexpected(Misuse("the shared-memory map request is invalid"));
+    return std::unexpected(Error::Misuse("the shared-memory map request is invalid"));
   }
   if (region_size.value() > std::numeric_limits<std::uint64_t>::max()) {
-    return std::unexpected(TooLarge("the shared-memory map range is not representable"));
+    return std::unexpected(Error::TooLarge("the shared-memory map range is not representable"));
   }
   const auto size = static_cast<std::uint64_t>(region_size.value());
   const auto region_number = static_cast<std::uint64_t>(region.value());
   if ((region_number != 0 && size > std::numeric_limits<std::uint64_t>::max() / region_number) ||
       size > std::numeric_limits<std::uint64_t>::max() - (region_number * size)) {
-    return std::unexpected(TooLarge("the shared-memory map range is not representable"));
+    return std::unexpected(Error::TooLarge("the shared-memory map range is not representable"));
   }
 
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VfsCalls, 1U);
@@ -356,7 +346,7 @@ Result<std::optional<MutableByteView>> File::MapSharedMemory(SharedMemoryRegionI
   }
   if (mapping->has_value() && mapping->value().size() != region_size.value()) {
     return std::unexpected(
-        Internal("the file backend returned an unexpected shared-memory region size"));
+        Error::Internal("the file backend returned an unexpected shared-memory region size"));
   }
   return mapping;
 }
@@ -368,7 +358,7 @@ Status File::LockSharedMemory(SharedMemoryLockRange range, SharedMemoryLockOpera
   if (range.count == 0 || range_end > kSharedMemoryLockSlotCount ||
       (mode == SharedMemoryLockMode::Shared && range.count != 1) || !IsValid(operation) ||
       !IsValid(mode)) {
-    return std::unexpected(Misuse("the shared-memory lock request is invalid"));
+    return std::unexpected(Error::Misuse("the shared-memory lock request is invalid"));
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VfsCalls, 1U);
   return DoLockSharedMemory(range, operation, mode);
@@ -381,7 +371,7 @@ void File::SharedMemoryBarrier() noexcept {
 
 Status File::UnmapSharedMemory(SharedMemoryUnmapMode mode) {
   if (!IsValid(mode)) {
-    return std::unexpected(Misuse("the shared-memory unmap mode is invalid"));
+    return std::unexpected(Error::Misuse("the shared-memory unmap mode is invalid"));
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VfsCalls, 1U);
   return DoUnmapSharedMemory(mode);
@@ -407,7 +397,7 @@ Result<OpenedFile> Vfs::Open(std::optional<std::string_view> path, FileOpenOptio
 
 Status Vfs::Delete(std::string_view path, DirectorySync directory_sync) {
   if (!IsValidPath(path) || !IsValid(directory_sync)) {
-    return std::unexpected(Misuse("the file deletion request is invalid"));
+    return std::unexpected(Error::Misuse("the file deletion request is invalid"));
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VfsCalls, 1U);
   try {
@@ -419,7 +409,7 @@ Status Vfs::Delete(std::string_view path, DirectorySync directory_sync) {
 
 Result<bool> Vfs::Access(std::string_view path, FileAccessQuery query) {
   if (!IsValidPath(path) || !IsValid(query)) {
-    return std::unexpected(Misuse("the file access request is invalid"));
+    return std::unexpected(Error::Misuse("the file access request is invalid"));
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VfsCalls, 1U);
   return DoAccess(path, query);
@@ -427,7 +417,7 @@ Result<bool> Vfs::Access(std::string_view path, FileAccessQuery query) {
 
 Result<std::string> Vfs::FullPath(std::string_view path) {
   if (!IsValidPath(path)) {
-    return std::unexpected(Misuse("the input path is invalid"));
+    return std::unexpected(Error::Misuse("the input path is invalid"));
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VfsCalls, 1U);
   auto full_path = DoFullPath(path);
@@ -435,7 +425,7 @@ Result<std::string> Vfs::FullPath(std::string_view path) {
     return std::unexpected(std::move(full_path.error()));
   }
   if (!IsValidPath(*full_path)) {
-    return std::unexpected(Internal("the VFS returned an invalid full path"));
+    return std::unexpected(Error::Internal("the VFS returned an invalid full path"));
   }
   return full_path;
 }
@@ -451,14 +441,14 @@ Status Vfs::RandomBytes(MutableByteView output) {
   }
   if (bytes_written->value() != output.size()) {
     std::ranges::fill(output, std::byte{0});
-    return std::unexpected(Internal("the VFS did not fill the randomness destination"));
+    return std::unexpected(Error::Internal("the VFS did not fill the randomness destination"));
   }
   return {};
 }
 
 Result<std::chrono::microseconds> Vfs::SleepFor(std::chrono::microseconds duration) {
   if (duration.count() < 0) {
-    return std::unexpected(Misuse("sleep duration cannot be negative"));
+    return std::unexpected(Error::Misuse("sleep duration cannot be negative"));
   }
   if (duration.count() == 0) {
     return std::chrono::microseconds{0};
@@ -469,7 +459,7 @@ Result<std::chrono::microseconds> Vfs::SleepFor(std::chrono::microseconds durati
     return std::unexpected(std::move(elapsed.error()));
   }
   if (*elapsed < duration) {
-    return std::unexpected(Internal("the VFS under-reported elapsed sleep time"));
+    return std::unexpected(Error::Internal("the VFS under-reported elapsed sleep time"));
   }
   return elapsed;
 }

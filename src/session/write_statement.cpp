@@ -57,10 +57,6 @@ using session_detail::OptimizerFailure;
 using session_detail::ParseFailure;
 using session_detail::StatementState;
 
-[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
-
-[[nodiscard]] Error Internal(std::string_view message) noexcept { return Error::Internal(message); }
-
 using session_detail::CompiledStatement;
 using session_detail::TransactionCommand;
 using StatementExecution = session_detail::PreparedStatementExecution;
@@ -175,7 +171,7 @@ Result<void> WriteStatement::Impl::Recompile() {
     return std::unexpected(ParseFailure(parsed.error()));
   }
   if (!parsed->tree.has_value() || parsed->next_offset.value() != sql.size()) {
-    return std::unexpected(Internal("retained writable statement did not reparse exactly"));
+    return std::unexpected(Error::Internal("retained writable statement did not reparse exactly"));
   }
   struct CompileVtabScope final {
     bool& flag;
@@ -195,7 +191,7 @@ Result<void> WriteStatement::Impl::Recompile() {
   if (compiled->parameter_names != parameter_names ||
       ((cur_cold != nullptr || next_cold != nullptr) &&
        !ColdMetadataMatches(cur_cold, next_cold))) {
-    return std::unexpected(Internal("automatic reprepare changed statement metadata"));
+    return std::unexpected(Error::Internal("automatic reprepare changed statement metadata"));
   }
   if (cur_cold != nullptr && cur_cold->ctas.has_value()) {
     if (compiled->execution != nullptr) {
@@ -470,7 +466,8 @@ Status WriteStatement::Impl::CompletePendingSuccess(std::optional<bool> shadow_m
   if (!HasActiveStatement()) {
     if (execution == nullptr || execution->program->requires_database_snapshot() ||
         pending_changes.has_value()) {
-      return std::unexpected(Internal("database statement completion requires a transaction"));
+      return std::unexpected(
+          Error::Internal("database statement completion requires a transaction"));
     }
     DiscardPendingCompletion();
     return {};
@@ -641,7 +638,7 @@ Result<WriteStep> WriteStatement::Impl::ContinueFailedRollback() {
 
 Result<WriteStep> WriteStatement::Impl::Step() {
   if (!valid()) {
-    return std::unexpected(Misuse("cannot step a finalized writable statement"));
+    return std::unexpected(Error::Misuse("cannot step a finalized writable statement"));
   }
   if (lifecycle == StatementState::Row && execution != nullptr &&
       (cold == nullptr || !cold->has_non_data_row_command())) {
@@ -1028,7 +1025,7 @@ Status WriteStatement::Impl::ResetForReexecution(bool report_previous_error) {
 
 Status WriteStatement::Impl::Reset() {
   if (!valid()) {
-    return std::unexpected(Misuse("cannot reset a finalized writable statement"));
+    return std::unexpected(Error::Misuse("cannot reset a finalized writable statement"));
   }
   return ResetForReexecution(true);
 }
@@ -1291,7 +1288,7 @@ Utf8View WriteStatement::sql() const noexcept {
 
 Result<std::string> WriteStatement::ExpandedSql(bool treat_bindings_as_null) const {
   if (!valid()) {
-    return std::unexpected(Misuse("cannot expand SQL for a finalized writable statement"));
+    return std::unexpected(Error::Misuse("cannot expand SQL for a finalized writable statement"));
   }
   std::span<const SqlValue> bindings{};
   if (!treat_bindings_as_null) {
@@ -1469,10 +1466,11 @@ Status WriteStatement::BindInt64(std::size_t parameter_index_value, std::int64_t
   }
   try {
     if (!valid()) {
-      return std::unexpected(Misuse("cannot bind a finalized writable statement"));
+      return std::unexpected(Error::Misuse("cannot bind a finalized writable statement"));
     }
     if (impl_->lifecycle != StatementState::Ready) {
-      return std::unexpected(Misuse("parameters can only be bound while a statement is ready"));
+      return std::unexpected(
+          Error::Misuse("parameters can only be bound while a statement is ready"));
     }
     if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
       return std::unexpected(
@@ -1532,10 +1530,11 @@ Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& v
   }
   try {
     if (!valid()) {
-      return std::unexpected(Misuse("cannot bind a finalized writable statement"));
+      return std::unexpected(Error::Misuse("cannot bind a finalized writable statement"));
     }
     if (impl_->lifecycle != StatementState::Ready) {
-      return std::unexpected(Misuse("parameters can only be bound while a statement is ready"));
+      return std::unexpected(
+          Error::Misuse("parameters can only be bound while a statement is ready"));
     }
     if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
       return std::unexpected(
@@ -1549,7 +1548,7 @@ Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& v
     if (impl_->execution == nullptr &&
         (cold == nullptr || (cold->triggered == nullptr && cold->vtab_mutation == nullptr &&
                              !cold->ctas.has_value() && !cold->explain.has_value()))) {
-      return std::unexpected(Misuse("statement does not accept parameter bindings"));
+      return std::unexpected(Error::Misuse("statement does not accept parameter bindings"));
     }
     if (cold != nullptr) {
       if (cold->explain.has_value()) {
@@ -1591,10 +1590,12 @@ Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& v
 Status WriteStatement::ClearBindings() {
   try {
     if (!valid()) {
-      return std::unexpected(Misuse("cannot clear bindings on a finalized writable statement"));
+      return std::unexpected(
+          Error::Misuse("cannot clear bindings on a finalized writable statement"));
     }
     if (impl_->lifecycle != StatementState::Ready) {
-      return std::unexpected(Misuse("parameters can only be cleared while a statement is ready"));
+      return std::unexpected(
+          Error::Misuse("parameters can only be cleared while a statement is ready"));
     }
     auto* const cold = impl_->cold.get();
     if (cold != nullptr) {
@@ -1817,7 +1818,8 @@ Result<WriteStep> WriteStatement::Step() {
   }
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(Misuse(finalized_ ? "cannot step a finalized writable statement"
+      return std::unexpected(Error::Misuse(finalized_
+                                               ? "cannot step a finalized writable statement"
                                                : "cannot step a moved-from writable statement"));
     }
     if (fast_err.begin_error.has_value()) {
@@ -1888,7 +1890,8 @@ Status WriteStatement::Reset() {
   }
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(Misuse(finalized_ ? "cannot reset a finalized writable statement"
+      return std::unexpected(Error::Misuse(finalized_
+                                               ? "cannot reset a finalized writable statement"
                                                : "cannot reset a moved-from writable statement"));
     }
     return impl_->Reset();

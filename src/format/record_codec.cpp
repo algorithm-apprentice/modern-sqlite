@@ -91,17 +91,9 @@ struct RecordMeasurements {
   return Error::Make(code, message);
 }
 
-[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
-
-[[nodiscard]] Error Corruption(std::string_view message) noexcept {
-  return Error::Corruption(message);
-}
-
-[[nodiscard]] Error TooLarge(std::string_view message) noexcept { return Error::TooLarge(message); }
-
 [[nodiscard]] Result<void> ValidateOptions(RecordCodecOptions options) {
   if (!IsValidSchemaFormat(options.schema_format)) {
-    return std::unexpected(Misuse("invalid record schema format"));
+    return std::unexpected(Error::Misuse("invalid record schema format"));
   }
   return {};
 }
@@ -109,11 +101,11 @@ struct RecordMeasurements {
 [[nodiscard]] Result<std::size_t> CheckedSizeSum(std::size_t left, std::size_t right,
                                                  std::string_view description) {
   if (right > std::numeric_limits<std::size_t>::max() - left) {
-    return std::unexpected(TooLarge(description));
+    return std::unexpected(Error::TooLarge(description));
   }
   const std::size_t sum = left + right;
   if (sum > kMaximumRecordSize) {
-    return std::unexpected(TooLarge(description));
+    return std::unexpected(Error::TooLarge(description));
   }
   return sum;
 }
@@ -133,10 +125,10 @@ template <typename Value>
     return std::unexpected(std::move(valid_options.error()));
   }
   if (values.empty()) {
-    return std::unexpected(Misuse("record requires at least one field"));
+    return std::unexpected(Error::Misuse("record requires at least one field"));
   }
   if (values.size() > kMaximumRecordFieldCount) {
-    return std::unexpected(TooLarge("record field count exceeds SQLite's hard limit"));
+    return std::unexpected(Error::TooLarge("record field count exceeds SQLite's hard limit"));
   }
 
   const bool allow_const_ints = SupportsIntegerConstants(options.schema_format);
@@ -252,7 +244,7 @@ template <typename Value>
     header_size = *next_header;
   }
   if (header_size > kMaximumRecordHeaderSize) {
-    return std::unexpected(TooLarge("record header exceeds SQLite's structural limit"));
+    return std::unexpected(Error::TooLarge("record header exceeds SQLite's structural limit"));
   }
 
   auto total_size = CheckedSizeSum(header_size, body_size, "record size exceeds SQLite's limit");
@@ -280,20 +272,20 @@ struct RecordHeader {
     return std::unexpected(std::move(valid_options.error()));
   }
   if (initial.empty() || complete_size == 0) {
-    return std::unexpected(Corruption("record header is missing"));
+    return std::unexpected(Error::Corruption("record header is missing"));
   }
   if (complete_size > kMaximumRecordSize) {
-    return std::unexpected(Corruption("record exceeds SQLite's size limit"));
+    return std::unexpected(Error::Corruption("record exceeds SQLite's size limit"));
   }
   if (initial.size() > complete_size) {
-    return std::unexpected(Corruption("record input exceeds the declared complete size"));
+    return std::unexpected(Error::Corruption("record input exceeds the declared complete size"));
   }
   const auto decoded = DecodeSqliteVarintFast(initial);
   if (!decoded.has_value()) {
-    return std::unexpected(Corruption("record header size varint is truncated"));
+    return std::unexpected(Error::Corruption("record header size varint is truncated"));
   }
   if (decoded->value > kMaximumRecordHeaderSize || decoded->value > complete_size) {
-    return std::unexpected(Corruption("record header size is outside the input"));
+    return std::unexpected(Error::Corruption("record header size is outside the input"));
   }
   const auto header_size = static_cast<std::size_t>(decoded->value);
   const std::size_t initial_offset = decoded->bytes_consumed.value();
@@ -313,7 +305,7 @@ struct RecordHeader {
     return std::unexpected(std::move(header.error()));
   }
   if (header->header_size <= header->initial_offset) {
-    return std::unexpected(Corruption("record header contains no fields"));
+    return std::unexpected(Error::Corruption("record header contains no fields"));
   }
   return header;
 }
@@ -326,7 +318,7 @@ struct RecordHeader {
     return std::unexpected(std::move(header.error()));
   }
   if (encoded.size() < header->header_size) {
-    return std::unexpected(Corruption("record header is truncated"));
+    return std::unexpected(Error::Corruption("record header is truncated"));
   }
   std::size_t header_offset = header->initial_offset;
   std::size_t body_offset = header->header_size;
@@ -334,7 +326,7 @@ struct RecordHeader {
     const auto decoded_serial_type =
         DecodeSqliteVarintFast(encoded.subspan(header_offset, header->header_size - header_offset));
     if (!decoded_serial_type.has_value()) {
-      return std::unexpected(Corruption("record serial type varint is truncated"));
+      return std::unexpected(Error::Corruption("record serial type varint is truncated"));
     }
     auto serial_type = InterpretRecordSerialType(decoded_serial_type->value, options);
     if (!serial_type.has_value()) {
@@ -342,19 +334,19 @@ struct RecordHeader {
     }
     header_offset += decoded_serial_type->bytes_consumed.value();
     if (serial_type->payload_size().value() > complete_size.value() - body_offset) {
-      return std::unexpected(Corruption("record field payload is truncated"));
+      return std::unexpected(Error::Corruption("record field payload is truncated"));
     }
     body_offset += serial_type->payload_size().value();
     ++header->field_count;
     if (header->field_count > kMaximumRecordFieldCount) {
-      return std::unexpected(Corruption("record field count exceeds SQLite's hard limit"));
+      return std::unexpected(Error::Corruption("record field count exceeds SQLite's hard limit"));
     }
     if (header->field_count <= requested_fields) {
       header->prefix_size = body_offset;
     }
   }
   if (body_offset != complete_size.value()) {
-    return std::unexpected(Corruption("record has trailing payload bytes"));
+    return std::unexpected(Error::Corruption("record has trailing payload bytes"));
   }
   return header;
 }
@@ -476,7 +468,7 @@ template <typename Left, typename Right>
 [[nodiscard]] Result<void> ValidateComparisonColumns(std::span<const IndexColumnOrder> columns) {
   for (const IndexColumnOrder& column : columns) {
     if (!IsValidDirection(column.direction()) || !IsValidNullPlacement(column.null_placement())) {
-      return std::unexpected(Misuse("invalid index comparison ordering metadata"));
+      return std::unexpected(Error::Misuse("invalid index comparison ordering metadata"));
     }
   }
   return {};
@@ -487,26 +479,28 @@ template <typename KeyField>
     RecordCursor cursor, std::size_t complete_fields, std::span<const KeyField> search_key,
     std::span<const IndexColumnOrder> columns, EqualPrefixResult equal_prefix_result) {
   if (!IsValidEqualPrefixResult(equal_prefix_result)) {
-    return std::unexpected(Misuse("invalid equal-prefix comparison result"));
+    return std::unexpected(Error::Misuse("invalid equal-prefix comparison result"));
   }
   if (columns.size() < search_key.size()) {
-    return std::unexpected(Misuse("index comparison metadata is shorter than the search key"));
+    return std::unexpected(
+        Error::Misuse("index comparison metadata is shorter than the search key"));
   }
   auto valid_columns = ValidateComparisonColumns(columns.first(search_key.size()));
   if (!valid_columns.has_value()) {
     return std::unexpected(std::move(valid_columns.error()));
   }
   if (complete_fields < search_key.size()) {
-    return std::unexpected(Corruption("index record has fewer fields than the search key"));
+    return std::unexpected(Error::Corruption("index record has fewer fields than the search key"));
   }
   if (cursor.remaining() < search_key.size()) {
-    return std::unexpected(Misuse("available record prefix is shorter than the search key"));
+    return std::unexpected(Error::Misuse("available record prefix is shorter than the search key"));
   }
 
   for (std::size_t index = 0; index < search_key.size(); ++index) {
     const auto field = cursor.Next();
     if (!field.has_value()) {
-      return std::unexpected(Corruption("index record field metadata ended during comparison"));
+      return std::unexpected(
+          Error::Corruption("index record field metadata ended during comparison"));
     }
     const std::weak_ordering ordering = CompareField(*field, search_key[index], columns[index]);
     if (ordering != std::weak_ordering::equivalent) {
@@ -621,7 +615,7 @@ Result<RecordSerialType> SelectRecordSerialType(const SqlValue& value, RecordCod
       const std::size_t size = Required(value.text_value()).size_bytes();
       if (size > (std::numeric_limits<std::uint64_t>::max() - 13U) / 2U ||
           size > kMaximumRecordSize) {
-        return std::unexpected(TooLarge("record text payload exceeds SQLite's limit"));
+        return std::unexpected(Error::TooLarge("record text payload exceeds SQLite's limit"));
       }
       return RecordSerialType{
           (static_cast<std::uint64_t>(size) * 2U) + 13U,
@@ -633,7 +627,7 @@ Result<RecordSerialType> SelectRecordSerialType(const SqlValue& value, RecordCod
       const std::size_t size = Required(value.blob_value()).size();
       if (size > (std::numeric_limits<std::uint64_t>::max() - 12U) / 2U ||
           size > kMaximumRecordSize) {
-        return std::unexpected(TooLarge("record blob payload exceeds SQLite's limit"));
+        return std::unexpected(Error::TooLarge("record blob payload exceeds SQLite's limit"));
       }
       return RecordSerialType{
           (static_cast<std::uint64_t>(size) * 2U) + 12U,
@@ -642,7 +636,7 @@ Result<RecordSerialType> SelectRecordSerialType(const SqlValue& value, RecordCod
       };
     }
   }
-  return std::unexpected(Misuse("unknown SQL value type"));
+  return std::unexpected(Error::Misuse("unknown SQL value type"));
 }
 
 Result<RecordSerialType> InterpretRecordSerialType(std::uint64_t code, RecordCodecOptions options) {
@@ -652,15 +646,15 @@ Result<RecordSerialType> InterpretRecordSerialType(std::uint64_t code, RecordCod
   }
   if ((code == 8 || code == 9) && !SupportsIntegerConstants(options.schema_format)) {
     return std::unexpected(
-        Corruption("record uses schema-format-four integer constant serial type"));
+        Error::Corruption("record uses schema-format-four integer constant serial type"));
   }
   if (code == 10 || code == 11) {
-    return std::unexpected(Corruption("record uses reserved serial type"));
+    return std::unexpected(Error::Corruption("record uses reserved serial type"));
   }
 
   const std::uint64_t payload_size = SerialTypePayloadSize(code);
   if (payload_size > std::numeric_limits<std::size_t>::max() || payload_size > kMaximumRecordSize) {
-    return std::unexpected(Corruption("record serial type payload exceeds SQLite's limit"));
+    return std::unexpected(Error::Corruption("record serial type payload exceeds SQLite's limit"));
   }
   return RecordSerialType{
       code,
@@ -752,7 +746,7 @@ std::weak_ordering CompareRecordFields(const RecordFieldView& left, const Record
 Result<RecordFieldView> RecordFieldView::ParseColumn(std::uint32_t serial_type,
                                                      ByteView payload) noexcept {
   if (SerialTypePayloadSize(serial_type) != payload.size()) {
-    return std::unexpected(Corruption("column field payload has the wrong size"));
+    return std::unexpected(Error::Corruption("column field payload has the wrong size"));
   }
   return DecodePayload(serial_type, payload);
 }
@@ -800,7 +794,7 @@ std::optional<RecordFieldView> RecordCursor::Next() noexcept {
 
 Status RecordColumnLayout::Prepare(std::size_t field_count) noexcept try {
   if (field_count > kMaximumRecordFieldCount) {
-    return std::unexpected(Misuse("column layout field count exceeds the structural limit"));
+    return std::unexpected(Error::Misuse("column layout field count exceeds the structural limit"));
   }
   if (field_count > kInlineFieldCapacity) {
     if (overflow_fields_.size() != field_count) {
@@ -826,7 +820,7 @@ Status RecordColumnLayout::Reset(ByteView initial, ByteCount complete_size,
     return std::unexpected(std::move(header.error()));
   }
   if (header->header_size != 0U && header->header_size <= header->initial_offset) {
-    return std::unexpected(Corruption("column record header contains no fields"));
+    return std::unexpected(Error::Corruption("column record header contains no fields"));
   }
   payload_size_ = static_cast<std::uint32_t>(complete_size.value());
   header_size_ = static_cast<std::uint32_t>(header->header_size);
@@ -839,7 +833,7 @@ Status RecordColumnLayout::Reset(ByteView initial, ByteCount complete_size,
 Result<std::optional<RecordColumnField>> RecordColumnLayout::field(std::size_t index,
                                                                    ByteView header) noexcept {
   if (!ready_) {
-    return std::unexpected(Misuse("column layout requires a record"));
+    return std::unexpected(Error::Misuse("column layout requires a record"));
   }
   if (index >= prepared_count_) {
     return std::unexpected(MakeError(ErrorCode::OutOfRange, "column field index is out of range"));
@@ -848,7 +842,7 @@ Result<std::optional<RecordColumnField>> RecordColumnLayout::field(std::size_t i
       prepared_count_ <= kInlineFieldCapacity ? inline_fields_.data() : overflow_fields_.data();
   if (needs_header(index)) {
     if (header.size() < header_size_) {
-      return std::unexpected(Corruption("column record header is truncated"));
+      return std::unexpected(Error::Corruption("column record header is truncated"));
     }
     std::size_t position = header_offset_;
     std::uint32_t parsed = parsed_fields_;
@@ -856,10 +850,10 @@ Result<std::optional<RecordColumnField>> RecordColumnLayout::field(std::size_t i
     do {
       auto decoded = DecodeSqliteVarintFast(header.subspan(position, header_size_ - position));
       if (!decoded.has_value()) {
-        return std::unexpected(Corruption("column serial type varint is truncated"));
+        return std::unexpected(Error::Corruption("column serial type varint is truncated"));
       }
       if (decoded->value > std::numeric_limits<std::uint32_t>::max()) {
-        return std::unexpected(Corruption("column serial type exceeds maximum record size"));
+        return std::unexpected(Error::Corruption("column serial type exceeds maximum record size"));
       }
       const auto code = static_cast<std::uint32_t>(decoded->value);
       entries[parsed] = Entry{.serial_type = code, .offset = static_cast<std::uint32_t>(offset)};
@@ -868,7 +862,7 @@ Result<std::optional<RecordColumnField>> RecordColumnLayout::field(std::size_t i
       ++parsed;
     } while (parsed <= index && position < header_size_);
     if (offset > payload_size_ || (position == header_size_ && offset != payload_size_)) {
-      return std::unexpected(Corruption("column record body extent is invalid"));
+      return std::unexpected(Error::Corruption("column record body extent is invalid"));
     }
     header_offset_ = static_cast<std::uint32_t>(position);
     data_offset_ = static_cast<std::uint32_t>(offset);
@@ -906,12 +900,12 @@ Result<RecordFieldView> RecordView::field(std::size_t index) const {
   for (std::size_t current = 0; current < index; ++current) {
     const auto skipped = record_cursor.Next();
     if (!skipped.has_value()) {
-      return std::unexpected(Corruption("record field metadata ended early"));
+      return std::unexpected(Error::Corruption("record field metadata ended early"));
     }
   }
   const auto result = record_cursor.Next();
   if (!result.has_value()) {
-    return std::unexpected(Corruption("record field metadata ended early"));
+    return std::unexpected(Error::Corruption("record field metadata ended early"));
   }
   return *result;
 }
@@ -930,7 +924,7 @@ Result<ByteCount> RecordPrefixView::RequiredPrefixSize(ByteView header_bytes,
                                                        std::size_t requested_fields,
                                                        RecordCodecOptions options) {
   if (requested_fields == 0) {
-    return std::unexpected(Misuse("record prefix requires at least one requested field"));
+    return std::unexpected(Error::Misuse("record prefix requires at least one requested field"));
   }
   auto header = ValidateRecordHeader(header_bytes, complete_size, requested_fields, options);
   if (!header.has_value()) {
@@ -943,14 +937,14 @@ Result<RecordPrefixView> RecordPrefixView::Parse(ByteView encoded, ByteCount com
                                                  std::size_t requested_fields,
                                                  RecordCodecOptions options) {
   if (requested_fields == 0) {
-    return std::unexpected(Misuse("record prefix requires at least one requested field"));
+    return std::unexpected(Error::Misuse("record prefix requires at least one requested field"));
   }
   auto header = ValidateRecordHeader(encoded, complete_size, requested_fields, options);
   if (!header.has_value()) {
     return std::unexpected(std::move(header.error()));
   }
   if (encoded.size() < header->prefix_size) {
-    return std::unexpected(Corruption("record prefix field payload is truncated"));
+    return std::unexpected(Error::Corruption("record prefix field payload is truncated"));
   }
   return RecordPrefixView{encoded.first(header->prefix_size), header->initial_offset,
                           header->header_size, std::min(requested_fields, header->field_count),
@@ -1006,7 +1000,7 @@ Result<ByteCount> EncodeRecordInto(std::span<const SqlValue> values, MutableByte
     return std::unexpected(std::move(measurements.error()));
   }
   if (destination.size() < measurements->total_size) {
-    return std::unexpected(Misuse("record destination is too small"));
+    return std::unexpected(Error::Misuse("record destination is too small"));
   }
   EncodeMeasuredRecord(values, options, *measurements, destination.first(measurements->total_size));
   return ByteCount{measurements->total_size};
@@ -1057,13 +1051,14 @@ Result<IndexComparisonInfo> IndexComparisonInfo::CopyOf(std::span<const IndexCol
 Result<IndexComparisonInfo> IndexComparisonInfo::CopyOf(std::span<const IndexColumnOrder> columns,
                                                         IndexKeyShape shape) {
   if (columns.empty()) {
-    return std::unexpected(Misuse("index comparison metadata must not be empty"));
+    return std::unexpected(Error::Misuse("index comparison metadata must not be empty"));
   }
   constexpr auto kMaximumNativeFieldCount = std::numeric_limits<std::uint16_t>::max();
   if (shape.key_field_count == 0U || shape.key_field_count >= kMaximumNativeFieldCount ||
       shape.key_field_count > shape.all_field_count || columns.size() > shape.all_field_count ||
       shape.all_field_count > kMaximumNativeFieldCount) {
-    return std::unexpected(Misuse("index comparison metadata has an invalid native field shape"));
+    return std::unexpected(
+        Error::Misuse("index comparison metadata has an invalid native field shape"));
   }
   auto valid = ValidateComparisonColumns(columns);
   if (!valid.has_value()) {
@@ -1141,7 +1136,7 @@ Result<UnpackedIndexRecord> UnpackedIndexRecord::Decode(ByteView encoded,
                                                         const IndexComparisonInfo& info,
                                                         RecordCodecOptions options) {
   if (info.columns().empty()) {
-    return std::unexpected(Misuse("index record unpacking requires comparison metadata"));
+    return std::unexpected(Error::Misuse("index record unpacking requires comparison metadata"));
   }
   try {
     const std::size_t capacity = info.key_field_count() + 1U;
@@ -1162,7 +1157,7 @@ Result<UnpackedIndexRecord> UnpackedIndexRecord::Decode(ByteView encoded,
       ++count;
     }
     if (count == 0U || count > info.all_field_count()) {
-      return std::unexpected(Corruption("unpacked index record has an invalid field count"));
+      return std::unexpected(Error::Corruption("unpacked index record has an invalid field count"));
     }
     return UnpackedIndexRecord{std::move(fields), count};
   } catch (const std::bad_alloc&) {
@@ -1193,17 +1188,19 @@ namespace {
     return std::unexpected(std::move(valid_columns.error()));
   }
   if (left_field_count < columns.size()) {
-    return std::unexpected(Corruption("left record has fewer fields than comparison prefix"));
+    return std::unexpected(
+        Error::Corruption("left record has fewer fields than comparison prefix"));
   }
   if (right_field_count < columns.size()) {
-    return std::unexpected(Corruption("right record has fewer fields than comparison prefix"));
+    return std::unexpected(
+        Error::Corruption("right record has fewer fields than comparison prefix"));
   }
 
   for (const IndexColumnOrder& column : columns) {
     const std::optional<RecordFieldView> left_field = left_cursor.Next();
     const std::optional<RecordFieldView> right_field = right_cursor.Next();
     if (!left_field.has_value() || !right_field.has_value()) {
-      return std::unexpected(Corruption("record field metadata ended during comparison"));
+      return std::unexpected(Error::Corruption("record field metadata ended during comparison"));
     }
     const std::weak_ordering ordering = CompareField(*left_field, *right_field, column);
     if (ordering != std::weak_ordering::equivalent) {
@@ -1225,10 +1222,12 @@ Result<std::weak_ordering> CompareRecordPrefixes(const RecordPrefixView& left,
                                                  const RecordView& right,
                                                  std::span<const IndexColumnOrder> columns) {
   if (left.complete_field_count() < columns.size()) {
-    return std::unexpected(Corruption("left record has fewer fields than comparison prefix"));
+    return std::unexpected(
+        Error::Corruption("left record has fewer fields than comparison prefix"));
   }
   if (left.field_count() < columns.size()) {
-    return std::unexpected(Misuse("left record prefix does not contain all comparison fields"));
+    return std::unexpected(
+        Error::Misuse("left record prefix does not contain all comparison fields"));
   }
   return CompareRecordPrefixFields(left.cursor(), left.field_count(), right.cursor(),
                                    right.field_count(), columns);
@@ -1242,7 +1241,7 @@ Result<std::weak_ordering> CompareRecordValues(std::span<const SqlValue> left,
       return std::unexpected(std::move(valid.error()));
     }
     if (key.field_index >= left.size() || key.field_index >= right.size()) {
-      return std::unexpected(Misuse("resident comparison field is outside a value row"));
+      return std::unexpected(Error::Misuse("resident comparison field is outside a value row"));
     }
   }
   for (const RecordValueComparisonKey& key : keys) {

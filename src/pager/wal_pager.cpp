@@ -21,28 +21,6 @@ constexpr std::uint32_t kSqliteVersion = 3054000U;
 constexpr std::size_t kDatabaseHeaderBytes = 100U;
 constexpr std::size_t kConcurrentSavepointLinearThreshold = 16U;
 
-[[nodiscard]] Error Misuse(const char* message) {
-  return Error::Create(ErrorCode::Misuse, message);
-}
-
-[[nodiscard]] Error Busy(const char* message) { return Error::Create(ErrorCode::Busy, message); }
-
-[[nodiscard]] Error Corruption(const char* message) {
-  return Error::Create(ErrorCode::Corruption, message);
-}
-
-[[nodiscard]] Error NotDatabase(const char* message) {
-  return Error::Create(ErrorCode::NotDatabase, message);
-}
-
-[[nodiscard]] Error ReadOnly(const char* message) {
-  return Error::Create(ErrorCode::ReadOnly, message);
-}
-
-[[nodiscard]] Error Internal(const char* message) {
-  return Error::Create(ErrorCode::Internal, message);
-}
-
 [[nodiscard]] Result<std::uint32_t> PhysicalPageCount(FileSize database_size, ByteCount page_size) {
   const std::uint64_t size = database_size.value();
   const std::uint64_t page_bytes = page_size.value();
@@ -109,7 +87,7 @@ Result<Pager::Snapshot> Pager::ReadWalSnapshot() {
       return std::unexpected(std::move(read.error()));
     }
     if (read->bytes_read().value() < kDatabaseHeaderBytes) {
-      return std::unexpected(NotDatabase("nonempty WAL database has a truncated header"));
+      return std::unexpected(Error::NotDatabase("nonempty WAL database has a truncated header"));
     }
   }
 
@@ -131,7 +109,7 @@ Result<Pager::Snapshot> Pager::ReadWalSnapshot() {
         header->file_change_counter() == header->version_valid_for()) {
       if (header->header_page_count() > *physical) {
         return std::unexpected(
-            Corruption("database header page count exceeds the physical file page count"));
+            Error::Corruption("database header page count exceeds the physical file page count"));
       }
       page_count = header->header_page_count();
     }
@@ -340,7 +318,7 @@ Status Pager::FlushAllDirtyPagesToWal() {
       const auto candidate = cache_->writeback_candidate();
       if (!candidate.has_value()) {
         if (count == 0U) {
-          return std::unexpected(Busy("dirty pages remain pinned during WAL flush"));
+          return std::unexpected(Error::Busy("dirty pages remain pinned during WAL flush"));
         }
         break;
       }
@@ -349,7 +327,7 @@ Status Pager::FlushAllDirtyPagesToWal() {
         return std::unexpected(std::move(pin.error()));
       }
       if (!pin->has_value()) {
-        return std::unexpected(Internal("dirty WAL candidate is absent from cache"));
+        return std::unexpected(Error::Internal("dirty WAL candidate is absent from cache"));
       }
       const PageCache::Pin& slot = pins[count].emplace(std::move(**pin));
       frames[count] = WalFrameWrite{
@@ -404,7 +382,7 @@ Status Pager::ReleaseWalSavepoint(JournalSavepointId savepoint) {
   const auto it = std::ranges::find_if(
       wal_savepoints_, [&](const WalSavepointRecord& rec) { return rec.id == savepoint; });
   if (it == wal_savepoints_.end()) {
-    return std::unexpected(Misuse("WAL savepoint identifier is invalid"));
+    return std::unexpected(Error::Misuse("WAL savepoint identifier is invalid"));
   }
   wal_savepoints_.erase(it, wal_savepoints_.end());
   return {};
@@ -415,7 +393,7 @@ Status Pager::RollbackToWalSavepoint(JournalSavepointId savepoint) {
   const auto it = std::ranges::find_if(
       wal_savepoints_, [&](const WalSavepointRecord& rec) { return rec.id == savepoint; });
   if (it == wal_savepoints_.end()) {
-    return std::unexpected(Misuse("WAL savepoint identifier is invalid"));
+    return std::unexpected(Error::Misuse("WAL savepoint identifier is invalid"));
   }
   const WalSavepointRecord record = *it;
 
@@ -546,7 +524,7 @@ Status Pager::ReleaseConcurrentSavepoint(JournalSavepointId savepoint) {
       concurrent_savepoints_,
       [&](const ConcurrentSavepointRecord& rec) { return rec.id == savepoint; });
   if (it == concurrent_savepoints_.end()) {
-    return std::unexpected(Misuse("concurrent WAL savepoint identifier is invalid"));
+    return std::unexpected(Error::Misuse("concurrent WAL savepoint identifier is invalid"));
   }
   concurrent_savepoints_.erase(it, concurrent_savepoints_.end());
   return {};
@@ -558,7 +536,7 @@ Status Pager::RollbackToConcurrentSavepoint(JournalSavepointId savepoint) try {
       concurrent_savepoints_,
       [&](const ConcurrentSavepointRecord& rec) { return rec.id == savepoint; });
   if (it == concurrent_savepoints_.end()) {
-    return std::unexpected(Misuse("concurrent WAL savepoint identifier is invalid"));
+    return std::unexpected(Error::Misuse("concurrent WAL savepoint identifier is invalid"));
   }
   const auto target_index = static_cast<std::size_t>(it - concurrent_savepoints_.begin());
   const std::uint32_t target_page_count = it->page_count;
@@ -577,7 +555,7 @@ Status Pager::RollbackToConcurrentSavepoint(JournalSavepointId savepoint) try {
       }
       if (saved.existed_dirty) {
         if (!saved.bytes.has_value()) {
-          return EnterError(Internal("concurrent savepoint dirty page image is missing"));
+          return EnterError(Error::Internal("concurrent savepoint dirty page image is missing"));
         }
         const ByteView saved_view = saved.bytes->view();
         auto found = cache_->LookupExclusive(saved.page_number);
@@ -602,7 +580,8 @@ Status Pager::RollbackToConcurrentSavepoint(JournalSavepointId savepoint) try {
           }
           const auto copied = CopyBytes(fill->mutable_bytes(), saved_view);
           if (!copied.has_value()) {
-            return EnterError(Internal("concurrent savepoint image does not fit cache fill"));
+            return EnterError(
+                Error::Internal("concurrent savepoint image does not fit cache fill"));
           }
           auto published = fill->Publish(true);
           if (!published.has_value()) {
@@ -665,7 +644,7 @@ Status Pager::FlushWalCommitFrames(std::uint32_t commit_page_count,
         return std::unexpected(std::move(pin.error()));
       }
       if (!pin->has_value()) {
-        return std::unexpected(Internal("dirty WAL commit page is absent from cache"));
+        return std::unexpected(Error::Internal("dirty WAL commit page is absent from cache"));
       }
       fast_pin = std::move(*pin);
     }
@@ -686,7 +665,7 @@ Status Pager::FlushWalCommitFrames(std::uint32_t commit_page_count,
 
   const std::size_t collected = large_pins.empty() ? small_count : large_pins.size();
   if (cache_->dirty_page_count() > collected) {
-    return std::unexpected(Busy("dirty pages remain pinned during WAL commit"));
+    return std::unexpected(Error::Busy("dirty pages remain pinned during WAL commit"));
   }
 
   if (collected == 0U) {
@@ -796,7 +775,7 @@ Status Pager::CommitWalConcurrent() try {
           return std::unexpected(std::move(pin.error()));
         }
         if (!pin->has_value()) {
-          return std::unexpected(Internal("dirty WAL commit page is absent from cache"));
+          return std::unexpected(Error::Internal("dirty WAL commit page is absent from cache"));
         }
         fast_pin = std::move(*pin);
       }
@@ -817,7 +796,7 @@ Status Pager::CommitWalConcurrent() try {
 
     const std::size_t collected = large_pins.empty() ? small_count : large_pins.size();
     if (cache_->dirty_page_count() > collected) {
-      return std::unexpected(Busy("dirty pages remain pinned during WAL commit"));
+      return std::unexpected(Error::Busy("dirty pages remain pinned during WAL commit"));
     }
 
     if (collected > 0U) {
@@ -982,7 +961,7 @@ Status Pager::CommitWalConcurrent() try {
   if (validation.other_wrote_page1) {
     if (!transaction_start_header_.has_value() || validation.live_page1_frame == 0U) {
       [[maybe_unused]] const auto aborted = wal_->AbortConcurrentCommit();
-      return std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+      return std::unexpected(Error::Busy("concurrent transaction conflict (snapshot out of date)"));
     }
     ByteBuffer page1_buf{page_size()};
     auto read = wal_->ReadFrame(validation.live_page1_frame, page1_buf.mutable_view());
@@ -1006,7 +985,7 @@ Status Pager::CommitWalConcurrent() try {
                             live_hdr1->application_id() == snap.application_id();
     if (!compatible) {
       [[maybe_unused]] const auto aborted = wal_->AbortConcurrentCommit();
-      return std::unexpected(Busy("concurrent transaction conflict (schema changed)"));
+      return std::unexpected(Error::Busy("concurrent transaction conflict (schema changed)"));
     }
     live_other_page1_header = *live_hdr1;
   }
@@ -1265,10 +1244,10 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
     return std::unexpected(StoredError().error());
   }
   if (!writable()) {
-    return std::unexpected(ReadOnly("journal mode cannot be changed on a read-only pager"));
+    return std::unexpected(Error::ReadOnly("journal mode cannot be changed on a read-only pager"));
   }
   if (storage_mode_ == StorageMode::Ephemeral) {
-    return std::unexpected(Misuse("ephemeral pager does not support changing journal mode"));
+    return std::unexpected(Error::Misuse("ephemeral pager does not support changing journal mode"));
   }
 
   if (options_.exclusive_in_memory) {
@@ -1291,7 +1270,8 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
 
   if (mode == JournalMode::Wal) {
     if (state_ != PagerState::Open) {
-      return std::unexpected(Misuse("journal mode cannot be changed inside an active transaction"));
+      return std::unexpected(
+          Error::Misuse("journal mode cannot be changed inside an active transaction"));
     }
     if (wal_ != nullptr) {
       return JournalMode::Wal;
@@ -1442,7 +1422,8 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
     }
   }
   if (state_ != PagerState::Open) {
-    return std::unexpected(Misuse("journal mode cannot be changed inside an active transaction"));
+    return std::unexpected(
+        Error::Misuse("journal mode cannot be changed inside an active transaction"));
   }
   auto exclusive = AcquireLockWithBusy(DatabaseLock::Exclusive);
   if (!exclusive.has_value()) {
@@ -1461,7 +1442,7 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
       return std::unexpected(std::move(ckpt.error()));
     }
     return std::unexpected(
-        Busy("cannot switch out of WAL mode while other connections are active"));
+        Error::Busy("cannot switch out of WAL mode while other connections are active"));
   }
 
   auto db_size = file_->Size();
@@ -1481,7 +1462,8 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
     if (read->bytes_read().value() < kDatabaseHeaderBytes) {
       [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::Shared);
       SyncDatabaseLock();
-      return std::unexpected(NotDatabase("WAL database header is truncated during mode switch"));
+      return std::unexpected(
+          Error::NotDatabase("WAL database header is truncated during mode switch"));
     }
     const MutableByteView bytes = page1.mutable_view();
     auto parsed = ParseDatabaseHeader(bytes.first(kDatabaseHeaderBytes));
@@ -1548,10 +1530,11 @@ Result<WalCheckpointResult> Pager::CheckpointWal(WalCheckpointMode mode) try {
     return std::unexpected(StoredError().error());
   }
   if (!writable()) {
-    return std::unexpected(ReadOnly("cannot checkpoint on a read-only pager"));
+    return std::unexpected(Error::ReadOnly("cannot checkpoint on a read-only pager"));
   }
   if (state_ != PagerState::Open) {
-    return std::unexpected(Misuse("WAL checkpoint requires an idle pager outside a transaction"));
+    return std::unexpected(
+        Error::Misuse("WAL checkpoint requires an idle pager outside a transaction"));
   }
   if (wal_ == nullptr) {
     auto begun = BeginRead();

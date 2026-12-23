@@ -16,29 +16,19 @@
 #include "modern_sqlite/instrumentation/counters.hpp"
 
 namespace modern_sqlite {
-namespace {
-
-[[nodiscard]] Error Misuse(std::string message) {
-  return Error::Create(ErrorCode::Misuse, std::move(message));
-}
-
-[[nodiscard]] Error Busy(std::string message) {
-  return Error::Create(ErrorCode::Busy, std::move(message));
-}
-
-}  // namespace
+namespace {}  // namespace
 
 Result<MutableByteView> PageCache::Pin::mutable_bytes() {
   try {
     assert(entry_ != nullptr);
     if (!exclusive_) {
-      return std::unexpected(Misuse("mutable page bytes require an exclusive pin"));
+      return std::unexpected(Error::Misuse("mutable page bytes require an exclusive pin"));
     }
     if (!entry_->frame.dirty_) {
-      return std::unexpected(Misuse("mutable page bytes require dirty state"));
+      return std::unexpected(Error::Misuse("mutable page bytes require dirty state"));
     }
     if (entry_->frame.dont_write_) {
-      return std::unexpected(Misuse("mutable page bytes require writable state"));
+      return std::unexpected(Error::Misuse("mutable page bytes require writable state"));
     }
     entry_->frame.ClearHeaderHint();
     return entry_->frame.cached_view_;
@@ -64,7 +54,7 @@ Status PageCache::Pin::MarkDirty() {
   assert(cache_ != nullptr);
   assert(entry_ != nullptr);
   if (!exclusive_) {
-    return std::unexpected(Misuse("dirty transition requires an exclusive pin"));
+    return std::unexpected(Error::Misuse("dirty transition requires an exclusive pin"));
   }
   cache_->MarkDirty(*entry_);
   return {};
@@ -74,7 +64,7 @@ Status PageCache::Pin::MarkClean() {
   assert(cache_ != nullptr);
   assert(entry_ != nullptr);
   if (!exclusive_) {
-    return std::unexpected(Misuse("clean transition requires an exclusive pin"));
+    return std::unexpected(Error::Misuse("clean transition requires an exclusive pin"));
   }
   cache_->MarkClean(*entry_);
   return {};
@@ -91,10 +81,10 @@ Status PageCache::Pin::MarkDontWrite() {
   assert(cache_ != nullptr);
   assert(entry_ != nullptr);
   if (!exclusive_) {
-    return std::unexpected(Misuse("DONT_WRITE requires an exclusive pin"));
+    return std::unexpected(Error::Misuse("DONT_WRITE requires an exclusive pin"));
   }
   if (!entry_->frame.dirty_) {
-    return std::unexpected(Misuse("DONT_WRITE requires dirty state"));
+    return std::unexpected(Error::Misuse("DONT_WRITE requires dirty state"));
   }
   cache_->MarkDontWrite(*entry_);
   return {};
@@ -146,7 +136,7 @@ MutableByteView PageCache::Fill::mutable_bytes() noexcept {
 
 Result<PageCache::Pin> PageCache::Fill::Publish(bool exclusive) {
   if (cache_ == nullptr || entry_ == nullptr) {
-    return std::unexpected(Misuse("page-cache fill is invalid"));
+    return std::unexpected(Error::Misuse("page-cache fill is invalid"));
   }
   return cache_->PublishFill(*this, exclusive);
 }
@@ -162,7 +152,7 @@ void PageCache::Fill::Reset() noexcept {
 
 Result<std::unique_ptr<PageCache>> PageCache::Create(PageCacheOptions options) {
   if (options.page_size.value() == 0) {
-    return std::unexpected(Misuse("page-cache page size must be nonzero"));
+    return std::unexpected(Error::Misuse("page-cache page size must be nonzero"));
   }
   try {
     auto cache = std::make_unique<PageCache>(ConstructionKey{}, options);
@@ -192,13 +182,13 @@ PageCache::~PageCache() {
 
 Result<PageCache::Pin> PageCache::Insert(PageNumber page_number, ByteBuffer bytes) {
   if (page_number.value() == 0) {
-    return std::unexpected(Misuse("page zero cannot be cached"));
+    return std::unexpected(Error::Misuse("page zero cannot be cached"));
   }
   if (bytes.size() != page_size_) {
-    return std::unexpected(Misuse("inserted page size does not match the cache page size"));
+    return std::unexpected(Error::Misuse("inserted page size does not match the cache page size"));
   }
   if (Find(page_number) != nullptr) {
-    return std::unexpected(Misuse("page is already present in the cache"));
+    return std::unexpected(Error::Misuse("page is already present in the cache"));
   }
 
   MaybeGrowHash();
@@ -213,13 +203,13 @@ Result<PageCache::Pin> PageCache::Insert(PageNumber page_number, ByteBuffer byte
 
 Result<PageCache::Pin> PageCache::InsertExclusive(PageNumber page_number, ByteBuffer bytes) {
   if (page_number.value() == 0) {
-    return std::unexpected(Misuse("page zero cannot be cached"));
+    return std::unexpected(Error::Misuse("page zero cannot be cached"));
   }
   if (bytes.size() != page_size_) {
-    return std::unexpected(Misuse("inserted page size does not match the cache page size"));
+    return std::unexpected(Error::Misuse("inserted page size does not match the cache page size"));
   }
   if (Find(page_number) != nullptr) {
-    return std::unexpected(Misuse("page is already present in the cache"));
+    return std::unexpected(Error::Misuse("page is already present in the cache"));
   }
 
   MaybeGrowHash();
@@ -234,7 +224,7 @@ Result<PageCache::Pin> PageCache::InsertExclusive(PageNumber page_number, ByteBu
 
 Result<std::optional<PageCache::Pin>> PageCache::Lookup(PageNumber page_number) {
   if (page_number.value() == 0) {
-    return std::unexpected(Misuse("page zero cannot be cached"));
+    return std::unexpected(Error::Misuse("page zero cannot be cached"));
   }
 
   Entry* const entry = Find(page_number);
@@ -243,7 +233,7 @@ Result<std::optional<PageCache::Pin>> PageCache::Lookup(PageNumber page_number) 
     return std::optional<Pin>{};
   }
   if (entry->exclusively_pinned) {
-    return std::unexpected(Busy("cannot read a page while it has an exclusive pin"));
+    return std::unexpected(Error::Busy("cannot read a page while it has an exclusive pin"));
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::CacheHits, 1U);
   return std::optional<Pin>{Acquire(*entry, false)};
@@ -251,7 +241,7 @@ Result<std::optional<PageCache::Pin>> PageCache::Lookup(PageNumber page_number) 
 
 Result<std::optional<PageCache::Pin>> PageCache::LookupExclusive(PageNumber page_number) {
   if (page_number.value() == 0) {
-    return std::unexpected(Misuse("page zero cannot be cached"));
+    return std::unexpected(Error::Misuse("page zero cannot be cached"));
   }
 
   Entry* const entry = Find(page_number);
@@ -260,7 +250,7 @@ Result<std::optional<PageCache::Pin>> PageCache::LookupExclusive(PageNumber page
     return std::optional<Pin>{};
   }
   if (entry->pin_count != 0) {
-    return std::unexpected(Busy("cannot exclusively pin an already pinned page"));
+    return std::unexpected(Error::Busy("cannot exclusively pin an already pinned page"));
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::CacheHits, 1U);
   return std::optional<Pin>{Acquire(*entry, true)};
@@ -381,7 +371,7 @@ std::optional<PageCache::Pin> PageCache::TryLookupExclusiveFast(PageNumber page_
 
 Status PageCache::Discard(PageNumber page_number) {
   if (page_number.value() == 0) {
-    return std::unexpected(Misuse("page zero cannot be cached"));
+    return std::unexpected(Error::Misuse("page zero cannot be cached"));
   }
 
   Entry* const entry = Find(page_number);
@@ -389,7 +379,7 @@ Status PageCache::Discard(PageNumber page_number) {
     return {};
   }
   if (entry->pin_count != 0) {
-    return std::unexpected(Busy("cannot discard a pinned page"));
+    return std::unexpected(Error::Busy("cannot discard a pinned page"));
   }
   RemoveActive(*entry);
   DestroyEntry(*entry);
@@ -400,7 +390,7 @@ Status PageCache::DiscardAfter(std::uint32_t page_count) {
   for (const std::unique_ptr<Entry>& owned : entries_) {
     const Entry& entry = *owned;
     if (entry.active && entry.frame.page_number_.value() > page_count && entry.pin_count != 0) {
-      return std::unexpected(Busy("cannot discard a range containing a pinned page"));
+      return std::unexpected(Error::Busy("cannot discard a range containing a pinned page"));
     }
   }
 
@@ -418,7 +408,7 @@ Status PageCache::DiscardAfter(std::uint32_t page_count) {
 
 Status PageCache::Clear() {
   if (total_pin_count_ != 0) {
-    return std::unexpected(Busy("cannot clear a cache containing pinned pages"));
+    return std::unexpected(Error::Busy("cannot clear a cache containing pinned pages"));
   }
   entries_.clear();
   std::ranges::fill(buckets_, nullptr);
@@ -531,10 +521,10 @@ std::optional<PageWritebackRequest> PageCache::writeback_candidate() const noexc
 
 Result<PageCache::Fill> PageCache::PrepareFill(PageNumber page_number) {
   if (page_number.value() == 0U) {
-    return std::unexpected(Misuse("page zero cannot be filled"));
+    return std::unexpected(Error::Misuse("page zero cannot be filled"));
   }
   if (Find(page_number) != nullptr) {
-    return std::unexpected(Misuse("page is already present in the cache"));
+    return std::unexpected(Error::Misuse("page is already present in the cache"));
   }
 
   MaybeGrowHash();
@@ -600,14 +590,14 @@ bool PageCache::OwnsPinForPager(const Pin& pin) const noexcept {
 
 Status PageCache::PromoteExclusiveForPager(Pin& pin) {
   if (pin.cache_ != this || pin.entry_ == nullptr) {
-    return std::unexpected(Misuse("page promotion requires a pin from this cache"));
+    return std::unexpected(Error::Misuse("page promotion requires a pin from this cache"));
   }
   if (pin.exclusive_) {
     return {};
   }
   Entry& entry = *pin.entry_;
   if (entry.pin_count != 1U || entry.exclusively_pinned) {
-    return std::unexpected(Busy("page promotion requires the sole read pin"));
+    return std::unexpected(Error::Busy("page promotion requires the sole read pin"));
   }
   entry.exclusively_pinned = true;
   pin.exclusive_ = true;
@@ -617,7 +607,8 @@ Status PageCache::PromoteExclusiveForPager(Pin& pin) {
 
 Status PageCache::DemoteExclusiveForPager(Pin& pin) {
   if (pin.cache_ != this || pin.entry_ == nullptr || !pin.exclusive_) {
-    return std::unexpected(Misuse("page demotion requires an exclusive pin from this cache"));
+    return std::unexpected(
+        Error::Misuse("page demotion requires an exclusive pin from this cache"));
   }
   Entry& entry = *pin.entry_;
   assert(entry.exclusively_pinned);
@@ -632,12 +623,12 @@ Status PageCache::DemoteExclusiveForPager(Pin& pin) {
 Status PageCache::RestoreBytesForPager(Pin& pin, ByteView bytes) try {
   if (!OwnsPinForPager(pin) || !pin.exclusive_ || bytes.size() != page_size_.value()) {
     return std::unexpected(
-        Misuse("page replay requires an owned exclusive pin and one complete page"));
+        Error::Misuse("page replay requires an owned exclusive pin and one complete page"));
   }
   pin.entry_->frame.ClearHeaderHint();
   const auto copied = CopyBytes(pin.entry_->frame.bytes_.mutable_view(), bytes);
   if (!copied.has_value()) {
-    return std::unexpected(Misuse("replayed bytes do not fit their page"));
+    return std::unexpected(Error::Misuse("replayed bytes do not fit their page"));
   }
   return {};
 } catch (const std::bad_alloc&) {
@@ -695,7 +686,7 @@ bool PageCache::MarkDontWriteForPager(PageNumber page_number) noexcept {
 
 Status PageCache::PermuteExclusiveForPager(std::span<const PageCacheRekey> pages) {
   if (pages.size() > kMaximumPermutationPages) {
-    return std::unexpected(Misuse("page permutation supports at most five pages"));
+    return std::unexpected(Error::Misuse("page permutation supports at most five pages"));
   }
   if (pages.empty()) {
     return {};
@@ -707,26 +698,27 @@ Status PageCache::PermuteExclusiveForPager(std::span<const PageCacheRekey> pages
     const PageCacheRekey& rekey = pages[index];
     if (rekey.pin == nullptr || rekey.pin->cache_ != this || rekey.pin->entry_ == nullptr ||
         !rekey.pin->exclusive_) {
-      return std::unexpected(Misuse("page permutation requires exclusive pins from this cache"));
+      return std::unexpected(
+          Error::Misuse("page permutation requires exclusive pins from this cache"));
     }
     const Entry& entry = *rekey.pin->entry_;
     if (!entry.active || !entry.frame.dirty_ || rekey.final_page.value() == 0U) {
       return std::unexpected(
-          Misuse("page permutation requires active dirty pins and nonzero targets"));
+          Error::Misuse("page permutation requires active dirty pins and nonzero targets"));
     }
     current[index] = entry.frame.page_number_;
     needs_sync[index] = entry.needs_sync;
     for (std::size_t prior = 0; prior < index; ++prior) {
       if (pages[prior].pin == rekey.pin || current[prior] == current[index] ||
           pages[prior].final_page == rekey.final_page) {
-        return std::unexpected(Misuse("page permutation contains duplicate pages"));
+        return std::unexpected(Error::Misuse("page permutation contains duplicate pages"));
       }
     }
   }
   const auto sources = std::span{current}.first(pages.size());
   for (const PageCacheRekey& rekey : pages) {
     if (std::ranges::find(sources, rekey.final_page) == sources.end()) {
-      return std::unexpected(Misuse("page permutation targets must match its source pages"));
+      return std::unexpected(Error::Misuse("page permutation targets must match its source pages"));
     }
   }
 

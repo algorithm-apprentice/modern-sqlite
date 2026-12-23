@@ -43,12 +43,6 @@ using session_detail::StatementState;
   return session_detail::LoweringFailure(error, "read lowering failed with ");
 }
 
-[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
-
-[[nodiscard]] Error Internal(std::string_view message) noexcept { return Error::Internal(message); }
-
-[[nodiscard]] Error TooLarge(std::string_view message) noexcept { return Error::TooLarge(message); }
-
 struct StatementExecution {
   StatementExecution(std::shared_ptr<BytecodeProgram> owned_program, Vm owned_vm) noexcept
       : program(std::move(owned_program)), vm(std::move(owned_vm)) {}
@@ -100,7 +94,7 @@ struct ReadSession::State final {
 
   [[nodiscard]] Status AcquireReadReference() {
     if (active_readers == std::numeric_limits<std::size_t>::max()) {
-      return std::unexpected(TooLarge("active read statement count is exhausted"));
+      return std::unexpected(Error::TooLarge("active read statement count is exhausted"));
     }
     if (active_readers == 0U) {
       auto cleanup = CleanupBarrier();
@@ -118,7 +112,7 @@ struct ReadSession::State final {
 
   [[nodiscard]] Status ReleaseReadReference() {
     if (active_readers == 0U) {
-      return std::unexpected(Internal("read transaction reference count underflow"));
+      return std::unexpected(Error::Internal("read transaction reference count underflow"));
     }
     --active_readers;
     if (active_readers != 0U) {
@@ -133,7 +127,7 @@ struct ReadSession::State final {
       *schema_check = false;
     }
     if (catalog == nullptr) {
-      return std::unexpected(Internal("statement compilation requires a catalog"));
+      return std::unexpected(Error::Internal("statement compilation requires a catalog"));
     }
 
     const ByteOffset source_offset = tree.source_offset();
@@ -287,7 +281,7 @@ struct ReadStatement::Impl final {
       if (parsed->tree.has_value()) {
         std::move(*parsed->tree).ReleaseStorageForReuse(state->recycled_syntax_tree);
       }
-      return std::unexpected(Internal("retained statement SQL did not reparse exactly"));
+      return std::unexpected(Error::Internal("retained statement SQL did not reparse exactly"));
     }
 
     auto compiled = session_detail::CompilePreparedStatement(*state, *parsed->tree, Utf8View{sql});
@@ -296,7 +290,7 @@ struct ReadStatement::Impl final {
     }
     if (!compiled->execution.has_value() || compiled->parameter_names != parameter_names ||
         compiled->execution->vm.bindings().size() != Exec().vm.bindings().size()) {
-      return std::unexpected(Internal("automatic reprepare changed parameter metadata"));
+      return std::unexpected(Error::Internal("automatic reprepare changed parameter metadata"));
     }
 
     auto transferred = compiled->execution->vm.TransferBindingsFrom(Exec().vm);
@@ -341,7 +335,7 @@ struct ReadStatement::Impl final {
 
   [[nodiscard]] Result<ReadStep> Step() {
     if (!valid()) {
-      return std::unexpected(Misuse("cannot step a finalized statement"));
+      return std::unexpected(Error::Misuse("cannot step a finalized statement"));
     }
 
     auto cleanup = state->CleanupBarrier();
@@ -443,7 +437,7 @@ struct ReadStatement::Impl final {
 
   [[nodiscard]] Status Reset() {
     if (!valid()) {
-      return std::unexpected(Misuse("cannot reset a finalized statement"));
+      return std::unexpected(Error::Misuse("cannot reset a finalized statement"));
     }
 
     auto cleanup = state->CleanupBarrier();
@@ -698,10 +692,11 @@ std::span<const SqlValue> ReadStatement::row() const noexcept {
 Status ReadStatement::Bind(std::size_t parameter_index_value, const SqlValue& value) {
   try {
     if (!valid()) {
-      return std::unexpected(Misuse("cannot bind a finalized statement"));
+      return std::unexpected(Error::Misuse("cannot bind a finalized statement"));
     }
     if (impl_->lifecycle != StatementState::Ready) {
-      return std::unexpected(Misuse("parameters can only be bound while a statement is ready"));
+      return std::unexpected(
+          Error::Misuse("parameters can only be bound while a statement is ready"));
     }
     if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
       return std::unexpected(
@@ -762,8 +757,8 @@ Result<ReadStep> ReadStatement::Step() {
   }
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(Misuse(finalized_ ? "cannot step a finalized statement"
-                                               : "cannot step a moved-from statement"));
+      return std::unexpected(Error::Misuse(finalized_ ? "cannot step a finalized statement"
+                                                      : "cannot step a moved-from statement"));
     }
     return impl_->Step();
   } catch (const std::bad_alloc&) {
@@ -777,8 +772,8 @@ Result<ReadStep> ReadStatement::Step() {
 Status ReadStatement::Reset() {
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(Misuse(finalized_ ? "cannot reset a finalized statement"
-                                               : "cannot reset a moved-from statement"));
+      return std::unexpected(Error::Misuse(finalized_ ? "cannot reset a finalized statement"
+                                                      : "cannot reset a moved-from statement"));
     }
     return impl_->Reset();
   } catch (const std::bad_alloc&) {
@@ -819,7 +814,7 @@ Result<ReadSession> ReadSession::Open(std::unique_ptr<Vfs> vfs, std::string_view
                                       ReadSessionOptions options) {
   try {
     if (vfs == nullptr) {
-      return std::unexpected(Misuse("read session requires an owned VFS"));
+      return std::unexpected(Error::Misuse("read session requires an owned VFS"));
     }
     auto valid_options = ValidateTemporaryStorageOptions(options.temporary_storage);
     if (!valid_options.has_value()) {
@@ -855,7 +850,7 @@ bool ReadSession::valid() const noexcept { return state_ != nullptr; }
 Result<ReadPrepareOutput> ReadSession::Prepare(Utf8View source) {
   try {
     if (!valid()) {
-      return std::unexpected(Misuse("cannot prepare on a moved-from read session"));
+      return std::unexpected(Error::Misuse("cannot prepare on a moved-from read session"));
     }
 
     ParseResult parsed = ParseOneReusing(state_->recycled_syntax_tree, source);
@@ -878,7 +873,7 @@ Result<ReadPrepareOutput> ReadSession::Prepare(Utf8View source) {
     const std::size_t consumed = parsed->next_offset.value();
     if (consumed > source.size_bytes()) {
       std::move(*parsed->tree).ReleaseStorageForReuse(state_->recycled_syntax_tree);
-      return std::unexpected(Internal("parser returned an out-of-range tail offset"));
+      return std::unexpected(Error::Internal("parser returned an out-of-range tail offset"));
     }
     const std::string_view consumed_sql = source.bytes().substr(0, consumed);
 

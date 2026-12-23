@@ -33,18 +33,6 @@ constexpr std::size_t kMaximumPageSize = 65536;
 constexpr std::size_t kMinimumSectorSize = 32;
 constexpr std::size_t kMaximumSectorSize = 65536;
 
-[[nodiscard]] Error Misuse(std::string message) {
-  return Error::Create(ErrorCode::Misuse, std::move(message));
-}
-
-[[nodiscard]] Error Internal(std::string message) {
-  return Error::Create(ErrorCode::Internal, std::move(message));
-}
-
-[[nodiscard]] Error TooLarge(std::string message) {
-  return Error::Create(ErrorCode::TooLarge, std::move(message));
-}
-
 [[nodiscard]] bool IsValidPageSize(ByteCount page_size) noexcept {
   return page_size.value() >= kMinimumPageSize && page_size.value() <= kMaximumPageSize &&
          std::has_single_bit(page_size.value());
@@ -53,7 +41,7 @@ constexpr std::size_t kMaximumSectorSize = 65536;
 [[nodiscard]] Result<std::uint64_t> CheckedAdd(std::uint64_t lhs, std::uint64_t rhs,
                                                std::string_view context) {
   if (rhs > std::numeric_limits<std::uint64_t>::max() - lhs) {
-    return std::unexpected(TooLarge(std::string{context}));
+    return std::unexpected(Error::TooLarge(context));
   }
   return lhs + rhs;
 }
@@ -89,7 +77,8 @@ Result<ByteCount> ResolveRollbackJournalSectorSize(const FileProperties& propert
     sector_size = kMaximumSectorSize;
   }
   if (!std::has_single_bit(sector_size)) {
-    return std::unexpected(Internal("rollback-journal sector size must resolve to a power of two"));
+    return std::unexpected(
+        Error::Internal("rollback-journal sector size must resolve to a power of two"));
   }
   return ByteCount{sector_size};
 }
@@ -173,7 +162,7 @@ struct JournalCohort {
       std::span<const std::byte, sizeof(std::uint32_t)>{tail.data() + 4, sizeof(std::uint32_t)});
   const std::size_t maximum_path = vfs.MaximumPathLength().value();
   if (maximum_path == 0U) {
-    return std::unexpected(Internal("the VFS reported a zero maximum pathname length"));
+    return std::unexpected(Error::Internal("the VFS reported a zero maximum pathname length"));
   }
   if (name_size == 0U || name_size > maximum_path ||
       static_cast<std::uint64_t>(name_size) > file_size - kTrailerTailSize) {
@@ -523,7 +512,7 @@ class StatementJournal final {
       return std::unexpected(std::move(end.error()));
     }
     if (*end > size_) {
-      return std::unexpected(Internal("live statement journal contains a short record"));
+      return std::unexpected(Error::Internal("live statement journal contains a short record"));
     }
     if (file_ != nullptr) {
       auto read = file_->ReadAt(output, offset);
@@ -531,7 +520,7 @@ class StatementJournal final {
         return std::unexpected(std::move(read.error()));
       }
       if (!read->complete()) {
-        return std::unexpected(Internal("live statement journal contains a short record"));
+        return std::unexpected(Error::Internal("live statement journal contains a short record"));
       }
       return {};
     }
@@ -545,7 +534,7 @@ class StatementJournal final {
 
   [[nodiscard]] Status Rewind(FileSize size) {
     if (size.value() > size_) {
-      return std::unexpected(Misuse("statement journal rewind exceeds its logical size"));
+      return std::unexpected(Error::Misuse("statement journal rewind exceeds its logical size"));
     }
     if (size.value() == size_) {
       ResetReadPoint();
@@ -673,7 +662,8 @@ class StatementJournal final {
     }
     if (size_ != 0U) {
       if (!bounded_buffer_.has_value()) {
-        return std::unexpected(Internal("statement-journal spill requires retained memory bytes"));
+        return std::unexpected(
+            Error::Internal("statement-journal spill requires retained memory bytes"));
       }
       const ByteView retained = bounded_buffer_->view().first(size_);
       auto copied = opened->file->WriteAt(retained, FileOffset{0});
@@ -799,7 +789,8 @@ class RollbackSavepointPlayback final : public JournalPlayback {
       return std::optional<JournalPageImage>{};
     }
     if (subjournal_ == nullptr) {
-      return std::unexpected(Internal("savepoint playback is missing its statement journal"));
+      return std::unexpected(
+          Error::Internal("savepoint playback is missing its statement journal"));
     }
     const std::uint64_t subjournal_record_size =
         info_.page_size.value() + kSubjournalRecordOverhead;
@@ -834,12 +825,13 @@ class RollbackSavepointPlayback final : public JournalPlayback {
       return std::unexpected(std::move(complete.error()));
     }
     if (!*complete) {
-      return std::unexpected(Internal("live savepoint journal contains a short record"));
+      return std::unexpected(Error::Internal("live savepoint journal contains a short record"));
     }
     const ByteView record = record_buffer_.view();
     const auto page_number = LoadBigEndian<std::uint32_t>(record.first<sizeof(std::uint32_t)>());
     if (page_number == 0U || page_number == LockingPage(info_.page_size)) {
-      return std::unexpected(Internal("live savepoint journal contains an invalid page number"));
+      return std::unexpected(
+          Error::Internal("live savepoint journal contains an invalid page number"));
     }
     return JournalPageImage{
         .page_number = PageNumber{page_number},
@@ -856,7 +848,8 @@ class RollbackSavepointPlayback final : public JournalPlayback {
     const ByteView record = record_buffer_.view();
     const auto page_number = LoadBigEndian<std::uint32_t>(record.first<sizeof(std::uint32_t)>());
     if (page_number == 0U || page_number == LockingPage(info_.page_size)) {
-      return std::unexpected(Internal("live savepoint journal contains an invalid page number"));
+      return std::unexpected(
+          Error::Internal("live savepoint journal contains an invalid page number"));
     }
     return JournalPageImage{
         .page_number = PageNumber{page_number},
@@ -977,10 +970,10 @@ class RollbackJournal::Impl final {
 
   [[nodiscard]] Status SetMode(JournalMode mode) {
     if (active_ || recovering_ || main_file_ != nullptr) {
-      return std::unexpected(Misuse("rollback journal mode cannot be changed while active"));
+      return std::unexpected(Error::Misuse("rollback journal mode cannot be changed while active"));
     }
     if (mode == JournalMode::Wal) {
-      return std::unexpected(Misuse("rollback journal backend does not accept WAL mode"));
+      return std::unexpected(Error::Misuse("rollback journal backend does not accept WAL mode"));
     }
     mode_ = mode;
     return {};
@@ -990,17 +983,17 @@ class RollbackJournal::Impl final {
 
   [[nodiscard]] Status Begin(JournalTransactionInfo info) {
     if (terminal_failure_) {
-      return std::unexpected(Internal("rollback journal is in a terminal failure state"));
+      return std::unexpected(Error::Internal("rollback journal is in a terminal failure state"));
     }
     if (active_ || recovering_ || main_file_ != nullptr) {
-      return std::unexpected(Misuse("rollback journal is already active"));
+      return std::unexpected(Error::Misuse("rollback journal is already active"));
     }
     if (info.sector_size != effective_sector_) {
       return std::unexpected(
-          Misuse("journal transaction sector size does not match database properties"));
+          Error::Misuse("journal transaction sector size does not match database properties"));
     }
     if (!IsValidPageSize(info.page_size)) {
-      return std::unexpected(Misuse("rollback-journal page size is invalid"));
+      return std::unexpected(Error::Misuse("rollback-journal page size is invalid"));
     }
 
     if (mode_ == JournalMode::Off) {
@@ -1079,33 +1072,36 @@ class RollbackJournal::Impl final {
   [[nodiscard]] Status AppendMainPage(JournalPageImage image) {
     if (mode_ == JournalMode::Off) {
       if (!active_) {
-        return std::unexpected(Misuse("rollback journal is not active"));
+        return std::unexpected(Error::Misuse("rollback journal is not active"));
       }
       return {};
     }
     if (mode_ == JournalMode::Memory) {
       if (!active_) {
-        return std::unexpected(Misuse("rollback journal is not active"));
+        return std::unexpected(Error::Misuse("rollback journal is not active"));
       }
       if (image.bytes.size() != info_.page_size.value()) {
-        return std::unexpected(Internal("coordinator supplied an invalid main-journal page image"));
+        return std::unexpected(
+            Error::Internal("coordinator supplied an invalid main-journal page image"));
       }
       if (image.page_number.value() == 0U ||
           image.page_number.value() == LockingPage(info_.page_size)) {
         return std::unexpected(
-            Internal("coordinator supplied an invalid main-journal page number"));
+            Error::Internal("coordinator supplied an invalid main-journal page number"));
       }
       return AppendMemoryRecord(mem_main_records_, mem_main_count_, image);
     }
     if (!active_ || main_file_ == nullptr || cohorts_.empty()) {
-      return std::unexpected(Misuse("rollback journal is not active"));
+      return std::unexpected(Error::Misuse("rollback journal is not active"));
     }
     if (image.bytes.size() != info_.page_size.value()) {
-      return std::unexpected(Internal("coordinator supplied an invalid main-journal page image"));
+      return std::unexpected(
+          Error::Internal("coordinator supplied an invalid main-journal page image"));
     }
     if (image.page_number.value() == 0U ||
         image.page_number.value() == LockingPage(info_.page_size)) {
-      return std::unexpected(Internal("coordinator supplied an invalid main-journal page number"));
+      return std::unexpected(
+          Error::Internal("coordinator supplied an invalid main-journal page number"));
     }
 
     if (cohorts_.back().published && !UseSafeAppend()) {
@@ -1121,7 +1117,7 @@ class RollbackJournal::Impl final {
 
     JournalCohort& target = cohorts_.back();
     if (target.record_count == std::numeric_limits<std::uint32_t>::max()) {
-      return std::unexpected(TooLarge("rollback-journal cohort record count is too large"));
+      return std::unexpected(Error::TooLarge("rollback-journal cohort record count is too large"));
     }
 
     const MutableByteView record = record_buffer_.mutable_view();
@@ -1147,19 +1143,19 @@ class RollbackJournal::Impl final {
   [[nodiscard]] Status Sync() {
     if (mode_ == JournalMode::Off) {
       if (!active_) {
-        return std::unexpected(Misuse("rollback journal is not active"));
+        return std::unexpected(Error::Misuse("rollback journal is not active"));
       }
       return {};
     }
     if (mode_ == JournalMode::Memory) {
       if (!active_) {
-        return std::unexpected(Misuse("rollback journal is not active"));
+        return std::unexpected(Error::Misuse("rollback journal is not active"));
       }
       mem_main_synced_count_ = mem_main_count_;
       return {};
     }
     if (!active_ || main_file_ == nullptr || cohorts_.empty()) {
-      return std::unexpected(Misuse("rollback journal is not active"));
+      return std::unexpected(Error::Misuse("rollback journal is not active"));
     }
     JournalCohort& current = cohorts_.back();
     const std::optional<SyncMode> file_sync = JournalFileSyncMode();
@@ -1213,20 +1209,22 @@ class RollbackJournal::Impl final {
   [[nodiscard]] Status AppendSavepointPage(JournalPageImage image) {
     if (mode_ == JournalMode::Off) {
       if (!active_) {
-        return std::unexpected(Misuse("rollback journal is not active"));
+        return std::unexpected(Error::Misuse("rollback journal is not active"));
       }
       return {};
     }
     if (mode_ == JournalMode::Memory) {
       if (!active_) {
-        return std::unexpected(Misuse("rollback journal is not active"));
+        return std::unexpected(Error::Misuse("rollback journal is not active"));
       }
       if (image.bytes.size() != info_.page_size.value()) {
-        return std::unexpected(Internal("coordinator supplied an invalid subjournal page image"));
+        return std::unexpected(
+            Error::Internal("coordinator supplied an invalid subjournal page image"));
       }
       if (image.page_number.value() == 0U ||
           image.page_number.value() == LockingPage(info_.page_size)) {
-        return std::unexpected(Internal("coordinator supplied an invalid subjournal page number"));
+        return std::unexpected(
+            Error::Internal("coordinator supplied an invalid subjournal page number"));
       }
       auto appended = AppendMemoryRecord(mem_sub_records_, mem_sub_count_, image);
       if (!appended.has_value()) {
@@ -1236,14 +1234,16 @@ class RollbackJournal::Impl final {
       return {};
     }
     if (!active_ || main_file_ == nullptr) {
-      return std::unexpected(Misuse("rollback journal is not active"));
+      return std::unexpected(Error::Misuse("rollback journal is not active"));
     }
     if (image.bytes.size() != info_.page_size.value()) {
-      return std::unexpected(Internal("coordinator supplied an invalid subjournal page image"));
+      return std::unexpected(
+          Error::Internal("coordinator supplied an invalid subjournal page image"));
     }
     if (image.page_number.value() == 0U ||
         image.page_number.value() == LockingPage(info_.page_size)) {
-      return std::unexpected(Internal("coordinator supplied an invalid subjournal page number"));
+      return std::unexpected(
+          Error::Internal("coordinator supplied an invalid subjournal page number"));
     }
 
     if (subjournal_buffer_.empty()) {
@@ -1268,7 +1268,7 @@ class RollbackJournal::Impl final {
 
   [[nodiscard]] Status CreateSavepoint(JournalSavepoint savepoint) {
     if (!active_) {
-      return std::unexpected(Misuse("rollback journal is not active"));
+      return std::unexpected(Error::Misuse("rollback journal is not active"));
     }
     try {
       savepoints_.push_back(SavepointBoundary{
@@ -1287,7 +1287,8 @@ class RollbackJournal::Impl final {
   [[nodiscard]] Status ReleaseSavepoint(JournalSavepointId savepoint, bool rewind_subjournal) {
     const std::optional<std::size_t> index = FindSavepoint(savepoint);
     if (!index.has_value()) {
-      return std::unexpected(Internal("rollback backend cannot find the released savepoint"));
+      return std::unexpected(
+          Error::Internal("rollback backend cannot find the released savepoint"));
     }
     if (rewind_subjournal) {
       const std::uint64_t record_count = savepoints_[*index].subjournal_record_count;
@@ -1297,7 +1298,8 @@ class RollbackJournal::Impl final {
       } else {
         const std::uint64_t record_size = info_.page_size.value() + kSubjournalRecordOverhead;
         if (record_count > std::numeric_limits<std::uint64_t>::max() / record_size) {
-          return std::unexpected(TooLarge("subjournal rewind offset overflows the file range"));
+          return std::unexpected(
+              Error::TooLarge("subjournal rewind offset overflows the file range"));
         }
         auto rewound = statement_journal_.Rewind(FileSize{record_count * record_size});
         if (!rewound.has_value()) {
@@ -1314,10 +1316,10 @@ class RollbackJournal::Impl final {
       JournalSavepoint savepoint) {
     if (mode_ == JournalMode::Off) {
       if (!active_) {
-        return std::unexpected(Misuse("rollback journal is not active"));
+        return std::unexpected(Error::Misuse("rollback journal is not active"));
       }
       if (!FindSavepoint(savepoint.id).has_value()) {
-        return std::unexpected(Internal("rollback backend cannot find the savepoint"));
+        return std::unexpected(Error::Internal("rollback backend cannot find the savepoint"));
       }
       return MemoryJournalPlayback::Open(mem_main_records_, nullptr, MemoryPlaybackRange{},
                                          JournalPlaybackInfo{
@@ -1328,11 +1330,11 @@ class RollbackJournal::Impl final {
     }
     if (mode_ == JournalMode::Memory) {
       if (!active_) {
-        return std::unexpected(Misuse("rollback journal is not active"));
+        return std::unexpected(Error::Misuse("rollback journal is not active"));
       }
       const std::optional<std::size_t> index = FindSavepoint(savepoint.id);
       if (!index.has_value()) {
-        return std::unexpected(Internal("rollback backend cannot find the savepoint"));
+        return std::unexpected(Error::Internal("rollback backend cannot find the savepoint"));
       }
       const SavepointBoundary& boundary = savepoints_[*index];
       return MemoryJournalPlayback::Open(
@@ -1351,11 +1353,11 @@ class RollbackJournal::Impl final {
           });
     }
     if (!active_ || main_file_ == nullptr) {
-      return std::unexpected(Misuse("rollback journal is not active"));
+      return std::unexpected(Error::Misuse("rollback journal is not active"));
     }
     const std::optional<std::size_t> index = FindSavepoint(savepoint.id);
     if (!index.has_value()) {
-      return std::unexpected(Internal("rollback backend cannot find the savepoint"));
+      return std::unexpected(Error::Internal("rollback backend cannot find the savepoint"));
     }
     const SavepointBoundary& boundary = savepoints_[*index];
     return RollbackSavepointPlayback::Open(
@@ -1377,7 +1379,7 @@ class RollbackJournal::Impl final {
   [[nodiscard]] Status CompleteSavepointPlayback(JournalSavepoint savepoint) {
     const std::optional<std::size_t> index = FindSavepoint(savepoint.id);
     if (!index.has_value()) {
-      return std::unexpected(Internal("rollback backend cannot complete the savepoint"));
+      return std::unexpected(Error::Internal("rollback backend cannot complete the savepoint"));
     }
     savepoints_.erase(savepoints_.begin() + static_cast<std::ptrdiff_t>(*index + 1U),
                       savepoints_.end());
@@ -1387,7 +1389,7 @@ class RollbackJournal::Impl final {
   [[nodiscard]] Result<std::unique_ptr<JournalPlayback>> OpenTransactionPlayback() {
     if (mode_ == JournalMode::Off) {
       if (!active_) {
-        return std::unexpected(Misuse("rollback journal is not active"));
+        return std::unexpected(Error::Misuse("rollback journal is not active"));
       }
       return MemoryJournalPlayback::Open(mem_main_records_, nullptr, MemoryPlaybackRange{},
                                          JournalPlaybackInfo{
@@ -1398,7 +1400,7 @@ class RollbackJournal::Impl final {
     }
     if (mode_ == JournalMode::Memory) {
       if (!active_) {
-        return std::unexpected(Misuse("rollback journal is not active"));
+        return std::unexpected(Error::Misuse("rollback journal is not active"));
       }
       return MemoryJournalPlayback::Open(mem_main_records_, nullptr,
                                          MemoryPlaybackRange{
@@ -1415,7 +1417,7 @@ class RollbackJournal::Impl final {
                                          });
     }
     if (!active_ || main_file_ == nullptr || cohorts_.empty()) {
-      return std::unexpected(Misuse("rollback journal is not active"));
+      return std::unexpected(Error::Misuse("rollback journal is not active"));
     }
     const std::optional<std::uint64_t> live_header_offset =
         cohorts_.back().published ? std::nullopt : std::optional{cohorts_.back().header_offset};
@@ -1431,10 +1433,10 @@ class RollbackJournal::Impl final {
 
   [[nodiscard]] Status PrepareHotRecovery() {
     if (terminal_failure_) {
-      return std::unexpected(Internal("rollback journal is in a terminal failure state"));
+      return std::unexpected(Error::Internal("rollback journal is in a terminal failure state"));
     }
     if (active_ || recovering_ || main_file_ != nullptr) {
-      return std::unexpected(Misuse("rollback journal is already active"));
+      return std::unexpected(Error::Misuse("rollback journal is already active"));
     }
     auto opened = vfs_->Open(journal_path_, FileOpenOptions{
                                                 .kind = FileKind::MainJournal,
@@ -1462,7 +1464,7 @@ class RollbackJournal::Impl final {
 
   [[nodiscard]] Result<std::unique_ptr<JournalPlayback>> OpenHotPlayback() {
     if (!recovering_ || main_file_ == nullptr) {
-      return std::unexpected(Misuse("hot-journal recovery is not prepared"));
+      return std::unexpected(Error::Misuse("hot-journal recovery is not prepared"));
     }
     return RollbackMainPlayback::Open(*main_file_, *vfs_, JournalPlaybackKind::HotRecovery,
                                       MainPlaybackOptions{
@@ -1495,7 +1497,7 @@ class RollbackJournal::Impl final {
       return {};
     }
     if ((!active_ && !recovering_) || main_file_ == nullptr) {
-      return std::unexpected(Misuse("rollback journal is not active"));
+      return std::unexpected(Error::Misuse("rollback journal is not active"));
     }
     const bool was_recovering = recovering_;
     statement_journal_.Close();
@@ -1592,7 +1594,7 @@ class RollbackJournal::Impl final {
 
   [[nodiscard]] Status StartCohort(std::uint64_t header_offset) {
     if (main_file_ == nullptr) {
-      return std::unexpected(Internal("rollback journal has no main file"));
+      return std::unexpected(Error::Internal("rollback journal has no main file"));
     }
 
     std::array<std::byte, sizeof(std::uint32_t)> random_seed{};
@@ -1733,7 +1735,7 @@ Result<std::unique_ptr<RollbackJournal>> RollbackJournal::Create(Vfs& vfs,
                                                                  RollbackJournalOptions options) {
   try {
     if (!IsValidPageSize(options.legacy_page_size)) {
-      return std::unexpected(Misuse(
+      return std::unexpected(Error::Misuse(
           "legacy rollback-journal page size must be a power of two from 512 through 65536"));
     }
     auto effective_sector = ResolveRollbackJournalSectorSize(database_properties);

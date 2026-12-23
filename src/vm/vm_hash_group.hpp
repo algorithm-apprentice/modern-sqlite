@@ -20,15 +20,11 @@
 #include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
+#include "vm_hash_common.hpp"
 
 namespace modern_sqlite::vm_detail {
 
-enum class HashGroupCollationKind : std::uint8_t {
-  Binary = 0,
-  NoCase = 1,
-  RTrim = 2,
-  Custom = 3,
-};
+using HashGroupCollationKind = HashKeyCollationKind;
 
 struct ResolvedHashGroupKeyColumn {
   const Collation* collation = nullptr;
@@ -237,33 +233,11 @@ class RuntimeHashGroup final {
   void Close() noexcept;
 
   [[nodiscard]] static std::uint64_t HashBinaryBytes(std::string_view bytes) noexcept {
-    constexpr std::uint64_t kMul = 0x9e3779b97f4a7c15ULL;
-    std::uint64_t h = 0xcbf29ce484222325ULL ^ (static_cast<std::uint64_t>(bytes.size()) * kMul);
-    const char* p = bytes.data();
-    std::size_t rem = bytes.size();
-    while (rem >= 8U) {
-      std::uint64_t w = 0U;
-      std::memcpy(&w, p, 8U);
-      h ^= w;
-      h = (h ^ (h >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-      p += 8U;
-      rem -= 8U;
-    }
-    if (rem != 0U) {
-      std::uint64_t tail = 0U;
-      std::memcpy(&tail, p, rem);
-      h ^= tail;
-      h = (h ^ (h >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-    }
-    return h ^ (h >> 31U);
+    return HashBinaryBytes64(bytes);
   }
 
   [[nodiscard]] static constexpr std::uint64_t MixInt64(std::int64_t value) noexcept {
-    auto x = static_cast<std::uint64_t>(value);
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31U);
+    return MixHashInt64(value);
   }
 
  private:

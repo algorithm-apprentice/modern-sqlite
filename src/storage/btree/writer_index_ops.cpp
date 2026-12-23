@@ -16,17 +16,7 @@
 #include "writer_internal.hpp"
 
 namespace modern_sqlite {
-namespace {
-
-[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
-
-[[nodiscard]] Error Corruption(std::string_view message) noexcept {
-  return Error::Corruption(message);
-}
-
-[[nodiscard]] Error NotFound(std::string_view message) noexcept { return Error::NotFound(message); }
-
-}  // namespace
+namespace {}  // namespace
 
 using btree_internal::TryEncodeIndexRecordStack;
 using btree_internal::ValidateIndexWriterHandle;
@@ -56,7 +46,7 @@ Result<std::optional<std::int64_t>> IndexBtreeWriter::FindPrefixRowId(
     return std::unexpected(std::move(valid.error()));
   }
   if (key.empty() || key.size() >= comparison_info_.columns().size()) {
-    return std::unexpected(Misuse("index prefix does not match comparison metadata"));
+    return std::unexpected(Error::Misuse("index prefix does not match comparison metadata"));
   }
   auto cursor = IndexBtreeCursor::Open(core_->database(), root_page_, comparison_info_);
   if (!cursor.has_value()) {
@@ -85,7 +75,7 @@ Result<std::optional<std::int64_t>> IndexBtreeWriter::FindPrefixRowId(
     return std::unexpected(std::move(record.error()));
   }
   if (record->field_count() != comparison_info_.columns().size()) {
-    return std::unexpected(Corruption("index record field count does not match metadata"));
+    return std::unexpected(Error::Corruption("index record field count does not match metadata"));
   }
   auto field = record->field(record->field_count() - 1U);
   if (!field.has_value()) {
@@ -93,7 +83,7 @@ Result<std::optional<std::int64_t>> IndexBtreeWriter::FindPrefixRowId(
   }
   const std::optional<std::int64_t> rowid = field->integer_value();
   if (!rowid.has_value()) {
-    return std::unexpected(Corruption("index record rowid suffix is not an integer"));
+    return std::unexpected(Error::Corruption("index record rowid suffix is not an integer"));
   }
   return rowid;
 }
@@ -141,7 +131,7 @@ Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
     return valid;
   }
   if (values.size() != comparison_info_.columns().size()) {
-    return std::unexpected(Misuse("index values do not match comparison metadata"));
+    return std::unexpected(Error::Misuse("index values do not match comparison metadata"));
   }
   auto record = EncodeRecord(values, core_->record_options());
   if (!record.has_value()) {
@@ -164,7 +154,7 @@ Status IndexBtreeWriter::InsertSlow(std::span<const SqlValue> values) {
     return valid;
   }
   if (values.size() != comparison_info_.columns().size()) {
-    return std::unexpected(Misuse("index values do not match comparison metadata"));
+    return std::unexpected(Error::Misuse("index values do not match comparison metadata"));
   }
   const bool allow_const = core_->record_options().schema_format >= DatabaseSchemaFormat::Four;
   if (const ByteView rec_view =
@@ -239,7 +229,7 @@ class IndexBtreeAppendCursor::Impl final : public btree_internal::RetainedMutati
     }
     auto& cursor = (*impl)->cursor_;
     if (!cursor.has_value()) {
-      return std::unexpected(Misuse("retained append cursor was not initialized"));
+      return std::unexpected(Error::Misuse("retained append cursor was not initialized"));
     }
     auto prepared = cursor->BeginIndexAppend();
     if (!prepared.has_value()) {
@@ -272,7 +262,7 @@ IndexBtreeAppendCursor::~IndexBtreeAppendCursor() = default;
 
 Status IndexBtreeAppendCursor::AppendSorted(const RecordView& record) {
   if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("index append cursor is moved from"));
+    return std::unexpected(Error::Misuse("index append cursor is moved from"));
   }
   auto valid = impl_->Validate();
   if (!valid.has_value()) {
@@ -280,7 +270,8 @@ Status IndexBtreeAppendCursor::AppendSorted(const RecordView& record) {
   }
   if (impl_->core_->record_options().schema_format == RecordSchemaFormat::Four) {
     if (record.field_count() != impl_->cursor_->IndexColumns().size()) {
-      return std::unexpected(Misuse("index append record does not match its physical metadata"));
+      return std::unexpected(
+          Error::Misuse("index append record does not match its physical metadata"));
     }
     auto fast = impl_->cursor_->TryFastAppendIndexLeaf(record.encoded());
     if (!fast.has_value()) {
@@ -298,7 +289,8 @@ Status IndexBtreeAppendCursor::AppendSorted(const RecordView& record) {
     return std::unexpected(std::move(checked.error()));
   }
   if (checked->field_count() != impl_->cursor_->IndexColumns().size()) {
-    return std::unexpected(Misuse("index append record does not match its physical metadata"));
+    return std::unexpected(
+        Error::Misuse("index append record does not match its physical metadata"));
   }
   auto fast = impl_->cursor_->TryFastAppendIndexLeaf(checked->encoded());
   if (!fast.has_value()) {
@@ -315,7 +307,7 @@ Status IndexBtreeAppendCursor::AppendSorted(const RecordView& record) {
 Status IndexBtreeAppendCursor::AppendSortedEncoded(ByteView encoded,
                                                    std::size_t expected_field_count) {
   if (impl_ == nullptr || !impl_->cursor_.has_value()) {
-    return std::unexpected(Misuse("index append cursor is moved from"));
+    return std::unexpected(Error::Misuse("index append cursor is moved from"));
   }
   auto valid = impl_->Validate();
   if (!valid.has_value()) {
@@ -349,7 +341,7 @@ Result<bool> IndexBtreeWriter::ContainsEncoded(ByteView key) {
   }
   if (key_view->field_count() < comparison_info_.columns().size()) {
     return std::unexpected(
-        Misuse("encoded index key has fewer fields than its comparison metadata"));
+        Error::Misuse("encoded index key has fewer fields than its comparison metadata"));
   }
   auto scoped_owner = core_->BorrowMutationPageOwner();
   btree_internal::MutationPageOwner& owner = scoped_owner.get();
@@ -375,7 +367,8 @@ Status IndexBtreeWriter::ReplaceEncoded(ByteView record) {
     return std::unexpected(std::move(record_view.error()));
   }
   if (record_view->field_count() < comparison_info_.columns().size()) {
-    return std::unexpected(Misuse("encoded index record has fewer fields than its comparison key"));
+    return std::unexpected(
+        Error::Misuse("encoded index record has fewer fields than its comparison key"));
   }
   auto scoped_owner = core_->BorrowMutationPageOwner();
   btree_internal::MutationPageOwner& owner = scoped_owner.get();
@@ -389,7 +382,7 @@ Status IndexBtreeWriter::ReplaceEncoded(ByteView record) {
     return std::unexpected(std::move(seek.error()));
   }
   if (!seek->exact) {
-    return std::unexpected(NotFound("encoded index key does not exist"));
+    return std::unexpected(Error::NotFound("encoded index key does not exist"));
   }
   auto replaced = cursor->InsertIndexRecord(record, btree_internal::BtreeInsertMode::Replace,
                                             scratch, core_->workspace());
@@ -426,7 +419,7 @@ Result<bool> IndexBtreeWriter::DeleteSlow(std::span<const SqlValue> values) {
     return std::unexpected(std::move(valid.error()));
   }
   if (values.size() != comparison_info_.columns().size()) {
-    return std::unexpected(Misuse("index values do not match comparison metadata"));
+    return std::unexpected(Error::Misuse("index values do not match comparison metadata"));
   }
   auto scoped_owner = core_->BorrowMutationPageOwner();
   btree_internal::MutationPageOwner& owner = scoped_owner.get();

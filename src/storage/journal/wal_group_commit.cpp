@@ -17,51 +17,21 @@
 #include <vector>
 
 #include "modern_sqlite/storage/journal/wal.hpp"
+#include "wal_internal.hpp"
 
 namespace modern_sqlite {
 
 namespace {
 
+using wal_detail::AtomicLoadU32;
+using wal_detail::IsAllZeroSalt;
+using wal_detail::IsFlagInterrupted;
+using wal_detail::RegionCapacity;
+using wal_detail::RegionPgnoByteOffset;
+
 constexpr std::size_t kMaxTrackedOtherPages = 256U;
 constexpr std::size_t kMaxCoalescedBatchFrames = 64U;
 constexpr std::uint32_t kMaxLockYieldSpins = 32U;
-
-[[nodiscard]] Error Busy(const char* message) { return Error::Create(ErrorCode::Busy, message); }
-
-[[nodiscard]] Error Misuse(const char* message) {
-  return Error::Create(ErrorCode::Misuse, message);
-}
-
-[[nodiscard]] Error Full(const char* message) { return Error::Create(ErrorCode::Full, message); }
-
-[[nodiscard]] Error Interrupted(const char* message) {
-  return Error::Create(ErrorCode::Interrupted, message);
-}
-
-[[nodiscard]] bool IsFlagInterrupted(const std::atomic<bool>* flag) noexcept {
-  return flag != nullptr && flag->load(std::memory_order_acquire);
-}
-
-[[nodiscard]] bool IsAllZeroSalt(const std::array<std::byte, 8>& salt) noexcept {
-  return std::ranges::all_of(salt, [](std::byte b) { return b == std::byte{0}; });
-}
-
-[[nodiscard]] std::size_t RegionPgnoByteOffset(SharedMemoryRegionIndex region,
-                                               std::uint32_t slot_one_based) noexcept {
-  const std::size_t base = region.value() == 0U ? kWalIndexTotalHdrSize : 0U;
-  return base + (static_cast<std::size_t>(slot_one_based - 1U) * sizeof(std::uint32_t));
-}
-
-[[nodiscard]] std::uint32_t RegionCapacity(std::uint32_t region) noexcept {
-  return region == 0U ? kWalHashtableNPageOne : kWalHashtableNPage;
-}
-
-[[nodiscard]] std::uint32_t AtomicLoadU32(
-    MutableByteView region, ByteOffset byte_offset,
-    std::memory_order order = std::memory_order_relaxed) noexcept {
-  auto* const slot = reinterpret_cast<std::uint32_t*>(region.data() + byte_offset.value());
-  return std::atomic_ref<std::uint32_t>{*slot}.load(order);
-}
 
 [[nodiscard]] std::optional<SyncMode> MergeSyncMode(std::optional<SyncMode> lhs,
                                                     std::optional<SyncMode> rhs) noexcept {
@@ -227,7 +197,7 @@ Wal::GroupCommitQueue::AcquireLeadershipOrCompleteFollower(
 
   while (true) {
     if (IsFlagInterrupted(request.interrupt_flag)) {
-      return std::unexpected(Interrupted("concurrent commit was interrupted"));
+      return std::unexpected(Error::Interrupted("concurrent commit was interrupted"));
     }
 
     bool promoted_attempt = false;
@@ -329,7 +299,7 @@ Wal::GroupCommitQueue::AcquireLeadershipOrCompleteFollower(
         }
         const bool retry = (*request.busy_handler)(busy_attempts);
         if (IsFlagInterrupted(request.interrupt_flag)) {
-          return std::unexpected(Interrupted("concurrent commit was interrupted"));
+          return std::unexpected(Error::Interrupted("concurrent commit was interrupted"));
         }
         if (retry) {
           if (busy_attempts < std::numeric_limits<std::uint32_t>::max()) {
@@ -367,7 +337,7 @@ void Wal::GroupCommitQueue::ValidateBatch(Wal& wal, const WalIndexHeader& live,
           live.big_endian_checksum != snap.big_endian_checksum || salt_broken ||
           live.page_count == 0U || live.page_count < req.snapshot_page_count) {
         entry->outcome =
-            std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+            std::unexpected(Error::Busy("concurrent transaction conflict (snapshot out of date)"));
         rejected = true;
       } else if (live.page_count != req.snapshot_page_count) {
         // Database size grew since this snapshot; delegate to solo path for Page 1 verification.
@@ -388,8 +358,8 @@ void Wal::GroupCommitQueue::ValidateBatch(Wal& wal, const WalIndexHeader& live,
             break;
           }
           if (mapped->empty()) {
-            entry->outcome =
-                std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+            entry->outcome = std::unexpected(
+                Error::Busy("concurrent transaction conflict (snapshot out of date)"));
             rejected = true;
             break;
           }
@@ -404,15 +374,15 @@ void Wal::GroupCommitQueue::ValidateBatch(Wal& wal, const WalIndexHeader& live,
             const std::uint32_t pgno =
                 AtomicLoadU32(*mapped, ByteOffset{pgno_offset}, std::memory_order_acquire);
             if (pgno == 0U) {
-              entry->outcome =
-                  std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+              entry->outcome = std::unexpected(
+                  Error::Busy("concurrent transaction conflict (snapshot out of date)"));
               rejected = true;
               break;
             }
             if (pgno == 1U) {
               if (req.read_page1 || req.dirty_page1 || req.image_size_changed) {
-                entry->outcome =
-                    std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+                entry->outcome = std::unexpected(
+                    Error::Busy("concurrent transaction conflict (snapshot out of date)"));
               } else {
                 // Page 1 changed without touching our read set; let solo path verify schema
                 // compatibility against Page 1 header.
@@ -422,8 +392,8 @@ void Wal::GroupCommitQueue::ValidateBatch(Wal& wal, const WalIndexHeader& live,
               break;
             }
             if (PageConflictsWithRequest(req, PageNumber{pgno})) {
-              entry->outcome =
-                  std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+              entry->outcome = std::unexpected(
+                  Error::Busy("concurrent transaction conflict (snapshot out of date)"));
               rejected = true;
               break;
             }
@@ -455,8 +425,8 @@ void Wal::GroupCommitQueue::ValidateBatch(Wal& wal, const WalIndexHeader& live,
       if (!rejected) {
         for (const PageNumber pg : out.batch_written_pages) {
           if (PageConflictsWithRequest(req, pg)) {
-            entry->outcome =
-                std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+            entry->outcome = std::unexpected(
+                Error::Busy("concurrent transaction conflict (snapshot out of date)"));
             rejected = true;
             break;
           }
@@ -464,13 +434,13 @@ void Wal::GroupCommitQueue::ValidateBatch(Wal& wal, const WalIndexHeader& live,
       }
       if (!rejected) {
         if (req.frames.size() > std::numeric_limits<std::uint32_t>::max() - out.running_max_frame) {
-          entry->outcome = std::unexpected(Full("WAL frame count exceeds 32-bit limit"));
+          entry->outcome = std::unexpected(Error::Full("WAL frame count exceeds 32-bit limit"));
           rejected = true;
         } else {
           for (const WalFrameWrite& fw : req.frames) {
             if (fw.bytes.size() != wal.page_size_.value()) {
               entry->outcome =
-                  std::unexpected(Misuse("WAL frame payload size does not match page size"));
+                  std::unexpected(Error::Misuse("WAL frame payload size does not match page size"));
               rejected = true;
               break;
             }
@@ -685,17 +655,18 @@ Result<WalConcurrentGroupCommitResult> Wal::CommitConcurrentGrouped(
     return std::unexpected(Error::Create(ErrorCode::ReadOnly, "cannot write on a read-only WAL"));
   }
   if (read_lock_ < 0) {
-    return std::unexpected(Misuse("WAL concurrent commit requires an active read transaction"));
+    return std::unexpected(
+        Error::Misuse("WAL concurrent commit requires an active read transaction"));
   }
   if (write_lock_) {
-    return std::unexpected(Misuse("WAL write transaction is already active"));
+    return std::unexpected(Error::Misuse("WAL write transaction is already active"));
   }
   if (request.frames.empty() || request.dirty_page1 || request.image_size_changed ||
       read_lock_ == 0 || shm_regions_.empty() || shm_regions_[0].empty()) {
     return WalConcurrentGroupCommitResult{.fallback_solo = true};
   }
   if (IsFlagInterrupted(request.interrupt_flag)) {
-    return std::unexpected(Interrupted("concurrent commit was interrupted"));
+    return std::unexpected(Error::Interrupted("concurrent commit was interrupted"));
   }
 
   const std::shared_ptr<GroupCommitQueue> queue = EnsureGroupCommitQueue();
@@ -805,7 +776,7 @@ Result<WalConcurrentGroupCommitResult> Wal::CommitConcurrentGrouped(
   const std::uint16_t leader_encoded_page_size = EncodeWalIndexPageSize(page_size_);
 
   if (live != live_copy || !ValidateWalIndexHeader(live)) {
-    const Error conflict = Busy("concurrent transaction conflict (snapshot out of date)");
+    const Error conflict = Error::Busy("concurrent transaction conflict (snapshot out of date)");
     for (PendingEntry* const entry : batch) {
       entry->outcome = std::unexpected(conflict);
     }
