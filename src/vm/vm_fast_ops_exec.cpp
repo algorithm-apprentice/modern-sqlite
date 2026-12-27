@@ -390,7 +390,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
                       : tbl->TrySeekEqualLocalFast(SqlValueAccess::Integer(key), seek_res);
         if (seek_ok) [[likely]] {
           if (!peek_only && any_peek_used) {
-            fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+            BumpFastRowEpoch();
           }
           if (!seek_res.found) {
             if constexpr (IsEqual) {
@@ -1065,7 +1065,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           return false;
         }
         if (any_peek_used) {
-          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          BumpFastRowEpoch();
         }
         SyncExternalCursorInvalidation();
         continue;
@@ -1212,7 +1212,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           return false;
         }
         if (any_peek_used) {
-          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          BumpFastRowEpoch();
         }
         SyncExternalCursorInvalidation();
         continue;
@@ -1390,7 +1390,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         if (!ExecFastOrigDispatch(op, step_instruction_count)) {
           return false;
         }
-        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        BumpFastRowEpoch();
         SyncExternalCursorInvalidation();
         continue;
       }
@@ -1453,35 +1453,13 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           return fail_step(op.orig_pc, std::move(advanced.error()));
         }
         if (!pure_hg) {
-          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-          SyncExternalCursorInvalidation();
-          RefreshActiveWriteSession();
+          InvalidateFastRowEpochAndRefresh();
         }
         if ((op.flags & vm_detail::kFastOpFlagHashGroupDeferOverflow) != 0U) {
           deferred_sum_overflow_ = *advanced && rt.current_group_overflowed();
         }
         if (*advanced) {
           break;
-        }
-        continue;
-      }
-      case FastOpCode::CheckHashJoin: {
-        step_instruction_count += op.c;
-        const vm_detail::RuntimeHashJoin& rt = vm_detail::VerifiedOpen(hash_joins_[op.a]);
-        if (rt.is_sealed()) {
-          if (rt.is_empty()) {
-            if ((op.flags & vm_detail::kFastOpFlagCheckHashJoinEmptyBack) != 0U &&
-                interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed))
-                [[unlikely]] {
-              return FailFastInterrupted(op.orig_pc, step_instruction_count);
-            }
-            pc = ops + op.d;
-          } else {
-            if (IsBackwardInterrupted(op)) [[unlikely]] {
-              return FailFastInterrupted(op.orig_pc, step_instruction_count);
-            }
-            pc = ops + op.b;
-          }
         }
         continue;
       }
@@ -1550,9 +1528,6 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         }
         continue;
       }
-      case FastOpCode::NullHashJoin:
-        vm_detail::VerifiedOpen(hash_joins_[op.a]).SetNullRow(op.flags != 0U);
-        continue;
       case FastOpCode::SeekRowIdEqual:
         if (const auto act = exec_seek_rowid.template operator()<true>(op);
             act == FastExecAction::JumpD) {
@@ -1578,9 +1553,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           return fail_step(op.orig_pc, std::move(inserted.error()));
         }
         if (!pure_rel) {
-          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-          SyncExternalCursorInvalidation();
-          RefreshActiveWriteSession();
+          InvalidateFastRowEpochAndRefresh();
         }
         if (duplicate) {
           break;
@@ -1600,15 +1573,6 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         }
         if (jumped) {
           break;
-        }
-        continue;
-      }
-      case FastOpCode::SealRelation:
-      case FastOpCode::ResetRelation: {
-        step_instruction_count += op.b;
-        bool jumped = false;
-        if (!ExecFastColdRelationOp(op, step_instruction_count, jumped)) {
-          return false;
         }
         continue;
       }
@@ -1701,9 +1665,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           }
         }
         if (!pure_srt) {
-          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-          SyncExternalCursorInvalidation();
-          RefreshActiveWriteSession();
+          InvalidateFastRowEpochAndRefresh();
         }
         continue;
       }
@@ -1789,9 +1751,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           return fail_step(op.orig_pc, std::move(advanced.error()));
         }
         if (!pure_srt) {
-          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-          SyncExternalCursorInvalidation();
-          RefreshActiveWriteSession();
+          InvalidateFastRowEpochAndRefresh();
         }
         if (*advanced) {
           break;
@@ -1821,9 +1781,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           return fail_step(op.orig_pc, std::move(outcome.error()));
         }
         if (!pure_rel) {
-          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-          SyncExternalCursorInvalidation();
-          RefreshActiveWriteSession();
+          InvalidateFastRowEpochAndRefresh();
         }
         if (*outcome == 1U) {
           if ((op.flags & vm_detail::kFastOpFlagProbeRelFoundBack) != 0U &&
@@ -1924,9 +1882,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           return fail_step(op.orig_pc, std::move(rejected.error()));
         }
         if (!pure_topn) {
-          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-          SyncExternalCursorInvalidation();
-          RefreshActiveWriteSession();
+          InvalidateFastRowEpochAndRefresh();
         }
         if (*rejected) {
           break;
@@ -1944,9 +1900,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           return fail_step(op.orig_pc, std::move(inserted.error()));
         }
         if (!pure_topn) {
-          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-          SyncExternalCursorInvalidation();
-          RefreshActiveWriteSession();
+          InvalidateFastRowEpochAndRefresh();
         }
         continue;
       }
@@ -2020,7 +1974,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
                   : active_write_session_->TryDeleteIndexFast(rt.fast_root, vals,
                                                               *rt.cached_index_info);
           if (st == IndexFastMutationStatus::Done) [[likely]] {
-            fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+            BumpFastRowEpoch();
             if (!cursors_.empty()) {
               SyncExternalCursorInvalidation();
             }
@@ -2035,8 +1989,9 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
                                     ? "UNIQUE constraint failed"
                                     : "old index key does not exist");
           }
-        } else {
-          if (op.op != FastOpCode::OpenWrite && op.op != FastOpCode::CheckInsertRowId) {
+        } else if (op.op != FastOpCode::OpenWrite && op.op != FastOpCode::InsertIndex &&
+                   op.op != FastOpCode::DeleteIndex) {
+          if (op.op != FastOpCode::CheckInsertRowId) {
             flush_active_batch();
           }
           const FastHandledOutcome outcome = ExecFastTryWriteOp(op, step_instruction_count);
@@ -2083,7 +2038,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         program_counter_ = op.orig_pc + 1U;
         FlushInstructionCounters(step_instruction_count);
         column_cache_counter_ = (column_cache_counter_ + 2U) | 1U;
-        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        BumpFastRowEpoch();
         has_last_table_leaf_hint_ = false;
         row_first_ = op.a;
         row_count_ = op.b;

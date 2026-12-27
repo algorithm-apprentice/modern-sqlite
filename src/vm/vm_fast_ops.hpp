@@ -98,8 +98,6 @@ enum class FastOpCode : std::uint8_t {
   InsertRelation,
   DeleteRelation,
   PopRelation,
-  SealRelation,
-  ResetRelation,
   RewindRelation,
   ContainsRelation,
   CheckRelationMembership,
@@ -118,12 +116,10 @@ enum class FastOpCode : std::uint8_t {
   StepHashGroup,
   ReadHashGroupField,
   NextHashGroup,
-  CheckHashJoin,
   BuildHashJoin,
   ProbeHashJoin,
   NextHashJoin,
   ReadHashJoinField,
-  NullHashJoin,
   OpenWrite,
   CloseWrite,
   ResolveInsertRowId,
@@ -145,7 +141,6 @@ enum class FastOpCode : std::uint8_t {
 
 inline constexpr std::uint8_t kFastOpFlagBackward = 0x01U;
 inline constexpr std::uint8_t kFastOpFlagHashJoinPure = 0x02U;
-inline constexpr std::uint8_t kFastOpFlagCheckHashJoinEmptyBack = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagSeekPeekOnly = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagSeekIndexLe = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagSeekIndexGt = 0x04U;

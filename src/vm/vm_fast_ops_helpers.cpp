@@ -487,7 +487,7 @@ std::uint8_t Vm::Impl::ExecFastSeekIndex1(const FastOp& op, bool& any_peek_used)
       return 2U;
     }
     if (!peek_only && any_peek_used) {
-      fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+      BumpFastRowEpoch();
     }
     if (!seek_res.found) {
       return 1U;
@@ -788,7 +788,7 @@ bool Vm::Impl::ExecFastOrigJumpFallback(const FastOp& op, std::uint64_t step_cou
   if (!ExecFastOrigDispatch(op, step_count)) {
     return false;
   }
-  fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+  BumpFastRowEpoch();
   SyncExternalCursorInvalidation();
   jumped_out = (program_counter_ != op.orig_pc + 1U);
   return true;
@@ -799,7 +799,7 @@ bool Vm::Impl::ExecFastOrigCursorStepFallback(const FastOp& op, std::uint64_t st
   if (!ExecFastOrigDispatch(op, step_count)) {
     return false;
   }
-  fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+  BumpFastRowEpoch();
   SyncExternalCursorInvalidation();
   return true;
 }
@@ -814,7 +814,7 @@ bool Vm::Impl::ExecFastMaterializeDeferredPeek(RuntimeCursor& crt, FastStepLoc l
     if (!found.has_value()) {
       return FailFastStep(loc.orig_pc, std::move(found.error()), loc.step_count);
     }
-    fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    BumpFastRowEpoch();
   } else if (auto* idx = std::get_if<IndexBtreeCursor>(&crt.storage); idx != nullptr) {
     const std::size_t first = crt.deferred_peek_key_first;
     const std::size_t count = crt.deferred_peek_key_count;
@@ -825,7 +825,7 @@ bool Vm::Impl::ExecFastMaterializeDeferredPeek(RuntimeCursor& crt, FastStepLoc l
       if (!found.has_value()) {
         return FailFastStep(loc.orig_pc, std::move(found.error()), loc.step_count);
       }
-      fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+      BumpFastRowEpoch();
     }
   }
   return true;
@@ -942,9 +942,7 @@ bool Vm::Impl::ExecFastPatchedCompare(const FastOp& op, std::uint64_t step_count
     return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
   }
   if (!IsBuiltinCollation(resolved_collations_[patched.collation.value()])) {
-    fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-    SyncExternalCursorInvalidation();
-    RefreshActiveWriteSession();
+    InvalidateFastRowEpochAndRefresh();
   }
   return true;
 }
@@ -961,9 +959,7 @@ bool Vm::Impl::ExecFastPatchedCompareJump(const FastOp& op, std::uint64_t step_c
     return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
   }
   if (!IsBuiltinCollation(resolved_collations_[patched.collation.value()])) {
-    fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-    SyncExternalCursorInvalidation();
-    RefreshActiveWriteSession();
+    InvalidateFastRowEpochAndRefresh();
   }
   const SqlValue& out_val = registers_[patched.output.value()];
   if (out_val.type() == SqlValueType::Null) {
@@ -999,7 +995,7 @@ bool Vm::Impl::ExecFastReadFieldFallback(const FastOp& op, std::uint64_t step_co
     return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
   }
   if (any_peek_used) {
-    fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    BumpFastRowEpoch();
   }
   SyncExternalCursorInvalidation();
   if ((op.flags & vm_detail::kFastOpFlagReadFieldRealAffinity) != 0U) {
@@ -1030,7 +1026,7 @@ bool Vm::Impl::ExecFastOpenOrNullRowFallback(const FastOp& op, std::uint64_t ste
   if (!res.has_value()) {
     return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
   }
-  fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+  BumpFastRowEpoch();
   SyncExternalCursorInvalidation();
   return true;
 }
@@ -1049,7 +1045,7 @@ bool Vm::Impl::ExecFastFallbackOrig(const FastOp& op, std::uint64_t step_count, 
   if (!IsPureValueInstruction(orig_kind)) {
     if (any_peek_used ||
         (orig_kind != InstructionKind::ReadField && orig_kind != InstructionKind::ReadRowId)) {
-      fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+      BumpFastRowEpoch();
     }
     SyncExternalCursorInvalidation();
   }
