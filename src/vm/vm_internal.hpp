@@ -113,7 +113,7 @@ struct Vm::Impl {
       pending_fast_error_.reset();
       return err;
     }
-    return vm_detail::VmError(ErrorCode::Internal, "missing pending VM error");
+    return Error::Create(ErrorCode::Internal, "missing pending VM error");
   }
   [[nodiscard]] bool FailFast(Error error) noexcept {
     ClearExecution();

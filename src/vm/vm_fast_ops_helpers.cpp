@@ -30,7 +30,6 @@ using vm_detail::IsPureValueInstruction;
 using vm_detail::kFastOpFlagCallColUseCache;
 using vm_detail::RuntimeCursor;
 using vm_detail::ValueByteSize;
-using vm_detail::VmError;
 }  // namespace
 
 Status Vm::Impl::ExecFastApplyAffinity(const FastOp& op) {
@@ -78,7 +77,8 @@ Status Vm::Impl::ExecFastApplyAffinity(const FastOp& op) {
   try {
     SqlValue converted = modern_sqlite::ApplyAffinity(src.Clone(), affinity);
     if (ValueByteSize(converted) > limits_.maximum_value_bytes) {
-      return std::unexpected(VmError(ErrorCode::TooLarge, "value exceeds the configured VM limit"));
+      return std::unexpected(
+          Error::Create(ErrorCode::TooLarge, "value exceeds the configured VM limit"));
     }
     regs[op.c] = std::move(converted);
     return {};
@@ -760,7 +760,7 @@ bool Vm::Impl::FailStepCode(std::uint32_t next_pc, ErrorCode code, std::uint64_t
                             const char* message) {
   program_counter_ = next_pc;
   FlushInstructionCounters(step_count);
-  return FailFast(VmError(code, message));
+  return FailFast(Error::Create(code, message));
 }
 
 bool Vm::Impl::FailFastInterrupted(std::uint32_t orig_pc, std::uint64_t step_count) {
@@ -857,9 +857,9 @@ bool Vm::Impl::ExecFastCopyFlatValue(const FastOp& op, std::uint64_t step_instru
   if (src.type() == SqlValueType::Text) {
     const Utf8View tv = SqlValueAccess::Text(src);
     if (tv.bytes().size() > limits_.maximum_value_bytes) {
-      return FailFastStep(op.orig_pc,
-                          VmError(ErrorCode::TooLarge, "record field exceeds the VM value limit"),
-                          step_instruction_count);
+      return FailFastStep(
+          op.orig_pc, Error::Create(ErrorCode::TooLarge, "record field exceeds the VM value limit"),
+          step_instruction_count);
     }
     auto copied = SqlValueAccess::CopyText(dst, tv);
     if (!copied.has_value()) {
@@ -869,9 +869,9 @@ bool Vm::Impl::ExecFastCopyFlatValue(const FastOp& op, std::uint64_t step_instru
   }
   const ByteView bv = SqlValueAccess::Blob(src);
   if (bv.size() > limits_.maximum_value_bytes) {
-    return FailFastStep(op.orig_pc,
-                        VmError(ErrorCode::TooLarge, "record field exceeds the VM value limit"),
-                        step_instruction_count);
+    return FailFastStep(
+        op.orig_pc, Error::Create(ErrorCode::TooLarge, "record field exceeds the VM value limit"),
+        step_instruction_count);
   }
   auto copied = SqlValueAccess::CopyBlob(dst, bv);
   if (!copied.has_value()) {
@@ -1064,7 +1064,7 @@ bool Vm::Impl::ExecFastFallbackOrig(const FastOp& op, std::uint64_t step_count, 
   if (program_counter_ <= op.orig_pc && interrupt_flag_ != nullptr &&
       interrupt_flag_->load(std::memory_order_relaxed)) [[unlikely]] {
     FlushInstructionCounters(step_count);
-    return FailFast(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
+    return FailFast(Error::Create(ErrorCode::Interrupted, "VM execution was interrupted"));
   }
   return true;
 }

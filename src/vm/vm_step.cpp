@@ -20,7 +20,6 @@ using vm_detail::RuntimeAggregate;
 using vm_detail::RuntimeCursor;
 using vm_detail::TruthValue;
 using vm_detail::VerifiedOpen;
-using vm_detail::VmError;
 
 template <InstructionKind Kind, typename ExpectedOp>
 consteval bool CheckInstructionKindAlignment() noexcept {
@@ -90,11 +89,13 @@ Result<VmStep> Vm::Impl::Step() {
 bool Vm::Impl::StepFast(VmStep& step_out) {
   pending_fast_error_.reset();
   if (state_ != VmState::Ready && state_ != VmState::Row) {
-    pending_fast_error_ = VmError(ErrorCode::Misuse, "the VM cannot step from its current state");
+    pending_fast_error_ =
+        Error::Create(ErrorCode::Misuse, "the VM cannot step from its current state");
     return false;
   }
   if (pager_ == nullptr) {
-    pending_fast_error_ = VmError(ErrorCode::Misuse, "the VM has no attached execution context");
+    pending_fast_error_ =
+        Error::Create(ErrorCode::Misuse, "the VM has no attached execution context");
     return false;
   }
 
@@ -124,21 +125,21 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
   } else {
     ClearRow();
     if (program_->requires_database_snapshot() && !pager_->in_read_transaction()) {
-      return FailFast(
-          VmError(ErrorCode::Misuse, "the database snapshot ended while the VM was suspended"));
+      return FailFast(Error::Create(ErrorCode::Misuse,
+                                    "the database snapshot ended while the VM was suspended"));
     }
     if (program_->requires_database_snapshot() &&
         (!execution_data_version_.has_value() ||
          pager_->data_version() != *execution_data_version_)) {
-      return FailFast(VmError(ErrorCode::SchemaChanged,
-                              "the database snapshot changed while the VM was suspended"));
+      return FailFast(Error::Create(ErrorCode::SchemaChanged,
+                                    "the database snapshot changed while the VM was suspended"));
     }
     SyncExternalCursorInvalidation();
   }
 
   std::uint64_t step_instruction_count = 0;
   if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_acquire)) {
-    return FailFast(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
+    return FailFast(Error::Create(ErrorCode::Interrupted, "VM execution was interrupted"));
   }
   const bool has_progress = progress_handler_ != nullptr &&
                             progress_handler_->callback != nullptr &&
@@ -515,7 +516,7 @@ Status Vm::Impl::OpenReadCursorMaterialized(CursorId cursor_id) {
     BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
     if (db == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
+          Error::Create(ErrorCode::Misuse, "attached database is not available in VM context"));
     }
     const PageNumber root_page(descriptor.root_page.value());
     if (runtime.closed_reusable && std::holds_alternative<TableBtreeCursor>(runtime.storage)) {
@@ -560,8 +561,8 @@ Status Vm::Impl::OpenReadCursorMaterialized(CursorId cursor_id) {
                         : reg->FindConnectedTable(program_->symbol(vinfo.table_name));
     if (vtab == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::Generic,
-                  "no such module: " + std::string{program_->symbol(vinfo.module_name)}));
+          Error::Create(ErrorCode::Generic,
+                        "no such module: " + std::string{program_->symbol(vinfo.module_name)}));
     }
     auto vcursor = vtab->OpenCursor();
     if (!vcursor.has_value()) {
@@ -574,7 +575,7 @@ Status Vm::Impl::OpenReadCursorMaterialized(CursorId cursor_id) {
     BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
     if (db == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
+          Error::Create(ErrorCode::Misuse, "attached database is not available in VM context"));
     }
     const PageNumber root_page(descriptor.root_page.value());
     if (runtime.closed_reusable && std::holds_alternative<IndexBtreeCursor>(runtime.storage)) {
@@ -1031,14 +1032,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekTableRowIdInstruction&
       }
       const std::optional<std::int64_t> rowid = key_reg.integer_value();
       if (!rowid.has_value()) {
-        return std::unexpected(
-            VmError(ErrorCode::Corruption, "index record contains a non-integer table rowid"));
+        return std::unexpected(Error::Create(ErrorCode::Corruption,
+                                             "index record contains a non-integer table rowid"));
       }
       bool found = false;
       if (TryPeekSingleRowLookup(operation.cursor, *rowid, found)) [[likely]] {
         if (!found) {
-          return std::unexpected(
-              VmError(ErrorCode::Corruption, "index rowid does not resolve to a table record"));
+          return std::unexpected(Error::Create(ErrorCode::Corruption,
+                                               "index rowid does not resolve to a table record"));
         }
         last_execute_was_pure_fast_ = true;
         return std::nullopt;
@@ -1065,8 +1066,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekTableRowIdInstruction&
       return std::unexpected(std::move(found.error()));
     }
     if (!*found) {
-      return std::unexpected(
-          VmError(ErrorCode::Corruption, "index primary key does not resolve to a table record"));
+      return std::unexpected(Error::Create(ErrorCode::Corruption,
+                                           "index primary key does not resolve to a table record"));
     }
     return std::nullopt;
   }
@@ -1079,7 +1080,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekTableRowIdInstruction&
   const std::optional<std::int64_t> rowid = key_reg.integer_value();
   if (!rowid.has_value()) {
     return std::unexpected(
-        VmError(ErrorCode::Corruption, "index record contains a non-integer table rowid"));
+        Error::Create(ErrorCode::Corruption, "index record contains a non-integer table rowid"));
   }
   BtreeSeekLocalResult seek_res{};
   if (!cursor.TrySeekEqualLocalFast(*rowid, seek_res)) {
@@ -1094,7 +1095,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekTableRowIdInstruction&
   }
   if (!seek_res.found) {
     return std::unexpected(
-        VmError(ErrorCode::Corruption, "index rowid does not resolve to a table record"));
+        Error::Create(ErrorCode::Corruption, "index rowid does not resolve to a table record"));
   }
   if (seek_res.has_local && !seek_res.local_payload.empty()) {
     PrimeFastLocalRow(runtime, seek_res.local_payload, seek_res.rowid);
@@ -1364,7 +1365,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadRowIdInstruction& oper
   }
   if (!*field) {
     return std::unexpected(
-        VmError(ErrorCode::Corruption, "materialized row is missing its sequence key"));
+        Error::Create(ErrorCode::Corruption, "materialized row is missing its sequence key"));
   }
   return std::nullopt;
 }

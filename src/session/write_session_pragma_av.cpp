@@ -53,11 +53,11 @@ Result<WriteStep> WriteStatement::Impl::StepPragmaAutoVacuumWrite() {
   Impl& stmt = *this;
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
     if (stmt.cold == nullptr || !stmt.cold->pragma.has_value()) {
-      return stmt.Fail(DdlStepInternal("auto_vacuum PRAGMA missing bound command"));
+      return stmt.Fail(Error::Internal("auto_vacuum PRAGMA missing bound command"));
     }
     const BoundPragma& pragma = *stmt.cold->pragma;
     if (stmt.state->interrupted.load(std::memory_order_acquire)) {
-      return stmt.Fail(DdlStepError(ErrorCode::Interrupted, "PRAGMA execution was interrupted"));
+      return stmt.Fail(Error::Create(ErrorCode::Interrupted, "PRAGMA execution was interrupted"));
     }
 
     Pager* target_pager = stmt.state->pager;
@@ -137,7 +137,8 @@ Result<WriteStep> WriteStatement::Impl::StepPragmaAutoVacuumWrite() {
 
     const auto run_target_write = [&](auto&& fn) -> Result<WriteStep> {
       if (target_read_only) {
-        return stmt.Fail(DdlStepError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
+        return stmt.Fail(
+            Error::Create(ErrorCode::ReadOnly, "attempt to write a readonly database"));
       }
       if (target_is_main) {
         auto begun =
@@ -153,7 +154,7 @@ Result<WriteStep> WriteStatement::Impl::StepPragmaAutoVacuumWrite() {
         TransactionWriter* const writer = stmt.active_statement->writer();
         if (writer == nullptr) {
           return stmt.FailAndRollback(
-              DdlStepInternal("PRAGMA write requires a transaction writer"));
+              Error::Internal("PRAGMA write requires a transaction writer"));
         }
         if (auto st = fn(*writer); !st.has_value()) {
           return stmt.FailAndRollback(std::move(st.error()));
@@ -181,7 +182,7 @@ Result<WriteStep> WriteStatement::Impl::StepPragmaAutoVacuumWrite() {
       if (writer == nullptr) {
         guard.armed = false;
         [[maybe_unused]] const Status rb = guard.tx->Rollback(ErrorCode::Internal);
-        return stmt.Fail(DdlStepInternal("PRAGMA write requires a transaction writer"));
+        return stmt.Fail(Error::Internal("PRAGMA write requires a transaction writer"));
       }
       if (auto st = fn(*writer); !st.has_value()) {
         guard.armed = false;

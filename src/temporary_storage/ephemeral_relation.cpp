@@ -28,16 +28,12 @@ namespace modern_sqlite {
 namespace {
 using ephemeral_detail::BuiltinHashCollation;
 using ephemeral_detail::ClassifyHashCollation;
-using ephemeral_detail::Corruption;
 using ephemeral_detail::EphemeralMemoryBackend;
 using ephemeral_detail::EphemeralMemoryEntry;
 using ephemeral_detail::EphemeralSlab;
 using ephemeral_detail::HashRecordKeyPrefix;
 using ephemeral_detail::HashValueKeyPrefix;
-using ephemeral_detail::Internal;
 using ephemeral_detail::IsValid;
-using ephemeral_detail::Misuse;
-using ephemeral_detail::TooLarge;
 using ephemeral_detail::TryEncodeValuesStack;
 using ephemeral_detail::ValidateDescriptor;
 
@@ -559,7 +555,7 @@ Result<EphemeralInsertResult> EphemeralRelation::Impl::InsertMemoryValues(
   }
   MemoryBackend& mem = *memory;
   if (mem.entries.size() >= static_cast<std::size_t>(kTombstoneBucket)) {
-    return std::unexpected(TooLarge("in-memory ephemeral relation capacity exceeded"));
+    return std::unexpected(Error::TooLarge("in-memory ephemeral relation capacity exceeded"));
   }
   const std::span<const SqlValue> key = values.first(descriptor.key_field_count);
   const std::uint64_t hash =
@@ -684,7 +680,7 @@ Result<EphemeralInsertResult> EphemeralRelation::Impl::InsertMemory(ByteView rec
   }
   MemoryBackend& mem = *memory;
   if (mem.entries.size() >= static_cast<std::size_t>(kTombstoneBucket)) {
-    return std::unexpected(TooLarge("in-memory ephemeral relation capacity exceeded"));
+    return std::unexpected(Error::TooLarge("in-memory ephemeral relation capacity exceeded"));
   }
   const std::uint64_t hash = HashRecordKeyPrefix(view, hash_collations);
   auto probed = ProbeMemoryRecord(mem, view, hash);
@@ -837,7 +833,7 @@ Result<EphemeralInsertResult> EphemeralRelation::Impl::InsertBtree(ByteView reco
     }
     return EphemeralInsertResult::Replaced;
   }
-  return std::unexpected(TooLarge("ephemeral relation record count is exhausted"));
+  return std::unexpected(Error::TooLarge("ephemeral relation record count is exhausted"));
 }
 
 std::string_view EphemeralRelationStateName(EphemeralRelationState state) noexcept {
@@ -946,7 +942,8 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertEncoded(ByteView record,
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::Queue) {
-    return std::unexpected(Misuse("ephemeral relation insertion requires the writing state"));
+    return std::unexpected(
+        Error::Misuse("ephemeral relation insertion requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -955,11 +952,12 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertEncoded(ByteView record,
     return std::unexpected(std::move(error));
   }
   if (!IsValid(mode)) {
-    return std::unexpected(Misuse("ephemeral relation insertion mode is invalid"));
+    return std::unexpected(Error::Misuse("ephemeral relation insertion mode is invalid"));
   }
   if (impl_->descriptor.purpose == EphemeralRelationPurpose::OrderedLookup &&
       mode != EphemeralInsertMode::KeepExisting) {
-    return std::unexpected(Misuse("ordered lookup relation only supports keep-existing inserts"));
+    return std::unexpected(
+        Error::Misuse("ordered lookup relation only supports keep-existing inserts"));
   }
   auto view = RecordView::Parse(record, impl_->descriptor.record_options);
   if (!view.has_value()) {
@@ -968,7 +966,8 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertEncoded(ByteView record,
     return std::unexpected(std::move(error));
   }
   if (view->field_count() != impl_->descriptor.field_count) {
-    Error error = Misuse("ephemeral relation record field count does not match the descriptor");
+    Error error =
+        Error::Misuse("ephemeral relation record field count does not match the descriptor");
     Close();
     return std::unexpected(std::move(error));
   }
@@ -1011,7 +1010,8 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertValues(std::span<const Sq
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::Queue) {
-    return std::unexpected(Misuse("ephemeral relation insertion requires the writing state"));
+    return std::unexpected(
+        Error::Misuse("ephemeral relation insertion requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -1020,14 +1020,16 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertValues(std::span<const Sq
     return std::unexpected(std::move(error));
   }
   if (!IsValid(mode)) {
-    return std::unexpected(Misuse("ephemeral relation insertion mode is invalid"));
+    return std::unexpected(Error::Misuse("ephemeral relation insertion mode is invalid"));
   }
   if (impl_->descriptor.purpose == EphemeralRelationPurpose::OrderedLookup &&
       mode != EphemeralInsertMode::KeepExisting) {
-    return std::unexpected(Misuse("ordered lookup relation only supports keep-existing inserts"));
+    return std::unexpected(
+        Error::Misuse("ordered lookup relation only supports keep-existing inserts"));
   }
   if (values.size() != impl_->descriptor.field_count) {
-    Error error = Misuse("ephemeral relation record field count does not match the descriptor");
+    Error error =
+        Error::Misuse("ephemeral relation record field count does not match the descriptor");
     Close();
     return std::unexpected(std::move(error));
   }
@@ -1158,7 +1160,8 @@ Result<bool> EphemeralRelation::Contains(ByteView key) {
       impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::Queue ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::OrderedLookup) {
-    return std::unexpected(Misuse("ephemeral relation membership requires the writing state"));
+    return std::unexpected(
+        Error::Misuse("ephemeral relation membership requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -1173,7 +1176,7 @@ Result<bool> EphemeralRelation::Contains(ByteView key) {
     return std::unexpected(std::move(error));
   }
   if (view->field_count() != impl_->descriptor.key_field_count) {
-    Error error = Misuse("ephemeral relation key field count does not match the descriptor");
+    Error error = Error::Misuse("ephemeral relation key field count does not match the descriptor");
     Close();
     return std::unexpected(std::move(error));
   }
@@ -1205,7 +1208,8 @@ Result<bool> EphemeralRelation::ContainsValues(std::span<const SqlValue> key) {
       impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::Queue ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::OrderedLookup) {
-    return std::unexpected(Misuse("ephemeral relation membership requires the writing state"));
+    return std::unexpected(
+        Error::Misuse("ephemeral relation membership requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -1214,7 +1218,7 @@ Result<bool> EphemeralRelation::ContainsValues(std::span<const SqlValue> key) {
     return std::unexpected(std::move(error));
   }
   if (key.size() != impl_->descriptor.key_field_count) {
-    Error error = Misuse("ephemeral relation key field count does not match the descriptor");
+    Error error = Error::Misuse("ephemeral relation key field count does not match the descriptor");
     Close();
     return std::unexpected(std::move(error));
   }
@@ -1263,10 +1267,11 @@ Result<bool> EphemeralRelation::ContainsValues(std::span<const SqlValue> key) {
 Result<bool> EphemeralRelation::Contains(std::span<const SqlValue> key) {
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::LookupReady ||
       impl_->descriptor.purpose != EphemeralRelationPurpose::ReusableMembership) {
-    return std::unexpected(Misuse("borrowed membership requires a sealed reusable relation"));
+    return std::unexpected(
+        Error::Misuse("borrowed membership requires a sealed reusable relation"));
   }
   if (key.size() != impl_->descriptor.key_field_count) {
-    return std::unexpected(Misuse("ephemeral membership key has an invalid width"));
+    return std::unexpected(Error::Misuse("ephemeral membership key has an invalid width"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -1307,7 +1312,8 @@ Result<bool> EphemeralRelation::HasNullKey() const {
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::LookupReady ||
       impl_->descriptor.purpose != EphemeralRelationPurpose::ReusableMembership ||
       !impl_->descriptor.track_nulls) {
-    return std::unexpected(Misuse("null presence requires a tracked sealed membership relation"));
+    return std::unexpected(
+        Error::Misuse("null presence requires a tracked sealed membership relation"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -1321,7 +1327,7 @@ Result<bool> EphemeralRelation::Erase(ByteView key) {
       impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::Queue ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::OrderedLookup) {
-    return std::unexpected(Misuse("ephemeral relation erase requires the writing state"));
+    return std::unexpected(Error::Misuse("ephemeral relation erase requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -1336,7 +1342,7 @@ Result<bool> EphemeralRelation::Erase(ByteView key) {
     return std::unexpected(std::move(error));
   }
   if (view->field_count() != impl_->descriptor.key_field_count) {
-    Error error = Misuse("ephemeral relation key field count does not match the descriptor");
+    Error error = Error::Misuse("ephemeral relation key field count does not match the descriptor");
     Close();
     return std::unexpected(std::move(error));
   }
@@ -1355,7 +1361,7 @@ Result<bool> EphemeralRelation::Erase(ByteView key) {
     mem.entries[*probed->found_entry].live = false;
     mem.buckets[probed->insert_slot] = Impl::kTombstoneBucket;
     if (impl_->count == 0U) {
-      Error error = Internal("ephemeral relation record count underflowed");
+      Error error = Error::Internal("ephemeral relation record count underflowed");
       Close();
       return std::unexpected(std::move(error));
     }
@@ -1375,7 +1381,7 @@ Result<bool> EphemeralRelation::Erase(ByteView key) {
   if (*erased) {
     if (impl_->count == 0U) {
       impl_->MarkBtreeFailure();
-      Error error = Internal("ephemeral relation record count underflowed");
+      Error error = Error::Internal("ephemeral relation record count underflowed");
       Close();
       return std::unexpected(std::move(error));
     }
@@ -1389,7 +1395,7 @@ Result<bool> EphemeralRelation::EraseValues(std::span<const SqlValue> key) {
       impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::Queue ||
       impl_->descriptor.purpose == EphemeralRelationPurpose::OrderedLookup) {
-    return std::unexpected(Misuse("ephemeral relation erase requires the writing state"));
+    return std::unexpected(Error::Misuse("ephemeral relation erase requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -1398,7 +1404,7 @@ Result<bool> EphemeralRelation::EraseValues(std::span<const SqlValue> key) {
     return std::unexpected(std::move(error));
   }
   if (key.size() != impl_->descriptor.key_field_count) {
-    Error error = Misuse("ephemeral relation key field count does not match the descriptor");
+    Error error = Error::Misuse("ephemeral relation key field count does not match the descriptor");
     Close();
     return std::unexpected(std::move(error));
   }
@@ -1420,7 +1426,7 @@ Result<bool> EphemeralRelation::EraseValues(std::span<const SqlValue> key) {
     mem.entries[*probed->found_entry].live = false;
     mem.buckets[probed->insert_slot] = Impl::kTombstoneBucket;
     if (impl_->count == 0U) {
-      Error error = Internal("ephemeral relation record count underflowed");
+      Error error = Error::Internal("ephemeral relation record count underflowed");
       Close();
       return std::unexpected(std::move(error));
     }
@@ -1455,7 +1461,7 @@ Result<bool> EphemeralRelation::EraseValues(std::span<const SqlValue> key) {
   if (*erased) {
     if (impl_->count == 0U) {
       impl_->MarkBtreeFailure();
-      Error error = Internal("ephemeral relation record count underflowed");
+      Error error = Error::Internal("ephemeral relation record count underflowed");
       Close();
       return std::unexpected(std::move(error));
     }
@@ -1466,11 +1472,11 @@ Result<bool> EphemeralRelation::EraseValues(std::span<const SqlValue> key) {
 
 Status EphemeralRelation::Reset() {
   if (impl_ == nullptr) {
-    return std::unexpected(Misuse("cannot reset a closed ephemeral relation"));
+    return std::unexpected(Error::Misuse("cannot reset a closed ephemeral relation"));
   }
   if (impl_->descriptor.purpose == EphemeralRelationPurpose::ReusableMembership &&
       impl_->state != EphemeralRelationState::Writing) {
-    return std::unexpected(Misuse("cannot reset a sealed reusable membership relation"));
+    return std::unexpected(Error::Misuse("cannot reset a sealed reusable membership relation"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -1524,7 +1530,7 @@ void EphemeralRelation::Close() noexcept { impl_.reset(); }
 Result<EphemeralRelation> StatementTemporaryStorage::CreateEphemeralRelation(
     const EphemeralRelationDescriptor& descriptor) {
   if (!valid()) {
-    return std::unexpected(Misuse("statement temporary storage is invalid"));
+    return std::unexpected(Error::Misuse("statement temporary storage is invalid"));
   }
   return EphemeralRelation::Create(descriptor, *this);
 }

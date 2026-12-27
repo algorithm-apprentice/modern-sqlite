@@ -61,16 +61,16 @@ constexpr std::size_t kHeaderLargestRootOffset = 52U;
 Result<InitializedDatabaseState> InitializeBtreeDatabasePageOne(Pager& pager,
                                                                 BtreeDatabaseOptions options) {
   if (pager.page_count() != 0U || pager.header() != nullptr) {
-    return std::unexpected(Misuse("database is already initialized"));
+    return std::unexpected(Error::Misuse("database is already initialized"));
   }
   if (options.reserved_bytes.value() > 255U) {
-    return std::unexpected(Misuse("database reserved-byte count exceeds SQLite's limit"));
+    return std::unexpected(Error::Misuse("database reserved-byte count exceeds SQLite's limit"));
   }
   const std::size_t page_size = pager.page_size().value();
   if (page_size < 512U || page_size > 65536U || !std::has_single_bit(page_size) ||
       options.reserved_bytes.value() > page_size ||
       page_size - options.reserved_bytes.value() < 480U) {
-    return std::unexpected(Misuse("database page geometry is invalid"));
+    return std::unexpected(Error::Misuse("database page geometry is invalid"));
   }
   switch (options.schema_format) {
     case DatabaseSchemaFormat::One:
@@ -79,10 +79,10 @@ Result<InitializedDatabaseState> InitializeBtreeDatabasePageOne(Pager& pager,
     case DatabaseSchemaFormat::Four:
       break;
     default:
-      return std::unexpected(Misuse("database schema format is invalid"));
+      return std::unexpected(Error::Misuse("database schema format is invalid"));
   }
   if (options.text_encoding != DatabaseTextEncoding::Utf8) {
-    return std::unexpected(Misuse("initial writable database requires UTF-8 encoding"));
+    return std::unexpected(Error::Misuse("initial writable database requires UTF-8 encoding"));
   }
   auto next_geometry = BtreePageGeometry::Create(
       pager.page_size(), ByteCount{page_size - options.reserved_bytes.value()});
@@ -96,7 +96,7 @@ Result<InitializedDatabaseState> InitializeBtreeDatabasePageOne(Pager& pager,
   }
   if (page->frame().page_number() != PageNumber{1U}) {
     pager.ReportWriteCoordinatorFailure(ErrorCode::Corruption);
-    return std::unexpected(Corruption("database initialization did not allocate page one"));
+    return std::unexpected(Error::Corruption("database initialization did not allocate page one"));
   }
   auto mutable_bytes = page->mutable_bytes();
   if (!mutable_bytes.has_value()) {
@@ -151,10 +151,10 @@ Status ValidateWritableDatabaseHeader(const Pager& pager, const DatabaseHeader& 
                                       BtreePageGeometry geometry) {
   if (header.largest_root_page().value() == 0U && header.incremental_vacuum() != 0U) {
     return std::unexpected(
-        Corruption("incremental_vacuum flag is nonzero while auto_vacuum is disabled"));
+        Error::Corruption("incremental_vacuum flag is nonzero while auto_vacuum is disabled"));
   }
   if (header.largest_root_page().value() > pager.page_count()) {
-    return std::unexpected(Corruption("largest_root_page exceeds database page count"));
+    return std::unexpected(Error::Corruption("largest_root_page exceeds database page count"));
   }
   if (header.largest_root_page().value() >= 2U) {
     auto is_pm = IsPointerMapPage(header.largest_root_page(), geometry);
@@ -162,7 +162,7 @@ Status ValidateWritableDatabaseHeader(const Pager& pager, const DatabaseHeader& 
       return std::unexpected(std::move(is_pm.error()));
     }
     if (*is_pm || header.largest_root_page() == geometry.locking_page()) {
-      return std::unexpected(Corruption("largest_root_page points to a reserved page"));
+      return std::unexpected(Error::Corruption("largest_root_page points to a reserved page"));
     }
   }
   return {};
@@ -200,12 +200,13 @@ Status PutPointerMapEntry(MutationPageOwner& owner, BtreePageGeometry geometry, 
     return std::unexpected(std::move(map_page.error()));
   }
   if (*map_page == target) {
-    return std::unexpected(Corruption("attempted to write pointer-map entry for pointer-map page"));
+    return std::unexpected(
+        Error::Corruption("attempted to write pointer-map entry for pointer-map page"));
   }
   const std::uint64_t rel = static_cast<std::uint64_t>(target.value()) - map_page->value() - 1U;
   const std::uint64_t raw_offset = rel * 5U;
   if (raw_offset + 5U > geometry.usable_size().value()) {
-    return std::unexpected(MakeError(ErrorCode::OutOfRange, "pointer-map offset out of range"));
+    return std::unexpected(Error::Make(ErrorCode::OutOfRange, "pointer-map offset out of range"));
   }
   const auto offset = static_cast<std::size_t>(raw_offset);
 
@@ -234,7 +235,7 @@ Result<PointerMapEntry> GetPointerMapEntry(MutationPageOwner& owner, BtreePageGe
     return std::unexpected(std::move(map_page.error()));
   }
   if (*map_page == target) {
-    return std::unexpected(Misuse("pointer-map page itself has no pointer-map entry"));
+    return std::unexpected(Error::Misuse("pointer-map page itself has no pointer-map entry"));
   }
   const bool already_owned = owner.Find(*map_page).has_value();
   auto slot = OwnRead(owner, *map_page);
@@ -262,20 +263,20 @@ Status UpdateCellOverflowPointerMap(MutationPageOwner& owner, BtreePageGeometry 
   std::size_t cursor = 0U;
   if (page_type == BtreePageType::InteriorIndex) {
     if (cell_bytes.size() < sizeof(std::uint32_t)) {
-      return std::unexpected(Corruption("interior index cell is truncated"));
+      return std::unexpected(Error::Corruption("interior index cell is truncated"));
     }
     cursor = sizeof(std::uint32_t);
   }
   const auto payload_varint = DecodeSqliteVarint(cell_bytes.subspan(cursor));
   if (!payload_varint.has_value() || payload_varint->value > kMaximumPayloadSize) {
-    return std::unexpected(Corruption("B-tree cell payload size is invalid"));
+    return std::unexpected(Error::Corruption("B-tree cell payload size is invalid"));
   }
   const auto payload_size = static_cast<std::size_t>(payload_varint->value);
   cursor += payload_varint->bytes_consumed.value();
   if (page_type == BtreePageType::LeafTable) {
     const auto rowid_varint = DecodeSqliteVarint(cell_bytes.subspan(cursor));
     if (!rowid_varint.has_value()) {
-      return std::unexpected(Corruption("table leaf cell rowid is invalid"));
+      return std::unexpected(Error::Corruption("table leaf cell rowid is invalid"));
     }
     cursor += rowid_varint->bytes_consumed.value();
   }
@@ -285,11 +286,12 @@ Status UpdateCellOverflowPointerMap(MutationPageOwner& owner, BtreePageGeometry 
   }
   const std::size_t ovfl_offset = cursor + local;
   if (ovfl_offset + sizeof(std::uint32_t) > cell_bytes.size()) {
-    return std::unexpected(Corruption("B-tree cell overflow link is truncated"));
+    return std::unexpected(Error::Corruption("B-tree cell overflow link is truncated"));
   }
   const PageNumber first_overflow{Load32(cell_bytes, ovfl_offset)};
   if (!IsValidPageReference(first_overflow, geometry)) {
-    return std::unexpected(Corruption("B-tree cell first overflow page reference is invalid"));
+    return std::unexpected(
+        Error::Corruption("B-tree cell first overflow page reference is invalid"));
   }
   return PutPointerMapEntry(owner, geometry, first_overflow, PointerMapType::FirstOverflow,
                             owner_page);
@@ -369,7 +371,8 @@ Status RemovePageFromFreelist(MutationPageOwner& owner, BtreePageGeometry geomet
     const std::uint32_t page_count = owner.pager().page_count();
     const std::uint32_t free_count = Load32(*page_one, kHeaderFreelistCountOffset);
     if (free_count == 0U || free_count >= page_count) {
-      return std::unexpected(Corruption("freelist count is inconsistent during page removal"));
+      return std::unexpected(
+          Error::Corruption("freelist count is inconsistent during page removal"));
     }
     PageNumber current_trunk{Load32(*page_one, kHeaderFirstFreelistTrunkOffset)};
     PageNumber prev_trunk{};
@@ -378,7 +381,7 @@ Status RemovePageFromFreelist(MutationPageOwner& owner, BtreePageGeometry geomet
     while (current_trunk.value() != 0U) {
       if (++steps > free_count || current_trunk.value() < 2U ||
           current_trunk.value() > page_count || current_trunk == geometry.locking_page()) {
-        return fail(Corruption("freelist trunk chain is invalid during page removal"));
+        return fail(Error::Corruption("freelist trunk chain is invalid during page removal"));
       }
       const bool trunk_owned = owner.Find(current_trunk).has_value();
       auto trunk_slot = OwnRead(owner, current_trunk);
@@ -407,7 +410,7 @@ Status RemovePageFromFreelist(MutationPageOwner& owner, BtreePageGeometry geomet
           }
           if (last_leaf->value() < 2U || last_leaf->value() > page_count ||
               *last_leaf == geometry.locking_page() || *last_leaf == current_trunk) {
-            return fail(Corruption("freelist trunk replacement leaf is invalid"));
+            return fail(Error::Corruption("freelist trunk replacement leaf is invalid"));
           }
           // Copy trunk body into the promoted leaf so the remaining leaves stay linked.
           ByteBuffer copy{geometry.page_size()};
@@ -492,7 +495,7 @@ Status RemovePageFromFreelist(MutationPageOwner& owner, BtreePageGeometry geomet
       current_trunk = next_trunk;
     }
 
-    return fail(Corruption("freelist page not found in freelist chain"));
+    return fail(Error::Corruption("freelist page not found in freelist chain"));
   } catch (const std::bad_alloc&) {
     return fail(Error::OutOfMemory());
   }
@@ -516,7 +519,7 @@ Status RelocateBtreePageWithScratch(MutationPageOwner& owner, BtreePageGeometry 
     }
     if (entry->type == PointerMapType::RootPage || entry->type == PointerMapType::FreePage ||
         !entry->parent.has_value()) {
-      return fail(Corruption("cannot relocate root or free page with RelocateBtreePage"));
+      return fail(Error::Corruption("cannot relocate root or free page with RelocateBtreePage"));
     }
     const PageNumber parent_page = *entry->parent;
 
@@ -570,7 +573,8 @@ Status RelocateBtreePageWithScratch(MutationPageOwner& owner, BtreePageGeometry 
       owner.NoteMutation();
       if (entry->type == PointerMapType::LaterOverflow) {
         if (Load32(*parent_bytes, 0U) != from_page.value()) {
-          return fail(Corruption("overflow parent does not point to relocated overflow page"));
+          return fail(
+              Error::Corruption("overflow parent does not point to relocated overflow page"));
         }
         Store32(*parent_bytes, 0U, to_page.value());
       } else if (entry->type == PointerMapType::BtreeChild) {
@@ -579,7 +583,7 @@ Status RelocateBtreePageWithScratch(MutationPageOwner& owner, BtreePageGeometry 
           return fail(std::move(parent_view.error()));
         }
         if (parent_view->is_leaf()) {
-          return fail(Corruption("pointer-map parent of B-tree child is a leaf page"));
+          return fail(Error::Corruption("pointer-map parent of B-tree child is a leaf page"));
         }
         const std::size_t hdr_off = parent_page == PageNumber{1U} ? 100U : 0U;
         bool patched = false;
@@ -591,7 +595,7 @@ Status RelocateBtreePageWithScratch(MutationPageOwner& owner, BtreePageGeometry 
           for (std::size_t i = 0U; i < parent_view->cell_count(); ++i) {
             const std::size_t cell_off = Load16(*parent_bytes, ptr_off + i * 2U);
             if (cell_off + sizeof(std::uint32_t) > geometry.usable_size().value()) {
-              return fail(Corruption("interior parent cell offset is out of range"));
+              return fail(Error::Corruption("interior parent cell offset is out of range"));
             }
             if (Load32(*parent_bytes, cell_off) == from_page.value()) {
               Store32(*parent_bytes, cell_off, to_page.value());
@@ -601,7 +605,8 @@ Status RelocateBtreePageWithScratch(MutationPageOwner& owner, BtreePageGeometry 
           }
         }
         if (!patched) {
-          return fail(Corruption("interior parent does not reference relocated B-tree child"));
+          return fail(
+              Error::Corruption("interior parent does not reference relocated B-tree child"));
         }
       } else if (entry->type == PointerMapType::FirstOverflow) {
         auto parent_view = BtreePageView::Parse(*parent_bytes, parent_page, geometry);
@@ -621,7 +626,8 @@ Status RelocateBtreePageWithScratch(MutationPageOwner& owner, BtreePageGeometry 
             const std::size_t ovfl_off = cell_off + cell->encoded_size().value() - 4U;
             if (ovfl_off + 4U > geometry.usable_size().value() ||
                 Load32(*parent_bytes, ovfl_off) != from_page.value()) {
-              return fail(Corruption("parent cell overflow pointer disagrees with parsed cell"));
+              return fail(
+                  Error::Corruption("parent cell overflow pointer disagrees with parsed cell"));
             }
             Store32(*parent_bytes, ovfl_off, to_page.value());
             patched = true;
@@ -629,7 +635,8 @@ Status RelocateBtreePageWithScratch(MutationPageOwner& owner, BtreePageGeometry 
           }
         }
         if (!patched) {
-          return fail(Corruption("B-tree parent does not reference relocated first overflow page"));
+          return fail(
+              Error::Corruption("B-tree parent does not reference relocated first overflow page"));
         }
       }
     }
@@ -689,12 +696,12 @@ Result<PageNumber> CreateAutoVacuumBtreeRoot(MutationPageOwner& owner, BtreePage
 
   const std::uint32_t largest_root = Load32(*page_one, kHeaderLargestRootOffset);
   if (largest_root == 0U) {
-    return fail(Corruption("CreateAutoVacuumBtreeRoot called when auto_vacuum is disabled"));
+    return fail(Error::Corruption("CreateAutoVacuumBtreeRoot called when auto_vacuum is disabled"));
   }
   std::uint32_t candidate = largest_root + 1U;
   while (true) {
     if (candidate > kMaximumPageNumber) {
-      return fail(TooLarge("database page-number space is exhausted"));
+      return fail(Error::TooLarge("database page-number space is exhausted"));
     }
     auto special = IsPointerMapOrLocking(PageNumber{candidate}, geometry);
     if (!special.has_value()) {
@@ -718,7 +725,7 @@ Result<PageNumber> CreateAutoVacuumBtreeRoot(MutationPageOwner& owner, BtreePage
         return fail(std::move(removed.error()));
       }
     } else if (entry->type == PointerMapType::RootPage) {
-      return fail(Corruption("found root page above largest_root_page"));
+      return fail(Error::Corruption("found root page above largest_root_page"));
     } else {
       auto dest = AllocateBtreePage(owner, geometry);
       if (!dest.has_value()) {
@@ -995,7 +1002,8 @@ Result<std::uint32_t> RunIncrementalVacuumPages(Pager& pager, BtreeDatabase* dat
           }
           const TemporaryOwnedPage dest_lease{owner, dest->page_number, true};
           if (dest->page_number.value() >= last_pg) {
-            return fail(Corruption("incremental vacuum allocated destination beyond tail page"));
+            return fail(
+                Error::Corruption("incremental vacuum allocated destination beyond tail page"));
           }
           if (auto relocated =
                   RelocateBtreePageWithScratch(owner, geometry, PageNumber{last_pg},

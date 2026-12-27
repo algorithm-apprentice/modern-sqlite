@@ -17,14 +17,6 @@
 
 namespace modern_sqlite::session_detail {
 
-[[nodiscard]] inline Error DdlStepError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
-[[nodiscard]] inline Error DdlStepInternal(std::string message) {
-  return Error::Create(ErrorCode::Internal, std::move(message));
-}
-
 constexpr int kStatementTriggerVtabSavepointId = -3;
 
 struct VersionedDdlDescriptor {

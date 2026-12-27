@@ -20,10 +20,6 @@
 namespace modern_sqlite {
 
 using transaction_detail::CombineErrors;
-using transaction_detail::Internal;
-using transaction_detail::Misuse;
-using transaction_detail::SchemaChanged;
-using transaction_detail::TooLarge;
 
 namespace transaction_detail {
 
@@ -200,7 +196,7 @@ bool CoordinatorState::TryBeginFastExplicitWriteStatement(
 
 Result<std::uint64_t> CoordinatorState::ReserveStatementToken(TransactionStatementOptions options) {
   if (terminal_phase_ != TerminalPhase::None) {
-    return std::unexpected(Misuse("transaction cleanup must finish before a new statement"));
+    return std::unexpected(Error::Misuse("transaction cleanup must finish before a new statement"));
   }
   if (options.access == StatementAccess::Write && !pager_->writable()) {
     return std::unexpected(
@@ -211,24 +207,24 @@ Result<std::uint64_t> CoordinatorState::ReserveStatementToken(TransactionStateme
     case StatementAccess::Write:
       break;
     default:
-      return std::unexpected(Misuse("statement access mode is invalid"));
+      return std::unexpected(Error::Misuse("statement access mode is invalid"));
   }
   switch (options.rollback) {
     case StatementRollbackMode::TransactionScope:
     case StatementRollbackMode::StatementScope:
       break;
     default:
-      return std::unexpected(Misuse("statement rollback mode is invalid"));
+      return std::unexpected(Error::Misuse("statement rollback mode is invalid"));
   }
   if (options.access == StatementAccess::Read &&
       options.rollback == StatementRollbackMode::TransactionScope) {
-    return std::unexpected(Misuse("read statements cannot request transaction rollback"));
+    return std::unexpected(Error::Misuse("read statements cannot request transaction rollback"));
   }
   if (options.access == StatementAccess::Write && options.read_only) {
-    return std::unexpected(Misuse("read-only statements cannot request write access"));
+    return std::unexpected(Error::Misuse("read-only statements cannot request write access"));
   }
   if (next_statement_token_ == std::numeric_limits<std::uint64_t>::max()) {
-    return std::unexpected(TooLarge("transaction statement generation is exhausted"));
+    return std::unexpected(Error::TooLarge("transaction statement generation is exhausted"));
   }
   ++next_statement_token_;
   return next_statement_token_;
@@ -280,7 +276,7 @@ Error CoordinatorState::FailStatementSetup(TransactionStatementOptions options, 
 
 Status CoordinatorState::BeginStatement(TransactionStatementOptions options, std::uint64_t token) {
   if (terminal_phase_ != TerminalPhase::None) {
-    return std::unexpected(Misuse("transaction cleanup must finish before a new statement"));
+    return std::unexpected(Error::Misuse("transaction cleanup must finish before a new statement"));
   }
   if (primary_active_.has_value()) {
     extra_active_.reserve(extra_active_.size() + 1U);
@@ -405,11 +401,11 @@ Result<std::pair<BtreeWriteSession*, std::uint64_t>> CoordinatorState::WriterFor
     std::uint64_t token) {
   const ActiveStatement* active = FindStatement(token);
   if (active == nullptr) {
-    return std::unexpected(SchemaChanged("transaction statement is stale"));
+    return std::unexpected(Error::SchemaChanged("transaction statement is stale"));
   }
   if (active->options.access != StatementAccess::Write || !writer_.has_value() ||
       active->epoch_ended) {
-    return std::unexpected(Misuse("transaction statement has no active writer"));
+    return std::unexpected(Error::Misuse("transaction statement has no active writer"));
   }
   return std::pair{&*writer_, active->writer_epoch};
 }
@@ -417,7 +413,7 @@ Result<std::pair<BtreeWriteSession*, std::uint64_t>> CoordinatorState::WriterFor
 Status CoordinatorState::StatementReleaseSavepoint(std::uint64_t token) {
   ActiveStatement* active = FindStatement(token);
   if (active == nullptr) {
-    return std::unexpected(SchemaChanged("transaction statement is stale"));
+    return std::unexpected(Error::SchemaChanged("transaction statement is stale"));
   }
   if (active->options.access != StatementAccess::Write || !active->savepoint.has_value()) {
     return {};
@@ -432,7 +428,7 @@ Status CoordinatorState::StatementReleaseSavepoint(std::uint64_t token) {
 Status CoordinatorState::StatementSucceed(std::uint64_t token) {
   ActiveStatement* active = FindStatement(token);
   if (active == nullptr) {
-    return std::unexpected(SchemaChanged("transaction statement is stale"));
+    return std::unexpected(Error::SchemaChanged("transaction statement is stale"));
   }
   if (terminal_phase_ == TerminalPhase::CommitAttempt ||
       terminal_phase_ == TerminalPhase::CommitCleanup) {
@@ -440,7 +436,8 @@ Status CoordinatorState::StatementSucceed(std::uint64_t token) {
   }
   if (terminal_phase_ == TerminalPhase::RollbackAttempt ||
       terminal_phase_ == TerminalPhase::RollbackCleanup) {
-    return std::unexpected(Misuse("rollback cleanup cannot be completed by statement success"));
+    return std::unexpected(
+        Error::Misuse("rollback cleanup cannot be completed by statement success"));
   }
   if (active->options.access == StatementAccess::Read) {
     return FinishReadStatement(token);
@@ -494,10 +491,10 @@ Status CoordinatorState::StatementRollback(std::uint64_t token, std::optional<Er
                                            std::optional<StatementRollbackMode> mode_override) {
   ActiveStatement* active = FindStatement(token);
   if (active == nullptr) {
-    return std::unexpected(SchemaChanged("transaction statement is stale"));
+    return std::unexpected(Error::SchemaChanged("transaction statement is stale"));
   }
   if (terminal_phase_ == TerminalPhase::CommitCleanup) {
-    return std::unexpected(Misuse("committed statement cleanup cannot be rolled back"));
+    return std::unexpected(Error::Misuse("committed statement cleanup cannot be rolled back"));
   }
   if (terminal_phase_ == TerminalPhase::RollbackAttempt ||
       terminal_phase_ == TerminalPhase::RollbackCleanup) {
@@ -682,7 +679,7 @@ std::optional<BtreeCursorTripMode> CoordinatorState::StatementTripMode(
 
 Status CoordinatorState::FinishReadStatement(std::uint64_t token) {
   if (FindStatement(token) == nullptr) {
-    return std::unexpected(Internal("active read statement is absent"));
+    return std::unexpected(Error::Internal("active read statement is absent"));
   }
   const bool should_end_read = autocommit() && active_write_count_ == 0U &&
                                active_read_count_ == 1U && pager_->state() == PagerState::Reader;
@@ -842,7 +839,7 @@ TransactionWriter* TransactionStatement::writer() noexcept {
 
 Status TransactionStatement::Succeed() {
   if (!valid()) {
-    return std::unexpected(SchemaChanged("transaction statement is stale"));
+    return std::unexpected(Error::SchemaChanged("transaction statement is stale"));
   }
   try {
     return impl_->state->StatementSucceed(impl_->token);
@@ -855,7 +852,7 @@ Status TransactionStatement::Succeed() {
 
 Status TransactionStatement::ReleaseStatementSavepoint() {
   if (!valid()) {
-    return std::unexpected(SchemaChanged("transaction statement is stale"));
+    return std::unexpected(Error::SchemaChanged("transaction statement is stale"));
   }
   try {
     return impl_->state->StatementReleaseSavepoint(impl_->token);
@@ -869,7 +866,7 @@ Status TransactionStatement::ReleaseStatementSavepoint() {
 Status TransactionStatement::Rollback(std::optional<ErrorCode> cause,
                                       std::optional<StatementRollbackMode> mode_override) {
   if (!valid()) {
-    return std::unexpected(SchemaChanged("transaction statement is stale"));
+    return std::unexpected(Error::SchemaChanged("transaction statement is stale"));
   }
   try {
     return impl_->state->StatementRollback(impl_->token, cause, mode_override);
@@ -1113,7 +1110,7 @@ BtreeDatabase* TransactionWriter::TryDatabase() noexcept {
 Status TransactionWriter::RandomBytes(MutableByteView output) {
   const transaction_detail::ActiveStatement* const active = state_->FindStatement(token_);
   if (active == nullptr || active->options.access != StatementAccess::Write) {
-    return std::unexpected(Misuse("transaction writer capability is stale"));
+    return std::unexpected(Error::Misuse("transaction writer capability is stale"));
   }
   return state_->pager_->RandomBytes(output);
 }
@@ -1121,7 +1118,7 @@ Status TransactionWriter::RandomBytes(MutableByteView output) {
 Result<TransactionStatement> TransactionCoordinator::BeginStatement(
     TransactionStatementOptions options) {
   if (state_ == nullptr) {
-    return std::unexpected(Misuse("transaction coordinator is moved from"));
+    return std::unexpected(Error::Misuse("transaction coordinator is moved from"));
   }
   {
     std::uint64_t fast_token = 0U;
@@ -1234,7 +1231,7 @@ bool TransactionCoordinator::FastStatementValid(std::uint64_t token) const noexc
 
 Status TransactionCoordinator::SucceedFastStatement(std::uint64_t token) {
   if (state_ == nullptr || !state_->StatementValid(token)) {
-    return std::unexpected(SchemaChanged("transaction statement is stale"));
+    return std::unexpected(Error::SchemaChanged("transaction statement is stale"));
   }
   try {
     return state_->StatementSucceed(token);
@@ -1247,7 +1244,7 @@ Status TransactionCoordinator::SucceedFastStatement(std::uint64_t token) {
 
 Status TransactionCoordinator::ReleaseFastStatementSavepoint(std::uint64_t token) {
   if (state_ == nullptr || !state_->StatementValid(token)) {
-    return std::unexpected(SchemaChanged("transaction statement is stale"));
+    return std::unexpected(Error::SchemaChanged("transaction statement is stale"));
   }
   try {
     return state_->StatementReleaseSavepoint(token);
@@ -1262,7 +1259,7 @@ Status TransactionCoordinator::RollbackFastStatement(
     std::uint64_t token, std::optional<ErrorCode> cause,
     std::optional<StatementRollbackMode> mode_override) {
   if (state_ == nullptr || !state_->StatementValid(token)) {
-    return std::unexpected(SchemaChanged("transaction statement is stale"));
+    return std::unexpected(Error::SchemaChanged("transaction statement is stale"));
   }
   try {
     return state_->StatementRollback(token, cause, mode_override);

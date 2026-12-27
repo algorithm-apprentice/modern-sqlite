@@ -21,25 +21,6 @@ namespace modern_sqlite {
 
 namespace transaction_detail {
 
-[[nodiscard]] inline Error Misuse(std::string_view message) noexcept {
-  return Error::Misuse(message);
-}
-[[nodiscard]] inline Error Generic(std::string_view message) noexcept {
-  return Error::Generic(message);
-}
-[[nodiscard]] inline Error Format(std::string_view message) noexcept {
-  return Error::Format(message);
-}
-[[nodiscard]] inline Error Internal(std::string_view message) noexcept {
-  return Error::Internal(message);
-}
-[[nodiscard]] inline Error Busy(std::string_view message) noexcept { return Error::Busy(message); }
-[[nodiscard]] inline Error SchemaChanged(std::string_view message) noexcept {
-  return Error::SchemaChanged(message);
-}
-[[nodiscard]] inline Error TooLarge(std::string_view message) noexcept {
-  return Error::TooLarge(message);
-}
 [[nodiscard]] inline Error CombineErrors(const Error& primary, const Error& cleanup,
                                          std::string_view context) noexcept {
   return primary.WithCleanupFailure(cleanup, context);

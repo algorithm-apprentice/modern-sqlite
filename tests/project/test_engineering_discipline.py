@@ -439,5 +439,29 @@ class SingleCanonicalOwnerGuardTest(unittest.TestCase):
             )
             self.assertEqual([], check_single_canonical_owners(root))
 
+    def test_rejects_trivial_error_and_status_wrappers_in_internal_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            src = root / "src" / "example"
+            src.mkdir(parents=True)
+            (src / "bad_internal.hpp").write_text(
+                "namespace modern_sqlite::detail {\n"
+                "[[nodiscard]] inline Error Misuse(std::string_view msg) noexcept {\n"
+                "  return Error::Misuse(msg);\n"
+                "}\n"
+                "[[nodiscard]] inline Status BadStatus(std::string_view msg) {\n"
+                "  return std::unexpected(Error::Create(ErrorCode::Misuse, std::string{msg}));\n"
+                "}\n"
+                "}  // namespace modern_sqlite::detail\n",
+                encoding="utf-8",
+            )
+            violations = check_single_canonical_owners(root)
+            self.assertEqual(2, len(violations), violations)
+            joined = "\n".join(violations)
+            self.assertIn("bad_internal.hpp", joined)
+            self.assertIn("Misuse()", joined)
+            self.assertIn("BadStatus()", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

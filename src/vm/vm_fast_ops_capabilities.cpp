@@ -18,7 +18,6 @@ using vm_detail::RuntimeAggregate;
 using vm_detail::RuntimeCursor;
 using vm_detail::ValueByteSize;
 using vm_detail::VerifiedOpen;
-using vm_detail::VmError;
 }  // namespace
 
 Status Vm::Impl::ExecFastInsertTopN(const FastOp& op) {
@@ -310,7 +309,7 @@ Status Vm::Impl::ExecFastReadHashJoinField(const FastOp& op) {
   }
   if (ValueByteSize(*val) > limits_.maximum_value_bytes) {
     return std::unexpected(
-        VmError(ErrorCode::TooLarge, "hash-join field exceeds the VM value limit"));
+        Error::Create(ErrorCode::TooLarge, "hash-join field exceeds the VM value limit"));
   }
   if ((op.flags & vm_detail::kFastOpFlagReadFieldBorrow) != 0U && val->subtype() == 0U) {
     if (vt == SqlValueType::Text) {

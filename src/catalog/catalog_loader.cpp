@@ -55,13 +55,13 @@ namespace {
     const ByteBuffer& payload, RecordCodecOptions options) {
   auto record = RecordView::Parse(payload.view(), options);
   if (!record.has_value() || record->field_count() != 5U) {
-    return std::unexpected(Corruption("sqlite_schema row has an invalid record shape"));
+    return std::unexpected(Error::Corruption("sqlite_schema row has an invalid record shape"));
   }
   std::array<RecordFieldView, 5> fields;
   for (std::size_t index = 0; index < fields.size(); ++index) {
     auto field = record->field(index);
     if (!field.has_value()) {
-      return std::unexpected(Corruption("sqlite_schema field cannot be decoded"));
+      return std::unexpected(Error::Corruption("sqlite_schema field cannot be decoded"));
     }
     fields[index] = *field;
   }
@@ -121,10 +121,10 @@ CatalogLoader::CatalogLoader(BtreeDatabase& database, CatalogLoadOptions options
 
 Result<CatalogSnapshotPtr> CatalogLoader::Run() {
   if (!pager_->in_read_transaction()) {
-    return std::unexpected(Misuse("catalog loading requires an active read transaction"));
+    return std::unexpected(Error::Misuse("catalog loading requires an active read transaction"));
   }
   if (options_.maximum_schema_objects < 1U) {
-    return std::unexpected(TooLarge("schema object limit excludes sqlite_schema"));
+    return std::unexpected(Error::TooLarge("schema object limit excludes sqlite_schema"));
   }
   object_count_ = 1U;
 
@@ -138,14 +138,14 @@ Result<CatalogSnapshotPtr> CatalogLoader::Run() {
 
 Status CatalogLoader::LoadCurrentDatabase(bool is_main) {
   if (!pager_->in_read_transaction()) {
-    return std::unexpected(Misuse("catalog loading requires an active read transaction"));
+    return std::unexpected(Error::Misuse("catalog loading requires an active read transaction"));
   }
   if (pager_->page_count() == 0U) {
     return {};
   }
   const DatabaseHeader* header = pager_->header();
   if (header == nullptr) {
-    return std::unexpected(Corruption("nonempty database has no database header"));
+    return std::unexpected(Error::Corruption("nonempty database has no database header"));
   }
   if (is_main) {
     input_.version.schema_cookie = header->schema_cookie();
@@ -160,7 +160,7 @@ Status CatalogLoader::LoadCurrentDatabase(bool is_main) {
     return std::unexpected(std::move(text_encoding.error()));
   }
   if (*text_encoding != DatabaseTextEncoding::Utf8) {
-    return std::unexpected(Protocol("UTF-16 catalog loading is not implemented"));
+    return std::unexpected(Error::Protocol("UTF-16 catalog loading is not implemented"));
   }
   record_options_.schema_format = schema_format_;
   const std::size_t index_start = input_.indexes.size();
@@ -170,8 +170,8 @@ Status CatalogLoader::LoadCurrentDatabase(bool is_main) {
   }
   for (std::size_t i = index_start; i < input_.indexes.size(); ++i) {
     if (input_.indexes[i].root_page.value == 0U) {
-      return std::unexpected(
-          Corruption("automatic index has no sqlite_schema root row: " + input_.indexes[i].name));
+      return std::unexpected(Error::Corruption("automatic index has no sqlite_schema root row: " +
+                                               input_.indexes[i].name));
     }
   }
   return LoadStatistics();
@@ -233,7 +233,7 @@ Result<CatalogSnapshotPtr> CatalogLoader::Publish() {
   CatalogSnapshotResult snapshot = CatalogSnapshot::Create(std::move(input_));
   if (!snapshot.has_value()) {
     return std::unexpected(
-        Corruption("catalog model rejected loader output: " + snapshot.error().detail));
+        Error::Corruption("catalog model rejected loader output: " + snapshot.error().detail));
   }
   return std::move(*snapshot);
 }
@@ -250,7 +250,8 @@ Status CatalogLoader::LoadTempEntries() {
     if (const auto* view = std::get_if<CreateViewStatement>(&stored_tree.statement());
         view != nullptr) {
       if (!EqualsAsciiCaseInsensitive(entry.object_type, "view")) {
-        return std::unexpected(Corruption("temp CREATE VIEW entry has a non-view object type"));
+        return std::unexpected(
+            Error::Corruption("temp CREATE VIEW entry has a non-view object type"));
       }
       if (auto built = BuildTempView(entry, definition, stored_tree, *view); !built.has_value()) {
         return built;
@@ -261,7 +262,7 @@ Status CatalogLoader::LoadTempEntries() {
         trigger != nullptr) {
       if (!EqualsAsciiCaseInsensitive(entry.object_type, "trigger")) {
         return std::unexpected(
-            Corruption("temp CREATE TRIGGER entry has a non-trigger object type"));
+            Error::Corruption("temp CREATE TRIGGER entry has a non-trigger object type"));
       }
       if (auto built = BuildTempTrigger(entry, definition, stored_tree, *trigger);
           !built.has_value()) {
@@ -269,7 +270,7 @@ Status CatalogLoader::LoadTempEntries() {
       }
       continue;
     }
-    return std::unexpected(Protocol("temporary schema definition is not supported"));
+    return std::unexpected(Error::Protocol("temporary schema definition is not supported"));
   }
   return {};
 }
@@ -277,18 +278,19 @@ Status CatalogLoader::LoadTempEntries() {
 Status CatalogLoader::BuildTempView(const TempSchemaEntry& entry, SchemaDefinitionId definition,
                                     const SyntaxTree& tree, const CreateViewStatement& statement) {
   if (statement.name.parts.empty() || statement.name.parts.size() > 2U) {
-    return std::unexpected(Corruption("temporary CREATE VIEW name is invalid"));
+    return std::unexpected(Error::Corruption("temporary CREATE VIEW name is invalid"));
   }
   auto view_name = DequoteSpan(tree, statement.name.parts.back());
   if (!view_name.has_value()) {
     return std::unexpected(std::move(view_name.error()));
   }
   if (!EqualsAsciiCaseInsensitive(*view_name, entry.object_name)) {
-    return std::unexpected(Corruption("temporary CREATE VIEW identity disagrees with entry"));
+    return std::unexpected(
+        Error::Corruption("temporary CREATE VIEW identity disagrees with entry"));
   }
   for (const Expression& expr : tree.expressions()) {
     if (std::holds_alternative<VariableExpression>(expr.payload)) {
-      return std::unexpected(Corruption("temporary view must not contain parameters"));
+      return std::unexpected(Error::Corruption("temporary view must not contain parameters"));
     }
   }
   auto consumed = ConsumeObject();
@@ -318,7 +320,7 @@ Status CatalogLoader::BuildTempTrigger(const TempSchemaEntry& entry, SchemaDefin
                                        const CreateTriggerStatement& statement) {
   if (statement.name.parts.empty() || statement.name.parts.size() > 2U ||
       statement.target.parts.empty() || statement.target.parts.size() > 2U) {
-    return std::unexpected(Corruption("temporary CREATE TRIGGER name or target is invalid"));
+    return std::unexpected(Error::Corruption("temporary CREATE TRIGGER name or target is invalid"));
   }
   auto trigger_name = DequoteSpan(tree, statement.name.parts.back());
   if (!trigger_name.has_value()) {
@@ -330,11 +332,12 @@ Status CatalogLoader::BuildTempTrigger(const TempSchemaEntry& entry, SchemaDefin
   }
   if (!EqualsAsciiCaseInsensitive(*trigger_name, entry.object_name) ||
       !EqualsAsciiCaseInsensitive(*target_name, entry.target_name)) {
-    return std::unexpected(Corruption("temporary CREATE TRIGGER identity disagrees with entry"));
+    return std::unexpected(
+        Error::Corruption("temporary CREATE TRIGGER identity disagrees with entry"));
   }
   for (const Expression& expr : tree.expressions()) {
     if (std::holds_alternative<VariableExpression>(expr.payload)) {
-      return std::unexpected(Corruption("temporary trigger must not contain parameters"));
+      return std::unexpected(Error::Corruption("temporary trigger must not contain parameters"));
     }
   }
   auto consumed = ConsumeObject();
@@ -370,7 +373,7 @@ Status CatalogLoader::BuildTempTrigger(const TempSchemaEntry& entry, SchemaDefin
 
 Status CatalogLoader::ConsumeObject() {
   if (object_count_ >= options_.maximum_schema_objects) {
-    return std::unexpected(TooLarge("schema object limit exceeded"));
+    return std::unexpected(Error::TooLarge("schema object limit exceeded"));
   }
   ++object_count_;
   return {};
@@ -378,7 +381,7 @@ Status CatalogLoader::ConsumeObject() {
 
 Status CatalogLoader::ValidateRoot(std::uint32_t root) const {
   if (root < 2U || root == std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(Corruption("schema object has an invalid root page"));
+    return std::unexpected(Error::Corruption("schema object has an invalid root page"));
   }
   auto valid = pager_->ValidatePageNumber(PageNumber{root});
   if (!valid.has_value()) {
@@ -401,7 +404,7 @@ Status CatalogLoader::ScanSchemaRows() {
   std::size_t row_count = 0;
   while (*positioned) {
     if (row_count >= options_.maximum_schema_rows) {
-      return std::unexpected(TooLarge("sqlite_schema row limit exceeded"));
+      return std::unexpected(Error::TooLarge("sqlite_schema row limit exceeded"));
     }
     ++row_count;
     auto rowid = cursor.rowid();
@@ -420,12 +423,12 @@ Status CatalogLoader::ScanSchemaRows() {
     std::optional<std::string> name = CoerceText((*fields)[1]);
     std::optional<std::string> root_text = CoerceText((*fields)[3]);
     if (!name.has_value() || !root_text.has_value()) {
-      return std::unexpected(Corruption("sqlite_schema name or root page is NULL"));
+      return std::unexpected(Error::Corruption("sqlite_schema name or root page is NULL"));
     }
     const std::optional<std::uint32_t> root = ParseRootPage(*root_text);
     if (!root.has_value()) {
       return std::unexpected(
-          Corruption("sqlite_schema root page is not an unsigned decimal value"));
+          Error::Corruption("sqlite_schema root page is not an unsigned decimal value"));
     }
     SchemaRow row{
         .rowid = *rowid,
@@ -451,27 +454,27 @@ Status CatalogLoader::ScanSchemaRows() {
 
 Result<SyntaxTree> CatalogLoader::ParseDefinition(std::string_view sql) const {
   if (sql.size() > options_.maximum_sql_bytes) {
-    return std::unexpected(TooLarge("stored schema SQL exceeds the configured limit"));
+    return std::unexpected(Error::TooLarge("stored schema SQL exceeds the configured limit"));
   }
   if (sql.size() < 2U ||
       SqliteToLower(static_cast<std::uint8_t>(static_cast<unsigned char>(sql[0]))) != 'c' ||
       SqliteToLower(static_cast<std::uint8_t>(static_cast<unsigned char>(sql[1]))) != 'r') {
-    return std::unexpected(Corruption("stored schema SQL does not begin with CREATE"));
+    return std::unexpected(Error::Corruption("stored schema SQL does not begin with CREATE"));
   }
   ParseResult parsed =
       ParseOne(Utf8View{sql}, ParseOptions{.maximum_source_bytes = options_.maximum_sql_bytes,
                                            .maximum_columns = options_.maximum_columns});
   if (!parsed.has_value()) {
     if (parsed.error().code == ParseErrorCode::ResourceLimitExceeded) {
-      return std::unexpected(TooLarge("stored schema SQL exceeds a parser resource limit"));
+      return std::unexpected(Error::TooLarge("stored schema SQL exceeds a parser resource limit"));
     }
     if (parsed.error().code == ParseErrorCode::UnsupportedSyntax) {
-      return std::unexpected(Protocol("stored schema SQL uses an unsupported feature"));
+      return std::unexpected(Error::Protocol("stored schema SQL uses an unsupported feature"));
     }
-    return std::unexpected(Corruption("stored schema SQL cannot be parsed"));
+    return std::unexpected(Error::Corruption("stored schema SQL cannot be parsed"));
   }
   if (!parsed->tree.has_value() || !HasOnlyStatementTail(Utf8View{sql}, parsed->next_offset)) {
-    return std::unexpected(Corruption("stored schema SQL contains extra statements"));
+    return std::unexpected(Error::Corruption("stored schema SQL contains extra statements"));
   }
 
   const SyntaxTree& original = *parsed->tree;
@@ -501,14 +504,15 @@ Result<SyntaxTree> CatalogLoader::ParseDefinition(std::string_view sql) const {
   }
   auto tree = SyntaxTree::Create(std::move(source), std::move(expressions), std::move(statement));
   if (!tree.has_value()) {
-    return std::unexpected(Corruption("normalized schema syntax tree is invalid"));
+    return std::unexpected(Error::Corruption("normalized schema syntax tree is invalid"));
   }
   return std::move(*tree);
 }
 
 Status CatalogLoader::ProcessDefinitionRow(const SchemaRow& row) {
   if (!row.type.has_value() || !row.table_name.has_value() || !row.sql.has_value()) {
-    return std::unexpected(Corruption("nonblank sqlite_schema row has NULL required fields"));
+    return std::unexpected(
+        Error::Corruption("nonblank sqlite_schema row has NULL required fields"));
   }
   auto tree = ParseDefinition(*row.sql);
   if (!tree.has_value()) {
@@ -521,50 +525,51 @@ Status CatalogLoader::ProcessDefinitionRow(const SchemaRow& row) {
   if (const auto* table = std::get_if<CreateTableStatement>(&stored_tree.statement());
       table != nullptr) {
     if (!EqualsAsciiCaseInsensitive(*row.type, "table")) {
-      return std::unexpected(Corruption("CREATE TABLE row has a non-table object type"));
+      return std::unexpected(Error::Corruption("CREATE TABLE row has a non-table object type"));
     }
     return BuildTable(row, definition, stored_tree, *table);
   }
   if (const auto* index = std::get_if<CreateIndexStatement>(&stored_tree.statement());
       index != nullptr) {
     if (!EqualsAsciiCaseInsensitive(*row.type, "index")) {
-      return std::unexpected(Corruption("CREATE INDEX row has a non-index object type"));
+      return std::unexpected(Error::Corruption("CREATE INDEX row has a non-index object type"));
     }
     return BuildExplicitIndex(row, definition, stored_tree, *index);
   }
   if (const auto* view = std::get_if<CreateViewStatement>(&stored_tree.statement());
       view != nullptr) {
     if (!EqualsAsciiCaseInsensitive(*row.type, "view")) {
-      return std::unexpected(Corruption("CREATE VIEW row has a non-view object type"));
+      return std::unexpected(Error::Corruption("CREATE VIEW row has a non-view object type"));
     }
     return BuildView(row, definition, stored_tree, *view);
   }
   if (const auto* trigger = std::get_if<CreateTriggerStatement>(&stored_tree.statement());
       trigger != nullptr) {
     if (!EqualsAsciiCaseInsensitive(*row.type, "trigger")) {
-      return std::unexpected(Corruption("CREATE TRIGGER row has a non-trigger object type"));
+      return std::unexpected(Error::Corruption("CREATE TRIGGER row has a non-trigger object type"));
     }
     return BuildTrigger(row, definition, stored_tree, *trigger);
   }
   if (const auto* vtab = std::get_if<CreateVirtualTableStatement>(&stored_tree.statement());
       vtab != nullptr) {
     if (!EqualsAsciiCaseInsensitive(*row.type, "table")) {
-      return std::unexpected(Corruption("CREATE VIRTUAL TABLE row has a non-table object type"));
+      return std::unexpected(
+          Error::Corruption("CREATE VIRTUAL TABLE row has a non-table object type"));
     }
     return BuildVirtualTable(row, definition, stored_tree, *vtab);
   }
-  return std::unexpected(Protocol("persistent schema definition is not supported"));
+  return std::unexpected(Error::Protocol("persistent schema definition is not supported"));
 }
 
 Status CatalogLoader::BuildVirtualTable(const SchemaRow& row, SchemaDefinitionId definition,
                                         const SyntaxTree& tree,
                                         const CreateVirtualTableStatement& statement) {
   if (row.root_page != 0U) {
-    return std::unexpected(Corruption("persistent virtual table must have rootpage 0"));
+    return std::unexpected(Error::Corruption("persistent virtual table must have rootpage 0"));
   }
   if (statement.name.parts.size() != 1U) {
     return std::unexpected(
-        Corruption("persistent CREATE VIRTUAL TABLE must not be schema-qualified"));
+        Error::Corruption("persistent CREATE VIRTUAL TABLE must not be schema-qualified"));
   }
   auto table_name = DequoteSpan(tree, statement.name.parts.front());
   if (!table_name.has_value()) {
@@ -573,7 +578,7 @@ Status CatalogLoader::BuildVirtualTable(const SchemaRow& row, SchemaDefinitionId
   if (!row.table_name.has_value() || !EqualsAsciiCaseInsensitive(*table_name, row.name) ||
       !EqualsAsciiCaseInsensitive(*table_name, *row.table_name)) {
     return std::unexpected(
-        Corruption("CREATE VIRTUAL TABLE identity disagrees with sqlite_schema"));
+        Error::Corruption("CREATE VIRTUAL TABLE identity disagrees with sqlite_schema"));
   }
   auto module_name = DequoteSpan(tree, statement.module_name);
   if (!module_name.has_value()) {
@@ -605,13 +610,14 @@ Status CatalogLoader::BuildVirtualTable(const SchemaRow& row, SchemaDefinitionId
 Status CatalogLoader::BuildView(const SchemaRow& row, SchemaDefinitionId definition,
                                 const SyntaxTree& tree, const CreateViewStatement& statement) {
   if (statement.temporary) {
-    return std::unexpected(Corruption("persistent CREATE VIEW must not be TEMPORARY"));
+    return std::unexpected(Error::Corruption("persistent CREATE VIEW must not be TEMPORARY"));
   }
   if (row.root_page != 0U) {
-    return std::unexpected(Corruption("persistent view must have rootpage 0"));
+    return std::unexpected(Error::Corruption("persistent view must have rootpage 0"));
   }
   if (statement.name.parts.size() != 1U) {
-    return std::unexpected(Corruption("persistent CREATE VIEW must not be schema-qualified"));
+    return std::unexpected(
+        Error::Corruption("persistent CREATE VIEW must not be schema-qualified"));
   }
   auto view_name = DequoteSpan(tree, statement.name.parts.front());
   if (!view_name.has_value()) {
@@ -619,11 +625,11 @@ Status CatalogLoader::BuildView(const SchemaRow& row, SchemaDefinitionId definit
   }
   if (!row.table_name.has_value() || !EqualsAsciiCaseInsensitive(*view_name, row.name) ||
       !EqualsAsciiCaseInsensitive(*view_name, *row.table_name)) {
-    return std::unexpected(Corruption("CREATE VIEW identity disagrees with sqlite_schema"));
+    return std::unexpected(Error::Corruption("CREATE VIEW identity disagrees with sqlite_schema"));
   }
   for (const Expression& expr : tree.expressions()) {
     if (std::holds_alternative<VariableExpression>(expr.payload)) {
-      return std::unexpected(Corruption("persistent view must not contain parameters"));
+      return std::unexpected(Error::Corruption("persistent view must not contain parameters"));
     }
   }
   auto consumed = ConsumeObject();
@@ -651,13 +657,14 @@ Status CatalogLoader::BuildTrigger(const SchemaRow& row, SchemaDefinitionId defi
                                    const SyntaxTree& tree,
                                    const CreateTriggerStatement& statement) {
   if (statement.temporary) {
-    return std::unexpected(Corruption("persistent CREATE TRIGGER must not be TEMPORARY"));
+    return std::unexpected(Error::Corruption("persistent CREATE TRIGGER must not be TEMPORARY"));
   }
   if (row.root_page != 0U) {
-    return std::unexpected(Corruption("persistent trigger must have rootpage 0"));
+    return std::unexpected(Error::Corruption("persistent trigger must have rootpage 0"));
   }
   if (statement.name.parts.size() != 1U || statement.target.parts.size() != 1U) {
-    return std::unexpected(Corruption("persistent CREATE TRIGGER must not be schema-qualified"));
+    return std::unexpected(
+        Error::Corruption("persistent CREATE TRIGGER must not be schema-qualified"));
   }
   auto trigger_name = DequoteSpan(tree, statement.name.parts.front());
   if (!trigger_name.has_value()) {
@@ -669,11 +676,12 @@ Status CatalogLoader::BuildTrigger(const SchemaRow& row, SchemaDefinitionId defi
   }
   if (!row.table_name.has_value() || !EqualsAsciiCaseInsensitive(*trigger_name, row.name) ||
       !EqualsAsciiCaseInsensitive(*target_name, *row.table_name)) {
-    return std::unexpected(Corruption("CREATE TRIGGER identity disagrees with sqlite_schema"));
+    return std::unexpected(
+        Error::Corruption("CREATE TRIGGER identity disagrees with sqlite_schema"));
   }
   for (const Expression& expr : tree.expressions()) {
     if (std::holds_alternative<VariableExpression>(expr.payload)) {
-      return std::unexpected(Corruption("persistent trigger must not contain parameters"));
+      return std::unexpected(Error::Corruption("persistent trigger must not contain parameters"));
     }
   }
   auto consumed = ConsumeObject();
@@ -709,7 +717,8 @@ Result<ColumnId> CatalogLoader::ResolveColumn(
     const SyntaxTree& tree, const QualifiedName& name,
     const std::unordered_map<std::string, ColumnId>& columns) const {
   if (name.parts.size() != 1U) {
-    return std::unexpected(Corruption("schema expression contains a qualified column reference"));
+    return std::unexpected(
+        Error::Corruption("schema expression contains a qualified column reference"));
   }
   auto dequoted = DequoteSpan(tree, name.parts.front());
   if (!dequoted.has_value()) {
@@ -717,7 +726,7 @@ Result<ColumnId> CatalogLoader::ResolveColumn(
   }
   const auto found = columns.find(FoldName(*dequoted));
   if (found == columns.end()) {
-    return std::unexpected(Corruption("schema expression references a nonexistent column"));
+    return std::unexpected(Error::Corruption("schema expression references a nonexistent column"));
   }
   return found->second;
 }
@@ -726,7 +735,8 @@ Status CatalogLoader::ValidateKnownFunction(const SyntaxTree& tree,
                                             const FunctionCallExpression& function,
                                             SchemaExpressionContext context) const {
   if (function.name.parts.size() != 1U) {
-    return std::unexpected(Corruption("schema expression contains a qualified function name"));
+    return std::unexpected(
+        Error::Corruption("schema expression contains a qualified function name"));
   }
   auto name = DequoteSpan(tree, function.name.parts.front());
   if (!name.has_value()) {
@@ -748,13 +758,14 @@ Status CatalogLoader::ValidateKnownFunction(const SyntaxTree& tree,
   }
   if (name_found && selected == nullptr) {
     return std::unexpected(
-        Corruption("schema expression calls a known function with invalid arity"));
+        Error::Corruption("schema expression calls a known function with invalid arity"));
   }
   const bool requires_determinism = context == SchemaExpressionContext::Index ||
                                     context == SchemaExpressionContext::PartialIndex ||
                                     context == SchemaExpressionContext::Generated;
   if (selected != nullptr && requires_determinism && !selected->is_deterministic()) {
-    return std::unexpected(Corruption("index schema expression calls a nondeterministic function"));
+    return std::unexpected(
+        Error::Corruption("index schema expression calls a nondeterministic function"));
   }
   return {};
 }
@@ -779,7 +790,7 @@ Status CatalogLoader::RejectAggregateFunction(const SyntaxTree& tree,
                                                return CatalogNamesEqual(candidate.name(), *name);
                                              });
   if (aggregate && !scalar) {
-    return std::unexpected(Corruption("schema expression calls an aggregate function"));
+    return std::unexpected(Error::Corruption("schema expression calls an aggregate function"));
   }
   return {};
 }
@@ -801,18 +812,19 @@ Status CatalogLoader::ValidateExpression(const SyntaxTree& tree, ExpressionId ro
       if (current_time && (context == SchemaExpressionContext::Index ||
                            context == SchemaExpressionContext::PartialIndex ||
                            context == SchemaExpressionContext::Generated)) {
-        return std::unexpected(Corruption("schema expression uses a nondeterministic time value"));
+        return std::unexpected(
+            Error::Corruption("schema expression uses a nondeterministic time value"));
       }
       continue;
     }
     if (std::holds_alternative<VariableExpression>(expression.payload)) {
-      return std::unexpected(Corruption("schema expression contains a variable"));
+      return std::unexpected(Error::Corruption("schema expression contains a variable"));
     }
     if (std::holds_alternative<SubqueryExpression>(expression.payload)) {
-      return std::unexpected(Corruption("schema expression contains a subquery"));
+      return std::unexpected(Error::Corruption("schema expression contains a subquery"));
     }
     if (std::holds_alternative<RaiseExpression>(expression.payload)) {
-      return std::unexpected(Corruption("schema expression contains RAISE()"));
+      return std::unexpected(Error::Corruption("schema expression contains RAISE()"));
     }
     if (const auto* identifier = std::get_if<IdentifierExpression>(&expression.payload);
         identifier != nullptr) {
@@ -820,7 +832,7 @@ Status CatalogLoader::ValidateExpression(const SyntaxTree& tree, ExpressionId ro
         if (internal::DefaultBooleanValue(tree, *identifier).has_value()) {
           continue;
         }
-        return std::unexpected(Corruption("DEFAULT expression contains a column reference"));
+        return std::unexpected(Error::Corruption("DEFAULT expression contains a column reference"));
       }
       SourceSpan column_span{};
       if (identifier->name.parts.size() == 1U) {
@@ -833,12 +845,12 @@ Status CatalogLoader::ValidateExpression(const SyntaxTree& tree, ExpressionId ro
         }
         if (!CatalogNamesEqual(*qualifier, table_name)) {
           return std::unexpected(
-              Corruption("schema expression contains a qualified column reference"));
+              Error::Corruption("schema expression contains a qualified column reference"));
         }
         column_span = identifier->name.parts[1];
       } else {
         return std::unexpected(
-            Corruption("schema expression contains a qualified column reference"));
+            Error::Corruption("schema expression contains a qualified column reference"));
       }
       auto name = DequoteSpan(tree, column_span);
       if (!name.has_value()) {
@@ -873,20 +885,22 @@ Status CatalogLoader::ValidateExpression(const SyntaxTree& tree, ExpressionId ro
       if (has_rowid && rowid_context && rowid_name) {
         continue;
       }
-      return std::unexpected(Corruption("schema expression references a nonexistent column"));
+      return std::unexpected(
+          Error::Corruption("schema expression references a nonexistent column"));
     }
     if (std::holds_alternative<WildcardExpression>(expression.payload)) {
-      return std::unexpected(Corruption("schema expression contains a wildcard"));
+      return std::unexpected(Error::Corruption("schema expression contains a wildcard"));
     }
     if (const auto* function = std::get_if<FunctionCallExpression>(&expression.payload);
         function != nullptr) {
       if (function->distinct) {
-        return std::unexpected(Corruption("schema expression contains a DISTINCT function call"));
+        return std::unexpected(
+            Error::Corruption("schema expression contains a DISTINCT function call"));
       }
       if (!function->order_by.empty() || function->filter.has_value() ||
           function->over.has_value()) {
         return std::unexpected(
-            Corruption("schema expression contains aggregate or window function modifiers"));
+            Error::Corruption("schema expression contains aggregate or window function modifiers"));
       }
       auto nonaggregate = RejectAggregateFunction(tree, *function);
       if (!nonaggregate.has_value()) {
@@ -926,8 +940,8 @@ Result<CatalogSnapshotPtr> LoadCatalog(BtreeDatabase& database, const CatalogLoa
 
 Result<bool> CatalogRequiresReload(const Pager& pager, const CatalogSnapshot& catalog) {
   if (!pager.in_read_transaction()) {
-    return std::unexpected(catalog_loader_detail::Misuse(
-        "catalog reload detection requires an active read transaction"));
+    return std::unexpected(
+        Error::Misuse("catalog reload detection requires an active read transaction"));
   }
   const DatabaseHeader* header = pager.header();
   const std::uint32_t schema_cookie = header == nullptr ? 0U : header->schema_cookie();

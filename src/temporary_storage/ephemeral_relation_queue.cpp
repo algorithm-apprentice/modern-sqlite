@@ -22,10 +22,6 @@
 
 namespace modern_sqlite {
 namespace {
-using ephemeral_detail::Corruption;
-using ephemeral_detail::Internal;
-using ephemeral_detail::Misuse;
-using ephemeral_detail::TooLarge;
 using ephemeral_detail::TryEncodeSeqValuesStack;
 
 struct ClearScratch {
@@ -228,7 +224,7 @@ Status EphemeralRelation::Impl::AppendSequencedRow(std::span<const SqlValue> val
     }
     if (*inserted != EphemeralInsertResult::Inserted) {
       MarkBtreeFailure();
-      return std::unexpected(Internal(duplicate_error));
+      return std::unexpected(Error::Internal(duplicate_error));
     }
     ++next_sequence;
     return {};
@@ -249,7 +245,8 @@ Result<bool> EphemeralRelation::Impl::PopFirstFromMemory(std::size_t payload_cou
   }
   if (mem.queue_head >= mem.entries.size()) {
     MarkStatementFailed();
-    return std::unexpected(Corruption("nonempty in-memory queue relation has no live entry"));
+    return std::unexpected(
+        Error::Corruption("nonempty in-memory queue relation has no live entry"));
   }
   const ByteView entry_bytes = mem.entries[mem.queue_head].bytes;
   const bool allow_const = descriptor.record_options.schema_format >= DatabaseSchemaFormat::Four;
@@ -267,18 +264,21 @@ Result<bool> EphemeralRelation::Impl::PopFirstFromMemory(std::size_t payload_cou
       }
       if (parsed->field_count() != descriptor.field_count) {
         MarkStatementFailed();
-        return std::unexpected(Corruption("queue relation record has an invalid field count"));
+        return std::unexpected(
+            Error::Corruption("queue relation record has an invalid field count"));
       }
       RecordCursor cursor = parsed->cursor();
       if (!cursor.Next().has_value()) {
         MarkStatementFailed();
-        return std::unexpected(Corruption("queue relation record ended before payload fields"));
+        return std::unexpected(
+            Error::Corruption("queue relation record ended before payload fields"));
       }
       for (std::size_t index = 0U; index < payload_count; ++index) {
         const std::optional<RecordFieldView> field = cursor.Next();
         if (!field.has_value()) {
           MarkStatementFailed();
-          return std::unexpected(Corruption("queue relation record ended before payload width"));
+          return std::unexpected(
+              Error::Corruption("queue relation record ended before payload width"));
         }
         output[index] = field->ToOwned();
       }
@@ -330,7 +330,7 @@ Result<bool> EphemeralRelation::Impl::PopFirstFromBtree(std::size_t payload_coun
     }
     if (!*positioned) {
       MarkBtreeFailure();
-      return std::unexpected(Corruption("nonempty queue relation has no first record"));
+      return std::unexpected(Error::Corruption("nonempty queue relation has no first record"));
     }
     auto copied = (*opened)->CopyPayload();
     if (!copied.has_value()) {
@@ -373,19 +373,22 @@ Result<bool> EphemeralRelation::Impl::PopFirstFromBtree(std::size_t payload_coun
         return std::unexpected(std::move(parsed.error()));
       }
       if (parsed->field_count() != descriptor.field_count) {
-        return std::unexpected(Corruption("queue relation record has an invalid field count"));
+        return std::unexpected(
+            Error::Corruption("queue relation record has an invalid field count"));
       }
       RecordCursor cursor = parsed->cursor();
       for (std::size_t skip = 0; skip < descriptor.key_field_count; ++skip) {
         if (!cursor.Next().has_value()) {
-          return std::unexpected(Corruption("queue relation record ended before payload fields"));
+          return std::unexpected(
+              Error::Corruption("queue relation record ended before payload fields"));
         }
       }
       append_scratch.reserve(payload_count);
       for (std::size_t index = 0; index < payload_count; ++index) {
         const std::optional<RecordFieldView> field = cursor.Next();
         if (!field.has_value()) {
-          return std::unexpected(Corruption("queue relation record ended before payload width"));
+          return std::unexpected(
+              Error::Corruption("queue relation record ended before payload width"));
         }
         append_scratch.push_back(field->ToOwned());
       }
@@ -394,7 +397,8 @@ Result<bool> EphemeralRelation::Impl::PopFirstFromBtree(std::size_t payload_coun
         return std::unexpected(std::move(deleted.error()));
       }
       if (!*deleted) {
-        return std::unexpected(Corruption("queue relation failed to erase its first record"));
+        return std::unexpected(
+            Error::Corruption("queue relation failed to erase its first record"));
       }
       --count;
       for (std::size_t index = 0; index < payload_count; ++index) {
@@ -420,7 +424,7 @@ Status EphemeralRelation::AppendRow(std::span<const SqlValue> values) {
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
       impl_->descriptor.purpose != EphemeralRelationPurpose::Materialized) {
     return std::unexpected(
-        Misuse("ephemeral materialized append requires a writing materialized relation"));
+        Error::Misuse("ephemeral materialized append requires a writing materialized relation"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -429,12 +433,13 @@ Status EphemeralRelation::AppendRow(std::span<const SqlValue> values) {
     return std::unexpected(std::move(error));
   }
   if (values.size() != impl_->descriptor.field_count - 1U) {
-    Error error = Misuse("ephemeral materialized row field count does not match the descriptor");
+    Error error =
+        Error::Misuse("ephemeral materialized row field count does not match the descriptor");
     Close();
     return std::unexpected(std::move(error));
   }
   if (impl_->next_sequence == std::numeric_limits<std::int64_t>::max()) {
-    Error error = TooLarge("ephemeral materialized sequence counter is exhausted");
+    Error error = Error::TooLarge("ephemeral materialized sequence counter is exhausted");
     Close();
     return std::unexpected(std::move(error));
   }
@@ -463,7 +468,8 @@ Status EphemeralRelation::AppendRow(std::span<const SqlValue> values) {
 Status EphemeralRelation::EnqueueRow(std::span<const SqlValue> values) {
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
       impl_->descriptor.purpose != EphemeralRelationPurpose::Queue) {
-    return std::unexpected(Misuse("ephemeral queue enqueue requires a writing queue relation"));
+    return std::unexpected(
+        Error::Misuse("ephemeral queue enqueue requires a writing queue relation"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -472,12 +478,12 @@ Status EphemeralRelation::EnqueueRow(std::span<const SqlValue> values) {
     return std::unexpected(std::move(error));
   }
   if (values.size() != impl_->descriptor.field_count - 1U) {
-    Error error = Misuse("ephemeral queue row field count does not match the descriptor");
+    Error error = Error::Misuse("ephemeral queue row field count does not match the descriptor");
     Close();
     return std::unexpected(std::move(error));
   }
   if (impl_->next_sequence == std::numeric_limits<std::int64_t>::max()) {
-    Error error = TooLarge("ephemeral queue sequence counter is exhausted");
+    Error error = Error::TooLarge("ephemeral queue sequence counter is exhausted");
     Close();
     return std::unexpected(std::move(error));
   }
@@ -494,7 +500,7 @@ Status EphemeralRelation::EnqueueRow(std::span<const SqlValue> values) {
 Result<bool> EphemeralRelation::PopFirst(std::span<SqlValue> output) {
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
       impl_->descriptor.purpose != EphemeralRelationPurpose::Queue) {
-    return std::unexpected(Misuse("ephemeral queue pop requires a writing queue relation"));
+    return std::unexpected(Error::Misuse("ephemeral queue pop requires a writing queue relation"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -505,7 +511,7 @@ Result<bool> EphemeralRelation::PopFirst(std::span<SqlValue> output) {
   const std::size_t payload_count =
       impl_->descriptor.field_count - impl_->descriptor.key_field_count;
   if (output.size() != payload_count) {
-    Error error = Misuse("ephemeral queue pop width does not match the descriptor");
+    Error error = Error::Misuse("ephemeral queue pop width does not match the descriptor");
     Close();
     return std::unexpected(std::move(error));
   }
@@ -523,7 +529,7 @@ Result<bool> EphemeralRelation::PopFirst(std::span<SqlValue> output) {
   }
   if (!impl_->has_btree()) {
     impl_->MarkStatementFailed();
-    Error error = Internal("nonempty queue relation has no B-tree");
+    Error error = Error::Internal("nonempty queue relation has no B-tree");
     Close();
     return std::unexpected(std::move(error));
   }

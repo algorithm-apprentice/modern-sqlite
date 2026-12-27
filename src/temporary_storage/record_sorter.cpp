@@ -29,12 +29,9 @@ constexpr std::size_t kMergeRunCount = std::numeric_limits<std::size_t>::digits 
 constexpr std::size_t kMergeFanIn = temporary_storage_detail::kPmaMergeFanIn;
 
 using temporary_storage_detail::ComputeSortablePrefix64;
-using temporary_storage_detail::Internal;
 using temporary_storage_detail::IsExactSortableKey;
-using temporary_storage_detail::Misuse;
 using temporary_storage_detail::PackBytesPrefix8;
 using temporary_storage_detail::SortablePrefixInt64;
-using temporary_storage_detail::TooLarge;
 using temporary_storage_detail::TryCompareRecordField0Bytes;
 using temporary_storage_detail::TryDecodeField0BytesHeader;
 using temporary_storage_detail::ValidateRecordSorterDescriptor;
@@ -87,7 +84,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
                                                                  RecordCodecOptions options,
                                                                  Encoder&& encode) {
       if (record_size > std::numeric_limits<std::size_t>::max() - sizeof(Entry)) {
-        return std::unexpected(TooLarge("sorter record allocation size overflows"));
+        return std::unexpected(Error::TooLarge("sorter record allocation size overflows"));
       }
       const std::size_t allocation_size = sizeof(Entry) + record_size;
       void* storage = nullptr;
@@ -141,11 +138,11 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
 
   [[nodiscard]] static Result<std::size_t> BulkCellSize(std::size_t record_size) {
     if (record_size > std::numeric_limits<std::size_t>::max() - kBulkHeaderSize) {
-      return std::unexpected(TooLarge("sorter bulk record size overflows"));
+      return std::unexpected(Error::TooLarge("sorter bulk record size overflows"));
     }
     const std::size_t unaligned = kBulkHeaderSize + record_size;
     if (unaligned > std::numeric_limits<std::size_t>::max() - (kBulkAlignment - 1U)) {
-      return std::unexpected(TooLarge("sorter bulk alignment overflows"));
+      return std::unexpected(Error::TooLarge("sorter bulk alignment overflows"));
     }
     return (unaligned + kBulkAlignment - 1U) & ~(kBulkAlignment - 1U);
   }
@@ -384,7 +381,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
       return {};
     }
     if (required > memory_threshold.value()) {
-      return std::unexpected(TooLarge("sorter bulk record exceeds the memory threshold"));
+      return std::unexpected(Error::TooLarge("sorter bulk record exceeds the memory threshold"));
     }
 
     const std::size_t page_size =
@@ -417,7 +414,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
       return std::unexpected(std::move(cell_size.error()));
     }
     if (*cell_size > std::numeric_limits<std::size_t>::max() - bulk_used) {
-      return std::unexpected(TooLarge("sorter bulk arena size overflows"));
+      return std::unexpected(Error::TooLarge("sorter bulk arena size overflows"));
     }
     const std::size_t required = bulk_used + *cell_size;
     auto capacity = EnsureBulkCapacity(required);
@@ -665,10 +662,10 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
       return std::unexpected(std::move(cell_size.error()));
     }
     if (*cell_size > memory_threshold.value()) {
-      return std::unexpected(TooLarge("sorter bulk record exceeds the memory threshold"));
+      return std::unexpected(Error::TooLarge("sorter bulk record exceeds the memory threshold"));
     }
     if (*cell_size > std::numeric_limits<std::size_t>::max() - bulk_used) {
-      return std::unexpected(TooLarge("sorter bulk arena size overflows"));
+      return std::unexpected(Error::TooLarge("sorter bulk arena size overflows"));
     }
     const std::size_t required = bulk_used + *cell_size;
     auto capacity = EnsureBulkCapacity(required);
@@ -727,7 +724,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
 
   [[nodiscard]] Result<void> CheckStorage() const {
     if (temporary_storage_detail::StatementStorageAccess::Failed(*statement_state)) {
-      return std::unexpected(Misuse("statement temporary storage is failed"));
+      return std::unexpected(Error::Misuse("statement temporary storage is failed"));
     }
     return {};
   }
@@ -755,7 +752,8 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
 
   [[nodiscard]] Status SpillForPressure() override {
     if (state != RecordSorterState::Writing) {
-      return std::unexpected(Misuse("temporary sorter cannot spill outside the writing state"));
+      return std::unexpected(
+          Error::Misuse("temporary sorter cannot spill outside the writing state"));
     }
     if (HasActiveRun()) {
       return SpillCurrentRun();
@@ -1564,7 +1562,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
           return std::unexpected(std::move(size.error()));
         }
         if (*size > std::numeric_limits<std::uint64_t>::max() - total) {
-          return std::unexpected(TooLarge("PMA run size overflows"));
+          return std::unexpected(Error::TooLarge("PMA run size overflows"));
         }
         total += *size;
       }
@@ -1576,7 +1574,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
         return std::unexpected(std::move(size.error()));
       }
       if (*size > std::numeric_limits<std::uint64_t>::max() - total) {
-        return std::unexpected(TooLarge("PMA run size overflows"));
+        return std::unexpected(Error::TooLarge("PMA run size overflows"));
       }
       total += *size;
     }
@@ -1609,10 +1607,10 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
 
   [[nodiscard]] Result<void> SpillCurrentRun() {
     if (!HasActiveRun()) {
-      return std::unexpected(Misuse("cannot spill an empty sorter run"));
+      return std::unexpected(Error::Misuse("cannot spill an empty sorter run"));
     }
     if (next_run_ordinal == std::numeric_limits<std::uint64_t>::max()) {
-      return std::unexpected(TooLarge("temporary sorter run ordinal is exhausted"));
+      return std::unexpected(Error::TooLarge("temporary sorter run ordinal is exhausted"));
     }
     auto size = CurrentRunStorageSize();
     if (!size.has_value()) {
@@ -1689,7 +1687,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
 
   [[nodiscard]] Result<void> SpillDirect(ByteView record) {
     if (next_run_ordinal == std::numeric_limits<std::uint64_t>::max()) {
-      return std::unexpected(TooLarge("temporary sorter run ordinal is exhausted"));
+      return std::unexpected(Error::TooLarge("temporary sorter run ordinal is exhausted"));
     }
     auto prepared = PreparePmaRun(ByteCount{0}, next_run_ordinal);
     if (!prepared.has_value() && prepared.error().code() == ErrorCode::TooLarge && run_count > 1U) {
@@ -1741,7 +1739,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     std::uint64_t size = 0;
     for (const PmaRun* run : group) {
       if (run->extent.size() > std::numeric_limits<std::uint64_t>::max() - size) {
-        return std::unexpected(TooLarge("merged PMA extent size overflows"));
+        return std::unexpected(Error::TooLarge("merged PMA extent size overflows"));
       }
       size += run->extent.size();
     }
@@ -1788,7 +1786,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
 
   [[nodiscard]] Result<void> BuildMergeLevels(std::size_t target_run_count = kMergeFanIn) {
     if (target_run_count == 0U || target_run_count > kMergeFanIn) {
-      return std::unexpected(Misuse("temporary sorter merge target is invalid"));
+      return std::unexpected(Error::Misuse("temporary sorter merge target is invalid"));
     }
     while (run_count > target_run_count) {
       const std::size_t old_count = run_count;
@@ -1854,12 +1852,12 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     std::size_t index = 0;
     for (PmaRun* run = runs.get(); run != nullptr; run = run->next.get()) {
       if (index == group.size()) {
-        return std::unexpected(Internal("final PMA merge exceeds its fan-in"));
+        return std::unexpected(Error::Internal("final PMA merge exceeds its fan-in"));
       }
       group[index++] = run;
     }
     if (index == 0U) {
-      return std::unexpected(Internal("final PMA merge has no runs"));
+      return std::unexpected(Error::Internal("final PMA merge has no runs"));
     }
     return MergeCursor::Create(runs->extent.file(), std::span<PmaRun* const>{group}.first(index),
                                descriptor, Account(), PmaIoChunkSize(), PmaMemoryUse::Drain);
@@ -1995,7 +1993,8 @@ bool RecordSorter::TryInsertInMemoryFast(std::span<const SqlValue> values) noexc
 
 Status RecordSorter::Insert(std::span<const SqlValue> values) {
   if (impl_ == nullptr || impl_->state != RecordSorterState::Writing) {
-    return std::unexpected(Misuse("records can only be inserted while the sorter is writing"));
+    return std::unexpected(
+        Error::Misuse("records can only be inserted while the sorter is writing"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -2004,10 +2003,11 @@ Status RecordSorter::Insert(std::span<const SqlValue> values) {
     return std::unexpected(std::move(error));
   }
   if (values.size() != impl_->descriptor.field_count) {
-    return std::unexpected(Misuse("sorter record field count does not match the descriptor"));
+    return std::unexpected(
+        Error::Misuse("sorter record field count does not match the descriptor"));
   }
   if (impl_->count == std::numeric_limits<std::size_t>::max()) {
-    return std::unexpected(TooLarge("sorter record count is exhausted"));
+    return std::unexpected(Error::TooLarge("sorter record count is exhausted"));
   }
   if (impl_->TryInsertSmallBulk(values)) {
     return {};
@@ -2024,7 +2024,7 @@ Status RecordSorter::Insert(std::span<const SqlValue> values) {
   const bool file_spill = impl_->FileSpillEnabled();
   if (*cell_size > impl_->memory_threshold.value()) {
     if (!file_spill) {
-      return std::unexpected(TooLarge("sorter memory threshold exceeded in memory mode"));
+      return std::unexpected(Error::TooLarge("sorter memory threshold exceeded in memory mode"));
     }
     if (impl_->HasActiveRun()) {
       auto current_spill = impl_->SpillCurrentRun();
@@ -2048,7 +2048,7 @@ Status RecordSorter::Insert(std::span<const SqlValue> values) {
   }
   if (impl_->bulk_used > impl_->memory_threshold.value() - *cell_size) {
     if (!file_spill) {
-      return std::unexpected(TooLarge("sorter memory threshold exceeded in memory mode"));
+      return std::unexpected(Error::TooLarge("sorter memory threshold exceeded in memory mode"));
     }
     auto current_spill = impl_->SpillCurrentRun();
     if (!current_spill.has_value()) {
@@ -2095,7 +2095,8 @@ Status RecordSorter::Insert(ByteBuffer record) { return InsertEncoded(record.vie
 
 Status RecordSorter::InsertEncoded(ByteView record) {
   if (impl_ == nullptr || impl_->state != RecordSorterState::Writing) {
-    return std::unexpected(Misuse("records can only be inserted while the sorter is writing"));
+    return std::unexpected(
+        Error::Misuse("records can only be inserted while the sorter is writing"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -2108,10 +2109,11 @@ Status RecordSorter::InsertEncoded(ByteView record) {
     return std::unexpected(std::move(view.error()));
   }
   if (view->field_count() != impl_->descriptor.field_count) {
-    return std::unexpected(Misuse("sorter record field count does not match the descriptor"));
+    return std::unexpected(
+        Error::Misuse("sorter record field count does not match the descriptor"));
   }
   if (impl_->count == std::numeric_limits<std::size_t>::max()) {
-    return std::unexpected(TooLarge("sorter record count is exhausted"));
+    return std::unexpected(Error::TooLarge("sorter record count is exhausted"));
   }
   const std::size_t record_bytes = record.size();
   const bool file_spill = impl_->FileSpillEnabled();
@@ -2122,7 +2124,7 @@ Status RecordSorter::InsertEncoded(ByteView record) {
   }
   if (*cell_size > impl_->memory_threshold.value()) {
     if (!file_spill) {
-      return std::unexpected(TooLarge("sorter memory threshold exceeded in memory mode"));
+      return std::unexpected(Error::TooLarge("sorter memory threshold exceeded in memory mode"));
     }
     if (impl_->HasActiveRun()) {
       auto current_spill = impl_->SpillCurrentRun();
@@ -2142,7 +2144,7 @@ Status RecordSorter::InsertEncoded(ByteView record) {
   }
   if (impl_->bulk_used > impl_->memory_threshold.value() - *cell_size) {
     if (!file_spill) {
-      return std::unexpected(TooLarge("sorter memory threshold exceeded in memory mode"));
+      return std::unexpected(Error::TooLarge("sorter memory threshold exceeded in memory mode"));
     }
     auto current_spill = impl_->SpillCurrentRun();
     if (!current_spill.has_value()) {
@@ -2184,7 +2186,7 @@ Status RecordSorter::InsertEncoded(ByteView record) {
 
 Status RecordSorter::Rewind() {
   if (impl_ == nullptr || impl_->state != RecordSorterState::Writing) {
-    return std::unexpected(Misuse("sorter rewind requires the writing state"));
+    return std::unexpected(Error::Misuse("sorter rewind requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -2246,7 +2248,7 @@ Status RecordSorter::Rewind() {
 
 Result<RecordView> RecordSorter::current_record() const {
   if (impl_ == nullptr || impl_->state != RecordSorterState::Positioned) {
-    return std::unexpected(Misuse("sorter has no current record"));
+    return std::unexpected(Error::Misuse("sorter has no current record"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -2257,12 +2259,12 @@ Result<RecordView> RecordSorter::current_record() const {
   }
   if (impl_->UsesBulkArena()) {
     if (impl_->bulk_current == Impl::kNoBulkOffset) {
-      return std::unexpected(Misuse("sorter has no current record"));
+      return std::unexpected(Error::Misuse("sorter has no current record"));
     }
     return impl_->BulkView(impl_->bulk_current);
   }
   if (impl_->current == nullptr) {
-    return std::unexpected(Misuse("sorter has no current record"));
+    return std::unexpected(Error::Misuse("sorter has no current record"));
   }
   return impl_->current->view;
 }
@@ -2346,7 +2348,7 @@ bool RecordSorter::TryNextInMemoryBytes(bool& advanced_out, ByteView& current_by
 
 Result<bool> RecordSorter::Next() {
   if (impl_ == nullptr || impl_->state != RecordSorterState::Positioned) {
-    return std::unexpected(Misuse("sorter next requires a current record"));
+    return std::unexpected(Error::Misuse("sorter next requires a current record"));
   }
   if (impl_->merge != nullptr) {
     auto advanced = impl_->merge->Next();
@@ -2368,7 +2370,7 @@ Result<bool> RecordSorter::Next() {
   }
   if (impl_->current == nullptr) {
     if (!impl_->UsesBulkArena() || impl_->bulk_current == Impl::kNoBulkOffset) {
-      return std::unexpected(Misuse("sorter next requires a current record"));
+      return std::unexpected(Error::Misuse("sorter next requires a current record"));
     }
     if (impl_->bulk_sorted_offsets != nullptr) {
       if (++impl_->bulk_sorted_pos >= impl_->bulk_sorted_count) {
@@ -2396,7 +2398,7 @@ Result<bool> RecordSorter::Next() {
 
 Result<std::weak_ordering> RecordSorter::CompareCurrent(const RecordView& record) const {
   if (impl_ == nullptr || impl_->state != RecordSorterState::Positioned) {
-    return std::unexpected(Misuse("sorter comparison requires a current record"));
+    return std::unexpected(Error::Misuse("sorter comparison requires a current record"));
   }
   auto current = current_record();
   if (!current.has_value()) {
@@ -2407,7 +2409,7 @@ Result<std::weak_ordering> RecordSorter::CompareCurrent(const RecordView& record
 
 Status RecordSorter::Reset() {
   if (impl_ == nullptr) {
-    return std::unexpected(Misuse("cannot reset a closed sorter"));
+    return std::unexpected(Error::Misuse("cannot reset a closed sorter"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -2425,7 +2427,7 @@ void RecordSorter::Close() noexcept { impl_.reset(); }
 Result<RecordSorter> StatementTemporaryStorage::CreateRecordSorter(
     const RecordSorterDescriptor& descriptor) {
   if (!valid()) {
-    return std::unexpected(Misuse("statement temporary storage is invalid"));
+    return std::unexpected(Error::Misuse("statement temporary storage is invalid"));
   }
   return RecordSorter::Create(descriptor, *this);
 }

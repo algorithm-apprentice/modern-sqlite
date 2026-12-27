@@ -24,10 +24,6 @@ struct Overloaded : Callables... {
 template <class... Callables>
 Overloaded(Callables...) -> Overloaded<Callables...>;
 
-[[nodiscard]] inline Status Misuse(std::string_view message) {
-  return std::unexpected(Error::Create(ErrorCode::Misuse, std::string{message}));
-}
-
 [[nodiscard]] constexpr bool Contains(SourceSpan outer, SourceSpan inner) noexcept {
   return outer.begin() <= inner.begin() && inner.end() <= outer.end();
 }

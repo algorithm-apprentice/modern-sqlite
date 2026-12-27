@@ -259,16 +259,17 @@ struct Stat1Accumulator {
 
   [[nodiscard]] Status Push(std::size_t first_changed) {
     if (first_changed >= distinct_less.size()) {
-      return std::unexpected(VmError(ErrorCode::Misuse, "ANALYZE change boundary is invalid"));
+      return std::unexpected(
+          Error::Create(ErrorCode::Misuse, "ANALYZE change boundary is invalid"));
     }
     if (rows == std::numeric_limits<std::uint64_t>::max()) {
-      return std::unexpected(VmError(ErrorCode::TooLarge, "ANALYZE row count is exhausted"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "ANALYZE row count is exhausted"));
     }
     if (rows != 0U) {
       for (std::size_t field = first_changed; field < distinct_less.size(); ++field) {
         if (distinct_less[field] == std::numeric_limits<std::uint64_t>::max()) {
           return std::unexpected(
-              VmError(ErrorCode::TooLarge, "ANALYZE distinct count is exhausted"));
+              Error::Create(ErrorCode::TooLarge, "ANALYZE distinct count is exhausted"));
         }
         ++distinct_less[field];
       }
@@ -287,12 +288,12 @@ struct Stat1Accumulator {
       if (key_count > (maximum_bytes > 0U ? (maximum_bytes - 1U) / 2U : 0U) ||
           maximum_bytes == 0U) {
         return std::unexpected(
-            VmError(ErrorCode::TooLarge, "ANALYZE stat text exceeds the VM limit"));
+            Error::Create(ErrorCode::TooLarge, "ANALYZE stat text exceeds the VM limit"));
       }
     } else if (maximum_bytes < kMaximumStat1NumberBytes ||
                key_count + 1U > maximum_bytes / kMaximumStat1NumberBytes) {
       return std::unexpected(
-          VmError(ErrorCode::TooLarge, "ANALYZE stat text exceeds the VM limit"));
+          Error::Create(ErrorCode::TooLarge, "ANALYZE stat text exceeds the VM limit"));
     }
     std::string stat = std::to_string(rows);
     for (std::size_t field = 0; field < key_count; ++field) {
@@ -306,7 +307,8 @@ struct Stat1Accumulator {
         auto left = CheckedMultiply(static_cast<std::int64_t>(rows), kNearUniqueRowScale);
         auto right = CheckedMultiply(static_cast<std::int64_t>(distinct), kNearUniqueDistinctScale);
         if (!left.has_value() || !right.has_value()) {
-          return std::unexpected(VmError(ErrorCode::TooLarge, "ANALYZE normalization overflow"));
+          return std::unexpected(
+              Error::Create(ErrorCode::TooLarge, "ANALYZE normalization overflow"));
         }
         if (*left <= *right) {
           estimate = 1U;
@@ -326,14 +328,16 @@ struct Stat1Accumulator {
     const RecordPrefixView& record, std::span<Stat1PreviousField> previous,
     std::span<const IndexColumnOrder> columns, bool first_row) {
   if (record.field_count() < previous.size() || columns.size() < previous.size()) {
-    return std::unexpected(VmError(ErrorCode::Corruption, "ANALYZE index row has too few fields"));
+    return std::unexpected(
+        Error::Create(ErrorCode::Corruption, "ANALYZE index row has too few fields"));
   }
   std::size_t first_changed = first_row ? 0U : previous.size();
   RecordCursor current = record.cursor();
   for (std::size_t field = 0; field < previous.size(); ++field) {
     const auto value = current.Next();
     if (!value.has_value()) {
-      return std::unexpected(VmError(ErrorCode::Corruption, "ANALYZE index field is missing"));
+      return std::unexpected(
+          Error::Create(ErrorCode::Corruption, "ANALYZE index field is missing"));
     }
     if (first_changed == previous.size() &&
         CompareRecordFields(previous[field].value, *value, columns[field].collation()) ==

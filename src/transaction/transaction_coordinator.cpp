@@ -19,13 +19,8 @@
 
 namespace modern_sqlite {
 
-using transaction_detail::Busy;
 using transaction_detail::CombineErrors;
 using transaction_detail::EqualSavepointName;
-using transaction_detail::Format;
-using transaction_detail::Generic;
-using transaction_detail::Internal;
-using transaction_detail::Misuse;
 
 namespace transaction_detail {
 
@@ -36,17 +31,17 @@ CoordinatorState::~CoordinatorState() = default;
 
 Result<JournalMode> CoordinatorState::SetJournalMode(JournalMode mode) {
   if (HasAnyActiveStatement()) {
-    return std::unexpected(Busy("cannot change journal mode with an active statement"));
+    return std::unexpected(Error::Busy("cannot change journal mode with an active statement"));
   }
   if (terminal_phase_ != TerminalPhase::None) {
     return std::unexpected(
-        Misuse("cannot change journal mode inside an active or pending transaction"));
+        Error::Misuse("cannot change journal mode inside an active or pending transaction"));
   }
   const bool involves_wal = mode == JournalMode::Wal || pager_->journal_mode() == JournalMode::Wal;
   if (involves_wal &&
       (transaction_state_ != TransactionState::Autocommit || pager_->state() != PagerState::Open)) {
     return std::unexpected(
-        Misuse("cannot change journal mode inside an active or pending transaction"));
+        Error::Misuse("cannot change journal mode inside an active or pending transaction"));
   }
   if (!involves_wal && pager_->state() != PagerState::Open &&
       pager_->state() != PagerState::Reader && pager_->state() != PagerState::WriterLocked) {
@@ -57,7 +52,7 @@ Result<JournalMode> CoordinatorState::SetJournalMode(JournalMode mode) {
 
 Result<WalCheckpointResult> CoordinatorState::CheckpointWal(WalCheckpointMode mode) {
   if (HasAnyActiveStatement()) {
-    return std::unexpected(Busy("cannot checkpoint WAL with an active statement"));
+    return std::unexpected(Error::Busy("cannot checkpoint WAL with an active statement"));
   }
   if (terminal_phase_ != TerminalPhase::None || pager_->state() != PagerState::Open) {
     return std::unexpected(Error::Make(ErrorCode::Locked, "database table is locked"));
@@ -136,13 +131,13 @@ Status CoordinatorState::BeginFreshWriteTransaction(bool acquire_exclusive, bool
 
 Status CoordinatorState::Begin(TransactionMode mode) {
   if (terminal_phase_ != TerminalPhase::None) {
-    return std::unexpected(Misuse("transaction cleanup must finish before begin"));
+    return std::unexpected(Error::Misuse("transaction cleanup must finish before begin"));
   }
   if (transaction_state_ != TransactionState::Autocommit) {
-    return std::unexpected(Misuse("cannot start a transaction within a transaction"));
+    return std::unexpected(Error::Misuse("cannot start a transaction within a transaction"));
   }
   if (!HasAnyActiveStatement() && pager_->state() != PagerState::Open) {
-    return std::unexpected(Misuse("cannot start a transaction within a transaction"));
+    return std::unexpected(Error::Misuse("cannot start a transaction within a transaction"));
   }
   switch (mode) {
     case TransactionMode::Deferred:
@@ -160,7 +155,7 @@ Status CoordinatorState::Begin(TransactionMode mode) {
     case TransactionMode::Exclusive:
       break;
     default:
-      return std::unexpected(Misuse("transaction mode is invalid"));
+      return std::unexpected(Error::Misuse("transaction mode is invalid"));
   }
 
   const bool acquire_exclusive = mode == TransactionMode::Exclusive;
@@ -194,17 +189,17 @@ Status CoordinatorState::Begin(TransactionMode mode) {
 Status CoordinatorState::Commit() {
   if (terminal_phase_ == TerminalPhase::RollbackAttempt ||
       terminal_phase_ == TerminalPhase::RollbackCleanup) {
-    return std::unexpected(Misuse("rollback cleanup cannot be completed by commit"));
+    return std::unexpected(Error::Misuse("rollback cleanup cannot be completed by commit"));
   }
   if (terminal_phase_ == TerminalPhase::CommitAttempt ||
       terminal_phase_ == TerminalPhase::CommitCleanup) {
     return ContinueCommit();
   }
   if (active_write_count_ > 0U) {
-    return std::unexpected(Busy("cannot commit transaction - SQL statements in progress"));
+    return std::unexpected(Error::Busy("cannot commit transaction - SQL statements in progress"));
   }
   if (transaction_state_ == TransactionState::Autocommit) {
-    return std::unexpected(Misuse("cannot commit without an active transaction"));
+    return std::unexpected(Error::Misuse("cannot commit without an active transaction"));
   }
 
   if (pager_->state() == PagerState::Open) {
@@ -217,7 +212,7 @@ Status CoordinatorState::Commit() {
 
 Status CoordinatorState::Rollback() {
   if (terminal_phase_ == TerminalPhase::CommitCleanup) {
-    return std::unexpected(Misuse("committed transaction cleanup cannot be rolled back"));
+    return std::unexpected(Error::Misuse("committed transaction cleanup cannot be rolled back"));
   }
   if (terminal_phase_ == TerminalPhase::RollbackAttempt ||
       terminal_phase_ == TerminalPhase::RollbackCleanup) {
@@ -225,7 +220,7 @@ Status CoordinatorState::Rollback() {
   }
   if (transaction_state_ == TransactionState::Autocommit && active_write_count_ == 0U &&
       !pager_->in_write_transaction() && terminal_phase_ != TerminalPhase::CommitAttempt) {
-    return std::unexpected(Misuse("cannot rollback without an active transaction"));
+    return std::unexpected(Error::Misuse("cannot rollback without an active transaction"));
   }
 
   EndAllWriterEpochs();
@@ -241,7 +236,7 @@ Status CoordinatorState::Savepoint(Utf8View name) {
     return ready;
   }
   if (terminal_phase_ != TerminalPhase::None) {
-    return std::unexpected(Misuse("transaction cleanup must finish before a new savepoint"));
+    return std::unexpected(Error::Misuse("transaction cleanup must finish before a new savepoint"));
   }
 
   std::string owned_name{name.bytes()};
@@ -273,17 +268,19 @@ Status CoordinatorState::Release(Utf8View name) {
   }
   const auto found = FindSavepoint(name.bytes());
   if (!found.has_value()) {
-    return std::unexpected(Generic("no such savepoint"));
+    return std::unexpected(Error::Generic("no such savepoint"));
   }
   if (transaction_state_ == TransactionState::Savepoint && *found == 0U) {
     if (terminal_phase_ == TerminalPhase::RollbackAttempt ||
         terminal_phase_ == TerminalPhase::RollbackCleanup) {
-      return std::unexpected(Misuse("rollback cleanup cannot be completed by savepoint release"));
+      return std::unexpected(
+          Error::Misuse("rollback cleanup cannot be completed by savepoint release"));
     }
     return Commit();
   }
   if (terminal_phase_ != TerminalPhase::None) {
-    return std::unexpected(Misuse("transaction cleanup must finish before savepoint release"));
+    return std::unexpected(
+        Error::Misuse("transaction cleanup must finish before savepoint release"));
   }
 
   const std::optional<JournalSavepointId> pager_id = savepoints_[*found].pager_id;
@@ -300,16 +297,16 @@ Status CoordinatorState::Release(Utf8View name) {
 
 Status CoordinatorState::RollbackTo(Utf8View name) {
   if (!ValidateUtf8(name).has_value()) {
-    return std::unexpected(Format("savepoint name is not valid UTF-8"));
+    return std::unexpected(Error::Format("savepoint name is not valid UTF-8"));
   }
   if (terminal_phase_ == TerminalPhase::CommitCleanup ||
       terminal_phase_ == TerminalPhase::RollbackAttempt ||
       terminal_phase_ == TerminalPhase::RollbackCleanup) {
-    return std::unexpected(Misuse("transaction cleanup blocks savepoint rollback"));
+    return std::unexpected(Error::Misuse("transaction cleanup blocks savepoint rollback"));
   }
   const auto found = FindSavepoint(name.bytes());
   if (!found.has_value()) {
-    return std::unexpected(Generic("no such savepoint"));
+    return std::unexpected(Error::Generic("no such savepoint"));
   }
 
   const std::optional<JournalSavepointId> pager_id = savepoints_[*found].pager_id;
@@ -439,10 +436,10 @@ Result<JournalSavepointId> CoordinatorState::CreatePagerSavepointSafely() {
 Status CoordinatorState::CheckSavepointNameAndWriteActivity(Utf8View name,
                                                             std::string_view busy_message) const {
   if (active_write_count_ > 0U) {
-    return std::unexpected(Busy(busy_message));
+    return std::unexpected(Error::Busy(busy_message));
   }
   if (!ValidateUtf8(name).has_value()) {
-    return std::unexpected(Format("savepoint name is not valid UTF-8"));
+    return std::unexpected(Error::Format("savepoint name is not valid UTF-8"));
   }
   return {};
 }
@@ -599,7 +596,7 @@ Status CoordinatorState::EndReadForCompletion() {
       return ended;
     }
   } else if (pager_->state() != PagerState::Open) {
-    return std::unexpected(Misuse("pager terminal cleanup is not ready"));
+    return std::unexpected(Error::Misuse("pager terminal cleanup is not ready"));
   }
   return {};
 }
@@ -615,7 +612,7 @@ Status CoordinatorState::FinishReadCleanup() {
 
 Status CoordinatorState::FinishRollbackCleanup() {
   if (!rollback_attempt_.cursor_fence.has_value()) {
-    return std::unexpected(Internal("rollback cursor fence outcome is missing"));
+    return std::unexpected(Error::Internal("rollback cursor fence outcome is missing"));
   }
   auto ended = EndReadForCompletion();
   if (!ended.has_value()) {
@@ -648,14 +645,14 @@ void CoordinatorState::ResetTransactionMetadataOnly() noexcept {
 Result<TransactionCoordinator> TransactionCoordinator::Open(
     std::unique_ptr<BtreeDatabase> database) {
   if (database == nullptr) {
-    return std::unexpected(Misuse("transaction coordinator requires a B-tree database"));
+    return std::unexpected(Error::Misuse("transaction coordinator requires a B-tree database"));
   }
   const Pager& pager = database->pager();
   if (!pager.writable()) {
-    return std::unexpected(Misuse("transaction coordinator requires a writable pager"));
+    return std::unexpected(Error::Misuse("transaction coordinator requires a writable pager"));
   }
   if (pager.state() != PagerState::Open || pager.in_read_transaction()) {
-    return std::unexpected(Misuse("transaction coordinator requires an idle pager"));
+    return std::unexpected(Error::Misuse("transaction coordinator requires an idle pager"));
   }
   try {
     auto state = std::make_shared<transaction_detail::CoordinatorState>(std::move(database));
@@ -668,11 +665,11 @@ Result<TransactionCoordinator> TransactionCoordinator::Open(
 Result<TransactionCoordinator> TransactionCoordinator::OpenReadOnly(
     std::unique_ptr<BtreeDatabase> database) {
   if (database == nullptr) {
-    return std::unexpected(Misuse("transaction coordinator requires a B-tree database"));
+    return std::unexpected(Error::Misuse("transaction coordinator requires a B-tree database"));
   }
   const Pager& pager = database->pager();
   if (pager.state() != PagerState::Open || pager.in_read_transaction()) {
-    return std::unexpected(Misuse("transaction coordinator requires an idle pager"));
+    return std::unexpected(Error::Misuse("transaction coordinator requires an idle pager"));
   }
   try {
     auto state = std::make_shared<transaction_detail::CoordinatorState>(std::move(database));
@@ -727,7 +724,7 @@ JournalMode TransactionCoordinator::journal_mode() const noexcept {
 
 Result<JournalMode> TransactionCoordinator::SetJournalMode(JournalMode mode) {
   if (state_ == nullptr) {
-    return std::unexpected(Misuse("transaction coordinator is moved from"));
+    return std::unexpected(Error::Misuse("transaction coordinator is moved from"));
   }
   try {
     return state_->SetJournalMode(mode);
@@ -740,7 +737,7 @@ Result<JournalMode> TransactionCoordinator::SetJournalMode(JournalMode mode) {
 
 Result<WalCheckpointResult> TransactionCoordinator::CheckpointWal(WalCheckpointMode mode) {
   if (state_ == nullptr) {
-    return std::unexpected(Misuse("transaction coordinator is moved from"));
+    return std::unexpected(Error::Misuse("transaction coordinator is moved from"));
   }
   try {
     return state_->CheckpointWal(mode);
@@ -763,7 +760,7 @@ std::uint32_t TransactionCoordinator::wal_auto_checkpoint() const noexcept {
 
 Status TransactionCoordinator::SetEmptyDatabasePageSize(ByteCount page_size) {
   if (state_ == nullptr) {
-    return std::unexpected(Misuse("transaction coordinator is moved from"));
+    return std::unexpected(Error::Misuse("transaction coordinator is moved from"));
   }
   return state_->SetEmptyDatabasePageSize(page_size);
 }
@@ -837,7 +834,7 @@ void TransactionCoordinator::SetInterruptFlag(const std::atomic<bool>* flag) noe
 
 Status TransactionCoordinator::Begin(TransactionMode mode) {
   if (state_ == nullptr) {
-    return std::unexpected(Misuse("transaction coordinator is moved from"));
+    return std::unexpected(Error::Misuse("transaction coordinator is moved from"));
   }
   try {
     return state_->Begin(mode);
@@ -850,7 +847,7 @@ Status TransactionCoordinator::Begin(TransactionMode mode) {
 
 Status TransactionCoordinator::Commit() {
   if (state_ == nullptr) {
-    return std::unexpected(Misuse("transaction coordinator is moved from"));
+    return std::unexpected(Error::Misuse("transaction coordinator is moved from"));
   }
   try {
     return state_->Commit();
@@ -863,7 +860,7 @@ Status TransactionCoordinator::Commit() {
 
 Status TransactionCoordinator::Rollback() {
   if (state_ == nullptr) {
-    return std::unexpected(Misuse("transaction coordinator is moved from"));
+    return std::unexpected(Error::Misuse("transaction coordinator is moved from"));
   }
   try {
     return state_->Rollback();
@@ -876,7 +873,7 @@ Status TransactionCoordinator::Rollback() {
 
 Status TransactionCoordinator::Savepoint(Utf8View name) {
   if (state_ == nullptr) {
-    return std::unexpected(Misuse("transaction coordinator is moved from"));
+    return std::unexpected(Error::Misuse("transaction coordinator is moved from"));
   }
   try {
     return state_->Savepoint(name);
@@ -889,7 +886,7 @@ Status TransactionCoordinator::Savepoint(Utf8View name) {
 
 Status TransactionCoordinator::Release(Utf8View name) {
   if (state_ == nullptr) {
-    return std::unexpected(Misuse("transaction coordinator is moved from"));
+    return std::unexpected(Error::Misuse("transaction coordinator is moved from"));
   }
   try {
     return state_->Release(name);
@@ -902,7 +899,7 @@ Status TransactionCoordinator::Release(Utf8View name) {
 
 Status TransactionCoordinator::RollbackTo(Utf8View name) {
   if (state_ == nullptr) {
-    return std::unexpected(Misuse("transaction coordinator is moved from"));
+    return std::unexpected(Error::Misuse("transaction coordinator is moved from"));
   }
   try {
     return state_->RollbackTo(name);

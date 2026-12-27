@@ -72,26 +72,6 @@ struct PrimaryKeyRegistration {
   bool declared_descending = false;
 };
 
-[[nodiscard]] inline Error LoaderError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
-[[nodiscard]] inline Error Corruption(std::string message) {
-  return LoaderError(ErrorCode::Corruption, std::move(message));
-}
-
-[[nodiscard]] inline Error Protocol(std::string message) {
-  return LoaderError(ErrorCode::Protocol, std::move(message));
-}
-
-[[nodiscard]] inline Error TooLarge(std::string message) {
-  return LoaderError(ErrorCode::TooLarge, std::move(message));
-}
-
-[[nodiscard]] inline Error Misuse(std::string message) {
-  return LoaderError(ErrorCode::Misuse, std::move(message));
-}
-
 [[nodiscard]] inline bool EqualsAsciiCaseInsensitive(std::string_view left,
                                                      std::string_view right) noexcept {
   return CatalogNamesEqual(left, right);
@@ -118,7 +98,7 @@ struct PrimaryKeyRegistration {
   std::expected<std::string, internal::DequoteSqlTokenError> dequoted =
       internal::DequoteSqlToken(value);
   if (!dequoted.has_value()) {
-    return std::unexpected(Corruption("schema contains an unterminated quoted name"));
+    return std::unexpected(Error::Corruption("schema contains an unterminated quoted name"));
   }
   return std::move(*dequoted);
 }

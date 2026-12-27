@@ -27,7 +27,6 @@ using vm_detail::EvaluateWindowInvocationOnPartition;
 using vm_detail::LosslessRowId;
 using vm_detail::RuntimeWindow;
 using vm_detail::RuntimeWindowInvocation;
-using vm_detail::VmError;
 using vm_detail::WindowInterruptChecker;
 using vm_detail::WindowPartitionView;
 
@@ -44,7 +43,7 @@ using vm_detail::WindowPartitionView;
       const Utf8View text = vm_detail::VerifiedOpen(field.text_value());
       if (text.size_bytes() > max_bytes) {
         return std::unexpected(
-            VmError(ErrorCode::TooLarge, "record text field exceeds the VM value limit"));
+            Error::Create(ErrorCode::TooLarge, "record text field exceeds the VM value limit"));
       }
       return SqlValue::Text(std::string{text.bytes()});
     }
@@ -52,7 +51,7 @@ using vm_detail::WindowPartitionView;
       const ByteView blob = vm_detail::VerifiedOpen(field.blob_value());
       if (blob.size_bytes() > max_bytes) {
         return std::unexpected(
-            VmError(ErrorCode::TooLarge, "record blob field exceeds the VM value limit"));
+            Error::Create(ErrorCode::TooLarge, "record blob field exceeds the VM value limit"));
       }
       return SqlValue::Blob(ByteBuffer::CopyOf(blob));
     }
@@ -65,7 +64,7 @@ using vm_detail::WindowPartitionView;
                                                               bool is_start) {
   const auto integer = LosslessRowId(value);
   if (!integer.has_value() || *integer < 0) {
-    return std::unexpected(VmError(
+    return std::unexpected(Error::Create(
         ErrorCode::Generic, is_start ? "frame starting offset must be a non-negative integer"
                                      : "frame ending offset must be a non-negative integer"));
   }
@@ -74,9 +73,9 @@ using vm_detail::WindowPartitionView;
 
 [[nodiscard]] Result<SqlValue> ValidateRangeFrameOffset(const SqlValue& value, bool is_start) {
   const auto fail = [is_start]() -> Result<SqlValue> {
-    return std::unexpected(VmError(ErrorCode::Generic,
-                                   is_start ? "frame starting offset must be a non-negative number"
-                                            : "frame ending offset must be a non-negative number"));
+    return std::unexpected(Error::Create(
+        ErrorCode::Generic, is_start ? "frame starting offset must be a non-negative number"
+                                     : "frame ending offset must be a non-negative number"));
   };
   if (value.type() == SqlValueType::Integer) {
     if (value.integer_value().value_or(-1) < 0) {
@@ -500,7 +499,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
       while (*has_row) {
         if ((++read_counter & 0xffU) == 0U && interrupt_flag_ != nullptr &&
             interrupt_flag_->load(std::memory_order_acquire)) {
-          return std::unexpected(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
+          return std::unexpected(
+              Error::Create(ErrorCode::Interrupted, "VM execution was interrupted"));
         }
         auto record = input.current_record();
         if (!record.has_value()) {
@@ -509,14 +509,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
         RecordCursor cursor = record->cursor();
         // Skip hidden sequence column at field 0.
         if (!cursor.Next().has_value()) {
-          return std::unexpected(
-              VmError(ErrorCode::Corruption, "window input record is missing sequence field"));
+          return std::unexpected(Error::Create(ErrorCode::Corruption,
+                                               "window input record is missing sequence field"));
         }
         for (std::size_t col = 0U; col < input_cols; ++col) {
           const std::optional<RecordFieldView> field = cursor.Next();
           if (!field.has_value()) {
-            return std::unexpected(
-                VmError(ErrorCode::Corruption, "window input record field count is truncated"));
+            return std::unexpected(Error::Create(ErrorCode::Corruption,
+                                                 "window input record field count is truncated"));
           }
           auto value = DecodeRecordFieldValue(*field, limits_.maximum_value_bytes);
           if (!value.has_value()) {
