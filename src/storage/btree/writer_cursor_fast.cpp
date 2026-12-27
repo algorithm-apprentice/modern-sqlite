@@ -19,102 +19,22 @@ namespace modern_sqlite {
 namespace {
 
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-struct RawTableLeafHdr {
-  const std::byte* base = nullptr;
-  std::uint64_t hint_key = 0U;
-  std::size_t usable_size = 0U;
-  std::size_t cell_count = 0U;
-  std::size_t content_offset = 0U;
-  std::size_t ptr_offset = 0U;
-  std::size_t first_freeblock = 0U;
-  std::size_t fragments = 0U;
-  std::optional<std::size_t> cached_free;
-};
-
-[[nodiscard]] inline bool TryReadCachedTableLeafHeader(const PageFrame& frame, PageNumber page,
-                                                       const BtreePageGeometry& geom,
-                                                       RawTableLeafHdr& out) noexcept {
-  const ByteView bytes = frame.bytes();
-  if (bytes.size() != geom.page_size().value() || page.value() == 0U || frame.page_number() != page)
-      [[unlikely]] {
+[[nodiscard]] inline bool TryReadCachedTableLeafHeader(
+    const PageFrame& frame, PageNumber page, const BtreePageGeometry& geom,
+    BtreeCachedHeaderFields& fields_out, std::uint64_t& hint_key_out,
+    std::optional<std::size_t>* cached_free_out = nullptr) noexcept {
+  if (page.value() == 0U) [[unlikely]] {
     return false;
   }
-  const std::uint64_t key = BtreePageView::HeaderHintKey(page, geom);
-  const PageFrame::HeaderHint& hh = frame.header_hint();
-  if (hh.key != key) [[unlikely]] {
-    return false;
-  }
-  const auto ptype = static_cast<BtreePageType>(static_cast<std::uint8_t>(hh.word0 & 0xFFU));
-  if (ptype != BtreePageType::LeafTable) [[unlikely]] {
-    return false;
-  }
-  const auto raw_content = static_cast<std::size_t>((hh.word0 >> 48U) & 0xFFFFU);
-  out.base = bytes.data();
-  out.hint_key = key;
-  out.usable_size = geom.usable_size().value();
-  out.fragments = static_cast<std::size_t>((hh.word0 >> 8U) & 0xFFU);
-  out.first_freeblock = static_cast<std::size_t>((hh.word0 >> 16U) & 0xFFFFU);
-  out.cell_count = static_cast<std::size_t>((hh.word0 >> 32U) & 0xFFFFU);
-  out.content_offset = raw_content == 0U ? 65536U : raw_content;
-  out.ptr_offset = static_cast<std::size_t>((hh.word1 >> 33U) & 0xFFFFU);
-  if (((hh.word1 >> 32U) & 1U) == 0U && (hh.word1 & btree_internal::kLeafFreeBytesValidBit) != 0U) {
-    out.cached_free = static_cast<std::size_t>(hh.word1 & btree_internal::kLeafFreeBytesMask);
-  }
-  return true;
-}
-
-[[nodiscard]] inline bool TryDecodeRawTableLeafLocal(
-    const RawTableLeafHdr& hdr, std::size_t index, ByteView& payload_out, std::int64_t* rowid_out,
-    std::size_t* cell_offset_out = nullptr) noexcept {
-  const std::size_t usable_size = hdr.usable_size;
-  std::uint16_t raw_off = 0U;
-  std::memcpy(&raw_off, hdr.base + hdr.ptr_offset + (index * 2U), sizeof(raw_off));
-  const std::size_t offset =
-      std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
-  if (offset < hdr.content_offset || offset > usable_size - 4U) [[unlikely]] {
-    return false;
-  }
-  const std::byte* const ptr = hdr.base + offset;
-  const std::size_t avail = usable_size - offset;
-  const auto payload_size = std::to_integer<std::uint8_t>(ptr[0]);
-  if (payload_size >= 0x80U) [[unlikely]] {
-    return false;
-  }
-  const auto r0 = std::to_integer<std::uint8_t>(ptr[1]);
-  std::size_t cursor = 2U;
-  std::uint64_t rid = r0;
-  if (r0 >= 0x80U) {
-    const auto r1 = std::to_integer<std::uint8_t>(ptr[2]);
-    rid = (static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) | (r1 & 0x7FU);
-    cursor = 3U;
-    if (r1 >= 0x80U) {
-      const auto r2 = std::to_integer<std::uint8_t>(ptr[3]);
-      rid = (rid << 7U) | (r2 & 0x7FU);
-      cursor = 4U;
-      if (r2 >= 0x80U) {
-        if (avail < 5U) [[unlikely]] {
-          return false;
-        }
-        const auto r3 = std::to_integer<std::uint8_t>(ptr[4]);
-        if (r3 >= 0x80U) [[unlikely]] {
-          return false;
-        }
-        rid = (rid << 7U) | r3;
-        cursor = 5U;
-      }
-    }
-  }
-  if (cursor + payload_size > avail) [[unlikely]] {
-    return false;
-  }
-  if (rowid_out != nullptr) {
-    *rowid_out = static_cast<std::int64_t>(rid);
-  }
-  if (cell_offset_out != nullptr) {
-    *cell_offset_out = offset;
-  }
-  payload_out = ByteView{ptr + cursor, payload_size};
-  return true;
+  hint_key_out = BtreePageView::HeaderHintKey(page, geom);
+  return btree_internal::TryDecodeCachedHeaderHint(frame,
+                                                   btree_internal::CachedHeaderHintMatch{
+                                                       .page_number = page,
+                                                       .page_size = geom.page_size().value(),
+                                                       .hint_key = hint_key_out,
+                                                   },
+                                                   fields_out, cached_free_out) &&
+         fields_out.type == BtreePageType::LeafTable;
 }
 #endif
 
@@ -135,10 +55,17 @@ bool WritableCursor::TryBorrowCurrentTableLocalFast(ByteView& payload_out,
   }
   const PageNumber page_number = frame->get().page_number();
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-  RawTableLeafHdr raw{};
-  if (TryReadCachedTableLeafHeader(frame->get(), page_number, geometry_, raw) &&
+  BtreeCachedHeaderFields raw{};
+  std::uint64_t raw_hkey = 0U;
+  std::int64_t decoded_rowid = 0;
+  if (TryReadCachedTableLeafHeader(frame->get(), page_number, geometry_, raw, raw_hkey) &&
       current_index_ < raw.cell_count &&
-      TryDecodeRawTableLeafLocal(raw, current_index_, payload_out, rowid_out)) [[likely]] {
+      BtreePageView::TryDecodeRawTableLeafLocalCell(
+          frame->get().bytes(), raw.cell_pointer_array_offset, raw.cell_content_offset,
+          geometry_.usable_size().value(), current_index_, payload_out, decoded_rowid)) [[likely]] {
+    if (rowid_out != nullptr) {
+      *rowid_out = decoded_rowid;
+    }
     return true;
   }
 #endif
@@ -171,12 +98,16 @@ bool WritableCursor::TryNextTableLocalFast(bool& has_next_out, ByteView& payload
   const PageNumber page_number = frame->get().page_number();
   const std::size_t next_index = current_index_ + 1U;
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-  RawTableLeafHdr raw{};
-  if (TryReadCachedTableLeafHeader(frame->get(), page_number, geometry_, raw)) [[likely]] {
+  BtreeCachedHeaderFields raw{};
+  std::uint64_t raw_hkey = 0U;
+  if (TryReadCachedTableLeafHeader(frame->get(), page_number, geometry_, raw, raw_hkey))
+      [[likely]] {
     if (next_index >= raw.cell_count) {
       return false;
     }
-    if (TryDecodeRawTableLeafLocal(raw, next_index, payload_out, &rowid_out)) [[likely]] {
+    if (BtreePageView::TryDecodeRawTableLeafLocalCell(
+            frame->get().bytes(), raw.cell_pointer_array_offset, raw.cell_content_offset,
+            geometry_.usable_size().value(), next_index, payload_out, rowid_out)) [[likely]] {
       SetCurrentIndex(next_index);
       frames_[frame_count_ - 1U].child_index = next_index;
       has_next_out = true;
@@ -231,16 +162,17 @@ bool WritableCursor::TryFastReplaceCurrentTable(ByteView payload) noexcept {
   std::size_t leaf_fragments = 0U;
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
   bool decoded_raw = false;
-  RawTableLeafHdr raw{};
-  if (TryReadCachedTableLeafHeader(frame->get(), leaf_page, geometry_, raw) &&
+  BtreeCachedHeaderFields raw{};
+  if (TryReadCachedTableLeafHeader(frame->get(), leaf_page, geometry_, raw, hint_key,
+                                   &cached_free) &&
       current_index_ < raw.cell_count &&
-      TryDecodeRawTableLeafLocal(raw, current_index_, existing_local, &rowid)) [[likely]] {
-    cached_free = raw.cached_free;
-    hint_key = raw.hint_key;
+      BtreePageView::TryDecodeRawTableLeafLocalCell(
+          page_bytes, raw.cell_pointer_array_offset, raw.cell_content_offset, usable_size,
+          current_index_, existing_local, rowid)) [[likely]] {
     leaf_cell_count = raw.cell_count;
-    leaf_content_offset = raw.content_offset;
+    leaf_content_offset = raw.cell_content_offset;
     leaf_first_fb = raw.first_freeblock;
-    leaf_fragments = raw.fragments;
+    leaf_fragments = raw.fragmented_free_bytes;
     decoded_raw = true;
   }
 #else
@@ -489,18 +421,19 @@ bool WritableCursor::TryFastDeleteCurrentTableAndNext(bool& has_next_out) noexce
   std::size_t cell_offset = 0U;
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
   bool decoded_raw = false;
-  RawTableLeafHdr raw{};
-  if (TryReadCachedTableLeafHeader(frame->get(), leaf_page, geometry_, raw)) [[likely]] {
+  BtreeCachedHeaderFields raw{};
+  std::int64_t decoded_rowid = 0;
+  if (TryReadCachedTableLeafHeader(frame->get(), leaf_page, geometry_, raw, hint_key, &cached_free))
+      [[likely]] {
     if (current_index_ >= raw.cell_count) {
       return false;
     }
     if (current_index_ + 1U >= raw.cell_count && !(is_root && raw.cell_count == 1U)) {
       return false;
     }
-    if (TryDecodeRawTableLeafLocal(raw, current_index_, local_payload, nullptr, &cell_offset))
-        [[likely]] {
-      cached_free = raw.cached_free;
-      hint_key = raw.hint_key;
+    if (BtreePageView::TryDecodeRawTableLeafLocalCell(
+            ro, raw.cell_pointer_array_offset, raw.cell_content_offset, usable_size, current_index_,
+            local_payload, decoded_rowid, &cell_offset)) [[likely]] {
       decoded_raw = true;
     }
   }

@@ -25,7 +25,6 @@
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "modern_sqlite/storage/page_number.hpp"
 #include "storage/btree/cursor_search.hpp"
-#include "storage/btree/writer_index_search.hpp"
 #include "storage/btree/writer_internal.hpp"
 #include "tests/unit/pager/write_pager_test_support.hpp"
 #include "tests/unit/storage/btree/database_test_support.hpp"

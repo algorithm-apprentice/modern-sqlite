@@ -32,6 +32,7 @@
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "modern_sqlite/storage/database_format.hpp"
 #include "modern_sqlite/storage/page_number.hpp"
+#include "page_hint_internal.hpp"
 
 namespace modern_sqlite {
 namespace {
@@ -289,24 +290,16 @@ namespace {
                                                         BtreePageSearchResult& out) noexcept {
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
   const auto n = static_cast<std::uint32_t>(page.cell_count());
-  if (n >= 16U && probe.prefix_bias != 0) [[likely]] {
-    const std::uint64_t pkey = BtreePageView::HeaderHintKey(page.page_number(), geom) ^
-                               (probe.descending ? 0x2000000000000001ULL : 0x2000000000000000ULL);
-    PageFrame::IndexPivotHint& hint = frame.index_pivot_hint();
-    if (hint.state != 2U || hint.key != pkey || hint.cell_count != n) {
-      if (hint.state != 3U || hint.key != pkey || hint.cell_count != n) {
-        if (page.TryBuildIndexInt64Pivots(probe.allow_const_ints, probe.descending, hint.pivots)) {
-          hint.key = pkey;
-          hint.cell_count = static_cast<std::uint16_t>(n);
-          hint.state = 2U;
-        } else {
-          hint.key = pkey;
-          hint.cell_count = static_cast<std::uint16_t>(n);
-          hint.state = 3U;
-        }
-      }
-    }
-    if (hint.state == 2U) [[likely]] {
+  if (n >= 16U && probe.prefix_bias != 0 &&
+      btree_internal::EnsureIndexInt64InteriorPivotsHint(
+          page, frame,
+          btree_internal::IndexInt64PivotRequest{
+              .hint_key = BtreePageView::HeaderHintKey(page.page_number(), geom),
+              .allow_const_ints = probe.allow_const_ints,
+              .descending = probe.descending,
+          })) [[likely]] {
+    const PageFrame::IndexPivotHint& hint = frame.index_pivot_hint();
+    {
       static_assert(std::tuple_size_v<decltype(hint.pivots)> == 15U);
       const std::int64_t* const piv = hint.pivots.data();
       const bool desc = probe.descending;

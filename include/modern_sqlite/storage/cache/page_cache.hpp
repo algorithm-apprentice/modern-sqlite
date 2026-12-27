@@ -31,15 +31,12 @@ class PageFrame final {
   struct IndexPivotHint {
     std::uint64_t key = 0;
     std::uint16_t cell_count = 0;
-    // 0 = empty, 1 = warmed, 2 = int64 interior, 3 = ineligible, 4 = text interior,
-    // 5 = table leaf bounds (pivots[0..1], prefix_len=dense), 6 = table interior pivots[0..14],
-    // 7 = int64 index leaf fence bounds (pivots[0..1]),
-    // 8 = text index leaf fence bounds (pivots[0..1], optional homog rowid bounds in pivots[2..4]
-    //     when pivots[9]==0, or 7 sample words in pivots[2..8] with packed indices in
-    //     pivots[9..10]).
+    // 0 = empty, 1 = warmed, 2 = int64 index interior (pivots[0..14]), 3 = ineligible,
+    // 5 = table leaf bounds (pivots[0..1], prefix_len = dense),
+    // 6 = table interior (pivots[0..14]),
+    // 7 = int64 index leaf fence bounds (pivots[0..1]).
     std::uint8_t state = 0;
     std::uint8_t prefix_len = 0;
-    std::uint64_t prefix_word = 0;
     std::array<std::int64_t, 15> pivots{};
 
     void Clear() noexcept {
@@ -47,7 +44,6 @@ class PageFrame final {
       cell_count = 0U;
       state = 0U;
       prefix_len = 0U;
-      prefix_word = 0U;
     }
   };
 

@@ -22,6 +22,7 @@
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "modern_sqlite/storage/btree/writer.hpp"
 #include "modern_sqlite/storage/page_number.hpp"
+#include "page_hint_internal.hpp"
 
 namespace modern_sqlite::btree_internal {
 
@@ -189,9 +190,6 @@ class TemporaryOwnedPage final {
   bool temporary_;
 };
 
-inline constexpr std::uint64_t kLeafFreeBytesValidBit = std::uint64_t{1} << 17U;
-inline constexpr std::uint64_t kLeafFreeBytesMask = 0x1FFFFULL;
-
 // Overlap-safe for len <= 16 (stages bytes in registers before storing); requires disjoint
 // buffers for len > 16.
 inline void CopySmallCellBytes(std::byte* dst, const std::byte* src, std::size_t len) noexcept {
@@ -242,13 +240,13 @@ inline void UpdateLeafHeaderHintWithKey(
     std::size_t cell_count, std::size_t content_offset, std::size_t first_freeblock,
     std::size_t fragmented_bytes,
     std::optional<std::size_t> known_free_bytes = std::nullopt) noexcept {
-  const std::uint64_t raw_content =
-      content_offset == 65536U ? 0U : static_cast<std::uint64_t>(content_offset);
-  const std::uint64_t word0 = static_cast<std::uint64_t>(static_cast<std::uint8_t>(type)) |
-                              (static_cast<std::uint64_t>(fragmented_bytes) << 8U) |
-                              (static_cast<std::uint64_t>(first_freeblock) << 16U) |
-                              (static_cast<std::uint64_t>(cell_count) << 32U) |
-                              (raw_content << 48U);
+  const std::uint64_t word0 = BtreePageView::EncodeHeaderHintWord0(BtreeCachedHeaderFields{
+      .type = type,
+      .fragmented_free_bytes = static_cast<std::uint8_t>(fragmented_bytes),
+      .first_freeblock = static_cast<std::uint16_t>(first_freeblock),
+      .cell_count = cell_count,
+      .cell_content_offset = content_offset,
+  });
   const std::uint64_t free_bits =
       (known_free_bytes.has_value() && *known_free_bytes <= 65536U)
           ? (kLeafFreeBytesValidBit | static_cast<std::uint64_t>(*known_free_bytes))
@@ -277,13 +275,13 @@ inline void UpdateInteriorHeaderHint(const PageFrame& frame, PageNumber page_num
                                      std::size_t content_offset, std::size_t first_freeblock,
                                      std::size_t fragmented_bytes,
                                      PageNumber rightmost_child) noexcept {
-  const std::uint64_t raw_content =
-      content_offset == 65536U ? 0U : static_cast<std::uint64_t>(content_offset);
-  const std::uint64_t word0 = static_cast<std::uint64_t>(static_cast<std::uint8_t>(type)) |
-                              (static_cast<std::uint64_t>(fragmented_bytes) << 8U) |
-                              (static_cast<std::uint64_t>(first_freeblock) << 16U) |
-                              (static_cast<std::uint64_t>(cell_count) << 32U) |
-                              (raw_content << 48U);
+  const std::uint64_t word0 = BtreePageView::EncodeHeaderHintWord0(BtreeCachedHeaderFields{
+      .type = type,
+      .fragmented_free_bytes = static_cast<std::uint8_t>(fragmented_bytes),
+      .first_freeblock = static_cast<std::uint16_t>(first_freeblock),
+      .cell_count = cell_count,
+      .cell_content_offset = content_offset,
+  });
   const std::uint64_t word1 = (static_cast<std::uint64_t>(header_offset + 12U) << 33U) |
                               (std::uint64_t{1} << 32U) |
                               static_cast<std::uint64_t>(rightmost_child.value());
@@ -854,6 +852,8 @@ class WritableCursor final : public CursorState {
 [[nodiscard]] Result<bool> TryBulkBuildSortedInt64Index(
     Pager& pager, PageNumber root_page, BtreePageGeometry geometry,
     std::span<const BulkIndexInt64Pair> sorted_pairs);
+[[nodiscard]] ByteView TryEncodeIndexRecordStack(std::span<const SqlValue> values, bool allow_const,
+                                                 std::array<std::byte, 256>& buf) noexcept;
 [[nodiscard]] Result<bool> TryBulkBuildSortedRealIndex(
     Pager& pager, PageNumber root_page, BtreePageGeometry geometry,
     std::span<const BulkIndexRealPair> sorted_pairs);
