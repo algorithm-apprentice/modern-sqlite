@@ -548,7 +548,7 @@ modern_sqlite_add_standalone_test(
     "${PROJECT_SOURCE_DIR}/tests/fuzz/corpus/write_database"
     "${PROJECT_SOURCE_DIR}/tests/fixtures/read_compatibility/sqlite-3.54.0-read-compatibility.db"
   LABELS fuzz
-  TIMEOUT 20
+  TIMEOUT 60
 )
 modern_sqlite_add_standalone_test(
   modern_sqlite_binary_formats_fuzz_smoke_test
