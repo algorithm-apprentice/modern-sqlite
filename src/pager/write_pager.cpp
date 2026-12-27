@@ -16,17 +16,12 @@
 #include "modern_sqlite/base/coding.hpp"
 #include "modern_sqlite/instrumentation/counters.hpp"
 #include "modern_sqlite/pager/pager.hpp"
+#include "modern_sqlite/storage/database_format.hpp"
 
 namespace modern_sqlite {
 namespace {
 
-constexpr std::uint64_t kPendingByte = 0x40000000ULL;
 constexpr std::uint32_t kSqliteVersion = 3'054'000;
-
-[[nodiscard]] std::uint32_t LockingPage(ByteCount page_size) noexcept {
-  return static_cast<std::uint32_t>((kPendingByte / static_cast<std::uint64_t>(page_size.value())) +
-                                    1U);
-}
 
 [[nodiscard]] Result<FileOffset> PageOffset(PageNumber page_number, ByteCount page_size) {
   const auto page_index = static_cast<std::uint64_t>(page_number.value() - 1U);
@@ -945,7 +940,7 @@ Result<WritePagePin> Pager::AllocatePage() {
       return std::unexpected(Error::TooLarge("database page-number space is exhausted"));
     }
     std::uint32_t candidate = current_page_count_ + 1U;
-    if (candidate == LockingPage(page_size())) {
+    if (candidate == DatabaseLockingPage(page_size())) {
       if (candidate == std::numeric_limits<std::uint32_t>::max()) {
         return std::unexpected(Error::TooLarge("database page-number space is exhausted"));
       }
@@ -1086,7 +1081,7 @@ Status Pager::TruncateImage(std::uint32_t page_count) {
   }
 
   if (wal_concurrent_write_) {
-    const std::uint32_t locking_page = LockingPage(page_size());
+    const std::uint32_t locking_page = DatabaseLockingPage(page_size());
     for (std::uint32_t p = page_count + 1U; p <= current_page_count_; ++p) {
       if (p == locking_page) {
         continue;
@@ -1131,7 +1126,7 @@ Status Pager::ShrinkPageCount(std::uint32_t page_count) {
   if (page_count == current_page_count_) {
     return {};
   }
-  if (page_count == 0U || page_count == LockingPage(page_size())) {
+  if (page_count == 0U || page_count == DatabaseLockingPage(page_size())) {
     return std::unexpected(Error::Misuse("page-count shrink target is invalid"));
   }
   if (cache_ == nullptr || cache_->pin_count() != 0U) {
@@ -1167,7 +1162,7 @@ Status Pager::ShrinkPageCount(std::uint32_t page_count) {
     if (!journal.has_value()) {
       return journal;
     }
-    const std::uint32_t locking_page = LockingPage(page_size());
+    const std::uint32_t locking_page = DatabaseLockingPage(page_size());
     for (std::uint32_t p = page_count + 1U; p <= current_page_count_; ++p) {
       if (p == locking_page) {
         continue;
@@ -1185,7 +1180,7 @@ Status Pager::ShrinkPageCount(std::uint32_t page_count) {
       }
     }
   } else if (wal_concurrent_write_) {
-    const std::uint32_t locking_page = LockingPage(page_size());
+    const std::uint32_t locking_page = DatabaseLockingPage(page_size());
     for (std::uint32_t p = page_count + 1U; p <= current_page_count_; ++p) {
       if (p == locking_page) {
         continue;
@@ -1246,7 +1241,7 @@ Status Pager::ReplaceDatabaseImage(std::span<const ByteView> pages) {
     }
   }
   const auto target_pages = static_cast<std::uint32_t>(pages.size());
-  const std::uint32_t locking_page = LockingPage(page_size());
+  const std::uint32_t locking_page = DatabaseLockingPage(page_size());
   if (target_pages == locking_page) {
     return std::unexpected(
         Error::Misuse("replacement page count cannot end on the pending-byte locking page"));
@@ -1501,7 +1496,7 @@ Status Pager::Commit() {
     if (!authorized.has_value()) {
       return authorized;
     }
-    const std::uint32_t target_page_count = current_page_count_ == LockingPage(page_size())
+    const std::uint32_t target_page_count = current_page_count_ == DatabaseLockingPage(page_size())
                                                 ? current_page_count_ - 1U
                                                 : current_page_count_;
     auto grown = ResizeDatabaseFile(target_page_count);
@@ -1769,7 +1764,7 @@ Status Pager::CaptureSector(PageNumber page_number, PageCache::Pin& target,
   const std::uint64_t upper =
       std::min<std::uint64_t>(last, std::max(logical_page_count, transaction_start_page_count_));
   const std::uint32_t locking_page =
-      cached_locking_page_ != 0U ? cached_locking_page_ : LockingPage(page_size());
+      cached_locking_page_ != 0U ? cached_locking_page_ : DatabaseLockingPage(page_size());
 
   bool sector_needs_sync = page_number.value() > transaction_start_page_count_ &&
                            !journal_transaction_->journal_ever_synced();

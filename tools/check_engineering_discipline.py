@@ -756,9 +756,15 @@ _TRIVIAL_ERROR_WRAPPER_RE = re.compile(
 
 _CANONICAL_HELPER_DUPLICATE_RE = re.compile(
     r"^[ \t]*(?:\[\[nodiscard\]\]\s+)?(?:static\s+)?(?:inline\s+)?(?:constexpr\s+)?"
-    r"(?:bool|void|std::string|std::string_view)\s+"
-    r"(AsciiEquals?NoCase|QuoteSqlIdent|QuoteDoubleSqlIdent|"
-    r"AppendUtf8CodePoint|IsNumericAffinity|IsNumericIndexAffinity)\s*\(",
+    r"(?:bool|void|std::size_t|std::uint8_t|std::uint32_t|std::int64_t|"
+    r"std::optional<std::uint8_t>|std::string|std::string_view)\s+"
+    r"(AsciiEquals?NoCase|QuoteSqlIdent|QuoteDoubleSqlIdent|QuoteIdent|"
+    r"AppendUtf8CodePoint|IsNumericAffinity|IsNumericIndexAffinity|"
+    r"IsValidPageSize|LockingPage|HexDigit|HexNibble|IsHexDigit|"
+    r"StripNumericUnderscores|EvaluateOrdering|IsBuiltinCollationPtr|"
+    r"CountSqliteUtf8Chars|CountSqliteUtf8Characters|"
+    r"AdvanceSqliteUtf8Char|AdvanceUtf8Character|"
+    r"SliceSqliteSubstrPositive|FindSqliteInstrText)\s*\(",
     re.MULTILINE,
 )
 
@@ -768,8 +774,23 @@ _CANONICAL_HELPER_OWNERS: dict[str, str] = {
     "AppendUtf8CodePoint": "AppendUtf8CodePoint in include/modern_sqlite/text/text.hpp",
     "QuoteSqlIdent": "QuoteSqlIdentifier in include/modern_sqlite/catalog/catalog.hpp",
     "QuoteDoubleSqlIdent": "QuoteSqlIdentifier in include/modern_sqlite/catalog/catalog.hpp",
+    "QuoteIdent": "QuoteSqlIdentifier in include/modern_sqlite/catalog/catalog.hpp",
     "IsNumericAffinity": "IsNumericAffinity in include/modern_sqlite/runtime/sql_value.hpp",
     "IsNumericIndexAffinity": "IsNumericAffinity in include/modern_sqlite/runtime/sql_value.hpp",
+    "IsValidPageSize": "IsValidDatabasePageSize in include/modern_sqlite/storage/database_format.hpp",
+    "LockingPage": "DatabaseLockingPage in include/modern_sqlite/storage/database_format.hpp",
+    "HexDigit": "TryAsciiHexDigitValue in include/modern_sqlite/text/text.hpp",
+    "HexNibble": "AsciiHexDigitValue in include/modern_sqlite/text/text.hpp",
+    "IsHexDigit": "IsAsciiHexDigit in include/modern_sqlite/text/text.hpp",
+    "StripNumericUnderscores": "StripNumericUnderscores in include/modern_sqlite/text/text.hpp",
+    "EvaluateOrdering": "EvaluateSqlOrderingBool in include/modern_sqlite/runtime/sql_value.hpp",
+    "IsBuiltinCollationPtr": "IsBuiltinCollation in include/modern_sqlite/runtime/collation.hpp",
+    "CountSqliteUtf8Chars": "CountSqliteUtf8Chars in include/modern_sqlite/text/text.hpp",
+    "CountSqliteUtf8Characters": "CountSqliteUtf8Chars in include/modern_sqlite/text/text.hpp",
+    "AdvanceSqliteUtf8Char": "AdvanceSqliteUtf8Char in include/modern_sqlite/text/text.hpp",
+    "AdvanceUtf8Character": "AdvanceSqliteUtf8Char in include/modern_sqlite/text/text.hpp",
+    "SliceSqliteSubstrPositive": "SliceSqliteSubstrPositive in include/modern_sqlite/text/text.hpp",
+    "FindSqliteInstrText": "FindSqliteInstrText in include/modern_sqlite/text/text.hpp",
 }
 
 

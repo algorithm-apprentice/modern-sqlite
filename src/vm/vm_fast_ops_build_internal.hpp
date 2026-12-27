@@ -39,7 +39,7 @@ struct FastOpPass1Buffers {
     std::span<const Collation* const> resolved_collations) noexcept {
   for (const OrderingColumnMetadata& kc : key_columns) {
     const std::uint32_t cidx = kc.collation.value();
-    if (cidx >= resolved_collations.size() || !IsBuiltinCollationPtr(resolved_collations[cidx])) {
+    if (cidx >= resolved_collations.size() || !IsBuiltinCollation(resolved_collations[cidx])) {
       return false;
     }
   }

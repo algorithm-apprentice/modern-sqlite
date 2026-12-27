@@ -62,6 +62,16 @@ inline void StoreBigEndian(std::span<std::byte, sizeof(T)> output, T value) noex
   }
 }
 
+[[nodiscard]] inline std::uint16_t LoadBigEndian16(ByteView input, std::size_t offset) noexcept {
+  return LoadBigEndian<std::uint16_t>(std::span<const std::byte, sizeof(std::uint16_t)>{
+      input.data() + static_cast<std::ptrdiff_t>(offset), sizeof(std::uint16_t)});
+}
+
+[[nodiscard]] inline std::uint32_t LoadBigEndian32(ByteView input, std::size_t offset) noexcept {
+  return LoadBigEndian<std::uint32_t>(std::span<const std::byte, sizeof(std::uint32_t)>{
+      input.data() + static_cast<std::ptrdiff_t>(offset), sizeof(std::uint32_t)});
+}
+
 template <FixedWidthUnsignedInteger T>
 [[nodiscard]] inline CodingResult<T> ReadBigEndian(ByteView input) noexcept {
   if (input.size() < sizeof(T)) {

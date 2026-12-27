@@ -12,25 +12,14 @@
 #include "modern_sqlite/format/record_codec.hpp"
 #include "modern_sqlite/instrumentation/counters.hpp"
 #include "modern_sqlite/storage/btree/page.hpp"
+#include "modern_sqlite/storage/database_format.hpp"
 
 namespace modern_sqlite {
 namespace {
 
-constexpr std::uint32_t kMaximumPageNumber = 0xfffffffeU;
-
-[[nodiscard]] std::uint16_t Load16(ByteView bytes, std::size_t offset) noexcept {
-  return LoadBigEndian<std::uint16_t>(std::span<const std::byte, sizeof(std::uint16_t)>{
-      bytes.data() + static_cast<std::ptrdiff_t>(offset), sizeof(std::uint16_t)});
-}
-
-[[nodiscard]] std::uint32_t Load32(ByteView bytes, std::size_t offset) noexcept {
-  return LoadBigEndian<std::uint32_t>(std::span<const std::byte, sizeof(std::uint32_t)>{
-      bytes.data() + static_cast<std::ptrdiff_t>(offset), sizeof(std::uint32_t)});
-}
-
 [[nodiscard]] bool IsValidPageReference(PageNumber page_number,
                                         std::uint32_t locking_page) noexcept {
-  return page_number.value() != 0 && page_number.value() <= kMaximumPageNumber &&
+  return page_number.value() != 0 && page_number.value() <= kMaximumDatabasePageNumber &&
          page_number.value() != locking_page;
 }
 
@@ -70,7 +59,8 @@ struct IndexCellDecodeContext {
         (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cell_ptr[1])) << 16U) |
         (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cell_ptr[2])) << 8U) |
         static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cell_ptr[3]));
-    if (raw_child == 0U || raw_child > kMaximumPageNumber || raw_child == ctx.locking_page) {
+    if (raw_child == 0U || raw_child > kMaximumDatabasePageNumber ||
+        raw_child == ctx.locking_page) {
       return false;
     }
     cursor = 4U;
@@ -133,7 +123,7 @@ struct DecodedTwoInt64 {
 
 [[nodiscard]] bool TryDecodeIndexCellTwoInt64(const IndexCellDecodeContext& ctx, std::size_t index,
                                               DecodedTwoInt64& values_out) noexcept {
-  const std::size_t offset = Load16(ctx.page, ctx.ptr_array + index * 2U);
+  const std::size_t offset = LoadBigEndian16(ctx.page, ctx.ptr_array + index * 2U);
   if (offset < ctx.cell_content_offset || offset > ctx.max_offset) {
     return false;
   }
@@ -141,7 +131,7 @@ struct DecodedTwoInt64 {
   const std::size_t avail = ctx.usable_size - offset;
   std::size_t cursor = 0U;
   if (!ctx.leaf) {
-    const PageNumber child{Load32(ByteView{cell_ptr, avail}, 0U)};
+    const PageNumber child{LoadBigEndian32(ByteView{cell_ptr, avail}, 0U)};
     if (!IsValidPageReference(child, ctx.locking_page)) {
       return false;
     }
@@ -254,7 +244,7 @@ template <bool kLeaf>
     std::memcpy(&raw_le, cell_ptr, sizeof(raw_le));
     const std::uint32_t raw_child =
         std::endian::native == std::endian::little ? std::byteswap(raw_le) : raw_le;
-    if (raw_child == 0U || raw_child > kMaximumPageNumber || raw_child == p.locking_page)
+    if (raw_child == 0U || raw_child > kMaximumDatabasePageNumber || raw_child == p.locking_page)
         [[unlikely]] {
       return false;
     }
@@ -440,7 +430,7 @@ template <bool kLeaf, bool kDesc0, bool kDesc1>
     std::memcpy(&raw_le, cell_ptr, sizeof(raw_le));
     const std::uint32_t raw_child =
         std::endian::native == std::endian::little ? std::byteswap(raw_le) : raw_le;
-    if (raw_child == 0U || raw_child > kMaximumPageNumber || raw_child == p.locking_page)
+    if (raw_child == 0U || raw_child > kMaximumDatabasePageNumber || raw_child == p.locking_page)
         [[unlikely]] {
       return false;
     }
@@ -552,7 +542,7 @@ template <bool kLeaf, bool kDesc0, bool kDesc1, bool kHasThird = false>
       std::memcpy(&raw_le, cell_ptr, sizeof(raw_le));
       const std::uint32_t raw_child =
           std::endian::native == std::endian::little ? std::byteswap(raw_le) : raw_le;
-      if (raw_child == 0U || raw_child > kMaximumPageNumber || raw_child == locking_page)
+      if (raw_child == 0U || raw_child > kMaximumDatabasePageNumber || raw_child == locking_page)
           [[unlikely]] {
         return false;
       }
@@ -1184,7 +1174,7 @@ template <bool kLeaf, bool kDesc0, bool kShortTarget>
       std::memcpy(&raw_le, cell, sizeof(raw_le));
       const std::uint32_t raw_child =
           std::endian::native == std::endian::little ? std::byteswap(raw_le) : raw_le;
-      if (raw_child == 0U || raw_child > kMaximumPageNumber || raw_child == locking_page)
+      if (raw_child == 0U || raw_child > kMaximumDatabasePageNumber || raw_child == locking_page)
           [[unlikely]] {
         return false;
       }

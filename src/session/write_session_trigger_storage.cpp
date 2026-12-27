@@ -988,7 +988,7 @@ TriggerExecutor::ComputeReplaceConflictKeys(TableId table_id, const CatalogTable
           return hits;
         }
         key_val = candidate_values[col_id->value].Clone();
-        lhs_sql = QuoteIdent(table.columns[col_id->value].name);
+        lhs_sql = QuoteSqlIdentifier(table.columns[col_id->value].name);
       } else if (const auto* expr_ref = std::get_if<SchemaExpression>(&idx.terms[t].target);
                  expr_ref != nullptr) {
         auto evaluated =
@@ -1012,8 +1012,8 @@ TriggerExecutor::ComputeReplaceConflictKeys(TableId table_id, const CatalogTable
         probe_sql.append(" AND ");
       }
       key_params.push_back(std::move(key_val));
-      probe_sql.append(lhs_sql + " COLLATE " + QuoteIdent(idx.terms[t].collation_name) + " = ?" +
-                       std::to_string(key_params.size()));
+      probe_sql.append(lhs_sql + " COLLATE " + QuoteSqlIdentifier(idx.terms[t].collation_name) +
+                       " = ?" + std::to_string(key_params.size()));
     }
     if (!partial_sql.empty()) {
       probe_sql.append(" AND (" + partial_sql + ")");

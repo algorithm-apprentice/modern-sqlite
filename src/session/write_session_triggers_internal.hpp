@@ -20,17 +20,14 @@ namespace modern_sqlite::session_detail::trigger_internal {
 
 inline constexpr std::size_t kMaxTriggerDepth = 1000U;
 
-[[nodiscard]] inline std::string QuoteIdent(std::string_view name) {
-  return QuoteSqlIdentifier(name);
-}
 [[nodiscard]] std::string QualifiedTargetSql(const CatalogSnapshot& catalog, std::string_view name);
 [[nodiscard]] std::string QualifiedTableSql(const CatalogSnapshot& catalog,
                                             const CatalogTable& table);
 [[nodiscard]] inline std::string QualifiedViewSql(const CatalogSnapshot& catalog,
                                                   const CatalogView& view) {
-  return QuoteIdent(view.scope == SchemaScope::Temp ? std::string_view{"temp"}
-                                                    : catalog.schema_name()) +
-         "." + QuoteIdent(view.name);
+  return QuoteSqlIdentifier(view.scope == SchemaScope::Temp ? std::string_view{"temp"}
+                                                            : catalog.schema_name()) +
+         "." + QuoteSqlIdentifier(view.name);
 }
 [[nodiscard]] std::string_view SliceSpan(const SyntaxTree& tree, SourceSpan span) noexcept;
 [[nodiscard]] Result<std::string> DequoteIdent(const SyntaxTree& tree, SourceSpan span);

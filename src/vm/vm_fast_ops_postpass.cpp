@@ -147,7 +147,7 @@ void PropagateFastOpLeaders(std::span<const InsnPass1> insn_info, const VmFastOp
           InstructionGet<CompareInstruction>(ctx.program.instructions()[fop.orig_pc]);
       const std::uint32_t coll_idx = orig_cmp.collation.value();
       return coll_idx >= ctx.resolved_collations.size() ||
-             !IsBuiltinCollationPtr(ctx.resolved_collations[coll_idx]);
+             !IsBuiltinCollation(ctx.resolved_collations[coll_idx]);
     }
     default:
       return false;

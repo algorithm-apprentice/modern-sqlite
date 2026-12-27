@@ -449,8 +449,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
           const TriggerRowValues excluded_row =
               MakeExcludedTriggerRow(table, candidate_vals, candidate_rid.value_or(-1));
           if (!matched_clause->update_where_sql.empty()) {
-            const std::string alias_sql =
-                f.table_alias.has_value() ? (" AS " + QuoteIdent(*f.table_alias)) : std::string{};
+            const std::string alias_sql = f.table_alias.has_value()
+                                              ? (" AS " + QuoteSqlIdentifier(*f.table_alias))
+                                              : std::string{};
             const TriggerBindContext where_ctx{
                 .old_row = f.outer_old_row.has_value() ? &*f.outer_old_row : nullptr,
                 .new_row = f.outer_new_row.has_value() ? &*f.outer_new_row : nullptr,
@@ -469,7 +470,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
                     ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
               }
               const std::string qual =
-                  f.table_alias.has_value() ? QuoteIdent(*f.table_alias) : std::string{};
+                  f.table_alias.has_value() ? QuoteSqlIdentifier(*f.table_alias) : std::string{};
               auto pk_where =
                   BuildWithoutRowIdPkWhereClause(table, ctx_.catalog->index(*pk_id), qual,
                                                  where_params, hit.conflict_key.pk_values);
@@ -535,8 +536,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
           }
           std::vector<IgnoredOuterColumn> upsert_ignored_cols;
           if (!cloned_subq.empty()) {
-            const std::string upsert_alias =
-                f.table_alias.has_value() ? (" AS " + QuoteIdent(*f.table_alias)) : std::string{};
+            const std::string upsert_alias = f.table_alias.has_value()
+                                                 ? (" AS " + QuoteSqlIdentifier(*f.table_alias))
+                                                 : std::string{};
             const FormattedUpdateFrom upsert_from{
                 .from_sql = QualifiedTableSql(*ctx_.catalog, table) + upsert_alias,
                 .target_is_last = false,
@@ -716,7 +718,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
         ins_sql.append(", ");
       }
       first_ins_col = false;
-      ins_sql.append(QuoteIdent(table.columns[c].name));
+      ins_sql.append(QuoteSqlIdentifier(table.columns[c].name));
       ins_params.push_back(f.new_vals[c].Clone());
     }
     if (!table.rowid_alias.has_value() && f.explicit_rowid_val.has_value()) {
@@ -834,7 +836,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
                   ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
             }
             const std::string qual =
-                f.alias_name.empty() ? std::string{} : QuoteIdent(f.alias_name);
+                f.alias_name.empty() ? std::string{} : QuoteSqlIdentifier(f.alias_name);
             auto pk_where = BuildWithoutRowIdPkWhereClause(table, ctx_.catalog->index(*pk_id), qual,
                                                            eval_params, f.old_key.pk_values);
             if (!pk_where.has_value()) {
@@ -1174,7 +1176,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
         }
         first_assign = false;
         upd_params.push_back(f.new_vals[c].Clone());
-        upd_sql.append(QuoteIdent(table.columns[c].name) + " = ?" +
+        upd_sql.append(QuoteSqlIdentifier(table.columns[c].name) + " = ?" +
                        std::to_string(upd_params.size()));
       }
       if (!table.rowid_alias.has_value() && f.explicit_new_rowid_val.has_value()) {

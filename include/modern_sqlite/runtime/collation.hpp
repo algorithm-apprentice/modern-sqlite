@@ -47,6 +47,11 @@ class Collation {
   return FindBuiltinCollation(name) != nullptr;
 }
 
+[[nodiscard]] inline bool IsBuiltinCollation(const Collation* collation) noexcept {
+  return collation == &BinaryCollation() || collation == &NoCaseCollation() ||
+         collation == &RTrimCollation();
+}
+
 [[nodiscard]] std::weak_ordering CompareSqlValues(const SqlValue& left, const SqlValue& right,
                                                   const Collation& collation) noexcept;
 [[nodiscard]] SqlTruthValue EvaluateSqlComparison(const SqlValue& left, const SqlValue& right,

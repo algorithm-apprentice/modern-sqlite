@@ -267,10 +267,10 @@ struct ResolvedForeignKey {
         (pcol.affinity == ccol.affinity) && CatalogNamesEqual(pcoll, ccol.collation_name);
     const bool custom_pk_coll = !CatalogNamesEqual(pcoll, pcol.collation_name);
     where.append("OLD.");
-    where.append(QuoteIdent(pcol.name));
+    where.append(QuoteSqlIdentifier(pcol.name));
     if (custom_pk_coll) {
       where.append(" COLLATE ");
-      where.append(QuoteIdent(pcoll));
+      where.append(QuoteSqlIdentifier(pcoll));
     }
     where.append(" = ");
     if (!same_aff_coll) {
@@ -280,7 +280,7 @@ struct ResolvedForeignKey {
       where.append(child_qualifier);
       where.push_back('.');
     }
-    where.append(QuoteIdent(ccol.name));
+    where.append(QuoteSqlIdentifier(ccol.name));
   }
   return where;
 }
@@ -450,9 +450,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
       }
       const CatalogColumn& pcol = parent.columns[resolved.parent_columns[i].value];
       const std::string_view pcoll = resolved.parent_collations[i];
-      sql.append("__fk_parent." + QuoteIdent(pcol.name));
+      sql.append("__fk_parent." + QuoteSqlIdentifier(pcol.name));
       if (!CatalogNamesEqual(pcoll, pcol.collation_name)) {
-        sql.append(" COLLATE " + QuoteIdent(pcoll));
+        sql.append(" COLLATE " + QuoteSqlIdentifier(pcoll));
       }
       sql.append(" = ?" + std::to_string(i + 1U));
       params.push_back(child_vals[child_cols[i].value].Clone());
@@ -842,7 +842,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
           return std::unexpected(MakeFailure(
               Error::Create(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range")));
         }
-        pk_select.append("__fk_child." + QuoteIdent(child.columns[cid->value].name));
+        pk_select.append("__fk_child." + QuoteSqlIdentifier(child.columns[cid->value].name));
       }
       pk_select.append(" FROM " + QualifiedTableSql(*ctx_.catalog, child) +
                        " AS __fk_child WHERE " + check_where);
@@ -882,7 +882,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
     std::string dml_sql;
     const std::string child_target = child.database_index != kMainDatabaseIndex
                                          ? QualifiedTableSql(*ctx_.catalog, child)
-                                         : QuoteIdent(child.name);
+                                         : QuoteSqlIdentifier(child.name);
     if (f.event == TriggerEvent::Delete && action == ForeignKeyAction::Cascade) {
       dml_sql = "DELETE FROM ";
       dml_sql.append(child_target);
@@ -895,13 +895,13 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
           dml_sql.append(", ");
         }
         const CatalogColumn& ccol = child.columns[fk.child_columns[i].value];
-        dml_sql.append(QuoteIdent(ccol.name));
+        dml_sql.append(QuoteSqlIdentifier(ccol.name));
         dml_sql.append(" = ");
         if (action == ForeignKeyAction::Cascade) {
           const ColumnId pcol = resolved->parent_columns[i];
           if (!child_shadows_old_new) {
             dml_sql.append("NEW.");
-            dml_sql.append(QuoteIdent(parent.columns[pcol.value].name));
+            dml_sql.append(QuoteSqlIdentifier(parent.columns[pcol.value].name));
           } else if (f.new_row.has_value()) {
             bound_params.push_back(f.new_row->values[pcol.value].Clone());
             dml_sql.append("?" + std::to_string(bound_params.size()));
@@ -1083,7 +1083,7 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
     if (child_rref.has_value()) {
       std::string scan_sql = "SELECT " + *child_rref;
       for (const CatalogColumn& col : child.columns) {
-        scan_sql.append(", " + QuoteIdent(col.name));
+        scan_sql.append(", " + QuoteSqlIdentifier(col.name));
       }
       scan_sql.append(" FROM " + QualifiedTableSql(*catalog, child));
       auto scanned = RunReadOnlyQuery(catalog, catalog_generation, database, temporary_storage,
@@ -1163,7 +1163,7 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
         if (c > 0U) {
           scan_sql.append(", ");
         }
-        scan_sql.append(QuoteIdent(child.columns[c].name));
+        scan_sql.append(QuoteSqlIdentifier(child.columns[c].name));
       }
       scan_sql.append(" FROM " + QualifiedTableSql(*catalog, child));
       auto scanned = RunReadOnlyQuery(catalog, catalog_generation, database, temporary_storage,
@@ -1200,7 +1200,7 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
             const std::string sql =
                 "SELECT 1 FROM " + QualifiedTableSql(*catalog, parent) +
                 " AS __fk_parent WHERE __fk_parent." +
-                QuoteIdent(parent.columns[resolved.parent_columns[0].value].name) + " = " +
+                QuoteSqlIdentifier(parent.columns[resolved.parent_columns[0].value].name) + " = " +
                 std::to_string(*coerced) + " LIMIT 1";
             auto found = RunReadOnlyQuery(catalog, catalog_generation, database, temporary_storage,
                                           interrupted, sql, {}, registrations, extra_databases);
@@ -1220,9 +1220,9 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
             }
             const CatalogColumn& pcol = parent.columns[resolved.parent_columns[i].value];
             const std::string_view pcoll = resolved.parent_collations[i];
-            sql.append("__fk_parent." + QuoteIdent(pcol.name));
+            sql.append("__fk_parent." + QuoteSqlIdentifier(pcol.name));
             if (!CatalogNamesEqual(pcoll, pcol.collation_name)) {
-              sql.append(" COLLATE " + QuoteIdent(pcoll));
+              sql.append(" COLLATE " + QuoteSqlIdentifier(pcoll));
             }
             sql.append(" = ?" + std::to_string(i + 1U));
             params.push_back(crow.values[fk.child_columns[i].value].Clone());

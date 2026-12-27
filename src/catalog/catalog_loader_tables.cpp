@@ -44,30 +44,6 @@ struct IndexedTermClassification {
   return DequoteSpan(tree, name.parts.front());
 }
 
-[[nodiscard]] std::string StripNumericUnderscores(std::string_view token) {
-  std::string stripped;
-  stripped.reserve(token.size());
-  for (const char byte : token) {
-    if (byte != '_') {
-      stripped.push_back(byte);
-    }
-  }
-  return stripped;
-}
-
-[[nodiscard]] std::optional<std::uint8_t> HexDigit(char byte) noexcept {
-  if (byte >= '0' && byte <= '9') {
-    return static_cast<std::uint8_t>(byte - '0');
-  }
-  if (byte >= 'a' && byte <= 'f') {
-    return static_cast<std::uint8_t>(byte - 'a' + 10);
-  }
-  if (byte >= 'A' && byte <= 'F') {
-    return static_cast<std::uint8_t>(byte - 'A' + 10);
-  }
-  return std::nullopt;
-}
-
 [[nodiscard]] Result<SqlValue> MaterializeIntegerLiteral(std::string_view token, bool negative) {
   std::string stripped = StripNumericUnderscores(token);
   if (stripped.size() > 2U && stripped.front() == '0' &&
@@ -80,7 +56,7 @@ struct IndexedTermClassification {
     }
     std::uint64_t value = 0;
     for (const char byte : digits) {
-      const std::optional<std::uint8_t> digit = HexDigit(byte);
+      const std::optional<std::uint8_t> digit = TryAsciiHexDigitValue(byte);
       if (!digit.has_value()) {
         return std::unexpected(
             Error::Corruption("schema contains a malformed hexadecimal literal"));
@@ -144,8 +120,8 @@ struct IndexedTermClassification {
   ByteBuffer bytes{ByteCount{(token.size() - 3U) / 2U}};
   const MutableByteView output = bytes.mutable_view();
   for (std::size_t input = 2U, index = 0; input + 1U < token.size(); input += 2U, ++index) {
-    const std::optional<std::uint8_t> high = HexDigit(token[input]);
-    const std::optional<std::uint8_t> low = HexDigit(token[input + 1U]);
+    const std::optional<std::uint8_t> high = TryAsciiHexDigitValue(token[input]);
+    const std::optional<std::uint8_t> low = TryAsciiHexDigitValue(token[input + 1U]);
     if (!high.has_value() || !low.has_value()) {
       return std::unexpected(Error::Corruption("schema contains a malformed blob literal"));
     }

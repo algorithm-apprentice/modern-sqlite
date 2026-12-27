@@ -338,32 +338,30 @@ static_assert(sizeof(SqlValue) == 24U);
 [[nodiscard]] std::strong_ordering CompareSqlReals(double left, double right) noexcept;
 [[nodiscard]] std::strong_ordering CompareSqlValues(const SqlValue& left,
                                                     const SqlValue& right) noexcept;
-[[nodiscard]] constexpr SqlTruthValue EvaluateSqlOrdering(std::weak_ordering ordering,
-                                                          SqlComparison comparison) noexcept {
-  bool result = false;
+[[nodiscard]] constexpr bool EvaluateSqlOrderingBool(std::weak_ordering ordering,
+                                                     SqlComparison comparison) noexcept {
   switch (comparison) {
     case SqlComparison::Equal:
     case SqlComparison::Is:
-      result = ordering == std::weak_ordering::equivalent;
-      break;
+      return ordering == std::weak_ordering::equivalent;
     case SqlComparison::NotEqual:
     case SqlComparison::IsNot:
-      result = ordering != std::weak_ordering::equivalent;
-      break;
+      return ordering != std::weak_ordering::equivalent;
     case SqlComparison::Less:
-      result = ordering == std::weak_ordering::less;
-      break;
+      return ordering == std::weak_ordering::less;
     case SqlComparison::LessEqual:
-      result = ordering != std::weak_ordering::greater;
-      break;
+      return ordering != std::weak_ordering::greater;
     case SqlComparison::Greater:
-      result = ordering == std::weak_ordering::greater;
-      break;
+      return ordering == std::weak_ordering::greater;
     case SqlComparison::GreaterEqual:
-      result = ordering != std::weak_ordering::less;
-      break;
+      return ordering != std::weak_ordering::less;
   }
-  return result ? SqlTruthValue::True : SqlTruthValue::False;
+  return false;
+}
+
+[[nodiscard]] constexpr SqlTruthValue EvaluateSqlOrdering(std::weak_ordering ordering,
+                                                          SqlComparison comparison) noexcept {
+  return EvaluateSqlOrderingBool(ordering, comparison) ? SqlTruthValue::True : SqlTruthValue::False;
 }
 
 [[nodiscard]] SqlTruthValue EvaluateSqlComparison(const SqlValue& left, const SqlValue& right,

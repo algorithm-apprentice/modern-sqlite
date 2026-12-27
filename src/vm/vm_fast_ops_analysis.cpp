@@ -378,7 +378,7 @@ void AnalyzeInstructionRegisters(const FastOpBuildContext& ctx, const Instructio
       note_native_read(op.right);
       const std::uint32_t coll_idx = op.collation.value();
       if (coll_idx >= ctx.resolved_collations.size() ||
-          !IsBuiltinCollationPtr(ctx.resolved_collations[coll_idx])) {
+          !IsBuiltinCollation(ctx.resolved_collations[coll_idx])) {
         disqualify_borrow(op.left);
         disqualify_borrow(op.right);
       }

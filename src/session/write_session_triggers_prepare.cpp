@@ -603,13 +603,14 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
       return std::unexpected(MakeFailure(std::move(decoded.error())));
     }
     alias_name = std::move(*decoded);
-    alias_sql = " AS " + QuoteIdent(alias_name);
+    alias_sql = " AS " + QuoteSqlIdentifier(alias_name);
   }
   const auto db_sname = ctx_.catalog->SchemaNameForDatabase(table.database_index);
   const std::string_view target_schema =
       db_sname.has_value() ? *db_sname : std::string_view{"main"};
   const std::string target_qual = alias_name.empty() ? table.name : alias_name;
-  const std::string qual_dot = QuoteIdent(target_schema) + "." + QuoteIdent(target_qual) + ".";
+  const std::string qual_dot =
+      QuoteSqlIdentifier(target_schema) + "." + QuoteSqlIdentifier(target_qual) + ".";
   const std::string qualified_target = QualifiedTableSql(*ctx_.catalog, table);
   const std::string target_from =
       qualified_target + alias_sql + FormatIndexHintSql(tree, upd.index_hint);
@@ -637,7 +638,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
         return std::unexpected(MakeFailure(
             Error::Create(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range")));
       }
-      pk_select_sql.append(qual_dot + QuoteIdent(table.columns[col_id->value].name));
+      pk_select_sql.append(qual_dot + QuoteSqlIdentifier(table.columns[col_id->value].name));
     }
   } else {
     pk_select_sql = qual_dot + *rowid_ref_opt;
@@ -1010,14 +1011,14 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableDele
     }
   }
   std::string alias_sql;
-  std::string qual_dot = QuoteIdent(table.name) + ".";
+  std::string qual_dot = QuoteSqlIdentifier(table.name) + ".";
   if (del.alias.has_value()) {
     auto decoded = DequoteIdent(tree, *del.alias);
     if (!decoded.has_value()) {
       return std::unexpected(MakeFailure(std::move(decoded.error())));
     }
-    qual_dot = QuoteIdent(*decoded) + ".";
-    alias_sql = " AS " + QuoteIdent(*decoded);
+    qual_dot = QuoteSqlIdentifier(*decoded) + ".";
+    alias_sql = " AS " + QuoteSqlIdentifier(*decoded);
   }
   std::vector<RowKey> matched_keys;
   if (table.without_rowid) {
@@ -1043,7 +1044,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableDele
         return std::unexpected(MakeFailure(
             Error::Create(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range")));
       }
-      find_sql.append(qual_dot + QuoteIdent(table.columns[col_id->value].name));
+      find_sql.append(qual_dot + QuoteSqlIdentifier(table.columns[col_id->value].name));
     }
     find_sql.append(" FROM " + QualifiedTableSql(*ctx_.catalog, table) + alias_sql +
                     FormatIndexHintSql(tree, del.index_hint));
@@ -1145,7 +1146,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableDele
           }
           wparams.push_back((*vals)[c].Clone());
           wsql.append("?" + std::to_string(wparams.size()) + " AS " +
-                      QuoteIdent(table.columns[c].name));
+                      QuoteSqlIdentifier(table.columns[c].name));
         }
         wsql.push_back(')');
         auto wres = ExecuteSubSelect(wsql, wparams, trigger_bind_ctx, true,

@@ -98,8 +98,6 @@ void MarkCurrentBindErrorValueRequirement(BindErrorSlot& slot) noexcept;
 [[nodiscard]] bool SpecialScalarAcceptsArgumentCount(SpecialScalarKind kind, std::string_view name,
                                                      std::size_t count) noexcept;
 
-[[nodiscard]] std::optional<std::uint8_t> HexDigit(char byte) noexcept;
-
 [[nodiscard]] std::optional<std::int32_t> NonnegativeIntegerLiteralValue(
     std::string_view token) noexcept;
 
@@ -127,8 +125,6 @@ void MarkCurrentBindErrorValueRequirement(BindErrorSlot& slot) noexcept;
 }
 
 [[nodiscard]] bool IsComparisonOperation(BinaryOperator operation) noexcept;
-
-[[nodiscard]] std::string StripNumericUnderscores(std::string_view token);
 
 [[nodiscard]] bool IsSignedMinimumMagnitude(std::string_view token);
 

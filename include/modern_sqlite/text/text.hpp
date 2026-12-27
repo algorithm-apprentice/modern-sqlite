@@ -5,8 +5,10 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -296,17 +298,137 @@ inline constexpr auto kSqliteCharacterClasses = BuildSqliteCharacterClasses();
   return true;
 }
 
-[[nodiscard]] constexpr std::uint32_t AsciiHexDigitValue(char value) noexcept {
+[[nodiscard]] constexpr std::optional<std::uint8_t> TryAsciiHexDigitValue(char value) noexcept {
   if (value >= '0' && value <= '9') {
-    return static_cast<std::uint32_t>(value - '0');
+    return static_cast<std::uint8_t>(value - '0');
   }
   if (value >= 'a' && value <= 'f') {
-    return 10U + static_cast<std::uint32_t>(value - 'a');
+    return static_cast<std::uint8_t>(10U + static_cast<unsigned>(value - 'a'));
   }
   if (value >= 'A' && value <= 'F') {
-    return 10U + static_cast<std::uint32_t>(value - 'A');
+    return static_cast<std::uint8_t>(10U + static_cast<unsigned>(value - 'A'));
   }
-  return 0U;
+  return std::nullopt;
+}
+
+[[nodiscard]] constexpr std::uint32_t AsciiHexDigitValue(char value) noexcept {
+  const auto digit = TryAsciiHexDigitValue(value);
+  return digit.has_value() ? static_cast<std::uint32_t>(*digit) : 0U;
+}
+
+[[nodiscard]] inline std::string StripNumericUnderscores(std::string_view token) {
+  std::string stripped;
+  stripped.reserve(token.size());
+  for (const char byte : token) {
+    if (byte != '_') {
+      stripped.push_back(byte);
+    }
+  }
+  return stripped;
+}
+
+// SQLite permissive UTF-8 character iteration (continuation-skipping, NUL-terminating for
+// length()/substr()/instr() parity across runtime scalar functions and VM FastOp kernels).
+[[nodiscard]] inline std::size_t AdvanceSqliteUtf8Char(std::string_view text,
+                                                       std::size_t offset) noexcept {
+  if (offset >= text.size()) {
+    return text.size();
+  }
+  const auto first = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+  ++offset;
+  if (first >= 0x80U) {
+    while (offset < text.size()) {
+      const auto cont = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+      if ((cont & 0xc0U) != 0x80U) {
+        break;
+      }
+      ++offset;
+    }
+  }
+  return offset;
+}
+
+[[nodiscard]] inline std::size_t CountSqliteUtf8Chars(std::string_view text) noexcept {
+  std::size_t offset = 0;
+  std::size_t count = 0;
+  while (offset < text.size()) {
+    if (text[offset] == '\0') {
+      break;
+    }
+    offset = AdvanceSqliteUtf8Char(text, offset);
+    ++count;
+  }
+  return count;
+}
+
+[[nodiscard]] inline std::string_view SliceSqliteSubstrPositive(
+    std::string_view raw, std::int64_t start, std::optional<std::int64_t> length) noexcept {
+  const auto skip = static_cast<std::uint64_t>(start - 1);
+  const std::size_t n = raw.size();
+  if (skip >= n) {
+    return {};
+  }
+  const char* const p = raw.data();
+  std::size_t offset = 0;
+  for (std::uint64_t i = 0; i < skip; ++i) {
+    if (offset >= n || p[offset] == '\0') {
+      return {};
+    }
+    const auto first = static_cast<std::uint8_t>(static_cast<unsigned char>(p[offset]));
+    ++offset;
+    if (first >= 0x80U) [[unlikely]] {
+      while (offset < n &&
+             (static_cast<std::uint8_t>(static_cast<unsigned char>(p[offset])) & 0xc0U) == 0x80U) {
+        ++offset;
+      }
+    }
+  }
+  if (offset >= n || p[offset] == '\0') {
+    return {};
+  }
+  const std::size_t begin_byte = offset;
+  if (!length.has_value()) {
+    const void* const nul = std::memchr(p + begin_byte, '\0', n - begin_byte);
+    const std::size_t end_byte =
+        nul != nullptr ? static_cast<std::size_t>(static_cast<const char*>(nul) - p) : n;
+    return std::string_view{p + begin_byte, end_byte - begin_byte};
+  }
+  const auto take = static_cast<std::uint64_t>(*length);
+  for (std::uint64_t i = 0; i < take && offset < n && p[offset] != '\0'; ++i) {
+    const auto first = static_cast<std::uint8_t>(static_cast<unsigned char>(p[offset]));
+    ++offset;
+    if (first >= 0x80U) [[unlikely]] {
+      while (offset < n &&
+             (static_cast<std::uint8_t>(static_cast<unsigned char>(p[offset])) & 0xc0U) == 0x80U) {
+        ++offset;
+      }
+    }
+  }
+  return std::string_view{p + begin_byte, offset - begin_byte};
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+[[nodiscard]] inline std::int64_t FindSqliteInstrText(std::string_view haystack,
+                                                      std::string_view needle) noexcept {
+  if (needle.empty()) {
+    return 1;
+  }
+  std::int64_t char_index = 1;
+  std::size_t offset = 0;
+  while (offset < haystack.size()) {
+    const std::size_t found = haystack.find(needle, offset);
+    if (found == std::string_view::npos) {
+      return 0;
+    }
+    while (offset < found) {
+      offset = AdvanceSqliteUtf8Char(haystack, offset);
+      ++char_index;
+    }
+    if (offset == found) {
+      return char_index;
+    }
+  }
+  return 0;
 }
 
 inline void AppendUtf8CodePoint(std::string& out, std::uint32_t code_point) {

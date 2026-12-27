@@ -203,20 +203,6 @@ struct TextSlice {
   return SqlValue::Text(std::move(output));
 }
 
-[[nodiscard]] constexpr bool IsAsciiHexDigit(unsigned char c) noexcept {
-  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-}
-
-[[nodiscard]] constexpr std::uint8_t HexNibble(unsigned char c) noexcept {
-  if (c >= '0' && c <= '9') {
-    return static_cast<std::uint8_t>(c - '0');
-  }
-  if (c >= 'a' && c <= 'f') {
-    return static_cast<std::uint8_t>(c - 'a' + 10U);
-  }
-  return static_cast<std::uint8_t>(c - 'A' + 10U);
-}
-
 constexpr std::array<std::uint8_t, 64U> kUtf8Trans1 = {
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
     0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
@@ -482,7 +468,7 @@ Result<SqlValue> UnhexFunction(const ScalarFunctionContext& context,
   std::size_t out_len = 0U;
   std::size_t pos = 0U;
   while (pos < hex.size()) {
-    while (pos < hex.size() && !IsAsciiHexDigit(static_cast<unsigned char>(hex[pos]))) {
+    while (pos < hex.size() && !IsAsciiHexDigit(hex[pos])) {
       const std::uint32_t cp = ReadUtf8Codepoint(hex, pos);
       if (pass.empty() || !PassSetContains(pass, cp)) {
         return SqlValue{};
@@ -492,7 +478,7 @@ Result<SqlValue> UnhexFunction(const ScalarFunctionContext& context,
       break;
     }
     ++pos;
-    if (pos >= hex.size() || !IsAsciiHexDigit(static_cast<unsigned char>(hex[pos]))) {
+    if (pos >= hex.size() || !IsAsciiHexDigit(hex[pos])) {
       return SqlValue{};
     }
     ++pos;
@@ -512,14 +498,14 @@ Result<SqlValue> UnhexFunction(const ScalarFunctionContext& context,
   std::size_t write_pos = 0U;
   pos = 0U;
   while (pos < hex.size()) {
-    while (pos < hex.size() && !IsAsciiHexDigit(static_cast<unsigned char>(hex[pos]))) {
+    while (pos < hex.size() && !IsAsciiHexDigit(hex[pos])) {
       (void)ReadUtf8Codepoint(hex, pos);
     }
     if (pos >= hex.size()) {
       break;
     }
-    const auto hi = static_cast<unsigned int>(HexNibble(static_cast<unsigned char>(hex[pos++])));
-    const auto lo = static_cast<unsigned int>(HexNibble(static_cast<unsigned char>(hex[pos++])));
+    const auto hi = static_cast<unsigned int>(AsciiHexDigitValue(hex[pos++]));
+    const auto lo = static_cast<unsigned int>(AsciiHexDigitValue(hex[pos++]));
     dst[write_pos++] = static_cast<std::byte>((hi << 4U) | lo);
   }
   return SqlValue::Blob(std::move(out));

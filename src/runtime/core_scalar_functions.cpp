@@ -38,30 +38,6 @@ using runtime_detail::TypeofResult;
 constexpr std::size_t kDefaultMaximumScalarBytes = 1'000'000'000U;
 constexpr std::size_t kMaximumPatternBytes = 50'000U;
 
-[[nodiscard]] std::size_t CountSqliteUtf8Characters(std::string_view text) noexcept {
-  std::size_t offset = 0;
-  std::size_t count = 0;
-  while (offset < text.size()) {
-    const auto first = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
-    if (first == 0U) {
-      break;
-    }
-    ++offset;
-    ++count;
-    if (first >= 0x80U) {
-      while (offset < text.size()) {
-        const auto continuation =
-            static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
-        if ((continuation & 0xc0U) != 0x80U) {
-          break;
-        }
-        ++offset;
-      }
-    }
-  }
-  return count;
-}
-
 [[nodiscard]] std::int64_t ArgumentAsInteger(const SqlValue& value) noexcept {
   if (value.type() == SqlValueType::Integer) {
     return SqlValueAccess::Integer(value);
@@ -70,24 +46,6 @@ constexpr std::size_t kMaximumPatternBytes = 50'000U;
     return 0;
   }
   return CoerceIntegerForBitwise(value);
-}
-
-[[nodiscard]] std::size_t AdvanceUtf8Character(std::string_view text, std::size_t offset) noexcept {
-  if (offset >= text.size()) {
-    return text.size();
-  }
-  const auto first = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
-  ++offset;
-  if (first >= 0x80U) {
-    while (offset < text.size()) {
-      const auto continuation = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
-      if ((continuation & 0xc0U) != 0x80U) {
-        break;
-      }
-      ++offset;
-    }
-  }
-  return offset;
 }
 
 [[nodiscard]] Result<SqlValue> ConvertAsciiCase(std::span<const SqlValue> arguments,
@@ -204,7 +162,7 @@ enum class TrimMode : std::uint8_t {
 
   std::vector<std::string_view> trim_units;
   for (std::size_t offset = 0; offset < chars.size();) {
-    const std::size_t next = AdvanceUtf8Character(chars, offset);
+    const std::size_t next = AdvanceSqliteUtf8Char(chars, offset);
     trim_units.emplace_back(chars.data() + offset, next - offset);
     offset = next;
   }
@@ -217,7 +175,7 @@ enum class TrimMode : std::uint8_t {
   std::size_t begin_byte = 0;
   if (mode == TrimMode::Both || mode == TrimMode::Left) {
     while (begin_byte < view.size()) {
-      const std::size_t next = AdvanceUtf8Character(view, begin_byte);
+      const std::size_t next = AdvanceSqliteUtf8Char(view, begin_byte);
       if (!is_trimmed(view.substr(begin_byte, next - begin_byte))) {
         break;
       }
@@ -230,7 +188,7 @@ enum class TrimMode : std::uint8_t {
     std::size_t last_kept_end = begin_byte;
     std::size_t cursor = begin_byte;
     while (cursor < view.size()) {
-      const std::size_t next = AdvanceUtf8Character(view, cursor);
+      const std::size_t next = AdvanceSqliteUtf8Char(view, cursor);
       if (!is_trimmed(view.substr(cursor, next - cursor))) {
         last_kept_end = next;
       }
@@ -276,7 +234,7 @@ Result<SqlValue> LengthFunction(const ScalarFunctionContext&, std::span<const Sq
     case SqlValueType::Blob:
       return LengthResult(SqlValueAccess::Blob(value).size());
     case SqlValueType::Text:
-      return LengthResult(CountSqliteUtf8Characters(SqlValueAccess::Text(value).bytes()));
+      return LengthResult(CountSqliteUtf8Chars(SqlValueAccess::Text(value).bytes()));
     case SqlValueType::Integer:
     case SqlValueType::Real: {
       const SqlValue text = CastValue(value.Clone(), CastTarget::Text);
@@ -372,7 +330,7 @@ Result<SqlValue> SubstrFunction(const ScalarFunctionContext&, std::span<const Sq
     }
     std::size_t offset = 0;
     for (std::uint64_t i = 0; i < skip && offset < text.size(); ++i) {
-      offset = AdvanceUtf8Character(text, offset);
+      offset = AdvanceSqliteUtf8Char(text, offset);
     }
     const std::size_t begin_byte = offset;
     if (!length.has_value()) {
@@ -380,22 +338,22 @@ Result<SqlValue> SubstrFunction(const ScalarFunctionContext&, std::span<const Sq
     }
     const auto take = static_cast<std::uint64_t>(*length);
     for (std::uint64_t i = 0; i < take && offset < text.size(); ++i) {
-      offset = AdvanceUtf8Character(text, offset);
+      offset = AdvanceSqliteUtf8Char(text, offset);
     }
     return SqlValue::Text(std::string{text.substr(begin_byte, offset - begin_byte)});
   }
-  const std::size_t char_count = CountSqliteUtf8Characters(text);
+  const std::size_t char_count = CountSqliteUtf8Chars(text);
   const auto [begin_char, end_char] = ComputeSubstrSlice(
       SubstrSliceArgs{.total_units = char_count, .start = start, .length = length});
   std::size_t offset = 0;
   std::size_t index = 0;
   while (index < begin_char && offset < text.size()) {
-    offset = AdvanceUtf8Character(text, offset);
+    offset = AdvanceSqliteUtf8Char(text, offset);
     ++index;
   }
   const std::size_t begin_byte = offset;
   while (index < end_char && offset < text.size()) {
-    offset = AdvanceUtf8Character(text, offset);
+    offset = AdvanceSqliteUtf8Char(text, offset);
     ++index;
   }
   return SqlValue::Text(std::string{text.substr(begin_byte, offset - begin_byte)});
@@ -471,27 +429,7 @@ Result<SqlValue> InstrFunction(const ScalarFunctionContext&, std::span<const Sql
 
   const BorrowedSqlText borrowed_haystack = BorrowSqlText(arguments[0]);
   const BorrowedSqlText borrowed_needle = BorrowSqlText(arguments[1]);
-  const std::string_view haystack = borrowed_haystack.bytes();
-  const std::string_view needle = borrowed_needle.bytes();
-  if (needle.empty()) {
-    return SqlValue::Integer(1);
-  }
-  std::int64_t char_index = 1;
-  std::size_t offset = 0;
-  while (offset < haystack.size()) {
-    const std::size_t found = haystack.find(needle, offset);
-    if (found == std::string_view::npos) {
-      return SqlValue::Integer(0);
-    }
-    while (offset < found) {
-      offset = AdvanceUtf8Character(haystack, offset);
-      ++char_index;
-    }
-    if (offset == found) {
-      return SqlValue::Integer(char_index);
-    }
-  }
-  return SqlValue::Integer(0);
+  return SqlValue::Integer(FindSqliteInstrText(borrowed_haystack.bytes(), borrowed_needle.bytes()));
 }
 
 Result<SqlValue> RoundFunction(const ScalarFunctionContext&, std::span<const SqlValue> arguments) {

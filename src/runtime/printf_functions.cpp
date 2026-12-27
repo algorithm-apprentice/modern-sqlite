@@ -183,24 +183,6 @@ namespace {
   return 0.0;
 }
 
-[[nodiscard]] std::size_t LeadingUtf8CharLength(std::string_view s) noexcept {
-  if (s.empty()) {
-    return 0U;
-  }
-  const auto lead = static_cast<std::uint8_t>(static_cast<unsigned char>(s[0]));
-  std::size_t step = 1U;
-  if ((lead & 0x80U) == 0U) {
-    step = 1U;
-  } else if ((lead & 0xE0U) == 0xC0U) {
-    step = 2U;
-  } else if ((lead & 0xF0U) == 0xE0U) {
-    step = 3U;
-  } else if ((lead & 0xF8U) == 0xF0U) {
-    step = 4U;
-  }
-  return std::min(step, s.size());
-}
-
 class SqlValuePrintfSource final : public PrintfArgSource {
  public:
   explicit SqlValuePrintfSource(std::span<const SqlValue> args) noexcept : args_(args) {}
@@ -247,7 +229,7 @@ class SqlValuePrintfSource final : public PrintfArgSource {
       scratch.assign(1U, '\0');
       return std::string_view{scratch};
     }
-    return std::string_view{scratch}.substr(0U, LeadingUtf8CharLength(scratch));
+    return std::string_view{scratch}.substr(0U, printf_fn::Utf8LeadByteLength(scratch));
   }
 
  private:
