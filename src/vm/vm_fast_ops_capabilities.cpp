@@ -406,7 +406,7 @@ Vm::Impl::FastHandledOutcome Vm::Impl::ExecFastTryWriteOp(const FastOp& op,
     (void)FailStepCode(op.orig_pc + 1U, code, step_count, msg);
     return FastHandledOutcome::Failed;
   };
-  SqlValue* const regs = registers_.data();
+  const SqlValue* const regs = registers_.data();
   const WriteCursorDescriptor* const write_descs = program_->write_cursors().data();
   vm_detail::RuntimeWriteCursor* const wcurs = write_cursors_.data();
   switch (op.op) {
