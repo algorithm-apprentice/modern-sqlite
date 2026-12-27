@@ -242,64 +242,48 @@ else()
   )
 endif()
 
-add_executable(
-  modern_sqlite_record_codec_allocation_test
-  unit/format/record_codec_allocation_test.cpp
-)
-target_link_libraries(
-  modern_sqlite_record_codec_allocation_test
-  PRIVATE modern_sqlite::storage
-)
-modern_sqlite_set_project_warnings(modern_sqlite_record_codec_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_record_codec_allocation_test)
-add_test(
-  NAME format.record_codec_allocation
-  COMMAND modern_sqlite_record_codec_allocation_test
-)
+function(modern_sqlite_add_registered_test name)
+  cmake_parse_arguments(
+    ARG
+    ""
+    "TIMEOUT;WORKING_DIRECTORY"
+    "COMMAND;LABELS;EXTRA_PROPERTIES"
+    ${ARGN}
+  )
+  if(ARG_UNPARSED_ARGUMENTS)
+    message(
+      FATAL_ERROR
+      "modern_sqlite_add_registered_test(${name}): unexpected arguments: ${ARG_UNPARSED_ARGUMENTS}"
+    )
+  endif()
+  if(NOT ARG_COMMAND OR NOT ARG_LABELS)
+    message(
+      FATAL_ERROR
+      "modern_sqlite_add_registered_test(${name}): COMMAND and LABELS are required"
+    )
+  endif()
+  if(NOT ARG_TIMEOUT)
+    set(ARG_TIMEOUT 30)
+  endif()
 
-add_executable(
-  modern_sqlite_crash_worker
-  unit/session/crash_recovery_worker.cpp
-)
-target_link_libraries(
-  modern_sqlite_crash_worker
-  PRIVATE modern_sqlite::modern_sqlite
-)
-modern_sqlite_set_project_warnings(modern_sqlite_crash_worker PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_crash_worker)
+  add_test(NAME "${name}" COMMAND ${ARG_COMMAND})
+  set_tests_properties(
+    "${name}"
+    PROPERTIES
+      LABELS "${ARG_LABELS}"
+      TIMEOUT "${ARG_TIMEOUT}"
+      ${ARG_EXTRA_PROPERTIES}
+  )
+  if(ARG_WORKING_DIRECTORY)
+    set_property(TEST "${name}" PROPERTY WORKING_DIRECTORY "${ARG_WORKING_DIRECTORY}")
+  endif()
+endfunction()
 
-add_executable(
-  modern_sqlite_crash_recovery_test
-  unit/session/multiprocess_crash_recovery_test.cpp
-)
-target_link_libraries(
-  modern_sqlite_crash_recovery_test
-  PRIVATE
-    modern_sqlite::modern_sqlite
-    GTest::gtest
-)
-add_dependencies(modern_sqlite_crash_recovery_test modern_sqlite_crash_worker)
-modern_sqlite_set_project_warnings(modern_sqlite_crash_recovery_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_crash_recovery_test)
-add_test(
-  NAME session.multiprocess_crash_recovery
-  COMMAND
-    modern_sqlite_crash_recovery_test
-    "--worker=$<TARGET_FILE:modern_sqlite_crash_worker>"
-    --gtest_brief=1
-)
-set_tests_properties(
-  session.multiprocess_crash_recovery
-  PROPERTIES
-    LABELS unit
-    PROCESSORS 4
-    TIMEOUT 120
-)
 function(modern_sqlite_add_standalone_test target)
   cmake_parse_arguments(
     ARG
     ""
-    "TEST_NAME;TIMEOUT"
+    "TEST_NAME;TIMEOUT;WORKING_DIRECTORY"
     "SOURCES;INCLUDE_DIRS;LIBS;ARGS;LABELS;EXTRA_PROPERTIES"
     ${ARGN}
   )
@@ -330,22 +314,95 @@ function(modern_sqlite_add_standalone_test target)
   modern_sqlite_set_project_warnings("${target}" PRIVATE)
   modern_sqlite_enable_clang_tidy("${target}")
 
-  add_test(NAME "${ARG_TEST_NAME}" COMMAND "${target}" ${ARG_ARGS})
-  set_tests_properties(
+  set(_working_dir_args)
+  if(ARG_WORKING_DIRECTORY)
+    set(_working_dir_args WORKING_DIRECTORY "${ARG_WORKING_DIRECTORY}")
+  endif()
+  modern_sqlite_add_registered_test(
     "${ARG_TEST_NAME}"
-    PROPERTIES
-      LABELS "${ARG_LABELS}"
-      TIMEOUT "${ARG_TIMEOUT}"
-      ${ARG_EXTRA_PROPERTIES}
+    COMMAND "${target}" ${ARG_ARGS}
+    LABELS ${ARG_LABELS}
+    TIMEOUT "${ARG_TIMEOUT}"
+    ${_working_dir_args}
+    EXTRA_PROPERTIES ${ARG_EXTRA_PROPERTIES}
   )
 endfunction()
 
-set_tests_properties(
-  format.record_codec_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
+function(modern_sqlite_add_gtest_target target)
+  cmake_parse_arguments(
+    ARG
+    ""
+    "TIMEOUT"
+    "SOURCES;INCLUDE_DIRS;LIBS;DEPS;LABELS"
+    ${ARGN}
+  )
+  if(ARG_UNPARSED_ARGUMENTS)
+    message(
+      FATAL_ERROR
+      "modern_sqlite_add_gtest_target(${target}): unexpected arguments: ${ARG_UNPARSED_ARGUMENTS}"
+    )
+  endif()
+  if(NOT ARG_SOURCES OR NOT ARG_LIBS)
+    message(
+      FATAL_ERROR
+      "modern_sqlite_add_gtest_target(${target}): SOURCES and LIBS are required"
+    )
+  endif()
+  if(NOT ARG_LABELS)
+    set(ARG_LABELS unit)
+  endif()
+  if(NOT ARG_TIMEOUT)
+    set(ARG_TIMEOUT 10)
+  endif()
+
+  add_executable("${target}" ${ARG_SOURCES})
+  if(ARG_INCLUDE_DIRS)
+    target_include_directories("${target}" PRIVATE ${ARG_INCLUDE_DIRS})
+  endif()
+  target_link_libraries("${target}" PRIVATE ${ARG_LIBS})
+  if(ARG_DEPS)
+    add_dependencies("${target}" ${ARG_DEPS})
+  endif()
+  modern_sqlite_set_project_warnings("${target}" PRIVATE)
+  modern_sqlite_enable_clang_tidy("${target}")
+  gtest_discover_tests(
+    "${target}"
+    DISCOVERY_MODE PRE_TEST
+    DISCOVERY_TIMEOUT 30
+    PROPERTIES
+      LABELS "${ARG_LABELS}"
+      TIMEOUT "${ARG_TIMEOUT}"
+  )
+endfunction()
+
+modern_sqlite_add_standalone_test(
+  modern_sqlite_record_codec_allocation_test
+  SOURCES unit/format/record_codec_allocation_test.cpp
+  LIBS modern_sqlite::storage
+  TEST_NAME format.record_codec_allocation
 )
+
+add_executable(
+  modern_sqlite_crash_worker
+  unit/session/crash_recovery_worker.cpp
+)
+target_link_libraries(
+  modern_sqlite_crash_worker
+  PRIVATE modern_sqlite::modern_sqlite
+)
+modern_sqlite_set_project_warnings(modern_sqlite_crash_worker PRIVATE)
+modern_sqlite_enable_clang_tidy(modern_sqlite_crash_worker)
+
+modern_sqlite_add_standalone_test(
+  modern_sqlite_crash_recovery_test
+  SOURCES unit/session/multiprocess_crash_recovery_test.cpp
+  LIBS modern_sqlite::modern_sqlite GTest::gtest
+  TEST_NAME session.multiprocess_crash_recovery
+  ARGS "--worker=$<TARGET_FILE:modern_sqlite_crash_worker>" --gtest_brief=1
+  TIMEOUT 120
+  EXTRA_PROPERTIES PROCESSORS 4
+)
+add_dependencies(modern_sqlite_crash_recovery_test modern_sqlite_crash_worker)
 
 modern_sqlite_add_standalone_test(
   modern_sqlite_compiler_continuation_allocation_test
@@ -442,78 +499,30 @@ modern_sqlite_add_standalone_test(
   TIMEOUT 20
 )
 
-add_executable(
+modern_sqlite_add_gtest_target(
   modern_sqlite_read_session_model_test
-  model/read_session_model_test.cpp
+  SOURCES model/read_session_model_test.cpp
+  LIBS modern_sqlite::modern_sqlite GTest::gtest_main
+  LABELS model
+  TIMEOUT 10
 )
-target_link_libraries(
-  modern_sqlite_read_session_model_test
-  PRIVATE
-    modern_sqlite::modern_sqlite
-    GTest::gtest_main
-)
-modern_sqlite_set_project_warnings(modern_sqlite_read_session_model_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_read_session_model_test)
-gtest_discover_tests(
-  modern_sqlite_read_session_model_test
-  DISCOVERY_MODE PRE_TEST
-  DISCOVERY_TIMEOUT 30
-  PROPERTIES
-    LABELS model
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_gtest_target(
   modern_sqlite_write_session_model_test
-  model/write_session_model_test.cpp
+  SOURCES model/write_session_model_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
+  LIBS modern_sqlite::modern_sqlite GTest::gtest_main
+  LABELS model
+  TIMEOUT 20
 )
-target_include_directories(
-  modern_sqlite_write_session_model_test
-  PRIVATE
-    "${PROJECT_SOURCE_DIR}"
-)
-target_link_libraries(
-  modern_sqlite_write_session_model_test
-  PRIVATE
-    modern_sqlite::modern_sqlite
-    GTest::gtest_main
-)
-modern_sqlite_set_project_warnings(modern_sqlite_write_session_model_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_write_session_model_test)
-gtest_discover_tests(
-  modern_sqlite_write_session_model_test
-  DISCOVERY_MODE PRE_TEST
-  DISCOVERY_TIMEOUT 30
-  PROPERTIES
-    LABELS model
-    TIMEOUT 20
-)
-
-add_executable(
+modern_sqlite_add_gtest_target(
   modern_sqlite_write_session_crash_test
-  compatibility/write_session_crash_harness.cpp
-  compatibility/write_session_crash_test.cpp
-)
-target_include_directories(
-  modern_sqlite_write_session_crash_test
-  PRIVATE
-    "${PROJECT_SOURCE_DIR}"
-)
-target_link_libraries(
-  modern_sqlite_write_session_crash_test
-  PRIVATE
-    modern_sqlite::modern_sqlite
-    GTest::gtest_main
-)
-modern_sqlite_set_project_warnings(modern_sqlite_write_session_crash_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_write_session_crash_test)
-gtest_discover_tests(
-  modern_sqlite_write_session_crash_test
-  DISCOVERY_MODE PRE_TEST
-  DISCOVERY_TIMEOUT 30
-  PROPERTIES
-    LABELS compatibility
-    TIMEOUT 30
+  SOURCES
+    compatibility/write_session_crash_harness.cpp
+    compatibility/write_session_crash_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
+  LIBS modern_sqlite::modern_sqlite GTest::gtest_main
+  LABELS compatibility
+  TIMEOUT 30
 )
 
 modern_sqlite_add_standalone_test(
@@ -648,33 +657,20 @@ modern_sqlite_add_standalone_test(
 
 find_package(Threads REQUIRED)
 
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_optimizer_oom_test
-  unit/optimizer/physical_plan_oom_test.cpp
+  SOURCES unit/optimizer/physical_plan_oom_test.cpp
+  LIBS modern_sqlite::planner Threads::Threads
+  TEST_NAME optimizer.physical_plan_oom
+  TIMEOUT ${_modern_sqlite_unit_timeout}
+  EXTRA_PROPERTIES PROCESSORS 2
 )
-target_link_libraries(
-  modern_sqlite_optimizer_oom_test
-  PRIVATE
-    modern_sqlite::planner
-    Threads::Threads
-)
-modern_sqlite_set_project_warnings(modern_sqlite_optimizer_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_optimizer_oom_test)
-add_test(
-  NAME optimizer.physical_plan_oom
-  COMMAND modern_sqlite_optimizer_oom_test
-)
-add_test(
-  NAME optimizer.physical_plan_oom_thread_domains
-  COMMAND modern_sqlite_optimizer_oom_test --verify-thread-domains
-)
-set_tests_properties(
-  optimizer.physical_plan_oom
+modern_sqlite_add_registered_test(
   optimizer.physical_plan_oom_thread_domains
-  PROPERTIES
-    LABELS unit
-    TIMEOUT ${_modern_sqlite_unit_timeout}
-    PROCESSORS 2
+  COMMAND modern_sqlite_optimizer_oom_test --verify-thread-domains
+  LABELS unit
+  TIMEOUT ${_modern_sqlite_unit_timeout}
+  EXTRA_PROPERTIES PROCESSORS 2
 )
 
 modern_sqlite_add_standalone_test(
@@ -684,33 +680,20 @@ modern_sqlite_add_standalone_test(
   TEST_NAME optimizer.physical_plan_allocation
 )
 
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_plan_lowering_oom_test
-  unit/lowering/plan_lowering_oom_test.cpp
+  SOURCES unit/lowering/plan_lowering_oom_test.cpp
+  LIBS modern_sqlite::lowering Threads::Threads
+  TEST_NAME lowering.plan_lowering_oom
+  TIMEOUT ${_modern_sqlite_unit_timeout}
+  EXTRA_PROPERTIES PROCESSORS 2
 )
-target_link_libraries(
-  modern_sqlite_plan_lowering_oom_test
-  PRIVATE
-    modern_sqlite::lowering
-    Threads::Threads
-)
-modern_sqlite_set_project_warnings(modern_sqlite_plan_lowering_oom_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_plan_lowering_oom_test)
-add_test(
-  NAME lowering.plan_lowering_oom
-  COMMAND modern_sqlite_plan_lowering_oom_test
-)
-add_test(
-  NAME lowering.plan_lowering_oom_thread_domains
-  COMMAND modern_sqlite_plan_lowering_oom_test --verify-thread-domains
-)
-set_tests_properties(
-  lowering.plan_lowering_oom
+modern_sqlite_add_registered_test(
   lowering.plan_lowering_oom_thread_domains
-  PROPERTIES
-    LABELS unit
-    TIMEOUT ${_modern_sqlite_unit_timeout}
-    PROCESSORS 2
+  COMMAND modern_sqlite_plan_lowering_oom_test --verify-thread-domains
+  LABELS unit
+  TIMEOUT ${_modern_sqlite_unit_timeout}
+  EXTRA_PROPERTIES PROCESSORS 2
 )
 
 modern_sqlite_add_standalone_test(
@@ -754,26 +737,11 @@ modern_sqlite_add_standalone_test(
   TEST_NAME session.write_session_allocation
 )
 
-add_executable(
+modern_sqlite_add_standalone_test(
   modern_sqlite_read_session_allocation_test
-  unit/session/read_session_allocation_test.cpp
-)
-target_link_libraries(
-  modern_sqlite_read_session_allocation_test
-  PRIVATE
-    modern_sqlite::modern_sqlite
-)
-modern_sqlite_set_project_warnings(modern_sqlite_read_session_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_read_session_allocation_test)
-add_test(
-  NAME session.read_session_allocation
-  COMMAND modern_sqlite_read_session_allocation_test
-)
-set_tests_properties(
-  session.read_session_allocation
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
+  SOURCES unit/session/read_session_allocation_test.cpp
+  LIBS modern_sqlite::modern_sqlite
+  TEST_NAME session.read_session_allocation
 )
 target_link_libraries(
   modern_sqlite_read_session_oom_test
@@ -886,31 +854,27 @@ foreach(consumer_case IN ITEMS
       PROPERTIES LABELS unit TIMEOUT ${_modern_sqlite_unit_timeout})
   endif()
 endforeach()
-add_test(
-  NAME session.read_session_oom.invalid_selector
+modern_sqlite_add_registered_test(
+  session.read_session_oom.invalid_selector
   COMMAND modern_sqlite_read_session_oom_test --temporary-consumer unknown
+  LABELS unit TIMEOUT 10 EXTRA_PROPERTIES WILL_FAIL TRUE
 )
-set_tests_properties(session.read_session_oom.invalid_selector
-  PROPERTIES LABELS unit TIMEOUT 10 WILL_FAIL TRUE)
-add_test(
-  NAME session.read_session_oom.invalid_prepare_selector
+modern_sqlite_add_registered_test(
+  session.read_session_oom.invalid_prepare_selector
   COMMAND modern_sqlite_read_session_oom_test --prepare-consumer unknown
+  LABELS unit TIMEOUT 10 EXTRA_PROPERTIES WILL_FAIL TRUE
 )
-set_tests_properties(session.read_session_oom.invalid_prepare_selector
-  PROPERTIES LABELS unit TIMEOUT 10 WILL_FAIL TRUE)
-add_test(
-  NAME session.read_session_oom.invalid_partition
+modern_sqlite_add_registered_test(
+  session.read_session_oom.invalid_partition
   COMMAND modern_sqlite_read_session_oom_test
     --temporary-consumer natural_right_demand_one --allocation-partition 4
+  LABELS unit TIMEOUT 10 EXTRA_PROPERTIES WILL_FAIL TRUE
 )
-set_tests_properties(session.read_session_oom.invalid_partition
-  PROPERTIES LABELS unit TIMEOUT 10 WILL_FAIL TRUE)
-add_test(
-  NAME session.read_session_oom.invalid_combined_partition
+modern_sqlite_add_registered_test(
+  session.read_session_oom.invalid_combined_partition
   COMMAND modern_sqlite_read_session_oom_test --allocation-partition 4
+  LABELS unit TIMEOUT 10 EXTRA_PROPERTIES WILL_FAIL TRUE
 )
-set_tests_properties(session.read_session_oom.invalid_combined_partition
-  PROPERTIES LABELS unit TIMEOUT 10 WILL_FAIL TRUE)
 
 modern_sqlite_add_standalone_test(
   modern_sqlite_storage_inspector_oom_test
@@ -938,73 +902,24 @@ modern_sqlite_add_standalone_test(
 )
 
 if(UNIX)
-  add_executable(
+  modern_sqlite_add_gtest_target(
     modern_sqlite_posix_tests
-    platform/posix_vfs_test.cpp
-  )
-  target_link_libraries(
-    modern_sqlite_posix_tests
-    PRIVATE
-      modern_sqlite::platform
-      GTest::gtest_main
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_posix_tests PRIVATE)
-  modern_sqlite_enable_clang_tidy(modern_sqlite_posix_tests)
-  gtest_discover_tests(
-    modern_sqlite_posix_tests
-    DISCOVERY_MODE PRE_TEST
-    DISCOVERY_TIMEOUT 30
-    PROPERTIES
-      LABELS platform
-      TIMEOUT 10
+    SOURCES platform/posix_vfs_test.cpp
+    LIBS modern_sqlite::platform GTest::gtest_main
+    LABELS platform
   )
 endif()
 
-add_executable(
+modern_sqlite_add_gtest_target(
   modern_sqlite_instrumentation_tests
-  unit/instrumentation/counters_test.cpp
+  SOURCES unit/instrumentation/counters_test.cpp
+  LIBS modern_sqlite::instrumentation GTest::gtest_main
 )
-target_link_libraries(
-  modern_sqlite_instrumentation_tests
-  PRIVATE
-    modern_sqlite::instrumentation
-    GTest::gtest_main
-)
-modern_sqlite_set_project_warnings(modern_sqlite_instrumentation_tests PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_instrumentation_tests)
-gtest_discover_tests(
-  modern_sqlite_instrumentation_tests
-  DISCOVERY_MODE PRE_TEST
-  DISCOVERY_TIMEOUT 30
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-add_executable(
+modern_sqlite_add_gtest_target(
   modern_sqlite_instrumentation_disabled_tests
-  unit/instrumentation/disabled_test.cpp
-)
-target_include_directories(
-  modern_sqlite_instrumentation_disabled_tests
-  PRIVATE
-    "${PROJECT_SOURCE_DIR}/include"
-)
-target_link_libraries(
-  modern_sqlite_instrumentation_disabled_tests
-  PRIVATE
-    modern_sqlite_project_options
-    GTest::gtest_main
-)
-modern_sqlite_set_project_warnings(modern_sqlite_instrumentation_disabled_tests PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_instrumentation_disabled_tests)
-gtest_discover_tests(
-  modern_sqlite_instrumentation_disabled_tests
-  DISCOVERY_MODE PRE_TEST
-  DISCOVERY_TIMEOUT 30
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
+  SOURCES unit/instrumentation/disabled_test.cpp
+  INCLUDE_DIRS "${PROJECT_SOURCE_DIR}/include"
+  LIBS modern_sqlite_project_options GTest::gtest_main
 )
 
 enable_language(C)
@@ -1201,114 +1116,69 @@ foreach(_modern_sqlite_official_file IN LISTS _modern_sqlite_official_slt_files)
 endforeach()
 
 enable_language(C)
-add_executable(
-  modern_sqlite_c_api_c11_smoke_test
-  unit/api/c_api_smoke_test.c
-)
-target_link_libraries(
-  modern_sqlite_c_api_c11_smoke_test
-  PRIVATE
-    modern_sqlite::c_api
-)
-set_target_properties(
-  modern_sqlite_c_api_c11_smoke_test
-  PROPERTIES
-    C_STANDARD 11
-    C_STANDARD_REQUIRED ON
-    C_EXTENSIONS OFF
-    LINKER_LANGUAGE CXX
-)
-if(MSVC)
-  target_compile_options(modern_sqlite_c_api_c11_smoke_test PRIVATE /W4 /WX)
-else()
-  target_compile_options(
-    modern_sqlite_c_api_c11_smoke_test
-    PRIVATE
-      -Wall
-      -Wextra
-      -Wpedantic
-      -Werror
-  )
-endif()
-modern_sqlite_enable_sanitizers(modern_sqlite_c_api_c11_smoke_test)
-add_test(
-  NAME api.c_api_c11_smoke
-  COMMAND modern_sqlite_c_api_c11_smoke_test
-)
-set_tests_properties(
-  api.c_api_c11_smoke
-  PROPERTIES
-    LABELS unit
-    TIMEOUT 10
-)
-
-if(MODERN_SQLITE_BUILD_SHARED_C_API)
-  add_executable(
-    modern_sqlite_c_api_shared_test
-    unit/api/c_api_smoke_test.c
-  )
-  target_link_libraries(
-    modern_sqlite_c_api_shared_test
-    PRIVATE
-      modern_sqlite::c_api_shared
-  )
+function(modern_sqlite_add_c11_smoke_test target)
+  cmake_parse_arguments(ARG "ALWAYS_CXX_LINKER;COPY_SHARED_DLL" "LIB;TEST_NAME" "" ${ARGN})
+  add_executable("${target}" unit/api/c_api_smoke_test.c)
+  target_link_libraries("${target}" PRIVATE "${ARG_LIB}")
   set_target_properties(
-    modern_sqlite_c_api_shared_test
-    PROPERTIES
-      C_STANDARD 11
-      C_STANDARD_REQUIRED ON
-      C_EXTENSIONS OFF
+    "${target}"
+    PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
   )
-  if(MODERN_SQLITE_ENABLE_ASAN OR MODERN_SQLITE_ENABLE_UBSAN OR MODERN_SQLITE_ENABLE_TSAN OR MODERN_SQLITE_ENABLE_COVERAGE)
-    set_target_properties(modern_sqlite_c_api_shared_test PROPERTIES LINKER_LANGUAGE CXX)
+  if(ARG_ALWAYS_CXX_LINKER
+     OR MODERN_SQLITE_ENABLE_ASAN
+     OR MODERN_SQLITE_ENABLE_UBSAN
+     OR MODERN_SQLITE_ENABLE_TSAN
+     OR MODERN_SQLITE_ENABLE_COVERAGE)
+    set_target_properties("${target}" PROPERTIES LINKER_LANGUAGE CXX)
   endif()
   if(MSVC)
-    target_compile_options(modern_sqlite_c_api_shared_test PRIVATE /W4 /WX)
+    target_compile_options("${target}" PRIVATE /W4 /WX)
   else()
-    target_compile_options(
-      modern_sqlite_c_api_shared_test
-      PRIVATE
-        -Wall
-        -Wextra
-        -Wpedantic
-        -Werror
-    )
+    target_compile_options("${target}" PRIVATE -Wall -Wextra -Wpedantic -Werror)
   endif()
-  if(WIN32)
+  if(ARG_COPY_SHARED_DLL AND WIN32)
     add_custom_command(
-      TARGET modern_sqlite_c_api_shared_test
+      TARGET "${target}"
       POST_BUILD
       COMMAND
         "${CMAKE_COMMAND}" -E copy_if_different
-        "$<TARGET_FILE:modern_sqlite_c_api_shared>"
-        "$<TARGET_FILE_DIR:modern_sqlite_c_api_shared_test>"
+        "$<TARGET_FILE:${ARG_LIB}>"
+        "$<TARGET_FILE_DIR:${target}>"
     )
   endif()
-  modern_sqlite_enable_sanitizers(modern_sqlite_c_api_shared_test)
-  add_test(
-    NAME api.c_api_shared_c11_smoke
-    COMMAND modern_sqlite_c_api_shared_test
+  modern_sqlite_enable_sanitizers("${target}")
+  modern_sqlite_add_registered_test(
+    "${ARG_TEST_NAME}"
+    COMMAND "${target}"
+    LABELS unit
+    TIMEOUT 10
   )
-  set_tests_properties(
-    api.c_api_shared_c11_smoke
-    PROPERTIES
-      LABELS unit
-      TIMEOUT 10
+endfunction()
+
+modern_sqlite_add_c11_smoke_test(
+  modern_sqlite_c_api_c11_smoke_test
+  LIB modern_sqlite::c_api
+  TEST_NAME api.c_api_c11_smoke
+  ALWAYS_CXX_LINKER
+)
+
+if(MODERN_SQLITE_BUILD_SHARED_C_API)
+  modern_sqlite_add_c11_smoke_test(
+    modern_sqlite_c_api_shared_test
+    LIB modern_sqlite::c_api_shared
+    TEST_NAME api.c_api_shared_c11_smoke
+    COPY_SHARED_DLL
   )
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
-    add_test(
-      NAME api.c_api_shared_symbol_exports
+    modern_sqlite_add_registered_test(
+      api.c_api_shared_symbol_exports
       COMMAND
         "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tools/check_shared_exports.py"
         "$<TARGET_FILE:modern_sqlite_c_api_shared>"
-    )
-    set_tests_properties(
-      api.c_api_shared_symbol_exports
-      PROPERTIES
-        LABELS unit
-        TIMEOUT 60
+      LABELS unit
+      TIMEOUT 60
     )
   endif()
 endif()
@@ -1349,644 +1219,388 @@ foreach(_modern_sqlite_formal_suite IN ITEMS
 endforeach()
 
 find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
-add_test(
-  NAME performance.read_performance_tool
-  COMMAND
+
+function(modern_sqlite_add_python_unittest name)
+  cmake_parse_arguments(ARG "" "TIMEOUT" "LABELS;ARGS" ${ARGN})
+  if(ARG_UNPARSED_ARGUMENTS)
+    message(
+      FATAL_ERROR
+      "modern_sqlite_add_python_unittest(${name}): unexpected arguments: ${ARG_UNPARSED_ARGUMENTS}"
+    )
+  endif()
+  if(NOT ARG_TIMEOUT)
+    set(ARG_TIMEOUT 30)
+  endif()
+  modern_sqlite_add_registered_test(
+    "${name}"
+    COMMAND "${Python3_EXECUTABLE}" -m unittest ${ARG_ARGS}
+    LABELS ${ARG_LABELS}
+    TIMEOUT "${ARG_TIMEOUT}"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  )
+endfunction()
+
+function(modern_sqlite_add_baseline_validation_test name)
+  cmake_parse_arguments(
+    ARG
+    ""
+    "TOOL;WORKLOADS;BASELINE;IF_EXISTS;TIMEOUT"
+    ""
+    ${ARGN}
+  )
+  if(ARG_UNPARSED_ARGUMENTS)
+    message(
+      FATAL_ERROR
+      "modern_sqlite_add_baseline_validation_test(${name}): unexpected arguments: ${ARG_UNPARSED_ARGUMENTS}"
+    )
+  endif()
+  if(ARG_IF_EXISTS AND NOT EXISTS "${PROJECT_SOURCE_DIR}/${ARG_IF_EXISTS}")
+    return()
+  endif()
+  if(NOT ARG_TIMEOUT)
+    set(ARG_TIMEOUT 30)
+  endif()
+  set(_cmd
     "${Python3_EXECUTABLE}"
-    -m unittest discover
-    -s tests/performance
-    -p "read_performance_tool_test.py"
-)
-set_tests_properties(
+    "${PROJECT_SOURCE_DIR}/tools/${ARG_TOOL}"
+    validate-historical-baseline
+    --repository-root "${PROJECT_SOURCE_DIR}"
+  )
+  if(ARG_WORKLOADS)
+    list(APPEND _cmd --workloads "${PROJECT_SOURCE_DIR}/tests/performance/${ARG_WORKLOADS}")
+  endif()
+  list(APPEND _cmd --baseline "${PROJECT_SOURCE_DIR}/benchmarks/${ARG_BASELINE}")
+  modern_sqlite_add_registered_test(
+    "${name}"
+    COMMAND ${_cmd}
+    LABELS performance
+    TIMEOUT "${ARG_TIMEOUT}"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  )
+endfunction()
+
+function(modern_sqlite_add_benchmark_cli_test name)
+  cmake_parse_arguments(
+    ARG
+    ""
+    "SCRIPT;TIMING_TARGET;DIAGNOSTIC_TARGET;WORKLOADS;IF_EXISTS"
+    ""
+    ${ARGN}
+  )
+  if(ARG_UNPARSED_ARGUMENTS)
+    message(
+      FATAL_ERROR
+      "modern_sqlite_add_benchmark_cli_test(${name}): unexpected arguments: ${ARG_UNPARSED_ARGUMENTS}"
+    )
+  endif()
+  if(NOT TARGET "${ARG_TIMING_TARGET}" OR NOT TARGET "${ARG_DIAGNOSTIC_TARGET}")
+    return()
+  endif()
+  if(ARG_IF_EXISTS AND NOT EXISTS "${PROJECT_SOURCE_DIR}/${ARG_IF_EXISTS}")
+    return()
+  endif()
+  modern_sqlite_add_registered_test(
+    "${name}"
+    COMMAND
+      "${Python3_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tests/performance/${ARG_SCRIPT}"
+      --timing-binary "$<TARGET_FILE:${ARG_TIMING_TARGET}>"
+      --diagnostic-binary "$<TARGET_FILE:${ARG_DIAGNOSTIC_TARGET}>"
+      --repository-root "${PROJECT_SOURCE_DIR}"
+      --workloads "${PROJECT_SOURCE_DIR}/tests/performance/${ARG_WORKLOADS}"
+    LABELS performance
+    TIMEOUT 300
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  )
+endfunction()
+
+function(modern_sqlite_add_fixture_regeneration_test name)
+  cmake_parse_arguments(ARG "" "SCRIPT;WORKLOADS" "" ${ARGN})
+  if(ARG_UNPARSED_ARGUMENTS)
+    message(
+      FATAL_ERROR
+      "modern_sqlite_add_fixture_regeneration_test(${name}): unexpected arguments: ${ARG_UNPARSED_ARGUMENTS}"
+    )
+  endif()
+  set(_cmd
+    "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/performance/${ARG_SCRIPT}"
+    --repository-root "${PROJECT_SOURCE_DIR}"
+  )
+  if(ARG_WORKLOADS)
+    list(APPEND _cmd --workloads "${PROJECT_SOURCE_DIR}/tests/performance/${ARG_WORKLOADS}")
+  endif()
+  list(APPEND _cmd
+    --profile "${PROJECT_SOURCE_DIR}/tests/compatibility/sqlite-oracle-profile-v1.json"
+    --sqlite-library "$<TARGET_FILE:modern_sqlite_benchmark_sqlite_shared>"
+    --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
+    --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
+  )
+  modern_sqlite_add_registered_test(
+    "${name}"
+    COMMAND ${_cmd}
+    LABELS performance
+    TIMEOUT 300
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  )
+endfunction()
+
+modern_sqlite_add_python_unittest(
   performance.read_performance_tool
-  PROPERTIES
-    LABELS performance
-    TIMEOUT 30
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  LABELS performance
+  ARGS discover -s tests/performance -p "read_performance_tool_test.py"
 )
-add_test(
-  NAME performance.write_performance_tool
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    -m unittest
-    tests/performance/write_performance_tool_test.py
-)
-set_tests_properties(
+modern_sqlite_add_python_unittest(
   performance.write_performance_tool
-  PROPERTIES
+  LABELS performance
+  ARGS tests/performance/write_performance_tool_test.py
+)
+foreach(_perf_tool IN ITEMS
+    index
+    order_by
+    distinct_compound
+    aggregate
+    in
+    preparation)
+  modern_sqlite_add_python_unittest(
+    "performance.${_perf_tool}_performance_tool"
     LABELS performance
-    TIMEOUT 30
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
-add_test(
-  NAME performance.index_performance_tool
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    -m unittest
-    tests.performance.index_performance_tool_test
-)
-set_tests_properties(
-  performance.index_performance_tool
-  PROPERTIES
-    LABELS performance
-    TIMEOUT 30
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
-add_test(
-  NAME performance.order_by_performance_tool
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    -m unittest
-    tests.performance.order_by_performance_tool_test
-)
-set_tests_properties(
-  performance.order_by_performance_tool
-  PROPERTIES
-    LABELS performance
-    TIMEOUT 30
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
-add_test(
-  NAME performance.distinct_compound_performance_tool
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    -m unittest
-    tests.performance.distinct_compound_performance_tool_test
-)
-add_test(
-  NAME performance.aggregate_performance_tool
-  COMMAND
-    "${Python3_EXECUTABLE}" -m unittest tests.performance.aggregate_performance_tool_test
-)
-set_tests_properties(
-  performance.aggregate_performance_tool
-  PROPERTIES LABELS performance TIMEOUT 30 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
-add_test(
-  NAME performance.in_performance_tool
-  COMMAND
-    "${Python3_EXECUTABLE}" -m unittest tests.performance.in_performance_tool_test
-)
-set_tests_properties(
-  performance.in_performance_tool
-  PROPERTIES LABELS performance TIMEOUT 30 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
-add_test(
-  NAME performance.native_parser_adapter
-  COMMAND
-    "${Python3_EXECUTABLE}" -m unittest tests.performance.native_parser_adapter_test
-)
-set_tests_properties(
+    ARGS "tests.performance.${_perf_tool}_performance_tool_test"
+  )
+endforeach()
+modern_sqlite_add_python_unittest(
   performance.native_parser_adapter
-  PROPERTIES LABELS performance TIMEOUT 10 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
-add_test(
-  NAME performance.preparation_performance_tool
-  COMMAND
-    "${Python3_EXECUTABLE}" -m unittest tests.performance.preparation_performance_tool_test
-)
-set_tests_properties(
-  performance.preparation_performance_tool
-  PROPERTIES LABELS performance TIMEOUT 30 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  LABELS performance
+  TIMEOUT 10
+  ARGS tests.performance.native_parser_adapter_test
 )
 if(MODERN_SQLITE_BUILD_BENCHMARKS)
-  add_test(
-    NAME performance.preparation_benchmark_contract
+  modern_sqlite_add_registered_test(
+    performance.preparation_benchmark_contract
     COMMAND
       "${Python3_EXECUTABLE}"
       "${PROJECT_SOURCE_DIR}/tests/performance/preparation_benchmark_test.py"
       --timing "$<TARGET_FILE:modern_sqlite_preparation_benchmark>"
       --diagnostics "$<TARGET_FILE:modern_sqlite_preparation_diagnostics>"
       --database "${PROJECT_SOURCE_DIR}/tests/fixtures/order_by_performance/ordered.db"
-  )
-  set_tests_properties(
-    performance.preparation_benchmark_contract
-    PROPERTIES LABELS performance TIMEOUT 60 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  )
-endif()
-if(EXISTS "${PROJECT_SOURCE_DIR}/benchmarks/preparation-baseline-v1.json")
-  add_test(
-    NAME performance.preparation_baseline_validation
-    COMMAND
-      "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/preparation_performance.py"
-      validate-historical-baseline --repository-root "${PROJECT_SOURCE_DIR}"
-      --baseline "${PROJECT_SOURCE_DIR}/benchmarks/preparation-baseline-v1.json"
-  )
-  set_tests_properties(
-    performance.preparation_baseline_validation
-    PROPERTIES LABELS performance TIMEOUT 30 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    LABELS performance
+    TIMEOUT 60
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
   )
 endif()
-add_test(
-  NAME performance.cached_schema_preparation_validation
-  COMMAND
-    "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/preparation_performance.py"
-    validate-historical-baseline --repository-root "${PROJECT_SOURCE_DIR}"
-    --baseline "${PROJECT_SOURCE_DIR}/benchmarks/cached-schema-preparation-v1.json"
+
+modern_sqlite_add_baseline_validation_test(
+  performance.preparation_baseline_validation
+  TOOL preparation_performance.py
+  BASELINE preparation-baseline-v1.json
+  IF_EXISTS benchmarks/preparation-baseline-v1.json
 )
-set_tests_properties(
+modern_sqlite_add_baseline_validation_test(
   performance.cached_schema_preparation_validation
-  PROPERTIES LABELS performance TIMEOUT 30 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  TOOL preparation_performance.py
+  BASELINE cached-schema-preparation-v1.json
 )
-add_test(
-  NAME performance.preparation_closure_validation
-  COMMAND
-    "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/preparation_performance.py"
-    validate-historical-baseline --repository-root "${PROJECT_SOURCE_DIR}"
-    --baseline "${PROJECT_SOURCE_DIR}/benchmarks/preparation-closure-v1.json"
-)
-set_tests_properties(
+modern_sqlite_add_baseline_validation_test(
   performance.preparation_closure_validation
-  PROPERTIES LABELS performance TIMEOUT 30 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  TOOL preparation_performance.py
+  BASELINE preparation-closure-v1.json
 )
-add_test(
-  NAME performance.aggregate_baseline_validation
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/tools/aggregate_performance.py"
-    validate-historical-baseline
-    --repository-root "${PROJECT_SOURCE_DIR}"
-    --workloads "${PROJECT_SOURCE_DIR}/tests/performance/aggregate-workloads-v1.json"
-    --baseline "${PROJECT_SOURCE_DIR}/benchmarks/aggregate-baseline-v1"
-)
-set_tests_properties(
+modern_sqlite_add_baseline_validation_test(
   performance.aggregate_baseline_validation
-  PROPERTIES LABELS performance TIMEOUT 30 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  TOOL aggregate_performance.py
+  WORKLOADS aggregate-workloads-v1.json
+  BASELINE aggregate-baseline-v1
 )
-set_tests_properties(
-  performance.distinct_compound_performance_tool
-  PROPERTIES
-    LABELS performance
-    TIMEOUT 30
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+modern_sqlite_add_baseline_validation_test(
+  performance.read_baseline_validation
+  TOOL read_performance.py
+  WORKLOADS read-workloads-v1.json
+  BASELINE read-baseline-v1
+  IF_EXISTS benchmarks/read-baseline-v1/aggregate.json
 )
-if(EXISTS "${PROJECT_SOURCE_DIR}/benchmarks/read-baseline-v1/aggregate.json")
-  add_test(
-    NAME performance.read_baseline_validation
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tools/read_performance.py"
-      validate-historical-baseline
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --workloads "${PROJECT_SOURCE_DIR}/tests/performance/read-workloads-v1.json"
-      --baseline "${PROJECT_SOURCE_DIR}/benchmarks/read-baseline-v1"
-  )
-  set_tests_properties(
-    performance.read_baseline_validation
-    PROPERTIES
-      LABELS performance
-      TIMEOUT 30
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  )
-endif()
-if(EXISTS "${PROJECT_SOURCE_DIR}/benchmarks/index-baseline-v1/aggregate.json")
-  add_test(
-    NAME performance.index_baseline_validation
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tools/index_performance.py"
-      validate-historical-baseline
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --workloads "${PROJECT_SOURCE_DIR}/tests/performance/index-workloads-v1.json"
-      --baseline "${PROJECT_SOURCE_DIR}/benchmarks/index-baseline-v1"
-  )
-  set_tests_properties(
-    performance.index_baseline_validation
-    PROPERTIES
-      LABELS performance
-      TIMEOUT 30
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  )
-endif()
-add_test(
-  NAME performance.order_by_baseline_validation
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/tools/order_by_performance.py"
-    validate-historical-baseline
-    --repository-root "${PROJECT_SOURCE_DIR}"
-    --workloads "${PROJECT_SOURCE_DIR}/tests/performance/order-by-workloads-v1.json"
-    --baseline "${PROJECT_SOURCE_DIR}/benchmarks/order-by-baseline-v1"
+modern_sqlite_add_baseline_validation_test(
+  performance.index_baseline_validation
+  TOOL index_performance.py
+  WORKLOADS index-workloads-v1.json
+  BASELINE index-baseline-v1
+  IF_EXISTS benchmarks/index-baseline-v1/aggregate.json
 )
-set_tests_properties(
+modern_sqlite_add_baseline_validation_test(
   performance.order_by_baseline_validation
-  PROPERTIES
-    LABELS performance
-    TIMEOUT 30
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  TOOL order_by_performance.py
+  WORKLOADS order-by-workloads-v1.json
+  BASELINE order-by-baseline-v1
 )
-add_test(
-  NAME performance.in_baseline_validation
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/tools/in_performance.py"
-    validate-historical-baseline
-    --repository-root "${PROJECT_SOURCE_DIR}"
-    --workloads "${PROJECT_SOURCE_DIR}/tests/performance/in-workloads-v1.json"
-    --baseline "${PROJECT_SOURCE_DIR}/benchmarks/in-baseline-v1"
-)
-set_tests_properties(
+modern_sqlite_add_baseline_validation_test(
   performance.in_baseline_validation
-  PROPERTIES
-    LABELS performance
-    TIMEOUT 30
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  TOOL in_performance.py
+  WORKLOADS in-workloads-v1.json
+  BASELINE in-baseline-v1
 )
-add_test(
-  NAME performance.distinct_compound_baseline_validation
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/tools/distinct_compound_performance.py"
-    validate-historical-baseline
-    --repository-root "${PROJECT_SOURCE_DIR}"
-    --workloads
-      "${PROJECT_SOURCE_DIR}/tests/performance/distinct-compound-workloads-v1.json"
-    --baseline
-      "${PROJECT_SOURCE_DIR}/benchmarks/distinct-compound-baseline-v1"
-)
-set_tests_properties(
+modern_sqlite_add_baseline_validation_test(
   performance.distinct_compound_baseline_validation
-  PROPERTIES
-    LABELS performance
-    TIMEOUT 30
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  TOOL distinct_compound_performance.py
+  WORKLOADS distinct-compound-workloads-v1.json
+  BASELINE distinct-compound-baseline-v1
 )
+
 if(TARGET modern_sqlite_benchmark_sqlite)
-  add_executable(
+  modern_sqlite_add_standalone_test(
     modern_sqlite_write_pager_sqlite_compatibility
-    compatibility/write_pager_sqlite_compatibility.cpp
-  )
-  target_link_libraries(
-    modern_sqlite_write_pager_sqlite_compatibility
-    PRIVATE
-      modern_sqlite::modern_sqlite
-      modern_sqlite_benchmark_sqlite
-  )
-  modern_sqlite_set_project_warnings(
-    modern_sqlite_write_pager_sqlite_compatibility
-    PRIVATE
-  )
-  modern_sqlite_enable_clang_tidy(
-    modern_sqlite_write_pager_sqlite_compatibility
-  )
-  add_test(
-    NAME compatibility.write_pager_sqlite
-    COMMAND modern_sqlite_write_pager_sqlite_compatibility
-  )
-  set_tests_properties(
-    compatibility.write_pager_sqlite
-    PROPERTIES
-      LABELS compatibility
-      TIMEOUT 30
+    SOURCES compatibility/write_pager_sqlite_compatibility.cpp
+    LIBS modern_sqlite::modern_sqlite modern_sqlite_benchmark_sqlite
+    TEST_NAME compatibility.write_pager_sqlite
+    LABELS compatibility
+    TIMEOUT 30
   )
 
-  add_executable(
+  modern_sqlite_add_standalone_test(
     modern_sqlite_btree_writer_sqlite_compatibility
-    compatibility/btree_writer_crash_compatibility.cpp
-    compatibility/btree_writer_sqlite_compatibility.cpp
-  )
-  target_include_directories(
-    modern_sqlite_btree_writer_sqlite_compatibility
-    PRIVATE
-      "${PROJECT_SOURCE_DIR}"
-  )
-  target_link_libraries(
-    modern_sqlite_btree_writer_sqlite_compatibility
-    PRIVATE
-      modern_sqlite::modern_sqlite
-      modern_sqlite_benchmark_sqlite
-  )
-  modern_sqlite_set_project_warnings(
-    modern_sqlite_btree_writer_sqlite_compatibility
-    PRIVATE
-  )
-  modern_sqlite_enable_clang_tidy(
-    modern_sqlite_btree_writer_sqlite_compatibility
-  )
-  add_test(
-    NAME compatibility.btree_writer_sqlite
-    COMMAND modern_sqlite_btree_writer_sqlite_compatibility
-  )
-  set_tests_properties(
-    compatibility.btree_writer_sqlite
-    PROPERTIES
-      LABELS compatibility
-      TIMEOUT 30
+    SOURCES
+      compatibility/btree_writer_crash_compatibility.cpp
+      compatibility/btree_writer_sqlite_compatibility.cpp
+    INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
+    LIBS modern_sqlite::modern_sqlite modern_sqlite_benchmark_sqlite
+    TEST_NAME compatibility.btree_writer_sqlite
+    LABELS compatibility
+    TIMEOUT 30
   )
   if(WIN32)
     set_tests_properties(compatibility.btree_writer_sqlite PROPERTIES PROCESSORS 8)
-    add_executable(
+    modern_sqlite_add_gtest_target(
       modern_sqlite_btree_writer_process_tests
-      compatibility/btree_writer_process_test.cpp
-    )
-    target_include_directories(
-      modern_sqlite_btree_writer_process_tests
-      PRIVATE "${PROJECT_SOURCE_DIR}"
-    )
-    target_link_libraries(
-      modern_sqlite_btree_writer_process_tests
-      PRIVATE modern_sqlite::modern_sqlite GTest::gtest
-    )
-    modern_sqlite_set_project_warnings(modern_sqlite_btree_writer_process_tests PRIVATE)
-    modern_sqlite_enable_clang_tidy(modern_sqlite_btree_writer_process_tests)
-    add_dependencies(
-      modern_sqlite_btree_writer_process_tests
-      modern_sqlite_btree_writer_sqlite_compatibility
-    )
-    gtest_discover_tests(
-      modern_sqlite_btree_writer_process_tests
-      DISCOVERY_MODE PRE_TEST
-      DISCOVERY_TIMEOUT 30
-      PROPERTIES LABELS unit TIMEOUT 10
+      SOURCES compatibility/btree_writer_process_test.cpp
+      INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
+      LIBS modern_sqlite::modern_sqlite GTest::gtest
+      DEPS modern_sqlite_btree_writer_sqlite_compatibility
     )
   endif()
 
-  add_executable(
+  modern_sqlite_add_standalone_test(
     modern_sqlite_transaction_sqlite_compatibility
-    compatibility/transaction_sqlite_compatibility.cpp
-  )
-  target_include_directories(
-    modern_sqlite_transaction_sqlite_compatibility
-    PRIVATE
-      "${PROJECT_SOURCE_DIR}"
-  )
-  target_link_libraries(
-    modern_sqlite_transaction_sqlite_compatibility
-    PRIVATE
-      modern_sqlite::modern_sqlite
-      modern_sqlite_benchmark_sqlite
-  )
-  modern_sqlite_set_project_warnings(
-    modern_sqlite_transaction_sqlite_compatibility
-    PRIVATE
-  )
-  modern_sqlite_enable_clang_tidy(
-    modern_sqlite_transaction_sqlite_compatibility
-  )
-  add_test(
-    NAME compatibility.transaction_sqlite
-    COMMAND modern_sqlite_transaction_sqlite_compatibility
-  )
-  set_tests_properties(
-    compatibility.transaction_sqlite
-    PROPERTIES
-      LABELS compatibility
-      TIMEOUT 30
+    SOURCES compatibility/transaction_sqlite_compatibility.cpp
+    INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
+    LIBS modern_sqlite::modern_sqlite modern_sqlite_benchmark_sqlite
+    TEST_NAME compatibility.transaction_sqlite
+    LABELS compatibility
+    TIMEOUT 30
   )
 
-  add_executable(
+  modern_sqlite_add_standalone_test(
     modern_sqlite_write_session_sqlite_compatibility
-    compatibility/write_session_crash_harness.cpp
-    compatibility/write_session_sqlite_compatibility_support.cpp
-    compatibility/write_session_sqlite_compatibility_core.cpp
-    compatibility/write_session_sqlite_compatibility_dml.cpp
-    compatibility/write_session_sqlite_compatibility_ddl.cpp
-    compatibility/write_session_sqlite_compatibility.cpp
+    SOURCES
+      compatibility/write_session_crash_harness.cpp
+      compatibility/write_session_sqlite_compatibility_support.cpp
+      compatibility/write_session_sqlite_compatibility_core.cpp
+      compatibility/write_session_sqlite_compatibility_dml.cpp
+      compatibility/write_session_sqlite_compatibility_ddl.cpp
+      compatibility/write_session_sqlite_compatibility.cpp
+    INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
+    LIBS modern_sqlite::modern_sqlite modern_sqlite_benchmark_sqlite
+    TEST_NAME compatibility.write_session_sqlite
+    LABELS compatibility
+    TIMEOUT 90
   )
-  target_include_directories(
-    modern_sqlite_write_session_sqlite_compatibility
-    PRIVATE
-      "${PROJECT_SOURCE_DIR}"
-  )
-  target_link_libraries(
-    modern_sqlite_write_session_sqlite_compatibility
-    PRIVATE
-      modern_sqlite::modern_sqlite
-      modern_sqlite_benchmark_sqlite
-  )
-  modern_sqlite_set_project_warnings(
-    modern_sqlite_write_session_sqlite_compatibility
-    PRIVATE
-  )
-  modern_sqlite_enable_clang_tidy(
-    modern_sqlite_write_session_sqlite_compatibility
-  )
-  add_test(
-    NAME compatibility.write_session_sqlite
-    COMMAND modern_sqlite_write_session_sqlite_compatibility
-  )
-  set_tests_properties(
-    compatibility.write_session_sqlite
-    PROPERTIES
-      LABELS compatibility
-      TIMEOUT 90
-  )
-  add_test(
-    NAME compatibility.write_session_sqlite_invalid_case
-    COMMAND
-      modern_sqlite_write_session_sqlite_compatibility
-      --case
-      missing-case
-  )
-  set_tests_properties(
+  modern_sqlite_add_registered_test(
     compatibility.write_session_sqlite_invalid_case
-    PROPERTIES
-      LABELS compatibility
-      TIMEOUT 30
-      WILL_FAIL TRUE
+    COMMAND modern_sqlite_write_session_sqlite_compatibility --case missing-case
+    LABELS compatibility
+    TIMEOUT 30
+    EXTRA_PROPERTIES WILL_FAIL TRUE
   )
-  add_test(
-    NAME compatibility.write_session_sqlite_page_case
-    COMMAND
-      modern_sqlite_write_session_sqlite_compatibility
-      --case
-      page-size-512
-  )
-  set_tests_properties(
+  modern_sqlite_add_registered_test(
     compatibility.write_session_sqlite_page_case
-    PROPERTIES
-      LABELS compatibility
-      TIMEOUT 30
+    COMMAND modern_sqlite_write_session_sqlite_compatibility --case page-size-512
+    LABELS compatibility
+    TIMEOUT 30
   )
-  add_test(
-    NAME compatibility.write_session_sqlite_crash_case
+  modern_sqlite_add_registered_test(
+    compatibility.write_session_sqlite_crash_case
     COMMAND
       modern_sqlite_write_session_sqlite_compatibility
-      --case
-      implicit-insert
-      --cut
-      1
-      --durability
-      volatile
-  )
-  set_tests_properties(
-    compatibility.write_session_sqlite_crash_case
-    PROPERTIES
-      LABELS compatibility
-      TIMEOUT 30
+      --case implicit-insert --cut 1 --durability volatile
+    LABELS compatibility
+    TIMEOUT 30
   )
 
-  add_executable(
+  modern_sqlite_add_standalone_test(
     modern_sqlite_rollback_journal_fixture
-    compatibility/rollback_journal_fixture.cpp
-  )
-  target_link_libraries(
-    modern_sqlite_rollback_journal_fixture
-    PRIVATE
-      modern_sqlite_benchmark_sqlite
-      modern_sqlite_project_options
-  )
-  modern_sqlite_set_project_warnings(
-    modern_sqlite_rollback_journal_fixture
-    PRIVATE
-  )
-  modern_sqlite_enable_clang_tidy(modern_sqlite_rollback_journal_fixture)
-  add_test(
-    NAME compatibility.rollback_journal_fixture_regeneration
-    COMMAND
-      modern_sqlite_rollback_journal_fixture
-      --verify
-      "${PROJECT_SOURCE_DIR}/tests/fixtures/rollback_journal"
-  )
-  set_tests_properties(
-    compatibility.rollback_journal_fixture_regeneration
-    PROPERTIES
-      LABELS compatibility
-      TIMEOUT 30
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    SOURCES compatibility/rollback_journal_fixture.cpp
+    LIBS modern_sqlite_benchmark_sqlite modern_sqlite_project_options
+    TEST_NAME compatibility.rollback_journal_fixture_regeneration
+    ARGS --verify "${PROJECT_SOURCE_DIR}/tests/fixtures/rollback_journal"
+    LABELS compatibility
+    TIMEOUT 30
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
   )
 endif()
+
 if(TARGET modern_sqlite_read_benchmark AND
    TARGET modern_sqlite_read_diagnostics AND
    TARGET modern_sqlite_write_benchmark AND
    TARGET modern_sqlite_write_diagnostics)
-  add_test(
-    NAME performance.read_benchmark_cli
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/performance/read_benchmark_cli_test.py"
-      --timing-binary "$<TARGET_FILE:modern_sqlite_read_benchmark>"
-      --diagnostic-binary "$<TARGET_FILE:modern_sqlite_read_diagnostics>"
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --workloads "${PROJECT_SOURCE_DIR}/tests/performance/read-workloads-v1.json"
-  )
-  set_tests_properties(
+  modern_sqlite_add_benchmark_cli_test(
     performance.read_benchmark_cli
-    PROPERTIES
-      LABELS performance
-      TIMEOUT 300
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    SCRIPT read_benchmark_cli_test.py
+    TIMING_TARGET modern_sqlite_read_benchmark
+    DIAGNOSTIC_TARGET modern_sqlite_read_diagnostics
+    WORKLOADS read-workloads-v1.json
   )
-  if(TARGET modern_sqlite_index_benchmark AND
-     TARGET modern_sqlite_index_diagnostics AND
-     EXISTS "${PROJECT_SOURCE_DIR}/tests/fixtures/index_performance/indexed.db")
-    add_test(
-      NAME performance.index_benchmark_cli
-      COMMAND
-        "${Python3_EXECUTABLE}"
-        "${PROJECT_SOURCE_DIR}/tests/performance/index_benchmark_cli_test.py"
-        --timing-binary "$<TARGET_FILE:modern_sqlite_index_benchmark>"
-        --diagnostic-binary "$<TARGET_FILE:modern_sqlite_index_diagnostics>"
-        --repository-root "${PROJECT_SOURCE_DIR}"
-        --workloads "${PROJECT_SOURCE_DIR}/tests/performance/index-workloads-v1.json"
-    )
-    set_tests_properties(
-      performance.index_benchmark_cli
-      PROPERTIES
-        LABELS performance
-        TIMEOUT 300
-        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    )
-  endif()
-  if(TARGET modern_sqlite_order_by_benchmark AND
-     TARGET modern_sqlite_order_by_diagnostics AND
-     EXISTS "${PROJECT_SOURCE_DIR}/tests/fixtures/index_performance/indexed.db")
-    add_test(
-      NAME performance.order_by_benchmark_cli
-      COMMAND
-        "${Python3_EXECUTABLE}"
-        "${PROJECT_SOURCE_DIR}/tests/performance/order_by_benchmark_cli_test.py"
-        --timing-binary "$<TARGET_FILE:modern_sqlite_order_by_benchmark>"
-        --diagnostic-binary "$<TARGET_FILE:modern_sqlite_order_by_diagnostics>"
-        --repository-root "${PROJECT_SOURCE_DIR}"
-        --workloads "${PROJECT_SOURCE_DIR}/tests/performance/order-by-workloads-v1.json"
-    )
-    set_tests_properties(
-      performance.order_by_benchmark_cli
-      PROPERTIES
-        LABELS performance
-        TIMEOUT 300
-        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    )
-  endif()
-  if(TARGET modern_sqlite_distinct_compound_benchmark AND
-     TARGET modern_sqlite_distinct_compound_diagnostics AND
-     EXISTS "${PROJECT_SOURCE_DIR}/tests/fixtures/order_by_performance/ordered.db")
-    add_test(
-      NAME performance.distinct_compound_benchmark_cli
-      COMMAND
-        "${Python3_EXECUTABLE}"
-        "${PROJECT_SOURCE_DIR}/tests/performance/distinct_compound_benchmark_cli_test.py"
-        --timing-binary "$<TARGET_FILE:modern_sqlite_distinct_compound_benchmark>"
-        --diagnostic-binary "$<TARGET_FILE:modern_sqlite_distinct_compound_diagnostics>"
-        --repository-root "${PROJECT_SOURCE_DIR}"
-        --workloads
-          "${PROJECT_SOURCE_DIR}/tests/performance/distinct-compound-workloads-v1.json"
-    )
-    set_tests_properties(
-      performance.distinct_compound_benchmark_cli
-      PROPERTIES
-        LABELS performance
-        TIMEOUT 300
-        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    )
-  endif()
-  if(TARGET modern_sqlite_order_by_benchmark AND
-     TARGET modern_sqlite_order_by_diagnostics AND
-     EXISTS "${PROJECT_SOURCE_DIR}/tests/fixtures/order_by_performance/ordered.db")
-    add_test(
-      NAME performance.in_benchmark_cli
-      COMMAND
-        "${Python3_EXECUTABLE}"
-        "${PROJECT_SOURCE_DIR}/tests/performance/in_benchmark_cli_test.py"
-        --timing-binary "$<TARGET_FILE:modern_sqlite_order_by_benchmark>"
-        --diagnostic-binary "$<TARGET_FILE:modern_sqlite_order_by_diagnostics>"
-        --repository-root "${PROJECT_SOURCE_DIR}"
-        --workloads "${PROJECT_SOURCE_DIR}/tests/performance/in-workloads-v1.json"
-    )
-    set_tests_properties(
-      performance.in_benchmark_cli
-      PROPERTIES LABELS performance TIMEOUT 300 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    )
-  endif()
-  if(TARGET modern_sqlite_aggregate_benchmark AND TARGET modern_sqlite_aggregate_diagnostics)
-    add_test(
-      NAME performance.aggregate_benchmark_cli
-      COMMAND
-        "${Python3_EXECUTABLE}"
-        "${PROJECT_SOURCE_DIR}/tests/performance/aggregate_benchmark_cli_test.py"
-        --timing-binary "$<TARGET_FILE:modern_sqlite_aggregate_benchmark>"
-        --diagnostic-binary "$<TARGET_FILE:modern_sqlite_aggregate_diagnostics>"
-        --repository-root "${PROJECT_SOURCE_DIR}"
-        --workloads "${PROJECT_SOURCE_DIR}/tests/performance/aggregate-workloads-v1.json"
-    )
-    set_tests_properties(
-      performance.aggregate_benchmark_cli
-      PROPERTIES LABELS performance TIMEOUT 300 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    )
-  endif()
-  add_test(
-    NAME performance.write_benchmark_cli
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/performance/write_benchmark_cli_test.py"
-      --binary "${PROJECT_BINARY_DIR}/modern_sqlite_write_benchmark"
-      --diagnostic-binary
-        "${PROJECT_BINARY_DIR}/modern_sqlite_write_diagnostics"
-      --schema-fixture
-        "${PROJECT_SOURCE_DIR}/tests/fixtures/write_performance/schema.db"
-      --populated-fixture
-        "${PROJECT_SOURCE_DIR}/tests/fixtures/write_performance/populated.db"
-      --workloads
-        "${PROJECT_SOURCE_DIR}/tests/performance/write-workloads-v2.json"
-      --suite smoke
+  modern_sqlite_add_benchmark_cli_test(
+    performance.index_benchmark_cli
+    SCRIPT index_benchmark_cli_test.py
+    TIMING_TARGET modern_sqlite_index_benchmark
+    DIAGNOSTIC_TARGET modern_sqlite_index_diagnostics
+    WORKLOADS index-workloads-v1.json
+    IF_EXISTS tests/fixtures/index_performance/indexed.db
   )
-  set_tests_properties(
+  modern_sqlite_add_benchmark_cli_test(
+    performance.order_by_benchmark_cli
+    SCRIPT order_by_benchmark_cli_test.py
+    TIMING_TARGET modern_sqlite_order_by_benchmark
+    DIAGNOSTIC_TARGET modern_sqlite_order_by_diagnostics
+    WORKLOADS order-by-workloads-v1.json
+    IF_EXISTS tests/fixtures/index_performance/indexed.db
+  )
+  modern_sqlite_add_benchmark_cli_test(
+    performance.distinct_compound_benchmark_cli
+    SCRIPT distinct_compound_benchmark_cli_test.py
+    TIMING_TARGET modern_sqlite_distinct_compound_benchmark
+    DIAGNOSTIC_TARGET modern_sqlite_distinct_compound_diagnostics
+    WORKLOADS distinct-compound-workloads-v1.json
+    IF_EXISTS tests/fixtures/order_by_performance/ordered.db
+  )
+  modern_sqlite_add_benchmark_cli_test(
+    performance.in_benchmark_cli
+    SCRIPT in_benchmark_cli_test.py
+    TIMING_TARGET modern_sqlite_order_by_benchmark
+    DIAGNOSTIC_TARGET modern_sqlite_order_by_diagnostics
+    WORKLOADS in-workloads-v1.json
+    IF_EXISTS tests/fixtures/order_by_performance/ordered.db
+  )
+  modern_sqlite_add_benchmark_cli_test(
+    performance.aggregate_benchmark_cli
+    SCRIPT aggregate_benchmark_cli_test.py
+    TIMING_TARGET modern_sqlite_aggregate_benchmark
+    DIAGNOSTIC_TARGET modern_sqlite_aggregate_diagnostics
+    WORKLOADS aggregate-workloads-v1.json
+  )
+
+  set(_modern_sqlite_write_bench_common_args
+    "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/performance/write_benchmark_cli_test.py"
+    --binary "${PROJECT_BINARY_DIR}/modern_sqlite_write_benchmark"
+    --diagnostic-binary "${PROJECT_BINARY_DIR}/modern_sqlite_write_diagnostics"
+    --schema-fixture "${PROJECT_SOURCE_DIR}/tests/fixtures/write_performance/schema.db"
+    --populated-fixture "${PROJECT_SOURCE_DIR}/tests/fixtures/write_performance/populated.db"
+    --workloads "${PROJECT_SOURCE_DIR}/tests/performance/write-workloads-v2.json"
+  )
+  modern_sqlite_add_registered_test(
     performance.write_benchmark_cli
-    PROPERTIES
-      LABELS performance
-      TIMEOUT 180
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    COMMAND ${_modern_sqlite_write_bench_common_args} --suite smoke
+    LABELS performance
+    TIMEOUT 180
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
   )
   file(READ "${PROJECT_SOURCE_DIR}/tests/performance/write-workloads-v2.json" write_workloads_json)
   string(JSON write_case_count LENGTH "${write_workloads_json}" cases)
@@ -1997,292 +1611,135 @@ if(TARGET modern_sqlite_read_benchmark AND
       foreach(write_case_index RANGE 0 ${write_last_case})
         string(JSON write_case GET "${write_workloads_json}" cases ${write_case_index} id)
         string(REPLACE "-" "_" write_case_id "${write_case}")
-        set(write_diagnostic_test
+        modern_sqlite_add_registered_test(
           "performance.write_benchmark_diagnostic_${write_engine}_${write_profile_id}_${write_case_id}"
-        )
-        add_test(
-          NAME "${write_diagnostic_test}"
           COMMAND
-            "${Python3_EXECUTABLE}"
-            "${PROJECT_SOURCE_DIR}/tests/performance/write_benchmark_cli_test.py"
-            --binary "${PROJECT_BINARY_DIR}/modern_sqlite_write_benchmark"
-            --diagnostic-binary "${PROJECT_BINARY_DIR}/modern_sqlite_write_diagnostics"
-            --schema-fixture "${PROJECT_SOURCE_DIR}/tests/fixtures/write_performance/schema.db"
-            --populated-fixture "${PROJECT_SOURCE_DIR}/tests/fixtures/write_performance/populated.db"
-            --workloads "${PROJECT_SOURCE_DIR}/tests/performance/write-workloads-v2.json"
+            ${_modern_sqlite_write_bench_common_args}
             --suite diagnostic
             --engine "${write_engine}"
             --profile "${write_profile}"
             --case "${write_case}"
-        )
-        set_tests_properties(
-          "${write_diagnostic_test}"
-          PROPERTIES LABELS performance TIMEOUT 630 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+          LABELS performance
+          TIMEOUT 630
+          WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
         )
       endforeach()
     endforeach()
   endforeach()
-  add_test(
-    NAME performance.read_fixture_regeneration
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/performance/read_fixture_regeneration_test.py"
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --workloads "${PROJECT_SOURCE_DIR}/tests/performance/read-workloads-v1.json"
-      --profile
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/sqlite-oracle-profile-v1.json"
-      --sqlite-library "$<TARGET_FILE:modern_sqlite_benchmark_sqlite_shared>"
-      --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
-      --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
-  )
-  set_tests_properties(
+
+  modern_sqlite_add_fixture_regeneration_test(
     performance.read_fixture_regeneration
-    PROPERTIES
-      LABELS performance
-      TIMEOUT 300
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    SCRIPT read_fixture_regeneration_test.py
+    WORKLOADS read-workloads-v1.json
   )
-  add_test(
-    NAME performance.index_fixture_regeneration
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/performance/index_fixture_regeneration_test.py"
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --profile
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/sqlite-oracle-profile-v1.json"
-      --sqlite-library "$<TARGET_FILE:modern_sqlite_benchmark_sqlite_shared>"
-      --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
-      --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
-  )
-  set_tests_properties(
+  modern_sqlite_add_fixture_regeneration_test(
     performance.index_fixture_regeneration
-    PROPERTIES
-      LABELS performance
-      TIMEOUT 300
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    SCRIPT index_fixture_regeneration_test.py
   )
-  add_test(
-    NAME performance.order_by_fixture_regeneration
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/performance/order_by_fixture_regeneration_test.py"
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --profile
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/sqlite-oracle-profile-v1.json"
-      --sqlite-library "$<TARGET_FILE:modern_sqlite_benchmark_sqlite_shared>"
-      --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
-      --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
-  )
-  set_tests_properties(
+  modern_sqlite_add_fixture_regeneration_test(
     performance.order_by_fixture_regeneration
-    PROPERTIES
-      LABELS performance
-      TIMEOUT 300
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    SCRIPT order_by_fixture_regeneration_test.py
   )
-  add_test(
-    NAME performance.write_fixture_regeneration
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/performance/write_fixture_regeneration_test.py"
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --workloads "${PROJECT_SOURCE_DIR}/tests/performance/write-workloads-v1.json"
-      --profile
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/sqlite-oracle-profile-v1.json"
-      --sqlite-library "$<TARGET_FILE:modern_sqlite_benchmark_sqlite_shared>"
-      --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
-      --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
-  )
-  set_tests_properties(
+  modern_sqlite_add_fixture_regeneration_test(
     performance.write_fixture_regeneration
-    PROPERTIES
-      LABELS performance
-      TIMEOUT 300
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  )
-endif()
-if(EXISTS "${PROJECT_SOURCE_DIR}/benchmarks/write-baseline-v1/run-manifest.json")
-  add_test(
-    NAME performance.write_baseline_historical_validation
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tools/write_performance_v2.py"
-      validate-historical-baseline
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --workloads "${PROJECT_SOURCE_DIR}/tests/performance/write-workloads-v1.json"
-      --baseline "${PROJECT_SOURCE_DIR}/benchmarks/write-baseline-v1"
-  )
-  set_tests_properties(
-    performance.write_baseline_historical_validation
-    PROPERTIES
-      LABELS performance
-      TIMEOUT 60
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  )
-endif()
-if(EXISTS "${PROJECT_SOURCE_DIR}/benchmarks/write-baseline-v2/run-manifest.json")
-  add_test(
-    NAME performance.write_baseline_validation_v2
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tools/write_performance_v2.py"
-      validate-historical-baseline
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --workloads "${PROJECT_SOURCE_DIR}/tests/performance/write-workloads-v2.json"
-      --baseline "${PROJECT_SOURCE_DIR}/benchmarks/write-baseline-v2"
-  )
-  set_tests_properties(
-    performance.write_baseline_validation_v2
-    PROPERTIES
-      LABELS performance
-      TIMEOUT 60
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    SCRIPT write_fixture_regeneration_test.py
+    WORKLOADS write-workloads-v1.json
   )
 endif()
 
-add_test(
-  NAME project.graph
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    -m unittest discover
-    -s tests/project
-    -p "test_*.py"
+modern_sqlite_add_baseline_validation_test(
+  performance.write_baseline_historical_validation
+  TOOL write_performance_v2.py
+  WORKLOADS write-workloads-v1.json
+  BASELINE write-baseline-v1
+  IF_EXISTS benchmarks/write-baseline-v1/run-manifest.json
+  TIMEOUT 60
 )
-set_tests_properties(
+modern_sqlite_add_baseline_validation_test(
+  performance.write_baseline_validation_v2
+  TOOL write_performance_v2.py
+  WORKLOADS write-workloads-v2.json
+  BASELINE write-baseline-v2
+  IF_EXISTS benchmarks/write-baseline-v2/run-manifest.json
+  TIMEOUT 60
+)
+
+modern_sqlite_add_python_unittest(
   project.graph
-  PROPERTIES
-    LABELS project
-    TIMEOUT 30
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  LABELS project
+  ARGS discover -s tests/project -p "test_*.py"
 )
 
-add_test(
-  NAME cmake.no_tests_is_error
+modern_sqlite_add_registered_test(
+  cmake.no_tests_is_error
   COMMAND
     "${CMAKE_CTEST_COMMAND}"
     --test-dir "${PROJECT_BINARY_DIR}"
     --label-regex modern_sqlite_intentionally_missing_label
     --no-tests=error
+  LABELS cmake
+  TIMEOUT 10
+  EXTRA_PROPERTIES WILL_FAIL TRUE
 )
-set_tests_properties(
-  cmake.no_tests_is_error
-  PROPERTIES
-    LABELS cmake
-    TIMEOUT 10
-    WILL_FAIL TRUE
-)
-
-add_test(
-  NAME cmake.clang_tidy_scope
-  COMMAND
-    "${CMAKE_COMMAND}"
-    -S "${PROJECT_SOURCE_DIR}/tests/cmake/clang_tidy_scope"
-    -B "${PROJECT_BINARY_DIR}/tests/clang-tidy-scope"
-    -DMODERN_SQLITE_REPOSITORY_ROOT=${PROJECT_SOURCE_DIR}
-)
-set_tests_properties(
-  cmake.clang_tidy_scope
-  PROPERTIES
-    LABELS cmake
-    TIMEOUT 30
-)
-
-add_test(
-  NAME cmake.sanitizer_scope
-  COMMAND
-    "${CMAKE_COMMAND}"
-    -S "${PROJECT_SOURCE_DIR}/tests/cmake/sanitizer_scope"
-    -B "${PROJECT_BINARY_DIR}/tests/sanitizer-scope"
-    -DMODERN_SQLITE_REPOSITORY_ROOT=${PROJECT_SOURCE_DIR}
-)
-set_tests_properties(
-  cmake.sanitizer_scope
-  PROPERTIES
-    LABELS cmake
-    TIMEOUT 30
-)
-
-add_test(
-  NAME tools.changed_clang_tidy_scope
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    -m unittest -v
-    tests.tools.run_changed_clang_tidy_test.ProductionSourceScopeTest
-)
-set_tests_properties(
-  tools.changed_clang_tidy_scope
-  PROPERTIES
-    LABELS tools
-    TIMEOUT 10
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
-
-if(UNIX)
-  foreach(analysis_suite IN ITEMS Execution Reuse Dependency)
-    string(TOLOWER "${analysis_suite}" analysis_suffix)
-    add_test(
-      NAME "tools.changed_clang_tidy_${analysis_suffix}"
-      COMMAND
-        "${Python3_EXECUTABLE}" -m unittest -v
-        "tests.tools.run_changed_clang_tidy_test.ReportedAnalysis${analysis_suite}Test"
-    )
-    set_tests_properties(
-      "tools.changed_clang_tidy_${analysis_suffix}"
-      PROPERTIES
-        LABELS tools
-        TIMEOUT 30
-        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    )
-  endforeach()
-endif()
-
-add_test(
-  NAME tools.ci_workflow_policy
-  COMMAND
-    "${Python3_EXECUTABLE}" -m unittest
-    tests/tools/ci_workflow_policy_test.py
-)
-set_tests_properties(
-  tools.ci_workflow_policy
-  PROPERTIES
-    LABELS tools
-    TIMEOUT 30
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
-
-add_test(
-  NAME tools.verification
-  COMMAND
-    "${Python3_EXECUTABLE}" -m unittest
-    "tests/tools/verification_test.py"
-)
-set_tests_properties(
-  tools.verification
-  PROPERTIES
-    LABELS tools
-    TIMEOUT 30
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
-
-foreach(fast_local_suite IN ITEMS Execution Protocol Process Evidence)
-  string(TOLOWER "${fast_local_suite}" fast_local_suffix)
-  add_test(
-    NAME "tools.fast_local_${fast_local_suffix}"
+foreach(_scope_entry IN ITEMS clang_tidy_scope:clang-tidy-scope sanitizer_scope:sanitizer-scope)
+  string(REPLACE ":" ";" _scope_parts "${_scope_entry}")
+  list(GET _scope_parts 0 _scope_name)
+  list(GET _scope_parts 1 _scope_build_dir)
+  modern_sqlite_add_registered_test(
+    "cmake.${_scope_name}"
     COMMAND
-      "${Python3_EXECUTABLE}" -m unittest
-      "tests.tools.fast_tests_test.FastLocal${fast_local_suite}Test"
-  )
-  set_tests_properties(
-    "tools.fast_local_${fast_local_suffix}"
-    PROPERTIES
-      LABELS tools
-      TIMEOUT 30
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+      "${CMAKE_COMMAND}"
+      -S "${PROJECT_SOURCE_DIR}/tests/cmake/${_scope_name}"
+      -B "${PROJECT_BINARY_DIR}/tests/${_scope_build_dir}"
+      "-DMODERN_SQLITE_REPOSITORY_ROOT=${PROJECT_SOURCE_DIR}"
+    LABELS cmake
+    TIMEOUT 30
   )
 endforeach()
 
-add_test(
-  NAME cli.storage_inspector
+modern_sqlite_add_python_unittest(
+  tools.changed_clang_tidy_scope
+  LABELS tools
+  TIMEOUT 10
+  ARGS -v tests.tools.run_changed_clang_tidy_test.ProductionSourceScopeTest
+)
+if(UNIX)
+  foreach(analysis_suite IN ITEMS Execution Reuse Dependency)
+    string(TOLOWER "${analysis_suite}" analysis_suffix)
+    modern_sqlite_add_python_unittest(
+      "tools.changed_clang_tidy_${analysis_suffix}"
+      LABELS tools
+      ARGS -v "tests.tools.run_changed_clang_tidy_test.ReportedAnalysis${analysis_suite}Test"
+    )
+  endforeach()
+endif()
+modern_sqlite_add_python_unittest(
+  tools.ci_workflow_policy
+  LABELS tools
+  ARGS tests/tools/ci_workflow_policy_test.py
+)
+modern_sqlite_add_python_unittest(
+  tools.verification
+  LABELS tools
+  ARGS tests/tools/verification_test.py
+)
+foreach(fast_local_suite IN ITEMS Execution Protocol Process Evidence)
+  string(TOLOWER "${fast_local_suite}" fast_local_suffix)
+  modern_sqlite_add_python_unittest(
+    "tools.fast_local_${fast_local_suffix}"
+    LABELS tools
+    ARGS "tests.tools.fast_tests_test.FastLocal${fast_local_suite}Test"
+  )
+endforeach()
+modern_sqlite_add_python_unittest(
+  tools.report_coverage
+  LABELS tools
+  TIMEOUT 15
+  ARGS tests/tools/report_coverage_test.py
+)
+
+modern_sqlite_add_registered_test(
+  cli.storage_inspector
   COMMAND
     "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/cli/storage_inspector_cli_test.py"
@@ -2291,100 +1748,60 @@ add_test(
       "${PROJECT_SOURCE_DIR}/tests/fixtures/storage_diagnostics/sqlite-3.54.0-storage.db"
     --golden
       "${PROJECT_SOURCE_DIR}/tests/golden/storage_inspector.json"
-)
-set_tests_properties(
-  cli.storage_inspector
-  PROPERTIES
-    LABELS cli
-    TIMEOUT 10
-)
-
-add_test(
-  NAME tools.report_coverage
-  COMMAND
-    "${Python3_EXECUTABLE}" -m unittest
-    "tests/tools/report_coverage_test.py"
-)
-set_tests_properties(
-  tools.report_coverage
-  PROPERTIES
-    LABELS tools
-    TIMEOUT 15
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  LABELS cli
+  TIMEOUT 10
 )
 
 set(_modern_sqlite_cli_shell_timeout 15)
+set(_modern_sqlite_pgo_trainer_timeout 60)
 if(MODERN_SQLITE_ENABLE_ASAN OR MODERN_SQLITE_ENABLE_UBSAN OR MODERN_SQLITE_ENABLE_TSAN)
   set(_modern_sqlite_cli_shell_timeout 60)
+  set(_modern_sqlite_pgo_trainer_timeout 120)
 endif()
-add_test(
-  NAME cli.modern_sqlite_shell
+modern_sqlite_add_registered_test(
+  cli.modern_sqlite_shell
   COMMAND
     "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/cli/modern_sqlite_cli_test.py"
     --binary "$<TARGET_FILE:modern_sqlite_cli>"
+  LABELS cli
+  TIMEOUT ${_modern_sqlite_cli_shell_timeout}
 )
-set_tests_properties(
-  cli.modern_sqlite_shell
-  PROPERTIES
-    LABELS cli
-    TIMEOUT ${_modern_sqlite_cli_shell_timeout}
-)
-
-set(_modern_sqlite_pgo_trainer_timeout 60)
-if(MODERN_SQLITE_ENABLE_ASAN OR MODERN_SQLITE_ENABLE_UBSAN OR MODERN_SQLITE_ENABLE_TSAN)
-  set(_modern_sqlite_pgo_trainer_timeout 120)
-endif()
-add_test(
-  NAME cli.pgo_trainer
+modern_sqlite_add_registered_test(
+  cli.pgo_trainer
   COMMAND
     "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/cli/pgo_trainer_cli_test.py"
     --binary "$<TARGET_FILE:modern_sqlite_pgo_trainer>"
+  LABELS cli
+  TIMEOUT ${_modern_sqlite_pgo_trainer_timeout}
 )
-set_tests_properties(
-  cli.pgo_trainer
-  PROPERTIES
-    LABELS cli
-    TIMEOUT ${_modern_sqlite_pgo_trainer_timeout}
-)
-
-add_test(
-  NAME cli.read_trace
+modern_sqlite_add_registered_test(
+  cli.read_trace
   COMMAND
     "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/cli/read_trace_cli_test.py"
     --binary "$<TARGET_FILE:modern_sqlite_read_trace>"
     --fixture
       "${PROJECT_SOURCE_DIR}/tests/fixtures/session/sqlite-3.54.0-session-v1.db"
-)
-set_tests_properties(
-  cli.read_trace
-  PROPERTIES
-    LABELS cli
-    TIMEOUT 10
+  LABELS cli
+  TIMEOUT 10
 )
 
 set(_modern_sqlite_read_compatibility_import_options "")
 if(WIN32)
   set(_modern_sqlite_read_compatibility_import_options -X importtime)
 endif()
-add_test(
-  NAME differential.read_compatibility_tool
+modern_sqlite_add_registered_test(
+  differential.read_compatibility_tool
   COMMAND
     "${Python3_EXECUTABLE}"
     ${_modern_sqlite_read_compatibility_import_options}
-    -m unittest
-    -v
-    tests/differential/read_compatibility_tool_test.py
-)
-set_tests_properties(
-  differential.read_compatibility_tool
-  PROPERTIES
-    LABELS differential
-    TIMEOUT 10
-    PROCESSORS 2
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    -m unittest -v tests/differential/read_compatibility_tool_test.py
+  LABELS differential
+  TIMEOUT 10
+  WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  EXTRA_PROPERTIES PROCESSORS 2
 )
 if(WIN32)
   set_property(TEST differential.read_compatibility_tool PROPERTY TIMEOUT 30)
@@ -2395,6 +1812,17 @@ if(WIN32)
   )
 endif()
 unset(_modern_sqlite_read_compatibility_import_options)
+
+# Pairs of <test_id>:<file_stem> (read keeps historical oracle test name sqlite_oracle_regeneration).
+set(_modern_sqlite_differential_corpora
+  read:read
+  subquery:subquery
+  index_range:index-range
+  namespace:namespace
+  numeric_type:numeric-type
+  conditional_predicate:conditional-predicate
+  in_list:in-list
+)
 
 set(_modern_sqlite_oracle_inputs
   "${MODERN_SQLITE_PINNED_SQLITE_LIBRARY}"
@@ -2424,8 +1852,8 @@ if(_modern_sqlite_oracle_input_count EQUAL 3)
   if(MSVC)
     set(_modern_sqlite_oracle_compiler_profile msvc)
   endif()
-  add_test(
-    NAME differential.sqlite_oracle
+  modern_sqlite_add_registered_test(
+    differential.sqlite_oracle
     COMMAND
       "${Python3_EXECUTABLE}"
       "${PROJECT_SOURCE_DIR}/tests/differential/sqlite_oracle_test.py"
@@ -2433,175 +1861,37 @@ if(_modern_sqlite_oracle_input_count EQUAL 3)
       --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
       --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
       --sqlite-compiler-profile "${_modern_sqlite_oracle_compiler_profile}"
+    LABELS differential
+    TIMEOUT 10
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
   )
-  set_tests_properties(
-    differential.sqlite_oracle
-    PROPERTIES
-      LABELS differential
-      TIMEOUT 10
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  )
-  add_test(
-    NAME differential.sqlite_oracle_regeneration
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/differential/sqlite_oracle_regeneration_test.py"
-      --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --corpus
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/read-corpus-v1.json"
-      --oracle
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/read-oracle-v1.json"
-      --sqlite-library "${MODERN_SQLITE_PINNED_SQLITE_LIBRARY}"
-      --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
-      --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
-      --sqlite-compiler-profile "${_modern_sqlite_oracle_compiler_profile}"
-  )
-  set_tests_properties(
-    differential.sqlite_oracle_regeneration
-    PROPERTIES
-      LABELS differential
-      TIMEOUT 30
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  )
-  add_test(
-    NAME differential.subquery_oracle_regeneration
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/differential/sqlite_oracle_regeneration_test.py"
-      --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --corpus
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/subquery-corpus-v1.json"
-      --oracle
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/subquery-oracle-v1.json"
-      --sqlite-library "${MODERN_SQLITE_PINNED_SQLITE_LIBRARY}"
-      --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
-      --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
-      --sqlite-compiler-profile "${_modern_sqlite_oracle_compiler_profile}"
-  )
-  set_tests_properties(
-    differential.subquery_oracle_regeneration
-    PROPERTIES
+  foreach(_corpus_entry IN LISTS _modern_sqlite_differential_corpora)
+    string(REPLACE ":" ";" _corpus_parts "${_corpus_entry}")
+    list(GET _corpus_parts 0 _corpus_id)
+    list(GET _corpus_parts 1 _corpus_stem)
+    if(_corpus_id STREQUAL "read")
+      set(_oracle_test_name differential.sqlite_oracle_regeneration)
+    else()
+      set(_oracle_test_name "differential.${_corpus_id}_oracle_regeneration")
+    endif()
+    modern_sqlite_add_registered_test(
+      "${_oracle_test_name}"
+      COMMAND
+        "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/differential/sqlite_oracle_regeneration_test.py"
+        --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
+        --repository-root "${PROJECT_SOURCE_DIR}"
+        --corpus "${PROJECT_SOURCE_DIR}/tests/compatibility/${_corpus_stem}-corpus-v1.json"
+        --oracle "${PROJECT_SOURCE_DIR}/tests/compatibility/${_corpus_stem}-oracle-v1.json"
+        --sqlite-library "${MODERN_SQLITE_PINNED_SQLITE_LIBRARY}"
+        --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
+        --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
+        --sqlite-compiler-profile "${_modern_sqlite_oracle_compiler_profile}"
       LABELS differential
       TIMEOUT 30
       WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  )
-  add_test(
-    NAME differential.index_range_oracle_regeneration
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/differential/sqlite_oracle_regeneration_test.py"
-      --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --corpus
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/index-range-corpus-v1.json"
-      --oracle
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/index-range-oracle-v1.json"
-      --sqlite-library "${MODERN_SQLITE_PINNED_SQLITE_LIBRARY}"
-      --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
-      --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
-      --sqlite-compiler-profile "${_modern_sqlite_oracle_compiler_profile}"
-  )
-  set_tests_properties(
-    differential.index_range_oracle_regeneration
-    PROPERTIES
-      LABELS differential
-      TIMEOUT 30
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  )
-  add_test(
-    NAME differential.namespace_oracle_regeneration
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/differential/sqlite_oracle_regeneration_test.py"
-      --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --corpus
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/namespace-corpus-v1.json"
-      --oracle
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/namespace-oracle-v1.json"
-      --sqlite-library "${MODERN_SQLITE_PINNED_SQLITE_LIBRARY}"
-      --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
-      --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
-      --sqlite-compiler-profile "${_modern_sqlite_oracle_compiler_profile}"
-  )
-  set_tests_properties(
-    differential.namespace_oracle_regeneration
-    PROPERTIES
-      LABELS differential
-      TIMEOUT 30
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  )
-  add_test(
-    NAME differential.numeric_type_oracle_regeneration
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/differential/sqlite_oracle_regeneration_test.py"
-      --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --corpus
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/numeric-type-corpus-v1.json"
-      --oracle
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/numeric-type-oracle-v1.json"
-      --sqlite-library "${MODERN_SQLITE_PINNED_SQLITE_LIBRARY}"
-      --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
-      --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
-      --sqlite-compiler-profile "${_modern_sqlite_oracle_compiler_profile}"
-  )
-  set_tests_properties(
-    differential.numeric_type_oracle_regeneration
-    PROPERTIES
-      LABELS differential
-      TIMEOUT 30
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  )
-  add_test(
-    NAME differential.conditional_predicate_oracle_regeneration
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/differential/sqlite_oracle_regeneration_test.py"
-      --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --corpus
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/conditional-predicate-corpus-v1.json"
-      --oracle
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/conditional-predicate-oracle-v1.json"
-      --sqlite-library "${MODERN_SQLITE_PINNED_SQLITE_LIBRARY}"
-      --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
-      --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
-      --sqlite-compiler-profile "${_modern_sqlite_oracle_compiler_profile}"
-  )
-  set_tests_properties(
-    differential.conditional_predicate_oracle_regeneration
-    PROPERTIES
-      LABELS differential
-      TIMEOUT 30
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  )
-  add_test(
-    NAME differential.in_list_oracle_regeneration
-    COMMAND
-      "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/differential/sqlite_oracle_regeneration_test.py"
-      --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-      --repository-root "${PROJECT_SOURCE_DIR}"
-      --corpus
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/in-list-corpus-v1.json"
-      --oracle
-        "${PROJECT_SOURCE_DIR}/tests/compatibility/in-list-oracle-v1.json"
-      --sqlite-library "${MODERN_SQLITE_PINNED_SQLITE_LIBRARY}"
-      --sqlite-c "${MODERN_SQLITE_PINNED_SQLITE_C}"
-      --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
-      --sqlite-compiler-profile "${_modern_sqlite_oracle_compiler_profile}"
-  )
-  set_tests_properties(
-    differential.in_list_oracle_regeneration
-    PROPERTIES
-      LABELS differential
-      TIMEOUT 30
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  )
+    )
+  endforeach()
 endif()
 
 set(_modern_sqlite_read_compatibility_parallel_options)
@@ -2615,159 +1905,26 @@ if(MODERN_SQLITE_ENABLE_ASAN)
   set(_modern_sqlite_read_compatibility_timeout 120)
 endif()
 
-add_test(
-  NAME differential.read_compatibility
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/tests/differential/read_compatibility_test.py"
-    ${_modern_sqlite_read_compatibility_parallel_options}
-    --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-    --runner "$<TARGET_FILE:modern_sqlite_read_trace>"
-    --repository-root "${PROJECT_SOURCE_DIR}"
-    --corpus
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/read-corpus-v1.json"
-    --oracle
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/read-oracle-v1.json"
-)
-set_tests_properties(
-  differential.read_compatibility
-  PROPERTIES
+foreach(_corpus_entry IN LISTS _modern_sqlite_differential_corpora)
+  string(REPLACE ":" ";" _corpus_parts "${_corpus_entry}")
+  list(GET _corpus_parts 0 _corpus_id)
+  list(GET _corpus_parts 1 _corpus_stem)
+  modern_sqlite_add_registered_test(
+    "differential.${_corpus_id}_compatibility"
+    COMMAND
+      "${Python3_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tests/differential/read_compatibility_test.py"
+      ${_modern_sqlite_read_compatibility_parallel_options}
+      --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
+      --runner "$<TARGET_FILE:modern_sqlite_read_trace>"
+      --repository-root "${PROJECT_SOURCE_DIR}"
+      --corpus "${PROJECT_SOURCE_DIR}/tests/compatibility/${_corpus_stem}-corpus-v1.json"
+      --oracle "${PROJECT_SOURCE_DIR}/tests/compatibility/${_corpus_stem}-oracle-v1.json"
     LABELS differential
     TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
-    ${_modern_sqlite_read_compatibility_parallel_properties}
-)
-
-add_test(
-  NAME differential.subquery_compatibility
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/tests/differential/read_compatibility_test.py"
-    ${_modern_sqlite_read_compatibility_parallel_options}
-    --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-    --runner "$<TARGET_FILE:modern_sqlite_read_trace>"
-    --repository-root "${PROJECT_SOURCE_DIR}"
-    --corpus
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/subquery-corpus-v1.json"
-    --oracle
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/subquery-oracle-v1.json"
-)
-set_tests_properties(
-  differential.subquery_compatibility
-  PROPERTIES
-    LABELS differential
-    TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
-    ${_modern_sqlite_read_compatibility_parallel_properties}
-)
-
-add_test(
-  NAME differential.index_range_compatibility
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/tests/differential/read_compatibility_test.py"
-    ${_modern_sqlite_read_compatibility_parallel_options}
-    --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-    --runner "$<TARGET_FILE:modern_sqlite_read_trace>"
-    --repository-root "${PROJECT_SOURCE_DIR}"
-    --corpus
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/index-range-corpus-v1.json"
-    --oracle
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/index-range-oracle-v1.json"
-)
-set_tests_properties(
-  differential.index_range_compatibility
-  PROPERTIES
-    LABELS differential
-    TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
-    ${_modern_sqlite_read_compatibility_parallel_properties}
-)
-
-add_test(
-  NAME differential.namespace_compatibility
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/tests/differential/read_compatibility_test.py"
-    ${_modern_sqlite_read_compatibility_parallel_options}
-    --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-    --runner "$<TARGET_FILE:modern_sqlite_read_trace>"
-    --repository-root "${PROJECT_SOURCE_DIR}"
-    --corpus
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/namespace-corpus-v1.json"
-    --oracle
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/namespace-oracle-v1.json"
-)
-set_tests_properties(
-  differential.namespace_compatibility
-  PROPERTIES
-    LABELS differential
-    TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
-    ${_modern_sqlite_read_compatibility_parallel_properties}
-)
-
-add_test(
-  NAME differential.numeric_type_compatibility
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/tests/differential/read_compatibility_test.py"
-    ${_modern_sqlite_read_compatibility_parallel_options}
-    --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-    --runner "$<TARGET_FILE:modern_sqlite_read_trace>"
-    --repository-root "${PROJECT_SOURCE_DIR}"
-    --corpus
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/numeric-type-corpus-v1.json"
-    --oracle
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/numeric-type-oracle-v1.json"
-)
-set_tests_properties(
-  differential.numeric_type_compatibility
-  PROPERTIES
-    LABELS differential
-    TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
-    ${_modern_sqlite_read_compatibility_parallel_properties}
-)
-
-add_test(
-  NAME differential.conditional_predicate_compatibility
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/tests/differential/read_compatibility_test.py"
-    ${_modern_sqlite_read_compatibility_parallel_options}
-    --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-    --runner "$<TARGET_FILE:modern_sqlite_read_trace>"
-    --repository-root "${PROJECT_SOURCE_DIR}"
-    --corpus
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/conditional-predicate-corpus-v1.json"
-    --oracle
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/conditional-predicate-oracle-v1.json"
-)
-set_tests_properties(
-  differential.conditional_predicate_compatibility
-  PROPERTIES
-    LABELS differential
-    TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
-    ${_modern_sqlite_read_compatibility_parallel_properties}
-)
-
-add_test(
-  NAME differential.in_list_compatibility
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/tests/differential/read_compatibility_test.py"
-    ${_modern_sqlite_read_compatibility_parallel_options}
-    --tool "${PROJECT_SOURCE_DIR}/tools/read_compatibility.py"
-    --runner "$<TARGET_FILE:modern_sqlite_read_trace>"
-    --repository-root "${PROJECT_SOURCE_DIR}"
-    --corpus
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/in-list-corpus-v1.json"
-    --oracle
-      "${PROJECT_SOURCE_DIR}/tests/compatibility/in-list-oracle-v1.json"
-)
-set_tests_properties(
-  differential.in_list_compatibility
-  PROPERTIES
-    LABELS differential
-    TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
-    ${_modern_sqlite_read_compatibility_parallel_properties}
-)
+    EXTRA_PROPERTIES ${_modern_sqlite_read_compatibility_parallel_properties}
+  )
+endforeach()
 
 get_property(_modern_sqlite_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 foreach(_modern_sqlite_test_target IN LISTS _modern_sqlite_test_targets)
