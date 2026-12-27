@@ -462,6 +462,29 @@ class SingleCanonicalOwnerGuardTest(unittest.TestCase):
             self.assertIn("Misuse()", joined)
             self.assertIn("BadStatus()", joined)
 
+    def test_rejects_btree_preprocessor_instrumentation_forks_but_allows_if_constexpr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            btree = root / "src" / "storage" / "btree"
+            btree.mkdir(parents=True)
+            (btree / "bad.cpp").write_text(
+                "#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0\n"
+                "int fast() { return 1; }\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            (btree / "good.cpp").write_text(
+                "int fast() {\n"
+                "  if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) { return 1; }\n"
+                "  return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            violations = check_single_canonical_owners(root)
+            self.assertEqual(1, len(violations), violations)
+            self.assertIn("src/storage/btree/bad.cpp:1:", violations[0])
+            self.assertIn("if constexpr", violations[0])
+
 
 if __name__ == "__main__":
     unittest.main()

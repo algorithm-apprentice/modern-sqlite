@@ -670,47 +670,6 @@ template <bool kLeaf, bool kDesc0, bool kDesc1, bool kHasThird = false>
 
 }  // namespace
 
-bool BtreePageView::TryBuildIndexInt64LeafBounds(bool allow_const_ints, bool descending,
-                                                 IndexLeafInt64Bounds& out) const noexcept {
-  if (type_ != BtreePageType::LeafIndex || cell_count_ < 8U) {
-    return false;
-  }
-  const std::size_t usable_size = geometry_.usable_size().value();
-  const IndexCellDecodeContext ctx{
-      .page = page_,
-      .ptr_array = cell_pointer_array_offset_,
-      .cell_count = cell_count_,
-      .cell_content_offset = cell_content_offset_,
-      .max_offset = usable_size - 4U,
-      .usable_size = usable_size,
-      .max_local = geometry_.maximum_index_local_payload().value(),
-      .locking_page = geometry_.locking_page().value(),
-      .leaf = true,
-      .allow_const_ints = allow_const_ints,
-  };
-  const IndexCellFastParams fp{
-      .page_data = ctx.page.data(),
-      .ptr_base = ctx.page.data() + ctx.ptr_array,
-      .content_off = static_cast<std::uint32_t>(ctx.cell_content_offset),
-      .max_off = static_cast<std::uint32_t>(ctx.max_offset),
-      .usable_size = static_cast<std::uint32_t>(ctx.usable_size),
-      .max_local = static_cast<std::uint32_t>(ctx.max_local),
-      .locking_page = ctx.locking_page,
-  };
-  std::int64_t k_first = 0;
-  std::int64_t k_last = 0;
-  if (!DecodeIndexInt64CellFast<true>(ctx, fp, 0U, k_first) ||
-      !DecodeIndexInt64CellFast<true>(ctx, fp, static_cast<std::uint32_t>(cell_count_ - 1U),
-                                      k_last)) {
-    return false;
-  }
-  if (!descending ? (k_first > k_last) : (k_first < k_last)) {
-    return false;
-  }
-  out = IndexLeafInt64Bounds{.k_first = k_first, .k_last = k_last};
-  return true;
-}
-
 bool BtreePageView::TrySearchIndexTwoInt64(IndexTwoInt64ProbeOptions options,
                                            BtreePageSearchResult& result) const noexcept {
   return TrySearchIndexTwoInt64Range(options, 0U, static_cast<std::uint32_t>(cell_count_), result);

@@ -573,7 +573,7 @@ TEST(BtreeWriter, TableLookupLeafCacheAndPayloadHintSurviveInPlaceReplaceAndInva
     RequireStatus(table.Insert(id, AsBytes(payload)));
   }
 
-  // Sequential contains + in-place update exercises last_lookup_leaf + TableLeafHint::local_payload
+  // Sequential contains + in-place update exercises TableLeafHint::local_payload
   // + PreserveHeaderAndPivot across both same-size and variable-size updates.
   for (std::int64_t id = 1; id <= 300; ++id) {
     bool found = false;
@@ -595,7 +595,7 @@ TEST(BtreeWriter, TableLookupLeafCacheAndPayloadHintSurviveInPlaceReplaceAndInva
     }
   }
 
-  // Structural delete must invalidate last_lookup_leaf cleanly so deleted rows are never falsely
+  // Structural delete must invalidate leaf bounds hints cleanly so deleted rows are never falsely
   // reported present.
   for (std::int64_t id = 1; id <= 150; ++id) {
     EXPECT_TRUE(TakeValue(table.Delete(id)));

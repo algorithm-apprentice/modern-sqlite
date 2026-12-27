@@ -22,10 +22,8 @@ inline constexpr std::uint8_t kPivotStateInt64IndexInterior = 2U;
 inline constexpr std::uint8_t kPivotStateIneligible = 3U;
 inline constexpr std::uint8_t kPivotStateTableLeafBounds = 5U;
 inline constexpr std::uint8_t kPivotStateTableInterior = 6U;
-inline constexpr std::uint8_t kPivotStateInt64IndexLeaf = 7U;
 
 inline constexpr std::uint64_t kPivotTagInt64IndexInterior = 0x2000000000000000ULL;
-inline constexpr std::uint64_t kPivotTagInt64IndexLeaf = 0x7000000000000000ULL;
 
 struct PivotHintIdentity {
   std::uint64_t key = 0U;

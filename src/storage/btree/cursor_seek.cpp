@@ -288,18 +288,17 @@ namespace {
                                                         BtreePageGeometry geom,
                                                         const IndexInt64ProbeOptions& probe,
                                                         BtreePageSearchResult& out) noexcept {
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-  const auto n = static_cast<std::uint32_t>(page.cell_count());
-  if (n >= 16U && probe.prefix_bias != 0 &&
-      btree_internal::EnsureIndexInt64InteriorPivotsHint(
-          page, frame,
-          btree_internal::IndexInt64PivotRequest{
-              .hint_key = BtreePageView::HeaderHintKey(page.page_number(), geom),
-              .allow_const_ints = probe.allow_const_ints,
-              .descending = probe.descending,
-          })) [[likely]] {
-    const PageFrame::IndexPivotHint& hint = frame.index_pivot_hint();
-    {
+  if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) {
+    const auto n = static_cast<std::uint32_t>(page.cell_count());
+    if (n >= 16U && probe.prefix_bias != 0 &&
+        btree_internal::EnsureIndexInt64InteriorPivotsHint(
+            page, frame,
+            btree_internal::IndexInt64PivotRequest{
+                .hint_key = BtreePageView::HeaderHintKey(page.page_number(), geom),
+                .allow_const_ints = probe.allow_const_ints,
+                .descending = probe.descending,
+            })) [[likely]] {
+      const PageFrame::IndexPivotHint& hint = frame.index_pivot_hint();
       static_assert(std::tuple_size_v<decltype(hint.pivots)> == 15U);
       const std::int64_t* const piv = hint.pivots.data();
       const bool desc = probe.descending;
@@ -323,10 +322,6 @@ namespace {
       return page.TrySearchIndexInt64Range(probe, lo, hi, out);
     }
   }
-#else
-  (void)frame;
-  (void)geom;
-#endif
   return page.TrySearchIndexInt64(probe, out);
 }
 

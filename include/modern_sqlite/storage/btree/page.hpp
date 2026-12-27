@@ -233,11 +233,6 @@ struct IndexTextProbeOptions {
   std::uint64_t target_w1 = 0;
 };
 
-struct IndexLeafInt64Bounds {
-  std::int64_t k_first = 0;
-  std::int64_t k_last = 0;
-};
-
 struct BtreeHeaderHintWords {
   std::uint64_t word0 = 0;
   std::uint64_t word1 = 0;
@@ -543,8 +538,6 @@ class BtreePageView final {
   [[nodiscard]] bool TrySearchIndexTwoInt64Range(IndexTwoInt64ProbeOptions options,
                                                  std::uint32_t lo, std::uint32_t hi,
                                                  BtreePageSearchResult& result) const noexcept;
-  [[nodiscard]] bool TryBuildIndexInt64LeafBounds(bool allow_const_ints, bool descending,
-                                                  IndexLeafInt64Bounds& out) const noexcept;
   [[nodiscard]] bool TrySearchIndexTextBinary(IndexTextProbeOptions options,
                                               BtreePageSearchResult& result) const noexcept;
   [[nodiscard]] bool TrySearchIndexTextBinaryRange(IndexTextProbeOptions options, std::uint32_t lo,

@@ -444,7 +444,6 @@ struct PreparedIndexKey {
   };
 }
 
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
 struct SearchBoundsRange {
   std::uint32_t lo = 0U;
   std::uint32_t hi = 0U;
@@ -473,26 +472,11 @@ constexpr void Step15Int64Pivots(const std::int64_t* piv, std::int64_t target, b
   };
 }
 
-[[nodiscard]] inline bool ProbeInt64LeafOutOfBounds(const PageFrame::IndexPivotHint& hint,
-                                                    std::int64_t target0, bool desc0,
-                                                    std::uint32_t n,
-                                                    BtreePageSearchResult& oob_out) noexcept {
-  const std::int64_t kf = hint.pivots[0];
-  const std::int64_t kl = hint.pivots[1];
-  if (!desc0 ? (target0 < kf) : (target0 > kf)) {
-    oob_out = BtreePageSearchResult{.cell_index = 0U, .insertion_index = 0U, .comparison = 1};
-    return true;
-  }
-  if (!desc0 ? (target0 > kl) : (target0 < kl)) {
-    oob_out = BtreePageSearchResult{.cell_index = n - 1U, .insertion_index = n, .comparison = -1};
-    return true;
-  }
-  return false;
-}
-
-inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame* frame,
-                                     std::uint64_t hint_key, const PreparedIndexKey& pk,
-                                     SearchBoundsRange& range) noexcept {
+[[maybe_unused]] inline void NarrowInt64InteriorRange(const BtreePageView& view,
+                                                      const PageFrame* frame,
+                                                      std::uint64_t hint_key,
+                                                      const PreparedIndexKey& pk,
+                                                      SearchBoundsRange& range) noexcept {
   const auto n = static_cast<std::uint32_t>(view.cell_count());
   if (frame == nullptr || hint_key == 0U || n < 16U) {
     return;
@@ -512,38 +496,11 @@ inline void NarrowInt64InteriorRange(const BtreePageView& view, const PageFrame*
   }
 }
 
-inline void EnsureIndexPivotHint(const BtreePageView& view, const PageFrame& frame,
-                                 std::uint64_t hint_key, const PreparedIndexKey& pk) noexcept {
-  if (pk.kind != PreparedIndexKey::Kind::TwoInt64) {
-    return;
-  }
-  const auto n = static_cast<std::uint32_t>(view.cell_count());
-  if (view.is_leaf()) {
-    if (n < 8U) {
-      return;
-    }
-    PageFrame::IndexPivotHint& hint = frame.index_pivot_hint();
-    const btree_internal::PivotHintIdentity hid{
-        .key = btree_internal::PivotHintKey(hint_key, btree_internal::kPivotTagInt64IndexLeaf,
-                                            pk.desc0),
-        .cell_count = n,
-    };
-    if (!btree_internal::MatchesPivotHint(hint, btree_internal::kPivotStateInt64IndexLeaf, hid) &&
-        !btree_internal::MatchesPivotHint(hint, btree_internal::kPivotStateIneligible, hid)) {
-      IndexLeafInt64Bounds bounds{};
-      if (view.TryBuildIndexInt64LeafBounds(pk.allow_const, pk.desc0, bounds)) {
-        hint.key = hid.key;
-        hint.cell_count = static_cast<std::uint16_t>(n);
-        hint.pivots[0] = bounds.k_first;
-        hint.pivots[1] = bounds.k_last;
-        hint.state = btree_internal::kPivotStateInt64IndexLeaf;
-      } else {
-        btree_internal::StoreIneligiblePivotHint(hint, hid);
-      }
-    }
-    return;
-  }
-  if (n < 16U) {
+[[maybe_unused]] inline void EnsureIndexInteriorPivotHint(const BtreePageView& view,
+                                                          const PageFrame& frame,
+                                                          std::uint64_t hint_key,
+                                                          const PreparedIndexKey& pk) noexcept {
+  if (pk.kind != PreparedIndexKey::Kind::TwoInt64 || view.is_leaf() || view.cell_count() < 16U) {
     return;
   }
   (void)btree_internal::EnsureIndexInt64InteriorPivotsHint(view, frame,
@@ -553,7 +510,6 @@ inline void EnsureIndexPivotHint(const BtreePageView& view, const PageFrame& fra
                                                                .descending = pk.desc0,
                                                            });
 }
-#endif
 
 struct DeleteIndexLeafCellSizeRequest {
   const PageFrame* peek = nullptr;
@@ -642,7 +598,6 @@ struct BtreeWriterCore::IndexFastOps {
     std::span<const IndexColumnOrder> columns;
   };
 
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
   [[nodiscard]] static inline bool TrySearchCachedIndexPageRaw(
       const RawIndexPageView& raw_page, const PreparedIndexKey& pk, const PageFrame& frame,
       std::uint64_t hint_key, BtreePageSearchResult& result_out) noexcept {
@@ -654,20 +609,6 @@ struct BtreeWriterCore::IndexFastOps {
     if (pk.kind == PreparedIndexKey::Kind::TwoInt64) [[likely]] {
       const IndexTwoInt64ProbeOptions opts = MakeTwoInt64ProbeOptions(pk);
       if (raw_page.is_leaf) {
-        if (n >= 8U) [[likely]] {
-          const PageFrame::IndexPivotHint& hint = frame.index_pivot_hint();
-          const PivotHintIdentity hid{
-              .key = PivotHintKey(hint_key, kPivotTagInt64IndexLeaf, pk.desc0),
-              .cell_count = n,
-          };
-          if (MatchesPivotHint(hint, kPivotStateInt64IndexLeaf, hid)) [[likely]] {
-            if (ProbeInt64LeafOutOfBounds(hint, pk.target0, pk.desc0, n, result_out)) {
-              return true;
-            }
-          } else if (!MatchesPivotHint(hint, kPivotStateIneligible, hid)) {
-            return false;
-          }
-        }
         return BtreePageView::TrySearchRawIndexTwoInt64Range(raw_page, opts, 0U, n, result_out);
       }
       SearchBoundsRange range{.lo = 0U, .hi = n};
@@ -696,7 +637,6 @@ struct BtreeWriterCore::IndexFastOps {
     }
     return false;
   }
-#endif
 
   [[nodiscard]] static bool TrySearchIndexPagePrepared(
       const BtreePageView& view, [[maybe_unused]] PageNumber cur_page,
@@ -711,32 +651,37 @@ struct BtreeWriterCore::IndexFastOps {
     }
     if (pk.kind == PreparedIndexKey::Kind::TwoInt64 ||
         pk.kind == PreparedIndexKey::Kind::TextBinary) [[likely]] {
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-      if (frame != nullptr && hint_key != 0U) [[likely]] {
-        EnsureIndexPivotHint(view, *frame, hint_key, pk);
-        const bool is_leaf = view.is_leaf();
-        const RawIndexPageView raw_page{
-            .page = frame->bytes(),
-            .cell_pointer_array_offset =
-                (cur_page == PageNumber{1} ? 100U : 0U) + (is_leaf ? 8U : 12U),
-            .cell_count = n,
-            .cell_content_offset = view.cell_content_offset().value(),
-            .usable_size = geom.usable_size().value(),
-            .max_local = geom.maximum_index_local_payload().value(),
-            .locking_page = geom.locking_page().value(),
-            .is_leaf = is_leaf,
-        };
-        if (TrySearchCachedIndexPageRaw(raw_page, pk, *frame, hint_key, result_out)) {
+      bool tried_raw = false;
+      if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) {
+        if (frame != nullptr && hint_key != 0U) [[likely]] {
+          tried_raw = true;
+          EnsureIndexInteriorPivotHint(view, *frame, hint_key, pk);
+          const bool is_leaf = view.is_leaf();
+          const RawIndexPageView raw_page{
+              .page = frame->bytes(),
+              .cell_pointer_array_offset =
+                  (cur_page == PageNumber{1} ? 100U : 0U) + (is_leaf ? 8U : 12U),
+              .cell_count = n,
+              .cell_content_offset = view.cell_content_offset().value(),
+              .usable_size = geom.usable_size().value(),
+              .max_local = geom.maximum_index_local_payload().value(),
+              .locking_page = geom.locking_page().value(),
+              .is_leaf = is_leaf,
+          };
+          if (TrySearchCachedIndexPageRaw(raw_page, pk, *frame, hint_key, result_out)) {
+            return true;
+          }
+        }
+      }
+      if (!tried_raw) {
+        if (pk.kind == PreparedIndexKey::Kind::TwoInt64) {
+          if (view.TrySearchIndexTwoInt64Range(MakeTwoInt64ProbeOptions(pk), 0U, n, result_out)) {
+            return true;
+          }
+        } else if (view.TrySearchIndexTextBinaryRange(MakeTextProbeOptions(pk), 0U, n,
+                                                      result_out)) {
           return true;
         }
-      } else
-#endif
-          if (pk.kind == PreparedIndexKey::Kind::TwoInt64) {
-        if (view.TrySearchIndexTwoInt64Range(MakeTwoInt64ProbeOptions(pk), 0U, n, result_out)) {
-          return true;
-        }
-      } else if (view.TrySearchIndexTextBinaryRange(MakeTextProbeOptions(pk), 0U, n, result_out)) {
-        return true;
       }
     } else if (pk.kind == PreparedIndexKey::Kind::OneInt64) {
       const IndexInt64ProbeOptions probe_options{
@@ -750,19 +695,15 @@ struct BtreeWriterCore::IndexFastOps {
           return true;
         }
       } else {
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
         SearchBoundsRange range{.lo = 0U, .hi = n};
-        if (!view.is_leaf()) {
-          NarrowInt64InteriorRange(view, frame, hint_key, pk, range);
+        if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) {
+          if (!view.is_leaf()) {
+            NarrowInt64InteriorRange(view, frame, hint_key, pk, range);
+          }
         }
         if (view.TrySearchIndexInt64Range(probe_options, range.lo, range.hi, result_out)) {
           return true;
         }
-#else
-        if (view.TrySearchIndexInt64Range(probe_options, 0U, n, result_out)) {
-          return true;
-        }
-#endif
       }
     }
 
@@ -938,9 +879,6 @@ struct BtreeWriterCore::IndexFastOps {
     const std::span<const SqlValue> values = ctx.values;
     const std::span<const IndexColumnOrder> columns = ctx.columns;
     const std::optional<std::size_t> unique_key_count = ctx.unique_key_count;
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-    const PreparedIndexKey& prepared_key = ctx.prepared_key;
-#endif
     const PageNumber cur_page = ctx.cur_page;
     const PageCache::BorrowableSlot cur_slot = ctx.cur_slot;
     const PageFrame* const peek = ctx.peek;
@@ -1059,22 +997,8 @@ struct BtreeWriterCore::IndexFastOps {
       updated_first_fb = alloc.updated_first_freeblock;
       updated_fragments = alloc.updated_fragments;
     }
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-    bool keep_leaf_bounds = false;
-    PageFrame::IndexPivotHint& leaf_hint = peek->index_pivot_hint();
-    if (prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
-      const PivotHintIdentity hid{
-          .key = PivotHintKey(hint_key, kPivotTagInt64IndexLeaf, prepared_key.desc0),
-          .cell_count = static_cast<std::uint32_t>(cell_count)};
-      keep_leaf_bounds = MatchesPivotHint(leaf_hint, kPivotStateInt64IndexLeaf, hid);
-    }
-#else
-    constexpr bool keep_leaf_bounds = false;
-#endif
     const MutableByteView writable = core.pager_->TryBorrowUnpinnedWritableSlot(
-        cur_slot, cur_page,
-        keep_leaf_bounds ? Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot
-                         : Pager::UnpinnedWritableHintPolicy::PreserveHeader);
+        cur_slot, cur_page, Pager::UnpinnedWritableHintPolicy::PreserveHeader);
     if (writable.empty()) {
       return StatusKind::Fallback;
     }
@@ -1115,16 +1039,6 @@ struct BtreeWriterCore::IndexFastOps {
     UpdateLeafHeaderHintWithKey(*peek, hint_key, BtreePageType::LeafIndex, hdr, cell_count + 1U,
                                 updated_content_offset, updated_first_fb, updated_fragments,
                                 updated_free);
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-    if (keep_leaf_bounds) [[likely]] {
-      if (search.insertion_index == 0U) {
-        leaf_hint.pivots[0] = prepared_key.target0;
-      } else if (search.insertion_index == cell_count) {
-        leaf_hint.pivots[1] = prepared_key.target0;
-      }
-      leaf_hint.cell_count = static_cast<std::uint16_t>(cell_count + 1U);
-    }
-#endif
     return StatusKind::Done;
   }
 
@@ -1133,9 +1047,6 @@ struct BtreeWriterCore::IndexFastOps {
     const BtreeWriterCore& core = ctx.core;
     const BtreePageGeometry& geom = ctx.geom;
     const std::span<const SqlValue> values = ctx.values;
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-    const PreparedIndexKey& prepared_key = ctx.prepared_key;
-#endif
     const PageNumber cur_page = ctx.cur_page;
     const PageCache::BorrowableSlot cur_slot = ctx.cur_slot;
     const PageFrame* const peek = ctx.peek;
@@ -1272,23 +1183,8 @@ struct BtreeWriterCore::IndexFastOps {
                                                plan)) {
       return StatusKind::Fallback;
     }
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-    bool keep_leaf_bounds = false;
-    PageFrame::IndexPivotHint& leaf_hint = peek->index_pivot_hint();
-    if (!plan.empties_root && search.cell_index > 0U && search.cell_index + 1U < plan.cell_count &&
-        prepared_key.kind == PreparedIndexKey::Kind::TwoInt64) {
-      const PivotHintIdentity hid{
-          .key = PivotHintKey(hint_key, kPivotTagInt64IndexLeaf, prepared_key.desc0),
-          .cell_count = static_cast<std::uint32_t>(plan.cell_count)};
-      keep_leaf_bounds = MatchesPivotHint(leaf_hint, kPivotStateInt64IndexLeaf, hid);
-    }
-#else
-    constexpr bool keep_leaf_bounds = false;
-#endif
     const MutableByteView writable = core.pager_->TryBorrowUnpinnedWritableSlot(
-        cur_slot, cur_page,
-        keep_leaf_bounds ? Pager::UnpinnedWritableHintPolicy::PreserveHeaderAndPivot
-                         : Pager::UnpinnedWritableHintPolicy::PreserveHeader);
+        cur_slot, cur_page, Pager::UnpinnedWritableHintPolicy::PreserveHeader);
     if (writable.empty()) {
       return StatusKind::Fallback;
     }
@@ -1312,11 +1208,6 @@ struct BtreeWriterCore::IndexFastOps {
       UpdateLeafHeaderHintWithKey(*peek, hint_key, BtreePageType::LeafIndex, hdr, new_count,
                                   plan.updated_content_offset, plan.updated_first_freeblock,
                                   plan.new_fragments, plan.new_free_bytes);
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-      if (keep_leaf_bounds) [[likely]] {
-        leaf_hint.cell_count = static_cast<std::uint16_t>(new_count);
-      }
-#endif
     }
     return StatusKind::Done;
   }
@@ -1361,57 +1252,51 @@ struct BtreeWriterCore::IndexFastOps {
       bool has_rightmost = false;
       PageNumber rightmost_child{};
       BtreePageSearchResult search{};
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
       bool searched_raw = false;
-      BtreeCachedHeaderFields hdr_fields{};
-      if (TryDecodeCachedHeaderHint(
-              *peek,
-              CachedHeaderHintMatch{
-                  .page_number = cur_page, .page_size = page_size, .hint_key = hint_key},
-              hdr_fields, &cached_free)) [[likely]] {
-        if (hdr_fields.type == BtreePageType::LeafIndex ||
-            hdr_fields.type == BtreePageType::InteriorIndex) [[likely]] {
-          is_leaf = (hdr_fields.type == BtreePageType::LeafIndex);
-          fragments = hdr_fields.fragmented_free_bytes;
-          first_fb = hdr_fields.first_freeblock;
-          cell_count = hdr_fields.cell_count;
-          content_offset = hdr_fields.cell_content_offset;
-          ptr_array_off = hdr_fields.cell_pointer_array_offset;
-          has_rightmost = hdr_fields.rightmost_child.has_value();
-          if (has_rightmost) {
-            rightmost_child = *hdr_fields.rightmost_child;
-          }
-          if (cell_count == 0U) {
-            if constexpr (!IsInsert) {
-              if (depth == 0U && is_leaf) {
-                return StatusKind::NotFound;
+      if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) {
+        BtreeCachedHeaderFields hdr_fields{};
+        if (TryDecodeCachedHeaderHint(
+                *peek,
+                CachedHeaderHintMatch{
+                    .page_number = cur_page, .page_size = page_size, .hint_key = hint_key},
+                hdr_fields, &cached_free)) [[likely]] {
+          if (hdr_fields.type == BtreePageType::LeafIndex ||
+              hdr_fields.type == BtreePageType::InteriorIndex) [[likely]] {
+            is_leaf = (hdr_fields.type == BtreePageType::LeafIndex);
+            fragments = hdr_fields.fragmented_free_bytes;
+            first_fb = hdr_fields.first_freeblock;
+            cell_count = hdr_fields.cell_count;
+            content_offset = hdr_fields.cell_content_offset;
+            ptr_array_off = hdr_fields.cell_pointer_array_offset;
+            has_rightmost = hdr_fields.rightmost_child.has_value();
+            if (has_rightmost) {
+              rightmost_child = *hdr_fields.rightmost_child;
+            }
+            if (cell_count == 0U) {
+              if constexpr (!IsInsert) {
+                if (depth == 0U && is_leaf) {
+                  return StatusKind::NotFound;
+                }
+              }
+              if (!is_leaf || depth != 0U) {
+                return StatusKind::Fallback;
               }
             }
-            if (!is_leaf || depth != 0U) {
-              return StatusKind::Fallback;
-            }
+            const RawIndexPageView raw_page{
+                .page = ro,
+                .cell_pointer_array_offset = ptr_array_off,
+                .cell_count = cell_count,
+                .cell_content_offset = content_offset,
+                .usable_size = usable_size,
+                .max_local = max_index_local,
+                .locking_page = locking_page,
+                .is_leaf = is_leaf,
+            };
+            searched_raw =
+                TrySearchCachedIndexPageRaw(raw_page, prepared_key, *peek, hint_key, search);
           }
-          const RawIndexPageView raw_page{
-              .page = ro,
-              .cell_pointer_array_offset = ptr_array_off,
-              .cell_count = cell_count,
-              .cell_content_offset = content_offset,
-              .usable_size = usable_size,
-              .max_local = max_index_local,
-              .locking_page = locking_page,
-              .is_leaf = is_leaf,
-          };
-          searched_raw =
-              TrySearchCachedIndexPageRaw(raw_page, prepared_key, *peek, hint_key, search);
         }
       }
-#else
-      (void)page_size;
-      if constexpr (IsInsert) {
-        (void)max_index_local;
-      }
-      constexpr bool searched_raw = false;
-#endif
       if (!searched_raw) [[unlikely]] {
         FallbackSearchResult fb{};
         if (!TrySearchIndexPageFallback(core,
