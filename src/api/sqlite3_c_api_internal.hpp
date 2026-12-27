@@ -689,25 +689,47 @@ class PinnedDbLockGuard final {
   bool pinned_ = false;
 };
 
+inline void SetDbCAbiError(sqlite3* db, int rc, std::string_view message) noexcept {
+  if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+    db->SetError(rc, message);
+  }
+}
+
 template <typename Fn>
 [[nodiscard]] inline int RunCAbiRc(sqlite3* db, Fn&& fn) noexcept {
   try {
     return std::forward<Fn>(fn)();
   } catch (const std::bad_alloc&) {
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(SQLITE_NOMEM, "out of memory");
-    }
+    SetDbCAbiError(db, SQLITE_NOMEM, "out of memory");
     return SQLITE_NOMEM;
   } catch (const std::length_error&) {
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(SQLITE_NOMEM, "out of memory");
-    }
+    SetDbCAbiError(db, SQLITE_NOMEM, "out of memory");
     return SQLITE_NOMEM;
   } catch (...) {
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(SQLITE_INTERNAL, "internal error");
-    }
+    SetDbCAbiError(db, SQLITE_INTERNAL, "internal error");
     return SQLITE_INTERNAL;
+  }
+}
+
+// Variant for outer C ABI wrappers (e.g., UTF-16 shims) that delegate into a locked UTF-8 C API
+// entry point and only acquire `DbLockGuard{db}` if an exception occurs before delegation.
+template <typename Fn>
+[[nodiscard]] inline int RunCAbiRcDeferredLock(sqlite3* db, Fn&& fn) noexcept {
+  const auto record_error = [db](int rc, std::string_view message) noexcept -> int {
+    if (db != nullptr) {
+      const DbLockGuard lock{db};
+      SetDbCAbiError(db, rc, message);
+    }
+    return rc;
+  };
+  try {
+    return std::forward<Fn>(fn)();
+  } catch (const std::bad_alloc&) {
+    return record_error(SQLITE_NOMEM, "out of memory");
+  } catch (const std::length_error&) {
+    return record_error(SQLITE_NOMEM, "out of memory");
+  } catch (...) {
+    return record_error(SQLITE_INTERNAL, "internal error");
   }
 }
 
@@ -716,41 +738,88 @@ template <typename T, typename Fn>
   try {
     return std::forward<Fn>(fn)();
   } catch (const std::bad_alloc&) {
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(SQLITE_NOMEM, "out of memory");
-    }
+    SetDbCAbiError(db, SQLITE_NOMEM, "out of memory");
     return fallback;
   } catch (const std::length_error&) {
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(SQLITE_NOMEM, "out of memory");
-    }
+    SetDbCAbiError(db, SQLITE_NOMEM, "out of memory");
     return fallback;
   } catch (...) {
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(SQLITE_INTERNAL, "internal error");
-    }
+    SetDbCAbiError(db, SQLITE_INTERNAL, "internal error");
     return fallback;
   }
 }
 
+inline void SetContextCAbiError(sqlite3_context* ctx, int rc) noexcept {
+  if (ctx != nullptr) {
+    ctx->error_code = rc;
+    ctx->error_message.clear();
+  }
+}
+
 template <typename Fn>
-inline void RunCAbiVoid(sqlite3* db, Fn&& fn) noexcept {
+inline void RunCAbiContextVoid(sqlite3_context* ctx, Fn&& fn) noexcept {
   try {
     std::forward<Fn>(fn)();
   } catch (const std::bad_alloc&) {
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(SQLITE_NOMEM, "out of memory");
-    }
+    SetContextCAbiError(ctx, SQLITE_NOMEM);
   } catch (const std::length_error&) {
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(SQLITE_NOMEM, "out of memory");
-    }
+    SetContextCAbiError(ctx, SQLITE_NOMEM);
   } catch (...) {
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(SQLITE_INTERNAL, "internal error");
-    }
+    SetContextCAbiError(ctx, SQLITE_INTERNAL);
   }
 }
+
+template <typename Fn>
+[[nodiscard]] inline int RunCAbiContextRc(sqlite3_context* ctx, Fn&& fn) noexcept {
+  try {
+    return std::forward<Fn>(fn)();
+  } catch (const std::bad_alloc&) {
+    SetContextCAbiError(ctx, SQLITE_NOMEM);
+    return SQLITE_NOMEM;
+  } catch (const std::length_error&) {
+    SetContextCAbiError(ctx, SQLITE_NOMEM);
+    return SQLITE_NOMEM;
+  } catch (...) {
+    SetContextCAbiError(ctx, SQLITE_INTERNAL);
+    return SQLITE_INTERNAL;
+  }
+}
+
+template <typename T, typename Fn>
+[[nodiscard]] inline T RunCAbiContextValue(sqlite3_context* ctx, T fallback, Fn&& fn) noexcept {
+  try {
+    return std::forward<Fn>(fn)();
+  } catch (const std::bad_alloc&) {
+    SetContextCAbiError(ctx, SQLITE_NOMEM);
+    return fallback;
+  } catch (const std::length_error&) {
+    SetContextCAbiError(ctx, SQLITE_NOMEM);
+    return fallback;
+  } catch (...) {
+    SetContextCAbiError(ctx, SQLITE_INTERNAL);
+    return fallback;
+  }
+}
+
+class ScopedCAbiDestroy final {
+ public:
+  ScopedCAbiDestroy(void (*destroy)(void*), void* ptr) noexcept : destroy_(destroy), ptr_(ptr) {}
+  ~ScopedCAbiDestroy() noexcept {
+    if (destroy_ != nullptr) {
+      destroy_(ptr_);
+    }
+  }
+  void Disarm() noexcept { destroy_ = nullptr; }
+
+  ScopedCAbiDestroy(const ScopedCAbiDestroy&) = delete;
+  ScopedCAbiDestroy& operator=(const ScopedCAbiDestroy&) = delete;
+  ScopedCAbiDestroy(ScopedCAbiDestroy&&) = delete;
+  ScopedCAbiDestroy& operator=(ScopedCAbiDestroy&&) = delete;
+
+ private:
+  void (*destroy_)(void*) = nullptr;
+  void* ptr_ = nullptr;
+};
 
 class ScopedVtabCallbackDepth final {
  public:
@@ -857,6 +926,22 @@ inline void InvokeCustomDestructor(sqlite3_destructor_type destructor, const voi
     destructor(const_cast<void*>(ptr));
   }
 }
+
+class ScopedCustomDestructor final {
+ public:
+  ScopedCustomDestructor(sqlite3_destructor_type destructor, const void* ptr) noexcept
+      : destructor_(destructor), ptr_(ptr) {}
+  ~ScopedCustomDestructor() noexcept { InvokeCustomDestructor(destructor_, ptr_); }
+
+  ScopedCustomDestructor(const ScopedCustomDestructor&) = delete;
+  ScopedCustomDestructor& operator=(const ScopedCustomDestructor&) = delete;
+  ScopedCustomDestructor(ScopedCustomDestructor&&) = delete;
+  ScopedCustomDestructor& operator=(ScopedCustomDestructor&&) = delete;
+
+ private:
+  sqlite3_destructor_type destructor_;
+  const void* ptr_;
+};
 
 [[nodiscard]] int ValueTypeToSqlite(SqlValueType type) noexcept;
 [[nodiscard]] const unsigned char* ValueAsText(const sqlite3_value& val) noexcept;
