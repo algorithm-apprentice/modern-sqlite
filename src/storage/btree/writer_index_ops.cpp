@@ -12,7 +12,6 @@
 #include "modern_sqlite/storage/btree/cursor.hpp"
 #include "modern_sqlite/storage/btree/writer.hpp"
 #include "writer_core.hpp"
-#include "writer_index_search.hpp"
 #include "writer_internal.hpp"
 
 namespace modern_sqlite {
@@ -94,23 +93,21 @@ IndexBtreeWriter::FastMutationStatus IndexBtreeWriter::TryInsertFast(
       (unique_key_count.has_value() && *unique_key_count > values.size())) {
     return FastMutationStatus::Fallback;
   }
-  const auto* const entry = core_->FindValidatedRootFast(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (entry == nullptr) {
+  if (core_->FindValidatedRootFast(root_page_, {.incarnation = incarnation_,
+                                                .statement_epoch = statement_epoch_}) == nullptr) {
     return FastMutationStatus::Fallback;
   }
-  return core_->TryEncodeAndFastInsertIndex(root_page_, values, comparison_info_, unique_key_count,
-                                            entry);
+  return core_->TryEncodeAndFastInsertIndex(root_page_, values, comparison_info_, unique_key_count);
 }
 
 Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
   if (core_ != nullptr && values.size() == comparison_info_.columns().size()) {
-    if (const auto* const entry = core_->FindValidatedRootFast(
-            root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-        entry != nullptr) {
+    if (core_->FindValidatedRootFast(
+            root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_}) !=
+        nullptr) {
       ByteView rec_view{};
       if (core_->TryEncodeAndFastInsertIndex(root_page_, values, comparison_info_, std::nullopt,
-                                             entry, &rec_view) == FastMutationStatus::Done) {
+                                             &rec_view) == FastMutationStatus::Done) {
         return {};
       }
       if (!rec_view.empty()) {
@@ -394,12 +391,11 @@ IndexBtreeWriter::FastMutationStatus IndexBtreeWriter::TryDeleteFast(
   if (core_ == nullptr || values.size() != comparison_info_.columns().size()) {
     return FastMutationStatus::Fallback;
   }
-  const auto* const entry = core_->FindValidatedRootFast(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (entry == nullptr) {
+  if (core_->FindValidatedRootFast(root_page_, {.incarnation = incarnation_,
+                                                .statement_epoch = statement_epoch_}) == nullptr) {
     return FastMutationStatus::Fallback;
   }
-  return core_->TryFastIndexLeafDeleteBorrowOnly(root_page_, values, comparison_info_, entry);
+  return core_->TryFastIndexLeafDeleteBorrowOnly(root_page_, values, comparison_info_);
 }
 
 Result<bool> IndexBtreeWriter::Delete(std::span<const SqlValue> values) {

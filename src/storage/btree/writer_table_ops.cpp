@@ -237,20 +237,21 @@ bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
         peek != nullptr) {
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
       const ByteView raw_bytes = peek->bytes();
-      const std::uint64_t hkey = BtreePageView::HeaderHintKey(hint->leaf_page, geom);
-      const PageFrame::HeaderHint& hh = peek->header_hint();
-      if (hh.key == hkey && peek->page_number() == hint->leaf_page &&
-          raw_bytes.size() == geom.page_size().value()) [[likely]] {
-        const auto ptype = static_cast<BtreePageType>(static_cast<std::uint8_t>(hh.word0 & 0xFFU));
-        const auto n_cells = static_cast<std::size_t>((hh.word0 >> 32U) & 0xFFFFU);
-        const auto raw_content = static_cast<std::size_t>((hh.word0 >> 48U) & 0xFFFFU);
-        const std::size_t content_off = raw_content == 0U ? 65536U : raw_content;
-        const auto ptr_off = static_cast<std::size_t>((hh.word1 >> 33U) & 0xFFFFU);
+      BtreeCachedHeaderFields hdr_fields{};
+      if (TryDecodeCachedHeaderHint(
+              *peek,
+              CachedHeaderHintMatch{
+                  .page_number = hint->leaf_page,
+                  .page_size = geom.page_size().value(),
+                  .hint_key = BtreePageView::HeaderHintKey(hint->leaf_page, geom),
+              },
+              hdr_fields)) [[likely]] {
         std::int64_t existing_rowid = 0;
-        if (ptype == BtreePageType::LeafTable && hint->cell_index < n_cells &&
+        if (hdr_fields.type == BtreePageType::LeafTable &&
+            hint->cell_index < hdr_fields.cell_count &&
             BtreePageView::TryDecodeRawTableLeafLocalCell(
-                raw_bytes, ptr_off, content_off, geom.usable_size().value(), hint->cell_index,
-                existing_local, existing_rowid) &&
+                raw_bytes, hdr_fields.cell_pointer_array_offset, hdr_fields.cell_content_offset,
+                geom.usable_size().value(), hint->cell_index, existing_local, existing_rowid) &&
             existing_rowid == rowid && existing_local.size() == payload.size()) [[likely]] {
           const auto found_offset =
               static_cast<std::size_t>(existing_local.data() - raw_bytes.data());
@@ -865,7 +866,9 @@ bool BtreeWriterCore::TryLookupTableRowFast(PageNumber root_page, std::int64_t r
             lview->cell_count() >= 4U) {
           const std::size_t ln = lview->cell_count();
           const PageFrame::IndexPivotHint& p_hint = lpeek->index_pivot_hint();
-          if (p_hint.state == 5U && p_hint.key == hkey && p_hint.cell_count == ln &&
+          if (MatchesPivotHint(
+                  p_hint, kPivotStateTableLeafBounds,
+                  PivotHintIdentity{.key = hkey, .cell_count = static_cast<std::uint32_t>(ln)}) &&
               rowid >= p_hint.pivots[0] && rowid <= p_hint.pivots[1]) [[likely]] {
             if (p_hint.prefix_len != 0U) [[likely]] {
               const auto exact = static_cast<std::size_t>(
@@ -940,26 +943,9 @@ bool BtreeWriterCore::TryLookupTableRowFast(PageNumber root_page, std::int64_t r
     }
     if (page_view.is_leaf()) {
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-      if (n >= 4U) [[likely]] {
-        PageFrame::IndexPivotHint& p_hint = peek->index_pivot_hint();
-        if (p_hint.state != 5U || p_hint.key != hkey || p_hint.cell_count != n) {
-          if (p_hint.state != 3U || p_hint.key != hkey || p_hint.cell_count != n) {
-            TableLeafRowidBounds bounds{};
-            if (page_view.TryBuildTableLeafBounds(bounds)) {
-              p_hint.key = hkey;
-              p_hint.cell_count = static_cast<std::uint16_t>(n);
-              p_hint.pivots[0] = bounds.k_first;
-              p_hint.pivots[1] = bounds.k_last;
-              p_hint.prefix_len = bounds.dense ? 1U : 0U;
-              p_hint.state = 5U;
-            } else {
-              p_hint.key = hkey;
-              p_hint.cell_count = static_cast<std::uint16_t>(n);
-              p_hint.state = 3U;
-            }
-          }
-        }
-        if (p_hint.state == 5U) [[likely]] {
+      if (n >= 4U && EnsureTableLeafBoundsHint(page_view, *peek, hkey)) [[likely]] {
+        const PageFrame::IndexPivotHint& p_hint = peek->index_pivot_hint();
+        {
           if (root_entry != nullptr) {
             root_entry->last_lookup_leaf = cur_page;
             root_entry->last_lookup_generation = write_gen;
@@ -1005,37 +991,12 @@ bool BtreeWriterCore::TryLookupTableRowFast(PageNumber root_page, std::int64_t r
     std::size_t child_slot = 0U;
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
     bool searched = false;
-    if (n >= 16U) [[likely]] {
-      PageFrame::IndexPivotHint& p_hint = peek->index_pivot_hint();
-      if (p_hint.state != 6U || p_hint.key != hkey || p_hint.cell_count != n) {
-        if (p_hint.state != 3U || p_hint.key != hkey || p_hint.cell_count != n) {
-          if (page_view.TryBuildTableInteriorPivots(p_hint.pivots)) {
-            p_hint.key = hkey;
-            p_hint.cell_count = static_cast<std::uint16_t>(n);
-            p_hint.state = 6U;
-          } else {
-            p_hint.key = hkey;
-            p_hint.cell_count = static_cast<std::uint16_t>(n);
-            p_hint.state = 3U;
-          }
-        }
-      }
-      if (p_hint.state == 6U) [[likely]] {
-        const auto& piv = p_hint.pivots;
-        std::size_t j = 0U;
-        j += (piv[j + 7U] < rowid) ? 8U : 0U;
-        j += (piv[j + 3U] < rowid) ? 4U : 0U;
-        j += (piv[j + 1U] < rowid) ? 2U : 0U;
-        j += (piv[j] < rowid) ? 1U : 0U;
-        if (j < 15U && piv[j] == rowid) {
-          child_slot = ((j + 1U) * n) / 16U;
-          searched = true;
-        } else {
-          const std::size_t lo = (j == 0U) ? 0U : (((j * n) / 16U) + 1U);
-          const std::size_t hi = (j == 15U) ? n : (((j + 1U) * n) / 16U);
-          searched = page_view.TrySearchInteriorRowidRange(
-              rowid, InteriorRowidRange{.lo = lo, .hi = hi}, child_slot);
-        }
+    if (n >= 16U && EnsureTableInteriorPivotsHint(page_view, *peek, hkey)) [[likely]] {
+      InteriorRowidRange range{};
+      if (NarrowTableInteriorPivotSlot(peek->index_pivot_hint(), rowid, n, child_slot, range)) {
+        searched = true;
+      } else {
+        searched = page_view.TrySearchInteriorRowidRange(rowid, range, child_slot);
       }
     }
 #else

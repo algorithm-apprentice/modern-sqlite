@@ -326,20 +326,11 @@ struct FastRootEntry {
   PageNumber rightmost_leaf{};
   std::int64_t rightmost_max_rowid = 0;
   std::uint64_t rightmost_write_generation = 0;
-  mutable PageNumber last_index_leaf{};
-  mutable std::int64_t last_index_k_first = 0;
-  mutable std::int64_t last_index_k_last = 0;
-  mutable std::uint64_t last_index_prefix_word = 0;
-  mutable std::uint64_t last_index_write_generation = 0;
   mutable PageNumber last_lookup_leaf{};
   mutable std::uint64_t last_lookup_generation = 0;
   bool verified = false;
   bool is_table = false;
   bool rightmost_leaf_valid = false;
-  mutable bool last_index_desc0 = false;
-  mutable bool last_index_leaf_valid = false;
-  mutable std::uint8_t last_index_prefix_len = 0;
-  mutable std::uint8_t last_index_kind = 0;
 };
 
 [[nodiscard]] inline std::uint64_t NextWriterCoreInstanceId() noexcept {
@@ -556,11 +547,10 @@ class BtreeWriterCore final {
                                          const FastRootEntry* known_entry = nullptr) const noexcept;
   [[nodiscard]] IndexBtreeWriter::FastMutationStatus TryEncodeAndFastInsertIndex(
       PageNumber root_page, std::span<const SqlValue> values, const IndexComparisonInfo& info,
-      std::optional<std::size_t> unique_key_count, const FastRootEntry* known_entry = nullptr,
-      ByteView* encoded_out = nullptr) noexcept;
+      std::optional<std::size_t> unique_key_count, ByteView* encoded_out = nullptr) noexcept;
   [[nodiscard]] IndexBtreeWriter::FastMutationStatus TryFastIndexLeafDeleteBorrowOnly(
-      PageNumber root_page, std::span<const SqlValue> values, const IndexComparisonInfo& info,
-      const FastRootEntry* known_entry = nullptr) noexcept;
+      PageNumber root_page, std::span<const SqlValue> values,
+      const IndexComparisonInfo& info) noexcept;
   [[nodiscard]] bool TryFastFindIndexPrefixRowId(
       PageNumber root_page, std::span<const SqlValue> key, const IndexComparisonInfo& info,
       std::optional<std::int64_t>& rowid_out) const noexcept;
@@ -570,25 +560,11 @@ class BtreeWriterCore final {
       const PageFrame& frame, PageNumber expected_page, const BtreePageGeometry& geometry,
       std::optional<BtreePageView>& out, std::optional<std::size_t>* cached_free_out = nullptr,
       std::uint64_t* hint_key_out = nullptr) noexcept {
-    const ByteView bytes = frame.bytes();
-    if (bytes.size() == geometry.page_size().value() && expected_page.value() != 0U &&
-        frame.page_number() == expected_page) {
-      const std::uint64_t key = BtreePageView::HeaderHintKey(expected_page, geometry);
-      if (hint_key_out != nullptr) {
-        *hint_key_out = key;
-      }
-      const PageFrame::HeaderHint& hint = frame.header_hint();
-      if (hint.key == key) {
-        MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
-            instrumentation::BtreeReadWorkMetric::PageHeaderParse);
-        if (cached_free_out != nullptr && ((hint.word1 >> 32U) & 1U) == 0U &&
-            (hint.word1 & kLeafFreeBytesValidBit) != 0U) {
-          *cached_free_out = static_cast<std::size_t>(hint.word1 & kLeafFreeBytesMask);
-        }
-        out.emplace(BtreePageView::FromCachedHeader(bytes, expected_page, geometry, hint.word0,
-                                                    hint.word1));
-        return true;
-      }
+    if (TryParseFrameHeaderCached(frame, expected_page, geometry, out, cached_free_out,
+                                  hint_key_out)) {
+      MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
+          instrumentation::BtreeReadWorkMetric::PageHeaderParse);
+      return true;
     }
     return false;
   }

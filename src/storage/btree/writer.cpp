@@ -135,7 +135,6 @@ Status BtreeWriterCore::OnSavepointRollback() {
   for (auto& [page, entry] : root_incarnations_) {
     entry.verified = false;
     entry.rightmost_leaf_valid = false;
-    entry.last_index_leaf_valid = false;
     entry.last_lookup_leaf = PageNumber{};
   }
   if (const DatabaseHeader* const header = pager_->header(); header != nullptr) {
@@ -187,7 +186,6 @@ Status BtreeWriterCore::InitializeDatabase(BtreeDatabaseOptions options) {
 void BtreeWriterCore::InvalidateAllRightmostHints() noexcept {
   for (auto& [page, entry] : root_incarnations_) {
     entry.rightmost_leaf_valid = false;
-    entry.last_index_leaf_valid = false;
     entry.last_lookup_leaf = PageNumber{};
   }
 }
@@ -390,7 +388,6 @@ void BtreeWriterCore::InvalidateRoot(PageNumber root_page) noexcept {
     ++found->incarnation;
     found->verified = false;
     found->rightmost_leaf_valid = false;
-    found->last_index_leaf_valid = false;
     found->last_lookup_leaf = PageNumber{};
   }
 }
@@ -398,7 +395,6 @@ void BtreeWriterCore::InvalidateRoot(PageNumber root_page) noexcept {
 void BtreeWriterCore::InvalidateRightmostHint(PageNumber root_page) noexcept {
   if (RootEntry* found = FindRootEntry(root_page); found != nullptr) {
     found->rightmost_leaf_valid = false;
-    found->last_index_leaf_valid = false;
     found->last_lookup_leaf = PageNumber{};
   }
 }
@@ -486,9 +482,6 @@ Result<WritableCursor> BtreeWriterCore::OpenTableCursor(MutationPageOwner& owner
 Result<WritableCursor> BtreeWriterCore::OpenIndexCursor(MutationPageOwner& owner,
                                                         PageNumber root_page,
                                                         IndexComparisonInfo comparison_info) const {
-  if (const RootEntry* const found = FindRootEntry(root_page); found != nullptr) {
-    found->last_index_leaf_valid = false;
-  }
   auto page_geometry = geometry();
   if (!page_geometry.has_value()) {
     return std::unexpected(std::move(page_geometry.error()));
@@ -507,7 +500,6 @@ Result<std::uint64_t> BtreeWriterCore::TrackRoot(PageNumber root_page, bool recr
       if (recreate) {
         ++entry->second.incarnation;
         entry->second.rightmost_leaf_valid = false;
-        entry->second.last_index_leaf_valid = false;
         entry->second.last_lookup_leaf = PageNumber{};
       }
       entry->second.verified = verified;

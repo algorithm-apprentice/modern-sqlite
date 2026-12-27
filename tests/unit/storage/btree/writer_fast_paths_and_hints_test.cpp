@@ -658,7 +658,7 @@ TEST(BtreeWriter, RawIndexFastPathLastLeafHintAndDefragmentPreserveMultiLeafPari
     expected_int.emplace(k, id);
   }
 
-  // Adjacent delete+insert (k -> k + 1) exercises strict-interior last_index_leaf hits,
+  // Adjacent delete+insert (k -> k + 1) exercises strict-interior leaf fast mutations,
   // boundary key safety (k == k_first / k == k_last), and freeblock allocate/free reuse.
   for (std::int64_t id = 1; id <= 600; ++id) {
     const std::int64_t old_k = (id * 37) % 400;
@@ -782,7 +782,7 @@ TEST(BtreeWriter, LastIndexLeafHintInvalidatedOnRootReuseDescUnique8KAndSmallOve
 
   // 2. Ephemeral mode (MarkPageDontWrite is a no-op, matching WAL): DROP INDEX + CREATE INDEX
   //    root reuse in the same transaction must never route into stale freelist leaves, plus
-  //    DESC + UNIQUE last_index_leaf and overlapping 2..3-byte TryUpdateTableInPlaceFast.
+  //    DESC + UNIQUE fast index mutations and overlapping 2..3-byte TryUpdateTableInPlaceFast.
   test::WritePagerMemoryVfs<test::kWritePagerFileCapacity> vfs{false};
   std::unique_ptr<BtreeDatabase> database = TakeValue(BtreeDatabase::OpenEphemeralMemory(
       vfs, PagerOptions{.empty_database_page_size = ByteCount{4096}, .cache_capacity_pages = 512}));
@@ -802,7 +802,7 @@ TEST(BtreeWriter, LastIndexLeafHintInvalidatedOnRootReuseDescUnique8KAndSmallOve
   IndexBtreeWriter idx_a = TakeValue(session.CreateIndexBtree(asc_info));
   const PageNumber reused_root = idx_a.root_page();
 
-  // Populate multi-leaf index A and trigger last_index_leaf caching on strict interior keys.
+  // Populate multi-leaf index A and exercise strict interior leaf mutations.
   for (std::int64_t id = 1; id <= 1200; ++id) {
     const std::array vals{SqlValue::Integer(id * 10), SqlValue::Integer(id)};
     const auto st = session.TryInsertIndexFast(reused_root, vals, asc_info, std::nullopt);
@@ -832,7 +832,7 @@ TEST(BtreeWriter, LastIndexLeafHintInvalidatedOnRootReuseDescUnique8KAndSmallOve
   IndexBtreeWriter idx_b = TakeValue(session.CreateIndexBtree(asc_info));
   EXPECT_EQ(reused_root, idx_b.root_page());
 
-  // Inserting a key strictly inside A's stale last_index_leaf must succeed on B's own root (not
+  // Inserting a key matching A's former interior range must succeed on B's own root (not
   // hit stale Duplicate or silently write into freelist leaf L).
   const std::array b_key{SqlValue::Integer(6005), SqlValue::Integer(42)};
   const auto b_st = session.TryInsertIndexFast(idx_b.root_page(), b_key, asc_info, 1U);
@@ -852,7 +852,7 @@ TEST(BtreeWriter, LastIndexLeafHintInvalidatedOnRootReuseDescUnique8KAndSmallOve
     EXPECT_FALSE(TakeValue(cur.Next()));
   }
 
-  // 3. DESC + UNIQUE index exercising strict-interior last_index_leaf and duplicate rejection.
+  // 3. DESC + UNIQUE index exercising strict-interior leaf mutations and duplicate rejection.
   const std::array desc_cols{
       IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
       IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
@@ -871,13 +871,13 @@ TEST(BtreeWriter, LastIndexLeafHintInvalidatedOnRootReuseDescUnique8KAndSmallOve
     }
     expected_desc.emplace(-k, id);
   }
-  // Duplicate unique col0 inside cached last_index_leaf must be rejected.
+  // Duplicate unique col0 inside an existing leaf must be rejected.
   {
     const std::array dup{SqlValue::Integer(4500), SqlValue::Integer(9999)};
     const auto dup_st = session.TryInsertIndexFast(desc_idx.root_page(), dup, desc_info, 1U);
     EXPECT_EQ(IndexFastMutationStatus::Duplicate, dup_st);
   }
-  // Distinct key inside cached last_index_leaf must insert and then delete cleanly.
+  // Distinct key inside an existing leaf must insert and then delete cleanly.
   {
     const std::array mid{SqlValue::Integer(4505), SqlValue::Integer(901)};
     const auto ist = session.TryInsertIndexFast(desc_idx.root_page(), mid, desc_info, 1U);
