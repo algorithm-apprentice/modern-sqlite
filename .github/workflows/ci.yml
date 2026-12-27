@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   quality:
-    name: Quality (clang-tidy, format, discipline)
+    name: quality
     runs-on: ubuntu-26.04
     timeout-minutes: 25
     env:
