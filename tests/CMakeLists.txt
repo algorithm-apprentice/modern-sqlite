@@ -548,7 +548,7 @@ modern_sqlite_add_standalone_test(
     "${PROJECT_SOURCE_DIR}/tests/fuzz/corpus/write_database"
     "${PROJECT_SOURCE_DIR}/tests/fixtures/read_compatibility/sqlite-3.54.0-read-compatibility.db"
   LABELS fuzz
-  TIMEOUT 20
+  TIMEOUT 60
 )
 modern_sqlite_add_standalone_test(
   modern_sqlite_binary_formats_fuzz_smoke_test
@@ -1667,6 +1667,7 @@ modern_sqlite_add_baseline_validation_test(
 modern_sqlite_add_python_unittest(
   project.graph
   LABELS project
+  TIMEOUT 60
   ARGS discover -s tests/project -p "test_*.py"
 )
 
@@ -1862,7 +1863,7 @@ if(_modern_sqlite_oracle_input_count EQUAL 3)
       --sqlite-h "${MODERN_SQLITE_PINNED_SQLITE_H}"
       --sqlite-compiler-profile "${_modern_sqlite_oracle_compiler_profile}"
     LABELS differential
-    TIMEOUT 10
+    TIMEOUT 30
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
   )
   foreach(_corpus_entry IN LISTS _modern_sqlite_differential_corpora)

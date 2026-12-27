@@ -768,6 +768,11 @@ _CANONICAL_HELPER_DUPLICATE_RE = re.compile(
     re.MULTILINE,
 )
 
+_BTREE_INSTRUMENTATION_IFDEF_RE = re.compile(
+    r"^\s*#\s*(?:if|ifdef|ifndef)\b.*\bMODERN_SQLITE_ENABLE_INSTRUMENTATION\b",
+    re.MULTILINE,
+)
+
 _CANONICAL_HELPER_OWNERS: dict[str, str] = {
     "AsciiEqualNoCase": "EqualAsciiCaseInsensitive in include/modern_sqlite/text/text.hpp",
     "AsciiEqualsNoCase": "EqualAsciiCaseInsensitive in include/modern_sqlite/text/text.hpp",
@@ -822,6 +827,14 @@ def check_single_canonical_owners(root: Path = ROOT) -> list[str]:
             errors.append(
                 f"{rel}:{line_no}: duplicate per-TU helper `{name}()`; use {owner}"
             )
+
+        if rel.startswith("src/storage/btree/"):
+            for match in _BTREE_INSTRUMENTATION_IFDEF_RE.finditer(raw):
+                line_no = raw[: match.start()].count("\n") + 1
+                errors.append(
+                    f"{rel}:{line_no}: use `if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0)` "
+                    "instead of preprocessor `#if MODERN_SQLITE_ENABLE_INSTRUMENTATION` forks in B-tree storage"
+                )
 
     return errors
 
