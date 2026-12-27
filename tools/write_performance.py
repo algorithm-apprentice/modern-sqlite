@@ -676,7 +676,10 @@ def _read_performance_module() -> Any:
     return read_performance
 
 
-def _validate_configuration(value: Any) -> None:
+def _validate_configuration(
+    value: Any,
+    workload_semantics_version: int = WORKLOAD_SEMANTICS_VERSION,
+) -> None:
     _require_type(value, dict, "configuration")
     _require_keys(value, _CONFIGURATION_KEYS, "configuration")
     for key in ("page_size", "cache_pages", "mmap_bytes"):
@@ -690,7 +693,10 @@ def _validate_configuration(value: Any) -> None:
     ):
         _require_type(value[key], str, f"configuration.{key}")
     if value != _EXPECTED_CONFIGURATION:
-        raise HarnessError("configuration does not match write semantics version 1")
+        raise HarnessError(
+            "configuration does not match write semantics version "
+            f"{workload_semantics_version}"
+        )
 
 
 def _validate_profiles(value: Any) -> None:
@@ -1065,12 +1071,16 @@ def _validate_case(value: Any, index: int) -> str:
     return case_id
 
 
-def _validate_cases(value: Any) -> None:
+def _validate_cases(
+    value: Any,
+    workload_semantics_version: int = WORKLOAD_SEMANTICS_VERSION,
+) -> None:
     _require_type(value, list, "cases")
     ids = [_validate_case(case, index) for index, case in enumerate(value)]
     if ids != list(_EXPECTED_CASES):
         raise HarnessError(
-            "case IDs do not match workload semantics version 1"
+            "case IDs do not match workload semantics version "
+            f"{workload_semantics_version}"
         )
 
 
@@ -1104,7 +1114,13 @@ def _validate_key_order(value: Any) -> None:
         raise HarnessError("key_order is not canonical")
 
 
-def load_and_validate_workloads(path: pathlib.Path) -> dict[str, Any]:
+def load_and_validate_workloads(
+    path: pathlib.Path,
+    *,
+    supported_semantics_versions: frozenset[int] = frozenset(
+        {WORKLOAD_SEMANTICS_VERSION}
+    ),
+) -> dict[str, Any]:
     value = _load_json(path)
     _require_keys(value, _TOP_KEYS, "workload manifest")
     _require_type(value["schema_version"], int, "schema_version")
@@ -1115,8 +1131,12 @@ def load_and_validate_workloads(path: pathlib.Path) -> dict[str, Any]:
         int,
         "workload_semantics_version",
     )
-    if value["workload_semantics_version"] != WORKLOAD_SEMANTICS_VERSION:
-        raise HarnessError("workload_semantics_version must be 1")
+    if value["workload_semantics_version"] not in supported_semantics_versions:
+        allowed = " or ".join(
+            str(version) for version in sorted(supported_semantics_versions)
+        )
+        raise HarnessError(f"workload_semantics_version must be {allowed}")
+    workload_semantics_version = value["workload_semantics_version"]
     _require_type(value["sqlite_profile"], str, "sqlite_profile")
     if value["sqlite_profile"] != SQLITE_PROFILE:
         raise HarnessError("sqlite_profile is invalid")
@@ -1129,7 +1149,7 @@ def load_and_validate_workloads(path: pathlib.Path) -> dict[str, Any]:
         _SQLITE_SEMANTIC_COMPILE_OPTIONS
     ):
         raise HarnessError("sqlite_semantic_compile_options are invalid")
-    _validate_configuration(value["configuration"])
+    _validate_configuration(value["configuration"], workload_semantics_version)
     _require_type(value["diagnostic_work"], str, "diagnostic_work")
     if value["diagnostic_work"] != "baseline":
         raise HarnessError("diagnostic_work must be baseline")
@@ -1142,14 +1162,23 @@ def load_and_validate_workloads(path: pathlib.Path) -> dict[str, Any]:
     if value["minimum_wall_ns"] != MINIMUM_WALL_NS:
         raise HarnessError("minimum_wall_ns must be 20000000")
     _validate_fixtures(value["fixtures"])
-    _validate_cases(value["cases"])
+    _validate_cases(value["cases"], workload_semantics_version)
     _validate_guard(value["guard"])
     _validate_key_order(value["key_order"])
     return value
 
 
-def validate_workloads(path: pathlib.Path) -> tuple[int, int]:
-    value = load_and_validate_workloads(path)
+def validate_workloads(
+    path: pathlib.Path,
+    *,
+    supported_semantics_versions: frozenset[int] = frozenset(
+        {WORKLOAD_SEMANTICS_VERSION}
+    ),
+) -> tuple[int, int]:
+    value = load_and_validate_workloads(
+        path,
+        supported_semantics_versions=supported_semantics_versions,
+    )
     return len(value["cases"]), len(value["profiles"])
 
 
@@ -1291,6 +1320,7 @@ def _validate_effective_configuration(
     *,
     engine: str,
     profile: str,
+    workload_semantics_version: int = WORKLOAD_SEMANTICS_VERSION,
 ) -> dict[str, Any]:
     _require_type(value, dict, "timing report.effective_configuration")
     _require_keys(
@@ -1314,17 +1344,49 @@ def _validate_effective_configuration(
             str,
             f"timing report.effective_configuration.{key}",
         )
-    expected = (
-        _SQLITE_DEFAULT_CONFIGURATION
-        if engine == "sqlite" and profile == "engine-default"
-        else _MATCHED_CONFIGURATION
-    )
+    if engine == "sqlite" and profile == "engine-default":
+        expected = _SQLITE_DEFAULT_CONFIGURATION
+    elif (
+        workload_semantics_version >= 2
+        and engine == "modern"
+        and profile == "engine-default"
+    ):
+        expected = {
+            **_MATCHED_CONFIGURATION,
+            "temp_store": "file",
+        }
+    else:
+        expected = _MATCHED_CONFIGURATION
     if value != expected:
         raise HarnessError(
             "timing report effective configuration does not match "
             "the engine and profile"
         )
     return value
+
+
+def _validate_report_semantics_version(
+    value: dict[str, Any],
+    *,
+    workload_manifest: dict[str, Any],
+    label: str,
+    match_manifest: bool,
+) -> int:
+    _require_type(
+        value["workload_semantics_version"],
+        int,
+        f"{label}.workload_semantics_version",
+    )
+    if match_manifest:
+        expected = workload_manifest["workload_semantics_version"]
+        if value["workload_semantics_version"] != expected:
+            raise HarnessError(
+                f"{label} workload_semantics_version differs from the manifest"
+            )
+        return expected
+    if value["workload_semantics_version"] != WORKLOAD_SEMANTICS_VERSION:
+        raise HarnessError(f"{label} workload_semantics_version must be 1")
+    return WORKLOAD_SEMANTICS_VERSION
 
 
 def validate_raw_timing_report(
@@ -1335,6 +1397,7 @@ def validate_raw_timing_report(
     expected_profile: str,
     expected_case: str,
     expected_run_kind: str,
+    match_manifest_semantics: bool = False,
 ) -> dict[str, Any]:
     _require_type(value, dict, "timing report")
     _require_keys(value, _RAW_TIMING_KEYS, "timing report")
@@ -1345,15 +1408,12 @@ def validate_raw_timing_report(
     )
     if value["schema_version"] != SCHEMA_VERSION:
         raise HarnessError("timing report schema_version must be 1")
-    _require_type(
-        value["workload_semantics_version"],
-        int,
-        "timing report.workload_semantics_version",
+    semantics_version = _validate_report_semantics_version(
+        value,
+        workload_manifest=workload_manifest,
+        label="timing report",
+        match_manifest=match_manifest_semantics,
     )
-    if value["workload_semantics_version"] != WORKLOAD_SEMANTICS_VERSION:
-        raise HarnessError(
-            "timing report workload_semantics_version must be 1"
-        )
     if expected_engine not in {"modern", "sqlite"}:
         raise HarnessError("expected engine must be modern or sqlite")
     if expected_profile not in {"engine-default", "matched-durable"}:
@@ -1399,6 +1459,7 @@ def validate_raw_timing_report(
         value["effective_configuration"],
         engine=expected_engine,
         profile=expected_profile,
+        workload_semantics_version=semantics_version,
     )
     timer = value["timer"]
     _require_type(timer, dict, "timing report.timer")
@@ -1576,17 +1637,20 @@ def validate_raw_diagnostic_report(
     expected_engine: str,
     expected_profile: str,
     expected_case: str,
+    match_manifest_semantics: bool = False,
 ) -> dict[str, Any]:
     _require_type(value, dict, "diagnostic report")
     _require_keys(value, _RAW_DIAGNOSTIC_KEYS, "diagnostic report")
-    for key in (
-        "schema_version",
-        "diagnostic_schema_version",
-        "workload_semantics_version",
-    ):
+    for key in ("schema_version", "diagnostic_schema_version"):
         _require_type(value[key], int, f"diagnostic report.{key}")
         if value[key] != 1:
             raise HarnessError(f"diagnostic report {key} must be 1")
+    semantics_version = _validate_report_semantics_version(
+        value,
+        workload_manifest=workload_manifest,
+        label="diagnostic report",
+        match_manifest=match_manifest_semantics,
+    )
     if expected_engine not in {"modern", "sqlite"}:
         raise HarnessError("expected engine must be modern or sqlite")
     if expected_profile not in {"engine-default", "matched-durable"}:
@@ -1640,6 +1704,7 @@ def validate_raw_diagnostic_report(
         value["effective_configuration"],
         engine=expected_engine,
         profile=expected_profile,
+        workload_semantics_version=semantics_version,
     )
 
     completion = value["completion"]
@@ -1709,13 +1774,19 @@ def validate_profile_report(
     expected_profile: str,
     expected_case: str,
     expected_work: int,
+    match_manifest_semantics: bool = False,
 ) -> dict[str, Any]:
     _require_type(value, dict, "profile report")
     _require_keys(value, _RAW_PROFILE_KEYS, "profile report")
-    for key in ("schema_version", "workload_semantics_version"):
-        _require_type(value[key], int, f"profile report.{key}")
-        if value[key] != 1:
-            raise HarnessError(f"profile report {key} must be 1")
+    _require_type(value["schema_version"], int, "profile report.schema_version")
+    if value["schema_version"] != 1:
+        raise HarnessError("profile report schema_version must be 1")
+    semantics_version = _validate_report_semantics_version(
+        value,
+        workload_manifest=workload_manifest,
+        label="profile report",
+        match_manifest=match_manifest_semantics,
+    )
     if value["mode"] != "profile":
         raise HarnessError("profile report mode must be profile")
     for key, expected in (
@@ -1739,6 +1810,7 @@ def validate_profile_report(
         value["effective_configuration"],
         engine=expected_engine,
         profile=expected_profile,
+        workload_semantics_version=semantics_version,
     )
     case = _case_by_id(workload_manifest, expected_case)
     initial = _validate_database_fingerprint(
@@ -1824,6 +1896,7 @@ def run_timing_child(
     scratch_path: pathlib.Path,
     run_kind: str,
     timeout_seconds: float | None = None,
+    match_manifest_semantics: bool = False,
 ) -> TimingChildResult:
     if engine not in {"modern", "sqlite"}:
         raise HarnessError("timing engine must be modern or sqlite")
@@ -1918,6 +1991,7 @@ def run_timing_child(
             expected_profile=profile,
             expected_case=case_id,
             expected_run_kind=run_kind,
+            match_manifest_semantics=match_manifest_semantics,
         )
     except HarnessError as error:
         fail(str(error))
@@ -1948,6 +2022,7 @@ def run_diagnostic_child(
     fixture_path: pathlib.Path,
     scratch_path: pathlib.Path,
     timeout_seconds: float = 600.0,
+    match_manifest_semantics: bool = False,
 ) -> DiagnosticChildResult:
     if engine not in {"modern", "sqlite"}:
         raise HarnessError("diagnostic engine must be modern or sqlite")
@@ -2040,6 +2115,7 @@ def run_diagnostic_child(
             expected_engine=engine,
             expected_profile=profile,
             expected_case=case_id,
+            match_manifest_semantics=match_manifest_semantics,
         )
     except HarnessError as error:
         fail(str(error))
@@ -2194,6 +2270,8 @@ def _aggregate_metric(
 def aggregate_timing_reports(
     workload_manifest: dict[str, Any],
     reports: dict[tuple[str, int, str, str], dict[str, Any]],
+    *,
+    match_manifest_semantics: bool = False,
 ) -> dict[str, Any]:
     expected_keys = {
         (
@@ -2214,6 +2292,7 @@ def aggregate_timing_reports(
             expected_profile=profile,
             expected_case=case_id,
             expected_run_kind="baseline",
+            match_manifest_semantics=match_manifest_semantics,
         )
 
     guard = workload_manifest["guard"]
@@ -2281,7 +2360,11 @@ def aggregate_timing_reports(
         )
     return {
         "schema_version": SCHEMA_VERSION,
-        "workload_semantics_version": WORKLOAD_SEMANTICS_VERSION,
+        "workload_semantics_version": (
+            workload_manifest["workload_semantics_version"]
+            if match_manifest_semantics
+            else WORKLOAD_SEMANTICS_VERSION
+        ),
         "status": "complete",
         "guard": guard,
         "guard_passed": guard_passed,
@@ -2368,19 +2451,32 @@ def generate_baseline(
     timing_binary_path: pathlib.Path,
     diagnostic_binary_path: pathlib.Path,
     output_path: pathlib.Path,
+    supported_semantics_versions: frozenset[int] = frozenset(
+        {WORKLOAD_SEMANTICS_VERSION}
+    ),
+    match_manifest_semantics: bool = False,
+    runner_source_path: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     repository_root = repository_root.resolve()
     workload_path = workload_path.resolve()
     timing_binary_path = timing_binary_path.resolve()
     diagnostic_binary_path = diagnostic_binary_path.resolve()
     output_path = output_path.resolve()
-    workload_manifest = load_and_validate_workloads(workload_path)
+    resolved_runner = (
+        runner_source_path.resolve()
+        if runner_source_path is not None
+        else pathlib.Path(__file__).resolve()
+    )
+    workload_manifest = load_and_validate_workloads(
+        workload_path,
+        supported_semantics_versions=supported_semantics_versions,
+    )
     common = _read_performance_module()
     protected = [
         workload_path,
         timing_binary_path,
         diagnostic_binary_path,
-        pathlib.Path(__file__).resolve(),
+        resolved_runner,
         repository_root / "benchmarks/write_performance.cpp",
     ]
     common.validate_new_output_path(output_path, protected_paths=protected)
@@ -2472,6 +2568,7 @@ def generate_baseline(
                     fixture_path=fixture_path,
                     scratch_path=scratch,
                     run_kind="baseline",
+                    match_manifest_semantics=match_manifest_semantics,
                 )
             except ChildRunFailure as error:
                 _write_child_artifacts(
@@ -2544,6 +2641,7 @@ def generate_baseline(
                     case_id=item["case"],
                     fixture_path=fixture_path,
                     scratch_path=scratch,
+                    match_manifest_semantics=match_manifest_semantics,
                 )
             except ChildRunFailure as error:
                 _write_child_artifacts(
@@ -2598,6 +2696,7 @@ def generate_baseline(
         aggregate = aggregate_timing_reports(
             workload_manifest,
             timing_reports,
+            match_manifest_semantics=match_manifest_semantics,
         )
         common._write_new_json(output_path / "aggregate.json", aggregate)
         inputs = [
@@ -2613,7 +2712,7 @@ def generate_baseline(
             ),
             _repository_input_reference(
                 role="runner-source",
-                path=pathlib.Path(__file__).resolve(),
+                path=resolved_runner,
                 repository_root=repository_root,
             ),
         ]
@@ -2670,6 +2769,8 @@ def generate_baseline(
             repository_root=repository_root,
             workload_path=workload_path,
             verify_current_source=True,
+            supported_semantics_versions=supported_semantics_versions,
+            match_manifest_semantics=match_manifest_semantics,
         )
         return aggregate
     except (HarnessError, OSError) as error:
@@ -2696,16 +2797,23 @@ def _validate_input_reference(
     *,
     repository_root: pathlib.Path,
     label: str,
+    verify_current_file: bool = True,
 ) -> pathlib.Path:
     _require_type(value, dict, label)
     _require_keys(value, _INPUT_KEYS, label)
     for key in ("role", "path", "sha256"):
         _require_type(value[key], str, f"{label}.{key}")
     _require_type(value["size_bytes"], int, f"{label}.size_bytes")
+    if value["size_bytes"] < 0:
+        raise HarnessError(f"{label}.size_bytes must be nonnegative")
+    if _SHA256.fullmatch(value["sha256"]) is None:
+        raise HarnessError(f"{label}.sha256 is invalid")
     pure = pathlib.PurePosixPath(value["path"])
     if pure.is_absolute() or ".." in pure.parts:
         raise HarnessError(f"{label}.path is not repository-relative")
     path = repository_root.joinpath(*pure.parts)
+    if not verify_current_file:
+        return path
     if not path.is_file():
         raise HarnessError(f"{label} input does not exist")
     if path.stat().st_size != value["size_bytes"] or _sha256(path) != value["sha256"]:
@@ -2780,6 +2888,7 @@ def _validate_run_record(
     workload_manifest: dict[str, Any],
     diagnostic: bool,
     expected_identity: dict[str, Any],
+    match_manifest_semantics: bool = False,
 ) -> tuple[pathlib.Path, pathlib.Path, dict[str, Any]]:
     common = _read_performance_module()
     label = (
@@ -2837,6 +2946,7 @@ def _validate_run_record(
             expected_engine=expected["engine"],
             expected_profile=expected["profile"],
             expected_case=expected["case"],
+            match_manifest_semantics=match_manifest_semantics,
         )
     else:
         validate_raw_timing_report(
@@ -2846,6 +2956,7 @@ def _validate_run_record(
             expected_profile=expected["profile"],
             expected_case=expected["case"],
             expected_run_kind="baseline",
+            match_manifest_semantics=match_manifest_semantics,
         )
         measured_wall = sum(
             repetition["wall_ns"]
@@ -2870,13 +2981,21 @@ def validate_baseline_directory(
     repository_root: pathlib.Path,
     workload_path: pathlib.Path,
     verify_current_source: bool,
+    verify_current_inputs: bool = True,
+    supported_semantics_versions: frozenset[int] = frozenset(
+        {WORKLOAD_SEMANTICS_VERSION}
+    ),
+    match_manifest_semantics: bool = False,
 ) -> dict[str, Any]:
     baseline_path = baseline_path.resolve()
     repository_root = repository_root.resolve()
     workload_path = workload_path.resolve()
     if not baseline_path.is_dir():
         raise HarnessError(f"write baseline does not exist: {baseline_path}")
-    workload_manifest = load_and_validate_workloads(workload_path)
+    workload_manifest = load_and_validate_workloads(
+        workload_path,
+        supported_semantics_versions=supported_semantics_versions,
+    )
     run_manifest = _load_json(baseline_path / "run-manifest.json")
     aggregate = _load_json(baseline_path / "aggregate.json")
     _require_keys(run_manifest, _RUN_MANIFEST_KEYS, "run manifest")
@@ -2916,6 +3035,14 @@ def validate_baseline_directory(
             value,
             repository_root=repository_root,
             label=f"run manifest.inputs[{index}]",
+            verify_current_file=(
+                verify_current_inputs
+                or not (
+                    isinstance(value, dict)
+                    and isinstance(value.get("role"), str)
+                    and value["role"].endswith("-source")
+                )
+            ),
         )
         roles.append(value["role"])
     expected_roles = {
@@ -2985,6 +3112,7 @@ def validate_baseline_directory(
             workload_manifest=workload_manifest,
             diagnostic=False,
             expected_identity=binaries["timing"]["identity"],
+            match_manifest_semantics=match_manifest_semantics,
         )
         referenced_paths.update((stdout_path, stderr_path))
         timing_reports[
@@ -3017,6 +3145,7 @@ def validate_baseline_directory(
             workload_manifest=workload_manifest,
             diagnostic=True,
             expected_identity=binaries["diagnostic"]["identity"],
+            match_manifest_semantics=match_manifest_semantics,
         )
         referenced_paths.update((stdout_path, stderr_path))
 
@@ -3031,6 +3160,7 @@ def validate_baseline_directory(
     recomputed = aggregate_timing_reports(
         workload_manifest,
         timing_reports,
+        match_manifest_semantics=match_manifest_semantics,
     )
     if aggregate != recomputed:
         raise HarnessError("write aggregate does not match raw timing reports")
@@ -3128,6 +3258,7 @@ def create_fixture(
     sql_path: pathlib.Path,
     fixture_id: str,
     output_path: pathlib.Path,
+    extra_protected_paths: tuple[pathlib.Path, ...] = (),
 ) -> dict[str, Any]:
     if fixture_id not in {"schema", "populated"}:
         raise HarnessError("fixture ID must be schema or populated")
@@ -3140,11 +3271,15 @@ def create_fixture(
         sql_path,
         pathlib.Path(__file__),
         pathlib.Path(common.__file__),
+        *extra_protected_paths,
     ]
     for path in inputs:
         if not path.is_file():
             raise HarnessError(f"fixture input is not a file: {path}")
-    common.validate_new_output_path(output_path, protected_paths=inputs)
+    try:
+        common.validate_new_output_path(output_path, protected_paths=inputs)
+    except common.HarnessError as error:
+        raise HarnessError(str(error)) from error
     profile = common._validate_profile(
         common.load_json_strict(profile_path),
         label="SQLite profile",
@@ -3337,7 +3472,10 @@ def create_fixture(
     }
 
 
-def _parse_arguments() -> argparse.Namespace:
+def _parse_arguments(
+    *,
+    include_historical_validation: bool = False,
+) -> argparse.Namespace:
     parser = _ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
     validate = subparsers.add_parser("validate-workloads")
@@ -3390,12 +3528,42 @@ def _parse_arguments() -> argparse.Namespace:
         required=True,
         type=pathlib.Path,
     )
+    if include_historical_validation:
+        validate_historical = subparsers.add_parser(
+            "validate-historical-baseline"
+        )
+        validate_historical.add_argument(
+            "--repository-root",
+            required=True,
+            type=pathlib.Path,
+        )
+        validate_historical.add_argument(
+            "--workloads",
+            required=True,
+            type=pathlib.Path,
+        )
+        validate_historical.add_argument(
+            "--baseline",
+            required=True,
+            type=pathlib.Path,
+        )
     return parser.parse_args()
 
 
-def main() -> int:
+def main(
+    *,
+    supported_semantics_versions: frozenset[int] = frozenset(
+        {WORKLOAD_SEMANTICS_VERSION}
+    ),
+    match_manifest_semantics: bool = False,
+    include_historical_validation: bool = False,
+    runner_source_path: pathlib.Path | None = None,
+    extra_protected_fixture_paths: tuple[pathlib.Path, ...] = (),
+) -> int:
     try:
-        arguments = _parse_arguments()
+        arguments = _parse_arguments(
+            include_historical_validation=include_historical_validation,
+        )
         if arguments.command == "generate-baseline":
             aggregate = generate_baseline(
                 repository_root=arguments.repository_root,
@@ -3403,6 +3571,9 @@ def main() -> int:
                 timing_binary_path=arguments.timing_binary,
                 diagnostic_binary_path=arguments.diagnostic_binary,
                 output_path=arguments.output,
+                supported_semantics_versions=supported_semantics_versions,
+                match_manifest_semantics=match_manifest_semantics,
+                runner_source_path=runner_source_path,
             )
             print(json.dumps(aggregate, sort_keys=True))
             return 0 if aggregate["guard_passed"] else 2
@@ -3412,9 +3583,26 @@ def main() -> int:
                 repository_root=arguments.repository_root,
                 workload_path=arguments.workloads,
                 verify_current_source=False,
+                supported_semantics_versions=supported_semantics_versions,
+                match_manifest_semantics=match_manifest_semantics,
             )
             print(
                 "validated write baseline with "
+                f"{len(aggregate['profiles'])} profiles"
+            )
+            return 0
+        if arguments.command == "validate-historical-baseline":
+            aggregate = validate_baseline_directory(
+                baseline_path=arguments.baseline,
+                repository_root=arguments.repository_root,
+                workload_path=arguments.workloads,
+                verify_current_source=False,
+                verify_current_inputs=False,
+                supported_semantics_versions=supported_semantics_versions,
+                match_manifest_semantics=match_manifest_semantics,
+            )
+            print(
+                "validated historical write baseline with "
                 f"{len(aggregate['profiles'])} profiles"
             )
             return 0
@@ -3427,11 +3615,15 @@ def main() -> int:
                 sql_path=arguments.sql.resolve(),
                 fixture_id=arguments.fixture_id,
                 output_path=arguments.output.resolve(),
+                extra_protected_paths=extra_protected_fixture_paths,
             )
             print(json.dumps(metadata, sort_keys=True))
             return 0
         if arguments.command == "validate-workloads":
-            cases, profiles = validate_workloads(arguments.workloads)
+            cases, profiles = validate_workloads(
+                arguments.workloads,
+                supported_semantics_versions=supported_semantics_versions,
+            )
             print(
                 f"validated {cases} write performance cases and "
                 f"{profiles} profiles"
