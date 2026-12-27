@@ -799,131 +799,13 @@ if(MODERN_SQLITE_BUILD_BENCHMARKS)
   set(_modern_sqlite_benchmark_generated_dir
       "${CMAKE_CURRENT_BINARY_DIR}/generated")
   file(MAKE_DIRECTORY "${_modern_sqlite_benchmark_generated_dir}")
-  configure_file(
-    benchmarks/read_performance_build_config.hpp.in
-    "${_modern_sqlite_benchmark_generated_dir}/read_performance_build_config.hpp"
-    @ONLY
-  )
-  configure_file(
-    benchmarks/index_performance_build_config.hpp.in
-    "${_modern_sqlite_benchmark_generated_dir}/index_performance_build_config.hpp"
-    @ONLY
-  )
-  configure_file(
-    benchmarks/order_by_performance_build_config.hpp.in
-    "${_modern_sqlite_benchmark_generated_dir}/order_by_performance_build_config.hpp"
-    @ONLY
-  )
-  configure_file(
-    benchmarks/write_performance_build_config.hpp.in
-    "${_modern_sqlite_benchmark_generated_dir}/write_performance_build_config.hpp"
-    @ONLY
-  )
-
-  add_executable(
-    modern_sqlite_read_benchmark
-    benchmarks/read_performance.cpp
-  )
-  target_include_directories(
-    modern_sqlite_read_benchmark
-    PRIVATE
-      "${_modern_sqlite_benchmark_generated_dir}"
-  )
-  target_link_libraries(
-    modern_sqlite_read_benchmark
-    PRIVATE
-      modern_sqlite::modern_sqlite
-      modern_sqlite_benchmark_sqlite
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_read_benchmark PRIVATE)
-  modern_sqlite_enable_clang_tidy(modern_sqlite_read_benchmark)
-
-  add_executable(
-    modern_sqlite_index_benchmark
-    benchmarks/index_performance.cpp
-  )
-  target_include_directories(
-    modern_sqlite_index_benchmark
-    PRIVATE
-      "${_modern_sqlite_benchmark_generated_dir}"
-  )
-  target_link_libraries(
-    modern_sqlite_index_benchmark
-    PRIVATE
-      modern_sqlite::modern_sqlite
-      modern_sqlite_benchmark_sqlite
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_index_benchmark PRIVATE)
-  modern_sqlite_enable_clang_tidy(modern_sqlite_index_benchmark)
-
-  add_executable(
-    modern_sqlite_order_by_benchmark
-    benchmarks/order_by_performance.cpp
-  )
-  target_include_directories(
-    modern_sqlite_order_by_benchmark
-    PRIVATE
-      "${_modern_sqlite_benchmark_generated_dir}"
-  )
-  target_link_libraries(
-    modern_sqlite_order_by_benchmark
-    PRIVATE
-      modern_sqlite::modern_sqlite
-      modern_sqlite_benchmark_sqlite
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_order_by_benchmark PRIVATE)
-  modern_sqlite_enable_clang_tidy(modern_sqlite_order_by_benchmark)
-
-  add_executable(
-    modern_sqlite_distinct_compound_benchmark
-    benchmarks/distinct_compound_performance.cpp
-  )
-  target_include_directories(
-    modern_sqlite_distinct_compound_benchmark
-    PRIVATE
-      "${_modern_sqlite_benchmark_generated_dir}"
-  )
-  target_link_libraries(
-    modern_sqlite_distinct_compound_benchmark
-    PRIVATE
-      modern_sqlite::modern_sqlite
-      modern_sqlite_benchmark_sqlite
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_distinct_compound_benchmark PRIVATE)
-  modern_sqlite_enable_clang_tidy(modern_sqlite_distinct_compound_benchmark)
-
-  add_executable(
-    modern_sqlite_aggregate_benchmark
-    benchmarks/aggregate_performance.cpp
-  )
-  target_include_directories(
-    modern_sqlite_aggregate_benchmark
-    PRIVATE "${_modern_sqlite_benchmark_generated_dir}"
-  )
-  target_link_libraries(
-    modern_sqlite_aggregate_benchmark
-    PRIVATE modern_sqlite::modern_sqlite modern_sqlite_benchmark_sqlite
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_aggregate_benchmark PRIVATE)
-  modern_sqlite_enable_clang_tidy(modern_sqlite_aggregate_benchmark)
-
-  add_executable(
-    modern_sqlite_write_benchmark
-    benchmarks/write_performance.cpp
-  )
-  target_include_directories(
-    modern_sqlite_write_benchmark
-    PRIVATE
-      "${_modern_sqlite_benchmark_generated_dir}"
-  )
-  target_link_libraries(
-    modern_sqlite_write_benchmark
-    PRIVATE
-      modern_sqlite::modern_sqlite
-      modern_sqlite_benchmark_sqlite
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_write_benchmark PRIVATE)
-  modern_sqlite_enable_clang_tidy(modern_sqlite_write_benchmark)
+  foreach(_modern_sqlite_bench_cfg IN ITEMS read index order_by write)
+    configure_file(
+      "benchmarks/${_modern_sqlite_bench_cfg}_performance_build_config.hpp.in"
+      "${_modern_sqlite_benchmark_generated_dir}/${_modern_sqlite_bench_cfg}_performance_build_config.hpp"
+      @ONLY
+    )
+  endforeach()
 
   add_library(
     modern_sqlite_diagnostic_engine
@@ -954,194 +836,70 @@ if(MODERN_SQLITE_BUILD_BENCHMARKS)
   modern_sqlite_enable_sanitizers(modern_sqlite_diagnostic_engine)
   modern_sqlite_enable_clang_tidy(modern_sqlite_diagnostic_engine)
 
-  add_executable(
-    modern_sqlite_read_diagnostics
-    benchmarks/read_performance.cpp
-  )
-  target_include_directories(
-    modern_sqlite_read_diagnostics
-    PRIVATE
-      "${_modern_sqlite_benchmark_generated_dir}"
-  )
-  target_compile_definitions(
-    modern_sqlite_read_diagnostics
-    PRIVATE
-      MODERN_SQLITE_ENABLE_INSTRUMENTATION=1
-      MODERN_SQLITE_READ_PERFORMANCE_DIAGNOSTICS=1
-  )
-  target_link_libraries(
-    modern_sqlite_read_diagnostics
-    PRIVATE
-      modern_sqlite_diagnostic_engine
-      modern_sqlite_benchmark_sqlite
-      modern_sqlite::instrumentation
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_read_diagnostics PRIVATE)
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(
-      modern_sqlite_read_diagnostics
+  function(modern_sqlite_add_benchmark_pair name source diagnostic_macro)
+    set(_timing_target "modern_sqlite_${name}_benchmark")
+    add_executable("${_timing_target}" "${source}")
+    target_include_directories(
+      "${_timing_target}"
       PRIVATE
-        -Wno-mismatched-new-delete
+        "${_modern_sqlite_benchmark_generated_dir}"
     )
-  endif()
-  modern_sqlite_enable_clang_tidy(modern_sqlite_read_diagnostics)
-
-  add_executable(
-    modern_sqlite_index_diagnostics
-    benchmarks/index_performance.cpp
-  )
-  target_include_directories(
-    modern_sqlite_index_diagnostics
-    PRIVATE
-      "${_modern_sqlite_benchmark_generated_dir}"
-  )
-  target_compile_definitions(
-    modern_sqlite_index_diagnostics
-    PRIVATE
-      MODERN_SQLITE_ENABLE_INSTRUMENTATION=1
-      MODERN_SQLITE_INDEX_PERFORMANCE_DIAGNOSTICS=1
-  )
-  target_link_libraries(
-    modern_sqlite_index_diagnostics
-    PRIVATE
-      modern_sqlite_diagnostic_engine
-      modern_sqlite_benchmark_sqlite
-      modern_sqlite::instrumentation
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_index_diagnostics PRIVATE)
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(
-      modern_sqlite_index_diagnostics
+    target_link_libraries(
+      "${_timing_target}"
       PRIVATE
-        -Wno-mismatched-new-delete
+        modern_sqlite::modern_sqlite
+        modern_sqlite_benchmark_sqlite
     )
-  endif()
-  modern_sqlite_enable_clang_tidy(modern_sqlite_index_diagnostics)
+    modern_sqlite_set_project_warnings("${_timing_target}" PRIVATE)
+    modern_sqlite_enable_clang_tidy("${_timing_target}")
 
-  add_executable(
-    modern_sqlite_order_by_diagnostics
-    benchmarks/order_by_performance.cpp
-  )
-  target_include_directories(
-    modern_sqlite_order_by_diagnostics
-    PRIVATE
-      "${_modern_sqlite_benchmark_generated_dir}"
-  )
-  target_compile_definitions(
-    modern_sqlite_order_by_diagnostics
-    PRIVATE
-      MODERN_SQLITE_ENABLE_INSTRUMENTATION=1
-      MODERN_SQLITE_ORDER_BY_PERFORMANCE_DIAGNOSTICS=1
-  )
-  target_link_libraries(
-    modern_sqlite_order_by_diagnostics
-    PRIVATE
-      modern_sqlite_diagnostic_engine
-      modern_sqlite_benchmark_sqlite
-      modern_sqlite::instrumentation
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_order_by_diagnostics PRIVATE)
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(
-      modern_sqlite_order_by_diagnostics
+    set(_diag_target "modern_sqlite_${name}_diagnostics")
+    add_executable("${_diag_target}" "${source}")
+    target_include_directories(
+      "${_diag_target}"
       PRIVATE
-        -Wno-mismatched-new-delete
+        "${_modern_sqlite_benchmark_generated_dir}"
     )
-  endif()
-  modern_sqlite_enable_clang_tidy(modern_sqlite_order_by_diagnostics)
+    target_compile_definitions(
+      "${_diag_target}"
+      PRIVATE
+        MODERN_SQLITE_ENABLE_INSTRUMENTATION=1
+        "${diagnostic_macro}"
+    )
+    target_link_libraries(
+      "${_diag_target}"
+      PRIVATE
+        modern_sqlite_diagnostic_engine
+        modern_sqlite_benchmark_sqlite
+        modern_sqlite::instrumentation
+    )
+    modern_sqlite_set_project_warnings("${_diag_target}" PRIVATE)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      target_compile_options("${_diag_target}" PRIVATE -Wno-mismatched-new-delete)
+    endif()
+    modern_sqlite_enable_clang_tidy("${_diag_target}")
+  endfunction()
 
-  add_executable(
-    modern_sqlite_distinct_compound_diagnostics
+  modern_sqlite_add_benchmark_pair(
+    read benchmarks/read_performance.cpp MODERN_SQLITE_READ_PERFORMANCE_DIAGNOSTICS=1
+  )
+  modern_sqlite_add_benchmark_pair(
+    index benchmarks/index_performance.cpp MODERN_SQLITE_INDEX_PERFORMANCE_DIAGNOSTICS=1
+  )
+  modern_sqlite_add_benchmark_pair(
+    order_by benchmarks/order_by_performance.cpp MODERN_SQLITE_ORDER_BY_PERFORMANCE_DIAGNOSTICS=1
+  )
+  modern_sqlite_add_benchmark_pair(
+    distinct_compound
     benchmarks/distinct_compound_performance.cpp
+    MODERN_SQLITE_ORDER_BY_PERFORMANCE_DIAGNOSTICS=1
   )
-  target_include_directories(
-    modern_sqlite_distinct_compound_diagnostics
-    PRIVATE
-      "${_modern_sqlite_benchmark_generated_dir}"
+  modern_sqlite_add_benchmark_pair(
+    aggregate benchmarks/aggregate_performance.cpp MODERN_SQLITE_ORDER_BY_PERFORMANCE_DIAGNOSTICS=1
   )
-  target_compile_definitions(
-    modern_sqlite_distinct_compound_diagnostics
-    PRIVATE
-      MODERN_SQLITE_ENABLE_INSTRUMENTATION=1
-      MODERN_SQLITE_ORDER_BY_PERFORMANCE_DIAGNOSTICS=1
+  modern_sqlite_add_benchmark_pair(
+    write benchmarks/write_performance.cpp MODERN_SQLITE_WRITE_PERFORMANCE_DIAGNOSTICS=1
   )
-  target_link_libraries(
-    modern_sqlite_distinct_compound_diagnostics
-    PRIVATE
-      modern_sqlite_diagnostic_engine
-      modern_sqlite_benchmark_sqlite
-      modern_sqlite::instrumentation
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_distinct_compound_diagnostics PRIVATE)
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(
-      modern_sqlite_distinct_compound_diagnostics
-      PRIVATE
-        -Wno-mismatched-new-delete
-    )
-  endif()
-  modern_sqlite_enable_clang_tidy(modern_sqlite_distinct_compound_diagnostics)
-
-  add_executable(
-    modern_sqlite_aggregate_diagnostics
-    benchmarks/aggregate_performance.cpp
-  )
-  target_include_directories(
-    modern_sqlite_aggregate_diagnostics
-    PRIVATE "${_modern_sqlite_benchmark_generated_dir}"
-  )
-  target_compile_definitions(
-    modern_sqlite_aggregate_diagnostics
-    PRIVATE
-      MODERN_SQLITE_ENABLE_INSTRUMENTATION=1
-      MODERN_SQLITE_ORDER_BY_PERFORMANCE_DIAGNOSTICS=1
-  )
-  target_link_libraries(
-    modern_sqlite_aggregate_diagnostics
-    PRIVATE
-      modern_sqlite_diagnostic_engine
-      modern_sqlite_benchmark_sqlite
-      modern_sqlite::instrumentation
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_aggregate_diagnostics PRIVATE)
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(
-      modern_sqlite_aggregate_diagnostics PRIVATE -Wno-mismatched-new-delete
-    )
-  endif()
-  modern_sqlite_enable_clang_tidy(modern_sqlite_aggregate_diagnostics)
-
-  add_executable(
-    modern_sqlite_write_diagnostics
-    benchmarks/write_performance.cpp
-  )
-  target_include_directories(
-    modern_sqlite_write_diagnostics
-    PRIVATE
-      "${_modern_sqlite_benchmark_generated_dir}"
-  )
-  target_compile_definitions(
-    modern_sqlite_write_diagnostics
-    PRIVATE
-      MODERN_SQLITE_ENABLE_INSTRUMENTATION=1
-      MODERN_SQLITE_WRITE_PERFORMANCE_DIAGNOSTICS=1
-  )
-  target_link_libraries(
-    modern_sqlite_write_diagnostics
-    PRIVATE
-      modern_sqlite_diagnostic_engine
-      modern_sqlite_benchmark_sqlite
-      modern_sqlite::instrumentation
-  )
-  modern_sqlite_set_project_warnings(modern_sqlite_write_diagnostics PRIVATE)
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(
-      modern_sqlite_write_diagnostics
-      PRIVATE
-        -Wno-mismatched-new-delete
-    )
-  endif()
-  modern_sqlite_enable_clang_tidy(modern_sqlite_write_diagnostics)
 
   find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
   set(_modern_sqlite_parser_generated_c
