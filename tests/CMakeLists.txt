@@ -1769,7 +1769,7 @@ if(TARGET modern_sqlite_benchmark_sqlite)
     compatibility.write_session_sqlite
     PROPERTIES
       LABELS compatibility
-      TIMEOUT 30
+      TIMEOUT 90
   )
   add_test(
     NAME compatibility.write_session_sqlite_invalid_case

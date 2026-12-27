@@ -27,6 +27,14 @@ function(modern_sqlite_set_project_warnings target scope)
     endif()
     if(
       CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+      AND (MODERN_SQLITE_ENABLE_ASAN OR MODERN_SQLITE_ENABLE_UBSAN OR MODERN_SQLITE_ENABLE_TSAN)
+    )
+      # GCC -O1 with sanitizer instrumentation blocks dead-branch elimination
+      # inside libstdc++ std::optional<std::string> move paths (GCC PR105562).
+      list(APPEND warnings -Wno-maybe-uninitialized)
+    endif()
+    if(
+      CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
       AND DEFINED _MODERN_SQLITE_PGO_MODE
       AND _MODERN_SQLITE_PGO_MODE STREQUAL "USE"
     )
