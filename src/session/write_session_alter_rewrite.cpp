@@ -568,137 +568,113 @@ struct RenameTableScope {
   }
 };
 
-class RenameTableRewriter {
- public:
-  RenameTableRewriter(const SyntaxTree& tree, const RenameTableSpec& spec)
-      : tree_(tree),
-        old_table_(spec.old_table),
-        new_table_(spec.new_table),
-        force_quote_(spec.force_quote_new) {}
+// Shared CRTP AST rewriter skeleton for ALTER TABLE RENAME TABLE and RENAME COLUMN.
+// Keeps SELECT / WITH / CTE / INSERT / UPDATE / DELETE / UPSERT / WINDOW / TRIGGER / EXPRESSION
+// traversal in one canonical owner so grammar additions cannot drift between the two rewriters.
+struct AlterRenameConfig {
+  std::string_view target_table;
+  std::string_view old_name;
+  std::string_view new_name;
+  bool force_quote = false;
+  bool always_quote = false;
+};
 
-  [[nodiscard]] Result<std::vector<SpanReplacement>> Rewrite(const SchemaRow& row) {
-    const std::string_view row_type = row.type;
-    const std::string_view row_name = row.name;
-    const std::string_view row_tbl_name = row.tbl_name;
-    const Statement& stmt = tree_.statement();
-    if (const auto* create_tbl = std::get_if<CreateTableStatement>(&stmt); create_tbl != nullptr) {
-      if (CatalogNamesEqual(row_name, old_table_) && !create_tbl->name.parts.empty()) {
-        AddReplacement(create_tbl->name.parts.back());
-      }
-      for (const ColumnDefinition& col : create_tbl->columns) {
-        for (const ColumnConstraint& c : col.constraints) {
-          if (const auto* fk = std::get_if<ForeignKeyColumnConstraint>(&c.payload); fk != nullptr) {
-            MaybeReplaceTableSpan(fk->clause.parent_table);
-          }
-        }
-      }
-      for (const TableConstraint& tc : create_tbl->constraints) {
-        if (const auto* fk = std::get_if<ForeignKeyTableConstraint>(&tc.payload); fk != nullptr) {
-          MaybeReplaceTableSpan(fk->clause.parent_table);
-        }
-      }
-      return std::move(replacements_);
-    }
-
-    if (const auto* create_idx = std::get_if<CreateIndexStatement>(&stmt); create_idx != nullptr) {
-      if (CatalogNamesEqual(row_tbl_name, old_table_) && !create_idx->table.parts.empty()) {
-        AddReplacement(create_idx->table.parts.back());
-        RenameTableScope scope;
-        scope.unaliased_target_visible = true;
-        for (const IndexedTerm& term : create_idx->terms) {
-          WalkExpression(term.expression, scope);
-        }
-        if (create_idx->where.has_value()) {
-          WalkExpression(*create_idx->where, scope);
-        }
-      }
-      return std::move(replacements_);
-    }
-
-    if (const auto* create_view = std::get_if<CreateViewStatement>(&stmt); create_view != nullptr) {
-      if (CatalogNamesEqual(row_type, "view")) {
-        const RenameTableScope root_scope;
-        WalkSelect(tree_.select_query(create_view->query), root_scope);
-      }
-      return std::move(replacements_);
-    }
-
-    if (const auto* create_trig = std::get_if<CreateTriggerStatement>(&stmt);
-        create_trig != nullptr) {
-      if (CatalogNamesEqual(row_tbl_name, old_table_) && !create_trig->target.parts.empty()) {
-        AddReplacement(create_trig->target.parts.back());
-      }
-      RenameTableScope root_scope;
-      root_scope.new_old_pseudo_active = true;
-      if (create_trig->when.has_value()) {
-        WalkExpression(*create_trig->when, root_scope);
-      }
-      for (const TriggerBodyStatement& body_stmt : create_trig->body) {
-        if (const auto* qid = std::get_if<SelectQueryId>(&body_stmt); qid != nullptr) {
-          WalkSelect(tree_.select_query(*qid), root_scope);
-        } else if (const auto* ins = std::get_if<InsertStatement>(&body_stmt); ins != nullptr) {
-          WalkInsert(*ins, root_scope);
-        } else if (const auto* upd = std::get_if<UpdateStatement>(&body_stmt); upd != nullptr) {
-          WalkUpdate(*upd, root_scope);
-        } else if (const auto* del = std::get_if<DeleteStatement>(&body_stmt); del != nullptr) {
-          WalkDelete(*del, root_scope);
-        }
-      }
-      return std::move(replacements_);
-    }
-
-    return std::move(replacements_);
-  }
+template <typename Derived, typename Scope>
+class AlterAstRewriterBase {
+  friend Derived;
 
  private:
+  AlterAstRewriterBase(const SyntaxTree& tree, const AlterRenameConfig& config)
+      : tree_(tree),
+        target_table_(config.target_table),
+        old_name_(config.old_name),
+        new_name_(config.new_name),
+        force_quote_(config.force_quote),
+        always_quote_(config.always_quote) {}
+
+ protected:
+  [[nodiscard]] Derived& self() noexcept { return static_cast<Derived&>(*this); }
+
   void AddReplacement(SourceSpan span) {
-    // SQLite's renameTableFunc always double-quotes renamed table identifiers cleanly (safe at all
-    // token boundaries, including CREATE TABLE"t" or FROM t"alias").
     replacements_.push_back(SpanReplacement{
         .begin = span.begin().value(),
         .end = span.end().value(),
-        .text =
-            FormatReplacementForSpan(tree_.source().bytes(), span, new_table_, force_quote_, true),
+        .text = FormatReplacementForSpan(tree_.source().bytes(), span, new_name_, force_quote_,
+                                         always_quote_),
     });
   }
 
-  void MaybeReplaceTableSpan(SourceSpan span) {
+  void MaybeReplaceSpan(SourceSpan span) {
     const auto decoded = TryDequote(tree_, span);
-    if (decoded.has_value() && CatalogNamesEqual(*decoded, old_table_)) {
+    if (decoded.has_value() && CatalogNamesEqual(*decoded, old_name_)) {
       AddReplacement(span);
     }
   }
 
-  void WalkWithClause(const std::optional<WithClause>& with_clause, RenameTableScope& scope) {
+  [[nodiscard]] bool IsTwoPartOrMainQualified(std::span<const SourceSpan> parts) const noexcept {
+    if (parts.size() == 2U) {
+      return true;
+    }
+    if (parts.size() == 3U) {
+      const auto schema = TryDequote(tree_, parts[0]);
+      return schema.has_value() && CatalogNamesEqual(*schema, "main");
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool IsTargetMainTable(const QualifiedName& name) const noexcept {
+    if (name.parts.empty()) {
+      return false;
+    }
+    const auto tname = TryDequote(tree_, name.parts.back());
+    return IsMainOrUnqualified(tree_, name) && tname.has_value() &&
+           CatalogNamesEqual(*tname, target_table_);
+  }
+
+  void WalkTriggerBody(const CreateTriggerStatement& trig, const Scope& trig_scope) {
+    if (trig.when.has_value()) {
+      WalkExpression(*trig.when, trig_scope);
+    }
+    for (const TriggerBodyStatement& body_stmt : trig.body) {
+      if (const auto* qid = std::get_if<SelectQueryId>(&body_stmt); qid != nullptr) {
+        WalkSelect(tree_.select_query(*qid), trig_scope);
+      } else if (const auto* ins = std::get_if<InsertStatement>(&body_stmt); ins != nullptr) {
+        WalkInsert(*ins, trig_scope);
+      } else if (const auto* upd = std::get_if<UpdateStatement>(&body_stmt); upd != nullptr) {
+        WalkUpdate(*upd, trig_scope);
+      } else if (const auto* del = std::get_if<DeleteStatement>(&body_stmt); del != nullptr) {
+        WalkDelete(*del, trig_scope);
+      }
+    }
+  }
+
+  void WalkWithClause(const std::optional<WithClause>& with_clause, Scope& scope) {
     if (!with_clause.has_value()) {
       return;
     }
     // In SQLite, RECURSIVE is optional and all sibling CTEs in WITH are visible to each other.
     for (const CommonTableExpression& cte : with_clause->expressions) {
-      if (const auto n = TryDequote(tree_, cte.name); n.has_value()) {
-        scope.cte_names.push_back(*n);
-      }
+      self().RegisterCte(cte, scope);
     }
     for (const CommonTableExpression& cte : with_clause->expressions) {
       WalkSelect(tree_.select_query(cte.query), scope);
     }
   }
 
-  void WalkSelect(const SelectStatement& select, const RenameTableScope& parent_scope) {
-    RenameTableScope with_scope;
-    with_scope.parent = &parent_scope;
+  void WalkSelect(const SelectStatement& select, const Scope& parent_scope) {
+    Scope with_scope = self().MakeSelectChildScope(parent_scope);
     WalkWithClause(select.with_clause, with_scope);
     WalkQueryCore(select.first, with_scope);
     for (const CompoundTerm& term : select.compounds) {
       WalkQueryCore(term.core, with_scope);
     }
-    RenameTableScope tail_scope;
-    tail_scope.parent = &with_scope;
+    Scope tail_scope = self().MakeSelectChildScope(with_scope);
     if (const auto* core = std::get_if<SelectCore>(&select.first); core != nullptr) {
-      CollectFromScope(core->from, with_scope, tail_scope, false);
+      self().CollectFromScope(core->from, with_scope, tail_scope, false);
+      self().OnSelectTailCore(*core, tail_scope);
     }
     for (const OrderingTerm& ord : select.order_by) {
-      WalkExpression(ord.expression, tail_scope);
+      self().WalkOrderByExpr(ord.expression, tail_scope);
     }
     if (select.limit.has_value()) {
       WalkExpression(select.limit->limit, tail_scope);
@@ -708,53 +684,7 @@ class RenameTableRewriter {
     }
   }
 
-  void CollectFromScope(std::span<const TableSource> sources, const RenameTableScope& lookup_scope,
-                        RenameTableScope& out_scope, bool rewrite_table_names) {
-    for (const TableSource& src : sources) {
-      if (src.subquery.has_value()) {
-        if (rewrite_table_names) {
-          WalkSelect(tree_.select_query(*src.subquery), lookup_scope);
-        }
-        if (src.alias.has_value()) {
-          if (const auto a = TryDequote(tree_, *src.alias);
-              a.has_value() && CatalogNamesEqual(*a, old_table_)) {
-            out_scope.shadowed_by_other_alias = true;
-          }
-        }
-        continue;
-      }
-      if (!src.name.parts.empty()) {
-        const auto tname = TryDequote(tree_, src.name.parts.back());
-        const bool is_cte =
-            src.name.parts.size() == 1U && tname.has_value() && lookup_scope.IsCteName(*tname);
-        const bool is_target = !is_cte && IsMainOrUnqualified(tree_, src.name) &&
-                               tname.has_value() && CatalogNamesEqual(*tname, old_table_);
-        if (is_target) {
-          if (rewrite_table_names) {
-            AddReplacement(src.name.parts.back());
-          }
-          if (!src.alias.has_value()) {
-            out_scope.unaliased_target_visible = true;
-          } else if (const auto a = TryDequote(tree_, *src.alias);
-                     a.has_value() && CatalogNamesEqual(*a, old_table_)) {
-            // Explicit self-alias `FROM t AS t` shadows any outer unaliased `t`!
-            out_scope.shadowed_by_other_alias = true;
-          }
-        } else {
-          if (src.alias.has_value()) {
-            if (const auto a = TryDequote(tree_, *src.alias);
-                a.has_value() && CatalogNamesEqual(*a, old_table_)) {
-              out_scope.shadowed_by_other_alias = true;
-            }
-          } else if (tname.has_value() && CatalogNamesEqual(*tname, old_table_)) {
-            out_scope.shadowed_by_other_alias = true;
-          }
-        }
-      }
-    }
-  }
-
-  void WalkQueryCore(const QueryCore& core, const RenameTableScope& parent_scope) {
+  void WalkQueryCore(const QueryCore& core, const Scope& parent_scope) {
     if (const auto* vals = std::get_if<ValuesCore>(&core); vals != nullptr) {
       for (const auto& row : vals->rows) {
         for (const ExpressionId eid : row) {
@@ -764,9 +694,8 @@ class RenameTableRewriter {
       return;
     }
     const auto& sel = std::get<SelectCore>(core);
-    RenameTableScope core_scope;
-    core_scope.parent = &parent_scope;
-    CollectFromScope(sel.from, parent_scope, core_scope, true);
+    Scope core_scope = self().MakeSelectChildScope(parent_scope);
+    self().CollectFromScope(sel.from, parent_scope, core_scope, true);
     for (const TableSource& src : sel.from) {
       if (src.on.has_value()) {
         WalkExpression(*src.on, core_scope);
@@ -789,17 +718,26 @@ class RenameTableRewriter {
     }
   }
 
-  void WalkInsert(const InsertStatement& ins, const RenameTableScope& parent_scope) {
-    RenameTableScope scope;
-    scope.parent = &parent_scope;
-    WalkWithClause(ins.with_clause, scope);
-    const auto tname =
-        !ins.table.parts.empty() ? TryDequote(tree_, ins.table.parts.back()) : std::nullopt;
-    const bool is_target = IsMainOrUnqualified(tree_, ins.table) && tname.has_value() &&
-                           CatalogNamesEqual(*tname, old_table_);
-    if (is_target) {
-      AddReplacement(ins.table.parts.back());
+  void WalkUpdateAssignments(std::span<const UpdateAssignment> assignments, bool is_target,
+                             const Scope& expr_scope) {
+    for (const UpdateAssignment& a : assignments) {
+      self().OnUpdateAssignmentTargets(a, is_target);
+      if (!a.tuple_expressions.empty()) {
+        for (const ExpressionId eid : a.tuple_expressions) {
+          WalkExpression(eid, expr_scope);
+        }
+      } else {
+        WalkExpression(a.expression, expr_scope);
+      }
     }
+  }
+
+  void WalkInsert(const InsertStatement& ins, const Scope& parent_scope) {
+    Scope scope = self().MakeDmlChildScope(parent_scope);
+    WalkWithClause(ins.with_clause, scope);
+    const bool is_target = IsTargetMainTable(ins.table);
+    self().OnDmlTargetTable(ins.table, is_target);
+    self().OnInsertTargetColumns(ins.columns, is_target);
     if (const auto* vals = std::get_if<InsertValuesSource>(&ins.source); vals != nullptr) {
       for (const ExpressionId eid : vals->values) {
         WalkExpression(eid, scope);
@@ -807,18 +745,10 @@ class RenameTableRewriter {
     } else if (const auto* sel = std::get_if<InsertSelectSource>(&ins.source); sel != nullptr) {
       WalkSelect(tree_.select_query(sel->query), scope);
     }
-    RenameTableScope target_scope;
-    target_scope.parent = &scope;
-    if (is_target && !ins.alias.has_value()) {
-      target_scope.unaliased_target_visible = true;
-    } else if (ins.alias.has_value()) {
-      if (const auto a = TryDequote(tree_, *ins.alias);
-          a.has_value() && CatalogNamesEqual(*a, old_table_)) {
-        target_scope.shadowed_by_other_alias = true;
-      }
-    }
-    RenameTableScope upsert_scope = target_scope;
-    upsert_scope.excluded_pseudo_active = true;
+    Scope target_scope = self().MakeDmlChildScope(scope);
+    self().PopulateDmlTargetScope(is_target, ins.alias, target_scope, true);
+    Scope upsert_scope = target_scope;
+    self().ConfigureUpsertScope(upsert_scope);
     for (const UpsertClause& u : ins.upserts) {
       for (const IndexedTerm& term : u.conflict_target) {
         WalkExpression(term.expression, target_scope);
@@ -827,15 +757,7 @@ class RenameTableRewriter {
           target_where.has_value()) {
         WalkExpression(*target_where, target_scope);
       }
-      for (const UpdateAssignment& a : u.update_assignments) {
-        if (!a.tuple_expressions.empty()) {
-          for (const ExpressionId eid : a.tuple_expressions) {
-            WalkExpression(eid, upsert_scope);
-          }
-        } else {
-          WalkExpression(a.expression, upsert_scope);
-        }
-      }
+      WalkUpdateAssignments(u.update_assignments, is_target, upsert_scope);
       if (const std::optional<ExpressionId> update_where = u.update_where;
           update_where.has_value()) {
         WalkExpression(*update_where, upsert_scope);
@@ -846,47 +768,24 @@ class RenameTableRewriter {
     }
   }
 
-  void WalkUpdate(const UpdateStatement& upd, const RenameTableScope& parent_scope) {
-    RenameTableScope scope;
-    scope.parent = &parent_scope;
+  void WalkUpdate(const UpdateStatement& upd, const Scope& parent_scope) {
+    Scope scope = self().MakeDmlChildScope(parent_scope);
     WalkWithClause(upd.with_clause, scope);
-    const auto tname =
-        !upd.table.parts.empty() ? TryDequote(tree_, upd.table.parts.back()) : std::nullopt;
-    const bool is_target = IsMainOrUnqualified(tree_, upd.table) && tname.has_value() &&
-                           CatalogNamesEqual(*tname, old_table_);
-    if (is_target) {
-      AddReplacement(upd.table.parts.back());
-    }
-    RenameTableScope target_scope;
-    target_scope.parent = &scope;
-    if (is_target && !upd.alias.has_value()) {
-      target_scope.unaliased_target_visible = true;
-    } else if (upd.alias.has_value()) {
-      if (const auto a = TryDequote(tree_, *upd.alias);
-          a.has_value() && CatalogNamesEqual(*a, old_table_)) {
-        target_scope.shadowed_by_other_alias = true;
-      }
-    }
+    const bool is_target = IsTargetMainTable(upd.table);
+    self().OnDmlTargetTable(upd.table, is_target);
+    Scope target_scope = self().MakeDmlChildScope(scope);
+    self().PopulateDmlTargetScope(is_target, upd.alias, target_scope, false);
     if (!upd.from.empty()) {
-      RenameTableScope from_scope;
-      from_scope.parent = &scope;
-      CollectFromScope(upd.from, scope, from_scope, true);
-      CollectFromScope(upd.from, scope, target_scope, false);
+      Scope from_scope = self().MakeDmlChildScope(scope);
+      self().CollectFromScope(upd.from, scope, from_scope, true);
+      self().CollectFromScope(upd.from, scope, target_scope, false);
       for (const TableSource& src : upd.from) {
         if (src.on.has_value()) {
           WalkExpression(*src.on, from_scope);
         }
       }
     }
-    for (const UpdateAssignment& a : upd.assignments) {
-      if (!a.tuple_expressions.empty()) {
-        for (const ExpressionId eid : a.tuple_expressions) {
-          WalkExpression(eid, target_scope);
-        }
-      } else {
-        WalkExpression(a.expression, target_scope);
-      }
-    }
+    WalkUpdateAssignments(upd.assignments, is_target, target_scope);
     if (upd.where.has_value()) {
       WalkExpression(*upd.where, target_scope);
     }
@@ -895,27 +794,13 @@ class RenameTableRewriter {
     }
   }
 
-  void WalkDelete(const DeleteStatement& del, const RenameTableScope& parent_scope) {
-    RenameTableScope scope;
-    scope.parent = &parent_scope;
+  void WalkDelete(const DeleteStatement& del, const Scope& parent_scope) {
+    Scope scope = self().MakeDmlChildScope(parent_scope);
     WalkWithClause(del.with_clause, scope);
-    const auto tname =
-        !del.table.parts.empty() ? TryDequote(tree_, del.table.parts.back()) : std::nullopt;
-    const bool is_target = IsMainOrUnqualified(tree_, del.table) && tname.has_value() &&
-                           CatalogNamesEqual(*tname, old_table_);
-    if (is_target) {
-      AddReplacement(del.table.parts.back());
-    }
-    RenameTableScope target_scope;
-    target_scope.parent = &scope;
-    if (is_target && !del.alias.has_value()) {
-      target_scope.unaliased_target_visible = true;
-    } else if (del.alias.has_value()) {
-      if (const auto a = TryDequote(tree_, *del.alias);
-          a.has_value() && CatalogNamesEqual(*a, old_table_)) {
-        target_scope.shadowed_by_other_alias = true;
-      }
-    }
+    const bool is_target = IsTargetMainTable(del.table);
+    self().OnDmlTargetTable(del.table, is_target);
+    Scope target_scope = self().MakeDmlChildScope(scope);
+    self().PopulateDmlTargetScope(is_target, del.alias, target_scope, false);
     if (del.where.has_value()) {
       WalkExpression(*del.where, target_scope);
     }
@@ -924,7 +809,7 @@ class RenameTableRewriter {
     }
   }
 
-  void WalkWindowSpec(const WindowSpecification& spec, const RenameTableScope& scope) {
+  void WalkWindowSpec(const WindowSpecification& spec, const Scope& scope) {
     for (const ExpressionId eid : spec.partition_by) {
       WalkExpression(eid, scope);
     }
@@ -941,32 +826,18 @@ class RenameTableRewriter {
     }
   }
 
-  void WalkExpression(ExpressionId root, const RenameTableScope& scope) {
+  void WalkExpression(ExpressionId root, const Scope& scope) {
     std::vector<ExpressionId> stack{root};
     while (!stack.empty()) {
       const ExpressionId id = stack.back();
       stack.pop_back();
       const Expression& expr = tree_.expression(id);
       if (const auto* ident = std::get_if<IdentifierExpression>(&expr.payload); ident != nullptr) {
-        if (ident->name.parts.size() >= 2U) {
-          const std::size_t tbl_idx = ident->name.parts.size() - 2U;
-          const bool schema_ok =
-              ident->name.parts.size() == 2U || (ident->name.parts.size() == 3U && [&]() {
-                const auto s = TryDequote(tree_, ident->name.parts[0]);
-                return s.has_value() && CatalogNamesEqual(*s, "main");
-              }());
-          if (schema_ok && scope.ShouldRewriteQualifier(old_table_)) {
-            MaybeReplaceTableSpan(ident->name.parts[tbl_idx]);
-          }
-        }
+        self().OnIdentifier(*ident, scope);
         continue;
       }
       if (const auto* wild = std::get_if<WildcardExpression>(&expr.payload); wild != nullptr) {
-        if (wild->qualifier.has_value() && !wild->qualifier->parts.empty() &&
-            IsMainOrUnqualified(tree_, *wild->qualifier) &&
-            scope.ShouldRewriteQualifier(old_table_)) {
-          MaybeReplaceTableSpan(wild->qualifier->parts.back());
-        }
+        self().OnWildcard(*wild, scope);
         continue;
       }
       if (const auto* sub = std::get_if<SubqueryExpression>(&expr.payload); sub != nullptr) {
@@ -983,10 +854,199 @@ class RenameTableRewriter {
   }
 
   const SyntaxTree& tree_;
-  std::string_view old_table_;
-  std::string_view new_table_;
+  std::string_view target_table_;
+  std::string_view old_name_;
+  std::string_view new_name_;
   bool force_quote_ = false;
+  bool always_quote_ = false;
   std::vector<SpanReplacement> replacements_{};
+};
+
+class RenameTableRewriter final
+    : public AlterAstRewriterBase<RenameTableRewriter, RenameTableScope> {
+  using Base = AlterAstRewriterBase<RenameTableRewriter, RenameTableScope>;
+  friend Base;
+
+ public:
+  RenameTableRewriter(const SyntaxTree& tree, const RenameTableSpec& spec)
+      // SQLite's renameTableFunc always double-quotes renamed table identifiers cleanly (safe at
+      // all token boundaries, including CREATE TABLE"t" or FROM t"alias").
+      : Base(tree, AlterRenameConfig{
+                       .target_table = spec.old_table,
+                       .old_name = spec.old_table,
+                       .new_name = spec.new_table,
+                       .force_quote = spec.force_quote_new,
+                       .always_quote = true,
+                   }) {}
+
+  [[nodiscard]] Result<std::vector<SpanReplacement>> Rewrite(const SchemaRow& row) {
+    const Statement& stmt = tree_.statement();
+    if (const auto* create_tbl = std::get_if<CreateTableStatement>(&stmt); create_tbl != nullptr) {
+      if (CatalogNamesEqual(row.name, target_table_) && !create_tbl->name.parts.empty()) {
+        AddReplacement(create_tbl->name.parts.back());
+      }
+      for (const ColumnDefinition& col : create_tbl->columns) {
+        for (const ColumnConstraint& c : col.constraints) {
+          if (const auto* fk = std::get_if<ForeignKeyColumnConstraint>(&c.payload); fk != nullptr) {
+            MaybeReplaceSpan(fk->clause.parent_table);
+          }
+        }
+      }
+      for (const TableConstraint& tc : create_tbl->constraints) {
+        if (const auto* fk = std::get_if<ForeignKeyTableConstraint>(&tc.payload); fk != nullptr) {
+          MaybeReplaceSpan(fk->clause.parent_table);
+        }
+      }
+      return std::move(replacements_);
+    }
+
+    if (const auto* create_idx = std::get_if<CreateIndexStatement>(&stmt); create_idx != nullptr) {
+      if (CatalogNamesEqual(row.tbl_name, target_table_) && !create_idx->table.parts.empty()) {
+        AddReplacement(create_idx->table.parts.back());
+        RenameTableScope scope;
+        scope.unaliased_target_visible = true;
+        for (const IndexedTerm& term : create_idx->terms) {
+          WalkExpression(term.expression, scope);
+        }
+        if (create_idx->where.has_value()) {
+          WalkExpression(*create_idx->where, scope);
+        }
+      }
+      return std::move(replacements_);
+    }
+
+    if (const auto* create_view = std::get_if<CreateViewStatement>(&stmt); create_view != nullptr) {
+      if (CatalogNamesEqual(row.type, "view")) {
+        const RenameTableScope root_scope;
+        WalkSelect(tree_.select_query(create_view->query), root_scope);
+      }
+      return std::move(replacements_);
+    }
+
+    if (const auto* create_trig = std::get_if<CreateTriggerStatement>(&stmt);
+        create_trig != nullptr) {
+      if (CatalogNamesEqual(row.tbl_name, target_table_) && !create_trig->target.parts.empty()) {
+        AddReplacement(create_trig->target.parts.back());
+      }
+      RenameTableScope root_scope;
+      root_scope.new_old_pseudo_active = true;
+      WalkTriggerBody(*create_trig, root_scope);
+      return std::move(replacements_);
+    }
+
+    return std::move(replacements_);
+  }
+
+ private:
+  [[nodiscard]] static RenameTableScope MakeSelectChildScope(
+      const RenameTableScope& parent) noexcept {
+    RenameTableScope child;
+    child.parent = &parent;
+    return child;
+  }
+
+  [[nodiscard]] static RenameTableScope MakeDmlChildScope(const RenameTableScope& parent) noexcept {
+    return MakeSelectChildScope(parent);
+  }
+
+  static void ConfigureUpsertScope(RenameTableScope& upsert_scope) noexcept {
+    upsert_scope.excluded_pseudo_active = true;
+  }
+
+  void RegisterCte(const CommonTableExpression& cte, RenameTableScope& scope) {
+    if (const auto n = TryDequote(tree_, cte.name); n.has_value()) {
+      scope.cte_names.push_back(*n);
+    }
+  }
+
+  void OnSelectTailCore(const SelectCore&, RenameTableScope&) noexcept {}
+
+  void WalkOrderByExpr(ExpressionId root, const RenameTableScope& tail_scope) {
+    WalkExpression(root, tail_scope);
+  }
+
+  void OnDmlTargetTable(const QualifiedName& table, bool is_target) {
+    if (is_target) {
+      AddReplacement(table.parts.back());
+    }
+  }
+
+  void OnInsertTargetColumns(std::span<const SourceSpan>, bool) noexcept {}
+
+  void OnUpdateAssignmentTargets(const UpdateAssignment&, bool) noexcept {}
+
+  void PopulateDmlTargetScope(bool is_target, const std::optional<SourceSpan>& alias,
+                              RenameTableScope& target_scope, bool /*is_insert*/) const {
+    if (is_target && !alias.has_value()) {
+      target_scope.unaliased_target_visible = true;
+    } else if (alias.has_value()) {
+      if (const auto a = TryDequote(tree_, *alias);
+          a.has_value() && CatalogNamesEqual(*a, target_table_)) {
+        target_scope.shadowed_by_other_alias = true;
+      }
+    }
+  }
+
+  void CollectFromScope(std::span<const TableSource> sources, const RenameTableScope& lookup_scope,
+                        RenameTableScope& out_scope, bool rewrite_table_names) {
+    for (const TableSource& src : sources) {
+      if (src.subquery.has_value()) {
+        if (rewrite_table_names) {
+          WalkSelect(tree_.select_query(*src.subquery), lookup_scope);
+        }
+        if (src.alias.has_value()) {
+          if (const auto a = TryDequote(tree_, *src.alias);
+              a.has_value() && CatalogNamesEqual(*a, target_table_)) {
+            out_scope.shadowed_by_other_alias = true;
+          }
+        }
+        continue;
+      }
+      if (!src.name.parts.empty()) {
+        const auto tname = TryDequote(tree_, src.name.parts.back());
+        const bool is_cte =
+            src.name.parts.size() == 1U && tname.has_value() && lookup_scope.IsCteName(*tname);
+        const bool is_target = !is_cte && IsMainOrUnqualified(tree_, src.name) &&
+                               tname.has_value() && CatalogNamesEqual(*tname, target_table_);
+        if (is_target) {
+          if (rewrite_table_names) {
+            AddReplacement(src.name.parts.back());
+          }
+          if (!src.alias.has_value()) {
+            out_scope.unaliased_target_visible = true;
+          } else if (const auto a = TryDequote(tree_, *src.alias);
+                     a.has_value() && CatalogNamesEqual(*a, target_table_)) {
+            // Explicit self-alias `FROM t AS t` shadows any outer unaliased `t`!
+            out_scope.shadowed_by_other_alias = true;
+          }
+        } else {
+          if (src.alias.has_value()) {
+            if (const auto a = TryDequote(tree_, *src.alias);
+                a.has_value() && CatalogNamesEqual(*a, target_table_)) {
+              out_scope.shadowed_by_other_alias = true;
+            }
+          } else if (tname.has_value() && CatalogNamesEqual(*tname, target_table_)) {
+            out_scope.shadowed_by_other_alias = true;
+          }
+        }
+      }
+    }
+  }
+
+  void OnIdentifier(const IdentifierExpression& ident, const RenameTableScope& scope) {
+    if (ident.name.parts.size() >= 2U && IsTwoPartOrMainQualified(ident.name.parts) &&
+        scope.ShouldRewriteQualifier(target_table_)) {
+      MaybeReplaceSpan(ident.name.parts[ident.name.parts.size() - 2U]);
+    }
+  }
+
+  void OnWildcard(const WildcardExpression& wild, const RenameTableScope& scope) {
+    if (wild.qualifier.has_value() && !wild.qualifier->parts.empty() &&
+        IsMainOrUnqualified(tree_, *wild.qualifier) &&
+        scope.ShouldRewriteQualifier(target_table_)) {
+      MaybeReplaceSpan(wild.qualifier->parts.back());
+    }
+  }
 };
 
 // ============================================================================
@@ -1094,28 +1154,31 @@ struct RenameColScope {
   }
 };
 
-class RenameColumnRewriter {
+class RenameColumnRewriter final
+    : public AlterAstRewriterBase<RenameColumnRewriter, RenameColScope> {
+  using Base = AlterAstRewriterBase<RenameColumnRewriter, RenameColScope>;
+  friend Base;
+
  public:
   RenameColumnRewriter(const SyntaxTree& tree, const CatalogSnapshot& catalog,
                        const RenameColumnSpec& spec)
-      : tree_(tree),
+      : Base(tree,
+             AlterRenameConfig{
+                 .target_table = spec.target_table,
+                 .old_name = spec.old_col,
+                 .new_name = spec.new_col,
+                 .force_quote = spec.force_quote_new,
+                 .always_quote = false,
+             }),
         catalog_(catalog),
-        spec_(spec),
-        target_table_(spec.target_table),
-        old_col_(spec.old_col),
-        new_col_(spec.new_col),
-        force_quote_(spec.force_quote_new) {}
+        spec_(spec) {}
 
   [[nodiscard]] Result<std::vector<SpanReplacement>> Rewrite(const SchemaRow& row) {
-    const std::string_view row_type = row.type;
-    const std::string_view row_name = row.name;
-    const std::string_view row_tbl_name = row.tbl_name;
     const Statement& stmt = tree_.statement();
     if (const auto* create_tbl = std::get_if<CreateTableStatement>(&stmt); create_tbl != nullptr) {
-      const bool is_target = CatalogNamesEqual(row_name, target_table_);
-      if (is_target) {
+      if (CatalogNamesEqual(row.name, target_table_)) {
         for (const ColumnDefinition& col : create_tbl->columns) {
-          MaybeReplaceColSpan(col.name);
+          MaybeReplaceSpan(col.name);
           for (const ColumnConstraint& c : col.constraints) {
             if (const auto* check = std::get_if<CheckColumnConstraint>(&c.payload);
                 check != nullptr) {
@@ -1142,7 +1205,7 @@ class RenameColumnRewriter {
           } else if (const auto* fk = std::get_if<ForeignKeyTableConstraint>(&tc.payload);
                      fk != nullptr) {
             for (const SourceSpan col_span : fk->columns) {
-              MaybeReplaceColSpan(col_span);
+              MaybeReplaceSpan(col_span);
             }
           }
         }
@@ -1164,7 +1227,7 @@ class RenameColumnRewriter {
     }
 
     if (const auto* create_idx = std::get_if<CreateIndexStatement>(&stmt); create_idx != nullptr) {
-      if (CatalogNamesEqual(row_tbl_name, target_table_)) {
+      if (CatalogNamesEqual(row.tbl_name, target_table_)) {
         for (const IndexedTerm& term : create_idx->terms) {
           WalkIndexedTermExpression(term.expression);
         }
@@ -1176,7 +1239,7 @@ class RenameColumnRewriter {
     }
 
     if (const auto* create_view = std::get_if<CreateViewStatement>(&stmt); create_view != nullptr) {
-      if (CatalogNamesEqual(row_type, "view")) {
+      if (CatalogNamesEqual(row.type, "view")) {
         const RenameColScope root_scope;
         WalkSelect(tree_.select_query(create_view->query), root_scope);
       }
@@ -1185,28 +1248,15 @@ class RenameColumnRewriter {
 
     if (const auto* create_trig = std::get_if<CreateTriggerStatement>(&stmt);
         create_trig != nullptr) {
-      const bool on_target = CatalogNamesEqual(row_tbl_name, target_table_);
+      const bool on_target = CatalogNamesEqual(row.tbl_name, target_table_);
       if (on_target) {
         for (const SourceSpan col_span : create_trig->update_columns) {
-          MaybeReplaceColSpan(col_span);
+          MaybeReplaceSpan(col_span);
         }
       }
       RenameColScope trig_scope;
       trig_scope.allow_new_old_trigger_rows = on_target;
-      if (create_trig->when.has_value()) {
-        WalkExpression(*create_trig->when, trig_scope);
-      }
-      for (const TriggerBodyStatement& body_stmt : create_trig->body) {
-        if (const auto* qid = std::get_if<SelectQueryId>(&body_stmt); qid != nullptr) {
-          WalkSelect(tree_.select_query(*qid), trig_scope);
-        } else if (const auto* ins = std::get_if<InsertStatement>(&body_stmt); ins != nullptr) {
-          WalkInsert(*ins, trig_scope);
-        } else if (const auto* upd = std::get_if<UpdateStatement>(&body_stmt); upd != nullptr) {
-          WalkUpdate(*upd, trig_scope);
-        } else if (const auto* del = std::get_if<DeleteStatement>(&body_stmt); del != nullptr) {
-          WalkDelete(*del, trig_scope);
-        }
-      }
+      WalkTriggerBody(*create_trig, trig_scope);
       return std::move(replacements_);
     }
 
@@ -1214,21 +1264,22 @@ class RenameColumnRewriter {
   }
 
  private:
-  void AddReplacement(SourceSpan span) {
-    replacements_.push_back(SpanReplacement{
-        .begin = span.begin().value(),
-        .end = span.end().value(),
-        .text =
-            FormatReplacementForSpan(tree_.source().bytes(), span, new_col_, force_quote_, false),
-    });
+  [[nodiscard]] static RenameColScope MakeSelectChildScope(const RenameColScope& parent) noexcept {
+    RenameColScope child;
+    child.parent = &parent;
+    child.allow_new_old_trigger_rows = parent.allow_new_old_trigger_rows;
+    child.allow_excluded_qualifier = parent.allow_excluded_qualifier;
+    return child;
   }
 
-  void MaybeReplaceColSpan(SourceSpan span) {
-    const auto decoded = TryDequote(tree_, span);
-    if (decoded.has_value() && CatalogNamesEqual(*decoded, old_col_)) {
-      AddReplacement(span);
-    }
+  [[nodiscard]] static RenameColScope MakeDmlChildScope(const RenameColScope& parent) noexcept {
+    RenameColScope child;
+    child.parent = &parent;
+    child.allow_new_old_trigger_rows = parent.allow_new_old_trigger_rows;
+    return child;
   }
+
+  static void ConfigureUpsertScope(RenameColScope&) noexcept {}
 
   void RewriteForeignKeyParentColumns(const ForeignKeyClause& fk) {
     const auto parent = TryDequote(tree_, fk.parent_table);
@@ -1236,7 +1287,7 @@ class RenameColumnRewriter {
       return;
     }
     for (const SourceSpan col_span : fk.parent_columns) {
-      MaybeReplaceColSpan(col_span);
+      MaybeReplaceSpan(col_span);
     }
   }
 
@@ -1247,7 +1298,7 @@ class RenameColumnRewriter {
     const Expression& expr = tree_.expression(unwrapped);
     if (const auto* lit = std::get_if<LiteralExpression>(&expr.payload);
         lit != nullptr && lit->kind == LiteralKind::String) {
-      MaybeReplaceColSpan(lit->token);
+      MaybeReplaceSpan(lit->token);
       return;
     }
     WalkSchemaColumnExpression(root);
@@ -1261,11 +1312,11 @@ class RenameColumnRewriter {
       const Expression& expr = tree_.expression(id);
       if (const auto* ident = std::get_if<IdentifierExpression>(&expr.payload); ident != nullptr) {
         if (ident->name.parts.size() == 1U) {
-          MaybeReplaceColSpan(ident->name.parts.front());
+          MaybeReplaceSpan(ident->name.parts.front());
         } else if (ident->name.parts.size() == 2U) {
           const auto qual = TryDequote(tree_, ident->name.parts[0]);
           if (qual.has_value() && CatalogNamesEqual(*qual, target_table_)) {
-            MaybeReplaceColSpan(ident->name.parts[1]);
+            MaybeReplaceSpan(ident->name.parts[1]);
           }
         }
         continue;
@@ -1276,31 +1327,82 @@ class RenameColumnRewriter {
 
   [[nodiscard]] bool SourceColumnsContainOld(std::span<const std::string> cols) const noexcept {
     return std::ranges::any_of(
-        cols, [&](const std::string& c) { return CatalogNamesEqual(c, old_col_); });
+        cols, [&](const std::string& c) { return CatalogNamesEqual(c, old_name_); });
   }
 
-  void WalkWithClause(const std::optional<WithClause>& with_clause, RenameColScope& scope) {
-    if (!with_clause.has_value()) {
-      return;
-    }
-    // Always pre-register all sibling CTEs (RECURSIVE is optional in SQLite).
-    for (const CommonTableExpression& cte : with_clause->expressions) {
-      if (const auto n = TryDequote(tree_, cte.name); n.has_value()) {
-        CteInfo info{.name = *n};
-        if (!cte.columns.empty()) {
-          for (const SourceSpan cs : cte.columns) {
-            if (const auto cn = TryDequote(tree_, cs); cn.has_value()) {
-              info.columns.push_back(*cn);
-            }
+  void RegisterCte(const CommonTableExpression& cte, RenameColScope& scope) {
+    if (const auto n = TryDequote(tree_, cte.name); n.has_value()) {
+      CteInfo info{.name = *n};
+      if (!cte.columns.empty()) {
+        for (const SourceSpan cs : cte.columns) {
+          if (const auto cn = TryDequote(tree_, cs); cn.has_value()) {
+            info.columns.push_back(*cn);
           }
-        } else {
-          info.columns = ExtractSelectOutputNames(tree_, tree_.select_query(cte.query), catalog_);
         }
-        scope.ctes.push_back(std::move(info));
+      } else {
+        info.columns = ExtractSelectOutputNames(tree_, tree_.select_query(cte.query), catalog_);
+      }
+      scope.ctes.push_back(std::move(info));
+    }
+  }
+
+  void OnSelectTailCore(const SelectCore& core, RenameColScope& tail_scope) {
+    for (const ResultColumn& rc : core.result_columns) {
+      if (rc.alias.has_value()) {
+        if (const auto a = TryDequote(tree_, *rc.alias); a.has_value()) {
+          tail_scope.result_aliases.push_back(*a);
+        }
       }
     }
-    for (const CommonTableExpression& cte : with_clause->expressions) {
-      WalkSelect(tree_.select_query(cte.query), scope);
+  }
+
+  void WalkOrderByExpr(ExpressionId root, const RenameColScope& tail_scope) {
+    const ExpressionId unwrapped = UnwrapParensAndCollate(tree_, root);
+    const Expression& expr = tree_.expression(unwrapped);
+    if (const auto* ident = std::get_if<IdentifierExpression>(&expr.payload);
+        ident != nullptr && ident->name.parts.size() == 1U) {
+      if (const auto name = TryDequote(tree_, ident->name.parts.front());
+          name.has_value() && tail_scope.MatchesResultAlias(*name)) {
+        // Explicit `AS alias` takes precedence over table column in ORDER BY.
+        return;
+      }
+    }
+    WalkExpression(root, tail_scope);
+  }
+
+  void OnDmlTargetTable(const QualifiedName&, bool) noexcept {}
+
+  void OnInsertTargetColumns(std::span<const SourceSpan> columns, bool is_target) {
+    if (is_target) {
+      for (const SourceSpan col_span : columns) {
+        MaybeReplaceSpan(col_span);
+      }
+    }
+  }
+
+  void OnUpdateAssignmentTargets(const UpdateAssignment& assignment, bool is_target) {
+    if (is_target) {
+      for (std::size_t ci = 0U; ci < assignment.column_count(); ++ci) {
+        MaybeReplaceSpan(assignment.column_span(ci));
+      }
+    }
+  }
+
+  void PopulateDmlTargetScope(bool is_target, const std::optional<SourceSpan>& alias,
+                              RenameColScope& target_scope, bool is_insert) const {
+    if (!is_target) {
+      return;
+    }
+    target_scope.target_in_scope = true;
+    if (is_insert) {
+      target_scope.allow_excluded_qualifier = true;
+    }
+    if (alias.has_value()) {
+      if (const auto a = TryDequote(tree_, *alias); a.has_value()) {
+        target_scope.target_qualifiers.push_back(*a);
+      }
+    } else {
+      target_scope.target_qualifiers.emplace_back(target_table_);
     }
   }
 
@@ -1354,7 +1456,7 @@ class RenameColumnRewriter {
           has_old = SourceColumnsContainOld(cte->columns);
         } else if (tname.has_value()) {
           if (const auto otid = catalog_.FindTable(*tname);
-              otid.has_value() && TableHasColumn(catalog_, *otid, old_col_)) {
+              otid.has_value() && TableHasColumn(catalog_, *otid, old_name_)) {
             has_old = true;
             out_scope.other_qualifier_tables.push_back(*tname);
           } else if (catalog_.FindView(*tname).has_value()) {
@@ -1378,311 +1480,49 @@ class RenameColumnRewriter {
     // Note: SQLite 3.54.0 NEVER rewrites JOIN ... USING(...) column lists (even on self-joins).
   }
 
-  void WalkOrderByExpression(ExpressionId root, const RenameColScope& tail_scope) {
-    const ExpressionId unwrapped = UnwrapParensAndCollate(tree_, root);
-    const Expression& expr = tree_.expression(unwrapped);
-    if (const auto* ident = std::get_if<IdentifierExpression>(&expr.payload);
-        ident != nullptr && ident->name.parts.size() == 1U) {
-      if (const auto name = TryDequote(tree_, ident->name.parts.front());
-          name.has_value() && tail_scope.MatchesResultAlias(*name)) {
-        // Explicit `AS alias` takes precedence over table column in ORDER BY.
-        return;
+  void OnIdentifier(const IdentifierExpression& ident, const RenameColScope& scope) {
+    if (ident.name.parts.size() == 1U) {
+      if (scope.UnqualifiedResolvesToTarget()) {
+        MaybeReplaceSpan(ident.name.parts.front());
       }
-    }
-    WalkExpression(root, tail_scope);
-  }
-
-  void WalkSelect(const SelectStatement& select, const RenameColScope& parent_scope) {
-    RenameColScope with_scope;
-    with_scope.parent = &parent_scope;
-    with_scope.allow_new_old_trigger_rows = parent_scope.allow_new_old_trigger_rows;
-    with_scope.allow_excluded_qualifier = parent_scope.allow_excluded_qualifier;
-    WalkWithClause(select.with_clause, with_scope);
-    WalkQueryCore(select.first, with_scope);
-    for (const CompoundTerm& term : select.compounds) {
-      WalkQueryCore(term.core, with_scope);
-    }
-    RenameColScope tail_scope;
-    tail_scope.parent = &with_scope;
-    tail_scope.allow_new_old_trigger_rows = parent_scope.allow_new_old_trigger_rows;
-    tail_scope.allow_excluded_qualifier = parent_scope.allow_excluded_qualifier;
-    if (const auto* core = std::get_if<SelectCore>(&select.first); core != nullptr) {
-      CollectFromScope(core->from, with_scope, tail_scope, false);
-      for (const ResultColumn& rc : core->result_columns) {
-        if (rc.alias.has_value()) {
-          if (const auto a = TryDequote(tree_, *rc.alias); a.has_value()) {
-            tail_scope.result_aliases.push_back(*a);
-          }
-        }
-      }
-    }
-    for (const OrderingTerm& ord : select.order_by) {
-      WalkOrderByExpression(ord.expression, tail_scope);
-    }
-    if (select.limit.has_value()) {
-      WalkExpression(select.limit->limit, tail_scope);
-      if (select.limit->offset.has_value()) {
-        WalkExpression(*select.limit->offset, tail_scope);
+    } else if (ident.name.parts.size() >= 2U && IsTwoPartOrMainQualified(ident.name.parts)) {
+      const auto qual = TryDequote(tree_, ident.name.parts[ident.name.parts.size() - 2U]);
+      if (qual.has_value() && scope.QualifierMapsToTarget(catalog_, spec_, *qual)) {
+        MaybeReplaceSpan(ident.name.parts.back());
       }
     }
   }
 
-  void WalkQueryCore(const QueryCore& core, const RenameColScope& parent_scope) {
-    if (const auto* vals = std::get_if<ValuesCore>(&core); vals != nullptr) {
-      for (const auto& row : vals->rows) {
-        for (const ExpressionId eid : row) {
-          WalkExpression(eid, parent_scope);
-        }
-      }
-      return;
-    }
-    const auto& sel = std::get<SelectCore>(core);
-    RenameColScope core_scope;
-    core_scope.parent = &parent_scope;
-    core_scope.allow_new_old_trigger_rows = parent_scope.allow_new_old_trigger_rows;
-    core_scope.allow_excluded_qualifier = parent_scope.allow_excluded_qualifier;
-    CollectFromScope(sel.from, parent_scope, core_scope, true);
-    for (const TableSource& src : sel.from) {
-      if (src.on.has_value()) {
-        WalkExpression(*src.on, core_scope);
-      }
-    }
-    for (const ResultColumn& rc : sel.result_columns) {
-      WalkExpression(rc.expression, core_scope);
-    }
-    if (sel.where.has_value()) {
-      WalkExpression(*sel.where, core_scope);
-    }
-    for (const ExpressionId g : sel.group_by) {
-      WalkExpression(g, core_scope);
-    }
-    if (sel.having.has_value()) {
-      WalkExpression(*sel.having, core_scope);
-    }
-    for (const NamedWindowDefinition& win : sel.windows) {
-      WalkWindowSpec(win.specification, core_scope);
-    }
-  }
+  void OnWildcard(const WildcardExpression&, const RenameColScope&) noexcept {}
 
-  void WalkInsert(const InsertStatement& ins, const RenameColScope& parent_scope) {
-    RenameColScope scope;
-    scope.parent = &parent_scope;
-    scope.allow_new_old_trigger_rows = parent_scope.allow_new_old_trigger_rows;
-    WalkWithClause(ins.with_clause, scope);
-    const auto tname =
-        !ins.table.parts.empty() ? TryDequote(tree_, ins.table.parts.back()) : std::nullopt;
-    const bool is_target = IsMainOrUnqualified(tree_, ins.table) && tname.has_value() &&
-                           CatalogNamesEqual(*tname, target_table_);
-    if (is_target) {
-      for (const SourceSpan col_span : ins.columns) {
-        MaybeReplaceColSpan(col_span);
-      }
-    }
-    if (const auto* vals = std::get_if<InsertValuesSource>(&ins.source); vals != nullptr) {
-      for (const ExpressionId eid : vals->values) {
-        WalkExpression(eid, scope);
-      }
-    } else if (const auto* sel = std::get_if<InsertSelectSource>(&ins.source); sel != nullptr) {
-      WalkSelect(tree_.select_query(sel->query), scope);
-    }
-    RenameColScope target_scope;
-    target_scope.parent = &scope;
-    target_scope.allow_new_old_trigger_rows = parent_scope.allow_new_old_trigger_rows;
-    if (is_target) {
-      target_scope.target_in_scope = true;
-      target_scope.allow_excluded_qualifier = true;
-      if (ins.alias.has_value()) {
-        if (const auto a = TryDequote(tree_, *ins.alias); a.has_value()) {
-          target_scope.target_qualifiers.push_back(*a);
-        }
-      } else {
-        target_scope.target_qualifiers.emplace_back(target_table_);
-      }
-    }
-    for (const UpsertClause& u : ins.upserts) {
-      for (const IndexedTerm& term : u.conflict_target) {
-        WalkExpression(term.expression, target_scope);
-      }
-      if (const std::optional<ExpressionId> target_where = u.target_where;
-          target_where.has_value()) {
-        WalkExpression(*target_where, target_scope);
-      }
-      for (const UpdateAssignment& a : u.update_assignments) {
-        if (is_target) {
-          for (std::size_t ci = 0U; ci < a.column_count(); ++ci) {
-            MaybeReplaceColSpan(a.column_span(ci));
-          }
-        }
-        if (!a.tuple_expressions.empty()) {
-          for (const ExpressionId eid : a.tuple_expressions) {
-            WalkExpression(eid, target_scope);
-          }
-        } else {
-          WalkExpression(a.expression, target_scope);
-        }
-      }
-      if (const std::optional<ExpressionId> update_where = u.update_where;
-          update_where.has_value()) {
-        WalkExpression(*update_where, target_scope);
-      }
-    }
-    for (const ResultColumn& rc : ins.returning) {
-      WalkExpression(rc.expression, target_scope);
-    }
-  }
-
-  void WalkUpdate(const UpdateStatement& upd, const RenameColScope& parent_scope) {
-    RenameColScope scope;
-    scope.parent = &parent_scope;
-    scope.allow_new_old_trigger_rows = parent_scope.allow_new_old_trigger_rows;
-    WalkWithClause(upd.with_clause, scope);
-    const auto tname =
-        !upd.table.parts.empty() ? TryDequote(tree_, upd.table.parts.back()) : std::nullopt;
-    const bool is_target = IsMainOrUnqualified(tree_, upd.table) && tname.has_value() &&
-                           CatalogNamesEqual(*tname, target_table_);
-    RenameColScope target_scope;
-    target_scope.parent = &scope;
-    target_scope.allow_new_old_trigger_rows = parent_scope.allow_new_old_trigger_rows;
-    if (is_target) {
-      target_scope.target_in_scope = true;
-      if (upd.alias.has_value()) {
-        if (const auto a = TryDequote(tree_, *upd.alias); a.has_value()) {
-          target_scope.target_qualifiers.push_back(*a);
-        }
-      } else {
-        target_scope.target_qualifiers.emplace_back(target_table_);
-      }
-    }
-    if (!upd.from.empty()) {
-      RenameColScope from_scope;
-      from_scope.parent = &scope;
-      from_scope.allow_new_old_trigger_rows = parent_scope.allow_new_old_trigger_rows;
-      CollectFromScope(upd.from, scope, from_scope, true);
-      CollectFromScope(upd.from, scope, target_scope, false);
-      for (const TableSource& src : upd.from) {
-        if (src.on.has_value()) {
-          WalkExpression(*src.on, from_scope);
-        }
-      }
-    }
-    for (const UpdateAssignment& a : upd.assignments) {
-      if (is_target) {
-        for (std::size_t ci = 0U; ci < a.column_count(); ++ci) {
-          MaybeReplaceColSpan(a.column_span(ci));
-        }
-      }
-      if (!a.tuple_expressions.empty()) {
-        for (const ExpressionId eid : a.tuple_expressions) {
-          WalkExpression(eid, target_scope);
-        }
-      } else {
-        WalkExpression(a.expression, target_scope);
-      }
-    }
-    if (upd.where.has_value()) {
-      WalkExpression(*upd.where, target_scope);
-    }
-    for (const ResultColumn& rc : upd.returning) {
-      WalkExpression(rc.expression, target_scope);
-    }
-  }
-
-  void WalkDelete(const DeleteStatement& del, const RenameColScope& parent_scope) {
-    RenameColScope scope;
-    scope.parent = &parent_scope;
-    scope.allow_new_old_trigger_rows = parent_scope.allow_new_old_trigger_rows;
-    WalkWithClause(del.with_clause, scope);
-    const auto tname =
-        !del.table.parts.empty() ? TryDequote(tree_, del.table.parts.back()) : std::nullopt;
-    const bool is_target = IsMainOrUnqualified(tree_, del.table) && tname.has_value() &&
-                           CatalogNamesEqual(*tname, target_table_);
-    RenameColScope target_scope;
-    target_scope.parent = &scope;
-    target_scope.allow_new_old_trigger_rows = parent_scope.allow_new_old_trigger_rows;
-    if (is_target) {
-      target_scope.target_in_scope = true;
-      if (del.alias.has_value()) {
-        if (const auto a = TryDequote(tree_, *del.alias); a.has_value()) {
-          target_scope.target_qualifiers.push_back(*a);
-        }
-      } else {
-        target_scope.target_qualifiers.emplace_back(target_table_);
-      }
-    }
-    if (del.where.has_value()) {
-      WalkExpression(*del.where, target_scope);
-    }
-    for (const ResultColumn& rc : del.returning) {
-      WalkExpression(rc.expression, target_scope);
-    }
-  }
-
-  void WalkWindowSpec(const WindowSpecification& spec, const RenameColScope& scope) {
-    for (const ExpressionId eid : spec.partition_by) {
-      WalkExpression(eid, scope);
-    }
-    for (const OrderingTerm& ord : spec.order_by) {
-      WalkExpression(ord.expression, scope);
-    }
-    if (spec.frame.has_value()) {
-      if (spec.frame->start.offset.has_value()) {
-        WalkExpression(*spec.frame->start.offset, scope);
-      }
-      if (spec.frame->end.offset.has_value()) {
-        WalkExpression(*spec.frame->end.offset, scope);
-      }
-    }
-  }
-
-  void WalkExpression(ExpressionId root, const RenameColScope& scope) {
-    std::vector<ExpressionId> stack{root};
-    while (!stack.empty()) {
-      const ExpressionId id = stack.back();
-      stack.pop_back();
-      const Expression& expr = tree_.expression(id);
-      if (const auto* ident = std::get_if<IdentifierExpression>(&expr.payload); ident != nullptr) {
-        if (ident->name.parts.size() == 1U) {
-          if (scope.UnqualifiedResolvesToTarget()) {
-            MaybeReplaceColSpan(ident->name.parts.front());
-          }
-        } else if (ident->name.parts.size() >= 2U) {
-          const std::size_t qual_idx = ident->name.parts.size() - 2U;
-          const bool schema_ok =
-              ident->name.parts.size() == 2U || (ident->name.parts.size() == 3U && [&]() {
-                const auto s = TryDequote(tree_, ident->name.parts[0]);
-                return s.has_value() && CatalogNamesEqual(*s, "main");
-              }());
-          if (schema_ok) {
-            const auto qual = TryDequote(tree_, ident->name.parts[qual_idx]);
-            if (qual.has_value() && scope.QualifierMapsToTarget(catalog_, spec_, *qual)) {
-              MaybeReplaceColSpan(ident->name.parts.back());
-            }
-          }
-        }
-        continue;
-      }
-      if (const auto* sub = std::get_if<SubqueryExpression>(&expr.payload); sub != nullptr) {
-        WalkSelect(tree_.select_query(sub->query), scope);
-        continue;
-      }
-      if (const auto* fn = std::get_if<FunctionCallExpression>(&expr.payload); fn != nullptr) {
-        if (fn->over.has_value()) {
-          WalkWindowSpec(*fn->over, scope);
-        }
-      }
-      ForEachDirectExpressionChild(expr, [&](ExpressionId child) { stack.push_back(child); });
-    }
-  }
-
-  const SyntaxTree& tree_;
   const CatalogSnapshot& catalog_;
   RenameColumnSpec spec_;
-  std::string_view target_table_;
-  std::string_view old_col_;
-  std::string_view new_col_;
-  bool force_quote_ = false;
-  std::vector<SpanReplacement> replacements_{};
 };
+
+template <typename MakeRewriter>
+[[nodiscard]] Result<std::optional<std::string>> RewriteSchemaRowSql(const SchemaRow& row,
+                                                                     MakeRewriter&& make_rewriter) {
+  if (!row.sql.has_value()) {
+    return std::optional<std::string>{};
+  }
+  auto parsed = ParseAlterSql(Utf8View{*row.sql}, "error in " + row.type + " " + row.name);
+  if (!parsed.has_value()) {
+    return std::unexpected(std::move(parsed.error()));
+  }
+  auto rewriter = std::forward<MakeRewriter>(make_rewriter)(*parsed);
+  auto repls = rewriter.Rewrite(row);
+  if (!repls.has_value()) {
+    return std::unexpected(std::move(repls.error()));
+  }
+  if (repls->empty()) {
+    return std::optional<std::string>{};
+  }
+  auto updated = ApplySpanReplacements(*row.sql, std::move(*repls));
+  if (!updated.has_value()) {
+    return std::unexpected(std::move(updated.error()));
+  }
+  return std::optional<std::string>{std::move(*updated)};
+}
 
 }  // namespace
 
@@ -1693,51 +1533,15 @@ Status FixSchemaDoubleQuotedStrings(std::vector<SchemaRow>& rows, const CatalogS
 
 Result<std::optional<std::string>> RewriteSqlForRenameTable(const SchemaRow& row,
                                                             const RenameTableSpec& spec) {
-  if (!row.sql.has_value()) {
-    return std::optional<std::string>{};
-  }
-  auto parsed = ParseAlterSql(Utf8View{*row.sql}, "error in " + row.type + " " + row.name);
-  if (!parsed.has_value()) {
-    return std::unexpected(std::move(parsed.error()));
-  }
-  RenameTableRewriter rewriter(*parsed, spec);
-  auto repls = rewriter.Rewrite(row);
-  if (!repls.has_value()) {
-    return std::unexpected(std::move(repls.error()));
-  }
-  if (repls->empty()) {
-    return std::optional<std::string>{};
-  }
-  auto updated = ApplySpanReplacements(*row.sql, std::move(*repls));
-  if (!updated.has_value()) {
-    return std::unexpected(std::move(updated.error()));
-  }
-  return std::optional<std::string>{std::move(*updated)};
+  return RewriteSchemaRowSql(
+      row, [&](const SyntaxTree& parsed) { return RenameTableRewriter{parsed, spec}; });
 }
 
 Result<std::optional<std::string>> RewriteSqlForRenameColumn(const SchemaRow& row,
                                                              const CatalogSnapshot& catalog,
                                                              const RenameColumnSpec& spec) {
-  if (!row.sql.has_value()) {
-    return std::optional<std::string>{};
-  }
-  auto parsed = ParseAlterSql(Utf8View{*row.sql}, "error in " + row.type + " " + row.name);
-  if (!parsed.has_value()) {
-    return std::unexpected(std::move(parsed.error()));
-  }
-  RenameColumnRewriter rewriter(*parsed, catalog, spec);
-  auto repls = rewriter.Rewrite(row);
-  if (!repls.has_value()) {
-    return std::unexpected(std::move(repls.error()));
-  }
-  if (repls->empty()) {
-    return std::optional<std::string>{};
-  }
-  auto updated = ApplySpanReplacements(*row.sql, std::move(*repls));
-  if (!updated.has_value()) {
-    return std::unexpected(std::move(updated.error()));
-  }
-  return std::optional<std::string>{std::move(*updated)};
+  return RewriteSchemaRowSql(
+      row, [&](const SyntaxTree& parsed) { return RenameColumnRewriter{parsed, catalog, spec}; });
 }
 
 }  // namespace modern_sqlite::session_detail::alter_internal
