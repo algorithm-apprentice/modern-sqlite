@@ -870,7 +870,6 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
     if (sql_limit >= 0 && source.size_bytes() > static_cast<std::size_t>(sql_limit)) {
       return std::unexpected(Error::Create(ErrorCode::TooLarge, "statement too long"));
     }
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
     const auto make_cache_key = [&]() noexcept {
       return session_detail::PreparedReadCache::LookupKey{
           .source_sql = source.bytes(),
@@ -882,45 +881,46 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
       };
     };
     std::optional<std::uint64_t> sql_hash;
-    if (!state_->prepared_cache.empty() && state_->authorizer.callback == nullptr &&
-        state_->catalog_initialized && state_->catalog != nullptr &&
-        !state_->coordinator.pending_completion().has_value() && !source.bytes().empty() &&
-        source.bytes().size() <= session_detail::PreparedReadCache::kMaxCachedSqlBytes) {
-      sql_hash = session_detail::PreparedReadCache::HashSql(source.bytes());
-      if (state_->prepared_cache.MightContain(source.bytes(), sql_hash)) {
-        if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
-          return std::unexpected(std::move(cleaned.error()));
-        }
-        if (state_->catalog_initialized && state_->catalog != nullptr &&
-            !state_->coordinator.pending_completion().has_value()) {
-          auto hit = state_->prepared_cache.Lookup(make_cache_key(), state_->limits.vm_limits(),
-                                                   sql_hash, &state_->recycled_vm);
-          if (!hit.has_value()) {
-            return std::unexpected(std::move(hit.error()));
+    if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) {
+      if (!state_->prepared_cache.empty() && state_->authorizer.callback == nullptr &&
+          state_->catalog_initialized && state_->catalog != nullptr &&
+          !state_->coordinator.pending_completion().has_value() && !source.bytes().empty() &&
+          source.bytes().size() <= session_detail::PreparedReadCache::kMaxCachedSqlBytes) {
+        sql_hash = session_detail::PreparedReadCache::HashSql(source.bytes());
+        if (state_->prepared_cache.MightContain(source.bytes(), sql_hash)) {
+          if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
+            return std::unexpected(std::move(cleaned.error()));
           }
-          if (hit->has_value()) {
-            CompiledStatement cached{};
-            cached.execution = std::move((*hit)->execution);
-            cached.parameter_names = std::move((*hit)->parameter_names);
-            cached.cache_slot = (*hit)->slot;
-            WritePrepareOutput out{.statement = std::nullopt,
-                                   .next_offset = ByteOffset{(*hit)->consumed_offset}};
-            if (state_->recycled_statement != nullptr) {
-              auto impl = std::move(state_->recycled_statement);
-              impl->Reinitialize(state_, (*hit)->retained_sql, std::move(cached),
-                                 options.allow_virtual_tables);
-              out.statement.emplace(WriteStatement(std::move(impl)));
-            } else {
-              out.statement.emplace(WriteStatement(std::make_unique<WriteStatement::Impl>(
-                  state_, std::move((*hit)->retained_sql), std::move(cached),
-                  options.allow_virtual_tables)));
+          if (state_->catalog_initialized && state_->catalog != nullptr &&
+              !state_->coordinator.pending_completion().has_value()) {
+            auto hit = state_->prepared_cache.Lookup(make_cache_key(), state_->limits.vm_limits(),
+                                                     sql_hash, &state_->recycled_vm);
+            if (!hit.has_value()) {
+              return std::unexpected(std::move(hit.error()));
             }
-            return out;
+            if (hit->has_value()) {
+              CompiledStatement cached{};
+              cached.execution = std::move((*hit)->execution);
+              cached.parameter_names = std::move((*hit)->parameter_names);
+              cached.cache_slot = (*hit)->slot;
+              WritePrepareOutput out{.statement = std::nullopt,
+                                     .next_offset = ByteOffset{(*hit)->consumed_offset}};
+              if (state_->recycled_statement != nullptr) {
+                auto impl = std::move(state_->recycled_statement);
+                impl->Reinitialize(state_, (*hit)->retained_sql, std::move(cached),
+                                   options.allow_virtual_tables);
+                out.statement.emplace(WriteStatement(std::move(impl)));
+              } else {
+                out.statement.emplace(WriteStatement(std::make_unique<WriteStatement::Impl>(
+                    state_, std::move((*hit)->retained_sql), std::move(cached),
+                    options.allow_virtual_tables)));
+              }
+              return out;
+            }
           }
         }
       }
     }
-#endif
     ParseResult parsed = ParseOneReusing(state_->recycled_syntax_tree, source);
     if (!parsed.has_value()) [[unlikely]] {
       return std::unexpected(ParseFailure(parsed.error()));
@@ -976,17 +976,18 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
       }
       return std::unexpected(std::move(compiled.error()));
     }
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
-    if (state_->authorizer.callback == nullptr && compiled->execution != nullptr &&
-        !compiled->refreshes_catalog && state_->catalog_initialized && state_->catalog != nullptr &&
-        !state_->coordinator.pending_completion().has_value() &&
-        session_detail::PreparedReadCache::IsCacheableReadProgram(*compiled->execution->program)) {
-      compiled->cache_slot = state_->prepared_cache.TryInsert(
-          make_cache_key(), consumed, compiled->execution->registrations,
-          compiled->execution->program, compiled->parameter_names, sql_hash, &state_->recycled_vm,
-          &state_->recycled_program);
+    if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) {
+      if (state_->authorizer.callback == nullptr && compiled->execution != nullptr &&
+          !compiled->refreshes_catalog && state_->catalog_initialized &&
+          state_->catalog != nullptr && !state_->coordinator.pending_completion().has_value() &&
+          session_detail::PreparedReadCache::IsCacheableReadProgram(
+              *compiled->execution->program)) {
+        compiled->cache_slot = state_->prepared_cache.TryInsert(
+            make_cache_key(), consumed, compiled->execution->registrations,
+            compiled->execution->program, compiled->parameter_names, sql_hash, &state_->recycled_vm,
+            &state_->recycled_program);
+      }
     }
-#endif
     std::unique_ptr<WriteStatement::Impl> impl;
     if (state_->recycled_statement != nullptr) {
       impl = std::move(state_->recycled_statement);
