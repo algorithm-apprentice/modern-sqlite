@@ -27,6 +27,21 @@ function(modern_sqlite_set_project_warnings target scope)
     endif()
     if(
       CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+      AND (MODERN_SQLITE_ENABLE_ASAN OR MODERN_SQLITE_ENABLE_UBSAN OR MODERN_SQLITE_ENABLE_TSAN)
+    )
+      # GCC -O1 with sanitizer barriers (especially TSan) blocks dead-branch
+      # elimination after explicit null/engagement guards (GCC PR105562);
+      # non-sanitizer GCC Release builds continue to enforce these as -Werror.
+      list(
+        APPEND warnings
+        -Wno-maybe-uninitialized
+        -Wno-null-dereference
+        -Wno-array-bounds
+        -Wno-stringop-overread
+      )
+    endif()
+    if(
+      CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
       AND DEFINED _MODERN_SQLITE_PGO_MODE
       AND _MODERN_SQLITE_PGO_MODE STREQUAL "USE"
     )

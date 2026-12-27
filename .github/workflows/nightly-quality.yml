@@ -34,8 +34,8 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-nightly-fuzz-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
-          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-nightly-fuzz-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+          key: ccache-v2-${{ runner.os }}-${{ runner.arch }}-nightly-fuzz-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: ccache-v2-${{ runner.os }}-${{ runner.arch }}-nightly-fuzz-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
       - name: Install Clang and Ninja
         shell: bash
         run: sudo apt-get update && sudo apt-get install --yes clang ccache ninja-build
@@ -103,8 +103,10 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
-          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+          key: ccache-v2-${{ runner.os }}-${{ runner.arch }}-nightly-crash-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-v2-${{ runner.os }}-${{ runner.arch }}-nightly-crash-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+            ccache-v2-${{ runner.os }}-${{ runner.arch }}-linux-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .sqllogictest-corpus
@@ -210,8 +212,10 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
-          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+          key: ccache-v2-${{ runner.os }}-${{ runner.arch }}-nightly-ecosystem-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-v2-${{ runner.os }}-${{ runner.arch }}-nightly-ecosystem-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+            ccache-v2-${{ runner.os }}-${{ runner.arch }}-linux-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
       - name: Install build tools and Python venv
         shell: bash
         run: sudo apt-get update && sudo apt-get install --yes ccache ninja-build python3-venv
@@ -263,8 +267,8 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-coverage-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
-          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-coverage-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+          key: ccache-v2-${{ runner.os }}-${{ runner.arch }}-nightly-coverage-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: ccache-v2-${{ runner.os }}-${{ runner.arch }}-nightly-coverage-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
       - name: Install Clang, LLVM coverage tools, and Ninja
         shell: bash
         run: sudo apt-get update && sudo apt-get install --yes clang llvm ccache ninja-build
@@ -324,8 +328,10 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/ccache
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
-          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+          key: ccache-v2-${{ runner.os }}-${{ runner.arch }}-nightly-perf-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-v2-${{ runner.os }}-${{ runner.arch }}-nightly-perf-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+            ccache-v2-${{ runner.os }}-${{ runner.arch }}-linux-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -394,6 +400,18 @@ jobs:
             --sqlite-c "$GITHUB_WORKSPACE/.cache/sqlite-build/sqlite3.c" \
             --sqlite-h "$GITHUB_WORKSPACE/.cache/sqlite-build/sqlite3.h" \
             --output build/nightly-perf/read
+      - name: Run benchmark CLI smoke contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build --preset benchmark --parallel 4 --target \
+            modern_sqlite_index_benchmark \
+            modern_sqlite_order_by_benchmark \
+            modern_sqlite_distinct_compound_benchmark \
+            modern_sqlite_aggregate_benchmark \
+            modern_sqlite_preparation_benchmark
+          ctest --test-dir build/benchmark --parallel 4 --output-on-failure \
+            -R '^performance\.((read|index|write|order_by|distinct_compound|aggregate)_benchmark_cli|preparation_benchmark_contract)$'
       - name: Publish performance trend summary
         shell: bash
         run: |
@@ -452,3 +470,41 @@ jobs:
         if: always()
         shell: bash
         run: ccache --show-stats
+
+  full-clang-tidy:
+    name: Full Production clang-tidy (clang-22)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      CC: clang-22
+      CXX: clang++-22
+      CXXFLAGS: -stdlib=libc++
+      LDFLAGS: -stdlib=libc++
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .quality-tools
+          key: quality-clang-format-23.1.2-ubuntu-26.04
+      - name: Install quality tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes clang-22 clang-tidy-22 libc++-22-dev libc++abi-22-dev ninja-build python3-venv
+          if [ ! -x .quality-tools/bin/clang-format ]; then
+            python3 -m venv .quality-tools
+            .quality-tools/bin/pip install --quiet clang-format==23.1.2
+          fi
+          echo "$PWD/.quality-tools/bin" >> "$GITHUB_PATH"
+      - name: Configure and build full clang-tidy suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/check_engineering_discipline.py
+          cmake --preset clang-tidy \
+            -DMODERN_SQLITE_CLANG_FORMAT_EXECUTABLE="$PWD/.quality-tools/bin/clang-format" \
+            -DMODERN_SQLITE_CLANG_TIDY_EXECUTABLE="$(command -v clang-tidy-22)"
+          cmake --build --preset clang-tidy --parallel 4 --target \
+            modern_sqlite modern_sqlite_instrumentation
+          cmake --build --preset clang-tidy --target check-format
