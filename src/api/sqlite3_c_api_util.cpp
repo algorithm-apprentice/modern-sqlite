@@ -867,16 +867,14 @@ sqlite3_value* sqlite3_value_dup(const sqlite3_value* value) {
   if (value == nullptr) {
     return nullptr;
   }
-  try {
+  return RunCAbiValue<sqlite3_value*>(nullptr, nullptr, [&]() -> sqlite3_value* {
     auto dup = std::make_unique<sqlite3_value>();
     // Per SQLite 3.54.0 vdbeapi.c: sqlite3_value_dup() strips pointer payloads to prevent
     // dangling xDestroy pointers outliving sqlite3_close() / xDlClose().
     dup->value = value->value.has_pointer() ? SqlValue{} : value->value.Clone();
     dup->protected_value = true;
     return dup.release();
-  } catch (const std::bad_alloc&) {
-    return nullptr;
-  }
+  });
 }
 
 void sqlite3_value_free(sqlite3_value* value) {  // NOLINT(misc-const-correctness)
@@ -919,8 +917,8 @@ void sqlite3_result_double(sqlite3_context* ctx, double value) {
 
 void sqlite3_result_text(sqlite3_context* ctx, const char* value, int nByte,
                          sqlite3_destructor_type destructor) {
+  const ScopedCustomDestructor destroy_guard{destructor, value};
   if (ctx == nullptr) {
-    InvokeCustomDestructor(destructor, value);
     return;
   }
   if (value == nullptr) {
@@ -929,18 +927,14 @@ void sqlite3_result_text(sqlite3_context* ctx, const char* value, int nByte,
   }
   const std::size_t len = nByte < 0 ? std::strlen(value) : static_cast<std::size_t>(nByte);
   if (len > MaxValueBytesForDb(ctx->db)) {
-    InvokeCustomDestructor(destructor, value);
     sqlite3_result_error_toobig(ctx);
     return;
   }
-  try {
+  RunCAbiContextVoid(ctx, [&]() {
     ctx->result = SqlValue::Text(std::string{value, len});
     ctx->error_code = SQLITE_OK;
     ctx->error_message.clear();
-  } catch (const std::bad_alloc&) {
-    sqlite3_result_error_nomem(ctx);
-  }
-  InvokeCustomDestructor(destructor, value);
+  });
 }
 
 void sqlite3_result_text16(sqlite3_context* ctx, const void* value, int nByte,
@@ -990,16 +984,15 @@ void sqlite3_result_text16be(sqlite3_context* ctx, const void* value, int nByte,
 
 void sqlite3_result_text64(sqlite3_context* ctx, const char* value, sqlite3_uint64 nByte,
                            sqlite3_destructor_type destructor, unsigned char encoding) {
+  const ScopedCustomDestructor destroy_guard{destructor, value};
   std::optional<Utf16ByteOrder> utf16_order;
   if (!DecodeTextEncodingByte(encoding, utf16_order)) {
-    InvokeCustomDestructor(destructor, value);
     if (ctx != nullptr) {
       sqlite3_result_error(ctx, "unsupported text encoding", -1);
     }
     return;
   }
   if (ctx == nullptr) {
-    InvokeCustomDestructor(destructor, value);
     return;
   }
   if (value == nullptr) {
@@ -1008,18 +1001,16 @@ void sqlite3_result_text64(sqlite3_context* ctx, const char* value, sqlite3_uint
   }
   const sqlite3_uint64 max_bytes = MaxValueBytesForDb(ctx->db);
   if (nByte > max_bytes) {
-    InvokeCustomDestructor(destructor, value);
     sqlite3_result_error_toobig(ctx);
     return;
   }
-  try {
+  RunCAbiContextVoid(ctx, [&]() {
     std::string text;
     if (utf16_order.has_value()) {
       const auto raw_bytes = std::span<const std::byte>{reinterpret_cast<const std::byte*>(value),
                                                         static_cast<std::size_t>(nByte)};
       text = Utf16ToUtf8(raw_bytes, *utf16_order);
       if (text.size() > max_bytes) {
-        InvokeCustomDestructor(destructor, value);
         sqlite3_result_error_toobig(ctx);
         return;
       }
@@ -1029,10 +1020,7 @@ void sqlite3_result_text64(sqlite3_context* ctx, const char* value, sqlite3_uint
     ctx->result = SqlValue::Text(std::move(text));
     ctx->error_code = SQLITE_OK;
     ctx->error_message.clear();
-  } catch (const std::bad_alloc&) {
-    sqlite3_result_error_nomem(ctx);
-  }
-  InvokeCustomDestructor(destructor, value);
+  });
 }
 
 void sqlite3_result_blob(sqlite3_context* ctx, const void* value, int nByte,
@@ -1055,8 +1043,8 @@ void sqlite3_result_blob(sqlite3_context* ctx, const void* value, int nByte,
 
 void sqlite3_result_blob64(sqlite3_context* ctx, const void* value, sqlite3_uint64 nByte,
                            sqlite3_destructor_type destructor) {
+  const ScopedCustomDestructor destroy_guard{destructor, value};
   if (ctx == nullptr) {
-    InvokeCustomDestructor(destructor, value);
     return;
   }
   if (value == nullptr) {
@@ -1064,11 +1052,10 @@ void sqlite3_result_blob64(sqlite3_context* ctx, const void* value, sqlite3_uint
     return;
   }
   if (nByte > MaxValueBytesForDb(ctx->db)) {
-    InvokeCustomDestructor(destructor, value);
     sqlite3_result_error_toobig(ctx);
     return;
   }
-  try {
+  RunCAbiContextVoid(ctx, [&]() {
     const auto len = static_cast<std::size_t>(nByte);
     ByteBuffer buf{ByteCount{len}};
     if (len > 0U) {
@@ -1077,10 +1064,7 @@ void sqlite3_result_blob64(sqlite3_context* ctx, const void* value, sqlite3_uint
     ctx->result = SqlValue::Blob(std::move(buf));
     ctx->error_code = SQLITE_OK;
     ctx->error_message.clear();
-  } catch (const std::bad_alloc&) {
-    sqlite3_result_error_nomem(ctx);
-  }
-  InvokeCustomDestructor(destructor, value);
+  });
 }
 
 void sqlite3_result_zeroblob(sqlite3_context* ctx, int n) {
@@ -1096,17 +1080,14 @@ int sqlite3_result_zeroblob64(sqlite3_context* ctx, sqlite3_uint64 n) {
     sqlite3_result_error_toobig(ctx);
     return SQLITE_TOOBIG;
   }
-  try {
+  return RunCAbiContextRc(ctx, [&]() -> int {
     ByteBuffer buf{ByteCount{static_cast<std::size_t>(n)}};
     std::ranges::fill(buf.mutable_view(), std::byte{0});
     ctx->result = SqlValue::Blob(std::move(buf));
     ctx->error_code = SQLITE_OK;
     ctx->error_message.clear();
     return SQLITE_OK;
-  } catch (const std::bad_alloc&) {
-    sqlite3_result_error_nomem(ctx);
-    return SQLITE_NOMEM;
-  }
+  });
 }
 
 void sqlite3_result_value(sqlite3_context* ctx,
@@ -1118,13 +1099,11 @@ void sqlite3_result_value(sqlite3_context* ctx,
     sqlite3_result_null(ctx);
     return;
   }
-  try {
+  RunCAbiContextVoid(ctx, [&]() {
     ctx->result = value->value.Clone();
     ctx->error_code = SQLITE_OK;
     ctx->error_message.clear();
-  } catch (const std::bad_alloc&) {
-    sqlite3_result_error_nomem(ctx);
-  }
+  });
 }
 
 void sqlite3_result_subtype(sqlite3_context* ctx, unsigned int subtype) {
@@ -1143,13 +1122,10 @@ void sqlite3_result_error(sqlite3_context* ctx, const char* msg, int nByte) {
     ctx->error_message.clear();
     return;
   }
-  try {
+  RunCAbiContextVoid(ctx, [&]() {
     const std::size_t len = nByte < 0 ? std::strlen(msg) : static_cast<std::size_t>(nByte);
     ctx->error_message.assign(msg, len);
-  } catch (const std::bad_alloc&) {
-    ctx->error_code = SQLITE_NOMEM;
-    ctx->error_message.clear();
-  }
+  });
 }
 
 void sqlite3_result_error16(sqlite3_context* ctx, const void* msg, int nByte) {
@@ -1161,15 +1137,12 @@ void sqlite3_result_error16(sqlite3_context* ctx, const void* msg, int nByte) {
     ctx->error_message.clear();
     return;
   }
-  try {
+  RunCAbiContextVoid(ctx, [&]() {
     const std::size_t raw_len = MeasureUtf16Bytes(msg, nByte);
     const auto raw_bytes =
         std::span<const std::byte>{reinterpret_cast<const std::byte*>(msg), raw_len};
     ctx->error_message = Utf16ToUtf8(raw_bytes, Utf16ByteOrder::Native);
-  } catch (const std::bad_alloc&) {
-    ctx->error_code = SQLITE_NOMEM;
-    ctx->error_message.clear();
-  }
+  });
 }
 
 void sqlite3_result_error_code(sqlite3_context* ctx, int code) {
@@ -1209,20 +1182,17 @@ void* sqlite3_aggregate_context(sqlite3_context* ctx, int nBytes) {
     return nullptr;
   }
   auto& storage = *ctx->agg_storage;
-  if (!storage.has_value()) {
-    if (nBytes <= 0) {
-      return nullptr;
-    }
-    try {
+  return RunCAbiContextValue<void*>(ctx, nullptr, [&]() -> void* {
+    if (!storage.has_value()) {
+      if (nBytes <= 0) {
+        return nullptr;
+      }
       ByteBuffer buf{ByteCount{static_cast<std::size_t>(nBytes)}};
       std::ranges::fill(buf.mutable_view(), std::byte{0});
       storage.emplace(std::move(buf));
-    } catch (const std::bad_alloc&) {
-      sqlite3_result_error_nomem(ctx);
-      return nullptr;
     }
-  }
-  return storage->empty() ? nullptr : static_cast<void*>(storage->mutable_view().data());
+    return storage->empty() ? nullptr : static_cast<void*>(storage->mutable_view().data());
+  });
 }
 
 void* sqlite3_get_auxdata(sqlite3_context* ctx, int iArg) {  // NOLINT(misc-const-correctness)
@@ -1238,30 +1208,25 @@ void* sqlite3_get_auxdata(sqlite3_context* ctx, int iArg) {  // NOLINT(misc-cons
 }
 
 void sqlite3_set_auxdata(sqlite3_context* ctx, int iArg, void* pAux, void (*xDelete)(void*)) {
+  ScopedCAbiDestroy destroy_guard{pAux != nullptr ? xDelete : nullptr, pAux};
   if (ctx == nullptr || iArg < 0) {
-    if (xDelete != nullptr && pAux != nullptr) {
-      xDelete(pAux);
-    }
     return;
   }
   for (auto& entry : ctx->auxdata) {
     if (entry.arg_index == iArg) {
       void* const old_ptr = std::exchange(entry.ptr, pAux);
       void (*const old_destroy)(void*) = std::exchange(entry.destroy, xDelete);
+      destroy_guard.Disarm();
       if (old_destroy != nullptr && old_ptr != nullptr) {
         old_destroy(old_ptr);
       }
       return;
     }
   }
-  try {
+  RunCAbiContextVoid(ctx, [&]() {
     ctx->auxdata.emplace_back(iArg, pAux, xDelete);
-  } catch (const std::bad_alloc&) {
-    if (xDelete != nullptr && pAux != nullptr) {
-      xDelete(pAux);
-    }
-    sqlite3_result_error_nomem(ctx);
-  }
+    destroy_guard.Disarm();
+  });
 }
 
 int sqlite3_complete(const char* sql) {

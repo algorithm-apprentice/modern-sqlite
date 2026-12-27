@@ -527,7 +527,7 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
   MarkLibraryInitialized();
 
   std::unique_ptr<sqlite3> db;
-  try {
+  const int alloc_rc = RunCAbiRc(nullptr, [&]() -> int {
     db = std::make_unique<sqlite3>();
     const auto uflags_mutex = static_cast<unsigned int>(flags);
     const int mode = GlobalThreadingMode();
@@ -538,90 +538,71 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
         (req_fullmutex || mode == SQLITE_CONFIG_SERIALIZED)) {
       db->mutex = std::make_unique<sqlite3_mutex>(true, false);
     }
-  } catch (const std::bad_alloc&) {
-    return SQLITE_NOMEM;
-  } catch (const std::length_error&) {
-    return SQLITE_NOMEM;
-  } catch (...) {
-    return SQLITE_INTERNAL;
+    return SQLITE_OK;
+  });
+  if (alloc_rc != SQLITE_OK) {
+    return alloc_rc;
   }
 
-  const auto uflags = static_cast<unsigned int>(flags);
-  const bool req_readonly = (uflags & static_cast<unsigned int>(SQLITE_OPEN_READONLY)) != 0U;
-  const bool req_readwrite = (uflags & static_cast<unsigned int>(SQLITE_OPEN_READWRITE)) != 0U;
-  const bool req_create = (uflags & static_cast<unsigned int>(SQLITE_OPEN_CREATE)) != 0U;
-  const bool req_memory = (uflags & static_cast<unsigned int>(SQLITE_OPEN_MEMORY)) != 0U;
-  const bool req_uri =
-      (uflags & static_cast<unsigned int>(SQLITE_OPEN_URI)) != 0U || DefaultUriEnabled();
+  const int open_rc = RunCAbiRc(db.get(), [&]() -> int {
+    const auto uflags = static_cast<unsigned int>(flags);
+    const bool req_readonly = (uflags & static_cast<unsigned int>(SQLITE_OPEN_READONLY)) != 0U;
+    const bool req_readwrite = (uflags & static_cast<unsigned int>(SQLITE_OPEN_READWRITE)) != 0U;
+    const bool req_create = (uflags & static_cast<unsigned int>(SQLITE_OPEN_CREATE)) != 0U;
+    const bool req_memory = (uflags & static_cast<unsigned int>(SQLITE_OPEN_MEMORY)) != 0U;
+    const bool req_uri =
+        (uflags & static_cast<unsigned int>(SQLITE_OPEN_URI)) != 0U || DefaultUriEnabled();
 
-  if ((req_readonly && req_readwrite) || (!req_readonly && !req_readwrite) ||
-      (req_readonly && req_create)) {
-    db->SetError(SQLITE_MISUSE, "invalid flags passed to open_v2");
-    *ppDb = db.release();
-    return SQLITE_MISUSE;
-  }
-
-  ParsedOpenTarget target{
-      .path = {},
-      .read_only = req_readonly,
-      .create_if_missing = req_create,
-      .in_memory = req_memory,
-  };
-  const std::string_view raw_name =
-      filename != nullptr ? std::string_view{filename} : std::string_view{};
-  if (req_uri && raw_name.starts_with("file:")) {
-    const int uri_rc = ParseUriFilename(raw_name, target);
-    if (uri_rc != SQLITE_OK) {
-      db->SetError(uri_rc, uri_rc == SQLITE_NOMEM ? std::string_view{"out of memory"}
-                                                  : std::string_view{"invalid database URI"});
-      *ppDb = db.release();
-      return uri_rc;
+    if ((req_readonly && req_readwrite) || (!req_readonly && !req_readwrite) ||
+        (req_readonly && req_create)) {
+      db->SetError(SQLITE_MISUSE, "invalid flags passed to open_v2");
+      return SQLITE_MISUSE;
     }
-  } else {
-    try {
+
+    ParsedOpenTarget target{
+        .path = {},
+        .read_only = req_readonly,
+        .create_if_missing = req_create,
+        .in_memory = req_memory,
+    };
+    const std::string_view raw_name =
+        filename != nullptr ? std::string_view{filename} : std::string_view{};
+    if (req_uri && raw_name.starts_with("file:")) {
+      const int uri_rc = ParseUriFilename(raw_name, target);
+      if (uri_rc != SQLITE_OK) {
+        db->SetError(uri_rc, uri_rc == SQLITE_NOMEM ? std::string_view{"out of memory"}
+                                                    : std::string_view{"invalid database URI"});
+        return uri_rc;
+      }
+    } else {
       target.path.assign(raw_name);
-    } catch (const std::bad_alloc&) {
-      db->SetError(SQLITE_NOMEM, "out of memory");
-      *ppDb = db.release();
-      return SQLITE_NOMEM;
-    } catch (const std::length_error&) {
-      db->SetError(SQLITE_NOMEM, "out of memory");
-      *ppDb = db.release();
-      return SQLITE_NOMEM;
-    } catch (...) {
-      db->SetError(SQLITE_INTERNAL, "internal error");
-      *ppDb = db.release();
-      return SQLITE_INTERNAL;
+      if (target.path.empty() || target.path == ":memory:") {
+        target.in_memory = true;
+      }
     }
-    if (target.path.empty() || target.path == ":memory:") {
-      target.in_memory = true;
+
+    const char* requested_vfs_name = !target.uri_vfs.empty()
+                                         ? target.uri_vfs.c_str()
+                                         : ((zVfs != nullptr && zVfs[0] != '\0') ? zVfs : nullptr);
+    sqlite3_vfs* selected_vfs = sqlite3_vfs_find(requested_vfs_name);
+    if (selected_vfs == nullptr && requested_vfs_name != nullptr &&
+        AsciiCaseInsensitiveEqual(requested_vfs_name, "default")) {
+      selected_vfs = sqlite3_vfs_find(nullptr);
     }
-  }
+    if (selected_vfs == nullptr) {
+      db->SetError(SQLITE_ERROR, "no such vfs");
+      return SQLITE_ERROR;
+    }
 
-  const char* requested_vfs_name = !target.uri_vfs.empty()
-                                       ? target.uri_vfs.c_str()
-                                       : ((zVfs != nullptr && zVfs[0] != '\0') ? zVfs : nullptr);
-  sqlite3_vfs* selected_vfs = sqlite3_vfs_find(requested_vfs_name);
-  if (selected_vfs == nullptr && requested_vfs_name != nullptr &&
-      AsciiCaseInsensitiveEqual(requested_vfs_name, "default")) {
-    selected_vfs = sqlite3_vfs_find(nullptr);
-  }
-  if (selected_vfs == nullptr) {
-    db->SetError(SQLITE_ERROR, "no such vfs");
-    *ppDb = db.release();
-    return SQLITE_ERROR;
-  }
+    const std::string_view effective_path =
+        target.in_memory ? std::string_view{":memory:"} : std::string_view{target.path};
 
-  const std::string_view effective_path =
-      target.in_memory ? std::string_view{":memory:"} : std::string_view{target.path};
+    WriteSessionOptions options;
+    options.read_only = target.read_only;
+    options.create_if_missing = target.create_if_missing;
 
-  WriteSessionOptions options;
-  options.read_only = target.read_only;
-  options.create_if_missing = target.create_if_missing;
-
-  Result<WriteSession> opened = std::unexpected(Error::Internal("uninitialized"));
-  std::shared_ptr<CAbiMainFileSlot> main_file_slot;
-  try {
+    Result<WriteSession> opened = std::unexpected(Error::Internal("uninitialized"));
+    std::shared_ptr<CAbiMainFileSlot> main_file_slot;
     if (!target.in_memory && !IsBuiltinDefaultVfs(selected_vfs)) {
       std::string uri_for_vfs = EncodeSqliteUriFilename(effective_path, target.uri_params);
       main_file_slot = std::make_shared<CAbiMainFileSlot>();
@@ -635,37 +616,22 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
     } else {
       opened = WriteSession::Open(effective_path, options);
     }
-  } catch (const std::bad_alloc&) {
-    db->SetError(SQLITE_NOMEM, "out of memory");
-    *ppDb = db.release();
-    return SQLITE_NOMEM;
-  } catch (const std::length_error&) {
-    db->SetError(SQLITE_NOMEM, "out of memory");
-    *ppDb = db.release();
-    return SQLITE_NOMEM;
-  } catch (...) {
-    db->SetError(SQLITE_INTERNAL, "internal error");
-    *ppDb = db.release();
-    return SQLITE_INTERNAL;
-  }
-  const bool ext_res = (uflags & static_cast<unsigned int>(SQLITE_OPEN_EXRESCODE)) != 0U;
-  db->extended_result_codes = ext_res;
-  if (!opened.has_value()) {
-    int rc = MapErrorCode(opened.error().code());
-    const bool is_dir =
-        opened.error().message().find("directories cannot be opened") != std::string_view::npos;
-    if (rc != SQLITE_NOMEM && rc != SQLITE_MISUSE) {
-      rc = is_dir ? SQLITE_CANTOPEN_ISDIR : SQLITE_CANTOPEN;
+    const bool ext_res = (uflags & static_cast<unsigned int>(SQLITE_OPEN_EXRESCODE)) != 0U;
+    db->extended_result_codes = ext_res;
+    if (!opened.has_value()) {
+      int rc = MapErrorCode(opened.error().code());
+      const bool is_dir =
+          opened.error().message().find("directories cannot be opened") != std::string_view::npos;
+      if (rc != SQLITE_NOMEM && rc != SQLITE_MISUSE) {
+        rc = is_dir ? SQLITE_CANTOPEN_ISDIR : SQLITE_CANTOPEN;
+      }
+      const int primary_rc = static_cast<int>(static_cast<unsigned int>(rc) & 0xFFU);
+      db->SetError(rc, primary_rc == SQLITE_CANTOPEN
+                           ? std::string_view{"unable to open database file"}
+                           : opened.error().message());
+      return ext_res ? rc : primary_rc;
     }
-    const int primary_rc = static_cast<int>(static_cast<unsigned int>(rc) & 0xFFU);
-    db->SetError(rc, primary_rc == SQLITE_CANTOPEN
-                         ? std::string_view{"unable to open database file"}
-                         : opened.error().message());
-    *ppDb = db.release();
-    return ext_res ? rc : primary_rc;
-  }
 
-  try {
     db->filename.assign(opened->path());
     db->active_vfs = selected_vfs;
     db->custom_main_file = std::move(main_file_slot);
@@ -676,27 +642,16 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
       db->uri_filename_buf = EncodeSqliteUriFilename(db->filename, target.uri_params);
       RegisterUriFilename(db->uri_filename_buf.c_str(), db->uri_filename_buf.size());
     }
-  } catch (const std::bad_alloc&) {
-    db->SetError(SQLITE_NOMEM, "out of memory");
-    *ppDb = db.release();
-    return SQLITE_NOMEM;
-  } catch (const std::length_error&) {
-    db->SetError(SQLITE_NOMEM, "out of memory");
-    *ppDb = db.release();
-    return SQLITE_NOMEM;
-  } catch (...) {
-    db->SetError(SQLITE_INTERNAL, "internal error");
-    *ppDb = db.release();
-    return SQLITE_INTERNAL;
-  }
-  db->session.emplace(std::move(*opened));
-  db->SetOk();
-  const int auto_rc = InvokeAutoExtensions(db.get());
+    db->session.emplace(std::move(*opened));
+    db->SetOk();
+    const int auto_rc = InvokeAutoExtensions(db.get());
+    if (auto_rc != SQLITE_OK) {
+      return ext_res ? auto_rc : static_cast<int>(static_cast<unsigned int>(auto_rc) & 0xFFU);
+    }
+    return SQLITE_OK;
+  });
   *ppDb = db.release();
-  if (auto_rc != SQLITE_OK) {
-    return ext_res ? auto_rc : static_cast<int>(static_cast<unsigned int>(auto_rc) & 0xFFU);
-  }
-  return SQLITE_OK;
+  return open_rc;
 }
 
 int sqlite3_close(sqlite3* db) {
@@ -1071,6 +1026,8 @@ int sqlite3_get_table(sqlite3* db, const char* zSql, char*** pazResult,
       } catch (const std::length_error&) {
         acc->oom = true;
         return 1;
+      } catch (...) {
+        return 1;
       }
     };
 
@@ -1175,59 +1132,50 @@ int sqlite3_create_function_v2(sqlite3* db, const char* zFunctionName,
                                void (*xStep)(sqlite3_context*, int, sqlite3_value**),
                                void (*xFinal)(sqlite3_context*), void (*xDestroy)(void*)) {
   const PinnedDbLockGuard lock{db};
-  bool destroy_owned_by_holder = false;
-  const auto fail = [&](int rc, std::string_view msg) -> int {
-    if (!destroy_owned_by_holder && xDestroy != nullptr) {
-      xDestroy(pApp);
+  ScopedCAbiDestroy destroy_guard{xDestroy, pApp};
+  return RunCAbiRc(db, [&]() -> int {
+    auto* const session = GetUsableSession(db);
+    if (session == nullptr) {
+      SetDbCAbiError(db, SQLITE_MISUSE, "invalid database handle");
+      return SQLITE_MISUSE;
     }
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(rc, msg);
+    const int max_fn_args = session->Limit(WriteSession::LimitId::FunctionArg, -1);
+    if (zFunctionName == nullptr || zFunctionName[0] == '\0' || nArg < -1 || nArg > max_fn_args) {
+      SetDbCAbiError(db, SQLITE_MISUSE, "invalid function name or argument count");
+      return SQLITE_MISUSE;
     }
-    return rc;
-  };
-
-  auto* const session = GetUsableSession(db);
-  if (session == nullptr) {
-    return fail(SQLITE_MISUSE, "invalid database handle");
-  }
-  const int max_fn_args = session->Limit(WriteSession::LimitId::FunctionArg, -1);
-  if (zFunctionName == nullptr || zFunctionName[0] == '\0' || nArg < -1 || nArg > max_fn_args) {
-    return fail(SQLITE_MISUSE, "invalid function name or argument count");
-  }
-  const unsigned int enc = static_cast<unsigned int>(eTextRep) & 0x0FU;
-  const unsigned int base_enc = enc & ~static_cast<unsigned int>(SQLITE_UTF16_ALIGNED);
-  if (base_enc > static_cast<unsigned int>(SQLITE_ANY)) {
-    return fail(SQLITE_MISUSE, "unsupported function text encoding");
-  }
-  const bool has_scalar = xFunc != nullptr;
-  const bool has_step = xStep != nullptr;
-  const bool has_final = xFinal != nullptr;
-  if ((has_scalar && (has_step || has_final)) || (has_step != has_final)) {
-    return fail(SQLITE_MISUSE, "invalid function callback combination");
-  }
-
-  const FunctionArity arity =
-      nArg < 0 ? FunctionArity::AtLeast(0U) : FunctionArity::Exact(static_cast<std::size_t>(nArg));
-  const FunctionDeterminism determinism =
-      (static_cast<unsigned int>(eTextRep) & static_cast<unsigned int>(SQLITE_DETERMINISTIC)) != 0U
-          ? FunctionDeterminism::Deterministic
-          : FunctionDeterminism::NonDeterministic;
-
-  if (!has_scalar && !has_step) {
-    auto removed = session->RemoveFunction(zFunctionName, arity);
-    if (xDestroy != nullptr) {
-      xDestroy(pApp);
+    const unsigned int enc = static_cast<unsigned int>(eTextRep) & 0x0FU;
+    const unsigned int base_enc = enc & ~static_cast<unsigned int>(SQLITE_UTF16_ALIGNED);
+    if (base_enc > static_cast<unsigned int>(SQLITE_ANY)) {
+      SetDbCAbiError(db, SQLITE_MISUSE, "unsupported function text encoding");
+      return SQLITE_MISUSE;
     }
-    if (!removed.has_value()) {
-      const int rc = MapErrorCode(removed.error().code());
-      db->SetError(rc, removed.error().message());
-      return rc;
+    const bool has_scalar = xFunc != nullptr;
+    const bool has_step = xStep != nullptr;
+    const bool has_final = xFinal != nullptr;
+    if ((has_scalar && (has_step || has_final)) || (has_step != has_final)) {
+      SetDbCAbiError(db, SQLITE_MISUSE, "invalid function callback combination");
+      return SQLITE_MISUSE;
     }
-    db->SetOk();
-    return SQLITE_OK;
-  }
 
-  try {
+    const FunctionArity arity = nArg < 0 ? FunctionArity::AtLeast(0U)
+                                         : FunctionArity::Exact(static_cast<std::size_t>(nArg));
+    const FunctionDeterminism determinism = (static_cast<unsigned int>(eTextRep) &
+                                             static_cast<unsigned int>(SQLITE_DETERMINISTIC)) != 0U
+                                                ? FunctionDeterminism::Deterministic
+                                                : FunctionDeterminism::NonDeterministic;
+
+    if (!has_scalar && !has_step) {
+      auto removed = session->RemoveFunction(zFunctionName, arity);
+      if (!removed.has_value()) {
+        const int rc = MapErrorCode(removed.error().code());
+        db->SetError(rc, removed.error().message());
+        return rc;
+      }
+      db->SetOk();
+      return SQLITE_OK;
+    }
+
     // Allocate function name before transferring xDestroy ownership to avoid double-xDestroy on
     // OOM.
     std::string fn_name{zFunctionName};
@@ -1237,7 +1185,7 @@ int sqlite3_create_function_v2(sqlite3* db, const char* zFunctionName,
       owner->app = pApp;
       owner->x_func = xFunc;
       owner->x_destroy = xDestroy;
-      destroy_owned_by_holder = true;
+      destroy_guard.Disarm();
       auto st = session->RegisterScalarFunction(std::move(fn_name), arity, determinism,
                                                 InvokeCustomScalar, std::move(owner));
       if (!st.has_value()) {
@@ -1255,7 +1203,7 @@ int sqlite3_create_function_v2(sqlite3* db, const char* zFunctionName,
     owner->x_step = xStep;
     owner->x_final = xFinal;
     owner->x_destroy = xDestroy;
-    destroy_owned_by_holder = true;
+    destroy_guard.Disarm();
     const CustomAggregateHooks hooks{
         .step = InvokeCustomAggregateStep,
         .finalize = InvokeCustomAggregateFinal,
@@ -1271,13 +1219,7 @@ int sqlite3_create_function_v2(sqlite3* db, const char* zFunctionName,
     }
     db->SetOk();
     return SQLITE_OK;
-  } catch (const std::bad_alloc&) {
-    return fail(SQLITE_NOMEM, "out of memory");
-  } catch (const std::length_error&) {
-    return fail(SQLITE_NOMEM, "out of memory");
-  } catch (...) {
-    return fail(SQLITE_INTERNAL, "internal error");
-  }
+  });
 }
 
 int sqlite3_create_collation(sqlite3* db, const char* zName, int eTextRep, void* pArg,
@@ -1289,74 +1231,64 @@ int sqlite3_create_collation_v2(sqlite3* db, const char* zName, int eTextRep, vo
                                 int (*xCompare)(void*, int, const void*, int, const void*),
                                 void (*xDestroy)(void*)) {
   const PinnedDbLockGuard lock{db};
-  bool destroy_owned_by_holder = false;
-  const auto fail = [&](int rc, std::string_view msg) -> int {
-    if (!destroy_owned_by_holder && xDestroy != nullptr) {
-      xDestroy(pArg);
+  ScopedCAbiDestroy destroy_guard{xDestroy, pArg};
+  return RunCAbiRc(db, [&]() -> int {
+    auto* const session = GetUsableSession(db);
+    if (session == nullptr || zName == nullptr || zName[0] == '\0') {
+      SetDbCAbiError(db, SQLITE_MISUSE, "invalid arguments to create_collation");
+      return SQLITE_MISUSE;
     }
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(rc, msg);
+    const unsigned int enc = static_cast<unsigned int>(eTextRep) & 0xFFU;
+    std::optional<Utf16ByteOrder> coll_utf16_order;
+    switch (enc) {
+      case SQLITE_UTF8:
+        coll_utf16_order = std::nullopt;
+        break;
+      case SQLITE_UTF16LE:
+        coll_utf16_order = Utf16ByteOrder::LittleEndian;
+        break;
+      case SQLITE_UTF16BE:
+        coll_utf16_order = Utf16ByteOrder::BigEndian;
+        break;
+      case SQLITE_UTF16:
+      case SQLITE_UTF16_ALIGNED:
+        coll_utf16_order = Utf16ByteOrder::Native;
+        break;
+      default:
+        SetDbCAbiError(db, SQLITE_MISUSE, "unsupported collation text encoding");
+        return SQLITE_MISUSE;
     }
-    return rc;
-  };
-
-  auto* const session = GetUsableSession(db);
-  if (session == nullptr || zName == nullptr || zName[0] == '\0') {
-    return fail(SQLITE_MISUSE, "invalid arguments to create_collation");
-  }
-  const unsigned int enc = static_cast<unsigned int>(eTextRep) & 0xFFU;
-  std::optional<Utf16ByteOrder> coll_utf16_order;
-  switch (enc) {
-    case SQLITE_UTF8:
-      coll_utf16_order = std::nullopt;
-      break;
-    case SQLITE_UTF16LE:
-      coll_utf16_order = Utf16ByteOrder::LittleEndian;
-      break;
-    case SQLITE_UTF16BE:
-      coll_utf16_order = Utf16ByteOrder::BigEndian;
-      break;
-    case SQLITE_UTF16:
-    case SQLITE_UTF16_ALIGNED:
-      coll_utf16_order = Utf16ByteOrder::Native;
-      break;
-    default:
-      return fail(SQLITE_MISUSE, "unsupported collation text encoding");
-  }
-  const std::string_view coll_name_sv{zName};
-  const bool is_existing_custom = std::ranges::any_of(
-      db->custom_collations,
-      [&](const std::string& prev) { return AsciiCaseInsensitiveEqual(prev, coll_name_sv); });
-  const bool collation_already_exists = is_existing_custom ||
-                                        AsciiCaseInsensitiveEqual(coll_name_sv, "BINARY") ||
-                                        AsciiCaseInsensitiveEqual(coll_name_sv, "NOCASE") ||
-                                        AsciiCaseInsensitiveEqual(coll_name_sv, "RTRIM");
-  if (collation_already_exists) {
-    for (const sqlite3_stmt* active_stmt : db->statements) {
-      if (active_stmt != nullptr && active_stmt->has_row) {
-        return fail(SQLITE_BUSY,
-                    "unable to delete/modify collation sequence due to active statements");
+    const std::string_view coll_name_sv{zName};
+    const bool is_existing_custom = std::ranges::any_of(
+        db->custom_collations,
+        [&](const std::string& prev) { return AsciiCaseInsensitiveEqual(prev, coll_name_sv); });
+    const bool collation_already_exists = is_existing_custom ||
+                                          AsciiCaseInsensitiveEqual(coll_name_sv, "BINARY") ||
+                                          AsciiCaseInsensitiveEqual(coll_name_sv, "NOCASE") ||
+                                          AsciiCaseInsensitiveEqual(coll_name_sv, "RTRIM");
+    if (collation_already_exists) {
+      for (const sqlite3_stmt* active_stmt : db->statements) {
+        if (active_stmt != nullptr && active_stmt->has_row) {
+          SetDbCAbiError(db, SQLITE_BUSY,
+                         "unable to delete/modify collation sequence due to active statements");
+          return SQLITE_BUSY;
+        }
       }
     }
-  }
-  if (xCompare == nullptr) {
-    auto removed = session->RemoveCollation(zName);
-    if (xDestroy != nullptr) {
-      xDestroy(pArg);
+    if (xCompare == nullptr) {
+      auto removed = session->RemoveCollation(zName);
+      if (!removed.has_value()) {
+        const int rc = MapErrorCode(removed.error().code());
+        db->SetError(rc, removed.error().message());
+        return rc;
+      }
+      std::erase_if(db->custom_collations, [&](const std::string& prev) {
+        return AsciiCaseInsensitiveEqual(prev, coll_name_sv);
+      });
+      db->SetOk();
+      return SQLITE_OK;
     }
-    if (!removed.has_value()) {
-      const int rc = MapErrorCode(removed.error().code());
-      db->SetError(rc, removed.error().message());
-      return rc;
-    }
-    std::erase_if(db->custom_collations, [&](const std::string& prev) {
-      return AsciiCaseInsensitiveEqual(prev, coll_name_sv);
-    });
-    db->SetOk();
-    return SQLITE_OK;
-  }
 
-  try {
     std::string coll_name{zName};
     std::string tracked_name;
     if (!is_existing_custom) {
@@ -1365,7 +1297,7 @@ int sqlite3_create_collation_v2(sqlite3* db, const char* zName, int eTextRep, vo
     }
     auto coll = std::make_shared<CCollationAdapter>(std::move(coll_name), pArg, xCompare, xDestroy,
                                                     coll_utf16_order);
-    destroy_owned_by_holder = true;
+    destroy_guard.Disarm();
     auto st = session->RegisterCollation(std::move(coll));
     if (!st.has_value()) {
       const int rc = MapErrorCode(st.error().code());
@@ -1377,13 +1309,7 @@ int sqlite3_create_collation_v2(sqlite3* db, const char* zName, int eTextRep, vo
     }
     db->SetOk();
     return SQLITE_OK;
-  } catch (const std::bad_alloc&) {
-    return fail(SQLITE_NOMEM, "out of memory");
-  } catch (const std::length_error&) {
-    return fail(SQLITE_NOMEM, "out of memory");
-  } catch (...) {
-    return fail(SQLITE_INTERNAL, "internal error");
-  }
+  });
 }
 
 int sqlite3_wal_checkpoint(sqlite3* db, const char* zDb) {

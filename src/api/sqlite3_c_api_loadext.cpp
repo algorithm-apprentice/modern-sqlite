@@ -733,15 +733,13 @@ int sqlite3_auto_extension(void (*xEntryPoint)()) {
   if (xEntryPoint == nullptr) {
     return SQLITE_MISUSE;
   }
-  try {
+  return RunCAbiRc(nullptr, [&]() -> int {
     const std::scoped_lock lock{g_auto_ext_mutex};
     if (!std::ranges::contains(g_auto_extensions, xEntryPoint)) {
       g_auto_extensions.push_back(xEntryPoint);
     }
     return SQLITE_OK;
-  } catch (const std::bad_alloc&) {
-    return SQLITE_NOMEM;
-  }
+  });
 }
 
 int sqlite3_cancel_auto_extension(void (*xEntryPoint)()) {
@@ -808,6 +806,12 @@ void sqlite3_str_append(sqlite3_str* str, const char* zIn, int N) {
   } catch (const std::bad_alloc&) {
     str->buffer.clear();
     str->err_code = SQLITE_NOMEM;
+  } catch (const std::length_error&) {
+    str->buffer.clear();
+    str->err_code = SQLITE_NOMEM;
+  } catch (...) {
+    str->buffer.clear();
+    str->err_code = SQLITE_INTERNAL;
   }
 }
 
@@ -816,18 +820,12 @@ void sqlite3_str_appendall(sqlite3_str* str, const char* zIn) {
     return;
   }
   const std::size_t len = std::strlen(zIn);
-  if (len > static_cast<std::size_t>((std::numeric_limits<int>::max)()) || len > str->max_bytes ||
-      str->buffer.size() > str->max_bytes - len) {
+  if (len > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
     str->buffer.clear();
     str->err_code = SQLITE_TOOBIG;
     return;
   }
-  try {
-    str->buffer.append(zIn, len);
-  } catch (const std::bad_alloc&) {
-    str->buffer.clear();
-    str->err_code = SQLITE_NOMEM;
-  }
+  sqlite3_str_append(str, zIn, static_cast<int>(len));
 }
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
@@ -846,6 +844,12 @@ void sqlite3_str_appendchar(sqlite3_str* str, int N, char C) {
   } catch (const std::bad_alloc&) {
     str->buffer.clear();
     str->err_code = SQLITE_NOMEM;
+  } catch (const std::length_error&) {
+    str->buffer.clear();
+    str->err_code = SQLITE_NOMEM;
+  } catch (...) {
+    str->buffer.clear();
+    str->err_code = SQLITE_INTERNAL;
   }
 }
 
@@ -952,37 +956,13 @@ int sqlite3_bind_pointer(sqlite3_stmt* stmt, int idx, void* ptr, const char* zPT
   }
   sqlite3* const db = stmt != nullptr ? stmt->db : nullptr;
   const PinnedDbLockGuard lock{db};
-  bool destroy_owned = false;
-  try {
+  ScopedCAbiDestroy destroy_guard{xDestroy, ptr};
+  return RunCAbiRc(db, [&]() -> int {
     sqlite3_value tmp;
     tmp.value = SqlValue::Pointer(ptr, zPType, xDestroy);
-    destroy_owned = true;
+    destroy_guard.Disarm();
     return sqlite3_bind_value(stmt, idx, &tmp);
-  } catch (const std::bad_alloc&) {
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(SQLITE_NOMEM, "out of memory");
-    }
-    if (!destroy_owned && xDestroy != nullptr) {
-      xDestroy(ptr);
-    }
-    return SQLITE_NOMEM;
-  } catch (const std::length_error&) {
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(SQLITE_NOMEM, "out of memory");
-    }
-    if (!destroy_owned && xDestroy != nullptr) {
-      xDestroy(ptr);
-    }
-    return SQLITE_NOMEM;
-  } catch (...) {
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(SQLITE_INTERNAL, "internal error");
-    }
-    if (!destroy_owned && xDestroy != nullptr) {
-      xDestroy(ptr);
-    }
-    return SQLITE_INTERNAL;
-  }
+  });
 }
 
 void sqlite3_result_pointer(sqlite3_context* ctx, void* ptr, const char* zPType,
@@ -999,16 +979,13 @@ void sqlite3_result_pointer(sqlite3_context* ctx, void* ptr, const char* zPType,
     ctx->error_message.clear();
     return;
   }
-  try {
+  ScopedCAbiDestroy destroy_guard{xDestroy, ptr};
+  RunCAbiContextVoid(ctx, [&]() {
     ctx->result = SqlValue::Pointer(ptr, zPType, xDestroy);
+    destroy_guard.Disarm();
     ctx->error_code = SQLITE_OK;
     ctx->error_message.clear();
-  } catch (const std::bad_alloc&) {
-    if (xDestroy != nullptr) {
-      xDestroy(ptr);
-    }
-    sqlite3_result_error_nomem(ctx);
-  }
+  });
 }
 
 // NOLINTNEXTLINE(misc-const-correctness)
@@ -1130,57 +1107,39 @@ void* sqlite3_get_clientdata(sqlite3* db, const char* zName) {
 
 int sqlite3_set_clientdata(sqlite3* db, const char* zName, void* pData, void (*xDestroy)(void*)) {
   const PinnedDbLockGuard lock{db};
+  ScopedCAbiDestroy destroy_guard{pData != nullptr ? xDestroy : nullptr, pData};
   if (!IsUsableDb(db) || zName == nullptr) {
-    if (pData != nullptr && xDestroy != nullptr) {
-      xDestroy(pData);
-    }
     return SQLITE_MISUSE;
   }
-  const std::string_view key{zName};
-  for (auto it = db->client_data.begin(); it != db->client_data.end(); ++it) {
-    if (it->name == key) {
-      void* const old_data = it->data;
-      void (*const old_destroy)(void*) = it->destructor;
-      if (pData == nullptr) {
-        db->client_data.erase(it);
-      } else {
-        it->data = pData;
-        it->destructor = xDestroy;
+  return RunCAbiRc(db, [&]() -> int {
+    const std::string_view key{zName};
+    for (auto it = db->client_data.begin(); it != db->client_data.end(); ++it) {
+      if (it->name == key) {
+        void* const old_data = it->data;
+        void (*const old_destroy)(void*) = it->destructor;
+        if (pData == nullptr) {
+          db->client_data.erase(it);
+        } else {
+          it->data = pData;
+          it->destructor = xDestroy;
+          destroy_guard.Disarm();
+        }
+        if (old_destroy != nullptr && old_data != nullptr) {
+          old_destroy(old_data);
+        }
+        return SQLITE_OK;
       }
-      if (old_destroy != nullptr && old_data != nullptr) {
-        old_destroy(old_data);
-      }
-      return SQLITE_OK;
     }
-  }
-  if (pData != nullptr) {
-    try {
+    if (pData != nullptr) {
       db->client_data.push_back(sqlite3::ClientDataEntry{
           .name = std::string{key},
           .data = pData,
           .destructor = xDestroy,
       });
-    } catch (const std::bad_alloc&) {
-      if (xDestroy != nullptr) {
-        xDestroy(pData);
-      }
-      db->SetError(SQLITE_NOMEM, "out of memory");
-      return SQLITE_NOMEM;
-    } catch (const std::length_error&) {
-      if (xDestroy != nullptr) {
-        xDestroy(pData);
-      }
-      db->SetError(SQLITE_NOMEM, "out of memory");
-      return SQLITE_NOMEM;
-    } catch (...) {
-      if (xDestroy != nullptr) {
-        xDestroy(pData);
-      }
-      db->SetError(SQLITE_INTERNAL, "internal error");
-      return SQLITE_INTERNAL;
+      destroy_guard.Disarm();
     }
-  }
-  return SQLITE_OK;
+    return SQLITE_OK;
+  });
 }
 
 int sqlite3_set_errmsg(sqlite3* db, int errcode, const char* zErrMsg) {
@@ -1192,7 +1151,7 @@ int sqlite3_set_errmsg(sqlite3* db, int errcode, const char* zErrMsg) {
     db->SetOk();
     return SQLITE_OK;
   }
-  try {
+  return RunCAbiRc(db, [&]() -> int {
     std::string msg{zErrMsg != nullptr ? std::string_view{zErrMsg}
                                        : std::string_view{sqlite3_errstr(errcode)}};
     db->last_error_code = errcode;
@@ -1200,10 +1159,7 @@ int sqlite3_set_errmsg(sqlite3* db, int errcode, const char* zErrMsg) {
     db->last_error_message_utf16.reset();
     db->last_error_message = std::move(msg);
     return SQLITE_OK;
-  } catch (const std::bad_alloc&) {
-    db->SetError(SQLITE_NOMEM, "out of memory");
-    return SQLITE_NOMEM;
-  }
+  });
 }
 
 }  // extern "C"

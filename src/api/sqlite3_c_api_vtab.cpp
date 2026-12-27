@@ -652,36 +652,24 @@ int sqlite3_create_module(sqlite3* db, const char* zName, const sqlite3_module* 
 int sqlite3_create_module_v2(sqlite3* db, const char* zName, const sqlite3_module* p,
                              void* pClientData, void (*xDestroy)(void*)) {
   const PinnedDbLockGuard lock{db};
-  bool destroy_owned = false;
-  const auto fail = [&](int rc, std::string_view msg) -> int {
-    if (!destroy_owned && xDestroy != nullptr) {
-      xDestroy(pClientData);
+  ScopedCAbiDestroy destroy_guard{xDestroy, pClientData};
+  return RunCAbiRc(db, [&]() -> int {
+    auto* const session = GetUsableSession(db);
+    if (session == nullptr || zName == nullptr || zName[0] == '\0') {
+      SetDbCAbiError(db, SQLITE_MISUSE, "invalid arguments to create_module");
+      return SQLITE_MISUSE;
     }
-    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(rc, msg);
+    if (p == nullptr) {
+      auto removed = session->RemoveVirtualTableModule(zName);
+      if (!removed.has_value()) {
+        const int rc = MapErrorCode(removed.error().code());
+        db->SetError(rc, removed.error().message());
+        return rc;
+      }
+      db->SetOk();
+      return SQLITE_OK;
     }
-    return rc;
-  };
 
-  auto* const session = GetUsableSession(db);
-  if (session == nullptr || zName == nullptr || zName[0] == '\0') {
-    return fail(SQLITE_MISUSE, "invalid arguments to create_module");
-  }
-  if (p == nullptr) {
-    auto removed = session->RemoveVirtualTableModule(zName);
-    if (xDestroy != nullptr) {
-      xDestroy(pClientData);
-    }
-    if (!removed.has_value()) {
-      const int rc = MapErrorCode(removed.error().code());
-      db->SetError(rc, removed.error().message());
-      return rc;
-    }
-    db->SetOk();
-    return SQLITE_OK;
-  }
-
-  try {
     // Allocate name before arming xDestroy on owner to prevent double-xDestroy on OOM.
     std::string mod_name{zName};
     auto owner = std::make_shared<CVtabModuleOwner>();
@@ -690,7 +678,7 @@ int sqlite3_create_module_v2(sqlite3* db, const char* zName, const sqlite3_modul
     owner->callbacks = *p;
     owner->client_data = pClientData;
     owner->x_destroy = xDestroy;
-    destroy_owned = true;
+    destroy_guard.Disarm();
 
     auto adapter = std::make_shared<CVtabModuleAdapter>(std::move(owner));
     auto st = session->RegisterVirtualTableModule(std::move(adapter));
@@ -701,22 +689,16 @@ int sqlite3_create_module_v2(sqlite3* db, const char* zName, const sqlite3_modul
     }
     db->SetOk();
     return SQLITE_OK;
-  } catch (const std::bad_alloc&) {
-    return fail(SQLITE_NOMEM, "out of memory");
-  } catch (const std::length_error&) {
-    return fail(SQLITE_NOMEM, "out of memory");
-  } catch (...) {
-    return fail(SQLITE_INTERNAL, "internal error");
-  }
+  });
 }
 
 int sqlite3_drop_modules(sqlite3* db, const char** azKeep) {  // NOLINT(misc-const-correctness)
   const PinnedDbLockGuard lock{db};
-  auto* const session = GetUsableSession(db);
-  if (session == nullptr) {
-    return SQLITE_MISUSE;
-  }
-  try {
+  return RunCAbiRc(db, [&]() -> int {
+    auto* const session = GetUsableSession(db);
+    if (session == nullptr) {
+      return SQLITE_MISUSE;
+    }
     std::vector<std::string_view> keep;
     if (azKeep != nullptr) {
       for (std::size_t i = 0U; azKeep[i] != nullptr; ++i) {
@@ -731,16 +713,7 @@ int sqlite3_drop_modules(sqlite3* db, const char** azKeep) {  // NOLINT(misc-con
     }
     db->SetOk();
     return SQLITE_OK;
-  } catch (const std::bad_alloc&) {
-    db->SetError(SQLITE_NOMEM, "out of memory");
-    return SQLITE_NOMEM;
-  } catch (const std::length_error&) {
-    db->SetError(SQLITE_NOMEM, "out of memory");
-    return SQLITE_NOMEM;
-  } catch (...) {
-    db->SetError(SQLITE_INTERNAL, "internal error");
-    return SQLITE_INTERNAL;
-  }
+  });
 }
 
 int sqlite3_declare_vtab(sqlite3* db, const char* zSQL) {

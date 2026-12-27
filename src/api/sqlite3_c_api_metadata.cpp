@@ -347,26 +347,16 @@ int sqlite3_table_column_metadata(sqlite3* db, const char* zDbName, const char* 
       return rc;
     }
 
-    try {
-      if (pzDataType != nullptr) {
-        *pzDataType = meta->declared_type.has_value()
-                          ? InternTableMetaString(*db, *meta->declared_type)
-                          : nullptr;
-      }
-      if (pzCollSeq != nullptr) {
-        *pzCollSeq = InternTableMetaString(*db, meta->collation);
-      }
-    } catch (const std::bad_alloc&) {
-      if (pzDataType != nullptr) *pzDataType = nullptr;
-      if (pzCollSeq != nullptr) *pzCollSeq = nullptr;
-      db->SetError(SQLITE_NOMEM, "out of memory");
-      return SQLITE_NOMEM;
-    } catch (const std::length_error&) {
-      if (pzDataType != nullptr) *pzDataType = nullptr;
-      if (pzCollSeq != nullptr) *pzCollSeq = nullptr;
-      db->SetError(SQLITE_NOMEM, "out of memory");
-      return SQLITE_NOMEM;
+    const char* data_type_ptr = nullptr;
+    if (pzDataType != nullptr && meta->declared_type.has_value()) {
+      data_type_ptr = InternTableMetaString(*db, *meta->declared_type);
     }
+    const char* coll_seq_ptr = nullptr;
+    if (pzCollSeq != nullptr) {
+      coll_seq_ptr = InternTableMetaString(*db, meta->collation);
+    }
+    if (pzDataType != nullptr) *pzDataType = data_type_ptr;
+    if (pzCollSeq != nullptr) *pzCollSeq = coll_seq_ptr;
     if (pNotNull != nullptr) *pNotNull = meta->not_null ? 1 : 0;
     if (pPrimaryKey != nullptr) *pPrimaryKey = meta->primary_key ? 1 : 0;
     if (pAutoinc != nullptr) *pAutoinc = meta->autoincrement ? 1 : 0;
