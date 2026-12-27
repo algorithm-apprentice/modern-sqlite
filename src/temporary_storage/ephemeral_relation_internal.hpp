@@ -30,26 +30,6 @@
 
 namespace modern_sqlite::ephemeral_detail {
 
-[[nodiscard]] inline Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  return Error::Make(code, message);
-}
-
-[[nodiscard]] inline Error Misuse(std::string_view message) noexcept {
-  return Error::Misuse(message);
-}
-
-[[nodiscard]] inline Error Corruption(std::string_view message) noexcept {
-  return Error::Corruption(message);
-}
-
-[[nodiscard]] inline Error Internal(std::string_view message) noexcept {
-  return Error::Internal(message);
-}
-
-[[nodiscard]] inline Error TooLarge(std::string_view message) noexcept {
-  return Error::TooLarge(message);
-}
-
 [[nodiscard]] inline bool IsValid(EphemeralInsertMode mode) noexcept {
   return mode == EphemeralInsertMode::KeepExisting || mode == EphemeralInsertMode::ReplaceExisting;
 }
@@ -78,10 +58,12 @@ namespace modern_sqlite::ephemeral_detail {
   if (descriptor.field_count == 0 || descriptor.field_count > kMaximumRecordFieldCount ||
       descriptor.key_field_count == 0 || descriptor.key_field_count > descriptor.field_count ||
       descriptor.key_columns.size() != descriptor.key_field_count) {
-    return std::unexpected(Misuse("ephemeral relation descriptor has an invalid field shape"));
+    return std::unexpected(
+        Error::Misuse("ephemeral relation descriptor has an invalid field shape"));
   }
   if (!IsValid(descriptor.record_options.schema_format)) {
-    return std::unexpected(Misuse("ephemeral relation descriptor has an invalid record format"));
+    return std::unexpected(
+        Error::Misuse("ephemeral relation descriptor has an invalid record format"));
   }
   if (descriptor.purpose != EphemeralRelationPurpose::Membership &&
       descriptor.purpose != EphemeralRelationPurpose::Lookup &&
@@ -89,11 +71,12 @@ namespace modern_sqlite::ephemeral_detail {
       descriptor.purpose != EphemeralRelationPurpose::ReusableMembership &&
       descriptor.purpose != EphemeralRelationPurpose::Materialized &&
       descriptor.purpose != EphemeralRelationPurpose::Queue) {
-    return std::unexpected(Misuse("ephemeral relation descriptor has an invalid purpose"));
+    return std::unexpected(Error::Misuse("ephemeral relation descriptor has an invalid purpose"));
   }
   for (const IndexColumnOrder& column : descriptor.key_columns) {
     if (!IsValid(column.direction()) || !IsValid(column.null_placement())) {
-      return std::unexpected(Misuse("ephemeral relation descriptor has invalid ordering metadata"));
+      return std::unexpected(
+          Error::Misuse("ephemeral relation descriptor has invalid ordering metadata"));
     }
   }
   const bool reusable = descriptor.purpose == EphemeralRelationPurpose::ReusableMembership;
@@ -102,21 +85,22 @@ namespace modern_sqlite::ephemeral_detail {
        (descriptor.field_count != 1U ||
         descriptor.key_columns.front().direction() != IndexSortDirection::Ascending ||
         descriptor.key_columns.front().null_placement() != IndexNullPlacement::First))) {
-    return std::unexpected(Misuse("reusable membership requires one ascending NULL-first key"));
+    return std::unexpected(
+        Error::Misuse("reusable membership requires one ascending NULL-first key"));
   }
   if (descriptor.purpose == EphemeralRelationPurpose::Materialized &&
       (descriptor.field_count < 2U || descriptor.key_field_count != 1U ||
        descriptor.key_columns.front().direction() != IndexSortDirection::Ascending ||
        descriptor.key_columns.front().null_placement() != IndexNullPlacement::First)) {
     return std::unexpected(
-        Misuse("materialized relation requires one ascending NULL-first sequence key"));
+        Error::Misuse("materialized relation requires one ascending NULL-first sequence key"));
   }
   if (descriptor.purpose == EphemeralRelationPurpose::Queue &&
       (descriptor.field_count < 2U || descriptor.key_field_count >= descriptor.field_count ||
        descriptor.key_columns.back().direction() != IndexSortDirection::Ascending ||
        descriptor.key_columns.back().null_placement() != IndexNullPlacement::First)) {
     return std::unexpected(
-        Misuse("queue relation requires a trailing ascending NULL-first sequence key"));
+        Error::Misuse("queue relation requires a trailing ascending NULL-first sequence key"));
   }
   return {};
 }
@@ -706,8 +690,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
     if (!physical_file_mode || !memory.has_value() ||
         (state != EphemeralRelationState::Writing &&
          state != EphemeralRelationState::LookupReady)) {
-      return std::unexpected(
-          ephemeral_detail::Misuse("ephemeral relation cannot spill in its current state"));
+      return std::unexpected(Error::Misuse("ephemeral relation cannot spill in its current state"));
     }
     return SpillMemoryToBtree();
   }
@@ -762,7 +745,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
 
   [[nodiscard]] Result<void> CheckStorage() const {
     if (temporary_storage_detail::StatementStorageAccess::Failed(*statement_state)) {
-      return std::unexpected(ephemeral_detail::Misuse("statement temporary storage is failed"));
+      return std::unexpected(Error::Misuse("statement temporary storage is failed"));
     }
     return {};
   }

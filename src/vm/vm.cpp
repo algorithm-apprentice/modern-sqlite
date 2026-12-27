@@ -23,7 +23,6 @@ using vm_detail::ShiftArguments;
 using vm_detail::ShiftInteger;
 using vm_detail::TruthValue;
 using vm_detail::ValueByteSize;
-using vm_detail::VmError;
 }  // namespace
 
 Vm::Impl::Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimits limits)
@@ -240,16 +239,16 @@ Status Vm::Impl::Rebind(const BytecodeProgram& program, VmEnvironment environmen
 }
 Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
   if (state_ != VmState::Ready || pager_ != nullptr) {
-    return std::unexpected(
-        VmError(ErrorCode::Misuse, "execution context can only attach to a detached ready VM"));
+    return std::unexpected(Error::Create(
+        ErrorCode::Misuse, "execution context can only attach to a detached ready VM"));
   }
   if (context.pager_ == nullptr) {
-    return std::unexpected(VmError(ErrorCode::Misuse, "VM execution context is incomplete"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "VM execution context is incomplete"));
   }
   if (context.temporary_storage_ != nullptr &&
       !context.temporary_storage_->attached_to(*context.pager_)) {
     return std::unexpected(
-        VmError(ErrorCode::Misuse, "temporary storage factory does not match the VM pager"));
+        Error::Create(ErrorCode::Misuse, "temporary storage factory does not match the VM pager"));
   }
   if (program_->transaction_access() == ProgramTransactionAccess::Write &&
       context.writer_ == nullptr) {
@@ -262,7 +261,7 @@ Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
     }
     if (!has_extra_writer) {
       return std::unexpected(
-          VmError(ErrorCode::Misuse, "write bytecode requires a transaction writer"));
+          Error::Create(ErrorCode::Misuse, "write bytecode requires a transaction writer"));
     }
   }
   const SchemaVersionRequirement expected = program_->schema_version();
@@ -303,11 +302,12 @@ Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
 }
 Status Vm::Impl::DetachExecutionContext() {
   if (pager_ == nullptr) {
-    return std::unexpected(VmError(ErrorCode::Misuse, "VM execution context is not attached"));
+    return std::unexpected(
+        Error::Create(ErrorCode::Misuse, "VM execution context is not attached"));
   }
   if (state_ == VmState::Row || state_ == VmState::Running) {
     return std::unexpected(
-        VmError(ErrorCode::Misuse, "cannot detach an executing or row-suspended VM"));
+        Error::Create(ErrorCode::Misuse, "cannot detach an executing or row-suspended VM"));
   }
   ClearExecution();
   pager_ = nullptr;
@@ -327,10 +327,10 @@ Status Vm::Impl::DetachExecutionContext() {
 Status Vm::Impl::BindInt64(ParameterId parameter, std::int64_t value) {
   if (state_ != VmState::Ready) {
     return std::unexpected(
-        VmError(ErrorCode::Misuse, "parameters can only be bound while the VM is ready"));
+        Error::Create(ErrorCode::Misuse, "parameters can only be bound while the VM is ready"));
   }
   if (parameter.value() >= parameters_.size()) {
-    return std::unexpected(VmError(ErrorCode::OutOfRange, "parameter ID is out of range"));
+    return std::unexpected(Error::Create(ErrorCode::OutOfRange, "parameter ID is out of range"));
   }
   SqlValueAccess::SetInteger(parameters_[parameter.value()], value);
   return {};
@@ -338,10 +338,10 @@ Status Vm::Impl::BindInt64(ParameterId parameter, std::int64_t value) {
 Status Vm::Impl::Bind(ParameterId parameter, const SqlValue& value) {
   if (state_ != VmState::Ready) {
     return std::unexpected(
-        VmError(ErrorCode::Misuse, "parameters can only be bound while the VM is ready"));
+        Error::Create(ErrorCode::Misuse, "parameters can only be bound while the VM is ready"));
   }
   if (parameter.value() >= parameters_.size()) {
-    return std::unexpected(VmError(ErrorCode::OutOfRange, "parameter ID is out of range"));
+    return std::unexpected(Error::Create(ErrorCode::OutOfRange, "parameter ID is out of range"));
   }
   if (const auto iv = value.integer_value(); iv.has_value()) {
     SqlValueAccess::SetInteger(parameters_[parameter.value()], *iv);
@@ -360,7 +360,8 @@ Status Vm::Impl::Bind(ParameterId parameter, const SqlValue& value) {
     return {};
   }
   if (ValueByteSize(value) > limits_.maximum_value_bytes) {
-    return std::unexpected(VmError(ErrorCode::TooLarge, "bound value exceeds the VM value limit"));
+    return std::unexpected(
+        Error::Create(ErrorCode::TooLarge, "bound value exceeds the VM value limit"));
   }
   const std::uint8_t st = value.subtype();
   SqlValue& dst = parameters_[parameter.value()];
@@ -390,21 +391,21 @@ Status Vm::Impl::Bind(ParameterId parameter, const SqlValue& value) {
 }
 Status Vm::Impl::TransferBindingsFrom(Impl& source) {
   if (this == &source) {
-    return std::unexpected(VmError(ErrorCode::Misuse, "binding owners must be distinct"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "binding owners must be distinct"));
   }
   if (state_ != VmState::Ready || source.state_ != VmState::Ready || pager_ != nullptr ||
       source.pager_ != nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::Misuse, "binding transfer requires detached ready VMs"));
+        Error::Create(ErrorCode::Misuse, "binding transfer requires detached ready VMs"));
   }
   if (parameters_.size() != source.parameters_.size()) {
     return std::unexpected(
-        VmError(ErrorCode::Misuse, "binding transfer requires equal parameter counts"));
+        Error::Create(ErrorCode::Misuse, "binding transfer requires equal parameter counts"));
   }
   for (const SqlValue& value : source.parameters_) {
     if (ValueByteSize(value) > limits_.maximum_value_bytes) {
       return std::unexpected(
-          VmError(ErrorCode::TooLarge, "transferred binding exceeds the VM value limit"));
+          Error::Create(ErrorCode::TooLarge, "transferred binding exceeds the VM value limit"));
     }
   }
   for (std::size_t index = 0; index < parameters_.size(); ++index) {
@@ -414,8 +415,8 @@ Status Vm::Impl::TransferBindingsFrom(Impl& source) {
 }
 Status Vm::Impl::ClearBindings() {
   if (state_ != VmState::Ready) {
-    return std::unexpected(
-        VmError(ErrorCode::Misuse, "parameter bindings can only be cleared while the VM is ready"));
+    return std::unexpected(Error::Create(
+        ErrorCode::Misuse, "parameter bindings can only be cleared while the VM is ready"));
   }
   for (SqlValue& parameter : parameters_) {
     parameter = {};
@@ -424,7 +425,7 @@ Status Vm::Impl::ClearBindings() {
 }
 Status Vm::Impl::Reset() {
   if (state_ == VmState::Running) {
-    return std::unexpected(VmError(ErrorCode::Misuse, "cannot reset a running VM"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "cannot reset a running VM"));
   }
   pending_fast_error_.reset();
   deferred_sum_overflow_ = false;
@@ -482,7 +483,7 @@ Result<const Collation*> Vm::Impl::RegisteredCollation(std::string_view name) co
       return collation;
     }
   }
-  return std::unexpected(VmError(ErrorCode::Generic, "required collation is not registered"));
+  return std::unexpected(Error::Create(ErrorCode::Generic, "required collation is not registered"));
 }
 Result<const Collation*> Vm::Impl::ResolveCollation(SymbolId symbol) {
   const std::size_t index = symbol.value();
@@ -635,7 +636,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CurrentTimeInstruction& op
       break;
   }
   if (written <= 0 || static_cast<std::size_t>(written) >= buffer.size()) {
-    return std::unexpected(VmError(ErrorCode::Internal, "failed to format current UTC timestamp"));
+    return std::unexpected(
+        Error::Create(ErrorCode::Internal, "failed to format current UTC timestamp"));
   }
   return SetRegister(operation.output,
                      SqlValue::Text(std::string(buffer.data(), static_cast<std::size_t>(written))));
@@ -660,13 +662,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const HaltConstraintInstruction&
   if (const auto text = msg_val.text_value(); text.has_value()) {
     message.assign(text->bytes());
   }
-  return std::unexpected(VmError(ErrorCode::Constraint, std::move(message)));
+  return std::unexpected(Error::Create(ErrorCode::Constraint, std::move(message)));
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const RaiseInstruction& operation) {
   switch (operation.action) {
     case BytecodeConflictAction::Ignore:
       failure_action_ = VmFailureAction::Ignore;
-      return std::unexpected(VmError(ErrorCode::Constraint, "RAISE(IGNORE)"));
+      return std::unexpected(Error::Create(ErrorCode::Constraint, "RAISE(IGNORE)"));
     case BytecodeConflictAction::Abort:
       failure_action_ = VmFailureAction::Abort;
       break;
@@ -687,7 +689,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const RaiseInstruction& operatio
       }
     }
   }
-  return std::unexpected(VmError(ErrorCode::Constraint, std::move(message)));
+  return std::unexpected(Error::Create(ErrorCode::Constraint, std::move(message)));
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const StrictTypeCheckInstruction& operation) {
   const SqlValue& val = Register(operation.value);
@@ -728,7 +730,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const StrictTypeCheckInstruction
   if (const auto text = msg_val.text_value(); text.has_value()) {
     message.assign(text->bytes());
   }
-  return std::unexpected(VmError(ErrorCode::Constraint, std::move(message)));
+  return std::unexpected(Error::Create(ErrorCode::Constraint, std::move(message)));
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CopyInstruction& operation) {
   return CopyRegister(operation.output, Register(operation.input));
@@ -741,7 +743,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EncodeRecordInstruction& o
     return std::unexpected(std::move(size.error()));
   }
   if (size->value() > limits_.maximum_value_bytes) {
-    return std::unexpected(VmError(ErrorCode::TooLarge, "encoded record exceeds value limit"));
+    return std::unexpected(
+        Error::Create(ErrorCode::TooLarge, "encoded record exceeds value limit"));
   }
   SqlValue& output = registers_[operation.output.value()];
   auto destination = SqlValueAccess::PrepareBytes(output, *size);
@@ -896,7 +899,7 @@ DispatchResult Vm::Impl::ExecuteConcatenate(const BinaryInstruction& operation) 
   if (left_bytes.size() > limits_.maximum_value_bytes ||
       right_bytes.size() > limits_.maximum_value_bytes - left_bytes.size()) {
     return std::unexpected(
-        VmError(ErrorCode::TooLarge, "concatenated value exceeds the VM value limit"));
+        Error::Create(ErrorCode::TooLarge, "concatenated value exceeds the VM value limit"));
   }
   std::string bytes;
   bytes.reserve(left_bytes.size() + right_bytes.size());
@@ -979,7 +982,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ApplyAffinityInstruction& 
 DispatchResult Vm::Impl::Execute(std::uint32_t, const MustBeIntegerInstruction& operation) {
   const std::optional<std::int64_t> integer = LosslessRowId(Register(operation.input));
   if (!integer.has_value()) {
-    return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
+    return std::unexpected(Error::Create(ErrorCode::TypeMismatch, "datatype mismatch"));
   }
   return SetRegister(operation.output, *integer);
 }
@@ -1086,7 +1089,8 @@ Result<const ResolvedCall*> Vm::Impl::ResolvedScalarCall(std::uint32_t address) 
       return &resolved_calls_[slot];
     }
   }
-  return std::unexpected(VmError(ErrorCode::Internal, "resolved scalar function call is missing"));
+  return std::unexpected(
+      Error::Create(ErrorCode::Internal, "resolved scalar function call is missing"));
 }
 DispatchResult Vm::Impl::InvokeScalar(const ResolvedCall& call, std::span<const SqlValue> arguments,
                                       RegisterId output) {
@@ -1284,7 +1288,7 @@ Result<VmStep> Vm::Step() {
       impl_ != nullptr && (impl_->state_ == VmState::Ready || impl_->state_ == VmState::Row);
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(VmError(ErrorCode::Misuse, "cannot step a moved-from VM"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "cannot step a moved-from VM"));
     }
     return impl_->Step();
   } catch (const std::bad_alloc&) {
@@ -1331,7 +1335,7 @@ bool Vm::has_pending_fast_error() const noexcept {
 
 Error Vm::TakePendingFastError() {
   if (impl_ == nullptr) {
-    return VmError(ErrorCode::Misuse, "cannot read pending error from a moved-from VM");
+    return Error::Create(ErrorCode::Misuse, "cannot read pending error from a moved-from VM");
   }
   return impl_->TakePendingFastError();
 }
@@ -1339,7 +1343,7 @@ Error Vm::TakePendingFastError() {
 Status Vm::Reset() {
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(VmError(ErrorCode::Misuse, "cannot reset a moved-from VM"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "cannot reset a moved-from VM"));
     }
     return impl_->Reset();
   } catch (const std::bad_alloc&) {

@@ -39,7 +39,7 @@ struct IndexedTermClassification {
 [[nodiscard]] Result<std::string> UnqualifiedName(const SyntaxTree& tree,
                                                   const QualifiedName& name) {
   if (name.parts.size() != 1U) {
-    return std::unexpected(Corruption("persistent schema DDL contains a qualified name"));
+    return std::unexpected(Error::Corruption("persistent schema DDL contains a qualified name"));
   }
   return DequoteSpan(tree, name.parts.front());
 }
@@ -82,7 +82,8 @@ struct IndexedTermClassification {
     for (const char byte : digits) {
       const std::optional<std::uint8_t> digit = HexDigit(byte);
       if (!digit.has_value()) {
-        return std::unexpected(Corruption("schema contains a malformed hexadecimal literal"));
+        return std::unexpected(
+            Error::Corruption("schema contains a malformed hexadecimal literal"));
       }
       if (digits.size() <= 16U) {
         value = (value << 4U) | *digit;
@@ -104,7 +105,7 @@ struct IndexedTermClassification {
   }
   if (conversion.ptr != stripped.data() + stripped.size() ||
       (conversion.ec != std::errc{} && conversion.ec != std::errc::result_out_of_range)) {
-    return std::unexpected(Corruption("schema contains a malformed integer literal"));
+    return std::unexpected(Error::Corruption("schema contains a malformed integer literal"));
   }
   if (negative) {
     stripped.insert(stripped.begin(), '-');
@@ -138,7 +139,7 @@ struct IndexedTermClassification {
 [[nodiscard]] Result<SqlValue> MaterializeBlobLiteral(std::string_view token) {
   if (token.size() < 3U || (token.front() != 'x' && token.front() != 'X') || token[1] != '\'' ||
       token.back() != '\'' || ((token.size() - 3U) % 2U) != 0U) {
-    return std::unexpected(Corruption("schema contains a malformed blob literal"));
+    return std::unexpected(Error::Corruption("schema contains a malformed blob literal"));
   }
   ByteBuffer bytes{ByteCount{(token.size() - 3U) / 2U}};
   const MutableByteView output = bytes.mutable_view();
@@ -146,7 +147,7 @@ struct IndexedTermClassification {
     const std::optional<std::uint8_t> high = HexDigit(token[input]);
     const std::optional<std::uint8_t> low = HexDigit(token[input + 1U]);
     if (!high.has_value() || !low.has_value()) {
-      return std::unexpected(Corruption("schema contains a malformed blob literal"));
+      return std::unexpected(Error::Corruption("schema contains a malformed blob literal"));
     }
     output[index] = static_cast<std::byte>((static_cast<std::uint32_t>(*high) << 4U) |
                                            static_cast<std::uint32_t>(*low));
@@ -327,7 +328,7 @@ struct IndexedTermClassification {
     const std::array<std::size_t, 3>& columns) {
   auto record = RecordView::Parse(payload.view(), options);
   if (!record.has_value()) {
-    return std::unexpected(Corruption("sqlite_stat1 row is not a valid record"));
+    return std::unexpected(Error::Corruption("sqlite_stat1 row is not a valid record"));
   }
   std::array<std::optional<std::string>, 3> fields;
   for (std::size_t index = 0; index < columns.size(); ++index) {
@@ -336,7 +337,7 @@ struct IndexedTermClassification {
     }
     auto field = record->field(columns[index]);
     if (!field.has_value()) {
-      return std::unexpected(Corruption("sqlite_stat1 field cannot be decoded"));
+      return std::unexpected(Error::Corruption("sqlite_stat1 field cannot be decoded"));
     }
     fields[index] = CoerceText(*field);
   }
@@ -527,13 +528,14 @@ Result<CatalogIndexTerm> CatalogLoader::ResolveIndexedTerm(
     }
     const auto found = columns.find(FoldName(*legacy_name));
     if (found == columns.end()) {
-      return std::unexpected(Corruption("legacy single-quoted index term names no column"));
+      return std::unexpected(Error::Corruption("legacy single-quoted index term names no column"));
     }
     column = found->second;
   }
 
   if (!column.has_value() && require_column) {
-    return std::unexpected(Corruption("PRIMARY KEY and UNIQUE constraints require column terms"));
+    return std::unexpected(
+        Error::Corruption("PRIMARY KEY and UNIQUE constraints require column terms"));
   }
   if (!column.has_value()) {
     auto valid = ValidateExpression(tree, term.expression, context, columns, !table.without_rowid);
@@ -565,13 +567,14 @@ Result<CatalogIndexTerm> CatalogLoader::ResolveIndexedTerm(
 Status CatalogLoader::MergeConflictAction(CatalogIndexInput& existing,
                                           ConflictAction incoming) const {
   if (!existing.conflict_action.has_value()) {
-    return std::unexpected(Corruption("automatic index has no conflict policy"));
+    return std::unexpected(Error::Corruption("automatic index has no conflict policy"));
   }
   ConflictAction& current = *existing.conflict_action;
   if (current == ConflictAction::Default) {
     current = incoming;
   } else if (incoming != ConflictAction::Default && incoming != current) {
-    return std::unexpected(Corruption("equivalent constraints have incompatible conflict actions"));
+    return std::unexpected(
+        Error::Corruption("equivalent constraints have incompatible conflict actions"));
   }
   return {};
 }
@@ -636,7 +639,7 @@ Status CatalogLoader::FinalizeAutomaticIndexes(CatalogTableInput& table,
     }
   }
   if (table.without_rowid && primary == nullptr) {
-    return std::unexpected(Corruption("WITHOUT ROWID table has no primary key"));
+    return std::unexpected(Error::Corruption("WITHOUT ROWID table has no primary key"));
   }
 
   if (table.without_rowid) {
@@ -729,7 +732,7 @@ Status CatalogLoader::PopulateTableColumns(TableBuildContext& ctx,
     }
     const std::string folded = FoldName(*name);
     if (ctx.columns.contains(folded)) {
-      return std::unexpected(Corruption("CREATE TABLE contains duplicate column names"));
+      return std::unexpected(Error::Corruption("CREATE TABLE contains duplicate column names"));
     }
     ctx.columns.emplace(folded, ColumnId{index});
 
@@ -767,13 +770,13 @@ Status CatalogLoader::PopulateTableColumns(TableBuildContext& ctx,
 Status CatalogLoader::RegisterTablePrimaryKey(TableBuildContext& ctx,
                                               PrimaryKeyRegistration registration) {
   if (ctx.primary_seen) {
-    return std::unexpected(Corruption("table declares more than one primary key"));
+    return std::unexpected(Error::Corruption("table declares more than one primary key"));
   }
   ctx.primary_seen = true;
   for (const CatalogIndexTerm& term : registration.terms) {
     const auto* column = std::get_if<ColumnId>(&term.target);
     if (column == nullptr) {
-      return std::unexpected(Corruption("primary key contains a non-column term"));
+      return std::unexpected(Error::Corruption("primary key contains a non-column term"));
     }
     ctx.table.columns[column->value].primary_key = true;
   }
@@ -788,7 +791,8 @@ Status CatalogLoader::RegisterTablePrimaryKey(TableBuildContext& ctx,
     alias = *registration.possible_alias;
   }
   if (registration.autoincrement && (!rowid_alias || ctx.table.without_rowid)) {
-    return std::unexpected(Corruption("AUTOINCREMENT requires an INTEGER PRIMARY KEY rowid alias"));
+    return std::unexpected(
+        Error::Corruption("AUTOINCREMENT requires an INTEGER PRIMARY KEY rowid alias"));
   }
   if (rowid_alias && !ctx.table.without_rowid) {
     ctx.table.rowid_alias = alias;
@@ -867,7 +871,8 @@ Status CatalogLoader::ApplyTableColumnConstraints(
         }
         CatalogColumnInput& column = ctx.table.columns[column_index];
         if (column.generated_kind != GeneratedColumnKind::None) {
-          return std::unexpected(Corruption("generated column cannot have a DEFAULT clause"));
+          return std::unexpected(
+              Error::Corruption("generated column cannot have a DEFAULT clause"));
         }
         column.default_expression = SchemaExpression{.definition = ctx.definition,
                                                      .expression = default_constraint->expression};
@@ -892,7 +897,7 @@ Status CatalogLoader::ApplyTableColumnConstraints(
                  fk != nullptr) {
         if (!fk->clause.parent_columns.empty() && fk->clause.parent_columns.size() != 1U) {
           return std::unexpected(
-              Corruption("column foreign-key references more than one parent column"));
+              Error::Corruption("column foreign-key references more than one parent column"));
         }
         auto built = BuildCatalogForeignKey(ctx.tree, fk->clause, {ColumnId{column_index}});
         if (!built.has_value()) {
@@ -909,8 +914,8 @@ Status CatalogLoader::ApplyTableColumnConstraints(
         CatalogColumnInput& column = ctx.table.columns[column_index];
         if (column.generated_kind != GeneratedColumnKind::None ||
             column.default_expression.has_value()) {
-          return std::unexpected(
-              Corruption("generated column conflicts with another generated or DEFAULT clause"));
+          return std::unexpected(Error::Corruption(
+              "generated column conflicts with another generated or DEFAULT clause"));
         }
         auto valid =
             ValidateExpression(ctx.tree, gen->expression, SchemaExpressionContext::Generated,
@@ -980,7 +985,7 @@ Status CatalogLoader::ApplyTableConstraints(TableBuildContext& ctx,
       if (!fk->clause.parent_columns.empty() &&
           fk->clause.parent_columns.size() != fk->columns.size()) {
         return std::unexpected(
-            Corruption("foreign-key column count disagrees with referenced column count"));
+            Error::Corruption("foreign-key column count disagrees with referenced column count"));
       }
       std::vector<ColumnId> child_cols;
       child_cols.reserve(fk->columns.size());
@@ -991,7 +996,7 @@ Status CatalogLoader::ApplyTableConstraints(TableBuildContext& ctx,
         }
         const auto found = ctx.columns.find(FoldName(*col_name));
         if (found == ctx.columns.end()) {
-          return std::unexpected(Corruption("foreign-key references unknown child column"));
+          return std::unexpected(Error::Corruption("foreign-key references unknown child column"));
         }
         child_cols.push_back(found->second);
       }
@@ -1008,25 +1013,25 @@ Status CatalogLoader::ApplyTableConstraints(TableBuildContext& ctx,
 Status CatalogLoader::BuildTable(const SchemaRow& row, SchemaDefinitionId definition,
                                  const SyntaxTree& tree, const CreateTableStatement& statement) {
   if (statement.temporary && current_db_index_ != kTempDatabaseIndex) {
-    return std::unexpected(Protocol("temporary tables are not persistent schema objects"));
+    return std::unexpected(Error::Protocol("temporary tables are not persistent schema objects"));
   }
   if (statement.as_query.has_value()) {
     return std::unexpected(
-        Corruption("stored sqlite_schema CREATE TABLE cannot use AS SELECT form"));
+        Error::Corruption("stored sqlite_schema CREATE TABLE cannot use AS SELECT form"));
   }
   auto table_name = UnqualifiedName(tree, statement.name);
   if (!table_name.has_value()) {
     return std::unexpected(std::move(table_name.error()));
   }
   if (!row.table_name.has_value()) {
-    return std::unexpected(Corruption("table schema row is missing its owning table name"));
+    return std::unexpected(Error::Corruption("table schema row is missing its owning table name"));
   }
   if (!EqualsAsciiCaseInsensitive(*table_name, row.name) ||
       !EqualsAsciiCaseInsensitive(*table_name, row.table_name.value())) {
-    return std::unexpected(Corruption("CREATE TABLE identity disagrees with sqlite_schema"));
+    return std::unexpected(Error::Corruption("CREATE TABLE identity disagrees with sqlite_schema"));
   }
   if (table_lookup_.contains(FoldName(*table_name))) {
-    return std::unexpected(Corruption("sqlite_schema contains a duplicate table name"));
+    return std::unexpected(Error::Corruption("sqlite_schema contains a duplicate table name"));
   }
   if (auto root_valid = ValidateRoot(row.root_page); !root_valid.has_value()) {
     return root_valid;
@@ -1080,7 +1085,7 @@ Status CatalogLoader::BuildTable(const SchemaRow& row, SchemaDefinitionId defini
     }
   }
   if (table.without_rowid && !ctx.primary_seen) {
-    return std::unexpected(Corruption("WITHOUT ROWID table has no primary key"));
+    return std::unexpected(Error::Corruption("WITHOUT ROWID table has no primary key"));
   }
   if (auto finalized = FinalizeAutomaticIndexes(table, indexes); !finalized.has_value()) {
     return finalized;
@@ -1099,7 +1104,7 @@ Status CatalogLoader::BuildTable(const SchemaRow& row, SchemaDefinitionId defini
 Status CatalogLoader::AppendIndex(CatalogIndexInput index) {
   const std::string folded = FoldName(index.name);
   if (index_lookup_.contains(folded)) {
-    return std::unexpected(Corruption("sqlite_schema contains a duplicate index name"));
+    return std::unexpected(Error::Corruption("sqlite_schema contains a duplicate index name"));
   }
   const IndexId id{input_.indexes.size()};
   input_.indexes.push_back(std::move(index));
@@ -1127,7 +1132,7 @@ Status CatalogLoader::AppendSecondarySuffix(CatalogIndexInput& index,
   }
   const CatalogIndexInput* primary = PrimaryIndex(index.table);
   if (primary == nullptr) {
-    return std::unexpected(Corruption("WITHOUT ROWID secondary index has no primary index"));
+    return std::unexpected(Error::Corruption("WITHOUT ROWID secondary index has no primary index"));
   }
   for (std::size_t term = 0; term < primary->key_term_count; ++term) {
     CatalogIndexTerm suffix = primary->terms[term];
@@ -1158,15 +1163,15 @@ Status CatalogLoader::BuildExplicitIndex(const SchemaRow& row, SchemaDefinitionI
     return std::unexpected(std::move(table_name.error()));
   }
   if (!row.table_name.has_value()) {
-    return std::unexpected(Corruption("index schema row is missing its owning table name"));
+    return std::unexpected(Error::Corruption("index schema row is missing its owning table name"));
   }
   if (!EqualsAsciiCaseInsensitive(*index_name, row.name) ||
       !EqualsAsciiCaseInsensitive(*table_name, row.table_name.value())) {
-    return std::unexpected(Corruption("CREATE INDEX identity disagrees with sqlite_schema"));
+    return std::unexpected(Error::Corruption("CREATE INDEX identity disagrees with sqlite_schema"));
   }
   const auto found_table = table_lookup_.find(FoldName(*table_name));
   if (found_table == table_lookup_.end()) {
-    return std::unexpected(Corruption("CREATE INDEX refers to an unknown table"));
+    return std::unexpected(Error::Corruption("CREATE INDEX refers to an unknown table"));
   }
   auto root_valid = ValidateRoot(row.root_page);
   if (!root_valid.has_value()) {
@@ -1225,11 +1230,12 @@ Status CatalogLoader::BuildExplicitIndex(const SchemaRow& row, SchemaDefinitionI
 Status CatalogLoader::AttachAutomaticIndexRoot(const SchemaRow& row) {
   const auto found = index_lookup_.find(FoldName(row.name));
   if (found == index_lookup_.end()) {
-    return std::unexpected(Corruption("blank sqlite_schema row names no automatic index"));
+    return std::unexpected(Error::Corruption("blank sqlite_schema row names no automatic index"));
   }
   CatalogIndexInput& index = input_.indexes[found->second.value];
   if (index.origin == IndexOrigin::CreateIndex) {
-    return std::unexpected(Corruption("blank sqlite_schema row refers to an explicit index"));
+    return std::unexpected(
+        Error::Corruption("blank sqlite_schema row refers to an explicit index"));
   }
   auto valid = ValidateRoot(row.root_page);
   if (!valid.has_value()) {
@@ -1317,7 +1323,7 @@ Status CatalogLoader::LoadStatistics() {
   }
   const CatalogTableInput& stat_table = input_.tables[found->second.value];
   if (stat_table.without_rowid) {
-    return std::unexpected(Protocol("WITHOUT ROWID sqlite_stat1 tables are not supported"));
+    return std::unexpected(Error::Protocol("WITHOUT ROWID sqlite_stat1 tables are not supported"));
   }
   std::array<std::size_t, 3> selected_columns{};
   std::array<bool, 3> column_selected{};
@@ -1331,7 +1337,7 @@ Status CatalogLoader::LoadStatistics() {
     }
   }
   if (std::ranges::any_of(column_selected, [](bool selected) { return !selected; })) {
-    return std::unexpected(Corruption("sqlite_stat1 is missing a required column"));
+    return std::unexpected(Error::Corruption("sqlite_stat1 is missing a required column"));
   }
   auto opened = TableBtreeCursor::Open(*database_, PageNumber{stat_table.root_page.value});
   if (!opened.has_value()) {

@@ -223,10 +223,6 @@ class FixedSmallArray final {
 using DispatchResult = Result<std::optional<VmStep>>;
 inline constexpr std::size_t kSharedColumnThresholdBytes = 4'000U;
 
-[[nodiscard]] inline Error VmError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
 // Accessors for invariants statically proven by BytecodeProgram::Build()
 // (program_descriptors.cpp, program_validation.cpp, program_dataflow.cpp)
 // and Vm::Create().

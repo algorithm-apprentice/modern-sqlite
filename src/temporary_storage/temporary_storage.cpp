@@ -27,10 +27,7 @@ namespace {
 constexpr std::size_t kMinimumPmaPageCount = 250;
 constexpr std::size_t kMaximumPmaSize = 1U << 29U;
 
-using temporary_storage_detail::Internal;
 using temporary_storage_detail::IsValid;
-using temporary_storage_detail::Misuse;
-using temporary_storage_detail::TooLarge;
 
 }  // namespace
 
@@ -95,7 +92,7 @@ struct SorterArena {
   [[nodiscard]] Result<SorterExtentLease> Allocate(std::uint64_t size, std::uint64_t sorter_ordinal,
                                                    std::uint64_t run_ordinal) {
     if (size == 0U) {
-      return std::unexpected(Misuse("temporary sorter extent cannot be empty"));
+      return std::unexpected(Error::Misuse("temporary sorter extent cannot be empty"));
     }
     std::unique_ptr<SorterExtentNode>* link = &free_extents;
     while (*link != nullptr && (*link)->size < size) {
@@ -126,7 +123,7 @@ struct SorterArena {
       ++extent_node_count;
     } else {
       if (size > std::numeric_limits<std::uint64_t>::max() - high_water) {
-        return std::unexpected(TooLarge("temporary sorter file extent overflows"));
+        return std::unexpected(Error::TooLarge("temporary sorter file extent overflows"));
       }
       try {
         extent = std::make_unique<SorterExtentNode>(SorterExtentNode{
@@ -272,13 +269,13 @@ struct StatementState {
 
   [[nodiscard]] Result<TemporaryMemoryAccount> Register(TemporaryStorageSpillTarget* target) {
     if (failed) {
-      return std::unexpected(Misuse("statement temporary storage is failed"));
+      return std::unexpected(Error::Misuse("statement temporary storage is failed"));
     }
     if (next_ordinal == std::numeric_limits<std::uint64_t>::max()) {
-      return std::unexpected(TooLarge("temporary memory owner ordinal is exhausted"));
+      return std::unexpected(Error::TooLarge("temporary memory owner ordinal is exhausted"));
     }
     if (owner_count == std::numeric_limits<std::size_t>::max()) {
-      return std::unexpected(TooLarge("temporary memory owner registry is exhausted"));
+      return std::unexpected(Error::TooLarge("temporary memory owner registry is exhausted"));
     }
     try {
       auto registration = std::make_unique<MemoryRegistration>();
@@ -325,22 +322,22 @@ struct StatementState {
   [[nodiscard]] Status Reserve(MemoryRegistration& registration, std::size_t amount,
                                const MemoryRegistration* excluded = nullptr) {
     if (registration.state != this) {
-      return std::unexpected(Misuse("temporary memory account is detached"));
+      return std::unexpected(Error::Misuse("temporary memory account is detached"));
     }
     if (failed) {
-      return std::unexpected(Misuse("statement temporary storage is failed"));
+      return std::unexpected(Error::Misuse("statement temporary storage is failed"));
     }
     if (amount == 0U) {
       return {};
     }
     if (amount > std::numeric_limits<std::size_t>::max() - registration.retained_bytes ||
         amount > std::numeric_limits<std::size_t>::max() - retained) {
-      return std::unexpected(TooLarge("temporary memory accounting overflowed"));
+      return std::unexpected(Error::TooLarge("temporary memory accounting overflowed"));
     }
 
     while (retained > budget || amount > budget - retained) {
       if (!file_spill) {
-        return std::unexpected(TooLarge("statement temporary memory budget exceeded"));
+        return std::unexpected(Error::TooLarge("statement temporary memory budget exceeded"));
       }
       MemoryRegistration* selected = nullptr;
       std::size_t selected_reclaimable = 0;
@@ -352,7 +349,8 @@ struct StatementState {
         const std::size_t reclaimable = candidate->target->reclaimable_bytes().value();
         if (reclaimable > candidate->retained_bytes) {
           failed = true;
-          return std::unexpected(Internal("temporary spill target exceeds its retained memory"));
+          return std::unexpected(
+              Error::Internal("temporary spill target exceeds its retained memory"));
         }
         if (reclaimable == 0U) {
           continue;
@@ -364,7 +362,7 @@ struct StatementState {
         }
       }
       if (selected == nullptr) {
-        return std::unexpected(TooLarge("statement temporary memory budget exceeded"));
+        return std::unexpected(Error::TooLarge("statement temporary memory budget exceeded"));
       }
 
       const std::size_t before = retained;
@@ -376,11 +374,11 @@ struct StatementState {
         return std::unexpected(std::move(spilled.error()));
       }
       if (failed) {
-        return std::unexpected(Internal("statement temporary storage failed during spill"));
+        return std::unexpected(Error::Internal("statement temporary storage failed during spill"));
       }
       if (retained >= before) {
         failed = true;
-        return std::unexpected(Internal("temporary pressure spill released no memory"));
+        return std::unexpected(Error::Internal("temporary pressure spill released no memory"));
       }
     }
 
@@ -394,10 +392,10 @@ struct StatementState {
 
   [[nodiscard]] Status Release(MemoryRegistration& registration, std::size_t amount) noexcept {
     if (registration.state != this) {
-      return std::unexpected(Misuse("temporary memory account is detached"));
+      return std::unexpected(Error::Misuse("temporary memory account is detached"));
     }
     if (amount > registration.retained_bytes || amount > retained) {
-      return std::unexpected(Misuse("temporary memory release exceeds retained bytes"));
+      return std::unexpected(Error::Misuse("temporary memory release exceeds retained bytes"));
     }
     registration.retained_bytes -= amount;
     retained -= amount;
@@ -406,17 +404,18 @@ struct StatementState {
 
   [[nodiscard]] Status ReserveWorkingSet(MemoryRegistration& registration, std::size_t amount) {
     if (registration.state != this) {
-      return std::unexpected(Misuse("temporary memory account is detached"));
+      return std::unexpected(Error::Misuse("temporary memory account is detached"));
     }
     if (failed) {
-      return std::unexpected(Misuse("statement temporary storage is failed"));
+      return std::unexpected(Error::Misuse("statement temporary storage is failed"));
     }
     if (!file_spill) {
-      return std::unexpected(TooLarge("temporary working set exceeds the memory-mode budget"));
+      return std::unexpected(
+          Error::TooLarge("temporary working set exceeds the memory-mode budget"));
     }
     if (amount > std::numeric_limits<std::size_t>::max() - registration.retained_bytes ||
         amount > std::numeric_limits<std::size_t>::max() - retained) {
-      return std::unexpected(TooLarge("temporary working-set accounting overflowed"));
+      return std::unexpected(Error::TooLarge("temporary working-set accounting overflowed"));
     }
     registration.retained_bytes += amount;
     retained += amount;
@@ -428,13 +427,13 @@ struct StatementState {
 
   [[nodiscard]] Result<TemporaryFileLease> AcquireFile() {
     if (failed) {
-      return std::unexpected(Misuse("statement temporary storage is failed"));
+      return std::unexpected(Error::Misuse("statement temporary storage is failed"));
     }
     if (!file_spill) {
-      return std::unexpected(Misuse("temporary files are disabled in memory mode"));
+      return std::unexpected(Error::Misuse("temporary files are disabled in memory mode"));
     }
     if (live_files >= 2U) {
-      return std::unexpected(TooLarge("statement temporary file limit exceeded"));
+      return std::unexpected(Error::TooLarge("statement temporary file limit exceeded"));
     }
     ++live_files;
     peak_live_files = std::max(peak_live_files, live_files);
@@ -454,7 +453,7 @@ struct StatementState {
 
   [[nodiscard]] Result<RelationArena*> EnsureRelationArena() {
     if (failed) {
-      return std::unexpected(Misuse("statement temporary storage is failed"));
+      return std::unexpected(Error::Misuse("statement temporary storage is failed"));
     }
     if (relation_arena != nullptr) {
       return relation_arena.get();
@@ -539,7 +538,7 @@ struct StatementState {
       return std::unexpected(std::move(arena.error()));
     }
     if (live_relation_roots == std::numeric_limits<std::size_t>::max()) {
-      return std::unexpected(TooLarge("live temporary relation root count is exhausted"));
+      return std::unexpected(Error::TooLarge("live temporary relation root count is exhausted"));
     }
 
     std::unique_ptr<RelationRoot> root;
@@ -567,7 +566,7 @@ struct StatementState {
       root->writer.emplace(std::move(*reopened));
     } else {
       if ((*arena)->root_count == std::numeric_limits<std::size_t>::max()) {
-        return std::unexpected(TooLarge("temporary relation root count is exhausted"));
+        return std::unexpected(Error::TooLarge("temporary relation root count is exhausted"));
       }
       try {
         root = std::make_unique<RelationRoot>();
@@ -581,7 +580,7 @@ struct StatementState {
       }
       if ((*arena)->root_count == 0U && created->root_page() != PageNumber{2}) {
         failed = true;
-        return std::unexpected(Internal("first temporary relation root is not page two"));
+        return std::unexpected(Error::Internal("first temporary relation root is not page two"));
       }
       root->writer.emplace(std::move(*created));
       ++(*arena)->root_count;
@@ -601,10 +600,10 @@ struct StatementState {
 
   [[nodiscard]] Result<std::uint64_t> AllocateSorterOrdinal() {
     if (failed) {
-      return std::unexpected(Misuse("statement temporary storage is failed"));
+      return std::unexpected(Error::Misuse("statement temporary storage is failed"));
     }
     if (next_sorter_ordinal == std::numeric_limits<std::uint64_t>::max()) {
-      return std::unexpected(TooLarge("temporary sorter ordinal is exhausted"));
+      return std::unexpected(Error::TooLarge("temporary sorter ordinal is exhausted"));
     }
     return next_sorter_ordinal++;
   }
@@ -631,7 +630,7 @@ struct StatementState {
 
   [[nodiscard]] Result<SorterArena*> EnsureSorterArena() {
     if (failed) {
-      return std::unexpected(Misuse("statement temporary storage is failed"));
+      return std::unexpected(Error::Misuse("statement temporary storage is failed"));
     }
     if (sorter_arena != nullptr) {
       return sorter_arena.get();
@@ -795,14 +794,14 @@ ByteCount TemporaryMemoryAccount::retained_bytes() const noexcept {
 
 Status TemporaryMemoryAccount::Reserve(ByteCount amount) {
   if (!valid()) {
-    return std::unexpected(Misuse("temporary memory account is invalid"));
+    return std::unexpected(Error::Misuse("temporary memory account is invalid"));
   }
   return registration_->state->Reserve(*registration_, amount.value());
 }
 
 Status TemporaryMemoryAccount::ReserveExcludingSelf(ByteCount amount) {
   if (registration_ == nullptr || registration_->state == nullptr) {
-    return std::unexpected(Misuse("temporary memory account is invalid"));
+    return std::unexpected(Error::Misuse("temporary memory account is invalid"));
   }
   const bool was_spilling = registration_->spilling;
   registration_->spilling = true;
@@ -814,14 +813,14 @@ Status TemporaryMemoryAccount::ReserveExcludingSelf(ByteCount amount) {
 
 Status TemporaryMemoryAccount::ReserveWorkingSet(ByteCount amount) {
   if (!valid()) {
-    return std::unexpected(Misuse("temporary memory account is invalid"));
+    return std::unexpected(Error::Misuse("temporary memory account is invalid"));
   }
   return registration_->state->ReserveWorkingSet(*registration_, amount.value());
 }
 
 Status TemporaryMemoryAccount::Release(ByteCount amount) {
   if (!valid()) {
-    return std::unexpected(Misuse("temporary memory account is invalid"));
+    return std::unexpected(Error::Misuse("temporary memory account is invalid"));
   }
   return registration_->state->Release(*registration_, amount.value());
 }
@@ -1014,7 +1013,7 @@ std::size_t StatementTemporaryStorage::relation_cache_pin_count() const noexcept
 
 Result<TemporaryMemoryAccount> StatementTemporaryStorage::RegisterMemoryOwner() {
   if (state_ == nullptr) {
-    return std::unexpected(Misuse("statement temporary storage is invalid"));
+    return std::unexpected(Error::Misuse("statement temporary storage is invalid"));
   }
   return state_->Register(nullptr);
 }
@@ -1022,26 +1021,27 @@ Result<TemporaryMemoryAccount> StatementTemporaryStorage::RegisterMemoryOwner() 
 Result<TemporaryMemoryAccount> StatementTemporaryStorage::RegisterMemoryOwner(
     TemporaryStorageSpillTarget& target) {
   if (state_ == nullptr) {
-    return std::unexpected(Misuse("statement temporary storage is invalid"));
+    return std::unexpected(Error::Misuse("statement temporary storage is invalid"));
   }
   return state_->Register(&target);
 }
 
 Result<TemporaryFileLease> StatementTemporaryStorage::AcquireFileLease() {
   if (state_ == nullptr) {
-    return std::unexpected(Misuse("statement temporary storage is invalid"));
+    return std::unexpected(Error::Misuse("statement temporary storage is invalid"));
   }
   return state_->AcquireFile();
 }
 
 Result<void> ValidateTemporaryStorageOptions(TemporaryStorageOptions options) {
   if (!IsValid(options.mode)) {
-    return std::unexpected(Misuse("temporary storage mode is invalid"));
+    return std::unexpected(Error::Misuse("temporary storage mode is invalid"));
   }
   if (options.sorter_memory_threshold.has_value() &&
       (options.sorter_memory_threshold->value() == 0 ||
        options.sorter_memory_threshold->value() > kMaximumPmaSize)) {
-    return std::unexpected(Misuse("sorter memory threshold must be between 1 byte and 512 MiB"));
+    return std::unexpected(
+        Error::Misuse("sorter memory threshold must be between 1 byte and 512 MiB"));
   }
   return {};
 }
@@ -1053,7 +1053,8 @@ Result<TemporaryStorageFactory> TemporaryStorageFactory::Create(Vfs& vfs, const 
     return std::unexpected(std::move(validated.error()));
   }
   if (!pager.uses_vfs(vfs)) {
-    return std::unexpected(Misuse("temporary storage VFS does not match the attached pager"));
+    return std::unexpected(
+        Error::Misuse("temporary storage VFS does not match the attached pager"));
   }
   return TemporaryStorageFactory{vfs, pager, options};
 }

@@ -84,7 +84,7 @@ Result<WriteStep> WriteStatement::Impl::StepDropObject(bool already_recompiled) 
          stmt.cold->drop_object->kind == BoundDropObjectKind::Index) &&
         (stmt.state->coordinator.statement_active() ||
          stmt.state->attached_dbs.HasAnyActiveStatement())) {
-      return stmt.Fail(DdlStepError(ErrorCode::Locked, "database table is locked"));
+      return stmt.Fail(Error::Create(ErrorCode::Locked, "database table is locked"));
     }
     auto acquired = AcquireVersionedDdlTransaction(
         stmt, already_recompiled,
@@ -115,7 +115,7 @@ Result<WriteStep> WriteStatement::Impl::StepDropObject(bool already_recompiled) 
       if (stmt.state->coordinator.active_statement_count() > 1U ||
           stmt.state->attached_dbs.TotalActiveStatementCount() > own_extra_count) {
         return FailRollbackCombined(
-            stmt, DdlStepError(ErrorCode::Locked, "database table is locked"), "DROP rollback");
+            stmt, Error::Create(ErrorCode::Locked, "database table is locked"), "DROP rollback");
       }
     }
     const std::uint32_t current_schema_format =
@@ -168,7 +168,7 @@ Result<WriteStep> WriteStatement::Impl::StepDropObject(bool already_recompiled) 
     if (stmt.state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
       drop_vtab_sp.Disarm();
       auto rolled = stmt.FailAndRollback(
-          DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
+          Error::Create(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
       stmt.state->ResetTransactionForeignKeyState(true);
       stmt.state->changes = 0;
       return rolled;
@@ -652,7 +652,7 @@ Result<WriteStep> WriteStatement::Impl::StepTriggered(bool already_recompiled) {
               (next_deferred + next_deferred_imm) != 0) {
             stmt_vtab_sp.Disarm();
             auto rolled = stmt.FailAndRollback(
-                DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
+                Error::Create(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
             stmt.state->ResetTransactionForeignKeyState(true);
             stmt.state->changes = 0;
             return rolled;
@@ -691,7 +691,7 @@ Result<WriteStep> WriteStatement::Impl::StepTriggered(bool already_recompiled) {
         (next_deferred + next_deferred_imm) != 0) {
       stmt_vtab_sp.Disarm();
       auto rolled = stmt.FailAndRollback(
-          DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
+          Error::Create(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
       stmt.state->ResetTransactionForeignKeyState(true);
       stmt.state->changes = 0;
       return rolled;
@@ -756,14 +756,14 @@ Result<WriteStep> WriteStatement::Impl::StepPragmaHeaderWrite() {
   Impl& stmt = *this;
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
     if (stmt.cold == nullptr || !stmt.cold->pragma.has_value()) {
-      return stmt.Fail(DdlStepInternal("PRAGMA header write missing bound command"));
+      return stmt.Fail(Error::Internal("PRAGMA header write missing bound command"));
     }
     if (stmt.state->interrupted.load(std::memory_order_acquire)) {
       if (!stmt.state->coordinator.statement_active() &&
           !stmt.state->attached_dbs.HasAnyActiveStatement()) {
         stmt.state->interrupted.store(false, std::memory_order_release);
       }
-      return stmt.Fail(DdlStepError(ErrorCode::Interrupted, "PRAGMA execution was interrupted"));
+      return stmt.Fail(Error::Create(ErrorCode::Interrupted, "PRAGMA execution was interrupted"));
     }
     if (auto begun = BeginStatementOrFail(stmt,
                                           TransactionStatementOptions{
@@ -778,7 +778,7 @@ Result<WriteStep> WriteStatement::Impl::StepPragmaHeaderWrite() {
     TransactionWriter* const writer = stmt.active_statement->writer();
     if (writer == nullptr) {
       return stmt.FailAndRollback(
-          DdlStepInternal("PRAGMA header write requires a transaction writer"));
+          Error::Internal("PRAGMA header write requires a transaction writer"));
     }
     if (stmt.state->pager->page_count() == 0U) {
       if (auto init = writer->InitializeDatabase(); !init.has_value()) {
@@ -815,14 +815,14 @@ Result<WriteStep> WriteStatement::Impl::StepTempSchemaDdl(bool already_recompile
   Impl& stmt = *this;
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
     if (stmt.cold == nullptr || !stmt.cold->temp_ddl.has_value()) {
-      return stmt.Fail(DdlStepInternal("TEMP schema DDL execution missing bound command"));
+      return stmt.Fail(Error::Internal("TEMP schema DDL execution missing bound command"));
     }
     if (stmt.state->interrupted.load(std::memory_order_acquire)) {
       if (!stmt.state->coordinator.statement_active() &&
           !stmt.state->attached_dbs.HasAnyActiveStatement()) {
         stmt.state->interrupted.store(false, std::memory_order_release);
       }
-      return stmt.Fail(DdlStepError(ErrorCode::Interrupted, "TEMP schema DDL was interrupted"));
+      return stmt.Fail(Error::Create(ErrorCode::Interrupted, "TEMP schema DDL was interrupted"));
     }
     if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
       auto refreshed = stmt.state->RefreshCatalog();
@@ -832,7 +832,7 @@ Result<WriteStep> WriteStatement::Impl::StepTempSchemaDdl(bool already_recompile
     }
     if (stmt.cold->temp_ddl->required_catalog_version != stmt.state->catalog->version()) {
       if (already_recompiled) {
-        return stmt.Fail(DdlStepError(ErrorCode::SchemaChanged, "database schema has changed"));
+        return stmt.Fail(Error::Create(ErrorCode::SchemaChanged, "database schema has changed"));
       }
       auto recompiled = stmt.Recompile();
       if (!recompiled.has_value()) {

@@ -8,7 +8,6 @@ using vm_detail::DispatchResult;
 using vm_detail::RuntimeCursor;
 using vm_detail::RuntimeWriteCursor;
 using vm_detail::ValueByteSize;
-using vm_detail::VmError;
 }  // namespace
 
 void Vm::Impl::ClearRow() noexcept {
@@ -18,7 +17,7 @@ void Vm::Impl::ClearRow() noexcept {
 Result<StatementTemporaryStorage*> Vm::Impl::EnsureStatementTemporaryStorage() {
   if (temporary_storage_ == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::Misuse, "temporary bytecode requires temporary storage"));
+        Error::Create(ErrorCode::Misuse, "temporary bytecode requires temporary storage"));
   }
   if (!statement_temporary_storage_.has_value()) {
     auto created = temporary_storage_->CreateStatementStorage();
@@ -232,12 +231,13 @@ Status Vm::Impl::ValidateSchema(const Pager& pager,
                                 std::optional<std::uint64_t> catalog_generation) {
   const SchemaVersionRequirement expected = program_->schema_version();
   if (!pager.in_read_transaction() && program_->requires_database_snapshot()) {
-    return std::unexpected(VmError(ErrorCode::Misuse, "an active database snapshot is required"));
+    return std::unexpected(
+        Error::Create(ErrorCode::Misuse, "an active database snapshot is required"));
   }
   if (!catalog_generation.has_value() || *catalog_generation != expected.generation) {
     schema_expired_ = true;
     return std::unexpected(
-        VmError(ErrorCode::SchemaChanged, "the bytecode catalog generation is stale"));
+        Error::Create(ErrorCode::SchemaChanged, "the bytecode catalog generation is stale"));
   }
   if (!pager.in_read_transaction()) {
     schema_expired_ = false;
@@ -248,7 +248,7 @@ Status Vm::Impl::ValidateSchema(const Pager& pager,
   if (schema_cookie != expected.schema_cookie) {
     schema_expired_ = true;
     return std::unexpected(
-        VmError(ErrorCode::SchemaChanged, "the bytecode schema version is stale"));
+        Error::Create(ErrorCode::SchemaChanged, "the bytecode schema version is stale"));
   }
   schema_expired_ = false;
 
@@ -268,7 +268,7 @@ Status Vm::Impl::ValidateSchema(const Pager& pager,
   }
   if (*encoding != DatabaseTextEncoding::Utf8) {
     return std::unexpected(
-        VmError(ErrorCode::Protocol, "the VM currently supports only UTF-8 databases"));
+        Error::Create(ErrorCode::Protocol, "the VM currently supports only UTF-8 databases"));
   }
   record_options_.schema_format = *schema_format;
   return {};
@@ -474,7 +474,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReturnSubroutineInstructio
 DispatchResult Vm::Impl::Execute(std::uint32_t, const InitCoroutineInstruction& operation) {
   auto& coroutine = coroutines_[operation.coroutine.value()];
   if (coroutine.phase == CoroutinePhase::Running || coroutine.phase == CoroutinePhase::Suspended) {
-    return std::unexpected(VmError(ErrorCode::Misuse, "cannot initialize a live coroutine"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "cannot initialize a live coroutine"));
   }
   coroutine = CoroutineContinuation{
       .resume_address = program_->coroutine(operation.coroutine).entry,
@@ -489,7 +489,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResumeCoroutineInstruction
     return std::nullopt;
   }
   if (coroutine.phase != CoroutinePhase::Suspended) {
-    return std::unexpected(VmError(ErrorCode::Misuse, "coroutine is not resumable"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "coroutine is not resumable"));
   }
   coroutine.return_address = InstructionAddress{program_counter_};
   coroutine.exhausted_target = operation.exhausted_target;
@@ -503,7 +503,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t address,
   const auto& descriptor = program_->coroutine(operation.coroutine);
   if (coroutine.phase != CoroutinePhase::Running || address < descriptor.entry.value() ||
       address >= descriptor.end.value()) {
-    return std::unexpected(VmError(ErrorCode::Misuse, "coroutine cannot yield here"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "coroutine cannot yield here"));
   }
   const std::uint32_t returned = coroutine.return_address.value();
   assert(returned != 0U && returned <= program_->instructions().size());
@@ -530,7 +530,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t address, const EndCoroutineInstru
   const auto& descriptor = program_->coroutine(operation.coroutine);
   if (coroutine.phase != CoroutinePhase::Running || address < descriptor.entry.value() ||
       address >= descriptor.end.value()) {
-    return std::unexpected(VmError(ErrorCode::Misuse, "coroutine cannot end here"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "coroutine cannot end here"));
   }
   coroutine.phase = CoroutinePhase::Ended;
   program_counter_ = coroutine.exhausted_target.value();
@@ -541,7 +541,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CancelCoroutineInstruction
     if (program_->coroutine_contains(operation.coroutine,
                                      CoroutineId{static_cast<std::uint32_t>(index)}) &&
         coroutines_[index].phase == CoroutinePhase::Running) {
-      return std::unexpected(VmError(ErrorCode::Misuse, "cannot cancel a running coroutine"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "cannot cancel a running coroutine"));
     }
   }
   CloseCapabilities(operation.coroutine);
@@ -557,7 +557,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CancelCoroutineInstruction
 Status Vm::Bind(ParameterId parameter, const SqlValue& value) {
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(VmError(ErrorCode::Misuse, "cannot bind a moved-from VM"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "cannot bind a moved-from VM"));
     }
     return impl_->Bind(parameter, value);
   } catch (const std::bad_alloc&) {
@@ -568,7 +568,7 @@ Status Vm::Bind(ParameterId parameter, const SqlValue& value) {
 Status Vm::BindInt64(ParameterId parameter, std::int64_t value) {
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(VmError(ErrorCode::Misuse, "cannot bind a moved-from VM"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "cannot bind a moved-from VM"));
     }
     return impl_->BindInt64(parameter, value);
   } catch (const std::bad_alloc&) {
@@ -579,7 +579,8 @@ Status Vm::BindInt64(ParameterId parameter, std::int64_t value) {
 Status Vm::TransferBindingsFrom(Vm& source) {
   try {
     if (impl_ == nullptr || source.impl_ == nullptr) {
-      return std::unexpected(VmError(ErrorCode::Misuse, "binding transfer requires valid VMs"));
+      return std::unexpected(
+          Error::Create(ErrorCode::Misuse, "binding transfer requires valid VMs"));
     }
     return impl_->TransferBindingsFrom(*source.impl_);
   } catch (const std::bad_alloc&) {
@@ -591,7 +592,7 @@ Status Vm::ClearBindings() {
   try {
     if (impl_ == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::Misuse, "cannot clear bindings on a moved-from VM"));
+          Error::Create(ErrorCode::Misuse, "cannot clear bindings on a moved-from VM"));
     }
     return impl_->ClearBindings();
   } catch (const std::bad_alloc&) {
@@ -603,7 +604,7 @@ Status Vm::AttachExecutionContext(VmExecutionContext context) {
   try {
     if (impl_ == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::Misuse, "cannot attach execution context to a moved-from VM"));
+          Error::Create(ErrorCode::Misuse, "cannot attach execution context to a moved-from VM"));
     }
     return impl_->AttachExecutionContext(context);
   } catch (const std::bad_alloc&) {
@@ -956,7 +957,7 @@ Status Vm::Impl::InitializeSlowInstructionScan() {
 
 Status Vm::Impl::Initialize() {
   if (functions_ == nullptr) {
-    return std::unexpected(VmError(ErrorCode::Misuse, "VM environment is incomplete"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "VM environment is incomplete"));
   }
   if (const std::size_t max_sub = program_->verification_metrics().maximum_subroutine_depth;
       max_sub != 0U) [[unlikely]] {
@@ -968,7 +969,7 @@ Status Vm::Impl::Initialize() {
     for (const Collation* collation : available_collations_) {
       if (collation == nullptr) [[unlikely]] {
         return std::unexpected(
-            VmError(ErrorCode::Misuse, "VM environment contains a null collation"));
+            Error::Create(ErrorCode::Misuse, "VM environment contains a null collation"));
       }
     }
   }
@@ -976,13 +977,13 @@ Status Vm::Impl::Initialize() {
   if (summary.has_max_constant_bytes) [[likely]] {
     if (summary.max_constant_bytes > limits_.maximum_value_bytes) [[unlikely]] {
       return std::unexpected(
-          VmError(ErrorCode::TooLarge, "bytecode constant exceeds the VM value limit"));
+          Error::Create(ErrorCode::TooLarge, "bytecode constant exceeds the VM value limit"));
     }
   } else if (limits_.maximum_value_bytes < 8U) [[unlikely]] {
     for (const SqlValue& constant : program_->constants()) {
       if (ValueByteSize(constant) > limits_.maximum_value_bytes) {
         return std::unexpected(
-            VmError(ErrorCode::TooLarge, "bytecode constant exceeds the VM value limit"));
+            Error::Create(ErrorCode::TooLarge, "bytecode constant exceeds the VM value limit"));
       }
     }
   } else {
@@ -991,7 +992,7 @@ Status Vm::Impl::Initialize() {
       if ((type == SqlValueType::Text || type == SqlValueType::Blob) &&
           ValueByteSize(constant) > limits_.maximum_value_bytes) [[unlikely]] {
         return std::unexpected(
-            VmError(ErrorCode::TooLarge, "bytecode constant exceeds the VM value limit"));
+            Error::Create(ErrorCode::TooLarge, "bytecode constant exceeds the VM value limit"));
       }
     }
   }
@@ -1061,7 +1062,7 @@ Status Vm::DetachExecutionContext() {
   try {
     if (impl_ == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::Misuse, "cannot detach execution context from a moved-from VM"));
+          Error::Create(ErrorCode::Misuse, "cannot detach execution context from a moved-from VM"));
     }
     return impl_->DetachExecutionContext();
   } catch (const std::bad_alloc&) {

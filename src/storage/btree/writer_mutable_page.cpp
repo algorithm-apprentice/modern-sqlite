@@ -10,7 +10,7 @@ Result<MutableBtreePage> MutableBtreePage::Open(MutationPageOwner& owner, std::s
     return std::unexpected(std::move(active.error()));
   }
   if (!owner.IsWritable(owner_slot)) {
-    return std::unexpected(Misuse("mutable B-tree page requires a writable owned page"));
+    return std::unexpected(Error::Misuse("mutable B-tree page requires a writable owned page"));
   }
   auto frame = owner.Frame(owner_slot);
   if (!frame.has_value()) {
@@ -27,7 +27,7 @@ Result<MutableBtreePage> MutableBtreePage::Open(MutationPageOwner& owner, std::s
     cached_view.emplace(*parsed);
   }
   if (!cached_view.has_value()) {
-    return std::unexpected(Internal("cached B-tree header parse yielded no page view"));
+    return std::unexpected(Error::Internal("cached B-tree header parse yielded no page view"));
   }
   const BtreePageView& page = *cached_view;
   const std::size_t header_offset = page_number == PageNumber{1} ? 100U : 0U;
@@ -40,7 +40,7 @@ Result<MutableBtreePage> MutableBtreePage::Open(MutationPageOwner& owner, std::s
     const std::size_t content_plus_frag =
         page.cell_content_offset().value() + page.fragmented_free_bytes().value();
     if (content_plus_frag > geometry.usable_size().value() || content_plus_frag < pointer_end) {
-      return std::unexpected(Corruption("B-tree free-space accounting is inconsistent"));
+      return std::unexpected(Error::Corruption("B-tree free-space accounting is inconsistent"));
     }
     total_free = content_plus_frag - pointer_end;
   } else {
@@ -75,7 +75,7 @@ Result<MutableBtreePage> MutableBtreePage::OpenParsed(MutationPageOwner& owner,
     return std::unexpected(std::move(active.error()));
   }
   if (!owner.IsWritable(owner_slot)) {
-    return std::unexpected(Misuse("mutable B-tree page requires a writable owned page"));
+    return std::unexpected(Error::Misuse("mutable B-tree page requires a writable owned page"));
   }
   auto frame = owner.Frame(owner_slot);
   if (!frame.has_value()) {
@@ -108,18 +108,18 @@ Result<MutableBtreePage> MutableBtreePage::Initialize(MutationPageOwner& owner,
     return std::unexpected(std::move(active.error()));
   }
   if (!owner.IsWritable(owner_slot)) {
-    return std::unexpected(Misuse("mutable B-tree page requires a writable owned page"));
+    return std::unexpected(Error::Misuse("mutable B-tree page requires a writable owned page"));
   }
   auto frame = owner.Frame(owner_slot);
   if (!frame.has_value()) {
     return std::unexpected(std::move(frame.error()));
   }
   if (frame->get().bytes().size() != geometry.page_size().value()) {
-    return std::unexpected(Misuse("mutable B-tree page has the wrong page size"));
+    return std::unexpected(Error::Misuse("mutable B-tree page has the wrong page size"));
   }
   if (frame->get().page_number() == PageNumber{1} && type != BtreePageType::LeafTable &&
       type != BtreePageType::InteriorTable) {
-    return std::unexpected(Corruption("database page one must contain a table B-tree"));
+    return std::unexpected(Error::Corruption("database page one must contain a table B-tree"));
   }
   const std::size_t header_offset = frame->get().page_number() == PageNumber{1} ? 100U : 0U;
   const bool leaf = type == BtreePageType::LeafIndex || type == BtreePageType::LeafTable;
@@ -146,7 +146,7 @@ Result<MutableBtreePage> MutableBtreePage::Initialize(MutationPageOwner& owner,
 Status MutableBtreePage::Zero(BtreePageType type) {
   if (page_number_ == PageNumber{1} && type != BtreePageType::LeafTable &&
       type != BtreePageType::InteriorTable) {
-    return std::unexpected(Corruption("database page one must contain a table B-tree"));
+    return std::unexpected(Error::Corruption("database page one must contain a table B-tree"));
   }
   const bool leaf = type == BtreePageType::LeafIndex || type == BtreePageType::LeafTable;
   auto bytes = Bytes();
@@ -155,7 +155,7 @@ Status MutableBtreePage::Zero(BtreePageType type) {
   }
   const std::size_t header_size = leaf ? 8U : 12U;
   if (header_offset_ + header_size > geometry_.usable_size().value()) {
-    return std::unexpected(Corruption("B-tree page header exceeds the usable region"));
+    return std::unexpected(Error::Corruption("B-tree page header exceeds the usable region"));
   }
   owner_->NoteMutation();
   (*bytes)[header_offset_] = static_cast<std::byte>(type);
@@ -176,7 +176,7 @@ Status MutableBtreePage::Zero(BtreePageType type) {
 
 Status MutableBtreePage::Defragment(std::size_t maximum_fragments, BtreeWriteWorkspace& workspace) {
   if (staged_count_ != 0U) {
-    return std::unexpected(Misuse("B-tree page with staged cells cannot be defragmented"));
+    return std::unexpected(Error::Misuse("B-tree page with staged cells cannot be defragmented"));
   }
   auto bytes = Bytes();
   if (!bytes.has_value()) {
@@ -189,12 +189,12 @@ Status MutableBtreePage::Defragment(std::size_t maximum_fragments, BtreeWriteWor
   if (fragments <= maximum_fragments) {
     const std::size_t first_freeblock = Load16(*bytes, header_offset_ + 1U);
     if (first_freeblock > usable_size - 4U) {
-      return std::unexpected(Corruption("B-tree freeblock exceeds the usable region"));
+      return std::unexpected(Error::Corruption("B-tree freeblock exceeds the usable region"));
     }
     if (first_freeblock != 0U) {
       const std::size_t second_freeblock = Load16(*bytes, first_freeblock);
       if (second_freeblock > usable_size - 4U) {
-        return std::unexpected(Corruption("B-tree freeblock exceeds the usable region"));
+        return std::unexpected(Error::Corruption("B-tree freeblock exceeds the usable region"));
       }
       if (second_freeblock == 0U || Load16(*bytes, second_freeblock) == 0U) {
         std::size_t second_size = 0U;
@@ -204,15 +204,15 @@ Status MutableBtreePage::Defragment(std::size_t maximum_fragments, BtreeWriteWor
           top = 65536U;
         }
         if (top >= first_freeblock) {
-          return std::unexpected(Corruption("B-tree freeblock precedes its content area"));
+          return std::unexpected(Error::Corruption("B-tree freeblock precedes its content area"));
         }
         if (second_freeblock != 0U) {
           if (first_freeblock + combined_size > second_freeblock) {
-            return std::unexpected(Corruption("B-tree freeblocks overlap"));
+            return std::unexpected(Error::Corruption("B-tree freeblocks overlap"));
           }
           second_size = Load16(*bytes, second_freeblock + 2U);
           if (second_freeblock + second_size > usable_size) {
-            return std::unexpected(Corruption("B-tree freeblock exceeds the usable region"));
+            return std::unexpected(Error::Corruption("B-tree freeblock exceeds the usable region"));
           }
           std::memmove(bytes->data() + static_cast<std::ptrdiff_t>(first_freeblock + combined_size +
                                                                    second_size),
@@ -220,7 +220,7 @@ Status MutableBtreePage::Defragment(std::size_t maximum_fragments, BtreeWriteWor
                        second_freeblock - (first_freeblock + combined_size));
           combined_size += second_size;
         } else if (first_freeblock + combined_size > usable_size) {
-          return std::unexpected(Corruption("B-tree freeblock exceeds the usable region"));
+          return std::unexpected(Error::Corruption("B-tree freeblock exceeds the usable region"));
         }
 
         owner_->NoteMutation();
@@ -238,7 +238,7 @@ Status MutableBtreePage::Defragment(std::size_t maximum_fragments, BtreeWriteWor
         }
         if (fragments + content - pointer_end != free_bytes_) {
           return std::unexpected(
-              Corruption("B-tree free-space total changed during defragmentation"));
+              Error::Corruption("B-tree free-space total changed during defragmentation"));
         }
         Store16(*bytes, BigEndian16{.offset = header_offset_ + 5U, .value = content});
         Store16(*bytes, BigEndian16{.offset = header_offset_ + 1U, .value = 0U});
@@ -250,7 +250,7 @@ Status MutableBtreePage::Defragment(std::size_t maximum_fragments, BtreeWriteWor
 
   const MutableByteView scratch = workspace.rebuild_scratch();
   if (scratch.size() != bytes->size()) {
-    return std::unexpected(Misuse("B-tree rebuild scratch has the wrong size"));
+    return std::unexpected(Error::Misuse("B-tree rebuild scratch has the wrong size"));
   }
   std::ranges::copy(*bytes, scratch.begin());
   const ByteView source{scratch};
@@ -298,7 +298,7 @@ Status MutableBtreePage::Defragment(std::size_t maximum_fragments, BtreeWriteWor
       size = cell->encoded_size().value();
     }
     if (size > content || content - size < original_start || cell_off > usable_size - size) {
-      return std::unexpected(Corruption("B-tree cell cannot be defragmented safely"));
+      return std::unexpected(Error::Corruption("B-tree cell cannot be defragmented safely"));
     }
     content -= size;
     Store16(*bytes, BigEndian16{
@@ -309,14 +309,15 @@ Status MutableBtreePage::Defragment(std::size_t maximum_fragments, BtreeWriteWor
                        src_base + static_cast<std::ptrdiff_t>(cell_off), size);
   }
   if (content < pointer_end || content - pointer_end != free_bytes_) {
-    return std::unexpected(Corruption("B-tree free-space total changed during defragmentation"));
+    return std::unexpected(
+        Error::Corruption("B-tree free-space total changed during defragmentation"));
   }
   Store16(*bytes, BigEndian16{.offset = header_offset_ + 1U, .value = 0U});
   Store16(*bytes, BigEndian16{.offset = header_offset_ + 5U, .value = content});
   (*bytes)[header_offset_ + 7U] = std::byte{0};
   std::ranges::fill(bytes->subspan(pointer_end, content - pointer_end), std::byte{0});
   if (maximum_fragments < std::to_integer<std::uint8_t>((*bytes)[header_offset_ + 7U])) {
-    return std::unexpected(Corruption("B-tree defragmentation left too many fragments"));
+    return std::unexpected(Error::Corruption("B-tree defragmentation left too many fragments"));
   }
   return {};
 }
@@ -324,13 +325,14 @@ Status MutableBtreePage::Defragment(std::size_t maximum_fragments, BtreeWriteWor
 Result<std::size_t> MutableBtreePage::AllocateSpace(std::size_t size,
                                                     BtreeWriteWorkspace& workspace) {
   if (size < 4U || size >= geometry_.usable_size().value() - 8U) {
-    return std::unexpected(Misuse("B-tree cell size is outside SQLite's page-local range"));
+    return std::unexpected(Error::Misuse("B-tree cell size is outside SQLite's page-local range"));
   }
   if (staged_count_ != 0U) {
-    return std::unexpected(Misuse("B-tree page with staged cells cannot allocate local space"));
+    return std::unexpected(
+        Error::Misuse("B-tree page with staged cells cannot allocate local space"));
   }
   if (size + 2U > free_bytes_) {
-    return std::unexpected(Misuse("B-tree page does not have enough free space"));
+    return std::unexpected(Error::Misuse("B-tree page does not have enough free space"));
   }
   auto bytes = Bytes();
   if (!bytes.has_value()) {
@@ -343,7 +345,7 @@ Result<std::size_t> MutableBtreePage::AllocateSpace(std::size_t size,
     top = 65536U;
   }
   if (gap > top || top > geometry_.usable_size().value()) {
-    return std::unexpected(Corruption("B-tree unallocated region is malformed"));
+    return std::unexpected(Error::Corruption("B-tree unallocated region is malformed"));
   }
 
   if (Load16(*bytes, header_offset_ + 1U) != 0U && gap + 2U <= top) {
@@ -353,7 +355,7 @@ Result<std::size_t> MutableBtreePage::AllocateSpace(std::size_t size,
     }
     if (freeblock->has_value()) {
       if (**freeblock <= gap) {
-        return std::unexpected(Corruption("B-tree freeblock overlaps the pointer array"));
+        return std::unexpected(Error::Corruption("B-tree freeblock overlaps the pointer array"));
       }
       return **freeblock;
     }
@@ -374,7 +376,8 @@ Result<std::size_t> MutableBtreePage::AllocateSpace(std::size_t size,
       top = 65536U;
     }
     if (gap + 2U + size > top) {
-      return std::unexpected(Corruption("B-tree defragmentation did not create enough space"));
+      return std::unexpected(
+          Error::Corruption("B-tree defragmentation did not create enough space"));
     }
   }
 
@@ -397,7 +400,7 @@ Status MutableBtreePage::FreeSpaceInBytes(MutableByteView bytes, std::size_t off
   if (size < 4U || offset < header_offset_ + 6U + (is_leaf() ? 0U : 4U) ||
       offset > geometry_.usable_size().value() - 4U ||
       size > geometry_.usable_size().value() - offset) {
-    return std::unexpected(Corruption("freed B-tree cell range is invalid"));
+    return std::unexpected(Error::Corruption("freed B-tree cell range is invalid"));
   }
 
   const std::size_t original_size = size;
@@ -415,21 +418,21 @@ Status MutableBtreePage::FreeSpaceInBytes(MutableByteView bytes, std::size_t off
         if (next == 0U) {
           break;
         }
-        return std::unexpected(Corruption("B-tree freeblock chain is unordered"));
+        return std::unexpected(Error::Corruption("B-tree freeblock chain is unordered"));
       }
       pointer = next;
     }
     if (next > geometry_.usable_size().value() - 4U) {
-      return std::unexpected(Corruption("B-tree freeblock exceeds the usable region"));
+      return std::unexpected(Error::Corruption("B-tree freeblock exceeds the usable region"));
     }
     if (next != 0U && end + 3U >= next) {
       fragments = next - end;
       if (end > next) {
-        return std::unexpected(Corruption("B-tree freeblocks overlap"));
+        return std::unexpected(Error::Corruption("B-tree freeblocks overlap"));
       }
       const std::size_t next_size = Load16(bytes, next + 2U);
       if (next_size > geometry_.usable_size().value() - next) {
-        return std::unexpected(Corruption("B-tree freeblock size is invalid"));
+        return std::unexpected(Error::Corruption("B-tree freeblock size is invalid"));
       }
       end = next + next_size;
       size = end - start;
@@ -438,12 +441,12 @@ Status MutableBtreePage::FreeSpaceInBytes(MutableByteView bytes, std::size_t off
     if (pointer > header_offset_ + 1U) {
       const std::size_t pointer_size = Load16(bytes, pointer + 2U);
       if (pointer_size > geometry_.usable_size().value() - pointer) {
-        return std::unexpected(Corruption("B-tree freeblock size is invalid"));
+        return std::unexpected(Error::Corruption("B-tree freeblock size is invalid"));
       }
       const std::size_t pointer_end = pointer + pointer_size;
       if (pointer_end + 3U >= start) {
         if (pointer_end > start) {
-          return std::unexpected(Corruption("B-tree freeblocks overlap"));
+          return std::unexpected(Error::Corruption("B-tree freeblocks overlap"));
         }
         fragments += start - pointer_end;
         size = end - pointer;
@@ -453,7 +456,7 @@ Status MutableBtreePage::FreeSpaceInBytes(MutableByteView bytes, std::size_t off
     const std::size_t recorded_fragments =
         std::to_integer<std::uint8_t>(bytes[header_offset_ + 7U]);
     if (fragments > recorded_fragments) {
-      return std::unexpected(Corruption("B-tree fragment count is inconsistent"));
+      return std::unexpected(Error::Corruption("B-tree fragment count is inconsistent"));
     }
     bytes[header_offset_ + 7U] = static_cast<std::byte>(recorded_fragments - fragments);
   }
@@ -464,7 +467,8 @@ Status MutableBtreePage::FreeSpaceInBytes(MutableByteView bytes, std::size_t off
   }
   if (start <= content) {
     if (start != content || pointer != header_offset_ + 1U) {
-      return std::unexpected(Corruption("B-tree free range overlaps the unallocated region"));
+      return std::unexpected(
+          Error::Corruption("B-tree free range overlaps the unallocated region"));
     }
     Store16(bytes, BigEndian16{.offset = header_offset_ + 1U, .value = next});
     Store16(bytes, BigEndian16{.offset = header_offset_ + 5U, .value = end});
@@ -479,7 +483,7 @@ Status MutableBtreePage::FreeSpaceInBytes(MutableByteView bytes, std::size_t off
 
 Status MutableBtreePage::DropCell(std::size_t index) {
   if (index >= cell_count_) {
-    return std::unexpected(Misuse("dropped B-tree cell index is out of range"));
+    return std::unexpected(Error::Misuse("dropped B-tree cell index is out of range"));
   }
   auto bytes = Bytes();
   if (!bytes.has_value()) {
@@ -525,7 +529,7 @@ Status MutableBtreePage::DropCell(std::size_t index) {
 Status MutableBtreePage::OverwritePayload(std::size_t index, ByteView payload,
                                           BtreeWriteWorkspace& workspace) {
   if (index >= cell_count_) {
-    return std::unexpected(Misuse("overwritten B-tree cell index is out of range"));
+    return std::unexpected(Error::Misuse("overwritten B-tree cell index is out of range"));
   }
   auto bytes = Bytes();
   if (!bytes.has_value()) {
@@ -544,7 +548,8 @@ Status MutableBtreePage::OverwritePayload(std::size_t index, ByteView payload,
     return std::unexpected(std::move(cell.error()));
   }
   if (payload.size() != cell->payload_size().value()) {
-    return std::unexpected(Misuse("B-tree payload overwrite requires the same logical size"));
+    return std::unexpected(
+        Error::Misuse("B-tree payload overwrite requires the same logical size"));
   }
   if (!payload.empty()) {
     const std::less<> before;
@@ -553,7 +558,7 @@ Status MutableBtreePage::OverwritePayload(std::size_t index, ByteView payload,
     if (aliases_page) {
       const MutableByteView scratch = workspace.cell_scratch();
       if (scratch.size() < payload.size()) {
-        return std::unexpected(Misuse("aliased B-tree payload exceeds retained scratch"));
+        return std::unexpected(Error::Misuse("aliased B-tree payload exceeds retained scratch"));
       }
       std::memmove(scratch.data(), payload.data(), payload.size());
       payload = ByteView{scratch.first(payload.size())};
@@ -571,20 +576,20 @@ Status MutableBtreePage::OverwritePayload(std::size_t index, ByteView payload,
   }
   const auto encoded_payload_size = DecodeSqliteVarint(bytes->subspan(payload_offset));
   if (!encoded_payload_size.has_value() || encoded_payload_size->value != payload.size()) {
-    return std::unexpected(Corruption("B-tree payload size metadata is inconsistent"));
+    return std::unexpected(Error::Corruption("B-tree payload size metadata is inconsistent"));
   }
   payload_offset += encoded_payload_size->bytes_consumed.value();
   if (type_ == BtreePageType::LeafTable) {
     const auto rowid = DecodeSqliteVarint(bytes->subspan(payload_offset));
     if (!rowid.has_value()) {
-      return std::unexpected(Corruption("table leaf rowid is truncated"));
+      return std::unexpected(Error::Corruption("table leaf rowid is truncated"));
     }
     payload_offset += rowid->bytes_consumed.value();
   }
 
   const std::size_t local = cell->local_payload().size();
   if (payload_offset > bytes->size() || local > bytes->size() - payload_offset) {
-    return std::unexpected(Corruption("B-tree local payload range is invalid"));
+    return std::unexpected(Error::Corruption("B-tree local payload range is invalid"));
   }
   owner_->NoteMutation();
   if (local != 0U) {
@@ -596,7 +601,7 @@ Status MutableBtreePage::OverwritePayload(std::size_t index, ByteView payload,
   std::optional<PageNumber> overflow_page = cell->first_overflow_page();
   while (offset < payload.size()) {
     if (!overflow_page.has_value() || owner_->Find(*overflow_page).has_value()) {
-      return fail(Corruption("B-tree overflow chain is missing or aliases a mutation page"));
+      return fail(Error::Corruption("B-tree overflow chain is missing or aliases a mutation page"));
     }
     auto slot = owner_->AcquireRead(*overflow_page);
     if (!slot.has_value()) {
@@ -619,7 +624,7 @@ Status MutableBtreePage::OverwritePayload(std::size_t index, ByteView payload,
       next = overflow->next_page();
       if (!next.has_value()) {
         owner_->Release(*slot);
-        return fail(Corruption("B-tree overflow chain ends prematurely"));
+        return fail(Error::Corruption("B-tree overflow chain ends prematurely"));
       }
     }
     auto promoted = owner_->Promote(*slot);
@@ -646,7 +651,7 @@ Status MutableBtreePage::InsertCell(std::size_t index, ByteView cell,
                                     MutableByteView staged_copy, BtreeWriteWorkspace& workspace,
                                     bool cell_trusted) {
   if (index > cell_count_ + staged_count_) {
-    return std::unexpected(Misuse("inserted B-tree cell index is out of range"));
+    return std::unexpected(Error::Misuse("inserted B-tree cell index is out of range"));
   }
   if (!cell_trusted) {
     auto valid = ValidateCellImage(cell, left_child);
@@ -657,13 +662,13 @@ Status MutableBtreePage::InsertCell(std::size_t index, ByteView cell,
 
   if (staged_count_ != 0U || cell.size() + 2U > free_bytes_) {
     if (staged_count_ >= kStagedCellSlots - 1U) {
-      return std::unexpected(TooLarge("B-tree page exceeded SQLite's staged-cell bound"));
+      return std::unexpected(Error::TooLarge("B-tree page exceeded SQLite's staged-cell bound"));
     }
     ByteView staged = cell;
     MutableByteView writable_staged;
     if (!staged_copy.empty()) {
       if (staged_copy.size() < cell.size()) {
-        return std::unexpected(Misuse("staged B-tree cell buffer is too small"));
+        return std::unexpected(Error::Misuse("staged B-tree cell buffer is too small"));
       }
       std::memmove(staged_copy.data(), cell.data(), cell.size());
       writable_staged = staged_copy.first(cell.size());
@@ -672,7 +677,7 @@ Status MutableBtreePage::InsertCell(std::size_t index, ByteView cell,
     if (left_child.has_value()) {
       if (staged_copy.empty()) {
         return std::unexpected(
-            Misuse("staged interior B-tree cell requires writable copied storage"));
+            Error::Misuse("staged interior B-tree cell requires writable copied storage"));
       }
       Store32(staged_copy, 0U, left_child->value());
     }
@@ -680,10 +685,11 @@ Status MutableBtreePage::InsertCell(std::size_t index, ByteView cell,
       const StagedCell prior = staged_cells_[staged_count_ - 1U].value_or(
           StagedCell{.index = 0U, .bytes = {}, .writable_bytes = {}});
       if (prior.bytes.empty()) {
-        return std::unexpected(Corruption("staged B-tree cell state is inconsistent"));
+        return std::unexpected(Error::Corruption("staged B-tree cell state is inconsistent"));
       }
       if (index != prior.index + 1U) {
-        return std::unexpected(Corruption("staged B-tree cells are not adjacent and ordered"));
+        return std::unexpected(
+            Error::Corruption("staged B-tree cells are not adjacent and ordered"));
       }
     }
     staged_cells_[staged_count_] = StagedCell{
@@ -737,10 +743,10 @@ Status MutableBtreePage::InsertCell(std::size_t index, ByteView cell,
 
 Status MutableBtreePage::SetRightmostChild(PageNumber child) {
   if (is_leaf()) {
-    return std::unexpected(Misuse("leaf B-tree pages have no rightmost child"));
+    return std::unexpected(Error::Misuse("leaf B-tree pages have no rightmost child"));
   }
   if (!IsValidPageReference(child, geometry_)) {
-    return std::unexpected(Corruption("B-tree page has an invalid rightmost child"));
+    return std::unexpected(Error::Corruption("B-tree page has an invalid rightmost child"));
   }
   auto bytes = Bytes();
   if (!bytes.has_value()) {
@@ -762,14 +768,14 @@ Status MutableBtreePage::Rebuild(const CellArray& cells, std::size_t first, std:
                                  BtreeWriteWorkspace& workspace) {
   if (cells.geometry_.page_size() != geometry_.page_size() ||
       cells.geometry_.usable_size() != geometry_.usable_size()) {
-    return std::unexpected(Misuse("rebuilt B-tree cells use different page geometry"));
+    return std::unexpected(Error::Misuse("rebuilt B-tree cells use different page geometry"));
   }
   if (first > cells.size() || count > cells.size() - first) {
-    return std::unexpected(Misuse("rebuilt B-tree cell range is invalid"));
+    return std::unexpected(Error::Misuse("rebuilt B-tree cell range is invalid"));
   }
   const std::size_t maximum_cells = (geometry_.page_size().value() - 8U) / 6U;
   if (count > maximum_cells) {
-    return std::unexpected(Corruption("rebuilt B-tree page has too many cells"));
+    return std::unexpected(Error::Corruption("rebuilt B-tree page has too many cells"));
   }
   auto bytes = Bytes();
   if (!bytes.has_value()) {
@@ -777,7 +783,7 @@ Status MutableBtreePage::Rebuild(const CellArray& cells, std::size_t first, std:
   }
   const MutableByteView scratch = workspace.rebuild_scratch();
   if (scratch.size() != bytes->size()) {
-    return std::unexpected(Misuse("B-tree rebuild scratch has the wrong size"));
+    return std::unexpected(Error::Misuse("B-tree rebuild scratch has the wrong size"));
   }
   std::ranges::copy(*bytes, scratch.begin());
   return RebuildFromSnapshot(cells, first, count, ByteView{scratch});
@@ -790,21 +796,21 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
                                              CellArray* mutable_cells) {
   if (cells.geometry_.page_size() != geometry_.page_size() ||
       cells.geometry_.usable_size() != geometry_.usable_size()) {
-    return std::unexpected(Misuse("rebuilt B-tree cells use different page geometry"));
+    return std::unexpected(Error::Misuse("rebuilt B-tree cells use different page geometry"));
   }
   if (first > cells.size() || count > cells.size() - first) {
-    return std::unexpected(Misuse("rebuilt B-tree cell range is invalid"));
+    return std::unexpected(Error::Misuse("rebuilt B-tree cell range is invalid"));
   }
   const std::size_t maximum_cells = (geometry_.page_size().value() - 8U) / 6U;
   if (count > maximum_cells) {
-    return std::unexpected(Corruption("rebuilt B-tree page has too many cells"));
+    return std::unexpected(Error::Corruption("rebuilt B-tree page has too many cells"));
   }
   auto bytes = Bytes();
   if (!bytes.has_value()) {
     return std::unexpected(std::move(bytes.error()));
   }
   if (target_copy.size() != bytes->size()) {
-    return std::unexpected(Misuse("B-tree rebuild snapshot has the wrong size"));
+    return std::unexpected(Error::Misuse("B-tree rebuild snapshot has the wrong size"));
   }
   const ByteView target{*bytes};
   const std::size_t pointer_end = cell_pointer_offset_ + count * 2U;
@@ -822,7 +828,7 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
       for (std::size_t index = 0U; index < count; ++index) {
         const std::size_t cell_size = cells.locator(first + index).size;
         if (cell_size > geometry_.usable_size().value() - total_size) {
-          return std::unexpected(Corruption("rebuilt B-tree cells exceed the usable page"));
+          return std::unexpected(Error::Corruption("rebuilt B-tree cells exceed the usable page"));
         }
         total_size += cell_size;
       }
@@ -836,7 +842,7 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
       std::optional<PageNumber> left_child;
       if (!is_leaf()) {
         if (resolved->size() < sizeof(std::uint32_t)) {
-          return std::unexpected(Corruption("rebuilt interior B-tree cell is truncated"));
+          return std::unexpected(Error::Corruption("rebuilt interior B-tree cell is truncated"));
         }
         left_child = PageNumber{Load32(*resolved, 0U)};
       }
@@ -845,14 +851,14 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
         return valid;
       }
       if (resolved->size() > geometry_.usable_size().value() - total_size) {
-        return std::unexpected(Corruption("rebuilt B-tree cells exceed the usable page"));
+        return std::unexpected(Error::Corruption("rebuilt B-tree cells exceed the usable page"));
       }
       total_size += resolved->size();
     }
   }
   if (pointer_end > geometry_.usable_size().value() ||
       total_size > geometry_.usable_size().value() - pointer_end) {
-    return std::unexpected(Corruption("rebuilt B-tree cells do not fit on the page"));
+    return std::unexpected(Error::Corruption("rebuilt B-tree cells do not fit on the page"));
   }
 
   owner_->NoteMutation();
@@ -915,7 +921,7 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
           cell_sz = sz;
         }
         if (cell_sz > content - pointer_end) [[unlikely]] {
-          return std::unexpected(Corruption("rebuilt B-tree cells exceed the usable page"));
+          return std::unexpected(Error::Corruption("rebuilt B-tree cells exceed the usable page"));
         }
         content -= cell_sz;
         const auto be_off = std::endian::native == std::endian::little
@@ -947,7 +953,7 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
         const ByteView resolved =
             cells.ResolveVerifiedForTarget(first + index, target, target_copy);
         if (resolved.size() > content || content - resolved.size() < pointer_end) {
-          return std::unexpected(Corruption("rebuilt B-tree cells exceed the usable page"));
+          return std::unexpected(Error::Corruption("rebuilt B-tree cells exceed the usable page"));
         }
         content -= resolved.size();
         Store16(*bytes, BigEndian16{
@@ -965,7 +971,7 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
         return std::unexpected(std::move(resolved.error()));
       }
       if (resolved->size() > content || content - resolved->size() < pointer_end) {
-        return std::unexpected(Corruption("rebuilt B-tree cells exceed the usable page"));
+        return std::unexpected(Error::Corruption("rebuilt B-tree cells exceed the usable page"));
       }
       content -= resolved->size();
       Store16(*bytes, BigEndian16{
@@ -978,7 +984,8 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
   }
   if (verified_cells && known_total_bytes.has_value() &&
       content != geometry_.usable_size().value() - total_size) {
-    return std::unexpected(Corruption("rebuilt B-tree cell sizes disagree with page free space"));
+    return std::unexpected(
+        Error::Corruption("rebuilt B-tree cell sizes disagree with page free space"));
   }
   Store16(*bytes, BigEndian16{.offset = header_offset_ + 1U, .value = 0U});
   Store16(*bytes, BigEndian16{.offset = header_offset_ + 3U, .value = count});
@@ -1007,7 +1014,7 @@ Result<MutableBtreePage::FreeSortedResult> MutableBtreePage::FreeSpaceSortedInBy
   }
   const std::size_t recorded_frags = std::to_integer<std::uint8_t>(dst[header_offset_ + 7U]);
   if (content < cell_pointer_offset_ || content > usable_size) {
-    return std::unexpected(Corruption("B-tree cell content offset is invalid"));
+    return std::unexpected(Error::Corruption("B-tree cell content offset is invalid"));
   }
 
   std::array<std::uint32_t, 512> intervals{};
@@ -1020,11 +1027,11 @@ Result<MutableBtreePage::FreeSortedResult> MutableBtreePage::FreeSpaceSortedInBy
       return result;
     }
     if (fb < content || fb > usable_size - 4U || (prev_end != 0U && fb < prev_end + 4U)) {
-      return std::unexpected(Corruption("B-tree freeblock chain is invalid"));
+      return std::unexpected(Error::Corruption("B-tree freeblock chain is invalid"));
     }
     const std::size_t fb_sz = Load16(dst, fb + 2U);
     if (fb_sz < 4U || fb_sz > usable_size - fb) {
-      return std::unexpected(Corruption("B-tree freeblock size is invalid"));
+      return std::unexpected(Error::Corruption("B-tree freeblock size is invalid"));
     }
     intervals[icount++] =
         (static_cast<std::uint32_t>(fb) << 16U) | static_cast<std::uint32_t>(fb_sz);
@@ -1051,7 +1058,8 @@ Result<MutableBtreePage::FreeSortedResult> MutableBtreePage::FreeSpaceSortedInBy
       const std::size_t start = *offset;
       if (start < cell_pointer_offset_ || size < 4U || start > usable_size - 4U ||
           size > usable_size - start) {
-        return std::unexpected(Corruption("edited B-tree cell range exceeds the target page"));
+        return std::unexpected(
+            Error::Corruption("edited B-tree cell range exceeds the target page"));
       }
       if (icount >= intervals.size()) {
         result.overflowed_stack = true;
@@ -1090,7 +1098,7 @@ Result<MutableBtreePage::FreeSortedResult> MutableBtreePage::FreeSpaceSortedInBy
     const std::size_t next_s = intervals[i] >> 16U;
     const std::size_t next_e = next_s + (intervals[i] & 0xFFFFU);
     if (next_s < cur_e) {
-      return std::unexpected(Corruption("B-tree freeblocks overlap"));
+      return std::unexpected(Error::Corruption("B-tree freeblocks overlap"));
     }
     if (cur_e + 3U >= next_s) {
       absorbed_frags += next_s - cur_e;
@@ -1105,7 +1113,7 @@ Result<MutableBtreePage::FreeSortedResult> MutableBtreePage::FreeSpaceSortedInBy
   intervals[mcount++] =
       (static_cast<std::uint32_t>(cur_s) << 16U) | static_cast<std::uint32_t>(cur_e - cur_s);
   if (absorbed_frags > recorded_frags) {
-    return std::unexpected(Corruption("B-tree fragment count is inconsistent"));
+    return std::unexpected(Error::Corruption("B-tree fragment count is inconsistent"));
   }
   dst[header_offset_ + 7U] = static_cast<std::byte>(recorded_frags - absorbed_frags);
 
@@ -1114,7 +1122,8 @@ Result<MutableBtreePage::FreeSortedResult> MutableBtreePage::FreeSpaceSortedInBy
   const std::size_t first_sz = intervals[0] & 0xFFFFU;
   if (first_s <= content) {
     if (first_s < content) {
-      return std::unexpected(Corruption("B-tree free range overlaps the unallocated region"));
+      return std::unexpected(
+          Error::Corruption("B-tree free range overlaps the unallocated region"));
     }
     content = first_s + first_sz;
     Store16(dst, BigEndian16{.offset = header_offset_ + 5U, .value = content});

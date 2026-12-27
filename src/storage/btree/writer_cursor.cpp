@@ -7,7 +7,7 @@ Result<WritableCursor> WritableCursor::OpenTable(BtreeDatabase& database, Mutati
                                                  PageNumber root_page) {
   const DatabaseHeader* header = owner.pager().header();
   if (header == nullptr) {
-    return std::unexpected(Misuse("writable cursor requires an initialized database"));
+    return std::unexpected(Error::Misuse("writable cursor requires an initialized database"));
   }
   auto geometry = BtreePageGeometry::Create(header->page_size(), header->usable_size());
   if (!geometry.has_value()) {
@@ -27,7 +27,7 @@ Result<WritableCursor> WritableCursor::OpenIndex(BtreeDatabase& database, Mutati
                                                  RecordCodecOptions options) {
   const DatabaseHeader* header = owner.pager().header();
   if (header == nullptr) {
-    return std::unexpected(Misuse("writable cursor requires an initialized database"));
+    return std::unexpected(Error::Misuse("writable cursor requires an initialized database"));
   }
   auto geometry = BtreePageGeometry::Create(header->page_size(), header->usable_size());
   if (!geometry.has_value()) {
@@ -42,7 +42,7 @@ Result<WritableCursor> WritableCursor::OpenIndex(BtreeDatabase& database, Mutati
                                                  RecordCodecOptions options,
                                                  BtreePageGeometry geometry) {
   if (comparison_info.columns().empty()) {
-    return std::unexpected(Misuse("writable index cursor requires comparison metadata"));
+    return std::unexpected(Error::Misuse("writable index cursor requires comparison metadata"));
   }
   return OpenWith(database, owner, root_page, false, geometry, std::move(comparison_info), options);
 }
@@ -53,14 +53,14 @@ Result<WritableCursor> WritableCursor::OpenWith(BtreeDatabase& database, Mutatio
                                                 std::optional<IndexComparisonInfo> comparison_info,
                                                 RecordCodecOptions options) {
   if (&owner.pager() != &database.pager()) {
-    return std::unexpected(Misuse("writable cursor page owner belongs to another database"));
+    return std::unexpected(Error::Misuse("writable cursor page owner belongs to another database"));
   }
   auto active = owner.CheckActive();
   if (!active.has_value()) {
     return std::unexpected(std::move(active.error()));
   }
   if (root_page.value() == 0U) {
-    return std::unexpected(Misuse("writable cursor root page zero is invalid"));
+    return std::unexpected(Error::Misuse("writable cursor root page zero is invalid"));
   }
   auto root_slot = LoadRootSlot(owner, root_page, table, geometry);
   if (!root_slot.has_value()) {
@@ -95,13 +95,14 @@ Result<std::size_t> WritableCursor::LoadRootSlot(MutationPageOwner& owner, PageN
     if (!root_already_owned) {
       owner.Release(*root_slot);
     }
-    return std::unexpected(Corruption("writable cursor root has the wrong tree kind"));
+    return std::unexpected(Error::Corruption("writable cursor root has the wrong tree kind"));
   }
   if (!root->is_leaf() && root->cell_count() == 0U && root_page != PageNumber{1}) {
     if (!root_already_owned) {
       owner.Release(*root_slot);
     }
-    return std::unexpected(Corruption("only page one may contain an empty interior B-tree root"));
+    return std::unexpected(
+        Error::Corruption("only page one may contain an empty interior B-tree root"));
   }
   return *root_slot;
 }
@@ -122,21 +123,21 @@ WritableCursor::~WritableCursor() { Detach(); }
 
 Status WritableCursor::CheckActive() const {
   if (owner_ == nullptr) {
-    return std::unexpected(Misuse("writable cursor is moved from"));
+    return std::unexpected(Error::Misuse("writable cursor is moved from"));
   }
   if (state_ == BtreeCursorPhase::Fault) {
     auto tripped = CheckTripped();
     if (!tripped.has_value()) {
       return tripped;
     }
-    return std::unexpected(Corruption("writable cursor is faulted"));
+    return std::unexpected(Error::Corruption("writable cursor is faulted"));
   }
   return owner_->CheckActive();
 }
 
 Result<TableSeekResult> WritableCursor::SeekTable(std::int64_t rowid) {
   if (!table_) {
-    return std::unexpected(Misuse("table seek requires a table B-tree cursor"));
+    return std::unexpected(Error::Misuse("table seek requires a table B-tree cursor"));
   }
   DiscardSavedPosition();
   return SeekTableImpl(rowid);
@@ -273,7 +274,7 @@ Result<TableSeekResult> WritableCursor::SeekTableImpl(std::int64_t rowid) {
 
 Result<bool> WritableCursor::FirstTable() {
   if (!table_) {
-    return std::unexpected(Misuse("table first requires a table B-tree cursor"));
+    return std::unexpected(Error::Misuse("table first requires a table B-tree cursor"));
   }
   DiscardSavedPosition();
   auto reset = ResetToRoot();
@@ -294,7 +295,7 @@ Result<bool> WritableCursor::FirstTable() {
 
 Result<bool> WritableCursor::NextTable() {
   if (!table_) {
-    return std::unexpected(Misuse("table next requires a table B-tree cursor"));
+    return std::unexpected(Error::Misuse("table next requires a table B-tree cursor"));
   }
   auto prepared = PrepareStep(true);
   if (!prepared.has_value()) {
@@ -310,7 +311,7 @@ Result<bool> WritableCursor::NextTable() {
   }
   if (!page->is_leaf()) {
     EnterFault();
-    return std::unexpected(Corruption("positioned table cursor is not on a leaf page"));
+    return std::unexpected(Error::Corruption("positioned table cursor is not on a leaf page"));
   }
   if (current_index_ + 1U < page->cell_count()) {
     SetCurrentIndex(current_index_ + 1U);
@@ -351,14 +352,14 @@ Result<bool> WritableCursor::NextTable() {
 
 Result<BtreeCellView> WritableCursor::CurrentTableCell() {
   if (!table_) {
-    return std::unexpected(Misuse("current table row requires a table B-tree cursor"));
+    return std::unexpected(Error::Misuse("current table row requires a table B-tree cursor"));
   }
   auto active = CheckActive();
   if (!active.has_value()) {
     return std::unexpected(std::move(active.error()));
   }
   if (state_ != BtreeCursorPhase::Valid) {
-    return std::unexpected(Misuse("current table row requires a valid writable cursor"));
+    return std::unexpected(Error::Misuse("current table row requires a valid writable cursor"));
   }
   auto page = CurrentPage();
   if (!page.has_value()) {
@@ -367,7 +368,7 @@ Result<BtreeCellView> WritableCursor::CurrentTableCell() {
   }
   if (!page->is_leaf() || current_index_ >= page->cell_count()) {
     EnterFault();
-    return std::unexpected(Corruption("current table row position is invalid"));
+    return std::unexpected(Error::Corruption("current table row position is invalid"));
   }
   auto cell = page->cell(current_index_);
   if (!cell.has_value()) {
@@ -376,7 +377,7 @@ Result<BtreeCellView> WritableCursor::CurrentTableCell() {
   }
   if (!cell->rowid().has_value()) {
     EnterFault();
-    return std::unexpected(Corruption("current table row has no rowid"));
+    return std::unexpected(Error::Corruption("current table row has no rowid"));
   }
   return *cell;
 }
@@ -425,7 +426,7 @@ template <typename Compare>
 Result<IndexSeekResult> WritableCursor::SeekIndexWith(std::vector<std::byte>& scratch,
                                                       Compare&& compare) {
   if (table_) {
-    return std::unexpected(Misuse("index seek requires an index B-tree cursor"));
+    return std::unexpected(Error::Misuse("index seek requires an index B-tree cursor"));
   }
   auto reset = ResetToRoot();
   if (!reset.has_value()) {
@@ -498,12 +499,12 @@ Result<IndexSeekResult> WritableCursor::SeekIndexWith(std::vector<std::byte>& sc
 Result<IndexSeekResult> WritableCursor::SeekIndex(std::span<const SqlValue> key,
                                                   std::vector<std::byte>& scratch) {
   if (table_) {
-    return std::unexpected(Misuse("index seek requires an index B-tree cursor"));
+    return std::unexpected(Error::Misuse("index seek requires an index B-tree cursor"));
   }
   DiscardSavedPosition();
   const auto columns = IndexColumns();
   if (key.empty() || key.size() > columns.size()) {
-    return std::unexpected(Misuse("index seek key does not match its comparison metadata"));
+    return std::unexpected(Error::Misuse("index seek key does not match its comparison metadata"));
   }
   auto reset = ResetToRoot();
   if (!reset.has_value()) {
@@ -656,13 +657,13 @@ Result<IndexSeekResult> WritableCursor::SeekIndex(std::span<const SqlValue> key,
 Result<IndexSeekResult> WritableCursor::SeekIndexRecord(const RecordView& key,
                                                         std::vector<std::byte>& scratch) {
   if (table_) {
-    return std::unexpected(Misuse("index seek requires an index B-tree cursor"));
+    return std::unexpected(Error::Misuse("index seek requires an index B-tree cursor"));
   }
   DiscardSavedPosition();
   const auto columns = IndexColumns();
   if (columns.empty() || key.field_count() < columns.size()) {
     return std::unexpected(
-        Misuse("encoded index seek record does not contain its complete comparison key"));
+        Error::Misuse("encoded index seek record does not contain its complete comparison key"));
   }
   constexpr std::size_t kStackKeyLimit = 16;
   if (columns.size() <= kStackKeyLimit) {
@@ -702,7 +703,7 @@ Result<BtreePageView> WritableCursor::CurrentPage() const {
 
 Result<BtreePageView> WritableCursor::CurrentPathPage() const {
   if (frame_count_ == 0U) {
-    return std::unexpected(Misuse("writable cursor has no page"));
+    return std::unexpected(Error::Misuse("writable cursor has no page"));
   }
   auto frame = owner_->Frame(frames_[frame_count_ - 1U].owner_slot);
   if (!frame.has_value()) {
@@ -717,7 +718,7 @@ Status WritableCursor::PromoteCurrent() {
     return active;
   }
   if (frame_count_ == 0U) {
-    return std::unexpected(Misuse("writable cursor has no current page"));
+    return std::unexpected(Error::Misuse("writable cursor has no current page"));
   }
   auto promoted = owner_->Promote(frames_[frame_count_ - 1U].owner_slot);
   if (!promoted.has_value()) {
@@ -737,7 +738,7 @@ Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& works
       page.owner_slot_ != frames_[frame_count_ - 1U].owner_slot ||
       page.geometry_.page_size() != geometry_.page_size() ||
       page.geometry_.usable_size() != geometry_.usable_size() || page.is_table() != table_) {
-    return std::unexpected(Misuse("balanced page does not match the writable cursor"));
+    return std::unexpected(Error::Misuse("balanced page does not match the writable cursor"));
   }
   auto current_frame = owner_->Frame(page.owner_slot_);
   if (!current_frame.has_value()) {
@@ -745,7 +746,7 @@ Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& works
   }
   if (current_frame->get().page_number() != page.page_number_ ||
       !owner_->IsWritable(page.owner_slot_)) {
-    return std::unexpected(Misuse("balanced page is not the cursor's writable page"));
+    return std::unexpected(Error::Misuse("balanced page is not the cursor's writable page"));
   }
 
   std::size_t overflow_slot = 0U;
@@ -765,7 +766,7 @@ Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& works
 
   while (true) {
     if (!current.has_value()) {
-      return fail(Internal("writable cursor balance lost its current page"));
+      return fail(Error::Internal("writable cursor balance lost its current page"));
     }
     if (current->staged_count_ == 0U &&
         current->free_bytes_ * 3U <= geometry_.usable_size().value() * 2U) {
@@ -777,7 +778,7 @@ Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& works
         break;
       }
       if (deeper_called) {
-        return fail(Corruption("writable cursor deepened its root more than once"));
+        return fail(Error::Corruption("writable cursor deepened its root more than once"));
       }
       auto child = MutableBtreePage::BalanceDeeper(*current);
       if (!child.has_value()) {
@@ -819,7 +820,7 @@ Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& works
     if (quick) {
       if (quick_called) {
         parent.ClearStagedCells();
-        return fail(Corruption("writable cursor used quick balance more than once"));
+        return fail(Error::Corruption("writable cursor used quick balance more than once"));
       }
       quick_called = true;
       balanced = MutableBtreePage::BalanceQuick(parent, *current, workspace);
@@ -871,7 +872,7 @@ Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& works
 Status WritableCursor::InsertTable(std::int64_t rowid, ByteView payload, BtreeInsertMode mode,
                                    BtreeWriteWorkspace& workspace, PageNumber* rightmost_leaf_out) {
   if (!table_) {
-    return std::unexpected(Misuse("table insertion requires a table B-tree cursor"));
+    return std::unexpected(Error::Misuse("table insertion requires a table B-tree cursor"));
   }
   auto peers = SavePeers();
   if (!peers.has_value()) {
@@ -882,7 +883,7 @@ Status WritableCursor::InsertTable(std::int64_t rowid, ByteView payload, BtreeIn
     return std::unexpected(std::move(seek.error()));
   }
   if (seek->exact && mode == BtreeInsertMode::InsertOnly) {
-    return std::unexpected(Constraint("table rowid already exists"));
+    return std::unexpected(Error::Constraint("table rowid already exists"));
   }
 
   auto promoted = PromoteCurrent();
@@ -949,7 +950,8 @@ Status WritableCursor::InsertTable(std::int64_t rowid, ByteView payload, BtreeIn
 Status WritableCursor::ReplaceCurrentTable(ByteView payload, BtreeWriteWorkspace& workspace,
                                            bool reseek_after) {
   if (!table_) {
-    return std::unexpected(Misuse("current table replacement requires a table B-tree cursor"));
+    return std::unexpected(
+        Error::Misuse("current table replacement requires a table B-tree cursor"));
   }
   auto peers = SavePeers();
   if (!peers.has_value()) {
@@ -962,7 +964,7 @@ Status WritableCursor::ReplaceCurrentTable(ByteView payload, BtreeWriteWorkspace
   }
   if (state_ != BtreeCursorPhase::Valid || !current_page->is_leaf() ||
       current_index_ >= current_page->cell_count()) {
-    return std::unexpected(Misuse("current table replacement requires a valid row"));
+    return std::unexpected(Error::Misuse("current table replacement requires a valid row"));
   }
   auto current_cell = current_page->cell(current_index_);
   if (!current_cell.has_value()) {
@@ -971,7 +973,7 @@ Status WritableCursor::ReplaceCurrentTable(ByteView payload, BtreeWriteWorkspace
   }
   if (!current_cell->rowid().has_value()) {
     EnterFault();
-    return std::unexpected(Corruption("current table replacement row has no rowid"));
+    return std::unexpected(Error::Corruption("current table replacement row has no rowid"));
   }
   const std::int64_t rowid = *current_cell->rowid();
   const std::size_t index = current_index_;
@@ -1021,7 +1023,7 @@ Status WritableCursor::ReplaceCurrentTable(ByteView payload, BtreeWriteWorkspace
     return std::unexpected(std::move(sought.error()));
   }
   if (!sought->exact) {
-    Error error = Corruption("replaced table rowid is missing");
+    Error error = Error::Corruption("replaced table rowid is missing");
     owner_->MarkRollbackRequiredAfter(error.code(), checkpoint);
     EnterFault();
     return std::unexpected(std::move(error));
@@ -1033,11 +1035,11 @@ Status WritableCursor::InsertIndex(ByteView record, std::span<const SqlValue> ke
                                    BtreeInsertMode mode, std::vector<std::byte>& seek_scratch,
                                    BtreeWriteWorkspace& workspace, bool verified_encoding) {
   if (table_) {
-    return std::unexpected(Misuse("index insertion requires an index B-tree cursor"));
+    return std::unexpected(Error::Misuse("index insertion requires an index B-tree cursor"));
   }
   const auto columns = IndexColumns();
   if (key.empty() || key.size() != columns.size()) {
-    return std::unexpected(Misuse("index insertion requires a complete comparison key"));
+    return std::unexpected(Error::Misuse("index insertion requires a complete comparison key"));
   }
   if (!verified_encoding) {
     auto record_view = RecordView::Parse(record, record_options_);
@@ -1045,14 +1047,15 @@ Status WritableCursor::InsertIndex(ByteView record, std::span<const SqlValue> ke
       return std::unexpected(std::move(record_view.error()));
     }
     if (record_view->field_count() != key.size()) {
-      return std::unexpected(Misuse("index record field count does not match its complete key"));
+      return std::unexpected(
+          Error::Misuse("index record field count does not match its complete key"));
     }
     auto stored_comparison = CompareIndexRecord(*record_view, key, columns);
     if (!stored_comparison.has_value()) {
       return std::unexpected(std::move(stored_comparison.error()));
     }
     if (stored_comparison->ordering != std::weak_ordering::equivalent) {
-      return std::unexpected(Misuse("index record does not match its comparison key"));
+      return std::unexpected(Error::Misuse("index record does not match its comparison key"));
     }
   }
 
@@ -1071,10 +1074,11 @@ Result<bool> WritableCursor::InsertIndexRecord(ByteView record, BtreeInsertMode 
                                                std::vector<std::byte>& seek_scratch,
                                                BtreeWriteWorkspace& workspace) {
   if (table_) {
-    return std::unexpected(Misuse("encoded index insertion requires an index B-tree cursor"));
+    return std::unexpected(
+        Error::Misuse("encoded index insertion requires an index B-tree cursor"));
   }
   if (!comparison_info_.has_value() || comparison_info_->columns().empty()) {
-    return std::unexpected(Misuse("encoded index insertion requires comparison metadata"));
+    return std::unexpected(Error::Misuse("encoded index insertion requires comparison metadata"));
   }
   const IndexComparisonInfo& info = *comparison_info_;
   const auto columns = info.columns();
@@ -1083,10 +1087,12 @@ Result<bool> WritableCursor::InsertIndexRecord(ByteView record, BtreeInsertMode 
     return std::unexpected(std::move(record_view.error()));
   }
   if (record_view->field_count() < columns.size()) {
-    return std::unexpected(Misuse("encoded index record has fewer fields than its comparison key"));
+    return std::unexpected(
+        Error::Misuse("encoded index record has fewer fields than its comparison key"));
   }
   if (std::min(record_view->field_count(), info.key_field_count() + 1U) > info.all_field_count()) {
-    return std::unexpected(Misuse("encoded index record exceeds its native restore metadata"));
+    return std::unexpected(
+        Error::Misuse("encoded index record exceeds its native restore metadata"));
   }
   if (mode != BtreeInsertMode::KeepExisting) {
     auto peers = SavePeers();
@@ -1122,14 +1128,14 @@ Status WritableCursor::BeginIndexAppend() {
     return active;
   }
   if (table_ || bulk_load_ || frame_count_ != 1U) {
-    return std::unexpected(Misuse("index append requires a new index cursor"));
+    return std::unexpected(Error::Misuse("index append requires a new index cursor"));
   }
   auto page = CurrentPage();
   if (!page.has_value()) {
     return std::unexpected(std::move(page.error()));
   }
   if (!page->is_leaf() || page->cell_count() != 0U) {
-    return std::unexpected(Misuse("index append requires an empty root"));
+    return std::unexpected(Error::Misuse("index append requires an empty root"));
   }
   bulk_load_ = true;
   return {};
@@ -1202,7 +1208,7 @@ Result<bool> WritableCursor::TryFastAppendIndexLeaf(ByteView record) {
     if (!encoded.has_value()) {
       owner_->MarkRollbackRequiredAfter(ErrorCode::Misuse, checkpoint);
       EnterFault();
-      return std::unexpected(Misuse("index payload size cannot be encoded"));
+      return std::unexpected(Error::Misuse("index payload size cannot be encoded"));
     }
   }
   if (!record.empty()) {
@@ -1235,7 +1241,7 @@ Status WritableCursor::AppendIndexRecord(const RecordView& record, BtreeWriteWor
     return active;
   }
   if (table_ || !bulk_load_) {
-    return std::unexpected(Misuse("index append cursor is not initialized"));
+    return std::unexpected(Error::Misuse("index append cursor is not initialized"));
   }
   auto peers = SavePeers();
   if (!peers.has_value()) {
@@ -1268,7 +1274,7 @@ Status WritableCursor::AppendIndexRecord(const RecordView& record, BtreeWriteWor
   }
   if (!page->is_leaf()) {
     EnterFault();
-    return std::unexpected(Corruption("index append did not reach a leaf"));
+    return std::unexpected(Error::Corruption("index append did not reach a leaf"));
   }
   return InsertIndexAt(record.encoded(),
                        IndexSeekResult{.insertion_index = page->cell_count(),
@@ -1281,7 +1287,7 @@ Status WritableCursor::AppendIndexRecord(const RecordView& record, BtreeWriteWor
 Status WritableCursor::InsertIndexAt(ByteView record, const IndexSeekResult& seek,
                                      BtreeInsertMode mode, BtreeWriteWorkspace& workspace) {
   if (seek.exact && mode == BtreeInsertMode::InsertOnly) {
-    return std::unexpected(Constraint("index key already exists"));
+    return std::unexpected(Error::Constraint("index key already exists"));
   }
 
   auto promoted = PromoteCurrent();
@@ -1323,7 +1329,7 @@ Status WritableCursor::InsertIndexAt(ByteView record, const IndexSeekResult& see
       return {};
     }
   } else if (!page.is_leaf()) {
-    return fail(Corruption("new index entry did not resolve to a leaf page"));
+    return fail(Error::Corruption("new index entry did not resolve to a leaf page"));
   }
 
   auto formatted = FillIndexCell(*owner_, geometry_, workspace, record, page.type_, left_child);
@@ -1336,14 +1342,14 @@ Status WritableCursor::InsertIndexAt(ByteView record, const IndexSeekResult& see
 
 Status WritableCursor::DeleteTable(std::int64_t rowid, BtreeWriteWorkspace& workspace) {
   if (!table_) {
-    return std::unexpected(Misuse("table deletion requires a table B-tree cursor"));
+    return std::unexpected(Error::Misuse("table deletion requires a table B-tree cursor"));
   }
   auto seek = SeekTable(rowid);
   if (!seek.has_value()) {
     return std::unexpected(std::move(seek.error()));
   }
   if (!seek->exact) {
-    return std::unexpected(NotFound("table rowid does not exist"));
+    return std::unexpected(Error::NotFound("table rowid does not exist"));
   }
   auto peers = SavePeers();
   if (!peers.has_value()) {
@@ -1389,7 +1395,7 @@ Status WritableCursor::DeleteTable(std::int64_t rowid, BtreeWriteWorkspace& work
 
 Result<bool> WritableCursor::DeleteCurrentTableAndNext(BtreeWriteWorkspace& workspace) {
   if (!table_) {
-    return std::unexpected(Misuse("current table deletion requires a table B-tree cursor"));
+    return std::unexpected(Error::Misuse("current table deletion requires a table B-tree cursor"));
   }
   auto current_page = CurrentPage();
   if (!current_page.has_value()) {
@@ -1398,7 +1404,7 @@ Result<bool> WritableCursor::DeleteCurrentTableAndNext(BtreeWriteWorkspace& work
   }
   if (state_ != BtreeCursorPhase::Valid || !current_page->is_leaf() ||
       current_index_ >= current_page->cell_count()) {
-    return std::unexpected(Misuse("current table deletion requires a valid row"));
+    return std::unexpected(Error::Misuse("current table deletion requires a valid row"));
   }
   auto current_cell = current_page->cell(current_index_);
   if (!current_cell.has_value()) {
@@ -1407,7 +1413,7 @@ Result<bool> WritableCursor::DeleteCurrentTableAndNext(BtreeWriteWorkspace& work
   }
   if (!current_cell->rowid().has_value()) {
     EnterFault();
-    return std::unexpected(Corruption("current table deletion row has no rowid"));
+    return std::unexpected(Error::Corruption("current table deletion row has no rowid"));
   }
   const std::int64_t deleted_rowid = *current_cell->rowid();
   auto peers = SavePeers();
@@ -1460,7 +1466,7 @@ Result<bool> WritableCursor::DeleteCurrentTableAndNext(BtreeWriteWorkspace& work
   }
   if (sought->exact) {
     EnterFault();
-    return std::unexpected(Corruption("deleted table rowid remains present"));
+    return std::unexpected(Error::Corruption("deleted table rowid remains present"));
   }
   if (state_ == BtreeCursorPhase::Invalid) {
     return false;
@@ -1475,18 +1481,18 @@ Status WritableCursor::DeleteIndex(std::span<const SqlValue> key,
                                    std::vector<std::byte>& seek_scratch,
                                    BtreeWriteWorkspace& workspace) {
   if (table_) {
-    return std::unexpected(Misuse("index deletion requires an index B-tree cursor"));
+    return std::unexpected(Error::Misuse("index deletion requires an index B-tree cursor"));
   }
   const auto columns = IndexColumns();
   if (key.empty() || key.size() != columns.size()) {
-    return std::unexpected(Misuse("index deletion requires a complete comparison key"));
+    return std::unexpected(Error::Misuse("index deletion requires a complete comparison key"));
   }
   auto seek = SeekIndex(key, seek_scratch);
   if (!seek.has_value()) {
     return std::unexpected(std::move(seek.error()));
   }
   if (!seek->exact) {
-    return std::unexpected(NotFound("index key does not exist"));
+    return std::unexpected(Error::NotFound("index key does not exist"));
   }
   auto matched_page = CurrentPage();
   if (!matched_page.has_value()) {
@@ -1509,7 +1515,7 @@ Status WritableCursor::DeleteIndex(std::span<const SqlValue> key,
     return std::unexpected(std::move(matched_record.error()));
   }
   if (matched_record->field_count() != key.size()) {
-    return std::unexpected(Misuse("index deletion key does not identify a complete record"));
+    return std::unexpected(Error::Misuse("index deletion key does not identify a complete record"));
   }
   return DeleteIndexAt(*seek, workspace);
 }
@@ -1517,32 +1523,33 @@ Status WritableCursor::DeleteIndex(std::span<const SqlValue> key,
 Status WritableCursor::DeleteIndexRecord(ByteView record, std::vector<std::byte>& seek_scratch,
                                          BtreeWriteWorkspace& workspace) {
   if (table_) {
-    return std::unexpected(Misuse("encoded index deletion requires an index B-tree cursor"));
+    return std::unexpected(Error::Misuse("encoded index deletion requires an index B-tree cursor"));
   }
   const auto columns = IndexColumns();
   if (columns.empty()) {
-    return std::unexpected(Misuse("encoded index deletion requires comparison metadata"));
+    return std::unexpected(Error::Misuse("encoded index deletion requires comparison metadata"));
   }
   auto record_view = RecordView::Parse(record, record_options_);
   if (!record_view.has_value()) {
     return std::unexpected(std::move(record_view.error()));
   }
   if (record_view->field_count() < columns.size()) {
-    return std::unexpected(Misuse("encoded index record has fewer fields than its comparison key"));
+    return std::unexpected(
+        Error::Misuse("encoded index record has fewer fields than its comparison key"));
   }
   auto seek = SeekIndexRecord(*record_view, seek_scratch);
   if (!seek.has_value()) {
     return std::unexpected(std::move(seek.error()));
   }
   if (!seek->exact) {
-    return std::unexpected(NotFound("encoded index key does not exist"));
+    return std::unexpected(Error::NotFound("encoded index key does not exist"));
   }
   return DeleteIndexAt(*seek, workspace);
 }
 
 Result<bool> WritableCursor::DeleteLastIndex(BtreeWriteWorkspace& workspace) {
   if (table_) {
-    return std::unexpected(Misuse("last index deletion requires an index B-tree cursor"));
+    return std::unexpected(Error::Misuse("last index deletion requires an index B-tree cursor"));
   }
   DiscardSavedPosition();
   auto reset = ResetToRoot();
@@ -1593,7 +1600,7 @@ Status WritableCursor::DeleteIndexAt(const IndexSeekResult& seek, BtreeWriteWork
   if (!original_leaf) {
     preserved_child = original_cell->left_child();
     if (!preserved_child.has_value()) {
-      return fail_preflight(Corruption("interior index cell has no left child"));
+      return fail_preflight(Error::Corruption("interior index cell has no left child"));
     }
     auto descended = Descend(original_index, *original_view);
     if (!descended.has_value()) {
@@ -1660,7 +1667,7 @@ Status WritableCursor::DeleteIndexAt(const IndexSeekResult& seek, BtreeWriteWork
     return fail(std::move(leaf_view.error()));
   }
   if (leaf_view->cell_count() == 0U) {
-    return fail(Corruption("index predecessor leaf is empty"));
+    return fail(Error::Corruption("index predecessor leaf is empty"));
   }
   const std::size_t predecessor_index = leaf_view->cell_count() - 1U;
   auto predecessor_offset = leaf_view->cell_offset(predecessor_index);
@@ -1684,7 +1691,7 @@ Status WritableCursor::DeleteIndexAt(const IndexSeekResult& seek, BtreeWriteWork
   const MutableByteView replacement_scratch = workspace.cell_scratch_with_prefix();
   const std::size_t replacement_size = sizeof(std::uint32_t) + *predecessor_size;
   if (replacement_size > replacement_scratch.size()) {
-    return fail(Corruption("index predecessor cell exceeds retained scratch"));
+    return fail(Error::Corruption("index predecessor cell exceeds retained scratch"));
   }
   Store32(replacement_scratch, 0U, preserved_child->value());
   std::memmove(replacement_scratch.data() + static_cast<std::ptrdiff_t>(sizeof(std::uint32_t)),
@@ -1733,7 +1740,7 @@ Status WritableCursor::DeleteIndexAt(const IndexSeekResult& seek, BtreeWriteWork
       }
     }
     if (current_owner_slot() != original_slot) {
-      return fail(Corruption("index delete lost the original cursor level"));
+      return fail(Error::Corruption("index delete lost the original cursor level"));
     }
     balanced = Balance(std::move(original_page), workspace);
     if (!balanced.has_value()) {
@@ -1809,7 +1816,7 @@ Status WritableCursor::InsertFormattedCell(MutableBtreePage page, std::size_t in
   if (left_child.has_value()) {
     const MutableByteView scratch = workspace.cell_scratch_with_prefix();
     if (cell.data() != scratch.data() || cell.size() > scratch.size()) {
-      return fail(Misuse("staged interior index cell is not retained in writable scratch"));
+      return fail(Error::Misuse("staged interior index cell is not retained in writable scratch"));
     }
     staged_copy = scratch.first(cell.size());
   }
@@ -1835,7 +1842,7 @@ Status WritableCursor::MoveToParent() {
     return active;
   }
   if (frame_count_ <= 1U) {
-    return std::unexpected(Misuse("writable cursor is already at its root"));
+    return std::unexpected(Error::Misuse("writable cursor is already at its root"));
   }
   owner_->Release(frames_[frame_count_ - 1U].owner_slot);
   --frame_count_;
@@ -1874,7 +1881,7 @@ Status WritableCursor::ResetToRoot() {
     return {};
   }
   if (root_page_ != PageNumber{1}) {
-    return std::unexpected(Corruption("only page one may contain an empty interior root"));
+    return std::unexpected(Error::Corruption("only page one may contain an empty interior root"));
   }
   auto descended = Descend(0U, *root);
   if (!descended.has_value()) {
@@ -1912,11 +1919,11 @@ Result<PageNumber> WritableCursor::ChildAt(const BtreePageView& page,
     return fast_child;
   }
   if (page.is_leaf() || child_index > page.cell_count()) {
-    return std::unexpected(Corruption("writable cursor child slot is invalid"));
+    return std::unexpected(Error::Corruption("writable cursor child slot is invalid"));
   }
   if (child_index == page.cell_count()) {
     if (!page.rightmost_child().has_value()) {
-      return std::unexpected(Corruption("interior B-tree page has no rightmost child"));
+      return std::unexpected(Error::Corruption("interior B-tree page has no rightmost child"));
     }
     return *page.rightmost_child();
   }
@@ -1925,7 +1932,7 @@ Result<PageNumber> WritableCursor::ChildAt(const BtreePageView& page,
     return std::unexpected(std::move(cell.error()));
   }
   if (!cell->left_child().has_value()) {
-    return std::unexpected(Corruption("interior B-tree cell has no left child"));
+    return std::unexpected(Error::Corruption("interior B-tree cell has no left child"));
   }
   return *cell->left_child();
 }
@@ -1933,7 +1940,7 @@ Result<PageNumber> WritableCursor::ChildAt(const BtreePageView& page,
 Status WritableCursor::CheckPayloadShape(const BtreeCellView& cell) const {
   if (!cell.first_overflow_page().has_value()) {
     if (cell.local_payload().size() != cell.payload_size().value()) {
-      return std::unexpected(Corruption("local B-tree payload has the wrong size"));
+      return std::unexpected(Error::Corruption("local B-tree payload has the wrong size"));
     }
     return {};
   }
@@ -1941,13 +1948,13 @@ Status WritableCursor::CheckPayloadShape(const BtreeCellView& cell) const {
   const std::size_t payload_size = cell.payload_size().value();
   const std::size_t local_size = cell.local_payload().size();
   if (local_size >= payload_size || geometry_.overflow_payload_capacity().value() == 0U) {
-    return std::unexpected(Corruption("overflow-backed B-tree payload is malformed"));
+    return std::unexpected(Error::Corruption("overflow-backed B-tree payload is malformed"));
   }
   const std::size_t remaining = payload_size - local_size;
   const std::size_t overflow_capacity = geometry_.overflow_payload_capacity().value();
   const std::size_t required_pages = 1U + (remaining - 1U) / overflow_capacity;
   if (required_pages > owner_->pager().page_count()) {
-    return std::unexpected(Corruption("B-tree payload requires too many overflow pages"));
+    return std::unexpected(Error::Corruption("B-tree payload requires too many overflow pages"));
   }
   return {};
 }
@@ -1982,14 +1989,14 @@ Status WritableCursor::ReadCellPayloadInto(const BtreeCellView& cell, MutableByt
   }
   const std::size_t payload_size = cell.payload_size().value();
   if (destination.size() != payload_size) {
-    return std::unexpected(Misuse("B-tree payload destination has the wrong size"));
+    return std::unexpected(Error::Misuse("B-tree payload destination has the wrong size"));
   }
   return ReadPayloadRange(cell, geometry_, ByteOffset{0}, destination);
 }
 
 Status WritableCursor::Descend(std::size_t child_index, const BtreePageView& parent) {
   if (frame_count_ >= kMaximumBtreeDepth) {
-    return std::unexpected(Corruption("B-tree depth exceeds SQLite's cursor limit"));
+    return std::unexpected(Error::Corruption("B-tree depth exceeds SQLite's cursor limit"));
   }
   auto child_page = ChildAt(parent, child_index);
   if (!child_page.has_value()) {
@@ -2011,11 +2018,11 @@ Status WritableCursor::Descend(std::size_t child_index, const BtreePageView& par
   }
   if (child->cell_count() == 0U) {
     owner_->Release(*child_slot);
-    return std::unexpected(Corruption("non-root B-tree page is empty"));
+    return std::unexpected(Error::Corruption("non-root B-tree page is empty"));
   }
   if (child->is_table() != table_) {
     owner_->Release(*child_slot);
-    return std::unexpected(Corruption("B-tree child has the wrong tree kind"));
+    return std::unexpected(Error::Corruption("B-tree child has the wrong tree kind"));
   }
 
   frames_[frame_count_ - 1U].child_index = child_index;
@@ -2037,7 +2044,7 @@ Status WritableCursor::DescendLeftmost() {
     }
     if (page->is_leaf()) {
       if (page->cell_count() == 0U) {
-        return std::unexpected(Corruption("nonempty table cursor reached an empty leaf"));
+        return std::unexpected(Error::Corruption("nonempty table cursor reached an empty leaf"));
       }
       SetCurrentIndex(0U);
       frames_[frame_count_ - 1U].child_index = 0U;
@@ -2059,7 +2066,7 @@ Status WritableCursor::DescendRightmost() {
     }
     if (page->is_leaf()) {
       if (page->cell_count() == 0U) {
-        return std::unexpected(Corruption("nonempty index cursor reached an empty leaf"));
+        return std::unexpected(Error::Corruption("nonempty index cursor reached an empty leaf"));
       }
       SetCurrentIndex(page->cell_count() - 1U);
       frames_[frame_count_ - 1U].child_index = current_index_;
@@ -2105,13 +2112,13 @@ Result<CursorPositionData> WritableCursor::CapturePositionKey() {
   if (table_) {
     const auto rowid = cell->rowid();
     if (!rowid.has_value()) {
-      return std::unexpected(Corruption("table B-tree cell is missing its rowid"));
+      return std::unexpected(Error::Corruption("table B-tree cell is missing its rowid"));
     }
     return CursorPositionData{*rowid};
   }
   const std::size_t size = cell->payload_size().value();
   if (size > std::numeric_limits<std::size_t>::max() - kSavedIndexKeyPadding) {
-    return std::unexpected(TooLarge("saved index key is too large"));
+    return std::unexpected(Error::TooLarge("saved index key is too large"));
   }
   try {
     ByteBuffer key{ByteCount{size + kSavedIndexKeyPadding}};
@@ -2139,7 +2146,7 @@ void WritableCursor::ReleasePathPages() noexcept {
 Result<int> WritableCursor::MoveToSavedKey(const CursorPositionData& key) {
   if (const auto* rowid = std::get_if<std::int64_t>(&key); rowid != nullptr) {
     if (!table_) {
-      return std::unexpected(Misuse("rowid positioning requires a table B-tree cursor"));
+      return std::unexpected(Error::Misuse("rowid positioning requires a table B-tree cursor"));
     }
     auto moved = SeekTableImpl(*rowid);
     if (!moved.has_value()) {
@@ -2150,7 +2157,7 @@ Result<int> WritableCursor::MoveToSavedKey(const CursorPositionData& key) {
   const auto* bytes = std::get_if<ByteBuffer>(&key);
   if (table_ || !comparison_info_.has_value() || bytes == nullptr ||
       bytes->size().value() < kSavedIndexKeyPadding) {
-    return std::unexpected(Corruption("saved index position is missing its encoded key"));
+    return std::unexpected(Error::Corruption("saved index position is missing its encoded key"));
   }
   const IndexComparisonInfo& info = *comparison_info_;
   auto unpacked = UnpackedIndexRecord::Decode(

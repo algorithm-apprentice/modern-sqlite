@@ -17,7 +17,7 @@ Status AstValidator::ValidateIndexedTerm(const IndexedTerm& term, SourceSpan own
     return span_status;
   }
   if (!IsValid(term.order)) {
-    return Misuse("indexed term sort order is invalid");
+    return std::unexpected(Error::Misuse("indexed term sort order is invalid"));
   }
   const Status expression_status = ReferenceExpression(term.expression, term.span, std::nullopt);
   if (!expression_status.has_value()) {
@@ -29,14 +29,14 @@ Status AstValidator::ValidateIndexedTerm(const IndexedTerm& term, SourceSpan own
   }
   if (term.collation.has_value() &&
       expressions_[term.expression.value].span.end() > term.collation->begin()) {
-    return Misuse("indexed term collation must follow its expression");
+    return std::unexpected(Error::Misuse("indexed term collation must follow its expression"));
   }
   return {};
 }
 
 Status AstValidator::ValidateIndexedTerms(std::span<const IndexedTerm> terms, SourceSpan owner) {
   if (terms.empty()) {
-    return Misuse("key or index requires at least one indexed term");
+    return std::unexpected(Error::Misuse("key or index requires at least one indexed term"));
   }
   ByteOffset previous_end = owner.begin();
   for (const IndexedTerm& term : terms) {
@@ -45,7 +45,7 @@ Status AstValidator::ValidateIndexedTerms(std::span<const IndexedTerm> terms, So
       return term_status;
     }
     if (term.span.begin() < previous_end) {
-      return Misuse("indexed terms must be in source order");
+      return std::unexpected(Error::Misuse("indexed terms must be in source order"));
     }
     previous_end = term.span.end();
   }
@@ -63,7 +63,7 @@ Status AstValidator::ValidateForeignKeyClause(const ForeignKeyClause& clause,
     return table_status;
   }
   if (!IsValid(clause.on_delete) || !IsValid(clause.on_update) || !IsValid(clause.deferrable)) {
-    return Misuse("foreign-key clause attributes are invalid");
+    return std::unexpected(Error::Misuse("foreign-key clause attributes are invalid"));
   }
   ByteOffset previous_end = clause.parent_table.end();
   for (const SourceSpan col : clause.parent_columns) {
@@ -72,7 +72,7 @@ Status AstValidator::ValidateForeignKeyClause(const ForeignKeyClause& clause,
       return col_status;
     }
     if (col.begin() < previous_end) {
-      return Misuse("foreign-key parent columns must be in source order");
+      return std::unexpected(Error::Misuse("foreign-key parent columns must be in source order"));
     }
     previous_end = col.end();
   }
@@ -90,32 +90,32 @@ Status AstValidator::ValidateColumnConstraint(const ColumnConstraint& constraint
     return name_status;
   }
   if (constraint.payload.valueless_by_exception()) {
-    return Misuse("column constraint variant must contain a value");
+    return std::unexpected(Error::Misuse("column constraint variant must contain a value"));
   }
 
   return std::visit(
       Overloaded{
-          [](const PrimaryKeyColumnConstraint& primary_key) {
+          [](const PrimaryKeyColumnConstraint& primary_key) -> Status {
             if (!IsValid(primary_key.order) || !IsValid(primary_key.conflict)) {
-              return Misuse("primary-key column constraint is invalid");
+              return std::unexpected(Error::Misuse("primary-key column constraint is invalid"));
             }
             return Status{};
           },
-          [](const NullColumnConstraint& null_value) {
+          [](const NullColumnConstraint& null_value) -> Status {
             if (!IsValid(null_value.conflict)) {
-              return Misuse("null conflict action is invalid");
+              return std::unexpected(Error::Misuse("null conflict action is invalid"));
             }
             return Status{};
           },
-          [](const NotNullColumnConstraint& not_null) {
+          [](const NotNullColumnConstraint& not_null) -> Status {
             if (!IsValid(not_null.conflict)) {
-              return Misuse("not-null conflict action is invalid");
+              return std::unexpected(Error::Misuse("not-null conflict action is invalid"));
             }
             return Status{};
           },
-          [](const UniqueColumnConstraint& unique) {
+          [](const UniqueColumnConstraint& unique) -> Status {
             if (!IsValid(unique.conflict)) {
-              return Misuse("unique conflict action is invalid");
+              return std::unexpected(Error::Misuse("unique conflict action is invalid"));
             }
             return Status{};
           },
@@ -131,16 +131,16 @@ Status AstValidator::ValidateColumnConstraint(const ColumnConstraint& constraint
           [this, &constraint](const ForeignKeyColumnConstraint& fk) {
             return ValidateForeignKeyClause(fk.clause, constraint.span);
           },
-          [](const DeferrableColumnConstraint& deferrable) {
+          [](const DeferrableColumnConstraint& deferrable) -> Status {
             if (!IsValid(deferrable.deferrable)) {
-              return Misuse("deferrable column constraint is invalid");
+              return std::unexpected(Error::Misuse("deferrable column constraint is invalid"));
             }
             return Status{};
           },
-          [this, &constraint](const GeneratedColumnConstraint& generated) {
+          [this, &constraint](const GeneratedColumnConstraint& generated) -> Status {
             if (generated.storage != GeneratedColumnStorage::Virtual &&
                 generated.storage != GeneratedColumnStorage::Stored) {
-              return Misuse("generated column storage mode is invalid");
+              return std::unexpected(Error::Misuse("generated column storage mode is invalid"));
             }
             return ReferenceExpression(generated.expression, constraint.span, std::nullopt);
           },
@@ -158,14 +158,14 @@ Status AstValidator::ValidateColumn(const ColumnDefinition& column, SourceSpan s
     return name_status;
   }
   if (column.name.begin() != column.span.begin()) {
-    return Misuse("column definition must begin with its name");
+    return std::unexpected(Error::Misuse("column definition must begin with its name"));
   }
   const Status type_status = ValidateOptionalSpan(column.type_name, column.span);
   if (!type_status.has_value()) {
     return type_status;
   }
   if (column.type_name.has_value() && column.name.end() > column.type_name->begin()) {
-    return Misuse("column type must follow the column name");
+    return std::unexpected(Error::Misuse("column type must follow the column name"));
   }
 
   ByteOffset previous_end =
@@ -176,12 +176,13 @@ Status AstValidator::ValidateColumn(const ColumnDefinition& column, SourceSpan s
       return constraint_status;
     }
     if (constraint.span.begin() < previous_end) {
-      return Misuse("column constraints must be in source order");
+      return std::unexpected(Error::Misuse("column constraints must be in source order"));
     }
     previous_end = constraint.span.end();
   }
   if (previous_end != column.span.end()) {
-    return Misuse("column definition span must end with its final component");
+    return std::unexpected(
+        Error::Misuse("column definition span must end with its final component"));
   }
   return {};
 }
@@ -197,29 +198,30 @@ Status AstValidator::ValidateTableConstraint(const TableConstraint& constraint,
     return name_status;
   }
   if (constraint.payload.valueless_by_exception()) {
-    return Misuse("table constraint variant must contain a value");
+    return std::unexpected(Error::Misuse("table constraint variant must contain a value"));
   }
 
   return std::visit(
       Overloaded{
-          [this, &constraint](const PrimaryKeyTableConstraint& primary_key) {
+          [this, &constraint](const PrimaryKeyTableConstraint& primary_key) -> Status {
             if (!IsValid(primary_key.conflict)) {
-              return Misuse("primary-key conflict action is invalid");
+              return std::unexpected(Error::Misuse("primary-key conflict action is invalid"));
             }
             return ValidateIndexedTerms(primary_key.terms, constraint.span);
           },
-          [this, &constraint](const UniqueTableConstraint& unique) {
+          [this, &constraint](const UniqueTableConstraint& unique) -> Status {
             if (!IsValid(unique.conflict)) {
-              return Misuse("unique conflict action is invalid");
+              return std::unexpected(Error::Misuse("unique conflict action is invalid"));
             }
             return ValidateIndexedTerms(unique.terms, constraint.span);
           },
           [this, &constraint](const CheckTableConstraint& check) {
             return ReferenceExpression(check.expression, constraint.span, std::nullopt);
           },
-          [this, &constraint](const ForeignKeyTableConstraint& fk) {
+          [this, &constraint](const ForeignKeyTableConstraint& fk) -> Status {
             if (fk.columns.empty()) {
-              return Misuse("foreign-key constraint requires at least one column");
+              return std::unexpected(
+                  Error::Misuse("foreign-key constraint requires at least one column"));
             }
             ByteOffset prev = constraint.span.begin();
             for (const SourceSpan col : fk.columns) {
@@ -228,12 +230,14 @@ Status AstValidator::ValidateTableConstraint(const TableConstraint& constraint,
                 return col_status;
               }
               if (col.begin() < prev) {
-                return Misuse("foreign-key columns must be in source order");
+                return std::unexpected(
+                    Error::Misuse("foreign-key columns must be in source order"));
               }
               prev = col.end();
             }
             if (fk.clause.span.begin() < prev) {
-              return Misuse("foreign-key REFERENCES clause must follow child columns");
+              return std::unexpected(
+                  Error::Misuse("foreign-key REFERENCES clause must follow child columns"));
             }
             return ValidateForeignKeyClause(fk.clause, constraint.span);
           },
@@ -253,18 +257,21 @@ Status AstValidator::ValidateCreateTable(const CreateTableStatement& table) {
   if (table.as_query.has_value()) {
     if (!table.columns.empty() || !table.constraints.empty() || table.without_rowid ||
         table.strict) {
-      return Misuse("CREATE TABLE AS SELECT cannot include columns, constraints, or options");
+      return std::unexpected(
+          Error::Misuse("CREATE TABLE AS SELECT cannot include columns, constraints, or options"));
     }
     if (table.as_query->value >= select_queries_.size()) {
-      return Misuse("CREATE TABLE AS SELECT query reference is out of range");
+      return std::unexpected(
+          Error::Misuse("CREATE TABLE AS SELECT query reference is out of range"));
     }
     if (query_reference_counts_[table.as_query->value] != 0U) {
-      return Misuse("nested query must not have multiple owners");
+      return std::unexpected(Error::Misuse("nested query must not have multiple owners"));
     }
     const SelectStatement& query = select_queries_[table.as_query->value];
     if (!Contains(table.span, query.span) || query.span.begin() < table.name.span.end() ||
         query.span.end() != table.span.end()) {
-      return Misuse("CREATE TABLE AS SELECT query must follow table name and end the statement");
+      return std::unexpected(Error::Misuse(
+          "CREATE TABLE AS SELECT query must follow table name and end the statement"));
     }
     query_reference_counts_[table.as_query->value] = 1U;
     ++nested_query_depth_;
@@ -273,7 +280,7 @@ Status AstValidator::ValidateCreateTable(const CreateTableStatement& table) {
     return status;
   }
   if (table.columns.empty()) {
-    return Misuse("create-table statement requires at least one column");
+    return std::unexpected(Error::Misuse("create-table statement requires at least one column"));
   }
 
   ByteOffset previous_end = table.name.span.end();
@@ -283,7 +290,7 @@ Status AstValidator::ValidateCreateTable(const CreateTableStatement& table) {
       return column_status;
     }
     if (column.span.begin() < previous_end) {
-      return Misuse("table columns must be in source order");
+      return std::unexpected(Error::Misuse("table columns must be in source order"));
     }
     previous_end = column.span.end();
   }
@@ -293,7 +300,8 @@ Status AstValidator::ValidateCreateTable(const CreateTableStatement& table) {
       return constraint_status;
     }
     if (constraint.span.begin() < previous_end) {
-      return Misuse("table constraints must follow columns in source order");
+      return std::unexpected(
+          Error::Misuse("table constraints must follow columns in source order"));
     }
     previous_end = constraint.span.end();
   }
@@ -339,20 +347,21 @@ Status AstValidator::ValidateCreateView(const CreateViewStatement& view) {
       return column_status;
     }
     if (column.begin() < previous_end) {
-      return Misuse("CREATE VIEW columns must be in source order");
+      return std::unexpected(Error::Misuse("CREATE VIEW columns must be in source order"));
     }
     previous_end = column.end();
   }
   if (view.query.value >= select_queries_.size()) {
-    return Misuse("CREATE VIEW query reference is out of range");
+    return std::unexpected(Error::Misuse("CREATE VIEW query reference is out of range"));
   }
   if (query_reference_counts_[view.query.value] != 0U) {
-    return Misuse("nested query must not have multiple owners");
+    return std::unexpected(Error::Misuse("nested query must not have multiple owners"));
   }
   const SelectStatement& query = select_queries_[view.query.value];
   if (!Contains(view.span, query.span) || query.span.begin() < previous_end ||
       query.span.end() != view.span.end()) {
-    return Misuse("CREATE VIEW query must follow header and end the statement");
+    return std::unexpected(
+        Error::Misuse("CREATE VIEW query must follow header and end the statement"));
   }
   query_reference_counts_[view.query.value] = 1U;
   ++nested_query_depth_;
@@ -375,7 +384,8 @@ Status AstValidator::ValidateCreateVirtualTable(const CreateVirtualTableStatemen
     return module_status;
   }
   if (vtab.module_name.begin() < vtab.name.span.end()) {
-    return Misuse("CREATE VIRTUAL TABLE module name must follow table name");
+    return std::unexpected(
+        Error::Misuse("CREATE VIRTUAL TABLE module name must follow table name"));
   }
   ByteOffset previous_end = vtab.module_name.end();
   for (const SourceSpan arg : vtab.module_arguments) {
@@ -385,7 +395,8 @@ Status AstValidator::ValidateCreateVirtualTable(const CreateVirtualTableStatemen
         return arg_status;
       }
       if (arg.begin() < previous_end) {
-        return Misuse("CREATE VIRTUAL TABLE arguments must be in source order");
+        return std::unexpected(
+            Error::Misuse("CREATE VIRTUAL TABLE arguments must be in source order"));
       }
       previous_end = arg.end();
     }
@@ -399,7 +410,7 @@ Status AstValidator::ValidateCreateTrigger(const CreateTriggerStatement& trigger
     return root_status;
   }
   if (!IsValid(trigger.timing) || !IsValid(trigger.event)) {
-    return Misuse("CREATE TRIGGER timing or event is invalid");
+    return std::unexpected(Error::Misuse("CREATE TRIGGER timing or event is invalid"));
   }
   const Status name_status = ValidateName(trigger.name, trigger.span, 2U);
   if (!name_status.has_value()) {
@@ -407,7 +418,8 @@ Status AstValidator::ValidateCreateTrigger(const CreateTriggerStatement& trigger
   }
   ByteOffset previous_end = trigger.name.span.end();
   if (!trigger.update_columns.empty() && trigger.event != TriggerEvent::Update) {
-    return Misuse("CREATE TRIGGER UPDATE OF columns require an UPDATE event");
+    return std::unexpected(
+        Error::Misuse("CREATE TRIGGER UPDATE OF columns require an UPDATE event"));
   }
   for (const SourceSpan column : trigger.update_columns) {
     const Status column_status = ValidateContainedSpan(column, trigger.span);
@@ -415,7 +427,8 @@ Status AstValidator::ValidateCreateTrigger(const CreateTriggerStatement& trigger
       return column_status;
     }
     if (column.begin() < previous_end) {
-      return Misuse("CREATE TRIGGER UPDATE OF columns must be in source order");
+      return std::unexpected(
+          Error::Misuse("CREATE TRIGGER UPDATE OF columns must be in source order"));
     }
     previous_end = column.end();
   }
@@ -424,7 +437,7 @@ Status AstValidator::ValidateCreateTrigger(const CreateTriggerStatement& trigger
     return target_status;
   }
   if (trigger.target.span.begin() < previous_end) {
-    return Misuse("CREATE TRIGGER target table is out of order");
+    return std::unexpected(Error::Misuse("CREATE TRIGGER target table is out of order"));
   }
   previous_end = trigger.target.span.end();
   if (trigger.when.has_value()) {
@@ -434,26 +447,28 @@ Status AstValidator::ValidateCreateTrigger(const CreateTriggerStatement& trigger
     }
     const SourceSpan when_span = expressions_[trigger.when->value].span;
     if (when_span.begin() < previous_end) {
-      return Misuse("CREATE TRIGGER WHEN expression is out of order");
+      return std::unexpected(Error::Misuse("CREATE TRIGGER WHEN expression is out of order"));
     }
     previous_end = when_span.end();
   }
   if (trigger.body.empty()) {
-    return Misuse("CREATE TRIGGER requires at least one body statement");
+    return std::unexpected(Error::Misuse("CREATE TRIGGER requires at least one body statement"));
   }
   for (const TriggerBodyStatement& body_stmt : trigger.body) {
     const Status body_status = std::visit(
         Overloaded{
             [&](SelectQueryId query_id) -> Status {
               if (query_id.value >= select_queries_.size()) {
-                return Misuse("trigger body SELECT query reference is out of range");
+                return std::unexpected(
+                    Error::Misuse("trigger body SELECT query reference is out of range"));
               }
               if (query_reference_counts_[query_id.value] != 0U) {
-                return Misuse("nested query must not have multiple owners");
+                return std::unexpected(Error::Misuse("nested query must not have multiple owners"));
               }
               const SelectStatement& query = select_queries_[query_id.value];
               if (!Contains(trigger.span, query.span) || query.span.begin() < previous_end) {
-                return Misuse("trigger body SELECT statement is out of order");
+                return std::unexpected(
+                    Error::Misuse("trigger body SELECT statement is out of order"));
               }
               query_reference_counts_[query_id.value] = 1U;
               ++nested_query_depth_;
@@ -464,7 +479,8 @@ Status AstValidator::ValidateCreateTrigger(const CreateTriggerStatement& trigger
             },
             [&](const InsertStatement& insert) -> Status {
               if (!Contains(trigger.span, insert.span) || insert.span.begin() < previous_end) {
-                return Misuse("trigger body INSERT statement is out of order");
+                return std::unexpected(
+                    Error::Misuse("trigger body INSERT statement is out of order"));
               }
               const Status status = ValidateInsert(insert, false);
               previous_end = insert.span.end();
@@ -472,7 +488,8 @@ Status AstValidator::ValidateCreateTrigger(const CreateTriggerStatement& trigger
             },
             [&](const UpdateStatement& update) -> Status {
               if (!Contains(trigger.span, update.span) || update.span.begin() < previous_end) {
-                return Misuse("trigger body UPDATE statement is out of order");
+                return std::unexpected(
+                    Error::Misuse("trigger body UPDATE statement is out of order"));
               }
               const Status status = ValidateUpdate(update, false);
               previous_end = update.span.end();
@@ -480,7 +497,8 @@ Status AstValidator::ValidateCreateTrigger(const CreateTriggerStatement& trigger
             },
             [&](const DeleteStatement& del) -> Status {
               if (!Contains(trigger.span, del.span) || del.span.begin() < previous_end) {
-                return Misuse("trigger body DELETE statement is out of order");
+                return std::unexpected(
+                    Error::Misuse("trigger body DELETE statement is out of order"));
               }
               const Status status = ValidateDelete(del, false);
               previous_end = del.span.end();
@@ -501,14 +519,14 @@ Status AstValidator::ValidateDrop(const DropStatement& drop) const {
     return root_status;
   }
   if (!IsValid(drop.kind)) {
-    return Misuse("DROP object kind is invalid");
+    return std::unexpected(Error::Misuse("DROP object kind is invalid"));
   }
   const Status name_status = ValidateName(drop.name, drop.span, 2U);
   if (!name_status.has_value()) {
     return name_status;
   }
   if (drop.name.span.end() != drop.span.end()) {
-    return Misuse("DROP target name must end the statement");
+    return std::unexpected(Error::Misuse("DROP target name must end the statement"));
   }
   return {};
 }
@@ -524,7 +542,7 @@ Status AstValidator::ValidateReindex(const ReindexStatement& reindex) const {
       return name_status;
     }
     if (reindex.target->span.end() != reindex.span.end()) {
-      return Misuse("REINDEX target name must end the statement");
+      return std::unexpected(Error::Misuse("REINDEX target name must end the statement"));
     }
   }
   return {};
@@ -541,22 +559,22 @@ Status AstValidator::ValidatePragma(const PragmaStatement& pragma) const {
   }
   if (pragma.has_value) {
     if (!pragma.value.has_value()) {
-      return Misuse("PRAGMA with value flag requires a value span");
+      return std::unexpected(Error::Misuse("PRAGMA with value flag requires a value span"));
     }
     const Status val_status = ValidateContainedSpan(*pragma.value, pragma.span);
     if (!val_status.has_value()) {
       return val_status;
     }
     if (pragma.value->begin() < pragma.name.span.end()) {
-      return Misuse("PRAGMA value must follow pragma name");
+      return std::unexpected(Error::Misuse("PRAGMA value must follow pragma name"));
     }
     return {};
   }
   if (pragma.value.has_value()) {
-    return Misuse("PRAGMA without value flag must not carry a value span");
+    return std::unexpected(Error::Misuse("PRAGMA without value flag must not carry a value span"));
   }
   if (pragma.name.span.end() != pragma.span.end()) {
-    return Misuse("PRAGMA name must end a value-free PRAGMA statement");
+    return std::unexpected(Error::Misuse("PRAGMA name must end a value-free PRAGMA statement"));
   }
   return {};
 }
@@ -571,7 +589,7 @@ Status AstValidator::ValidateAlterTable(const AlterTableStatement& alter) {
     return table_status;
   }
   if (alter.action.valueless_by_exception()) {
-    return Misuse("ALTER TABLE action must contain a value");
+    return std::unexpected(Error::Misuse("ALTER TABLE action must contain a value"));
   }
   return std::visit(
       Overloaded{
@@ -581,7 +599,8 @@ Status AstValidator::ValidateAlterTable(const AlterTableStatement& alter) {
               return name_status;
             }
             if (rename.new_name.begin() < alter.table.span.end()) {
-              return Misuse("ALTER TABLE RENAME TO name must follow table name");
+              return std::unexpected(
+                  Error::Misuse("ALTER TABLE RENAME TO name must follow table name"));
             }
             return {};
           },
@@ -596,7 +615,8 @@ Status AstValidator::ValidateAlterTable(const AlterTableStatement& alter) {
             }
             if (rename.old_name.begin() < alter.table.span.end() ||
                 rename.new_name.begin() < rename.old_name.end()) {
-              return Misuse("ALTER TABLE RENAME COLUMN spans must be in source order");
+              return std::unexpected(
+                  Error::Misuse("ALTER TABLE RENAME COLUMN spans must be in source order"));
             }
             return {};
           },
@@ -606,7 +626,8 @@ Status AstValidator::ValidateAlterTable(const AlterTableStatement& alter) {
               return col_status;
             }
             if (add.column.span.begin() < alter.table.span.end()) {
-              return Misuse("ALTER TABLE ADD COLUMN definition must follow table name");
+              return std::unexpected(
+                  Error::Misuse("ALTER TABLE ADD COLUMN definition must follow table name"));
             }
             return {};
           },
@@ -616,7 +637,8 @@ Status AstValidator::ValidateAlterTable(const AlterTableStatement& alter) {
               return col_status;
             }
             if (drop.column_name.begin() < alter.table.span.end()) {
-              return Misuse("ALTER TABLE DROP COLUMN name must follow table name");
+              return std::unexpected(
+                  Error::Misuse("ALTER TABLE DROP COLUMN name must follow table name"));
             }
             return {};
           },
@@ -643,7 +665,7 @@ Status AstValidator::ValidateReturningClause(std::span<const ResultColumn> retur
       return column_status;
     }
     if (column.span.begin() < previous_end) {
-      return Misuse("RETURNING columns must be in source order");
+      return std::unexpected(Error::Misuse("RETURNING columns must be in source order"));
     }
     previous_end = column.span.end();
   }
@@ -657,7 +679,7 @@ Status AstValidator::ValidateUpdateAssignment(const UpdateAssignment& assignment
     return span_status;
   }
   if (assignment.span.begin() < previous_end) {
-    return Misuse("update assignments must be in source order");
+    return std::unexpected(Error::Misuse("update assignments must be in source order"));
   }
   const Status column_status = ValidateContainedSpan(assignment.column, assignment.span);
   if (!column_status.has_value()) {
@@ -666,14 +688,16 @@ Status AstValidator::ValidateUpdateAssignment(const UpdateAssignment& assignment
   ByteOffset lhs_end = assignment.column.end();
   if (assignment.columns.empty()) {
     if (assignment.column.begin() != assignment.span.begin()) {
-      return Misuse("update assignment must begin with its column");
+      return std::unexpected(Error::Misuse("update assignment must begin with its column"));
     }
     if (!assignment.tuple_expressions.empty()) {
-      return Misuse("single-column update assignment must not have tuple expressions");
+      return std::unexpected(
+          Error::Misuse("single-column update assignment must not have tuple expressions"));
     }
   } else {
     if (assignment.column != assignment.columns.front()) {
-      return Misuse("column-list assignment column must match its first entry");
+      return std::unexpected(
+          Error::Misuse("column-list assignment column must match its first entry"));
     }
     ByteOffset col_prev = assignment.span.begin();
     for (const SourceSpan col : assignment.columns) {
@@ -682,7 +706,8 @@ Status AstValidator::ValidateUpdateAssignment(const UpdateAssignment& assignment
         return cs;
       }
       if (col.empty() || col.begin() < col_prev) {
-        return Misuse("update assignment column list must be in source order");
+        return std::unexpected(
+            Error::Misuse("update assignment column list must be in source order"));
       }
       col_prev = col.end();
     }
@@ -690,7 +715,8 @@ Status AstValidator::ValidateUpdateAssignment(const UpdateAssignment& assignment
   }
   if (!assignment.tuple_expressions.empty()) {
     if (assignment.expression != assignment.tuple_expressions.front()) {
-      return Misuse("tuple assignment expression must match its first entry");
+      return std::unexpected(
+          Error::Misuse("tuple assignment expression must match its first entry"));
     }
     ByteOffset expr_prev = lhs_end;
     for (const ExpressionId expr_id : assignment.tuple_expressions) {
@@ -700,7 +726,8 @@ Status AstValidator::ValidateUpdateAssignment(const UpdateAssignment& assignment
       }
       const SourceSpan expr_span = expressions_[expr_id.value].span;
       if (expr_span.begin() < expr_prev) {
-        return Misuse("tuple assignment expressions must be in source order");
+        return std::unexpected(
+            Error::Misuse("tuple assignment expressions must be in source order"));
       }
       expr_prev = expr_span.end();
     }
@@ -712,7 +739,7 @@ Status AstValidator::ValidateUpdateAssignment(const UpdateAssignment& assignment
     }
     const SourceSpan expression_span = expressions_[assignment.expression.value].span;
     if (lhs_end > expression_span.begin() || expression_span.end() != assignment.span.end()) {
-      return Misuse("update assignment spans are not ordered");
+      return std::unexpected(Error::Misuse("update assignment spans are not ordered"));
     }
   }
   previous_end = assignment.span.end();
@@ -726,10 +753,11 @@ Status AstValidator::ValidateUpsertClause(const UpsertClause& upsert, SourceSpan
     return span_status;
   }
   if (upsert.span.begin() < previous_end) {
-    return Misuse("UPSERT clauses must be in source order");
+    return std::unexpected(Error::Misuse("UPSERT clauses must be in source order"));
   }
   if (upsert.conflict_target.empty() && upsert.target_where.has_value()) {
-    return Misuse("catch-all UPSERT clause must not have a target WHERE clause");
+    return std::unexpected(
+        Error::Misuse("catch-all UPSERT clause must not have a target WHERE clause"));
   }
   if (!upsert.conflict_target.empty()) {
     const Status target_status = ValidateIndexedTerms(upsert.conflict_target, upsert.span);
@@ -746,7 +774,7 @@ Status AstValidator::ValidateUpsertClause(const UpsertClause& upsert, SourceSpan
   }
   if (upsert.is_do_update) {
     if (upsert.update_assignments.empty()) {
-      return Misuse("UPSERT DO UPDATE requires at least one assignment");
+      return std::unexpected(Error::Misuse("UPSERT DO UPDATE requires at least one assignment"));
     }
     ByteOffset assign_end = upsert.span.begin();
     for (const UpdateAssignment& assignment : upsert.update_assignments) {
@@ -762,7 +790,8 @@ Status AstValidator::ValidateUpsertClause(const UpsertClause& upsert, SourceSpan
       }
     }
   } else if (!upsert.update_assignments.empty() || upsert.update_where.has_value()) {
-    return Misuse("UPSERT DO NOTHING must not have update assignments or WHERE clause");
+    return std::unexpected(
+        Error::Misuse("UPSERT DO NOTHING must not have update assignments or WHERE clause"));
   }
   previous_end = upsert.span.end();
   return {};
@@ -775,7 +804,7 @@ Status AstValidator::ValidateInsert(const InsertStatement& insert, bool is_root)
     return root_status;
   }
   if (!IsValid(insert.conflict)) {
-    return Misuse("insert conflict action is invalid");
+    return std::unexpected(Error::Misuse("insert conflict action is invalid"));
   }
   if (insert.with_clause.has_value()) {
     const SourceSpan with_span = insert.with_clause->span;
@@ -784,7 +813,7 @@ Status AstValidator::ValidateInsert(const InsertStatement& insert, bool is_root)
       return with_status;
     }
     if (insert.table.span.begin() < with_span.end()) {
-      return Misuse("INSERT WITH clause must precede its table");
+      return std::unexpected(Error::Misuse("INSERT WITH clause must precede its table"));
     }
   }
   const Status table_status = ValidateName(insert.table, insert.span, 2U);
@@ -798,7 +827,7 @@ Status AstValidator::ValidateInsert(const InsertStatement& insert, bool is_root)
       return alias_status;
     }
     if (insert.alias->begin() < previous_end) {
-      return Misuse("insert table alias must follow the table name");
+      return std::unexpected(Error::Misuse("insert table alias must follow the table name"));
     }
     previous_end = insert.alias->end();
   }
@@ -808,27 +837,27 @@ Status AstValidator::ValidateInsert(const InsertStatement& insert, bool is_root)
       return column_status;
     }
     if (column.begin() < previous_end) {
-      return Misuse("insert columns must be in source order");
+      return std::unexpected(Error::Misuse("insert columns must be in source order"));
     }
     previous_end = column.end();
   }
   if (insert.source.valueless_by_exception()) {
-    return Misuse("insert source variant must contain a value");
+    return std::unexpected(Error::Misuse("insert source variant must contain a value"));
   }
   const SourceSpan source_span =
       std::visit([](const auto& source) { return source.span; }, insert.source);
   if (source_span.begin() < previous_end) {
-    return Misuse("insert source must follow its target columns");
+    return std::unexpected(Error::Misuse("insert source must follow its target columns"));
   }
   const Status source_status = std::visit(
       Overloaded{
-          [this, &insert](const InsertValuesSource& values) {
+          [this, &insert](const InsertValuesSource& values) -> Status {
             const Status span_status = ValidateContainedSpan(values.span, insert.span);
             if (!span_status.has_value()) {
               return span_status;
             }
             if (values.values.empty()) {
-              return Misuse("insert values source must not be empty");
+              return std::unexpected(Error::Misuse("insert values source must not be empty"));
             }
             ByteOffset previous_value_end = values.span.begin();
             for (const ExpressionId expression : values.values) {
@@ -838,26 +867,28 @@ Status AstValidator::ValidateInsert(const InsertStatement& insert, bool is_root)
               }
               const SourceSpan expression_span = expressions_[expression.value].span;
               if (expression_span.begin() < previous_value_end) {
-                return Misuse("insert values must be in source order");
+                return std::unexpected(Error::Misuse("insert values must be in source order"));
               }
               previous_value_end = expression_span.end();
             }
             return Status{};
           },
-          [this, &insert](const InsertSelectSource& select_source) {
+          [this, &insert](const InsertSelectSource& select_source) -> Status {
             const Status span_status = ValidateContainedSpan(select_source.span, insert.span);
             if (!span_status.has_value()) {
               return span_status;
             }
             if (select_source.query.value >= select_queries_.size()) {
-              return Misuse("insert select query reference is out of range");
+              return std::unexpected(
+                  Error::Misuse("insert select query reference is out of range"));
             }
             if (query_reference_counts_[select_source.query.value] != 0U) {
-              return Misuse("nested query must not have multiple owners");
+              return std::unexpected(Error::Misuse("nested query must not have multiple owners"));
             }
             const SelectStatement& query = select_queries_[select_source.query.value];
             if (query.span != select_source.span) {
-              return Misuse("insert select source span must match its query");
+              return std::unexpected(
+                  Error::Misuse("insert select source span must match its query"));
             }
             query_reference_counts_[select_source.query.value] = 1U;
             ++nested_query_depth_;
@@ -875,12 +906,14 @@ Status AstValidator::ValidateInsert(const InsertStatement& insert, bool is_root)
   }
   previous_end = source_span.end();
   if (std::holds_alternative<InsertDefaultValuesSource>(insert.source) && !insert.upserts.empty()) {
-    return Misuse("INSERT DEFAULT VALUES must not have an ON CONFLICT clause");
+    return std::unexpected(
+        Error::Misuse("INSERT DEFAULT VALUES must not have an ON CONFLICT clause"));
   }
   bool saw_catch_all = false;
   for (const UpsertClause& upsert : insert.upserts) {
     if (saw_catch_all) {
-      return Misuse("UPSERT clauses must not follow a catch-all ON CONFLICT clause");
+      return std::unexpected(
+          Error::Misuse("UPSERT clauses must not follow a catch-all ON CONFLICT clause"));
     }
     const Status upsert_status = ValidateUpsertClause(upsert, insert.span, previous_end);
     if (!upsert_status.has_value()) {
@@ -897,7 +930,7 @@ Status AstValidator::ValidateInsert(const InsertStatement& insert, bool is_root)
     }
   }
   if (previous_end != insert.span.end()) {
-    return Misuse("insert final clause must end the statement");
+    return std::unexpected(Error::Misuse("insert final clause must end the statement"));
   }
   return {};
 }
@@ -909,7 +942,7 @@ Status AstValidator::ValidateUpdate(const UpdateStatement& update, bool is_root)
     return root_status;
   }
   if (!IsValid(update.conflict)) {
-    return Misuse("update conflict action is invalid");
+    return std::unexpected(Error::Misuse("update conflict action is invalid"));
   }
   if (update.with_clause.has_value()) {
     const SourceSpan with_span = update.with_clause->span;
@@ -918,7 +951,7 @@ Status AstValidator::ValidateUpdate(const UpdateStatement& update, bool is_root)
       return with_status;
     }
     if (update.table.span.begin() < with_span.end()) {
-      return Misuse("UPDATE WITH clause must precede its table");
+      return std::unexpected(Error::Misuse("UPDATE WITH clause must precede its table"));
     }
   }
   const Status table_status = ValidateName(update.table, update.span, 2U);
@@ -926,7 +959,7 @@ Status AstValidator::ValidateUpdate(const UpdateStatement& update, bool is_root)
     return table_status;
   }
   if (update.assignments.empty()) {
-    return Misuse("update statement requires at least one assignment");
+    return std::unexpected(Error::Misuse("update statement requires at least one assignment"));
   }
   ByteOffset previous_end = update.table.span.end();
   if (update.alias.has_value()) {
@@ -935,7 +968,7 @@ Status AstValidator::ValidateUpdate(const UpdateStatement& update, bool is_root)
       return alias_status;
     }
     if (update.alias->begin() < previous_end) {
-      return Misuse("update alias must follow its table name");
+      return std::unexpected(Error::Misuse("update alias must follow its table name"));
     }
     previous_end = update.alias->end();
   }
@@ -951,17 +984,17 @@ Status AstValidator::ValidateUpdate(const UpdateStatement& update, bool is_root)
   }
   if (!update.from.empty()) {
     if (update.from.size() > kMaximumSelectSources) {
-      return Misuse("update FROM source count exceeds the join limit");
+      return std::unexpected(Error::Misuse("update FROM source count exceeds the join limit"));
     }
     if (!update.from_span.has_value()) {
-      return Misuse("update FROM clause is missing its span");
+      return std::unexpected(Error::Misuse("update FROM clause is missing its span"));
     }
     const Status from_span_status = ValidateContainedSpan(*update.from_span, update.span);
     if (!from_span_status.has_value()) {
       return from_span_status;
     }
     if (update.from_span->begin() < previous_end) {
-      return Misuse("update FROM clause must follow assignments");
+      return std::unexpected(Error::Misuse("update FROM clause must follow assignments"));
     }
     ByteOffset from_end = update.from_span->begin();
     for (std::size_t index = 0U; index < update.from.size(); ++index) {
@@ -971,19 +1004,20 @@ Status AstValidator::ValidateUpdate(const UpdateStatement& update, bool is_root)
         return source_status;
       }
       if (source.span.begin() < from_end) {
-        return Misuse("update FROM clause is out of order");
+        return std::unexpected(Error::Misuse("update FROM clause is out of order"));
       }
       if (index == 0U) {
         if (source.join != SourceJoinKind::First || source.join_span.has_value() ||
             source.natural) {
-          return Misuse("first update FROM source has a join operator");
+          return std::unexpected(Error::Misuse("first update FROM source has a join operator"));
         }
       } else {
         if ((source.join != SourceJoinKind::Comma && source.join != SourceJoinKind::Cross &&
              source.join != SourceJoinKind::Inner && source.join != SourceJoinKind::Left &&
              source.join != SourceJoinKind::Right && source.join != SourceJoinKind::Full) ||
             !source.join_span.has_value()) {
-          return Misuse("joined update FROM source has an invalid operator");
+          return std::unexpected(
+              Error::Misuse("joined update FROM source has an invalid operator"));
         }
         const Status joined_span = ValidateContainedSpan(*source.join_span, *update.from_span);
         if (!joined_span.has_value()) {
@@ -991,13 +1025,13 @@ Status AstValidator::ValidateUpdate(const UpdateStatement& update, bool is_root)
         }
         if (source.join_span->empty() || source.join_span->begin() < from_end ||
             source.join_span->end() > source.span.begin()) {
-          return Misuse("update FROM join operator is out of order");
+          return std::unexpected(Error::Misuse("update FROM join operator is out of order"));
         }
       }
       from_end = source.span.end();
       if (source.using_clause.has_value()) {
         if (source.on.has_value()) {
-          return Misuse("source cannot have both ON and USING clauses");
+          return std::unexpected(Error::Misuse("source cannot have both ON and USING clauses"));
         }
         const JoinUsingClause& using_clause = *source.using_clause;
         const Status using_status = ValidateContainedSpan(using_clause.span, source.span);
@@ -1009,7 +1043,7 @@ Status AstValidator::ValidateUpdate(const UpdateStatement& update, bool is_root)
         const ByteOffset source_name_end =
             source.alias.has_value() ? source.alias->end() : source_target_end;
         if (using_clause.columns.empty() || using_clause.span.begin() < source_name_end) {
-          return Misuse("source USING clause is empty or out of order");
+          return std::unexpected(Error::Misuse("source USING clause is empty or out of order"));
         }
         ByteOffset column_end = using_clause.span.begin();
         for (const SourceSpan column : using_clause.columns) {
@@ -1018,7 +1052,7 @@ Status AstValidator::ValidateUpdate(const UpdateStatement& update, bool is_root)
             return col_status;
           }
           if (column.empty() || column.begin() < column_end) {
-            return Misuse("source USING columns are empty or out of order");
+            return std::unexpected(Error::Misuse("source USING columns are empty or out of order"));
           }
           column_end = column.end();
         }
@@ -1033,13 +1067,13 @@ Status AstValidator::ValidateUpdate(const UpdateStatement& update, bool is_root)
         const ByteOffset source_name_end =
             source.alias.has_value() ? source.alias->end() : source_target_end;
         if (expressions_[source.on->value].span.begin() < source_name_end) {
-          return Misuse("source ON condition is out of order");
+          return std::unexpected(Error::Misuse("source ON condition is out of order"));
         }
       }
     }
     previous_end = update.from_span->end();
   } else if (update.from_span.has_value()) {
-    return Misuse("empty update FROM clause must not carry a span");
+    return std::unexpected(Error::Misuse("empty update FROM clause must not carry a span"));
   }
   if (update.where.has_value()) {
     const Status where_status = ReferenceExpression(*update.where, update.span, std::nullopt);
@@ -1048,7 +1082,7 @@ Status AstValidator::ValidateUpdate(const UpdateStatement& update, bool is_root)
     }
     const SourceSpan where_span = expressions_[update.where->value].span;
     if (where_span.begin() < previous_end) {
-      return Misuse("update predicate must follow assignments");
+      return std::unexpected(Error::Misuse("update predicate must follow assignments"));
     }
     previous_end = where_span.end();
   }
@@ -1059,7 +1093,7 @@ Status AstValidator::ValidateUpdate(const UpdateStatement& update, bool is_root)
     }
   }
   if (previous_end != update.span.end()) {
-    return Misuse("final update clause must end the statement");
+    return std::unexpected(Error::Misuse("final update clause must end the statement"));
   }
   return {};
 }
@@ -1078,7 +1112,7 @@ Status AstValidator::ValidateDelete(const DeleteStatement& delete_statement, boo
       return with_status;
     }
     if (delete_statement.table.span.begin() < with_span.end()) {
-      return Misuse("DELETE WITH clause must precede its table");
+      return std::unexpected(Error::Misuse("DELETE WITH clause must precede its table"));
     }
   }
   const Status table_status = ValidateName(delete_statement.table, delete_statement.span, 2U);
@@ -1093,7 +1127,7 @@ Status AstValidator::ValidateDelete(const DeleteStatement& delete_statement, boo
       return alias_status;
     }
     if (delete_statement.alias->begin() < previous_end) {
-      return Misuse("delete alias must follow its table name");
+      return std::unexpected(Error::Misuse("delete alias must follow its table name"));
     }
     previous_end = delete_statement.alias->end();
   }
@@ -1110,7 +1144,7 @@ Status AstValidator::ValidateDelete(const DeleteStatement& delete_statement, boo
     }
     const SourceSpan where_span = expressions_[delete_statement.where->value].span;
     if (where_span.begin() < previous_end) {
-      return Misuse("delete predicate must follow the table");
+      return std::unexpected(Error::Misuse("delete predicate must follow the table"));
     }
     previous_end = where_span.end();
   }
@@ -1122,7 +1156,7 @@ Status AstValidator::ValidateDelete(const DeleteStatement& delete_statement, boo
     }
   }
   if (previous_end != delete_statement.span.end()) {
-    return Misuse("final delete clause must end the statement");
+    return std::unexpected(Error::Misuse("final delete clause must end the statement"));
   }
   return {};
 }
@@ -1131,14 +1165,14 @@ Status AstValidator::ValidateTransaction(SourceSpan span) const { return Validat
 
 Status AstValidator::ValidateBegin(const BeginTransactionStatement& transaction) const {
   if (!IsValid(transaction.mode)) {
-    return Misuse("begin-transaction mode is invalid");
+    return std::unexpected(Error::Misuse("begin-transaction mode is invalid"));
   }
   return ValidateTransaction(transaction.span);
 }
 
 Status AstValidator::ValidateCommit(const CommitTransactionStatement& transaction) const {
   if (!IsValid(transaction.syntax)) {
-    return Misuse("commit-transaction syntax is invalid");
+    return std::unexpected(Error::Misuse("commit-transaction syntax is invalid"));
   }
   return ValidateTransaction(transaction.span);
 }
@@ -1153,7 +1187,7 @@ Status AstValidator::ValidateSavepoint(SourceSpan span, SourceSpan name) const {
     return name_status;
   }
   if (name.begin() <= span.begin() || name.end() != span.end()) {
-    return Misuse("savepoint name must be the final statement component");
+    return std::unexpected(Error::Misuse("savepoint name must be the final statement component"));
   }
   return {};
 }
@@ -1173,7 +1207,8 @@ Status AstValidator::ValidateAttach(const AttachDatabaseStatement& attach) {
   }
   if (attach.schema_name.begin() <= attach.span.begin() ||
       attach.schema_name.end() != attach.span.end()) {
-    return Misuse("ATTACH schema name must be the final statement component");
+    return std::unexpected(
+        Error::Misuse("ATTACH schema name must be the final statement component"));
   }
   return {};
 }
@@ -1189,7 +1224,8 @@ Status AstValidator::ValidateDetach(const DetachDatabaseStatement& detach) const
   }
   if (detach.schema_name.begin() <= detach.span.begin() ||
       detach.schema_name.end() != detach.span.end()) {
-    return Misuse("DETACH schema name must be the final statement component");
+    return std::unexpected(
+        Error::Misuse("DETACH schema name must be the final statement component"));
   }
   return {};
 }
@@ -1205,10 +1241,11 @@ Status AstValidator::ValidateVacuum(const VacuumStatement& vacuum) {
       return name_status;
     }
     if (vacuum.schema_name->begin() <= vacuum.span.begin()) {
-      return Misuse("VACUUM schema name must follow VACUUM keyword");
+      return std::unexpected(Error::Misuse("VACUUM schema name must follow VACUUM keyword"));
     }
     if (!vacuum.into_expression.has_value() && vacuum.schema_name->end() != vacuum.span.end()) {
-      return Misuse("VACUUM schema name must end statement when INTO is omitted");
+      return std::unexpected(
+          Error::Misuse("VACUUM schema name must end statement when INTO is omitted"));
     }
   }
   if (vacuum.into_expression.has_value()) {

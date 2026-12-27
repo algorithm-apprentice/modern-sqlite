@@ -85,11 +85,11 @@ Status MutationPageOwner::CheckActiveSlow() const {
       pager_->state() == PagerState::WriterFinished ||
       pager_->write_transaction_generation() != generation_) {
     return std::unexpected(
-        SchemaChanged("mutation page owner belongs to an obsolete write transaction"));
+        Error::SchemaChanged("mutation page owner belongs to an obsolete write transaction"));
   }
   if (const auto failure = pager_->write_failure_code(); failure.has_value()) {
     return std::unexpected(
-        MakeError(*failure, "mutation page owner requires transaction rollback"));
+        Error::Make(*failure, "mutation page owner requires transaction rollback"));
   }
   return {};
 }
@@ -102,7 +102,8 @@ Result<std::size_t> MutationPageOwner::AcquireRead(PageNumber page_number) {
     }
   }
   if (Find(page_number).has_value()) {
-    return std::unexpected(Corruption("mutation operation acquired one page more than once"));
+    return std::unexpected(
+        Error::Corruption("mutation operation acquired one page more than once"));
   }
   auto slot = EmptySlot();
   if (!slot.has_value()) {
@@ -132,7 +133,8 @@ Result<std::size_t> MutationPageOwner::AcquireWrite(PageNumber page_number) {
     }
   }
   if (Find(page_number).has_value()) {
-    return std::unexpected(Corruption("mutation operation acquired one page more than once"));
+    return std::unexpected(
+        Error::Corruption("mutation operation acquired one page more than once"));
   }
   auto slot = EmptySlot();
   if (!slot.has_value()) {
@@ -173,11 +175,11 @@ Status MutationPageOwner::DemoteWrites(std::uint64_t mutation_checkpoint) {
     const auto slot = static_cast<std::size_t>(std::countr_zero(mask));
     const OwnedPage& page = pages_[slot];
     if (page.staged_count != 0U) {
-      return fail(Misuse("write handoff requires all staged cells to be consumed"));
+      return fail(Error::Misuse("write handoff requires all staged cells to be consumed"));
     }
     if (const auto* write = std::get_if<WritePagePin>(&page.pin);
         write != nullptr && !write->sole()) {
-      return fail(Misuse("write handoff requires live exclusive page pins"));
+      return fail(Error::Misuse("write handoff requires live exclusive page pins"));
     }
   }
   for (std::uint32_t mask = occupied_mask_; mask != 0U; mask &= mask - 1U) {
@@ -208,18 +210,18 @@ Status MutationPageOwner::DemoteSlot(SlotDemotion request) {
     return std::unexpected(std::move(error));
   };
   if (slot >= pages_.size()) {
-    return fail(Misuse("mutation page slot is out of range"));
+    return fail(Error::Misuse("mutation page slot is out of range"));
   }
   OwnedPage& page = pages_[slot];
   if (page.staged_count != 0U) {
-    return fail(Misuse("write handoff requires all staged cells to be consumed"));
+    return fail(Error::Misuse("write handoff requires all staged cells to be consumed"));
   }
   auto* write = std::get_if<WritePagePin>(&page.pin);
   if (write == nullptr) {
     return {};
   }
   if (!write->sole()) {
-    return fail(Misuse("write handoff requires live exclusive page pins"));
+    return fail(Error::Misuse("write handoff requires live exclusive page pins"));
   }
   auto read = pager_->ReadPage(std::move(*write));
   if (!read.has_value()) {
@@ -265,7 +267,7 @@ Result<std::size_t> MutationPageOwner::Borrow(PageNumber page_number) const {
   }
   const std::optional<std::size_t> slot = Find(page_number);
   if (!slot.has_value()) {
-    return std::unexpected(Misuse("mutation operation does not own the borrowed page"));
+    return std::unexpected(Error::Misuse("mutation operation does not own the borrowed page"));
   }
   return *slot;
 }
@@ -278,7 +280,7 @@ Status MutationPageOwner::Promote(std::size_t slot) {
     }
   }
   if (slot >= pages_.size()) {
-    return std::unexpected(Misuse("mutation page slot is out of range"));
+    return std::unexpected(Error::Misuse("mutation page slot is out of range"));
   }
   OwnedPage& page = pages_[slot];
   if (auto* write = std::get_if<WritePagePin>(&page.pin); write != nullptr) {
@@ -286,7 +288,7 @@ Status MutationPageOwner::Promote(std::size_t slot) {
   }
   auto* read = std::get_if<ReadPagePin>(&page.pin);
   if (read == nullptr) {
-    return std::unexpected(Misuse("mutation page slot is empty"));
+    return std::unexpected(Error::Misuse("mutation page slot is empty"));
   }
 
   const PageNumber page_number = page.page_number;
@@ -343,20 +345,20 @@ Status MutationPageOwner::RequireSolePin(std::size_t slot) const {
     return active;
   }
   if (slot >= pages_.size()) {
-    return std::unexpected(Misuse("mutation page slot is out of range"));
+    return std::unexpected(Error::Misuse("mutation page slot is out of range"));
   }
   const OwnedPage& page = pages_[slot];
   if (const auto* read = std::get_if<ReadPagePin>(&page.pin); read != nullptr) {
     return read->sole()
                ? Status{}
-               : Status{std::unexpected(Busy("B-tree mutation requires the sole page pin"))};
+               : Status{std::unexpected(Error::Busy("B-tree mutation requires the sole page pin"))};
   }
   if (const auto* write = std::get_if<WritePagePin>(&page.pin); write != nullptr) {
     return write->sole()
                ? Status{}
-               : Status{std::unexpected(Busy("B-tree mutation requires the sole page pin"))};
+               : Status{std::unexpected(Error::Busy("B-tree mutation requires the sole page pin"))};
   }
-  return std::unexpected(Misuse("mutation page slot is empty"));
+  return std::unexpected(Error::Misuse("mutation page slot is empty"));
 }
 
 Status MutationPageOwner::PermutePageNumbers(std::span<const MutationPageRekey> pages) {
@@ -365,7 +367,7 @@ Status MutationPageOwner::PermutePageNumbers(std::span<const MutationPageRekey> 
     return active;
   }
   if (pages.size() > 5U) {
-    return std::unexpected(Misuse("mutation page permutation supports at most five pages"));
+    return std::unexpected(Error::Misuse("mutation page permutation supports at most five pages"));
   }
 
   std::array<PageNumberRekey, 5> pager_rekeys{};
@@ -373,15 +375,16 @@ Status MutationPageOwner::PermutePageNumbers(std::span<const MutationPageRekey> 
   for (std::size_t index = 0U; index < pages.size(); ++index) {
     const MutationPageRekey& rekey = pages[index];
     if (rekey.owner_slot >= pages_.size()) {
-      return std::unexpected(Misuse("mutation page permutation slot is out of range"));
+      return std::unexpected(Error::Misuse("mutation page permutation slot is out of range"));
     }
     auto* pin = std::get_if<WritePagePin>(&pages_[rekey.owner_slot].pin);
     if (pin == nullptr) {
-      return std::unexpected(Misuse("mutation page permutation requires writable owned pages"));
+      return std::unexpected(
+          Error::Misuse("mutation page permutation requires writable owned pages"));
     }
     for (std::size_t prior = 0U; prior < index; ++prior) {
       if (pages[prior].owner_slot == rekey.owner_slot) {
-        return std::unexpected(Misuse("mutation page permutation contains duplicate slots"));
+        return std::unexpected(Error::Misuse("mutation page permutation contains duplicate slots"));
       }
     }
     pager_rekeys[index] = PageNumberRekey{
@@ -402,7 +405,7 @@ Status MutationPageOwner::PermutePageNumbers(std::span<const MutationPageRekey> 
   for (const MutationPageRekey& rekey : pages) {
     const auto* pin = std::get_if<WritePagePin>(&pages_[rekey.owner_slot].pin);
     if (pin == nullptr) {
-      return std::unexpected(Internal("mutation page permutation lost a writable pin"));
+      return std::unexpected(Error::Internal("mutation page permutation lost a writable pin"));
     }
     pages_[rekey.owner_slot].page_number = pin->frame().page_number();
   }
@@ -452,7 +455,8 @@ void MutationPageOwner::MarkRollbackRequiredAfter(ErrorCode code,
 
 Result<std::size_t> MutationPageOwner::EmptySlot() const {
   if (occupied_mask_ == 0xffffffffU) {
-    return std::unexpected(TooLarge("mutation operation exceeded its bounded page ownership"));
+    return std::unexpected(
+        Error::TooLarge("mutation operation exceeded its bounded page ownership"));
   }
   return static_cast<std::size_t>(std::countr_one(occupied_mask_));
 }
@@ -460,7 +464,7 @@ Result<std::size_t> MutationPageOwner::EmptySlot() const {
 Result<AllocatedBtreePage> AllocateBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry,
                                              std::optional<PageNumber> nearby) {
   if (nearby.has_value() && nearby->value() == 0U) {
-    return std::unexpected(Misuse("B-tree allocation nearby page is invalid"));
+    return std::unexpected(Error::Misuse("B-tree allocation nearby page is invalid"));
   }
   const std::uint64_t checkpoint = owner.mutation_sequence();
   const auto fail = [&owner, checkpoint](Error error) -> Result<AllocatedBtreePage> {
@@ -479,7 +483,7 @@ Result<AllocatedBtreePage> AllocateBtreePage(MutationPageOwner& owner, BtreePage
   const std::uint32_t page_count = owner.pager().page_count();
   const std::uint32_t free_count = Load32(*page_one, 36U);
   if (free_count >= page_count) {
-    return std::unexpected(Corruption("database freelist count exceeds its page count"));
+    return std::unexpected(Error::Corruption("database freelist count exceeds its page count"));
   }
 
   if (free_count != 0U) {
@@ -488,7 +492,7 @@ Result<AllocatedBtreePage> AllocateBtreePage(MutationPageOwner& owner, BtreePage
     const PageNumber trunk_page{Load32(*page_one, 32U)};
     if (trunk_page.value() < 2U || trunk_page.value() > page_count ||
         trunk_page == geometry.locking_page()) {
-      return fail(Corruption("database freelist trunk reference is invalid"));
+      return fail(Error::Corruption("database freelist trunk reference is invalid"));
     }
     const bool trunk_already_owned = owner.Find(trunk_page).has_value();
     auto trunk_slot = OwnRead(owner, trunk_page);
@@ -546,7 +550,7 @@ Result<AllocatedBtreePage> AllocateBtreePage(MutationPageOwner& owner, BtreePage
     }
     if (allocated_page->value() < 2U || allocated_page->value() > page_count ||
         *allocated_page == geometry.locking_page() || *allocated_page == trunk_page) {
-      return fail(Corruption("database freelist leaf reference is invalid"));
+      return fail(Error::Corruption("database freelist leaf reference is invalid"));
     }
     auto last_page = trunk->leaf_page(trunk->leaf_count() - 1U);
     if (!last_page.has_value()) {
@@ -578,7 +582,7 @@ Result<AllocatedBtreePage> AllocateBtreePage(MutationPageOwner& owner, BtreePage
 
   while (true) {
     if (owner.pager().page_count() >= kMaximumPageNumber) {
-      return fail(TooLarge("database page-number space is exhausted"));
+      return fail(Error::TooLarge("database page-number space is exhausted"));
     }
     auto allocated_slot = owner.AllocatePage();
     if (!allocated_slot.has_value()) {
@@ -629,7 +633,7 @@ Status FreeBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, PageN
   const std::uint32_t page_count = owner.pager().page_count();
   if (page_number.value() < 2U || page_number.value() > page_count ||
       page_number == geometry.locking_page()) {
-    return std::unexpected(Corruption("attempted to free an invalid B-tree page"));
+    return std::unexpected(Error::Corruption("attempted to free an invalid B-tree page"));
   }
 
   auto page_one_slot = OwnWrite(owner, PageNumber{1});
@@ -642,7 +646,7 @@ Status FreeBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, PageN
   }
   const std::uint32_t free_count = Load32(*page_one, 36U);
   if (free_count == (std::numeric_limits<std::uint32_t>::max)()) {
-    return std::unexpected(Corruption("database freelist count overflows"));
+    return std::unexpected(Error::Corruption("database freelist count overflows"));
   }
   owner.NoteMutation();
   Store32(*page_one, 36U, free_count + 1U);
@@ -654,7 +658,7 @@ Status FreeBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, PageN
     first_trunk = PageNumber{Load32(*page_one, 32U)};
     if (first_trunk.value() < 2U || first_trunk.value() > page_count ||
         first_trunk == geometry.locking_page() || first_trunk == page_number) {
-      return fail(Corruption("database freelist trunk reference is invalid"));
+      return fail(Error::Corruption("database freelist trunk reference is invalid"));
     }
     const bool trunk_already_owned = owner.Find(first_trunk).has_value();
     auto owned_trunk = OwnRead(owner, first_trunk);
@@ -669,16 +673,16 @@ Status FreeBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, PageN
     }
     const ByteView trunk_ro = trunk_frame->get().bytes();
     if (trunk_ro.size() != geometry.page_size().value()) {
-      return fail(Misuse("freelist trunk page image has the wrong size"));
+      return fail(Error::Misuse("freelist trunk page image has the wrong size"));
     }
     const std::uint32_t raw_next_trunk = Load32(trunk_ro, 0U);
     if (raw_next_trunk != 0U && !IsValidPageReference(PageNumber{raw_next_trunk}, geometry)) {
-      return fail(Corruption("freelist trunk has an invalid next-trunk reference"));
+      return fail(Error::Corruption("freelist trunk has an invalid next-trunk reference"));
     }
     const std::uint32_t raw_leaf_count = Load32(trunk_ro, 4U);
     const std::size_t maximum_leaf_count = geometry.usable_size().value() / 4U - 2U;
     if (raw_leaf_count > maximum_leaf_count) {
-      return fail(Corruption("freelist trunk leaf count exceeds the usable region"));
+      return fail(Error::Corruption("freelist trunk leaf count exceeds the usable region"));
     }
     leaf_count = raw_leaf_count;
     const std::uint32_t target_be = std::endian::native == std::endian::little
@@ -692,10 +696,10 @@ Status FreeBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, PageN
       std::uint32_t raw_be = 0U;
       std::memcpy(&raw_be, leaf_ptr + (index * 4U), sizeof(raw_be));
       if (raw_be == 0U || raw_be == 0xFFFFFFFFU || raw_be == locking_be) [[unlikely]] {
-        return fail(Corruption("freelist trunk has an invalid leaf-page reference"));
+        return fail(Error::Corruption("freelist trunk has an invalid leaf-page reference"));
       }
       if (raw_be == target_be) [[unlikely]] {
-        return fail(Corruption("database page is already on the freelist"));
+        return fail(Error::Corruption("database page is already on the freelist"));
       }
     }
     const std::size_t compatible_capacity = geometry.usable_size().value() / 4U - 8U;
@@ -778,18 +782,18 @@ Result<FormattedCell> FillTableLeafCell(MutationPageOwner& owner, BtreePageGeome
                                         BtreeWriteWorkspace& workspace, std::int64_t rowid,
                                         ByteView payload) {
   if (payload.size() > kMaximumPayloadSize) {
-    return std::unexpected(TooLarge("table payload exceeds SQLite's limit"));
+    return std::unexpected(Error::TooLarge("table payload exceeds SQLite's limit"));
   }
   std::array<std::byte, 9> payload_size_varint{};
   auto payload_size = EncodeSqliteVarint(payload.size(), MutableByteView{payload_size_varint});
   if (!payload_size.has_value()) {
-    return std::unexpected(Misuse("table payload size cannot be encoded"));
+    return std::unexpected(Error::Misuse("table payload size cannot be encoded"));
   }
   std::array<std::byte, 9> rowid_varint{};
   auto encoded_rowid =
       EncodeSqliteVarint(std::bit_cast<std::uint64_t>(rowid), MutableByteView{rowid_varint});
   if (!encoded_rowid.has_value()) {
-    return std::unexpected(Misuse("table rowid cannot be encoded"));
+    return std::unexpected(Error::Misuse("table rowid cannot be encoded"));
   }
 
   const std::size_t local = LocalPayloadSize(geometry, BtreePageType::LeafTable, payload.size());
@@ -799,7 +803,7 @@ Result<FormattedCell> FillTableLeafCell(MutationPageOwner& owner, BtreePageGeome
   const std::size_t encoded_size = std::max<std::size_t>(4U, unpadded_size);
   MutableByteView output = workspace.cell_scratch();
   if (encoded_size > output.size()) {
-    return std::unexpected(Corruption("formatted table cell exceeds SQLite's scratch page"));
+    return std::unexpected(Error::Corruption("formatted table cell exceeds SQLite's scratch page"));
   }
   output = output.first(encoded_size);
   std::ranges::fill(output, std::byte{0});
@@ -833,18 +837,18 @@ Result<FormattedCell> FillIndexCell(MutationPageOwner& owner, BtreePageGeometry 
                                     BtreePageType type, std::optional<PageNumber> left_child) {
   const bool interior = type == BtreePageType::InteriorIndex;
   if ((type != BtreePageType::LeafIndex && !interior) || interior != left_child.has_value()) {
-    return std::unexpected(Misuse("index cell kind and child metadata do not match"));
+    return std::unexpected(Error::Misuse("index cell kind and child metadata do not match"));
   }
   if (left_child.has_value() && !IsValidPageReference(*left_child, geometry)) {
-    return std::unexpected(Corruption("index cell has an invalid left child"));
+    return std::unexpected(Error::Corruption("index cell has an invalid left child"));
   }
   if (payload.size() > kMaximumPayloadSize) {
-    return std::unexpected(TooLarge("index payload exceeds SQLite's limit"));
+    return std::unexpected(Error::TooLarge("index payload exceeds SQLite's limit"));
   }
   std::array<std::byte, 9> payload_size_varint{};
   auto payload_size = EncodeSqliteVarint(payload.size(), MutableByteView{payload_size_varint});
   if (!payload_size.has_value()) {
-    return std::unexpected(Misuse("index payload size cannot be encoded"));
+    return std::unexpected(Error::Misuse("index payload size cannot be encoded"));
   }
 
   const std::size_t local = LocalPayloadSize(geometry, type, payload.size());
@@ -857,7 +861,7 @@ Result<FormattedCell> FillIndexCell(MutationPageOwner& owner, BtreePageGeometry 
   MutableByteView output =
       interior ? workspace.cell_scratch_with_prefix() : workspace.cell_scratch();
   if (encoded_size > output.size()) {
-    return std::unexpected(Corruption("formatted index cell exceeds SQLite's scratch page"));
+    return std::unexpected(Error::Corruption("formatted index cell exceeds SQLite's scratch page"));
   }
   output = output.first(encoded_size);
   std::ranges::fill(output, std::byte{0});
@@ -893,16 +897,17 @@ Status ClearCellOverflow(MutationPageOwner& owner, BtreePageGeometry geometry,
   if (!cell.first_overflow_page().has_value()) {
     return cell.local_payload().size() == cell.payload_size().value()
                ? Status{}
-               : Status{std::unexpected(Corruption("B-tree cell is missing its overflow chain"))};
+               : Status{std::unexpected(
+                     Error::Corruption("B-tree cell is missing its overflow chain"))};
   }
   if (cell.local_payload().size() >= cell.payload_size().value()) {
-    return std::unexpected(Corruption("B-tree cell has an unexpected overflow reference"));
+    return std::unexpected(Error::Corruption("B-tree cell has an unexpected overflow reference"));
   }
   const std::size_t remaining = cell.payload_size().value() - cell.local_payload().size();
   const std::size_t capacity = geometry.overflow_payload_capacity().value();
   const std::size_t expected_pages = 1U + (remaining - 1U) / capacity;
   if (expected_pages > owner.pager().page_count()) {
-    return std::unexpected(Corruption("B-tree overflow chain cannot fit in the database"));
+    return std::unexpected(Error::Corruption("B-tree overflow chain cannot fit in the database"));
   }
 
   const std::uint64_t checkpoint = owner.mutation_sequence();
@@ -913,7 +918,7 @@ Status ClearCellOverflow(MutationPageOwner& owner, BtreePageGeometry geometry,
   PageNumber current = *cell.first_overflow_page();
   for (std::size_t index = 0U; index < expected_pages; ++index) {
     if (owner.Find(current).has_value()) {
-      return fail(Corruption("overflow page aliases another mutation page"));
+      return fail(Error::Corruption("overflow page aliases another mutation page"));
     }
     auto slot = owner.AcquireRead(current);
     if (!slot.has_value()) {
@@ -939,7 +944,7 @@ Status ClearCellOverflow(MutationPageOwner& owner, BtreePageGeometry geometry,
       next = overflow->next_page();
       if (!next.has_value()) {
         owner.Release(*slot);
-        return fail(Corruption("B-tree overflow chain ends prematurely"));
+        return fail(Error::Corruption("B-tree overflow chain ends prematurely"));
       }
     }
 
@@ -965,11 +970,11 @@ namespace {
   if (depth >= kMaximumBtreeDepth || page_number.value() == 0U ||
       page_number.value() > owner.pager().page_count() || page_number == geometry.locking_page() ||
       (free_page && page_number == PageNumber{1})) {
-    return std::unexpected(Corruption("cleared B-tree page or depth is invalid"));
+    return std::unexpected(Error::Corruption("cleared B-tree page or depth is invalid"));
   }
   const bool already_owned = owner.Find(page_number).has_value();
   if (depth != 0U && already_owned) {
-    return std::unexpected(Corruption("cleared B-tree child aliases its ancestor path"));
+    return std::unexpected(Error::Corruption("cleared B-tree child aliases its ancestor path"));
   }
   auto slot = already_owned ? owner.Borrow(page_number) : owner.AcquireRead(page_number);
   if (!slot.has_value()) {
@@ -993,7 +998,7 @@ namespace {
     page.emplace(*parsed);
   }
   if (!page.has_value()) {
-    return std::unexpected(Internal("cached B-tree header parse yielded no page view"));
+    return std::unexpected(Error::Internal("cached B-tree header parse yielded no page view"));
   }
   const BtreePageView& page_view = *page;
 
@@ -1067,7 +1072,7 @@ namespace {
           return std::unexpected(std::move(child.error()));
         }
         if (*child > (std::numeric_limits<std::uint64_t>::max)() - cleared) {
-          return std::unexpected(Corruption("cleared B-tree entry count overflows"));
+          return std::unexpected(Error::Corruption("cleared B-tree entry count overflows"));
         }
         cleared += *child;
         continue;
@@ -1077,14 +1082,14 @@ namespace {
         return std::unexpected(std::move(cell.error()));
       }
       if (!cell->left_child().has_value()) {
-        return std::unexpected(Corruption("cleared interior B-tree cell has no child"));
+        return std::unexpected(Error::Corruption("cleared interior B-tree cell has no child"));
       }
       auto child = ClearBtreePage(owner, geometry, *cell->left_child(), depth + 1U, true);
       if (!child.has_value()) {
         return std::unexpected(std::move(child.error()));
       }
       if (*child > (std::numeric_limits<std::uint64_t>::max)() - cleared) {
-        return std::unexpected(Corruption("cleared B-tree entry count overflows"));
+        return std::unexpected(Error::Corruption("cleared B-tree entry count overflows"));
       }
       cleared += *child;
       auto overflow = ClearCellOverflow(owner, geometry, *cell);
@@ -1095,14 +1100,15 @@ namespace {
   }
   if (!page_view.is_leaf()) {
     if (!page_view.rightmost_child().has_value()) {
-      return std::unexpected(Corruption("cleared interior B-tree page has no rightmost child"));
+      return std::unexpected(
+          Error::Corruption("cleared interior B-tree page has no rightmost child"));
     }
     auto child = ClearBtreePage(owner, geometry, *page_view.rightmost_child(), depth + 1U, true);
     if (!child.has_value()) {
       return std::unexpected(std::move(child.error()));
     }
     if (*child > (std::numeric_limits<std::uint64_t>::max)() - cleared) {
-      return std::unexpected(Corruption("cleared B-tree entry count overflows"));
+      return std::unexpected(Error::Corruption("cleared B-tree entry count overflows"));
     }
     cleared += *child;
   }
@@ -1144,7 +1150,7 @@ Result<std::uint64_t> ClearBtree(MutationPageOwner& owner, BtreePageGeometry geo
 
 Status DropBtree(MutationPageOwner& owner, BtreePageGeometry geometry, PageNumber root_page) {
   if (root_page.value() < 2U) {
-    return std::unexpected(Misuse("page one B-tree root cannot be dropped"));
+    return std::unexpected(Error::Misuse("page one B-tree root cannot be dropped"));
   }
   const std::uint64_t checkpoint = owner.operation_checkpoint();
   auto cleared = ClearBtreePage(owner, geometry, root_page, 0U, true);
@@ -1160,10 +1166,11 @@ Result<BtreeWriteWorkspace> BtreeWriteWorkspace::Create(ByteCount page_size,
   if (page_size.value() < 512U || page_size.value() > 65536U ||
       !std::has_single_bit(page_size.value())) {
     return std::unexpected(
-        Misuse("B-tree workspace page size must be a power of two from 512 through 65536"));
+        Error::Misuse("B-tree workspace page size must be a power of two from 512 through 65536"));
   }
   if (rebuild_scratch.size() != page_size.value()) {
-    return std::unexpected(Misuse("B-tree workspace requires one borrowed reconstruction page"));
+    return std::unexpected(
+        Error::Misuse("B-tree workspace requires one borrowed reconstruction page"));
   }
   try {
     ByteBuffer cell_scratch{ByteCount{page_size.value() + 4U}};
@@ -1183,7 +1190,7 @@ BtreeWriteWorkspace::BtreeWriteWorkspace(ByteBuffer cell_scratch,
 Result<MutableByteView> BtreeWriteWorkspace::AcquireBalanceParentOverflow(std::size_t slot,
                                                                           ByteCount page_size) {
   if (slot >= balance_parent_overflow_scratch_.size()) {
-    return std::unexpected(Misuse("balance parent overflow scratch slot is out of range"));
+    return std::unexpected(Error::Misuse("balance parent overflow scratch slot is out of range"));
   }
   std::optional<ByteBuffer>& buffer = balance_parent_overflow_scratch_[slot];
   if (!buffer.has_value() || buffer->size() != page_size) {

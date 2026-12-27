@@ -28,40 +28,6 @@ namespace modern_sqlite::btree_internal {
 inline constexpr std::uint32_t kMaximumPageNumber = 0xfffffffeU;
 inline constexpr std::uint64_t kMaximumPayloadSize = 0x7fffffffULL;
 
-[[nodiscard]] inline Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  return Error::Make(code, message);
-}
-
-[[nodiscard]] inline Error Misuse(std::string_view message) noexcept {
-  return Error::Misuse(message);
-}
-
-[[nodiscard]] inline Error Corruption(std::string_view message) noexcept {
-  return Error::Corruption(message);
-}
-
-[[nodiscard]] inline Error TooLarge(std::string_view message) noexcept {
-  return Error::TooLarge(message);
-}
-
-[[nodiscard]] inline Error Constraint(std::string_view message) noexcept {
-  return Error::Constraint(message);
-}
-
-[[nodiscard]] inline Error NotFound(std::string_view message) noexcept {
-  return Error::NotFound(message);
-}
-
-[[nodiscard]] inline Error Busy(std::string_view message) noexcept { return Error::Busy(message); }
-
-[[nodiscard]] inline Error Internal(std::string_view message) noexcept {
-  return Error::Internal(message);
-}
-
-[[nodiscard]] inline Error SchemaChanged(std::string_view message) noexcept {
-  return Error::SchemaChanged(message);
-}
-
 [[nodiscard]] inline std::uint16_t Load16(ByteView bytes, std::size_t offset) noexcept {
   return LoadBigEndian<std::uint16_t>(std::span<const std::byte, sizeof(std::uint16_t)>{
       bytes.data() + static_cast<std::ptrdiff_t>(offset), sizeof(std::uint16_t)});
@@ -111,13 +77,13 @@ inline void Store32(MutableByteView bytes, std::size_t offset, std::uint32_t val
                                                                    BtreePageGeometry geometry) {
   const auto payload = DecodeSqliteVarint(cell);
   if (!payload.has_value() || payload->value > kMaximumPayloadSize) {
-    return std::unexpected(Corruption("index leaf payload header is invalid"));
+    return std::unexpected(Error::Corruption("index leaf payload header is invalid"));
   }
   const std::size_t local = LocalPayloadSize(geometry, BtreePageType::LeafIndex, payload->value);
   const std::size_t size = payload->bytes_consumed.value() + local +
                            (local < payload->value ? sizeof(std::uint32_t) : 0U);
   if (size > cell.size() || std::max<std::size_t>(4U, size) != cell.size()) {
-    return std::unexpected(Corruption("index leaf cell size is inconsistent"));
+    return std::unexpected(Error::Corruption("index leaf cell size is inconsistent"));
   }
   return size;
 }

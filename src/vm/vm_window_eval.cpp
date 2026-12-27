@@ -199,8 +199,8 @@ struct RangeCheckArgs {
 [[nodiscard]] Result<std::int64_t> ParsePositiveNthValue(const SqlValue& value) {
   const auto n = LosslessRowId(value);
   if (!n.has_value() || *n <= 0) {
-    return std::unexpected(
-        VmError(ErrorCode::Generic, "second argument to nth_value must be a positive integer"));
+    return std::unexpected(Error::Create(
+        ErrorCode::Generic, "second argument to nth_value must be a positive integer"));
   }
   return *n;
 }
@@ -463,7 +463,7 @@ class WindowFrameCursor final {
       const std::int64_t n_param = NtileParameterToInt64(part.RowAt(0U)[inv.argument_fields[0]]);
       if (n_param <= 0) {
         return std::unexpected(
-            VmError(ErrorCode::Generic, "argument of ntile must be a positive integer"));
+            Error::Create(ErrorCode::Generic, "argument of ntile must be a positive integer"));
       }
       const auto total = static_cast<std::int64_t>(part_size);
       const std::int64_t bucket_size = total / n_param;

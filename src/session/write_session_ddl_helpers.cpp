@@ -185,7 +185,7 @@ Result<session_detail::AcquiredDdlTransaction> WriteStatement::Impl::AcquireVers
     VersionedDdlDescriptor desc = describe(stmt);
     if (!desc.present) {
       return std::unexpected(
-          stmt.Fail(DdlStepInternal(std::string{opts.label} + " execution missing bound command"))
+          stmt.Fail(Error::Internal(std::string{opts.label} + " execution missing bound command"))
               .error());
     }
     if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
@@ -203,7 +203,7 @@ Result<session_detail::AcquiredDdlTransaction> WriteStatement::Impl::AcquireVers
           return AcquiredDdlTransaction{.downgraded_to_data_statement = true};
         }
         return std::unexpected(
-            stmt.Fail(DdlStepInternal(std::string{opts.label} + " recompile lost bound command"))
+            stmt.Fail(Error::Internal(std::string{opts.label} + " recompile lost bound command"))
                 .error());
       }
     }
@@ -214,7 +214,7 @@ Result<session_detail::AcquiredDdlTransaction> WriteStatement::Impl::AcquireVers
         stmt.state->interrupted.store(false, std::memory_order_release);
       }
       return std::unexpected(
-          stmt.Fail(DdlStepError(ErrorCode::Interrupted, "statement execution was interrupted"))
+          stmt.Fail(Error::Create(ErrorCode::Interrupted, "statement execution was interrupted"))
               .error());
     }
     if (opts.ensure_temp_database && !desc.no_op && desc.target_db == kTempDatabaseIndex) {
@@ -258,8 +258,8 @@ Result<session_detail::AcquiredDdlTransaction> WriteStatement::Impl::AcquireVers
         const AttachedDatabaseSlot* const slot = stmt.state->attached_dbs.FindSlot(*extra_write_db);
         if (slot == nullptr) {
           return std::unexpected(
-              stmt.FailAndRollback(DdlStepError(ErrorCode::Generic,
-                                                "no such database for " + std::string{opts.label}))
+              stmt.FailAndRollback(Error::Create(ErrorCode::Generic,
+                                                 "no such database for " + std::string{opts.label}))
                   .error());
         }
         target_database = slot->database;
@@ -269,7 +269,7 @@ Result<session_detail::AcquiredDdlTransaction> WriteStatement::Impl::AcquireVers
     }
     if ((desc.always_write_main || !desc.no_op) && writer == nullptr) {
       return std::unexpected(
-          stmt.FailAndRollback(DdlStepInternal(std::string{opts.label} +
+          stmt.FailAndRollback(Error::Internal(std::string{opts.label} +
                                                " execution requires a transaction writer"))
               .error());
     }
@@ -284,7 +284,7 @@ Result<session_detail::AcquiredDdlTransaction> WriteStatement::Impl::AcquireVers
       InvalidateCatalog(*stmt.state);
       if (retried_live_cookie) {
         return std::unexpected(
-            stmt.Fail(DdlStepError(ErrorCode::SchemaChanged, "database schema has changed"))
+            stmt.Fail(Error::Create(ErrorCode::SchemaChanged, "database schema has changed"))
                 .error());
       }
       if (auto recompiled = stmt.Recompile(); !recompiled.has_value()) {

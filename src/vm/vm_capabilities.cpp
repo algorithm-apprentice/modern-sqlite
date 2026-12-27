@@ -11,7 +11,6 @@ using vm_detail::RuntimeIndexRefill;
 using vm_detail::RuntimeWriteCursor;
 using vm_detail::ValueByteSize;
 using vm_detail::VerifiedOpen;
-using vm_detail::VmError;
 }  // namespace
 
 DispatchResult Vm::Impl::Execute(std::uint32_t, const ResultRowInstruction& operation) {
@@ -60,7 +59,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertEncodedSorterInstruc
   RecordSorter& runtime = VerifiedOpen(sorters_[operation.sorter.value()]);
   const SqlValue& record = Register(operation.record);
   if (record.type() != SqlValueType::Blob) {
-    return std::unexpected(VmError(ErrorCode::TypeMismatch, "sorter record is not a BLOB"));
+    return std::unexpected(Error::Create(ErrorCode::TypeMismatch, "sorter record is not a BLOB"));
   }
   auto inserted = runtime.InsertEncoded(SqlValueAccess::Blob(record));
   if (!inserted.has_value()) {
@@ -79,7 +78,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindSorterInstruction& o
     RuntimeWriteCursor& index = WriteCursor(*target);
     if (index.index_refill.has_value()) {
       return std::unexpected(
-          VmError(ErrorCode::Misuse, "index refill requires an unused index writer"));
+          Error::Create(ErrorCode::Misuse, "index refill requires an unused index writer"));
     }
     auto cursor = (*index_writer)->OpenAppendCursor();
     if (!cursor.has_value()) {
@@ -179,17 +178,18 @@ Result<std::size_t> Vm::Impl::ReadTopNBound(RegisterId input) const {
   const auto bound = Register(input).integer_value();
   if (!bound.has_value() || *bound < 0) {
     return std::unexpected(
-        VmError(ErrorCode::TypeMismatch, "top-N bound must be a nonnegative integer"));
+        Error::Create(ErrorCode::TypeMismatch, "top-N bound must be a nonnegative integer"));
   }
   const auto unsigned_bound = static_cast<std::uint64_t>(*bound);
   if (unsigned_bound > std::numeric_limits<std::size_t>::max()) {
-    return std::unexpected(VmError(ErrorCode::TooLarge, "top-N bound is too large"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "top-N bound is too large"));
   }
   return static_cast<std::size_t>(unsigned_bound);
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenTopNInstruction& operation) {
   if (temporary_storage_ == nullptr) {
-    return std::unexpected(VmError(ErrorCode::Misuse, "top-N bytecode requires temporary storage"));
+    return std::unexpected(
+        Error::Create(ErrorCode::Misuse, "top-N bytecode requires temporary storage"));
   }
   std::optional<BoundedTopN>& runtime = top_ns_[operation.top_n.value()];
   assert(!runtime.has_value());
@@ -257,7 +257,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertEncodedTopNInstructi
   BoundedTopN& runtime = VerifiedOpen(top_ns_[operation.top_n.value()]);
   const SqlValue& record = Register(operation.record);
   if (record.type() != SqlValueType::Blob) {
-    return std::unexpected(VmError(ErrorCode::TypeMismatch, "top-N record is not a BLOB"));
+    return std::unexpected(Error::Create(ErrorCode::TypeMismatch, "top-N record is not a BLOB"));
   }
   auto inserted = runtime.InsertEncoded(SqlValueAccess::Blob(record));
   if (!inserted.has_value()) {
@@ -380,7 +380,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadHashGroupFieldInstruct
   const SqlValue& value = runtime.field(operation.field);
   if (ValueByteSize(value) > limits_.maximum_value_bytes) {
     return std::unexpected(
-        VmError(ErrorCode::TooLarge, "hash-group field exceeds the VM value limit"));
+        Error::Create(ErrorCode::TooLarge, "hash-group field exceeds the VM value limit"));
   }
   auto copied = SqlValueAccess::Copy(registers_[operation.output.value()], value);
   if (!copied.has_value()) {
@@ -513,7 +513,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadHashJoinFieldInstructi
   }
   if (ValueByteSize(*value) > limits_.maximum_value_bytes) {
     return std::unexpected(
-        VmError(ErrorCode::TooLarge, "hash-join field exceeds the VM value limit"));
+        Error::Create(ErrorCode::TooLarge, "hash-join field exceeds the VM value limit"));
   }
   auto copied = SqlValueAccess::Copy(registers_[operation.output.value()], *value);
   if (!copied.has_value()) {
@@ -754,7 +754,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const HaltInstruction&) {
 }
 DispatchResult Vm::Impl::CopyRegister(RegisterId destination, const SqlValue& source) {
   if (ValueByteSize(source) > limits_.maximum_value_bytes) {
-    return std::unexpected(VmError(ErrorCode::TooLarge, "value exceeds the VM value limit"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "value exceeds the VM value limit"));
   }
   auto copied = SqlValueAccess::Copy(registers_[destination.value()], source);
   if (!copied.has_value()) {
@@ -867,7 +867,8 @@ DispatchResult Vm::Impl::SetRegister(RegisterId destination, SqlValue value) {
     case SqlValueType::Text:
     case SqlValueType::Blob:
       if (ValueByteSize(value) > limits_.maximum_value_bytes) {
-        return std::unexpected(VmError(ErrorCode::TooLarge, "value exceeds the VM value limit"));
+        return std::unexpected(
+            Error::Create(ErrorCode::TooLarge, "value exceeds the VM value limit"));
       }
       registers_[destination.value()] = std::move(value);
       return std::nullopt;
@@ -892,7 +893,7 @@ DispatchResult Vm::Impl::SetRecordField(RegisterId destination, const RecordFiel
       const Utf8View text = VerifiedOpen(field.text_value());
       if (text.size_bytes() > limits_.maximum_value_bytes) {
         return std::unexpected(
-            VmError(ErrorCode::TooLarge, "record text field exceeds the VM value limit"));
+            Error::Create(ErrorCode::TooLarge, "record text field exceeds the VM value limit"));
       }
       copied = SqlValueAccess::CopyText(target, text);
       break;
@@ -901,7 +902,7 @@ DispatchResult Vm::Impl::SetRecordField(RegisterId destination, const RecordFiel
       const ByteView blob = VerifiedOpen(field.blob_value());
       if (blob.size() > limits_.maximum_value_bytes) {
         return std::unexpected(
-            VmError(ErrorCode::TooLarge, "record blob field exceeds the VM value limit"));
+            Error::Create(ErrorCode::TooLarge, "record blob field exceeds the VM value limit"));
       }
       copied = SqlValueAccess::CopyBlob(target, blob);
       break;
@@ -1021,13 +1022,13 @@ Result<TableBtreeWriter*> Vm::Impl::RequireTableWriter(WriteCursorId cursor_id) 
     return &*runtime.table;
   }
   if (!runtime.fast_open) {
-    return std::unexpected(VmError(ErrorCode::Misuse, "table write cursor is not open"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "table write cursor is not open"));
   }
   const WriteCursorDescriptor& desc = program_->write_cursor(cursor_id);
   TransactionWriter* const target_writer = WriterFor(desc.database_index);
   if (target_writer == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::Misuse, "write cursor requires a transaction writer"));
+        Error::Create(ErrorCode::Misuse, "write cursor requires a transaction writer"));
   }
   const PageNumber root_page(desc.root_page.value());
   if (!target_writer->TryOpenTableBtreeFast(root_page, runtime.table)) {
@@ -1039,7 +1040,7 @@ Result<TableBtreeWriter*> Vm::Impl::RequireTableWriter(WriteCursorId cursor_id) 
   }
   if (!runtime.table.has_value()) {
     return std::unexpected(
-        VmError(ErrorCode::Internal, "table write cursor failed to materialize"));
+        Error::Create(ErrorCode::Internal, "table write cursor failed to materialize"));
   }
   return &*runtime.table;
 }
@@ -1050,13 +1051,13 @@ Result<IndexBtreeWriter*> Vm::Impl::RequireIndexWriter(WriteCursorId cursor_id) 
     return &*runtime.index;
   }
   if (!runtime.fast_open) {
-    return std::unexpected(VmError(ErrorCode::Misuse, "index write cursor is not open"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "index write cursor is not open"));
   }
   const WriteCursorDescriptor& desc = program_->write_cursor(cursor_id);
   TransactionWriter* const target_writer = WriterFor(desc.database_index);
   if (target_writer == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::Misuse, "write cursor requires a transaction writer"));
+        Error::Create(ErrorCode::Misuse, "write cursor requires a transaction writer"));
   }
   if (!runtime.cached_index_info.has_value()) {
     const std::size_t native_key_count =
@@ -1077,7 +1078,7 @@ Result<IndexBtreeWriter*> Vm::Impl::RequireIndexWriter(WriteCursorId cursor_id) 
   }
   if (!runtime.index.has_value()) {
     return std::unexpected(
-        VmError(ErrorCode::Internal, "index write cursor failed to materialize"));
+        Error::Create(ErrorCode::Internal, "index write cursor failed to materialize"));
   }
   return &*runtime.index;
 }
@@ -1272,7 +1273,7 @@ Result<bool> Vm::Impl::ReadSharedRecordField(RuntimeCursor& runtime, std::uint32
     if (size > std::numeric_limits<std::uint32_t>::max() ||
         size > std::numeric_limits<std::size_t>::max() - trailing) {
       return std::unexpected(
-          VmError(ErrorCode::TooLarge, "shared column length exceeds the size limit"));
+          Error::Create(ErrorCode::TooLarge, "shared column length exceeds the size limit"));
     }
     ByteBuffer bytes{ByteCount{size + trailing}};
     auto read = ReadRecordPayload(runtime, field.offset, bytes.mutable_view().first(size));
@@ -1324,7 +1325,8 @@ Result<bool> Vm::Impl::ReadRecordField(RuntimeCursor& runtime, std::uint32_t fie
     }
   }
   if (size > limits_.maximum_value_bytes) {
-    return std::unexpected(VmError(ErrorCode::TooLarge, "record field exceeds the VM value limit"));
+    return std::unexpected(
+        Error::Create(ErrorCode::TooLarge, "record field exceeds the VM value limit"));
   }
   ByteView encoded;
   std::array<std::byte, sizeof(std::uint64_t)> scalar{};
