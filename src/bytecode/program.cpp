@@ -263,66 +263,63 @@ namespace bytecode_detail {
 
 ProgramResult<void> VerifyBuilderInput(ProgramInput& input, ProgramLimits limits,
                                        ProgramAnalysis& out) {
-  OwnedBytesSummary owned{};
-  bool uses_extra_databases = false;
-  if (!TryVerifySimpleReadBuilderFrontDoor(input, limits, owned, uses_extra_databases)) {
-    if (auto checked = CheckCounts(input, limits); !checked) {
-      return std::unexpected(checked.error());
+  if (auto checked = CheckCounts(input, limits); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (auto checked = CheckExecutionMetadata(input); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const auto shrink_vec = []<typename T>(std::vector<T>& vec) {
+    if (vec.capacity() > vec.size()) {
+      std::vector<T> exact;
+      exact.reserve(vec.size());
+      exact.insert(exact.end(), std::make_move_iterator(vec.begin()),
+                   std::make_move_iterator(vec.end()));
+      vec = std::move(exact);
     }
-    if (auto checked = CheckExecutionMetadata(input); !checked) {
-      return std::unexpected(checked.error());
+  };
+  if (!input.coroutines.empty()) {
+    shrink_vec(input.instructions);
+    shrink_vec(input.constants);
+    shrink_vec(input.symbols);
+    shrink_vec(input.cursors);
+    shrink_vec(input.write_cursors);
+  }
+  OwnedBytesSummary owned = ComputeOwnedBytesSummary(input, limits);
+  if (!owned.logical_ok) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
+  }
+  if (!owned.retained_ok) {
+    shrink_vec(input.instructions);
+    shrink_vec(input.constants);
+    shrink_vec(input.symbols);
+    shrink_vec(input.cursors);
+    for (ReadCursorDescriptor& cur : input.cursors) {
+      shrink_vec(cur.fields);
+      shrink_vec(cur.index_columns);
     }
-    const auto shrink_vec = []<typename T>(std::vector<T>& vec) {
-      if (vec.capacity() > vec.size()) {
-        std::vector<T> exact;
-        exact.reserve(vec.size());
-        exact.insert(exact.end(), std::make_move_iterator(vec.begin()),
-                     std::make_move_iterator(vec.end()));
-        vec = std::move(exact);
-      }
-    };
-    if (!input.coroutines.empty()) {
-      shrink_vec(input.instructions);
-      shrink_vec(input.constants);
-      shrink_vec(input.symbols);
-      shrink_vec(input.cursors);
-      shrink_vec(input.write_cursors);
-    }
+    shrink_vec(input.write_cursors);
+    shrink_vec(input.sorters);
+    shrink_vec(input.top_ns);
+    shrink_vec(input.hash_groups);
+    shrink_vec(input.hash_joins);
+    shrink_vec(input.relations);
+    shrink_vec(input.record_comparisons);
+    shrink_vec(input.result_columns);
+    shrink_vec(input.aggregates);
+    shrink_vec(input.windows);
+    shrink_vec(input.conflict_deletes);
+    shrink_vec(input.subroutines);
+    shrink_vec(input.coroutines);
     owned = ComputeOwnedBytesSummary(input, limits);
-    if (!owned.logical_ok) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
-    }
-    if (!owned.retained_ok) {
-      shrink_vec(input.instructions);
-      shrink_vec(input.constants);
-      shrink_vec(input.symbols);
-      shrink_vec(input.cursors);
-      for (ReadCursorDescriptor& cur : input.cursors) {
-        shrink_vec(cur.fields);
-        shrink_vec(cur.index_columns);
-      }
-      shrink_vec(input.write_cursors);
-      shrink_vec(input.sorters);
-      shrink_vec(input.top_ns);
-      shrink_vec(input.hash_groups);
-      shrink_vec(input.hash_joins);
-      shrink_vec(input.relations);
-      shrink_vec(input.record_comparisons);
-      shrink_vec(input.result_columns);
-      shrink_vec(input.aggregates);
-      shrink_vec(input.windows);
-      shrink_vec(input.conflict_deletes);
-      shrink_vec(input.subroutines);
-      shrink_vec(input.coroutines);
-      owned = ComputeOwnedBytesSummary(input, limits);
-    }
-    // ProgramBuilder::AddSymbol already validated every symbol via IsValidText.
-    if (auto checked = CheckResultColumnsTextAndMetadata(input); !checked) {
-      return std::unexpected(checked.error());
-    }
-    if (auto checked = CheckDescriptors(input, &uses_extra_databases); !checked) {
-      return std::unexpected(checked.error());
-    }
+  }
+  // ProgramBuilder::AddSymbol already validated every symbol via IsValidText.
+  if (auto checked = CheckResultColumnsTextAndMetadata(input); !checked) {
+    return std::unexpected(checked.error());
+  }
+  bool uses_extra_databases = false;
+  if (auto checked = CheckDescriptors(input, &uses_extra_databases); !checked) {
+    return std::unexpected(checked.error());
   }
   static constexpr std::size_t kInlineMergeTargetWords = 16U;
   std::array<std::uint64_t, kInlineMergeTargetWords> merge_targets_buf{};

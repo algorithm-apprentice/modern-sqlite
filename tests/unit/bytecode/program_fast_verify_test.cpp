@@ -570,10 +570,10 @@ TEST(BytecodeProgramTest, Stage4UnifiedFastVerifyHandlesMediumProgramsAndLoopHea
   EXPECT_EQ(ProgramErrorCode::UninitializedRegister, invalid_shrink.error().code);
 }
 
-TEST(BytecodeProgramTest, Stage4SimpleReadFrontDoorPreservesParityAcrossDescriptorsAndErrors) {
+TEST(BytecodeProgramTest, RecycledBuilderVerificationPreservesParityAcrossDescriptorsAndErrors) {
   RecycledProgramStorage pool;
   // Valid SELECT exercising cursors (with extra db), sorter, top_n, record_comparison, aggregate,
-  // and text constant max_constant_bytes tracking through the fused front-door.
+  // and text constant max_constant_bytes tracking through canonical builder verification.
   {
     std::optional<ProgramBuilder> b;
     ASSERT_TRUE(pool.EmplaceBuilder(b, {}, Resources(3)).has_value());
