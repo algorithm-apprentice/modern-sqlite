@@ -746,11 +746,11 @@ def check_test_tu_line_limits(root: Path = ROOT) -> list[str]:
 
 
 _TRIVIAL_ERROR_WRAPPER_RE = re.compile(
-    r"^[ \t]*(?:\[\[nodiscard\]\]\s+)?(?:static\s+)?(?:inline\s+)?Error\s+"
+    r"^[ \t]*(?:\[\[nodiscard\]\]\s+)?(?:static\s+)?(?:inline\s+)?(?:Error|Status)\s+"
     r"([A-Z][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:noexcept\s*)?\{\s*"
-    r"return\s+Error::(?:Create|Make|[A-Z][a-zA-Z]+)\("
+    r"return\s+(?:std::unexpected\()?Error::(?:Create|Make|[A-Z][a-zA-Z]+)\("
     r"(?:ErrorCode::[A-Za-z]+,\s*)?(?:[a-z_][a-zA-Z0-9_]*,\s*)?"
-    r"(?:std::move\()?[a-z_][a-zA-Z0-9_]*\)?\);\s*\}",
+    r"(?:std::move\(|std::string\{)?[a-z_][a-zA-Z0-9_]*[\)\}]?\)\)?;\s*\}",
     re.MULTILINE,
 )
 
@@ -774,13 +774,15 @@ _CANONICAL_HELPER_OWNERS: dict[str, str] = {
 
 
 def check_single_canonical_owners(root: Path = ROOT) -> list[str]:
-    """Enforce single-canonical-owner rules across production .cpp translation units."""
+    """Enforce single-canonical-owner rules across production .cpp and internal .hpp files."""
     errors: list[str] = []
     src_dir = root / "src"
     if not src_dir.exists():
         return errors
 
-    for path in sorted(src_dir.rglob("*.cpp")):
+    for path in sorted(
+        p for p in src_dir.rglob("*") if p.is_file() and p.suffix in {".cpp", ".hpp"}
+    ):
         rel = path.relative_to(root).as_posix()
         raw = path.read_text(encoding="utf-8")
         cleaned = _strip_cpp_comments_and_strings(raw)

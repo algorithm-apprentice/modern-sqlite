@@ -29,17 +29,13 @@ namespace {
 constexpr std::size_t kTopNQueueSuffixFieldCount = 2;
 constexpr std::size_t kTopNPackedRecordFieldOffset = 1;
 
-using temporary_storage_detail::Corruption;
-using temporary_storage_detail::Internal;
-using temporary_storage_detail::Misuse;
-using temporary_storage_detail::TooLarge;
 using temporary_storage_detail::ValidateRecordSorterDescriptor;
 
 }  // namespace
 
 Result<std::int64_t> temporary_storage_detail::CheckedTopNSequence(std::uint64_t sequence) {
   if (sequence > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-    return std::unexpected(TooLarge("top-N sequence is exhausted"));
+    return std::unexpected(Error::TooLarge("top-N sequence is exhausted"));
   }
   return static_cast<std::int64_t>(sequence);
 }
@@ -346,7 +342,7 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
       for (std::size_t k = 0U; k < descriptor.key_field_count; ++k) {
         const auto field = rc.Next();
         if (!field.has_value()) {
-          return std::unexpected(Corruption("top-N spilled heap record ended early"));
+          return std::unexpected(Error::Corruption("top-N spilled heap record ended early"));
         }
         dst.queue_fields.push_back(field->ToOwned());
       }
@@ -392,7 +388,7 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
 
   [[nodiscard]] Result<void> CheckStorage() const {
     if (temporary_storage_detail::StatementStorageAccess::Failed(*statement_state)) {
-      return std::unexpected(Misuse("statement temporary storage is failed"));
+      return std::unexpected(Error::Misuse("statement temporary storage is failed"));
     }
     return {};
   }
@@ -488,7 +484,7 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
 
   [[nodiscard]] Result<void> EnsureCursor() {
     if (!btree.has_value()) {
-      return std::unexpected(Internal("top-N B-tree is unavailable"));
+      return std::unexpected(Error::Internal("top-N B-tree is unavailable"));
     }
     BtreeBackend& backend = Btree();
     if (backend.cursor.has_value()) {
@@ -505,14 +501,14 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
 
   [[nodiscard]] Result<std::int64_t> NextSequence() const {
     if (!btree.has_value()) {
-      return std::unexpected(Internal("top-N B-tree is unavailable"));
+      return std::unexpected(Error::Internal("top-N B-tree is unavailable"));
     }
     return temporary_storage_detail::CheckedTopNSequence(Btree().next_sequence);
   }
 
   [[nodiscard]] Result<void> LoadCurrent() {
     if (!btree.has_value() || !Btree().cursor.has_value()) {
-      return std::unexpected(Internal("top-N B-tree cursor is unavailable"));
+      return std::unexpected(Error::Internal("top-N B-tree cursor is unavailable"));
     }
     BtreeBackend& backend = Btree();
     if (backend.current_record.has_value()) {
@@ -549,7 +545,7 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
       return std::unexpected(std::move(wrapper.error()));
     }
     if (wrapper->field_count() != descriptor.key_field_count + kTopNQueueSuffixFieldCount) {
-      return std::unexpected(Corruption("top-N queue record has an invalid field count"));
+      return std::unexpected(Error::Corruption("top-N queue record has an invalid field count"));
     }
     auto sequence = wrapper->field(descriptor.key_field_count);
     if (!sequence.has_value()) {
@@ -557,7 +553,8 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
     }
     const std::optional<std::int64_t> sequence_value = sequence->integer_value();
     if (!sequence_value.has_value() || *sequence_value < 0) {
-      return std::unexpected(Corruption("top-N queue sequence is not a nonnegative integer"));
+      return std::unexpected(
+          Error::Corruption("top-N queue sequence is not a nonnegative integer"));
     }
     auto packed = wrapper->field(descriptor.key_field_count + kTopNPackedRecordFieldOffset);
     if (!packed.has_value()) {
@@ -565,21 +562,21 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
     }
     const std::optional<ByteView> packed_bytes = packed->blob_value();
     if (!packed_bytes.has_value()) {
-      return std::unexpected(Corruption("top-N queue payload is not a blob"));
+      return std::unexpected(Error::Corruption("top-N queue payload is not a blob"));
     }
     auto record = RecordView::Parse(*packed_bytes, descriptor.record_options);
     if (!record.has_value()) {
       return std::unexpected(std::move(record.error()));
     }
     if (record->field_count() != descriptor.field_count) {
-      return std::unexpected(Corruption("top-N packed record has an invalid field count"));
+      return std::unexpected(Error::Corruption("top-N packed record has an invalid field count"));
     }
     auto key_comparison = CompareRecordPrefixes(*record, *wrapper, descriptor.key_columns);
     if (!key_comparison.has_value()) {
       return std::unexpected(std::move(key_comparison.error()));
     }
     if (*key_comparison != std::weak_ordering::equivalent) {
-      return std::unexpected(Corruption("top-N queue key does not match its packed record"));
+      return std::unexpected(Error::Corruption("top-N queue key does not match its packed record"));
     }
     backend.current_record = *record;
     return {};
@@ -705,7 +702,7 @@ Result<BoundedTopN> BoundedTopN::Create(const RecordSorterDescriptor& descriptor
   }
   if (bound != 0U &&
       descriptor.key_field_count > kMaximumRecordFieldCount - kTopNQueueSuffixFieldCount) {
-    return std::unexpected(Misuse("top-N comparison key leaves no queue payload fields"));
+    return std::unexpected(Error::Misuse("top-N comparison key leaves no queue payload fields"));
   }
   try {
     temporary_storage_detail::StatementState& state =
@@ -809,7 +806,7 @@ std::optional<TopNRealThreshold> BoundedTopN::TryGetRealRejectThreshold() const 
 
 Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
   if (impl_ == nullptr || impl_->state != BoundedTopNState::Writing) {
-    return std::unexpected(Misuse("top-N admission requires the writing state"));
+    return std::unexpected(Error::Misuse("top-N admission requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -822,7 +819,8 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
     return std::unexpected(std::move(view.error()));
   }
   if (view->field_count() != impl_->descriptor.key_field_count) {
-    return std::unexpected(Misuse("top-N candidate key shape does not match the descriptor"));
+    return std::unexpected(
+        Error::Misuse("top-N candidate key shape does not match the descriptor"));
   }
   if (impl_->maximum_records == 0U) {
     return TopNCheckResult::Rejected;
@@ -855,7 +853,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
       }
       if (!*positioned) {
         impl_->MarkBtreeFailure();
-        Error error = Internal("full top-N B-tree is empty");
+        Error error = Error::Internal("full top-N B-tree is empty");
         Close();
         return std::unexpected(std::move(error));
       }
@@ -903,7 +901,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
     }
     if (!*deleted) {
       impl_->MarkBtreeFailure();
-      Error error = Internal("largest top-N B-tree record disappeared");
+      Error error = Error::Internal("largest top-N B-tree record disappeared");
       Close();
       return std::unexpected(std::move(error));
     }
@@ -920,7 +918,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
 
 Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlValue> key) {
   if (impl_ == nullptr || impl_->state != BoundedTopNState::Writing) {
-    return std::unexpected(Misuse("top-N admission requires the writing state"));
+    return std::unexpected(Error::Misuse("top-N admission requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -929,7 +927,8 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
     return std::unexpected(std::move(error));
   }
   if (key.size() != impl_->descriptor.key_field_count) {
-    return std::unexpected(Misuse("top-N candidate key shape does not match the descriptor"));
+    return std::unexpected(
+        Error::Misuse("top-N candidate key shape does not match the descriptor"));
   }
   if (impl_->maximum_records == 0U) {
     return TopNCheckResult::Rejected;
@@ -1037,7 +1036,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
         }
         if (!*positioned) {
           impl_->MarkBtreeFailure();
-          Error error = Internal("full top-N B-tree is empty");
+          Error error = Error::Internal("full top-N B-tree is empty");
           Close();
           return std::unexpected(std::move(error));
         }
@@ -1162,7 +1161,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
     }
     if (!*deleted) {
       impl_->MarkBtreeFailure();
-      Error error = Internal("largest top-N B-tree record disappeared");
+      Error error = Error::Internal("largest top-N B-tree record disappeared");
       Close();
       return std::unexpected(std::move(error));
     }
@@ -1182,7 +1181,7 @@ Status BoundedTopN::Insert(ByteBuffer record) { return InsertEncoded(record.view
 Status BoundedTopN::InsertEncoded(ByteView record) {
   if (impl_ == nullptr || impl_->state != BoundedTopNState::CandidatePending ||
       (!impl_->pending_view.has_value() && !impl_->pending_heap_candidate)) {
-    return std::unexpected(Misuse("top-N insertion requires a pending candidate"));
+    return std::unexpected(Error::Misuse("top-N insertion requires a pending candidate"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -1195,7 +1194,7 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
     return std::unexpected(std::move(view.error()));
   }
   if (view->field_count() != impl_->descriptor.field_count) {
-    return std::unexpected(Misuse("top-N record shape does not match the descriptor"));
+    return std::unexpected(Error::Misuse("top-N record shape does not match the descriptor"));
   }
 
   if (impl_->heap.has_value() && impl_->pending_heap_candidate) {
@@ -1343,8 +1342,9 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
       if (!deleted.has_value() || !*deleted) {
         impl_->MarkBtreeFailure();
         Close();
-        return std::unexpected(!deleted.has_value() ? std::move(deleted.error())
-                                                    : Internal("largest top-N record disappeared"));
+        return std::unexpected(!deleted.has_value()
+                                   ? std::move(deleted.error())
+                                   : Error::Internal("largest top-N record disappeared"));
       }
       --impl_->count;
     }
@@ -1357,7 +1357,7 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
         const std::optional<RecordFieldView> field = cursor.Next();
         if (!field.has_value()) {
           Close();
-          return std::unexpected(Corruption("top-N key ended before its descriptor"));
+          return std::unexpected(Error::Corruption("top-N key ended before its descriptor"));
         }
         backend.queue_fields.push_back(field->ToOwned());
       }
@@ -1397,11 +1397,11 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
     return std::unexpected(std::move(key_comparison.error()));
   }
   if (*key_comparison != std::weak_ordering::equivalent) {
-    return std::unexpected(Misuse("top-N record key does not match the pending candidate"));
+    return std::unexpected(Error::Misuse("top-N record key does not match the pending candidate"));
   }
 
   if (!impl_->btree.has_value() || !impl_->pending_sequence.has_value()) {
-    Error error = Internal("top-N pending B-tree state is incomplete");
+    Error error = Error::Internal("top-N pending B-tree state is incomplete");
     Close();
     return std::unexpected(std::move(error));
   }
@@ -1412,7 +1412,7 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
     for (std::size_t index = 0; index < impl_->descriptor.key_field_count; ++index) {
       const std::optional<RecordFieldView> field = cursor.Next();
       if (!field.has_value()) {
-        Error error = Corruption("top-N pending key ended before its descriptor");
+        Error error = Error::Corruption("top-N pending key ended before its descriptor");
         Close();
         return std::unexpected(std::move(error));
       }
@@ -1454,7 +1454,7 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
 
 Status BoundedTopN::Rewind() {
   if (impl_ == nullptr || impl_->state != BoundedTopNState::Writing) {
-    return std::unexpected(Misuse("top-N rewind requires the writing state"));
+    return std::unexpected(Error::Misuse("top-N rewind requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -1512,7 +1512,7 @@ Status BoundedTopN::Rewind() {
   }
   if (!*positioned) {
     impl_->MarkBtreeFailure();
-    Error error = Corruption("nonempty top-N B-tree has no first record");
+    Error error = Error::Corruption("nonempty top-N B-tree has no first record");
     Close();
     return std::unexpected(std::move(error));
   }
@@ -1523,7 +1523,7 @@ Status BoundedTopN::Rewind() {
 
 Result<RecordView> BoundedTopN::current_record() const {
   if (impl_ == nullptr || impl_->state != BoundedTopNState::Positioned) {
-    return std::unexpected(Misuse("top-N has no current record"));
+    return std::unexpected(Error::Misuse("top-N has no current record"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -1531,7 +1531,7 @@ Result<RecordView> BoundedTopN::current_record() const {
   }
   if (impl_->heap.has_value()) {
     if (!impl_->heap->current_record.has_value()) {
-      return std::unexpected(Internal("top-N heap current record is missing"));
+      return std::unexpected(Error::Internal("top-N heap current record is missing"));
     }
     return *impl_->heap->current_record;
   }
@@ -1548,7 +1548,7 @@ Result<RecordView> BoundedTopN::current_record() const {
 
 Result<bool> BoundedTopN::Next() {
   if (impl_ == nullptr || impl_->state != BoundedTopNState::Positioned) {
-    return std::unexpected(Misuse("top-N next requires a current record"));
+    return std::unexpected(Error::Misuse("top-N next requires a current record"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -1576,7 +1576,7 @@ Result<bool> BoundedTopN::Next() {
   }
   Impl::BtreeBackend& backend = impl_->Btree();
   if (!backend.cursor.has_value()) {
-    Error error = Internal("top-N B-tree cursor is unavailable");
+    Error error = Error::Internal("top-N B-tree cursor is unavailable");
     impl_->MarkBtreeFailure();
     Close();
     return std::unexpected(std::move(error));
@@ -1604,10 +1604,10 @@ Status BoundedTopN::ResetBlock(std::size_t residual_bound) { return ResetContent
 
 Status BoundedTopN::ResetContents(std::optional<std::size_t> residual_bound) {
   if (impl_ == nullptr) {
-    return std::unexpected(Misuse("cannot reset a closed top-N relation"));
+    return std::unexpected(Error::Misuse("cannot reset a closed top-N relation"));
   }
   if (residual_bound.has_value() && *residual_bound > impl_->maximum_records) {
-    return std::unexpected(Misuse("top-N block reset cannot increase its residual bound"));
+    return std::unexpected(Error::Misuse("top-N block reset cannot increase its residual bound"));
   }
   auto usable = impl_->CheckStorage();
   if (!usable.has_value()) {
@@ -1684,7 +1684,7 @@ void BoundedTopN::Close() noexcept {
 Result<BoundedTopN> StatementTemporaryStorage::CreateTopN(const RecordSorterDescriptor& descriptor,
                                                           std::size_t bound) {
   if (!valid()) {
-    return std::unexpected(Misuse("statement temporary storage is invalid"));
+    return std::unexpected(Error::Misuse("statement temporary storage is invalid"));
   }
   return BoundedTopN::Create(descriptor, bound, *this);
 }

@@ -24,26 +24,6 @@ class Pager;
 
 namespace temporary_storage_detail {
 
-[[nodiscard]] inline Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  return Error::Make(code, message);
-}
-
-[[nodiscard]] inline Error Misuse(std::string_view message) noexcept {
-  return Error::Misuse(message);
-}
-
-[[nodiscard]] inline Error TooLarge(std::string_view message) noexcept {
-  return Error::TooLarge(message);
-}
-
-[[nodiscard]] inline Error Corruption(std::string_view message) noexcept {
-  return Error::Corruption(message);
-}
-
-[[nodiscard]] inline Error Internal(std::string_view message) noexcept {
-  return Error::Internal(message);
-}
-
 [[nodiscard]] inline bool IsValid(TemporaryStoreMode mode) noexcept {
   switch (mode) {
     case TemporaryStoreMode::File:
@@ -77,14 +57,15 @@ namespace temporary_storage_detail {
   if (descriptor.field_count == 0 || descriptor.field_count > kMaximumRecordFieldCount ||
       descriptor.key_field_count == 0 || descriptor.key_field_count > descriptor.field_count ||
       descriptor.key_columns.size() != descriptor.key_field_count) {
-    return std::unexpected(Misuse("record sorter descriptor has an invalid field shape"));
+    return std::unexpected(Error::Misuse("record sorter descriptor has an invalid field shape"));
   }
   if (!IsValid(descriptor.record_options.schema_format)) {
-    return std::unexpected(Misuse("record sorter descriptor has an invalid record format"));
+    return std::unexpected(Error::Misuse("record sorter descriptor has an invalid record format"));
   }
   for (const IndexColumnOrder& column : descriptor.key_columns) {
     if (!IsValid(column.direction()) || !IsValid(column.null_placement())) {
-      return std::unexpected(Misuse("record sorter descriptor has invalid ordering metadata"));
+      return std::unexpected(
+          Error::Misuse("record sorter descriptor has invalid ordering metadata"));
     }
   }
   return {};

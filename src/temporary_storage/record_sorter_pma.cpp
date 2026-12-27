@@ -93,7 +93,7 @@ Result<ByteBuffer> AllocatePmaBuffer(TemporaryMemoryAccount& account, ByteCount 
 
 Result<std::uint64_t> PmaRecordStorageSize(ByteView record) {
   if (record.size() > std::numeric_limits<std::uint64_t>::max()) {
-    return std::unexpected(TooLarge("PMA record size is not representable"));
+    return std::unexpected(Error::TooLarge("PMA record size is not representable"));
   }
   std::array<std::byte, 9> header{};
   auto encoded = EncodeSqliteVarint(static_cast<std::uint64_t>(record.size()), header);
@@ -103,7 +103,7 @@ Result<std::uint64_t> PmaRecordStorageSize(ByteView record) {
   const std::uint64_t header_size = encoded->value();
   const auto record_size = static_cast<std::uint64_t>(record.size());
   if (record_size > std::numeric_limits<std::uint64_t>::max() - header_size) {
-    return std::unexpected(TooLarge("PMA record size overflows"));
+    return std::unexpected(Error::TooLarge("PMA record size overflows"));
   }
   return header_size + record_size;
 }
@@ -123,7 +123,7 @@ Status PmaWriter::WriteRecord(ByteView record) {
     return std::unexpected(std::move(storage_size.error()));
   }
   if (offset_ > limit_ || *storage_size > limit_ - offset_) {
-    return std::unexpected(Internal("PMA record exceeds its allocated extent"));
+    return std::unexpected(Error::Internal("PMA record exceeds its allocated extent"));
   }
   std::array<std::byte, 9> header{};
   auto encoded = EncodeSqliteVarint(static_cast<std::uint64_t>(record.size()), header);
@@ -139,7 +139,7 @@ Status PmaWriter::WriteRecord(ByteView record) {
 
 Status PmaWriter::Finish() {
   if (offset_ != limit_) {
-    return std::unexpected(Internal("PMA run did not fill its allocated extent"));
+    return std::unexpected(Error::Internal("PMA run did not fill its allocated extent"));
   }
   auto flushed = Flush();
   if (!flushed.has_value()) {
@@ -151,10 +151,10 @@ Status PmaWriter::Finish() {
 
 Status PmaWriter::Append(ByteView source) {
   if (buffer_.empty()) {
-    return std::unexpected(Misuse("PMA writer has already finished"));
+    return std::unexpected(Error::Misuse("PMA writer has already finished"));
   }
   if (offset_ > limit_ || source.size() > limit_ - offset_) {
-    return std::unexpected(Internal("PMA output crosses its allocated extent"));
+    return std::unexpected(Error::Internal("PMA output crosses its allocated extent"));
   }
   while (!source.empty()) {
     const std::size_t amount = std::min(source.size(), buffer_.size().value() - buffer_end_);
@@ -214,18 +214,18 @@ Result<std::unique_ptr<PmaMergeCursor>> PmaMergeCursor::Create(
     File& file, std::span<PmaRun* const> runs, const RecordSorterDescriptor& descriptor,
     TemporaryMemoryAccount& account, ByteCount page_size, PmaMemoryUse use) {
   if (runs.empty() || runs.size() > kPmaMergeFanIn) {
-    return std::unexpected(Misuse("PMA merge fan-in is invalid"));
+    return std::unexpected(Error::Misuse("PMA merge fan-in is invalid"));
   }
   if (runs.size() > std::numeric_limits<std::size_t>::max() / sizeof(std::optional<PmaReader>) ||
       runs.size() > std::numeric_limits<std::size_t>::max() / sizeof(std::size_t)) {
-    return std::unexpected(TooLarge("PMA merge allocation size overflows"));
+    return std::unexpected(Error::TooLarge("PMA merge allocation size overflows"));
   }
   const std::size_t reader_bytes = runs.size() * sizeof(std::optional<PmaReader>);
   const std::size_t heap_bytes = runs.size() * sizeof(std::size_t);
   if (reader_bytes > std::numeric_limits<std::size_t>::max() - sizeof(PmaMergeCursor) ||
       heap_bytes >
           std::numeric_limits<std::size_t>::max() - sizeof(PmaMergeCursor) - reader_bytes) {
-    return std::unexpected(TooLarge("PMA merge memory accounting overflows"));
+    return std::unexpected(Error::TooLarge("PMA merge memory accounting overflows"));
   }
   const std::size_t base_bytes = sizeof(PmaMergeCursor) + reader_bytes + heap_bytes;
   auto reserved = ReservePmaBytes(account, ByteCount{base_bytes}, use);
@@ -294,7 +294,7 @@ ByteView PmaMergeCursor::current_bytes() const noexcept {
 
 Result<bool> PmaMergeCursor::Next() {
   if (empty()) {
-    return std::unexpected(Misuse("PMA merge cursor is exhausted"));
+    return std::unexpected(Error::Misuse("PMA merge cursor is exhausted"));
   }
   auto advanced = AdvanceReader(heap[0]);
   if (!advanced.has_value()) {
@@ -337,7 +337,7 @@ Result<void> PmaMergeCursor::AdvanceReader(std::size_t index) {
     return {};
   }
   if (reader.offset < reader.begin || reader.offset > reader.end) {
-    return std::unexpected(Corruption("PMA reader advanced beyond its extent"));
+    return std::unexpected(Error::Corruption("PMA reader advanced beyond its extent"));
   }
 
   bool borrowed_from_page = false;
@@ -386,16 +386,16 @@ Result<void> PmaMergeCursor::AdvanceReader(std::size_t index) {
     }
     auto decoded = DecodeSqliteVarint(ByteView{header}.first(header_size));
     if (!decoded.has_value()) {
-      return std::unexpected(Corruption("PMA record-size varint is malformed"));
+      return std::unexpected(Error::Corruption("PMA record-size varint is malformed"));
     }
     const std::uint64_t size = decoded->value;
     const std::uint64_t header_bytes = decoded->bytes_consumed.value();
     if (header_bytes > reader.end - record_offset) {
-      return std::unexpected(Corruption("PMA record-size varint crosses its extent"));
+      return std::unexpected(Error::Corruption("PMA record-size varint crosses its extent"));
     }
     const std::uint64_t payload_offset = reader.offset;
     if (size > reader.end - payload_offset || size > std::numeric_limits<std::size_t>::max()) {
-      return std::unexpected(Corruption("PMA record payload crosses its extent"));
+      return std::unexpected(Error::Corruption("PMA record payload crosses its extent"));
     }
     const auto allocation_size = static_cast<std::size_t>(size);
     auto next_record = AllocatePmaBuffer(account, ByteCount{allocation_size}, use);
@@ -416,7 +416,8 @@ Result<void> PmaMergeCursor::AdvanceReader(std::size_t index) {
     return std::unexpected(std::move(parsed.error()));
   }
   if (parsed->field_count() != descriptor->field_count) {
-    return std::unexpected(Corruption("PMA record field count does not match the descriptor"));
+    return std::unexpected(
+        Error::Corruption("PMA record field count does not match the descriptor"));
   }
   reader.view = *parsed;
   reader.key0_prefix = 0U;
@@ -440,7 +441,7 @@ Result<void> PmaMergeCursor::AdvanceReader(std::size_t index) {
 
 Status PmaMergeCursor::ReadBuffered(PmaReader& reader, MutableByteView destination) {
   if (reader.offset > reader.end || destination.size() > reader.end - reader.offset) {
-    return std::unexpected(Corruption("PMA read crosses its extent"));
+    return std::unexpected(Error::Corruption("PMA read crosses its extent"));
   }
   while (!destination.empty()) {
     if (reader.buffer_position == reader.buffer_limit) {
@@ -457,7 +458,7 @@ Status PmaMergeCursor::ReadBuffered(PmaReader& reader, MutableByteView destinati
         return std::unexpected(std::move(read.error()));
       }
       if (!read->complete()) {
-        return std::unexpected(Corruption("PMA input refill is truncated"));
+        return std::unexpected(Error::Corruption("PMA input refill is truncated"));
       }
       reader.buffer_position = 0;
       reader.buffer_limit = amount;

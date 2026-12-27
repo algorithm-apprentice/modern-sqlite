@@ -46,7 +46,6 @@ using vm_detail::SliceSqliteSubstrPositive;
 using vm_detail::TruthValue;
 using vm_detail::TryReadInlineInt64Field0;
 using vm_detail::ValueByteSize;
-using vm_detail::VmError;
 
 enum class FastExecAction : std::uint8_t {
   Next,
@@ -863,7 +862,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         }
         const std::optional<std::int64_t> integer = vm_detail::LosslessRowId(src);
         if (!integer.has_value()) [[unlikely]] {
-          return fail_step(op.orig_pc, VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
+          return fail_step(op.orig_pc, Error::Create(ErrorCode::TypeMismatch, "datatype mismatch"));
         }
         SqlValueAccess::SetInteger(regs[op.c], *integer);
         continue;
@@ -1434,9 +1433,9 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           regs[op.c].set_subtype(val.subtype());
         } else {
           if (vm_detail::ValueByteSize(val) > limits_.maximum_value_bytes) {
-            return fail_step(op.orig_pc,
-                             vm_detail::VmError(ErrorCode::TooLarge,
-                                                "hash-group field exceeds the VM value limit"));
+            return fail_step(
+                op.orig_pc,
+                Error::Create(ErrorCode::TooLarge, "hash-group field exceeds the VM value limit"));
           }
           if (auto copied = SqlValueAccess::Copy(regs[op.c], val); !copied.has_value()) {
             return fail_step(op.orig_pc, std::move(copied.error()));

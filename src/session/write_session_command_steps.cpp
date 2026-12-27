@@ -113,7 +113,7 @@ Status WriteStatement::Impl::EvaluateScalarExpressionVm(Impl& stmt, void* ctx,
 Status WriteStatement::Impl::ExecuteTransactionCommand() {
   Impl& stmt = *this;
   if (stmt.cold == nullptr || !stmt.cold->transaction.has_value()) {
-    return std::unexpected(DdlStepInternal("transaction command is missing"));
+    return std::unexpected(Error::Internal("transaction command is missing"));
   }
   Status status = std::visit(
       [&](const auto& command) -> Status {
@@ -147,13 +147,13 @@ Status WriteStatement::Impl::ExecuteTransactionCommand() {
           if (stmt.state->coordinator.pending_completion() != TransactionCompletionKind::Commit &&
               (stmt.state->coordinator.active_write_statement_count() > 0U ||
                stmt.state->attached_dbs.HasAnyActiveWriteStatement())) {
-            return std::unexpected(DdlStepError(
+            return std::unexpected(Error::Create(
                 ErrorCode::Busy, "cannot commit transaction - SQL statements in progress"));
           }
           if (!stmt.state->coordinator.autocommit() &&
               (stmt.state->deferred_fk_violations + stmt.state->deferred_imm_fk_violations) != 0) {
             return std::unexpected(
-                DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
+                Error::Create(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
           }
           if (auto synced = SyncVirtualTablesBeforeCommit(*stmt.state); !synced.has_value()) {
             return synced;
@@ -233,7 +233,7 @@ Status WriteStatement::Impl::ExecuteTransactionCommand() {
         } else if constexpr (std::is_same_v<T, BoundSavepoint>) {
           if (stmt.state->coordinator.active_write_statement_count() > 0U ||
               stmt.state->attached_dbs.HasAnyActiveWriteStatement()) {
-            return std::unexpected(DdlStepError(
+            return std::unexpected(Error::Create(
                 ErrorCode::Busy, "cannot open savepoint - SQL statements in progress"));
           }
           Status saved = stmt.state->coordinator.Savepoint(Utf8View{command.name});
@@ -280,7 +280,7 @@ Status WriteStatement::Impl::ExecuteTransactionCommand() {
         } else if constexpr (std::is_same_v<T, BoundReleaseSavepoint>) {
           if (stmt.state->coordinator.active_write_statement_count() > 0U ||
               stmt.state->attached_dbs.HasAnyActiveWriteStatement()) {
-            return std::unexpected(DdlStepError(
+            return std::unexpected(Error::Create(
                 ErrorCode::Busy, "cannot release savepoint - SQL statements in progress"));
           }
           std::optional<std::size_t> match_index;
@@ -295,7 +295,7 @@ Status WriteStatement::Impl::ExecuteTransactionCommand() {
           if (commits_outer &&
               (stmt.state->deferred_fk_violations + stmt.state->deferred_imm_fk_violations) != 0) {
             return std::unexpected(
-                DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
+                Error::Create(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
           }
           if (commits_outer) {
             if (auto synced = SyncVirtualTablesBeforeCommit(*stmt.state); !synced.has_value()) {
@@ -394,23 +394,23 @@ Result<WriteStep> WriteStatement::Impl::StepAttachDetach() {
   Impl& stmt = *this;
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
     if (stmt.cold == nullptr || !stmt.cold->attach_detach.has_value()) {
-      return stmt.Fail(DdlStepInternal("ATTACH/DETACH execution missing command"));
+      return stmt.Fail(Error::Internal("ATTACH/DETACH execution missing command"));
     }
     const AttachDetachCommand& cmd = *stmt.cold->attach_detach;
     if (!stmt.state->coordinator.autocommit()) {
-      return stmt.Fail(DdlStepError(ErrorCode::Generic,
-                                    cmd.is_attach ? "cannot ATTACH database within transaction"
-                                                  : "cannot DETACH database within transaction"));
+      return stmt.Fail(Error::Create(ErrorCode::Generic,
+                                     cmd.is_attach ? "cannot ATTACH database within transaction"
+                                                   : "cannot DETACH database within transaction"));
     }
     if (cmd.is_attach) {
       if (stmt.state->coordinator.active_write_statement_count() > 0U ||
           stmt.state->attached_dbs.HasAnyActiveWriteStatement()) {
-        return stmt.Fail(DdlStepError(ErrorCode::Locked, "database is locked"));
+        return stmt.Fail(Error::Create(ErrorCode::Locked, "database is locked"));
       }
     } else if (stmt.state->coordinator.statement_active() ||
                stmt.state->attached_dbs.HasAnyActiveStatement()) {
       return stmt.Fail(
-          DdlStepError(ErrorCode::Locked, "database " + cmd.schema_name + " is locked"));
+          Error::Create(ErrorCode::Locked, "database " + cmd.schema_name + " is locked"));
     }
     if (cmd.is_attach) {
       std::string file_path;
@@ -457,18 +457,18 @@ Result<WriteStep> WriteStatement::Impl::StepAttachDetach() {
         }
         if (!stmt.state->coordinator.autocommit()) {
           return stmt.Fail(
-              DdlStepError(ErrorCode::Generic, "cannot ATTACH database within transaction"));
+              Error::Create(ErrorCode::Generic, "cannot ATTACH database within transaction"));
         }
         if (stmt.state->coordinator.active_write_statement_count() > 0U ||
             stmt.state->attached_dbs.HasAnyActiveWriteStatement()) {
-          return stmt.Fail(DdlStepError(ErrorCode::Locked, "database is locked"));
+          return stmt.Fail(Error::Create(ErrorCode::Locked, "database is locked"));
         }
       }
       const int attach_limit = stmt.state->limits.Get(WriteSession::LimitId::Attached);
       if (attach_limit >= 0 &&
           stmt.state->attached_dbs.attached_count() >= static_cast<std::size_t>(attach_limit)) {
-        return stmt.Fail(DdlStepError(ErrorCode::Generic, "too many attached databases - max " +
-                                                              std::to_string(attach_limit)));
+        return stmt.Fail(Error::Create(ErrorCode::Generic, "too many attached databases - max " +
+                                                               std::to_string(attach_limit)));
       }
       if (auto attached =
               stmt.state->attached_dbs.Attach(file_path, cmd.schema_name, &stmt.state->interrupted);
@@ -499,16 +499,17 @@ Result<WriteStep> WriteStatement::Impl::StepVacuum() {
   Impl& stmt = *this;
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
     if (stmt.cold == nullptr || !stmt.cold->vacuum.has_value()) {
-      return stmt.Fail(DdlStepInternal("VACUUM execution missing command"));
+      return stmt.Fail(Error::Internal("VACUUM execution missing command"));
     }
     const VacuumCommand& cmd = *stmt.cold->vacuum;
     if (!stmt.state->coordinator.autocommit()) {
-      return stmt.Fail(DdlStepError(ErrorCode::Generic, "cannot VACUUM from within a transaction"));
+      return stmt.Fail(
+          Error::Create(ErrorCode::Generic, "cannot VACUUM from within a transaction"));
     }
     if (stmt.state->coordinator.statement_active() ||
         stmt.state->attached_dbs.HasAnyActiveStatement()) {
       return stmt.Fail(
-          DdlStepError(ErrorCode::Generic, "cannot VACUUM - SQL statements in progress"));
+          Error::Create(ErrorCode::Generic, "cannot VACUUM - SQL statements in progress"));
     }
     std::string into_path;
     if (cmd.has_into) {
@@ -533,10 +534,10 @@ Result<WriteStep> WriteStatement::Impl::StepVacuum() {
           return stmt.Fail(std::move(evaluated.error()));
         }
         if (!valid_text) {
-          return stmt.Fail(DdlStepError(ErrorCode::Generic, "non-text filename"));
+          return stmt.Fail(Error::Create(ErrorCode::Generic, "non-text filename"));
         }
       } else {
-        return stmt.Fail(DdlStepError(ErrorCode::Generic, "non-text filename"));
+        return stmt.Fail(Error::Create(ErrorCode::Generic, "non-text filename"));
       }
     }
 
@@ -556,7 +557,8 @@ Result<WriteStep> WriteStatement::Impl::StepVacuum() {
           vac_ctx.source_coordinator = nullptr;
           vac_ctx.source_read_only = false;
         } else {
-          return stmt.Fail(DdlStepError(ErrorCode::Generic, "unknown database " + cmd.schema_name));
+          return stmt.Fail(
+              Error::Create(ErrorCode::Generic, "unknown database " + cmd.schema_name));
         }
       } else {
         vac_ctx.source_database = slot->database;
@@ -568,11 +570,11 @@ Result<WriteStep> WriteStatement::Impl::StepVacuum() {
     if (vac_ctx.source_coordinator != nullptr) {
       if (!vac_ctx.source_coordinator->autocommit()) {
         return stmt.Fail(
-            DdlStepError(ErrorCode::Generic, "cannot VACUUM from within a transaction"));
+            Error::Create(ErrorCode::Generic, "cannot VACUUM from within a transaction"));
       }
       if (vac_ctx.source_coordinator->statement_active()) {
         return stmt.Fail(
-            DdlStepError(ErrorCode::Generic, "cannot VACUUM - SQL statements in progress"));
+            Error::Create(ErrorCode::Generic, "cannot VACUUM - SQL statements in progress"));
       }
     }
 
@@ -653,7 +655,7 @@ Result<WriteStep> WriteStatement::Impl::FinishSteppedExecution(Result<VmStep> st
   }
   if (stmt.refreshes_catalog) {
     if (!stmt.candidate_generation.has_value()) {
-      return stmt.FailAndRollback(DdlStepInternal("schema candidate generation is missing"));
+      return stmt.FailAndRollback(Error::Internal("schema candidate generation is missing"));
     }
     if (stmt.cold != nullptr && stmt.cold->dropped_main_view_name.has_value()) {
       std::erase_if(stmt.state->temp_schema_entries, [&](const TempSchemaEntry& entry) {
@@ -715,7 +717,7 @@ Result<WriteStep> WriteStatement::Impl::StepExecution() try {
     if (stmt.refreshes_catalog) {
       const auto next = NextCatalogGeneration(stmt.state->catalog_generation);
       if (!next.has_value()) {
-        return stmt.Fail(DdlStepError(ErrorCode::TooLarge, "catalog generation is exhausted"));
+        return stmt.Fail(Error::Create(ErrorCode::TooLarge, "catalog generation is exhausted"));
       }
       stmt.candidate_generation = *next;
     }
@@ -773,7 +775,7 @@ Result<WriteStep> WriteStatement::Impl::StepExecution() try {
       if (extra_write_db.has_value() &&
           stmt.extra_statements.WriterFor(*extra_write_db) == nullptr) {
         return stmt.FailAndRollback(
-            DdlStepError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
+            Error::Create(ErrorCode::ReadOnly, "attempt to write a readonly database"));
       }
     }
     const auto generation = stmt.state->catalog_initialized
@@ -789,11 +791,11 @@ Result<WriteStep> WriteStatement::Impl::StepExecution() try {
         writer = stmt.active_statement->writer();
       } else {
         return stmt.FailAndRollback(
-            DdlStepInternal("write execution requires an active transaction"));
+            Error::Internal("write execution requires an active transaction"));
       }
       if (writer == nullptr) {
         return stmt.FailAndRollback(
-            DdlStepInternal("write execution requires a transaction writer"));
+            Error::Internal("write execution requires a transaction writer"));
       }
       VmExecutionContext ctx{*writer, generation, stmt.state->temporary_storage,
                              &stmt.state->interrupted};

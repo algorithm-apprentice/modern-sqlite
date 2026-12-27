@@ -29,10 +29,11 @@ struct WindowInterruptChecker {
   [[nodiscard]] Status Tick() {
     if ((++work_ticks & 0x3ffU) == 0U) {
       if (interrupt_flag != nullptr && interrupt_flag->load(std::memory_order_acquire)) {
-        return std::unexpected(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
+        return std::unexpected(
+            Error::Create(ErrorCode::Interrupted, "VM execution was interrupted"));
       }
       if (check_progress != nullptr && check_progress(progress_context, 1024U)) {
-        return std::unexpected(VmError(ErrorCode::Interrupted, "interrupted"));
+        return std::unexpected(Error::Create(ErrorCode::Interrupted, "interrupted"));
       }
     }
     return {};
