@@ -741,10 +741,6 @@ struct TrustedBuilderSummary {
                                                 const TrustedBuilderSummary& tracked,
                                                 ProgramAnalysis& out) noexcept;
 
-[[nodiscard]] bool TryVerifySimpleReadBuilderFrontDoor(const ProgramInput& input,
-                                                       const ProgramLimits& limits,
-                                                       OwnedBytesSummary& owned_out,
-                                                       bool& uses_extra_databases_out) noexcept;
 void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept;
 void MoveProgramInputForReuse(ProgramInput& dst, ProgramInput& src) noexcept;
 void ResetProgramInputForPool(ProgramInput& input) noexcept;
