@@ -571,19 +571,28 @@ struct RenameTableScope {
 // Shared CRTP AST rewriter skeleton for ALTER TABLE RENAME TABLE and RENAME COLUMN.
 // Keeps SELECT / WITH / CTE / INSERT / UPDATE / DELETE / UPSERT / WINDOW / TRIGGER / EXPRESSION
 // traversal in one canonical owner so grammar additions cannot drift between the two rewriters.
+struct AlterRenameConfig {
+  std::string_view target_table;
+  std::string_view old_name;
+  std::string_view new_name;
+  bool force_quote = false;
+  bool always_quote = false;
+};
+
 template <typename Derived, typename Scope>
 class AlterAstRewriterBase {
- protected:
-  AlterAstRewriterBase(const SyntaxTree& tree, std::string_view target_table,
-                       std::string_view old_name, std::string_view new_name, bool force_quote,
-                       bool always_quote)
-      : tree_(tree),
-        target_table_(target_table),
-        old_name_(old_name),
-        new_name_(new_name),
-        force_quote_(force_quote),
-        always_quote_(always_quote) {}
+  friend Derived;
 
+ private:
+  AlterAstRewriterBase(const SyntaxTree& tree, const AlterRenameConfig& config)
+      : tree_(tree),
+        target_table_(config.target_table),
+        old_name_(config.old_name),
+        new_name_(config.new_name),
+        force_quote_(config.force_quote),
+        always_quote_(config.always_quote) {}
+
+ protected:
   [[nodiscard]] Derived& self() noexcept { return static_cast<Derived&>(*this); }
 
   void AddReplacement(SourceSpan span) {
@@ -738,7 +747,8 @@ class AlterAstRewriterBase {
     }
     Scope target_scope = self().MakeDmlChildScope(scope);
     self().PopulateDmlTargetScope(is_target, ins.alias, target_scope, true);
-    const Scope upsert_scope = self().MakeUpsertScope(target_scope);
+    Scope upsert_scope = target_scope;
+    self().ConfigureUpsertScope(upsert_scope);
     for (const UpsertClause& u : ins.upserts) {
       for (const IndexedTerm& term : u.conflict_target) {
         WalkExpression(term.expression, target_scope);
@@ -861,7 +871,13 @@ class RenameTableRewriter final
   RenameTableRewriter(const SyntaxTree& tree, const RenameTableSpec& spec)
       // SQLite's renameTableFunc always double-quotes renamed table identifiers cleanly (safe at
       // all token boundaries, including CREATE TABLE"t" or FROM t"alias").
-      : Base(tree, spec.old_table, spec.old_table, spec.new_table, spec.force_quote_new, true) {}
+      : Base(tree, AlterRenameConfig{
+                       .target_table = spec.old_table,
+                       .old_name = spec.old_table,
+                       .new_name = spec.new_table,
+                       .force_quote = spec.force_quote_new,
+                       .always_quote = true,
+                   }) {}
 
   [[nodiscard]] Result<std::vector<SpanReplacement>> Rewrite(const SchemaRow& row) {
     const Statement& stmt = tree_.statement();
@@ -933,10 +949,8 @@ class RenameTableRewriter final
     return MakeSelectChildScope(parent);
   }
 
-  [[nodiscard]] static RenameTableScope MakeUpsertScope(const RenameTableScope& target_scope) {
-    RenameTableScope upsert_scope = target_scope;
+  static void ConfigureUpsertScope(RenameTableScope& upsert_scope) noexcept {
     upsert_scope.excluded_pseudo_active = true;
-    return upsert_scope;
   }
 
   void RegisterCte(const CommonTableExpression& cte, RenameTableScope& scope) {
@@ -1148,7 +1162,14 @@ class RenameColumnRewriter final
  public:
   RenameColumnRewriter(const SyntaxTree& tree, const CatalogSnapshot& catalog,
                        const RenameColumnSpec& spec)
-      : Base(tree, spec.target_table, spec.old_col, spec.new_col, spec.force_quote_new, false),
+      : Base(tree,
+             AlterRenameConfig{
+                 .target_table = spec.target_table,
+                 .old_name = spec.old_col,
+                 .new_name = spec.new_col,
+                 .force_quote = spec.force_quote_new,
+                 .always_quote = false,
+             }),
         catalog_(catalog),
         spec_(spec) {}
 
@@ -1258,10 +1279,7 @@ class RenameColumnRewriter final
     return child;
   }
 
-  [[nodiscard]] static const RenameColScope& MakeUpsertScope(
-      const RenameColScope& target_scope) noexcept {
-    return target_scope;
-  }
+  static void ConfigureUpsertScope(RenameColScope&) noexcept {}
 
   void RewriteForeignKeyParentColumns(const ForeignKeyClause& fk) {
     const auto parent = TryDequote(tree_, fk.parent_table);
