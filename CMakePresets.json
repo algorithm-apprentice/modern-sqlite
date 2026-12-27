@@ -83,6 +83,8 @@
       "displayName": "Address and Undefined Behavior Sanitizers",
       "inherits": "dev-debug",
       "cacheVariables": {
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g1",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g1",
         "MODERN_SQLITE_ENABLE_ASAN": "ON",
         "MODERN_SQLITE_ENABLE_UBSAN": "ON"
       }
@@ -92,6 +94,8 @@
       "displayName": "Thread Sanitizer",
       "inherits": "dev-debug",
       "cacheVariables": {
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g1",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g1",
         "MODERN_SQLITE_ENABLE_TSAN": "ON"
       }
     },

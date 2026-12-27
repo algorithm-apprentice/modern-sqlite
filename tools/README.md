@@ -12,7 +12,6 @@ for full verification tiers.
 | `tools/project_graph.py` | Validates and queries `project/module-graph.json` and `project/progress.json`. |
 | `tools/run_changed_clang_tidy.py` | Runs `clang-tidy` exclusively on changed production translation units. |
 | `tools/check_shared_exports.py` | Verifies that `modern_sqlite_c_api_shared` exports strictly public `sqlite3_*` symbols. |
-| `tools/install_ci_cmake.py` | Bootstraps the pinned macOS CMake binary in macOS CI jobs. |
 | `tools/verify_install_consumer.py` | Builds and executes an external CMake/pkg-config consumer against a relocated install prefix. |
 | `tools/report_coverage.py` | Collects and reports Clang/LLVM (`llvm-cov`) source coverage grouped by architecture layer. |
 
@@ -22,8 +21,6 @@ for full verification tiers.
 |---|---|
 | `tools/verify.py` | Change-aware verification planner and runner used by local workflows and CI. |
 | `tools/run_fast_tests.py` | Executes the fast local unit-test suite without waiting for slow qualification suites. |
-| `tools/native_python_startup_observer.ps1` | Windows CI diagnostic helper observing native Python process startup timings. |
-| `tools/native_temporary_storage_probe.py` | Probes native temporary-storage root behavior during Windows CI checks. |
 
 ## Compatibility, Fuzzing & Ecosystem Interop
 

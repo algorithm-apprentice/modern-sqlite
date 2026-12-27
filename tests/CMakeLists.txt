@@ -209,27 +209,10 @@ set(
   "When > 0, run modern_sqlite_unit_tests as N GoogleTest shard batches instead of per-test CTest processes"
 )
 
-set(_modern_sqlite_sanitizer_serial_properties)
 set(_modern_sqlite_unit_discovery_filter)
 set(_modern_sqlite_unit_timeout 10)
 if(MODERN_SQLITE_ENABLE_ASAN)
-  set(_modern_sqlite_sanitizer_serial_properties RUN_SERIAL TRUE)
   set(_modern_sqlite_unit_timeout 30)
-  set(_modern_sqlite_sanitizer_serial_unit_filter "ReadLowering*.*")
-  if(NOT MODERN_SQLITE_CTEST_UNIT_SHARDS GREATER 0)
-    gtest_discover_tests(
-      modern_sqlite_unit_tests
-      DISCOVERY_MODE PRE_TEST
-      DISCOVERY_TIMEOUT 30
-      TEST_FILTER "${_modern_sqlite_sanitizer_serial_unit_filter}"
-      PROPERTIES
-        LABELS unit
-        TIMEOUT ${_modern_sqlite_unit_timeout}
-        ${_modern_sqlite_sanitizer_serial_properties}
-    )
-    set(_modern_sqlite_unit_discovery_filter
-      TEST_FILTER "-${_modern_sqlite_sanitizer_serial_unit_filter}")
-  endif()
 endif()
 
 if(MODERN_SQLITE_CTEST_UNIT_SHARDS GREATER 0)
@@ -311,7 +294,6 @@ set_tests_properties(
     LABELS unit
     PROCESSORS 4
     TIMEOUT 120
-    ${_modern_sqlite_sanitizer_serial_properties}
 )
 function(modern_sqlite_add_standalone_test target)
   cmake_parse_arguments(
@@ -570,7 +552,6 @@ modern_sqlite_add_standalone_test(
   TEST_NAME fuzz.binary_formats_smoke
   LABELS fuzz
   TIMEOUT 60
-  EXTRA_PROPERTIES ${_modern_sqlite_sanitizer_serial_properties}
 )
 modern_sqlite_add_standalone_test(
   modern_sqlite_jsonb_fts5_oom_test
@@ -579,7 +560,6 @@ modern_sqlite_add_standalone_test(
   LIBS modern_sqlite::modern_sqlite
   TEST_NAME runtime.jsonb_fts5_oom
   TIMEOUT 60
-  EXTRA_PROPERTIES ${_modern_sqlite_sanitizer_serial_properties}
 )
 modern_sqlite_add_standalone_test(
   modern_sqlite_wal_mvcc_vacuum_oom_test
@@ -588,7 +568,6 @@ modern_sqlite_add_standalone_test(
   LIBS modern_sqlite::modern_sqlite
   TEST_NAME session.wal_mvcc_vacuum_oom
   TIMEOUT 120
-  EXTRA_PROPERTIES ${_modern_sqlite_sanitizer_serial_properties}
 )
 modern_sqlite_add_standalone_test(
   modern_sqlite_c_api_oom_test
@@ -597,7 +576,6 @@ modern_sqlite_add_standalone_test(
   LIBS modern_sqlite::c_api
   TEST_NAME api.c_api_oom
   TIMEOUT 60
-  EXTRA_PROPERTIES ${_modern_sqlite_sanitizer_serial_properties}
 )
 modern_sqlite_add_standalone_test(
   modern_sqlite_bytecode_allocation_test
@@ -822,8 +800,7 @@ foreach(partition RANGE 0 3)
       --allocation-partition "${partition}"
   )
   set_tests_properties("${session_oom_test_name}"
-    PROPERTIES LABELS unit TIMEOUT 10 RESOURCE_LOCK session_read_oom_databases
-      ${_modern_sqlite_sanitizer_serial_properties})
+    PROPERTIES LABELS unit TIMEOUT ${_modern_sqlite_unit_timeout} RESOURCE_LOCK session_read_oom_databases)
 endforeach()
 
 foreach(prepare_case IN ITEMS
@@ -845,8 +822,7 @@ foreach(prepare_case IN ITEMS
         --allocation-partition "${partition}"
     )
     set_tests_properties(session.read_session_oom.prepare_${prepare_case}.${partition}
-      PROPERTIES LABELS unit TIMEOUT 10 RESOURCE_LOCK session_read_oom_databases
-        ${_modern_sqlite_sanitizer_serial_properties})
+      PROPERTIES LABELS unit TIMEOUT ${_modern_sqlite_unit_timeout} RESOURCE_LOCK session_read_oom_databases)
   endforeach()
 endforeach()
 
@@ -898,7 +874,7 @@ foreach(consumer_case IN ITEMS
           --allocation-partition "${partition}"
       )
       set_tests_properties(session.read_session_oom.${consumer_case}.${partition}
-        PROPERTIES LABELS unit TIMEOUT 10)
+        PROPERTIES LABELS unit TIMEOUT ${_modern_sqlite_unit_timeout})
     endforeach()
   else()
     add_test(
@@ -907,7 +883,7 @@ foreach(consumer_case IN ITEMS
         --temporary-consumer "${consumer_case}"
     )
     set_tests_properties(session.read_session_oom.${consumer_case}
-      PROPERTIES LABELS unit TIMEOUT 10)
+      PROPERTIES LABELS unit TIMEOUT ${_modern_sqlite_unit_timeout})
   endif()
 endforeach()
 add_test(
@@ -2260,12 +2236,10 @@ if(UNIX)
   endforeach()
 endif()
 
-set(_modern_sqlite_policy_owner_arguments -X importtime -m unittest -v)
 add_test(
   NAME tools.ci_workflow_policy
   COMMAND
-    "${Python3_EXECUTABLE}"
-    ${_modern_sqlite_policy_owner_arguments}
+    "${Python3_EXECUTABLE}" -m unittest
     tests/tools/ci_workflow_policy_test.py
 )
 set_tests_properties(
@@ -2273,7 +2247,6 @@ set_tests_properties(
   PROPERTIES
     LABELS tools
     TIMEOUT 30
-    PROCESSORS 2
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
 )
 
@@ -2307,25 +2280,6 @@ foreach(fast_local_suite IN ITEMS Execution Protocol Process Evidence)
       WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
   )
 endforeach()
-
-if(WIN32)
-  foreach(native_startup_contract IN ITEMS samples protocol exit ownership)
-    add_test(
-      NAME "tools.native_python_startup_${native_startup_contract}"
-      COMMAND
-        "${Python3_EXECUTABLE}" -m unittest -v
-        "tests.tools.native_python_startup_observer_test.NativePythonStartupObserverTest.test_${native_startup_contract}"
-    )
-    set_tests_properties(
-      "tools.native_python_startup_${native_startup_contract}"
-      PROPERTIES
-        LABELS tools
-        TIMEOUT 10
-        PROCESSORS 2
-        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    )
-  endforeach()
-endif()
 
 add_test(
   NAME cli.storage_inspector
@@ -2681,7 +2635,6 @@ set_tests_properties(
     LABELS differential
     TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
-    ${_modern_sqlite_sanitizer_serial_properties}
 )
 
 add_test(
@@ -2704,7 +2657,6 @@ set_tests_properties(
     LABELS differential
     TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
-    ${_modern_sqlite_sanitizer_serial_properties}
 )
 
 add_test(
@@ -2727,7 +2679,6 @@ set_tests_properties(
     LABELS differential
     TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
-    ${_modern_sqlite_sanitizer_serial_properties}
 )
 
 add_test(
@@ -2750,7 +2701,6 @@ set_tests_properties(
     LABELS differential
     TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
-    ${_modern_sqlite_sanitizer_serial_properties}
 )
 
 add_test(
@@ -2773,7 +2723,6 @@ set_tests_properties(
     LABELS differential
     TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
-    ${_modern_sqlite_sanitizer_serial_properties}
 )
 
 add_test(
@@ -2796,7 +2745,6 @@ set_tests_properties(
     LABELS differential
     TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
-    ${_modern_sqlite_sanitizer_serial_properties}
 )
 
 add_test(
@@ -2819,7 +2767,6 @@ set_tests_properties(
     LABELS differential
     TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
-    ${_modern_sqlite_sanitizer_serial_properties}
 )
 
 get_property(_modern_sqlite_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
