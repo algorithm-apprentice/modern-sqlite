@@ -58,11 +58,6 @@ void PropagateFastOpLeaders(std::span<const InsnPass1> insn_info, const VmFastOp
         mark_target(fop.d);
         mark_target(fpc + 1U);
         break;
-      case FastOpCode::CheckHashJoin:
-        mark_target(fop.b);
-        mark_target(fop.d);
-        mark_target(fpc + 1U);
-        break;
       case FastOpCode::ResultRow:
       case FastOpCode::Halt:
       case FastOpCode::FallbackOrig:
@@ -80,8 +75,6 @@ void PropagateFastOpLeaders(std::span<const InsnPass1> insn_info, const VmFastOp
     case FastOpCode::Close:
     case FastOpCode::NullRow:
     case FastOpCode::PopRelation:
-    case FastOpCode::SealRelation:
-    case FastOpCode::ResetRelation:
     case FastOpCode::RewindRelation:
     case FastOpCode::CheckRelationMembership:
     case FastOpCode::Next:
@@ -94,7 +87,6 @@ void PropagateFastOpLeaders(std::span<const InsnPass1> insn_info, const VmFastOp
     case FastOpCode::NextHashGroup:
     case FastOpCode::ProbeHashJoin:
     case FastOpCode::NextHashJoin:
-    case FastOpCode::NullHashJoin:
     case FastOpCode::StepAggregate:
     case FastOpCode::AggregateControl:
     case FastOpCode::OpenWrite:
@@ -380,16 +372,12 @@ void AnalyzeFastOpRegisters(std::span<const FastOp> ops, std::span<const FastIns
       case FastOpCode::OpenRead:
       case FastOpCode::Close:
       case FastOpCode::NullRow:
-      case FastOpCode::SealRelation:
-      case FastOpCode::ResetRelation:
       case FastOpCode::RewindRelation:
       case FastOpCode::CheckRelationMembership:
       case FastOpCode::NextSorter:
       case FastOpCode::NextHashGroup:
       case FastOpCode::Previous:
-      case FastOpCode::CheckHashJoin:
       case FastOpCode::NextHashJoin:
-      case FastOpCode::NullHashJoin:
       case FastOpCode::OpenWrite:
       case FastOpCode::CloseWrite:
       case FastOpCode::DeleteCurrentTable:
@@ -527,28 +515,6 @@ void PatchFastOpJumps(std::span<FastOp> ops,
           }
           if (missing_target <= fpc) {
             fop.flags |= kFastOpFlagBackward;
-          }
-        }
-        break;
-      }
-      case FastOpCode::CheckHashJoin: {
-        const std::uint32_t ready_target = orig_to_fast_pc[fop.b];
-        const std::uint32_t empty_target = orig_to_fast_pc[fop.d];
-        if (ready_target > kMaxFastId) {
-          fop.op = FastOpCode::FallbackOrig;
-          fop.flags = 0U;
-          fop.a = fop.c;
-          fop.b = 0U;
-          fop.c = 0U;
-          fop.d = 0U;
-        } else {
-          fop.b = static_cast<std::uint16_t>(ready_target);
-          fop.d = empty_target;
-          if (ready_target <= fpc) {
-            fop.flags |= kFastOpFlagBackward;
-          }
-          if (empty_target <= fpc) {
-            fop.flags |= kFastOpFlagCheckHashJoinEmptyBack;
           }
         }
         break;

@@ -1038,6 +1038,14 @@ struct Vm::Impl {
     active_write_session_ = writer_ != nullptr ? writer_->TryActiveWriteSessionFast() : nullptr;
   }
 
+  void BumpFastRowEpoch() noexcept { fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U; }
+
+  void InvalidateFastRowEpochAndRefresh() noexcept {
+    BumpFastRowEpoch();
+    SyncExternalCursorInvalidation();
+    RefreshActiveWriteSession();
+  }
+
   std::uint32_t column_cache_counter_ = 1U;
   std::uint32_t fast_row_epoch_ = 1U;
   std::uint32_t column_write_counter_ = 0;

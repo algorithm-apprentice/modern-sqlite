@@ -957,18 +957,6 @@ void LowerReadField(FastOpEmitState& st, const ReadFieldInstruction& rf, std::ui
                   true);
       return true;
     }
-    case InstructionKind::CheckHashJoin: {
-      const auto& chj = InstructionGet<CheckHashJoinInstruction>(ins);
-      ++st.pending_steps;
-      st.EmitSync(FastOp{.op = FastOpCode::CheckHashJoin,
-                         .flags = 0U,
-                         .a = static_cast<std::uint16_t>(chj.hash_join.value()),
-                         .b = static_cast<std::uint16_t>(chj.ready_target.value()),
-                         .c = st.pending_steps,
-                         .d = chj.empty_target.value(),
-                         .orig_pc = pc});
-      return true;
-    }
     case InstructionKind::BuildHashJoin: {
       const auto& bhj = InstructionGet<BuildHashJoinInstruction>(ins);
       const bool pure_hj = st.ctx.hash_joins[bhj.hash_join.value()].all_keys_builtin_collation;
@@ -1042,17 +1030,6 @@ void LowerReadField(FastOpEmitState& st, const ReadFieldInstruction& rf, std::ui
       }
       return true;
     }
-    case InstructionKind::NullHashJoin: {
-      const auto& nl = InstructionGet<NullHashJoinInstruction>(ins);
-      st.EmitPure(FastOp{.op = FastOpCode::NullHashJoin,
-                         .flags = nl.enabled ? std::uint8_t{1U} : std::uint8_t{0U},
-                         .a = static_cast<std::uint16_t>(nl.hash_join.value()),
-                         .b = 0U,
-                         .c = 0U,
-                         .d = 0U,
-                         .orig_pc = pc});
-      return true;
-    }
     case InstructionKind::InsertRelation: {
       const auto& irel = InstructionGet<InsertRelationInstruction>(ins);
       const auto& rdesc = st.ctx.program.relation(irel.relation);
@@ -1103,30 +1080,6 @@ void LowerReadField(FastOpEmitState& st, const ReadFieldInstruction& rf, std::ui
                                 .c = static_cast<std::uint16_t>(pop.output_count),
                                 .d = pop.empty_target.value(),
                                 .orig_pc = pc});
-      return true;
-    }
-    case InstructionKind::SealRelation: {
-      const auto& seal = InstructionGet<SealRelationInstruction>(ins);
-      ++st.pending_steps;
-      st.EmitSync(FastOp{.op = FastOpCode::SealRelation,
-                         .flags = 0U,
-                         .a = static_cast<std::uint16_t>(seal.relation.value()),
-                         .b = st.pending_steps,
-                         .c = 0U,
-                         .d = 0U,
-                         .orig_pc = pc});
-      return true;
-    }
-    case InstructionKind::ResetRelation: {
-      const auto& rst = InstructionGet<ResetRelationInstruction>(ins);
-      ++st.pending_steps;
-      st.EmitSync(FastOp{.op = FastOpCode::ResetRelation,
-                         .flags = 0U,
-                         .a = static_cast<std::uint16_t>(rst.relation.value()),
-                         .b = st.pending_steps,
-                         .c = 0U,
-                         .d = 0U,
-                         .orig_pc = pc});
       return true;
     }
     case InstructionKind::ContainsRelation: {

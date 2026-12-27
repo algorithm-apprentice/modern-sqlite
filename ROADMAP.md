@@ -49,28 +49,21 @@ For detailed release notes and PR-by-PR history, see
   internal `.hpp`, `<=500L` non-interpreter functions), `docs/codebase-map.md`,
   and `tools/README.md`.
 
-- [x] **Architectural Simplification & Single Canonical Owner Waves (#565–#577):**
+- [x] **Architectural Simplification, Single Canonical Owner & Empirical Ablation Waves (#565–#580):**
   Unified cross-layer canonical primitives with mechanical guards in
   `tools/check_engineering_discipline.py` (text/UTF-8/hex, SQL affinity/ordering/
   collation, schema/rowid classifiers, session SQL quoting/interrupt helpers,
   VM hash/spill codecs, WAL SHM helpers, direct `Error::*` factories across
   `.cpp` and internal `.hpp`, C ABI exception/RAII guards, CRTP `ALTER RENAME`
   rewriter, parameterized `write_performance` tool, declarative CMake helpers,
-  and 6-job CI pipeline); retired negative-ROI B-tree micro-fast-paths (#570)
-  and the redundant `TryVerifySimpleReadBuilderFrontDoor` duplicate verifier.
+  and 6-job CI pipeline); retired `TryVerifySimpleReadBuilderFrontDoor` (#578),
+  completed the empirical B-tree ablation & eliminated all `#if MODERN_SQLITE_ENABLE_INSTRUMENTATION`
+  preprocessor forks in `src/storage/btree/` in favor of `if constexpr` (#570, #579),
+  and resolved the VM/Bytecode architecture (retain typed `Instruction` IR +
+  compact 16B `FastOp` hot tier; retired 1-per-query cold `FastOp` opcodes and
+  unified write fast-op dispatch/epoch helpers in #580).
 
 ## Planned Next (Post-`v1.7.0`)
-
-- **Empirical hot-path ablation (retain only benchmark-proven wins):**
-  - **Bytecode/VM architecture resolution:** Keep the typed `Instruction` IR
-    (verification, `EXPLAIN`, low prepare cost, clear cold-path semantics) paired
-    with the compact 16-byte `FastOp` hot execution tier rather than flattening
-    all bytecode into one monolithic representation; empirically ablate and
-    retire cold/write `FastOp` specializations that do not deliver a material
-    measured win.
-  - Complete the empirical ablation audit of remaining B-tree
-    `#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0` blocks so only
-    benchmark-justified fast paths remain.
 - **Optional P1 SQLite extensions** (tracked in [docs/known-divergences.md](docs/known-divergences.md)):
   - FTS5 `contentless_delete=1`, `version=5`, and `tokendata=1`/`locale=1`.
   - Value subtype transport across B-tree-spilled `DISTINCT` / sorted aggregate
