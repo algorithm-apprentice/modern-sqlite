@@ -20,6 +20,7 @@
 
 #include "modern_sqlite/base/coding.hpp"
 #include "modern_sqlite/instrumentation/counters.hpp"
+#include "modern_sqlite/storage/database_format.hpp"
 
 namespace modern_sqlite {
 namespace {
@@ -34,18 +35,8 @@ constexpr std::array<std::byte, 16> kDatabaseMagic{
     std::byte{0x74}, std::byte{0x20}, std::byte{0x33}, std::byte{0x00},
 };
 
-[[nodiscard]] bool IsValidPageSize(ByteCount page_size) noexcept {
-  return page_size.value() >= 512 && page_size.value() <= 65536 &&
-         std::has_single_bit(page_size.value());
-}
-
 [[nodiscard]] std::uint8_t ByteAt(ByteView bytes, std::size_t offset) noexcept {
   return std::to_integer<std::uint8_t>(bytes[offset]);
-}
-
-[[nodiscard]] std::uint32_t Load32(ByteView bytes, std::size_t offset) noexcept {
-  return LoadBigEndian<std::uint32_t>(std::span<const std::byte, sizeof(std::uint32_t)>{
-      bytes.data() + offset, sizeof(std::uint32_t)});
 }
 
 [[nodiscard]] Result<std::uint32_t> PhysicalPageCount(FileSize file_size, ByteCount page_size) {
@@ -74,7 +65,7 @@ Result<DatabaseHeader> ParseDatabaseHeader(ByteView bytes) {
       std::span<const std::byte, sizeof(std::uint16_t)>{bytes.data() + 16, sizeof(std::uint16_t)});
   const std::size_t page_size =
       encoded_page_size == 1 ? 65536 : static_cast<std::size_t>(encoded_page_size);
-  if (!IsValidPageSize(ByteCount{page_size})) {
+  if (!IsValidDatabasePageSize(ByteCount{page_size})) {
     return std::unexpected(Error::NotDatabase("database header page size is invalid"));
   }
 
@@ -97,20 +88,20 @@ Result<DatabaseHeader> ParseDatabaseHeader(ByteView bytes) {
   header.usable_size_ = ByteCount{page_size - reserved_bytes};
   header.write_version_ = ByteAt(bytes, 18);
   header.read_version_ = read_version;
-  header.file_change_counter_ = Load32(bytes, 24);
-  header.header_page_count_ = Load32(bytes, 28);
-  header.first_freelist_trunk_ = PageNumber{Load32(bytes, 32)};
-  header.freelist_page_count_ = Load32(bytes, 36);
-  header.schema_cookie_ = Load32(bytes, 40);
-  header.schema_format_ = Load32(bytes, 44);
-  header.suggested_cache_size_ = std::bit_cast<std::int32_t>(Load32(bytes, 48));
-  header.largest_root_page_ = PageNumber{Load32(bytes, 52)};
-  header.text_encoding_ = Load32(bytes, 56);
-  header.user_version_ = Load32(bytes, 60);
-  header.incremental_vacuum_ = Load32(bytes, 64);
-  header.application_id_ = Load32(bytes, 68);
-  header.version_valid_for_ = Load32(bytes, 92);
-  header.sqlite_version_ = Load32(bytes, 96);
+  header.file_change_counter_ = LoadBigEndian32(bytes, 24);
+  header.header_page_count_ = LoadBigEndian32(bytes, 28);
+  header.first_freelist_trunk_ = PageNumber{LoadBigEndian32(bytes, 32)};
+  header.freelist_page_count_ = LoadBigEndian32(bytes, 36);
+  header.schema_cookie_ = LoadBigEndian32(bytes, 40);
+  header.schema_format_ = LoadBigEndian32(bytes, 44);
+  header.suggested_cache_size_ = std::bit_cast<std::int32_t>(LoadBigEndian32(bytes, 48));
+  header.largest_root_page_ = PageNumber{LoadBigEndian32(bytes, 52)};
+  header.text_encoding_ = LoadBigEndian32(bytes, 56);
+  header.user_version_ = LoadBigEndian32(bytes, 60);
+  header.incremental_vacuum_ = LoadBigEndian32(bytes, 64);
+  header.application_id_ = LoadBigEndian32(bytes, 68);
+  header.version_valid_for_ = LoadBigEndian32(bytes, 92);
+  header.sqlite_version_ = LoadBigEndian32(bytes, 96);
   std::ranges::copy(bytes.subspan(24, header.change_token_.size()), header.change_token_.begin());
   return header;
 }
@@ -119,7 +110,7 @@ Result<MutableByteView> WritePagePin::mutable_bytes() noexcept { return pin_.mut
 
 Result<std::unique_ptr<Pager>> Pager::Open(Vfs& vfs, std::string_view path, PagerOptions options) {
   try {
-    if (!IsValidPageSize(options.empty_database_page_size)) {
+    if (!IsValidDatabasePageSize(options.empty_database_page_size)) {
       return std::unexpected(
           Error::Misuse("empty-database page size must be a power of two from 512 through 65536"));
     }
@@ -146,7 +137,7 @@ Result<std::unique_ptr<Pager>> Pager::Open(Vfs& vfs, std::string_view path, Page
 Result<std::unique_ptr<Pager>> Pager::OpenWritable(Vfs& vfs, std::string_view path,
                                                    WritablePagerOptions options) {
   try {
-    if (!IsValidPageSize(options.pager.empty_database_page_size)) {
+    if (!IsValidDatabasePageSize(options.pager.empty_database_page_size)) {
       return std::unexpected(
           Error::Misuse("empty-database page size must be a power of two from 512 through 65536"));
     }
@@ -190,7 +181,7 @@ Result<std::unique_ptr<Pager>> Pager::OpenWritable(Vfs& vfs, std::string_view pa
 
 Result<std::unique_ptr<Pager>> Pager::OpenEphemeral(Vfs& vfs, PagerOptions options) {
   try {
-    if (!IsValidPageSize(options.empty_database_page_size)) {
+    if (!IsValidDatabasePageSize(options.empty_database_page_size)) {
       return std::unexpected(
           Error::Misuse("empty-database page size must be a power of two from 512 through 65536"));
     }
@@ -214,7 +205,7 @@ Result<std::unique_ptr<Pager>> Pager::OpenEphemeral(Vfs& vfs, PagerOptions optio
 
 Result<std::unique_ptr<Pager>> Pager::OpenEphemeralMemory(Vfs& services, PagerOptions options) {
   try {
-    if (!IsValidPageSize(options.empty_database_page_size)) {
+    if (!IsValidDatabasePageSize(options.empty_database_page_size)) {
       return std::unexpected(
           Error::Misuse("empty-database page size must be a power of two from 512 through 65536"));
     }
@@ -1006,7 +997,7 @@ Status Pager::SetPageSize(ByteCount page_size) try {
   exclusive_snapshot_valid_ = false;
   InvalidateWalSnapshotCache();
   InvalidateRollbackSnapshotCache();
-  assert(IsValidPageSize(page_size));
+  assert(IsValidDatabasePageSize(page_size));
   if (cache_ != nullptr && cache_->page_size() == page_size) {
     return {};
   }
@@ -1029,7 +1020,7 @@ Status Pager::SetPageSize(ByteCount page_size) try {
 }
 
 Status Pager::SetEmptyDatabasePageSize(ByteCount page_size) {
-  if (!IsValidPageSize(page_size)) {
+  if (!IsValidDatabasePageSize(page_size)) {
     return {};
   }
   if (state_ == PagerState::Error) {

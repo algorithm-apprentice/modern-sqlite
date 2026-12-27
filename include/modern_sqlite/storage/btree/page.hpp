@@ -103,6 +103,20 @@ enum class BtreePageType : std::uint8_t {
   LeafTable = 0x0d,
 };
 
+[[nodiscard]] constexpr std::size_t ComputeBtreeLocalPayloadSize(
+    BtreePageGeometry geometry, BtreePageType type, std::size_t payload_size) noexcept {
+  const std::size_t maximum = type == BtreePageType::LeafTable
+                                  ? geometry.maximum_table_leaf_local_payload().value()
+                                  : geometry.maximum_index_local_payload().value();
+  if (payload_size <= maximum) {
+    return payload_size;
+  }
+  const std::size_t minimum = geometry.minimum_local_payload().value();
+  const std::size_t candidate =
+      minimum + ((payload_size - minimum) % geometry.overflow_payload_capacity().value());
+  return candidate <= maximum ? candidate : minimum;
+}
+
 class BtreePageView;
 
 class BtreeCellView final {

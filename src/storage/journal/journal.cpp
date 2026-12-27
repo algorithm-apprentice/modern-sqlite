@@ -12,24 +12,14 @@
 #include <string_view>
 #include <utility>
 
+#include "modern_sqlite/storage/database_format.hpp"
+
 namespace modern_sqlite {
 namespace {
-
-constexpr std::uint64_t kPendingByte = 0x40000000ULL;
-
-[[nodiscard]] bool IsValidPageSize(ByteCount page_size) noexcept {
-  return page_size.value() >= 512U && page_size.value() <= 65536U &&
-         std::has_single_bit(page_size.value());
-}
 
 [[nodiscard]] bool IsValidSectorSize(ByteCount sector_size) noexcept {
   return sector_size.value() >= 32U && sector_size.value() <= 65536U &&
          std::has_single_bit(sector_size.value());
-}
-
-[[nodiscard]] std::uint32_t LockingPage(ByteCount page_size) noexcept {
-  return static_cast<std::uint32_t>((kPendingByte / static_cast<std::uint64_t>(page_size.value())) +
-                                    1U);
 }
 
 [[nodiscard]] Status InitializePageSet(std::optional<PageBitvec>& pages, std::uint32_t page_count) {
@@ -80,7 +70,7 @@ struct PlaybackExpectation {
   if (info.kind != expected.kind) {
     return std::unexpected(Error::Internal("journal backend returned the wrong playback kind"));
   }
-  if (!IsValidPageSize(info.page_size)) {
+  if (!IsValidDatabasePageSize(info.page_size)) {
     return std::unexpected(
         Error::Internal("journal backend returned an invalid playback page size"));
   }
@@ -144,7 +134,7 @@ struct PlaybackExpectation {
 
     const JournalPageImage image = **next;
     const std::uint32_t page_number = image.page_number.value();
-    if (page_number == 0U || page_number == LockingPage(info->page_size) ||
+    if (page_number == 0U || page_number == DatabaseLockingPage(info->page_size) ||
         image.bytes.size() != info->page_size.value()) {
       return std::unexpected(Error::Internal("journal backend returned an invalid page image"));
     }
@@ -197,7 +187,7 @@ struct PlaybackExpectation {
 Result<std::unique_ptr<JournalTransaction>> JournalTransaction::Begin(JournalBackend& backend,
                                                                       JournalTransactionInfo info) {
   try {
-    if (!IsValidPageSize(info.page_size)) {
+    if (!IsValidDatabasePageSize(info.page_size)) {
       return std::unexpected(
           Error::Misuse("journal page size must be a power of two from 512 through 65536"));
     }
@@ -514,7 +504,7 @@ Status JournalTransaction::AuthorizeDatabaseWrite(PageNumber page_number,
   const std::uint64_t first = ((requested - 1U) / pages_per_sector) * pages_per_sector + 1U;
   const std::uint64_t last = first + pages_per_sector - 1U;
   const std::uint64_t upper = std::min<std::uint64_t>(last, info_.original_page_count);
-  const std::uint32_t locking_page = LockingPage(info_.page_size);
+  const std::uint32_t locking_page = DatabaseLockingPage(info_.page_size);
 
   for (std::uint64_t current = first; current <= upper; ++current) {
     if (current == locking_page) {
@@ -692,7 +682,7 @@ Status JournalTransaction::StoredFailure() const {
 }
 
 bool JournalTransaction::IsValidPageNumber(PageNumber page_number) const noexcept {
-  return page_number.value() != 0U && page_number.value() != LockingPage(info_.page_size);
+  return page_number.value() != 0U && page_number.value() != DatabaseLockingPage(info_.page_size);
 }
 
 std::optional<std::size_t> JournalTransaction::FindSavepoint(

@@ -21,11 +21,9 @@
 
 namespace modern_sqlite {
 namespace {
-using vm_detail::CountSqliteUtf8Chars;
 using vm_detail::DispatchResult;
 using vm_detail::EvaluateIndexRangeEnd;
 using vm_detail::FastOp;
-using vm_detail::IsBuiltinCollationPtr;
 using vm_detail::IsPureValueInstruction;
 using vm_detail::kFastOpFlagCallColUseCache;
 using vm_detail::RuntimeCursor;
@@ -736,8 +734,8 @@ Result<bool> Vm::Impl::ExecFastCallScalarCold(const FastOp& op, BuiltinScalarKin
           return true;
         }
         if (a0.type() == SqlValueType::Text && a1.type() == SqlValueType::Text) {
-          const std::int64_t found = vm_detail::FindSqliteInstrText(
-              SqlValueAccess::Text(a0).bytes(), SqlValueAccess::Text(a1).bytes());
+          const std::int64_t found = FindSqliteInstrText(SqlValueAccess::Text(a0).bytes(),
+                                                         SqlValueAccess::Text(a1).bytes());
           SqlValueAccess::SetInteger(regs[op.c], found);
           return true;
         }
@@ -943,7 +941,7 @@ bool Vm::Impl::ExecFastPatchedCompare(const FastOp& op, std::uint64_t step_count
   if (!res.has_value()) {
     return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
   }
-  if (!IsBuiltinCollationPtr(resolved_collations_[patched.collation.value()])) {
+  if (!IsBuiltinCollation(resolved_collations_[patched.collation.value()])) {
     fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
     SyncExternalCursorInvalidation();
     RefreshActiveWriteSession();
@@ -962,7 +960,7 @@ bool Vm::Impl::ExecFastPatchedCompareJump(const FastOp& op, std::uint64_t step_c
   if (!res.has_value()) {
     return FailFastStep(op.orig_pc, std::move(res.error()), step_count);
   }
-  if (!IsBuiltinCollationPtr(resolved_collations_[patched.collation.value()])) {
+  if (!IsBuiltinCollation(resolved_collations_[patched.collation.value()])) {
     fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
     SyncExternalCursorInvalidation();
     RefreshActiveWriteSession();

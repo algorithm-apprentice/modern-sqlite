@@ -21,21 +21,20 @@
 
 #include "cursor_search.hpp"
 #include "modern_sqlite/base/coding.hpp"
+#include "modern_sqlite/storage/database_format.hpp"
 #include "writer_internal.hpp"
 
 namespace modern_sqlite::btree_internal {
 
-inline constexpr std::uint32_t kMaximumPageNumber = 0xfffffffeU;
-inline constexpr std::uint64_t kMaximumPayloadSize = 0x7fffffffULL;
+inline constexpr std::uint32_t kMaximumPageNumber = kMaximumDatabasePageNumber;
+inline constexpr std::uint64_t kMaximumPayloadSize = kMaximumBtreePayloadSize;
 
 [[nodiscard]] inline std::uint16_t Load16(ByteView bytes, std::size_t offset) noexcept {
-  return LoadBigEndian<std::uint16_t>(std::span<const std::byte, sizeof(std::uint16_t)>{
-      bytes.data() + static_cast<std::ptrdiff_t>(offset), sizeof(std::uint16_t)});
+  return LoadBigEndian16(bytes, offset);
 }
 
 [[nodiscard]] inline std::uint32_t Load32(ByteView bytes, std::size_t offset) noexcept {
-  return LoadBigEndian<std::uint32_t>(std::span<const std::byte, sizeof(std::uint32_t)>{
-      bytes.data() + static_cast<std::ptrdiff_t>(offset), sizeof(std::uint32_t)});
+  return LoadBigEndian32(bytes, offset);
 }
 
 struct BigEndian16 {
@@ -61,16 +60,7 @@ inline void Store32(MutableByteView bytes, std::size_t offset, std::uint32_t val
 
 [[nodiscard]] inline std::size_t LocalPayloadSize(BtreePageGeometry geometry, BtreePageType type,
                                                   std::size_t payload_size) noexcept {
-  const std::size_t maximum = type == BtreePageType::LeafTable
-                                  ? geometry.maximum_table_leaf_local_payload().value()
-                                  : geometry.maximum_index_local_payload().value();
-  if (payload_size <= maximum) {
-    return payload_size;
-  }
-  const std::size_t minimum = geometry.minimum_local_payload().value();
-  const std::size_t candidate =
-      minimum + (payload_size - minimum) % geometry.overflow_payload_capacity().value();
-  return candidate <= maximum ? candidate : minimum;
+  return ComputeBtreeLocalPayloadSize(geometry, type, payload_size);
 }
 
 [[nodiscard]] inline Result<std::size_t> IndexLeafUnpaddedCellSize(ByteView cell,

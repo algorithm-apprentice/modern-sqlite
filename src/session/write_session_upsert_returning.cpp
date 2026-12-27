@@ -240,7 +240,7 @@ struct NormalizedToken {
     if (!alias.has_value()) {
       return std::unexpected(std::move(alias.error()));
     }
-    alias_sql = " AS " + QuoteIdent(*alias);
+    alias_sql = " AS " + QuoteSqlIdentifier(*alias);
   }
   std::string with_sql;
   if (ins.with_clause.has_value()) {
@@ -507,7 +507,7 @@ struct ResolvedUpsertTarget {
           out.append(", ");
         }
         first = false;
-        out.append(QuoteIdent(cname));
+        out.append(QuoteSqlIdentifier(cname));
       }
       continue;
     }
@@ -726,7 +726,7 @@ Result<std::vector<PreparedUpsertClause>> BuildPreparedUpsertClauses(
     if (!alias.has_value()) {
       return std::unexpected(std::move(alias.error()));
     }
-    alias_sql = " AS " + QuoteIdent(*alias);
+    alias_sql = " AS " + QuoteSqlIdentifier(*alias);
   }
   out.reserve(ins.upserts.size());
   for (const UpsertClause& clause : ins.upserts) {
@@ -1030,8 +1030,9 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
           break;
         }
         params.push_back(candidate_values[col_id->value].Clone());
-        sql.append(QuoteIdent(table.columns[col_id->value].name) + " COLLATE " +
-                   QuoteIdent(term.collation_name) + " = ?" + std::to_string(params.size()));
+        sql.append(QuoteSqlIdentifier(table.columns[col_id->value].name) + " COLLATE " +
+                   QuoteSqlIdentifier(term.collation_name) + " = ?" +
+                   std::to_string(params.size()));
       } else if (const auto* expr_ref = std::get_if<SchemaExpression>(&term.target);
                  expr_ref != nullptr) {
         auto val =
@@ -1047,8 +1048,9 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
         const std::string_view expr_sql =
             SliceSpan(def_tree, def_tree.expression(expr_ref->expression).span);
         params.push_back(std::move(*val));
-        sql.append("(" + std::string{expr_sql} + ") COLLATE " + QuoteIdent(term.collation_name) +
-                   " = ?" + std::to_string(params.size()));
+        sql.append("(" + std::string{expr_sql} + ") COLLATE " +
+                   QuoteSqlIdentifier(term.collation_name) + " = ?" +
+                   std::to_string(params.size()));
       } else {
         any_null = true;
         break;

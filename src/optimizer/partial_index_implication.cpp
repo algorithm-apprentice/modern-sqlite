@@ -257,19 +257,6 @@ struct ColumnRef {
   return "BINARY";
 }
 
-[[nodiscard]] std::optional<std::uint8_t> HexDigit(char ch) noexcept {
-  if (ch >= '0' && ch <= '9') {
-    return static_cast<std::uint8_t>(ch - '0');
-  }
-  if (ch >= 'a' && ch <= 'f') {
-    return static_cast<std::uint8_t>(10 + (ch - 'a'));
-  }
-  if (ch >= 'A' && ch <= 'F') {
-    return static_cast<std::uint8_t>(10 + (ch - 'A'));
-  }
-  return std::nullopt;
-}
-
 [[nodiscard]] std::optional<SqlValue> EvalAstConstant(const SyntaxTree& tree, ExpressionId id,
                                                       const CatalogTable& table,
                                                       std::size_t depth = 0U) {
@@ -307,7 +294,7 @@ struct ColumnRef {
           }
           std::uint64_t val = 0;
           for (const char ch : digits) {
-            const auto d = HexDigit(ch);
+            const auto d = TryAsciiHexDigitValue(ch);
             if (!d.has_value()) {
               return std::nullopt;
             }
@@ -353,8 +340,8 @@ struct ColumnRef {
         ByteBuffer bytes{ByteCount{(token.size() - 3U) / 2U}};
         const MutableByteView out = bytes.mutable_view();
         for (std::size_t i = 2U, dst = 0U; i + 1U < token.size(); i += 2U, ++dst) {
-          const auto hi = HexDigit(token[i]);
-          const auto lo = HexDigit(token[i + 1U]);
+          const auto hi = TryAsciiHexDigitValue(token[i]);
+          const auto lo = TryAsciiHexDigitValue(token[i + 1U]);
           if (!hi.has_value() || !lo.has_value()) {
             return std::nullopt;
           }

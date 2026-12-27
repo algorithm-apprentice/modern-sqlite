@@ -171,10 +171,6 @@ class FastRfc8259ExtractScanner final {
     }
   }
 
-  [[nodiscard]] static bool IsHexDigit(char c) noexcept {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-  }
-
   [[nodiscard]] bool ScanString(std::string_view& out_inner, bool& out_has_escape) noexcept {
     if (cur_ >= end_ || *cur_ != '"') {
       return false;
@@ -211,8 +207,8 @@ class FastRfc8259ExtractScanner final {
           case 't':
             break;
           case 'u':
-            if (end_ - cur_ < 4 || !IsHexDigit(cur_[0]) || !IsHexDigit(cur_[1]) ||
-                !IsHexDigit(cur_[2]) || !IsHexDigit(cur_[3])) {
+            if (end_ - cur_ < 4 || !IsAsciiHexDigit(cur_[0]) || !IsAsciiHexDigit(cur_[1]) ||
+                !IsAsciiHexDigit(cur_[2]) || !IsAsciiHexDigit(cur_[3])) {
               return false;
             }
             cur_ += 4;

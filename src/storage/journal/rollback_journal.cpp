@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "modern_sqlite/base/coding.hpp"
+#include "modern_sqlite/storage/database_format.hpp"
 #include "modern_sqlite/text/text.hpp"
 
 namespace modern_sqlite {
@@ -28,15 +29,8 @@ constexpr std::array<std::byte, 8> kJournalMagic{
 };
 constexpr std::size_t kPageRecordOverhead = 8;
 constexpr std::size_t kSubjournalRecordOverhead = 4;
-constexpr std::size_t kMinimumPageSize = 512;
-constexpr std::size_t kMaximumPageSize = 65536;
 constexpr std::size_t kMinimumSectorSize = 32;
 constexpr std::size_t kMaximumSectorSize = 65536;
-
-[[nodiscard]] bool IsValidPageSize(ByteCount page_size) noexcept {
-  return page_size.value() >= kMinimumPageSize && page_size.value() <= kMaximumPageSize &&
-         std::has_single_bit(page_size.value());
-}
 
 [[nodiscard]] Result<std::uint64_t> CheckedAdd(std::uint64_t lhs, std::uint64_t rhs,
                                                std::string_view context) {
@@ -59,11 +53,6 @@ void StoreU32(MutableByteView output, std::size_t offset, std::uint32_t value) n
   StoreBigEndian<std::uint32_t>(
       std::span<std::byte, sizeof(std::uint32_t)>{output.data() + offset, sizeof(std::uint32_t)},
       value);
-}
-
-[[nodiscard]] std::uint32_t LockingPage(ByteCount page_size) noexcept {
-  constexpr std::uint64_t kPendingByte = 0x40000000ULL;
-  return static_cast<std::uint32_t>(kPendingByte / page_size.value() + 1U);
 }
 
 }  // namespace
@@ -126,8 +115,6 @@ struct JournalCohort {
   return {};
 }
 
-[[nodiscard]] bool IsHexDigit(char value) noexcept { return IsAsciiHexDigit(value); }
-
 [[nodiscard]] bool IsSuperJournalName(std::string_view name) noexcept {
   if (name.size() < 12U) {
     return false;
@@ -137,7 +124,7 @@ struct JournalCohort {
       name[name.size() - 3U] != '9') {
     return false;
   }
-  return std::all_of(name.end() - 9, name.end(), IsHexDigit);
+  return std::all_of(name.end() - 9, name.end(), IsAsciiHexDigit);
 }
 
 [[nodiscard]] Result<bool> SuppressForMissingSuperJournal(File& file, Vfs& vfs,
@@ -270,7 +257,7 @@ class RollbackMainPlayback final : public JournalPlayback {
 
       const ByteView record = record_buffer_.view();
       const auto page_number = LoadBigEndian<std::uint32_t>(record.first<sizeof(std::uint32_t)>());
-      if (page_number == 0U || page_number == LockingPage(page_size_)) {
+      if (page_number == 0U || page_number == DatabaseLockingPage(page_size_)) {
         ended_ = true;
         break;
       }
@@ -346,7 +333,7 @@ class RollbackMainPlayback final : public JournalPlayback {
     if (page_size == 0U) {
       page_size = static_cast<std::uint32_t>(legacy_page_size_.value());
     }
-    if (page_size < kMinimumPageSize || page_size > kMaximumPageSize ||
+    if (page_size < kMinimumDatabasePageSize || page_size > kMaximumDatabasePageSize ||
         !std::has_single_bit(page_size) || sector_size < kMinimumSectorSize ||
         sector_size > kMaximumSectorSize || !std::has_single_bit(sector_size)) {
       ended_ = true;
@@ -829,7 +816,7 @@ class RollbackSavepointPlayback final : public JournalPlayback {
     }
     const ByteView record = record_buffer_.view();
     const auto page_number = LoadBigEndian<std::uint32_t>(record.first<sizeof(std::uint32_t)>());
-    if (page_number == 0U || page_number == LockingPage(info_.page_size)) {
+    if (page_number == 0U || page_number == DatabaseLockingPage(info_.page_size)) {
       return std::unexpected(
           Error::Internal("live savepoint journal contains an invalid page number"));
     }
@@ -847,7 +834,7 @@ class RollbackSavepointPlayback final : public JournalPlayback {
     }
     const ByteView record = record_buffer_.view();
     const auto page_number = LoadBigEndian<std::uint32_t>(record.first<sizeof(std::uint32_t)>());
-    if (page_number == 0U || page_number == LockingPage(info_.page_size)) {
+    if (page_number == 0U || page_number == DatabaseLockingPage(info_.page_size)) {
       return std::unexpected(
           Error::Internal("live savepoint journal contains an invalid page number"));
     }
@@ -992,7 +979,7 @@ class RollbackJournal::Impl final {
       return std::unexpected(
           Error::Misuse("journal transaction sector size does not match database properties"));
     }
-    if (!IsValidPageSize(info.page_size)) {
+    if (!IsValidDatabasePageSize(info.page_size)) {
       return std::unexpected(Error::Misuse("rollback-journal page size is invalid"));
     }
 
@@ -1085,7 +1072,7 @@ class RollbackJournal::Impl final {
             Error::Internal("coordinator supplied an invalid main-journal page image"));
       }
       if (image.page_number.value() == 0U ||
-          image.page_number.value() == LockingPage(info_.page_size)) {
+          image.page_number.value() == DatabaseLockingPage(info_.page_size)) {
         return std::unexpected(
             Error::Internal("coordinator supplied an invalid main-journal page number"));
       }
@@ -1099,7 +1086,7 @@ class RollbackJournal::Impl final {
           Error::Internal("coordinator supplied an invalid main-journal page image"));
     }
     if (image.page_number.value() == 0U ||
-        image.page_number.value() == LockingPage(info_.page_size)) {
+        image.page_number.value() == DatabaseLockingPage(info_.page_size)) {
       return std::unexpected(
           Error::Internal("coordinator supplied an invalid main-journal page number"));
     }
@@ -1222,7 +1209,7 @@ class RollbackJournal::Impl final {
             Error::Internal("coordinator supplied an invalid subjournal page image"));
       }
       if (image.page_number.value() == 0U ||
-          image.page_number.value() == LockingPage(info_.page_size)) {
+          image.page_number.value() == DatabaseLockingPage(info_.page_size)) {
         return std::unexpected(
             Error::Internal("coordinator supplied an invalid subjournal page number"));
       }
@@ -1241,7 +1228,7 @@ class RollbackJournal::Impl final {
           Error::Internal("coordinator supplied an invalid subjournal page image"));
     }
     if (image.page_number.value() == 0U ||
-        image.page_number.value() == LockingPage(info_.page_size)) {
+        image.page_number.value() == DatabaseLockingPage(info_.page_size)) {
       return std::unexpected(
           Error::Internal("coordinator supplied an invalid subjournal page number"));
     }
@@ -1734,7 +1721,7 @@ Result<std::unique_ptr<RollbackJournal>> RollbackJournal::Create(Vfs& vfs,
                                                                  FileProperties database_properties,
                                                                  RollbackJournalOptions options) {
   try {
-    if (!IsValidPageSize(options.legacy_page_size)) {
+    if (!IsValidDatabasePageSize(options.legacy_page_size)) {
       return std::unexpected(Error::Misuse(
           "legacy rollback-journal page size must be a power of two from 512 through 65536"));
     }

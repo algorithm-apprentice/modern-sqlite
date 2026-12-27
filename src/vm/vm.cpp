@@ -1008,9 +1008,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CompareInstruction& operat
   if (lt == SqlValueType::Integer && rt == SqlValueType::Integer) {
     const std::int64_t lv = SqlValueAccess::Integer(original_left);
     const std::int64_t rv = SqlValueAccess::Integer(original_right);
-    SqlValueAccess::SetInteger(
-        registers_[operation.output.value()],
-        vm_detail::EvaluateOrdering(lv <=> rv, operation.comparison) ? 1 : 0);
+    SqlValueAccess::SetInteger(registers_[operation.output.value()],
+                               EvaluateSqlOrderingBool(lv <=> rv, operation.comparison) ? 1 : 0);
     last_execute_was_pure_fast_ = true;
     return std::nullopt;
   }
@@ -1036,7 +1035,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CompareInstruction& operat
         cmp < 0 ? std::strong_ordering::less
                 : (cmp > 0 ? std::strong_ordering::greater : std::strong_ordering::equal);
     SqlValueAccess::SetInteger(registers_[operation.output.value()],
-                               vm_detail::EvaluateOrdering(ord, operation.comparison) ? 1 : 0);
+                               EvaluateSqlOrderingBool(ord, operation.comparison) ? 1 : 0);
     last_execute_was_pure_fast_ = true;
     return std::nullopt;
   }

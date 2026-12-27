@@ -22,7 +22,6 @@ using vm_detail::BitwiseAnd;
 using vm_detail::BitwiseNot;
 using vm_detail::BitwiseOr;
 using vm_detail::EvaluateIndexRangeEnd;
-using vm_detail::EvaluateOrdering;
 using vm_detail::FastOp;
 using vm_detail::FastOpCode;
 using vm_detail::HoistedConstant;
@@ -42,7 +41,6 @@ using vm_detail::RuntimeAggregate;
 using vm_detail::RuntimeCursor;
 using vm_detail::ShiftArguments;
 using vm_detail::ShiftInteger;
-using vm_detail::SliceSqliteSubstrPositive;
 using vm_detail::TruthValue;
 using vm_detail::TryReadInlineInt64Field0;
 using vm_detail::ValueByteSize;
@@ -197,10 +195,10 @@ template <SqlComparison Cmp, bool IsJump>
   if (lt == SqlValueType::Real && rt == SqlValueType::Real) {
     matched = ApplyFastScalarCompare<Cmp>(SqlValueAccess::Real(lhs), SqlValueAccess::Real(rhs));
   } else if (lt == SqlValueType::Integer && rt == SqlValueType::Real) {
-    matched = EvaluateOrdering(
+    matched = EvaluateSqlOrderingBool(
         CompareSqlIntegerAndReal(SqlValueAccess::Integer(lhs), SqlValueAccess::Real(rhs)), Cmp);
   } else if (lt == SqlValueType::Real && rt == SqlValueType::Integer) {
-    matched = EvaluateOrdering(
+    matched = EvaluateSqlOrderingBool(
         CompareSqlRealAndInteger(SqlValueAccess::Real(lhs), SqlValueAccess::Integer(rhs)), Cmp);
   } else if (lt == SqlValueType::Null || rt == SqlValueType::Null) {
     if constexpr (Cmp == SqlComparison::Is) {
@@ -221,7 +219,7 @@ template <SqlComparison Cmp, bool IsJump>
     const std::strong_ordering ord = c < 0   ? std::strong_ordering::less
                                      : c > 0 ? std::strong_ordering::greater
                                              : std::strong_ordering::equal;
-    matched = EvaluateOrdering(ord, Cmp);
+    matched = EvaluateSqlOrderingBool(ord, Cmp);
   } else {
     return FastCompareStep::Fallback;
   }

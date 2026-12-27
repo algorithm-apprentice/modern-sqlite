@@ -40,7 +40,6 @@ using alter_internal::SchemaRow;
 using trigger_internal::BuildPreparedUpsertClauses;
 using trigger_internal::DequoteIdent;
 using trigger_internal::QualifiedTargetSql;
-using trigger_internal::QuoteIdent;
 using trigger_internal::RunReadOnlyQuery;
 using trigger_internal::SliceSpan;
 
@@ -944,8 +943,8 @@ using trigger_internal::SliceSpan;
     if (new_tbl.strict && new_col.declared_type.has_value() &&
         !CatalogNamesEqual(*new_col.declared_type, "ANY")) {
       if (new_col.is_virtual()) {
-        const std::string check_sql = "SELECT count(" + QuoteIdent(new_col.name) + ") FROM " +
-                                      QualifiedTargetSql(**reloaded, new_tbl.name);
+        const std::string check_sql = "SELECT count(" + QuoteSqlIdentifier(new_col.name) +
+                                      ") FROM " + QualifiedTargetSql(**reloaded, new_tbl.name);
         auto res =
             RunReadOnlyQuery(*reloaded, next_generation, *ctx.database, ctx.temporary_storage,
                              ctx.interrupted, check_sql, {}, ctx.registrations);
@@ -966,7 +965,7 @@ using trigger_internal::SliceSpan;
     // 2. NOT NULL on added VIRTUAL generated column.
     if (new_col.is_virtual() && new_col.effective_not_null_conflict.has_value()) {
       const std::string nn_sql = "SELECT 1 FROM " + QualifiedTargetSql(**reloaded, new_tbl.name) +
-                                 " WHERE " + QuoteIdent(new_col.name) + " IS NULL LIMIT 1";
+                                 " WHERE " + QuoteSqlIdentifier(new_col.name) + " IS NULL LIMIT 1";
       auto res = RunReadOnlyQuery(*reloaded, next_generation, *ctx.database, ctx.temporary_storage,
                                   ctx.interrupted, nn_sql, {}, ctx.registrations);
       if (!res.has_value()) {

@@ -15,7 +15,6 @@ using vm_detail::FastOpBuildContext;
 using vm_detail::FastOpCode;
 using vm_detail::FastOpPass1Buffers;
 using vm_detail::InsnPass1;
-using vm_detail::IsBuiltinCollationPtr;
 using vm_detail::IsPureValueInstruction;
 using vm_detail::kFastOpFlagAggClose;
 using vm_detail::kFastOpFlagAggFinalize;
@@ -416,7 +415,7 @@ void LowerReadField(FastOpEmitState& st, const ReadFieldInstruction& rf, std::ui
         }
       }
       const bool custom_coll =
-          !IsBuiltinCollationPtr(st.ctx.resolved_collations[cmp.collation.value()]);
+          !IsBuiltinCollation(st.ctx.resolved_collations[cmp.collation.value()]);
       st.EmitPure(
           FastOp{.op = MapCompareOp(cmp.comparison),
                  .flags = binary_non_numeric ? kFastOpFlagBinaryNonNumericCmp : std::uint8_t{0U},

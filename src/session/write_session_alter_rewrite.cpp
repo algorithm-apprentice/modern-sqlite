@@ -21,7 +21,6 @@ namespace modern_sqlite::session_detail::alter_internal {
 
 using trigger_internal::DequoteIdent;
 using trigger_internal::QualifiedTargetSql;
-using trigger_internal::QuoteIdent;
 using trigger_internal::SliceSpan;
 
 Result<SyntaxTree> ParseAlterSql(Utf8View sql, std::string_view context) {
@@ -113,7 +112,7 @@ struct SpanReplacement {
   if (!emit_quoted) {
     return std::string{new_name};
   }
-  std::string out = QuoteIdent(new_name);
+  std::string out = QuoteSqlIdentifier(new_name);
   if (end < sql.size() && sql[end] == '"') {
     out.push_back(' ');
   }

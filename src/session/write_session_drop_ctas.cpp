@@ -773,7 +773,7 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
         }
         const CatalogIndexTerm& term = idx.terms[t];
         if (const auto* col_id = std::get_if<ColumnId>(&term.target); col_id != nullptr) {
-          sql.append(trigger_internal::QuoteIdent(tbl.columns[col_id->value].name));
+          sql.append(QuoteSqlIdentifier(tbl.columns[col_id->value].name));
         } else if (std::holds_alternative<RowIdIndexTerm>(term.target)) {
           if (!rowid_ref.has_value()) {
             return std::unexpected(
@@ -793,9 +793,9 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
       if (tbl.database_index == kMainDatabaseIndex) {
         sql.append(QualifiedTargetSql(catalog, tbl.name));
       } else {
-        sql.append(trigger_internal::QuoteIdent(tbl.schema_name));
+        sql.append(QuoteSqlIdentifier(tbl.schema_name));
         sql.push_back('.');
-        sql.append(trigger_internal::QuoteIdent(tbl.name));
+        sql.append(QuoteSqlIdentifier(tbl.name));
       }
       sql.append(" NOT INDEXED");
       if (idx.partial_predicate.has_value()) {

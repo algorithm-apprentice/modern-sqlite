@@ -17,35 +17,18 @@
 
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/text/text.hpp"
+#include "printf_internal.hpp"
 
 namespace modern_sqlite {
 namespace {
 
 inline constexpr std::size_t kMaxFormatWidth = 10'000'000U;
 
-[[nodiscard]] std::size_t Utf8CharLength(std::string_view s, std::size_t pos) noexcept {
-  if (pos >= s.size()) {
-    return 0U;
-  }
-  const auto lead = static_cast<std::uint8_t>(static_cast<unsigned char>(s[pos]));
-  std::size_t step = 1U;
-  if ((lead & 0x80U) == 0U) {
-    step = 1U;
-  } else if ((lead & 0xE0U) == 0xC0U) {
-    step = 2U;
-  } else if ((lead & 0xF0U) == 0xE0U) {
-    step = 3U;
-  } else if ((lead & 0xF8U) == 0xF0U) {
-    step = 4U;
-  }
-  return std::min(step, s.size() - pos);
-}
-
 [[nodiscard]] std::size_t CountUtf8Codepoints(std::string_view s) noexcept {
   std::size_t count = 0U;
   std::size_t pos = 0U;
   while (pos < s.size()) {
-    pos += Utf8CharLength(s, pos);
+    pos += printf_fn::Utf8LeadByteLength(s, pos);
     ++count;
   }
   return count;
@@ -56,7 +39,7 @@ inline constexpr std::size_t kMaxFormatWidth = 10'000'000U;
   std::size_t pos = 0U;
   std::size_t count = 0U;
   while (pos < s.size() && count < max_chars) {
-    pos += Utf8CharLength(s, pos);
+    pos += printf_fn::Utf8LeadByteLength(s, pos);
     ++count;
   }
   s.remove_suffix(s.size() - pos);
@@ -420,7 +403,7 @@ void EmitFormattedInteger(PrintfSink& sink, IntegerFormatInput input, const Form
   }
   std::size_t pos = 0U;
   while (pos < slice.size()) {
-    const std::size_t step = Utf8CharLength(slice, pos);
+    const std::size_t step = printf_fn::Utf8LeadByteLength(slice, pos);
     len += (step == 1U && slice[pos] == quote) ? 2U : 1U;
     if (len >= stop_at) {
       return len;
@@ -455,7 +438,7 @@ void StreamQuotedEscaped(PrintfSink& sink, std::string_view slice, char conv,
   if (spec.has_width && spec.left_justify && spec.alt_form2) {
     std::size_t pos = 0U;
     while (pos < slice.size() && !sink.is_full_or_discarding()) {
-      const std::size_t step = Utf8CharLength(slice, pos);
+      const std::size_t step = printf_fn::Utf8LeadByteLength(slice, pos);
       const std::string_view unit = slice.substr(pos, step);
       sink.Append(unit);
       ++emitted_visual;

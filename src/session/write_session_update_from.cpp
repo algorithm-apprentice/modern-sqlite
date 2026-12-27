@@ -385,10 +385,10 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
       }
     }
     if (q_hits == 1U) {
-      return QuoteIdent(qual) + ".";
+      return QuoteSqlIdentifier(qual) + ".";
     }
     if (!schema_name.empty() && sq_hits == 1U) {
-      return QuoteIdent(schema_name) + "." + QuoteIdent(qual) + ".";
+      return QuoteSqlIdentifier(schema_name) + "." + QuoteSqlIdentifier(qual) + ".";
     }
     return std::nullopt;
   };
@@ -517,12 +517,12 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
                                                                         : sc.collation_name);
         schema.merged_using_hidden.push_back(merged_away);
         if (col_prefix.has_value()) {
-          out.extra_capture_sql.append(", " + *col_prefix + QuoteIdent(sc.name));
+          out.extra_capture_sql.append(", " + *col_prefix + QuoteSqlIdentifier(sc.name));
         } else if (!schema.qualifier.empty() && column_unique_for_qual(cur_flat_idx, sc.name)) {
-          out.extra_capture_sql.append(", " + QuoteIdent(schema.qualifier) + "." +
-                                       QuoteIdent(sc.name));
+          out.extra_capture_sql.append(", " + QuoteSqlIdentifier(schema.qualifier) + "." +
+                                       QuoteSqlIdentifier(sc.name));
         } else if (schema.qualifier.empty() && column_globally_unique(sc.name)) {
-          out.extra_capture_sql.append(", " + QuoteIdent(sc.name));
+          out.extra_capture_sql.append(", " + QuoteSqlIdentifier(sc.name));
         } else {
           out.extra_capture_sql.append(", NULL");
         }
@@ -532,7 +532,7 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
           schema.unqualified_result_indices.emplace_back(std::nullopt);
         } else if (has_joined_value && !schema.qualifier.empty() &&
                    column_globally_unique(sc.name)) {
-          out.extra_capture_sql.append(", " + QuoteIdent(sc.name));
+          out.extra_capture_sql.append(", " + QuoteSqlIdentifier(sc.name));
           schema.unqualified_result_indices.emplace_back(extra_cursor++);
         } else {
           schema.unqualified_result_indices.emplace_back(val_idx);
@@ -548,7 +548,7 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
         schema.column_collations.emplace_back(sc.collation_name.empty() ? std::string_view{"BINARY"}
                                                                         : sc.collation_name);
         schema.merged_using_hidden.push_back(true);
-        out.extra_capture_sql.append(", " + *col_prefix + QuoteIdent(sc.name));
+        out.extra_capture_sql.append(", " + *col_prefix + QuoteSqlIdentifier(sc.name));
         schema.value_result_indices.emplace_back(extra_cursor++);
         schema.unqualified_result_indices.emplace_back(std::nullopt);
         continue;
@@ -560,7 +560,7 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
                                                                       : sc.collation_name);
       schema.merged_using_hidden.push_back(false);
       if (has_joined_value && col_prefix.has_value()) {
-        out.extra_capture_sql.append(", " + *col_prefix + QuoteIdent(sc.name));
+        out.extra_capture_sql.append(", " + *col_prefix + QuoteSqlIdentifier(sc.name));
         schema.value_result_indices.emplace_back(extra_cursor++);
         schema.unqualified_result_indices.emplace_back(star_idx);
       } else {
@@ -948,7 +948,7 @@ Status ValidateComplexUpdateAtPrepare(
       return std::unexpected(std::move(decoded.error()));
     }
     target_qual = *decoded;
-    alias_sql = " AS " + QuoteIdent(*decoded);
+    alias_sql = " AS " + QuoteSqlIdentifier(*decoded);
   }
   const std::string target_from =
       QualifiedTableSql(*catalog, table) + alias_sql + FormatIndexHintSql(tree, upd.index_hint);
@@ -1135,7 +1135,7 @@ Status ValidateViewDmlAtPrepare(const SyntaxTree& tree, const CatalogSnapshotPtr
         return std::unexpected(std::move(decoded.error()));
       }
       target_qual = *decoded;
-      alias_sql = " AS " + QuoteIdent(*decoded);
+      alias_sql = " AS " + QuoteSqlIdentifier(*decoded);
     }
     std::vector<SourceSpan> scalar_spans;
     std::vector<SubqueryTupleGroup> subq_groups;
@@ -1243,7 +1243,7 @@ Status ValidateViewDmlAtPrepare(const SyntaxTree& tree, const CatalogSnapshotPtr
         if (!decoded.has_value()) {
           return std::unexpected(std::move(decoded.error()));
         }
-        alias_sql = " AS " + QuoteIdent(*decoded);
+        alias_sql = " AS " + QuoteSqlIdentifier(*decoded);
       }
       check_sql.append("SELECT 1 FROM " + QualifiedViewSql(*catalog, view) + alias_sql + " WHERE ");
       check_sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
@@ -1281,11 +1281,12 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewUpdat
       return std::unexpected(MakeFailure(std::move(decoded.error())));
     }
     target_qual = *decoded;
-    alias_sql = " AS " + QuoteIdent(*decoded);
+    alias_sql = " AS " + QuoteSqlIdentifier(*decoded);
   }
   const std::string_view view_schema =
       view.scope == SchemaScope::Temp ? std::string_view{"temp"} : std::string_view{"main"};
-  const std::string qual_dot = QuoteIdent(view_schema) + "." + QuoteIdent(target_qual) + ".";
+  const std::string qual_dot =
+      QuoteSqlIdentifier(view_schema) + "." + QuoteSqlIdentifier(target_qual) + ".";
 
   struct ViewAssignSlot {
     std::size_t col_idx = 0;
@@ -1434,7 +1435,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewUpdat
     if (i > 0U) {
       sql.append(", ");
     }
-    sql.append(qual_dot + QuoteIdent((*view_cols)[i]));
+    sql.append(qual_dot + QuoteSqlIdentifier((*view_cols)[i]));
   }
   for (const SourceSpan expr_span : scalar_expr_spans) {
     sql.append(", ");

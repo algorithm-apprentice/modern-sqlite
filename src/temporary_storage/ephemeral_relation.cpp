@@ -105,16 +105,7 @@ using ephemeral_detail::ValidateDescriptor;
           if (sz > rec.size() - body) {
             return -1;
           }
-          const std::byte* const p = rec.data() + body;
-          auto u = static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[0]));
-          const bool neg = (u & 0x80U) != 0U;
-          for (std::size_t k = 1U; k < sz; ++k) {
-            u = (u << 8U) | static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[k]));
-          }
-          if (neg && sz < 8U) {
-            u |= (~std::uint64_t{0}) << (sz * 8U);
-          }
-          if (std::bit_cast<std::int64_t>(u) != SqlValueAccess::Integer(v)) {
+          if (DecodeRecordSignedInt(rec.data() + body, st) != SqlValueAccess::Integer(v)) {
             return 0;
           }
           body += sz;

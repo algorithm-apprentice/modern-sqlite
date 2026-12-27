@@ -142,19 +142,6 @@ bool SpecialScalarAcceptsArgumentCount(SpecialScalarKind kind, std::string_view 
   return false;
 }
 
-std::optional<std::uint8_t> HexDigit(char byte) noexcept {
-  if (byte >= '0' && byte <= '9') {
-    return static_cast<std::uint8_t>(byte - '0');
-  }
-  if (byte >= 'a' && byte <= 'f') {
-    return static_cast<std::uint8_t>(byte - 'a' + 10);
-  }
-  if (byte >= 'A' && byte <= 'F') {
-    return static_cast<std::uint8_t>(byte - 'A' + 10);
-  }
-  return std::nullopt;
-}
-
 std::optional<std::int32_t> NonnegativeIntegerLiteralValue(std::string_view token) noexcept {
   if (token.empty() || !NumericUnderscoresAreValid(token)) {
     return std::nullopt;
@@ -170,7 +157,7 @@ std::optional<std::int32_t> NonnegativeIntegerLiteralValue(std::string_view toke
     if (byte == '_') {
       continue;
     }
-    const std::optional<std::uint8_t> digit = HexDigit(byte);
+    const std::optional<std::uint8_t> digit = TryAsciiHexDigitValue(byte);
     if (!digit.has_value() || *digit >= radix || value > (maximum - *digit) / radix) {
       return std::nullopt;
     }
@@ -204,15 +191,6 @@ bool IsComparisonOperation(BinaryOperator operation) noexcept {
     default:
       return false;
   }
-}
-
-std::string StripNumericUnderscores(std::string_view token) {
-  std::string stripped;
-  stripped.reserve(token.size());
-  for (const char byte : NumericTokenCharacters(token)) {
-    stripped.push_back(byte);
-  }
-  return stripped;
 }
 
 bool IsSignedMinimumMagnitude(std::string_view token) {
@@ -264,7 +242,7 @@ BindExpected<SqlValue> ParseIntegerLiteral(BindErrorSlot& error_slot, std::strin
     }
     std::uint64_t value = 0;
     for (const char byte : digits) {
-      const std::optional<std::uint8_t> digit = HexDigit(byte);
+      const std::optional<std::uint8_t> digit = TryAsciiHexDigitValue(byte);
       if (!digit.has_value()) {
         return std::unexpected(RecordBinderError(error_slot, BindErrorCode::InternalInvariant, span,
                                                  "malformed hexadecimal literal"));
@@ -300,8 +278,8 @@ BindExpected<ByteBuffer> ParseBlobLiteral(BindErrorSlot& error_slot, std::string
   ByteBuffer bytes{ByteCount{(token.size() - 3U) / 2U}};
   const MutableByteView output = bytes.mutable_view();
   for (std::size_t input = 2U, index = 0; input + 1U < token.size(); input += 2U, ++index) {
-    const std::optional<std::uint8_t> high = HexDigit(token[input]);
-    const std::optional<std::uint8_t> low = HexDigit(token[input + 1U]);
+    const std::optional<std::uint8_t> high = TryAsciiHexDigitValue(token[input]);
+    const std::optional<std::uint8_t> low = TryAsciiHexDigitValue(token[input + 1U]);
     if (!high.has_value() || !low.has_value()) {
       return std::unexpected(RecordBinderError(error_slot, BindErrorCode::InternalInvariant, span,
                                                "malformed blob literal"));

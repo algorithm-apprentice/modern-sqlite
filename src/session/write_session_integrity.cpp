@@ -30,7 +30,6 @@ namespace modern_sqlite::session_detail {
 namespace {
 
 using trigger_internal::QualifiedTargetSql;
-using trigger_internal::QuoteIdent;
 using trigger_internal::RunReadOnlyQuery;
 using trigger_internal::SliceSpan;
 
@@ -692,7 +691,7 @@ class LiveIntegrityRunner final {
     const auto table_ref_sql = [&]() -> std::string {
       return tbl.database_index == kMainDatabaseIndex
                  ? QualifiedTargetSql(*catalog_, tbl.name)
-                 : QuoteIdent(tbl.schema_name) + "." + QuoteIdent(tbl.name);
+                 : QuoteSqlIdentifier(tbl.schema_name) + "." + QuoteSqlIdentifier(tbl.name);
     };
     const VmAttachedDatabase extra_db_entry{
         .database_index = database_index_,
@@ -713,7 +712,7 @@ class LiveIntegrityRunner final {
         }
         if (col.effective_not_null_conflict.has_value()) {
           const std::string sql = "SELECT 1 FROM " + table_ref_sql() + " WHERE " +
-                                  QuoteIdent(col.name) + " IS NULL LIMIT 1";
+                                  QuoteSqlIdentifier(col.name) + " IS NULL LIMIT 1";
           auto res =
               RunReadOnlyQuery(catalog_, catalog_generation_, main_database_, temporary_storage_,
                                interrupted_, sql, {}, registrations_, extra_dbs);
@@ -729,7 +728,7 @@ class LiveIntegrityRunner final {
         if (tbl.strict && col.declared_type.has_value() &&
             !CatalogNamesEqual(*col.declared_type, "ANY") && !ReachedLimit()) {
           const std::string sql =
-              "SELECT count(" + QuoteIdent(col.name) + ") FROM " + table_ref_sql();
+              "SELECT count(" + QuoteSqlIdentifier(col.name) + ") FROM " + table_ref_sql();
           auto res =
               RunReadOnlyQuery(catalog_, catalog_generation_, main_database_, temporary_storage_,
                                interrupted_, sql, {}, registrations_, extra_dbs);
@@ -803,7 +802,7 @@ class LiveIntegrityRunner final {
         }
         const CatalogIndexTerm& term = idx.terms[t];
         if (const auto* col_id = std::get_if<ColumnId>(&term.target); col_id != nullptr) {
-          sql.append(QuoteIdent(tbl.columns[col_id->value].name));
+          sql.append(QuoteSqlIdentifier(tbl.columns[col_id->value].name));
         } else if (std::holds_alternative<RowIdIndexTerm>(term.target)) {
           if (!rowid_ref.has_value()) {
             return {};
@@ -817,9 +816,10 @@ class LiveIntegrityRunner final {
           sql.push_back(')');
         }
       }
-      const std::string tbl_sql = tbl.database_index == kMainDatabaseIndex
-                                      ? QualifiedTargetSql(*catalog_, tbl.name)
-                                      : QuoteIdent(tbl.schema_name) + "." + QuoteIdent(tbl.name);
+      const std::string tbl_sql =
+          tbl.database_index == kMainDatabaseIndex
+              ? QualifiedTargetSql(*catalog_, tbl.name)
+              : QuoteSqlIdentifier(tbl.schema_name) + "." + QuoteSqlIdentifier(tbl.name);
       sql.append(" FROM " + tbl_sql + " NOT INDEXED");
       if (idx.partial_predicate.has_value()) {
         const SyntaxTree& pred_tree = catalog_->definition(idx.partial_predicate->definition);
@@ -1132,7 +1132,7 @@ class LiveIntegrityRunner final {
           const std::string tbl_sql =
               tbl.database_index == kMainDatabaseIndex
                   ? QualifiedTargetSql(*catalog_, tbl.name)
-                  : QuoteIdent(tbl.schema_name) + "." + QuoteIdent(tbl.name);
+                  : QuoteSqlIdentifier(tbl.schema_name) + "." + QuoteSqlIdentifier(tbl.name);
           const VmAttachedDatabase extra_db_entry{
               .database_index = database_index_,
               .database = &database_,

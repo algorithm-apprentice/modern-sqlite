@@ -33,13 +33,13 @@ namespace trigger_internal {
 
 [[nodiscard]] std::string QualifiedTargetSql(const CatalogSnapshot& catalog,
                                              std::string_view name) {
-  return QuoteIdent(catalog.schema_name()) + "." + QuoteIdent(name);
+  return QuoteSqlIdentifier(catalog.schema_name()) + "." + QuoteSqlIdentifier(name);
 }
 
 [[nodiscard]] std::string QualifiedTableSql(const CatalogSnapshot& catalog,
                                             const CatalogTable& table) {
   if (table.database_index != kMainDatabaseIndex && !table.schema_name.empty()) {
-    return QuoteIdent(table.schema_name) + "." + QuoteIdent(table.name);
+    return QuoteSqlIdentifier(table.schema_name) + "." + QuoteSqlIdentifier(table.name);
   }
   return QualifiedTargetSql(catalog, table.name);
 }
@@ -91,7 +91,7 @@ namespace trigger_internal {
 // Returns std::nullopt if all three implicit rowid names are shadowed by real columns.
 [[nodiscard]] std::optional<std::string> RowIdReferenceForTable(const CatalogTable& table) {
   if (table.rowid_alias.has_value()) {
-    return QuoteIdent(table.columns[table.rowid_alias->value].name);
+    return QuoteSqlIdentifier(table.columns[table.rowid_alias->value].name);
   }
   for (const std::string_view candidate : {"_rowid_", "rowid", "oid"}) {
     bool collides = false;
@@ -846,21 +846,21 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewDelet
     sql.push_back(' ');
   }
   std::string alias_sql;
-  std::string qual_dot = QuoteIdent(view.name) + ".";
+  std::string qual_dot = QuoteSqlIdentifier(view.name) + ".";
   if (del.alias.has_value()) {
     auto decoded = DequoteIdent(tree, *del.alias);
     if (!decoded.has_value()) {
       return std::unexpected(MakeFailure(std::move(decoded.error())));
     }
-    qual_dot = QuoteIdent(*decoded) + ".";
-    alias_sql = " AS " + QuoteIdent(*decoded);
+    qual_dot = QuoteSqlIdentifier(*decoded) + ".";
+    alias_sql = " AS " + QuoteSqlIdentifier(*decoded);
   }
   sql.append("SELECT ");
   for (std::size_t i = 0; i < view_cols->size(); ++i) {
     if (i > 0U) {
       sql.append(", ");
     }
-    sql.append(qual_dot + QuoteIdent((*view_cols)[i]));
+    sql.append(qual_dot + QuoteSqlIdentifier((*view_cols)[i]));
   }
   sql.append(" FROM " + QualifiedViewSql(*ctx_.catalog, view) + alias_sql);
   if (del.where.has_value()) {
@@ -975,7 +975,6 @@ namespace {
 using trigger_internal::DequoteIdent;
 using trigger_internal::QualifiedTargetSql;
 using trigger_internal::QualifiedViewSql;
-using trigger_internal::QuoteIdent;
 using trigger_internal::RewriteSpanWithIndexedParams;
 using trigger_internal::SliceSpan;
 using trigger_internal::TableHasAnyTriggerFor;
